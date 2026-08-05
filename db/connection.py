@@ -1,0 +1,249 @@
+from __future__ import annotations
+
+import os
+import asyncpg
+from typing import AsyncGenerator
+from contextlib import asynccontextmanager
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# Load Supabase connection string from .env
+DATABASE_URL = os.getenv("DATABASE_URL")
+
+async def get_db() -> AsyncGenerator[asyncpg.Connection, None]:
+    """
+    FastAPI dependency that provides an asyncpg database connection.
+    """
+    conn = await asyncpg.connect(DATABASE_URL)
+    try:
+        yield conn
+    finally:
+        await conn.close()
+
+@asynccontextmanager
+async def get_db_context() -> AsyncGenerator[asyncpg.Connection, None]:
+    """
+    Context manager for database connections outside of FastAPI routes.
+    """
+    conn = await asyncpg.connect(DATABASE_URL)
+    try:
+        yield conn
+    finally:
+        await conn.close()
+
+async def init_database() -> None:
+    """
+    Initialize the database schema on application startup.
+    """
+    async with get_db_context() as conn:
+        # Create operators table (Removed COLLATE NOCASE)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS operators (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                deleted_at TEXT
+            )
+        """)
+
+        # Create campaign_lists table
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS campaign_lists (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+
+        # Seed the campaign lists (Swapped to ON CONFLICT DO NOTHING and NOW())
+        await conn.execute("""
+            INSERT INTO campaign_lists (id, name, created_at)
+            VALUES ('00000000-0000-0000-0000-000000000001', 'System: No Answer', NOW())
+            ON CONFLICT (id) DO NOTHING
+        """)
+
+        await conn.execute("""
+            INSERT INTO campaign_lists (id, name, created_at)
+            VALUES ('00000000-0000-0000-0000-000000000002', 'No Answer (Text)', NOW())
+            ON CONFLICT (id) DO NOTHING
+        """)
+
+        # Create agents table
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS agents (
+                id TEXT PRIMARY KEY,
+                full_name TEXT NOT NULL,
+                phone TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                state_licensed INTEGER DEFAULT 0,
+                license_number TEXT,
+                connection_status TEXT NOT NULL DEFAULT 'Cold'
+                    CHECK (connection_status IN ('Cold', 'Nurture', 'Active Deals')),
+                last_contacted_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                deleted_at TEXT
+            )
+        """)
+
+        # Create leads table
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS leads (
+                id TEXT PRIMARY KEY,
+                source_url TEXT,
+                address TEXT NOT NULL,
+                listed_price INTEGER,
+                arv_override INTEGER,
+                owner_name TEXT,
+                owner_phone TEXT,
+                potential_contacts TEXT,
+                lead_source TEXT,
+                beds INTEGER,
+                baths INTEGER,
+                sqft INTEGER,
+                year_built INTEGER,
+                dom INTEGER,
+                price_cuts TEXT,
+                raw_description TEXT,
+                kanban_stage TEXT NOT NULL DEFAULT 'Prospect'
+                    CHECK (kanban_stage IN (
+                        'Prospect', 'Agent Listing', 'Ingested', 'Underwriting', 'Offer Generated',
+                        'Offer Submitted', 'Under Contract', 'Dead'
+                    )),
+                estimated_repairs INTEGER,
+                hvac_condition TEXT CHECK (hvac_condition IN ('Good', 'Fair', 'Poor')),
+                roof_condition TEXT CHECK (roof_condition IN ('Good', 'Fair', 'Poor')),
+                motivation_level TEXT CHECK (motivation_level IN ('High', 'Medium', 'Low')),
+                underwriting_error INTEGER DEFAULT 0,
+                offer_type TEXT CHECK (offer_type IN ('Cash', 'Subject-To', 'Seller Finance')),
+                loi_pdf_path TEXT,
+                offer_submitted_at TEXT,
+                contract_signed_at TEXT,
+                next_follow_up_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                deleted_at TEXT,
+                agent_id TEXT REFERENCES agents(id),
+                list_id TEXT REFERENCES campaign_lists(id)
+            )
+        """)
+
+        # Create markets table
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS markets (
+                id TEXT PRIMARY KEY,
+                city TEXT NOT NULL,
+                state TEXT NOT NULL,
+                median_price INTEGER NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+
+        # Create drip_actions table
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS drip_actions (
+                id TEXT PRIMARY KEY,
+                lead_id TEXT NOT NULL,
+                action_type TEXT NOT NULL CHECK (action_type IN ('email', 'sms')),
+                template_key TEXT NOT NULL,
+                scheduled_at TEXT NOT NULL,
+                executed_at TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (lead_id) REFERENCES leads(id) ON DELETE CASCADE
+            )
+        """)
+
+        # Create loi_templates table
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS loi_templates (
+                id TEXT PRIMARY KEY,
+                offer_type TEXT NOT NULL
+                    CHECK (offer_type IN ('Cash', 'Subject-To', 'Seller Finance')),
+                label TEXT,
+                config TEXT,
+                created_at TEXT NOT NULL,
+                deleted_at TEXT
+            )
+        """)
+
+        # Create events table
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS events (
+                id TEXT PRIMARY KEY,
+                lead_id TEXT REFERENCES leads(id),
+                agent_id TEXT REFERENCES agents(id),
+                event_time TEXT NOT NULL,
+                outcome_notes TEXT,
+                status TEXT NOT NULL DEFAULT 'Pending'
+                    CHECK (status IN ('Pending', 'Completed', 'Canceled')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+
+        # Create indexes
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_kanban_stage ON leads(kanban_stage)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_offer_submitted_at ON leads(offer_submitted_at)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_contract_signed_at ON leads(contract_signed_at)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_connection_status ON agents(connection_status)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_drip_actions_lead_id ON drip_actions(lead_id)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_deleted_at ON leads(deleted_at)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_deleted_at ON agents(deleted_at)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_list_id ON leads(list_id)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_agent_id ON leads(agent_id)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_lead_source ON leads(lead_source)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_events_lead_id ON events(lead_id)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_events_agent_id ON events(agent_id)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_events_event_time ON events(event_time)")
+
+        await _apply_migrations(conn)
+
+async def _apply_migrations(conn: asyncpg.Connection) -> None:
+    # Ensure migration tracking table exists
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS _migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        )
+    """)
+
+    # Get current migration version
+    row = await conn.fetchrow("SELECT MAX(version) as current_version FROM _migrations")
+    current_version = row["current_version"] if row and row["current_version"] else 0
+
+    import os
+    import importlib.util
+    from datetime import datetime, timezone
+
+    migrations_dir = os.path.join(os.path.dirname(__file__), "migrations")
+    if not os.path.isdir(migrations_dir):
+        return
+
+    migration_files = sorted(
+        f for f in os.listdir(migrations_dir)
+        if f.endswith(".py") and not f.startswith("__")
+    )
+
+    for filename in migration_files:
+        filepath = os.path.join(migrations_dir, filename)
+
+        spec = importlib.util.spec_from_file_location(
+            f"db.migrations.{filename[:-3]}", filepath
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        if hasattr(module, "MIGRATION_VERSION") and module.MIGRATION_VERSION > current_version:
+            if hasattr(module, "get_migration_sql"):
+                sql_statements = module.get_migration_sql()
+                for sql in sql_statements:
+                    await conn.execute(sql)
+
+                now = datetime.now(timezone.utc).isoformat()
+                await conn.execute(
+                    "INSERT INTO _migrations (version, name, applied_at) VALUES ($1, $2, $3)",
+                    module.MIGRATION_VERSION, module.MIGRATION_NAME, now
+                )

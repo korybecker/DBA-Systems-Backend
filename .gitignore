@@ -1,0 +1,14 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.env
+.pytest_cache/
+seed_markets.py
+
+tests/
+pytest.ini
+
+db/migrations/
+
+dba_system.db

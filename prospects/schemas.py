@@ -1,0 +1,24 @@
+"""
+backend/prospects/schemas.py
+
+Pydantic V2 models for prospects endpoints.
+"""
+
+from __future__ import annotations
+
+from pydantic import BaseModel
+
+
+class CampaignListResponse(BaseModel):
+    """
+    Response model for a campaign list item.
+
+    Per SYSTEM_DESIGN.md Section 2.5:
+    - id: TEXT PRIMARY KEY
+    - name: TEXT NOT NULL
+    - created_at: TEXT NOT NULL (ISO 8601 UTC)
+    """
+    id: str
+    name: str
+    created_at: str
+    list_type: str = "PROSPECT"

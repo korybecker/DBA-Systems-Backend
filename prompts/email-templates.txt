@@ -1,0 +1,38 @@
+# Email Templates for Real Estate Wholesaling
+# Format: template_key|subject|body
+
+initial_offer|Offer for {address}|Dear Seller,
+
+I hope this message finds you well. My name is {agent_name} and I'm a real estate investor in the {city} area.
+
+I recently came across your property at {address} and am very interested in purchasing it. Based on my analysis, I'm prepared to offer ${offer_amount} in cash.
+
+This offer is contingent upon a quick closing and the property being in substantially the same condition as when viewed.
+
+Please let me know if you'd like to discuss this offer further.
+
+Best regards,
+{agent_name}
+{agent_phone}
+
+follow_up_1|Re: Offer for {address}|Hi {seller_name},
+
+I wanted to follow up on my previous offer for your property at {address}. I understand you may have other priorities at this time.
+
+I remain very interested in purchasing your property and am prepared to close quickly with cash. If there's anything you'd like to discuss or negotiate, please let me know.
+
+Looking forward to hearing from you.
+
+Best regards,
+{agent_name}
+
+follow_up_2|Final Follow-up: Offer for {address}|Dear Seller,
+
+This is my final follow-up regarding my offer for your property at {address}.
+
+I understand life gets busy and priorities shift. If you've already moved forward with another buyer, I completely understand. However, if your property is still available, I'd love the opportunity to speak with you.
+
+My offer remains open and I'm ready to move quickly.
+
+Best regards,
+{agent_name}

@@ -1,0 +1,55 @@
+"""
+backend/app_calendar/schemas.py
+
+Pydantic models for the Calendar Full-Month Grid View (Section 3.10).
+Polymorphic events system — events can be linked to a lead XOR an agent.
+
+CalendarDayItem: individual event within a calendar day group
+CalendarResponse: top-level response with year, month, days, total_count, day_counts
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+from pydantic import BaseModel, Field
+
+
+class CalendarDayItem(BaseModel):
+    """A single event entry within a calendar day group."""
+
+    id: str = Field(..., description="Event UUID")
+    event_time: str = Field(..., description="ISO 8601 UTC timestamp of the event")
+    status: str = Field(..., description="Event status: Pending, Completed, or Canceled")
+
+    # Polymorphic foreign keys (exactly one is non-null per row)
+    lead_id: Optional[str] = Field(None, description="Lead UUID if this is a lead event")
+    agent_id: Optional[str] = Field(None, description="Agent UUID if this is an agent event")
+
+    # Joined fields from leads table
+    address: Optional[str] = Field(None, description="Property address (from lead)")
+    kanban_stage: Optional[str] = Field(None, description="Current Kanban stage (from lead)")
+    owner_name: Optional[str] = Field(None, description="Seller/owner name (from lead)")
+    owner_phone: Optional[str] = Field(None, description="Seller/owner phone (from lead)")
+    listed_price: Optional[float] = Field(
+        None, description="Listed price in dollars (converted from cents, from lead)"
+    )
+    lead_source: Optional[str] = Field(None, description="Lead origin channel (from lead)")
+    lead_notes: Optional[str] = Field(None, description="Latest note or drip action text")
+
+    # Joined fields from agents table
+    agent_name: Optional[str] = Field(None, description="Agent full name (from agent)")
+    agent_phone: Optional[str] = Field(None, description="Agent phone (from agent)")
+
+
+class CalendarResponse(BaseModel):
+    """Top-level response for GET /api/calendar."""
+
+    year: int = Field(..., description="Calendar year", ge=1)
+    month: int = Field(..., description="Calendar month 1–12", ge=1, le=12)
+    days: dict[str, list[CalendarDayItem]] = Field(
+        ..., description="Events grouped by date string (YYYY-MM-DD)"
+    )
+    total_count: int = Field(..., description="Total number of events in the month", ge=0)
+    day_counts: dict[str, int] = Field(
+        ..., description="Per-date count map for lightweight badge rendering"
+    )

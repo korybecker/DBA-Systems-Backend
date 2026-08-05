@@ -1,0 +1,228 @@
+"""
+backend/agents/service.py
+
+Agent service for database operations.
+Handles CRUD operations for agents with soft-delete support.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Optional
+
+import asyncpg
+
+
+class AgentService:
+    """Service class for agent database operations."""
+    
+    def __init__(self, db: asyncpg.Connection):
+        self.db = db
+    
+    async def create_agent(self, data: dict) -> str:
+        agent_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        
+        try:
+            await self.db.execute("""
+                INSERT INTO agents (
+                    id, full_name, phone, email, state_licensed,
+                    license_number, connection_status, last_contacted_at,
+                    created_at, updated_at, list_id
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            """, 
+                agent_id,
+                data["full_name"],
+                data["phone"],
+                data["email"],
+                1 if data.get("state_licensed") else 0,
+                data.get("license_number"),
+                data.get("connection_status", "Cold"),
+                None,
+                now,
+                now,
+                data.get("list_id")  # $11
+            )
+            return agent_id
+        except asyncpg.IntegrityError as e:
+            if "duplicate key value violates unique constraint" in str(e) and "email" in str(e):
+                raise ValueError(f"An agent with email '{data['email']}' already exists.")
+            raise
+    
+    async def get_agent_by_id(self, agent_id: str) -> Optional[dict]:
+        row = await self.db.fetchrow(
+            "SELECT * FROM agents WHERE id = $1 AND deleted_at IS NULL",
+            agent_id
+        )
+        return dict(row) if row else None
+    
+    async def get_agent_by_email(self, email: str) -> Optional[dict]:
+        row = await self.db.fetchrow(
+            "SELECT * FROM agents WHERE email = $1 AND deleted_at IS NULL",
+            email.lower().strip()
+        )
+        return dict(row) if row else None
+
+    async def get_agents(
+        self,
+        status: Optional[str] = None,
+        list_id: Optional[str] = None,  # <-- Add list_id parameter
+        search: Optional[str] = None,
+        page: int = 1,
+        per_page: int = 50
+    ) -> tuple[list[dict], int]:
+        offset = (page - 1) * per_page
+        conditions = ["deleted_at IS NULL"]
+        params = []
+        param_idx = 1 
+
+        if status:
+            conditions.append(f"connection_status = ${param_idx}")
+            params.append(status)
+            param_idx += 1
+
+        if list_id:
+            conditions.append(f"list_id = ${param_idx}")
+            params.append(list_id)
+            param_idx += 1
+
+        if search:
+            conditions.append(f"full_name ILIKE ${param_idx}")
+            params.append(f"%{search}%")
+            param_idx += 1
+
+        where_clause = " AND ".join(conditions)
+        
+        total = await self.db.fetchval(
+            f"SELECT COUNT(*) FROM agents WHERE {where_clause}",
+            *params
+        )
+        
+        params.extend([per_page, offset])
+        rows = await self.db.fetch(
+            f"""
+            SELECT * FROM agents
+            WHERE {where_clause}
+            ORDER BY last_contacted_at DESC NULLS LAST
+            LIMIT ${param_idx} OFFSET ${param_idx + 1}
+            """,
+            *params
+        )
+        
+        return [dict(row) for row in rows], total or 0
+    
+    async def update_agent(self, agent_id: str, data: dict) -> Optional[dict]:
+        existing = await self.get_agent_by_id(agent_id)
+        if existing is None:
+            return None
+        
+        now = datetime.now(timezone.utc).isoformat()
+        
+        update_fields = []
+        params = []
+        param_idx = 1
+        
+        if "full_name" in data and data["full_name"] is not None:
+            update_fields.append(f"full_name = ${param_idx}")
+            params.append(data["full_name"])
+            param_idx += 1
+        
+        if "phone" in data and data["phone"] is not None:
+            update_fields.append(f"phone = ${param_idx}")
+            params.append(data["phone"])
+            param_idx += 1
+        
+        if "email" in data and data["email"] is not None:
+            update_fields.append(f"email = ${param_idx}")
+            params.append(data["email"])
+            param_idx += 1
+        
+        if "state_licensed" in data and data["state_licensed"] is not None:
+            update_fields.append(f"state_licensed = ${param_idx}")
+            params.append(1 if data["state_licensed"] else 0)
+            param_idx += 1
+        
+        if "license_number" in data:
+            update_fields.append(f"license_number = ${param_idx}")
+            params.append(data["license_number"])
+            param_idx += 1
+        
+        if "connection_status" in data and data["connection_status"] is not None:
+            update_fields.append(f"connection_status = ${param_idx}")
+            params.append(data["connection_status"])
+            param_idx += 1
+        
+        if "last_contacted_at" in data:
+            update_fields.append(f"last_contacted_at = ${param_idx}")
+            params.append(data["last_contacted_at"])
+            param_idx += 1
+
+        if "list_id" in data:
+            update_fields.append(f"list_id = ${param_idx}")
+            params.append(data["list_id"])
+            param_idx += 1
+            
+        if "description" in data:
+            update_fields.append(f"description = ${param_idx}")
+            params.append(data["description"])
+            param_idx += 1
+        
+        if not update_fields:
+            return existing
+        
+        update_fields.append(f"updated_at = ${param_idx}")
+        params.append(now)
+        param_idx += 1
+        
+        params.append(agent_id)
+        
+        await self.db.execute(
+            f"""
+            UPDATE agents
+            SET {', '.join(update_fields)}
+            WHERE id = ${param_idx} AND deleted_at IS NULL
+            """,
+            *params
+        )
+        
+        return await self.get_agent_by_id(agent_id)
+    
+    async def delete_agent(self, agent_id: str) -> bool:
+        now = datetime.now(timezone.utc).isoformat()
+        status = await self.db.execute(
+            "UPDATE agents SET deleted_at = $1 WHERE id = $2 AND deleted_at IS NULL",
+            now, agent_id
+        )
+        # Check if the execution returned 'UPDATE 1' or higher
+        return int(status.split()[-1]) > 0
+    
+    async def restore_agent(self, agent_id: str) -> Optional[dict]:
+        now = datetime.now(timezone.utc).isoformat()
+        status = await self.db.execute(
+            "UPDATE agents SET deleted_at = NULL, updated_at = $1 WHERE id = $2 AND deleted_at IS NOT NULL",
+            now, agent_id
+        )
+        if int(status.split()[-1]) == 0:
+            return None
+        return await self.get_agent_by_id(agent_id)
+
+    async def permanent_delete_agent(self, agent_id: str) -> bool:
+        status = await self.db.execute(
+            "DELETE FROM agents WHERE id = $1 AND deleted_at IS NOT NULL",
+            agent_id
+        )
+        return int(status.split()[-1]) > 0
+
+    async def get_trashed_agents(self) -> list[dict]:
+        rows = await self.db.fetch(
+            "SELECT * FROM agents WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC"
+        )
+        return [dict(row) for row in rows]
+
+    async def email_exists(self, email: str) -> bool:
+        row = await self.db.fetchrow(
+            "SELECT id FROM agents WHERE email = $1 AND deleted_at IS NULL",
+            email
+        )
+        return row is not None

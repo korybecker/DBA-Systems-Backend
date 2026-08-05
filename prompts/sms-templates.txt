@@ -1,0 +1,9 @@
+# SMS Templates for Real Estate Wholesaling
+# Format: template_key|body
+# NOTE: SMS body must be 160 characters or less (before URL encoding)
+
+initial_sms|Hi, I saw your property at {address} and am interested. I'm a local investor offering cash for homes. Call/text {agent_phone}
+
+follow_up_sms|Hi {seller_name}, following up on my offer for {address}. Ready to close quickly with cash. Let me know if you'd like to discuss.
+
+reminder_sms|Hi, just checking in on {address}. Still interested in purchasing if you're looking to sell. Cash buyer ready to close.

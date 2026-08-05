@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Purchase and Sale Agreement</title>
+    <style>
+        @page {
+            size: letter;
+            margin: 0.75in;
+            @bottom-right {
+                content: "Page " counter(page) " of " counter(pages);
+                font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
+                font-size: 8pt;
+                color: #718096;
+            }
+        }
+        
+        body {
+            font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
+            color: #1a202c;
+            line-height: 1.5;
+            font-size: 10pt;
+        }
+
+        /* Branding Header */
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 2px solid #2b6cb0;
+            padding-bottom: 12px;
+            margin-bottom: 20px;
+        }
+        .company-name {
+            font-size: 16pt;
+            font-weight: bold;
+            color: #1a365d;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+        .company-details {
+            font-size: 8pt;
+            color: #4a5568;
+            text-align: right;
+        }
+        .doc-title {
+            text-align: center;
+            font-size: 14pt;
+            font-weight: bold;
+            margin-bottom: 20px;
+            color: #2d3748;
+            letter-spacing: 1px;
+        }
+
+        /* Terms Table */
+        .terms-table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-bottom: 20px;
+        }
+        .terms-table th, .terms-table td {
+            border: 1px solid #e2e8f0;
+            padding: 8px 12px;
+            text-align: left;
+        }
+        .terms-table th {
+            background-color: #f7fafc;
+            font-size: 9pt;
+            text-transform: uppercase;
+            color: #4a5568;
+            width: 35%;
+        }
+
+        /* Legal Sections */
+        .section-title {
+            font-weight: bold;
+            font-size: 10pt;
+            color: #2b6cb0;
+            margin-top: 15px;
+            margin-bottom: 5px;
+            text-transform: uppercase;
+        }
+        p, li {
+            margin-bottom: 8px;
+            text-align: justify;
+        }
+        ol {
+            padding-left: 20px;
+            margin-top: 5px;
+        }
+
+        /* Signature Block */
+        .signature-container {
+            margin-top: 30px;
+            page-break-inside: avoid;
+        }
+        .sig-grid {
+            display: table;
+            width: 100%;
+            margin-top: 15px;
+        }
+        .sig-col {
+            display: table-cell;
+            width: 48%;
+            padding: 10px;
+            vertical-align: top;
+            background-color: #f8fafc;
+            border: 1px solid #cbd5e1;
+            border-radius: 4px;
+        }
+        .sig-col-space {
+            display: table-cell;
+            width: 4%;
+        }
+        .sig-line {
+            border-bottom: 1px solid #a0aec0;
+            margin-top: 40px;
+            margin-bottom: 5px;
+        }
+        
+        .page-break {
+            page-break-before: always;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- Header Block -->
+    <div class="header">
+        <div>
+            <div class="company-name">{{ buyer_company_name }}</div>
+            <div style="font-size: 8pt; color: #718096;">Real Estate Acquisitions</div>
+        </div>
+        <div class="company-details">
+            {{ buyer_address }}<br>
+            Phone: {{ buyer_phone }} | Email: {{ buyer_email }}
+        </div>
+    </div>
+
+    <div class="doc-title">AGREEMENT TO PURCHASE AND SELL REAL ESTATE</div>
+
+    <p>This Agreement to Purchase and Sell Real Estate ("Agreement") is entered into on <b>{{ offer_date }}</b>, by and between <b>{{ seller_name }}</b> ("Seller") and <b>{{ buyer_company_name }} and/or assigns</b> ("Buyer").</p>
+
+    <!-- Essential Terms Summary Table -->
+    <table class="terms-table">
+        <tr>
+            <th>Property Address</th>
+            <td><b>{{ property_address }}</b></td>
+        </tr>
+        <tr>
+            <th>County / APN</th>
+            <td>{{ county_name }} County | APN: {{ parcel_id or 'N/A' }}</td>
+        </tr>
+        <tr>
+            <th>Purchase Price</th>
+            <td><b>{{ purchase_price | currency }}</b> (USD)</td>
+        </tr>
+        <tr>
+            <th>Earnest Money Deposit</th>
+            <td>{{ earnest_money | currency }} (To be deposited upon opening escrow)</td>
+        </tr>
+        <tr>
+            <th>Inspection Period</th>
+            <td><b>{{ due_diligence_days }} Business Days</b> from Effective Date</td>
+        </tr>
+        <tr>
+            <th>Target Closing Date</th>
+            <td><b>{{ closing_date }}</b></td>
+        </tr>
+    </table>
+
+    <div class="section-title">Terms & Conditions</div>
+    <ol>
+        <li><b>PURCHASE AND SALE:</b> Seller agrees to sell, and Buyer agrees to buy the property described above, together with all fixtures, improvements, and appurtenances attached thereto.</li>
+
+        <li><b>CASH OFFER & NO FINANCING CONTINGENCY:</b> This is an all-cash transaction. Buyer’s obligation to close is not contingent upon obtaining third-party mortgage financing.</li>
+
+        <li><b>INSPECTION & ACCESS:</b> Buyer’s obligations are contingent upon Buyer’s satisfaction with the condition of the Property. During the Inspection Period, Seller shall provide Buyer, its agents, contractors, and assigns unrestricted access to the Property for inspection and evaluation purposes. If Buyer determines, in its sole discretion, that the Property is unsatisfactory, Buyer may terminate this Agreement by written notice prior to the expiration of the Inspection Period and receive an immediate refund of the Earnest Money Deposit.</li>
+
+        <!-- Dynamic Clause 1: Attorney State vs Title State -->
+        {% if is_attorney_state %}
+        <li><b>ESCROW & CLOSING ATTORNEY:</b> Closing and escrow services shall be conducted by a licensed Real Estate Attorney designated by Buyer. Closing costs customarily paid by the buyer shall be borne by Buyer. Seller shall pay for title transfer taxes, deed preparation, and clearing any liens or encumbrances on title.</li>
+        {% else %}
+        <li><b>ESCROW & TITLE COMPANY:</b> Closing shall occur at a reputable Title/Escrow Company selected by Buyer. Title insurance and escrow fees shall be allocated according to local county custom, provided Buyer pays all customary buyer closing costs. Seller agrees to convey marketable title free and clear of all liens.</li>
+        {% endif %}
+
+        <!-- Dynamic Clause 2: Occupancy Status -->
+        {% if is_tenant_occupied %}
+        <li><b>TENANT OCCUPANCY & LEASES:</b> Property is purchased subject to existing tenant leases. Seller agrees to transfer all security deposits, current written lease agreements, and tenant payment ledgers to Buyer at Closing. Rents for the month of closing shall be prorated.</li>
+        {% else %}
+        <li><b>VACANT POSSESSION:</b> Seller agrees to deliver the Property completely vacant, clean, and free of all personal possessions, trash, and debris on or before the Closing Date.</li>
+        {% endif %}
+
+        <!-- Dynamic Clause 3: HOA Covenants (if applicable) -->
+        {% if has_hoa %}
+        <li><b>HOA / CONDOMINIUM COVENANTS:</b> Seller shall provide Buyer with all Homeowners Association (HOA) rules, bylaws, and financial statements within 5 days of Effective Date. Seller agrees to clear all unpaid HOA dues or violation fines prior to Closing.</li>
+        {% endif %}
+
+        <!-- Dynamic Clause 4: State Wholesaling Disclosures -->
+        {% if state_code == 'TX' %}
+        <li><b>TEXAS EQUITABLE INTEREST DISCLOSURE:</b> Buyer holds equitable interest in the Property under this Agreement and expressly reserves the right to market and assign such equitable interest to a third-party assignee.</li>
+        {% elif state_code in ['OK', 'IL'] %}
+        <li><b>EQUITY MARKETING DISCLOSURE:</b> Seller acknowledges that Buyer is acquiring equitable title under this contract and may market its contractual right to purchase the Property prior to Closing.</li>
+        {% endif %}
+
+        <li><b>PRORATIONS:</b> Property taxes, utility accounts, and HOA fees (if applicable) shall be prorated as of the date of Closing.</li>
+
+        <li><b>AS-IS CONDITION:</b> Seller conveys the Property in its current "AS-IS, WHERE-IS" condition, with all faults. Seller represents that Seller has full legal authority to enter into this Agreement and convey unencumbered title.</li>
+
+        <li><b>ASSIGNABILITY:</b> Buyer retains the absolute right to assign its legal rights and obligations under this Agreement to any entity or individual without requiring prior written consent from Seller.</li>
+
+        <li><b>OFFER EXPIRATION:</b> This offer shall automatically expire if not signed and executed by Seller on or before <b>{{ offer_expiration_date }}</b> at 5:00 PM {{ offer_expiration_tz }}.</li>
+    </ol>
+
+    <!-- Signature Block with Escaped Documenso Tags -->
+    <div class="signature-container">
+        <div class="section-title">Execution of Agreement</div>
+        <p style="font-size: 8pt; color: #4a5568;">By signing below, the parties agree to the binding terms set forth in this Agreement.</p>
+
+        <div class="sig-grid">
+            <!-- Buyer Signature Box -->
+            <div class="sig-col">
+                <b style="color: #1a365d;">BUYER: {{ buyer_company_name }}</b>
+                <div class="sig-line">
+                    {% raw %}{{signature, r1}}{% endraw %}
+                </div>
+                <div style="font-size: 8pt;">
+                    Name: {{ buyer_representative_name }}<br>
+                    Date: {% raw %}{{date, r1}}{% endraw %}
+                </div>
+            </div>
+
+            <div class="sig-col-space"></div>
+
+            <!-- Seller Signature Box (Documenso Tag) -->
+            <div class="sig-col">
+                <b style="color: #1a365d;">SELLER: {{ seller_name }}</b>
+                <div class="sig-line">
+                    {% raw %}{{signature, r2}}{% endraw %}
+                </div>
+                <div style="font-size: 8pt;">
+                    Name: {{ seller_name }}<br>
+                    Date: {% raw %}{{date, r2}}{% endraw %}
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Dynamic Addendum: Lead-Based Paint (Year Built < 1978) -->
+    {% if year_built and year_built < 1978 %}
+    <div class="page-break"></div>
+    <div class="header">
+        <div class="company-name">{{ buyer_company_name }}</div>
+        <div class="company-details">Lead-Based Paint Disclosure Addendum</div>
+    </div>
+
+    <div class="doc-title" style="font-size: 12pt;">DISCLOSURE OF INFORMATION ON LEAD-BASED PAINT AND/OR LEAD-BASED PAINT HAZARDS</div>
+
+    <p style="font-size: 8pt; text-align: justify;">
+        <b>Lead Warning Statement:</b> Every purchaser of any interest in residential real property on which a residential dwelling was built prior to 1978 is notified that such property may present exposure to lead from lead-based paint that may place young children at risk of developing lead poisoning.
+    </p>
+
+    <p style="font-size: 8pt;"><b>Seller's Disclosure:</b> Seller has no knowledge of lead-based paint and/or lead-based paint hazards in the housing and has no reports or records pertaining to lead-based paint in the housing.</p>
+    {% endif %}
+
+</body>
+</html>

@@ -1,0 +1,130 @@
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+import asyncpg
+
+from pathlib import Path
+
+from auth.router import router as auth_router, bearer_scheme
+from auth.service import SECRET_KEY, ALGORITHM
+from db.connection import init_database, get_db_context, DATABASE_URL
+from db.seed import seed_operators_if_empty
+from leads.router import router as leads_router
+from underwriting.router import router as underwriting_router, detail_router as underwriting_detail_router
+from loi.router import router as loi_router
+from agents.router import router as agents_router
+from dashboard.router import router as dashboard_router
+from communications.router import router as communications_router
+from prospects.router import router as prospects_router
+from app_calendar.router import router as calendar_router
+from markets.router import router as markets_router
+from events.router import router as events_router
+
+
+# Global database pool for the app
+_app_db: asyncpg.Pool = None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global _app_db
+    
+    await init_database()
+    
+    async with get_db_context() as db:
+        await seed_operators_if_empty(db)
+    
+    # Create a persistent connection pool for the app
+    _app_db = await asyncpg.create_pool(dsn=DATABASE_URL)
+    
+    app.state.db = _app_db
+    
+    outputs_dir = Path(__file__).parent.parent / "outputs"
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    app.state.outputs_dir = str(outputs_dir)
+    
+    yield
+    
+    if _app_db:
+        await _app_db.close()
+
+
+app = FastAPI(
+    title="Acquisition & Offer Engine",
+    description="Stage 1: Real Estate Wholesaling CRM and Automation Tool",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+@app.middleware("http")
+async def add_pna_headers(request: Request, call_next):
+    # Intercept the request and execute it
+    response = await call_next(request)
+    
+    # Inject the required Private Network Access header into the response
+    response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
+
+# 2. Standard CORS Middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://localhost:3000",
+        "https://www.zillow.com",
+        "https://zillow.com",
+    ],
+    allow_origin_regex=r"https://.*\.zillow\.com",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+from fastapi.exceptions import RequestValidationError
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    errors = []
+    for error in exc.errors():
+        errors.append({
+            "field": ".".join(str(loc) for loc in error["loc"]),
+            "message": error["msg"]
+        })
+    
+    return JSONResponse(
+        status_code=422,
+        content={
+            "type": "https://dba-system.example.com/errors/validation",
+            "title": "Input Validation Failed",
+            "status": 422,
+            "detail": "Request body contains invalid fields.",
+            "instance": str(request.url.path),
+            "errors": errors
+        }
+    )
+
+app.include_router(auth_router)
+app.include_router(leads_router)
+app.include_router(underwriting_router)
+app.include_router(underwriting_detail_router)
+app.include_router(loi_router)
+app.include_router(agents_router)
+app.include_router(dashboard_router)
+app.include_router(communications_router)
+app.include_router(prospects_router)
+app.include_router(calendar_router)
+app.include_router(markets_router)
+app.include_router(events_router)
+
+@app.get("/")
+async def root():
+    return {"status": "ok", "service": "Acquisition & Offer Engine"}
+
+def get_secret_key() -> str:
+    return SECRET_KEY
+
+def get_algorithm() -> str:
+    return ALGORITHM
