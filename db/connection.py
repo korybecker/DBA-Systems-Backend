@@ -15,7 +15,7 @@ async def get_db() -> AsyncGenerator[asyncpg.Connection, None]:
     """
     FastAPI dependency that provides an asyncpg database connection.
     """
-    conn = await asyncpg.connect(DATABASE_URL)
+    conn = await asyncpg.connect(DATABASE_URL, statement_cache_size=0)
     try:
         yield conn
     finally:
@@ -26,7 +26,7 @@ async def get_db_context() -> AsyncGenerator[asyncpg.Connection, None]:
     """
     Context manager for database connections outside of FastAPI routes.
     """
-    conn = await asyncpg.connect(DATABASE_URL)
+    conn = await asyncpg.connect(DATABASE_URL, statement_cache_size=0)
     try:
         yield conn
     finally:
