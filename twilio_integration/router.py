@@ -22,10 +22,10 @@ async def get_voice_token(current_user: dict = Depends(get_current_user)):
     try:
         # Fallback to username/sub if 'id' key is not in current_user dict
         identity = str(
-            current_user.get("id") or 
-            current_user.get("username") or 
             current_user.get("sub") or 
-            "default_agent"
+            current_user.get("username") or 
+            current_user.get("id") or 
+            "admin"
         )
         
         token = twilio_svc.generate_voice_token(identity=identity)
