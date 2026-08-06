@@ -23,13 +23,13 @@ class TwilioService:
         
         self.client = Client(self.account_sid, self.auth_token)
 
-    def generate_voice_token(self, agent_id: str) -> str:
+    def generate_voice_token(self, identity: str) -> str:
         """Generates a token for the Preact frontend JS SDK to make/receive browser calls."""
         token = AccessToken(
             self.account_sid, 
             self.api_key, 
             self.api_secret, 
-            identity=agent_id
+            identity=identity
         )
         
         voice_grant = VoiceGrant(
