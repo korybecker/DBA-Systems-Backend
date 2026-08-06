@@ -22,6 +22,7 @@ from prospects.router import router as prospects_router
 from app_calendar.router import router as calendar_router
 from markets.router import router as markets_router
 from events.router import router as events_router
+from twilio.router import router as twilio_router
 
 
 # Global database pool for the app
@@ -122,6 +123,7 @@ app.include_router(prospects_router)
 app.include_router(calendar_router)
 app.include_router(markets_router)
 app.include_router(events_router)
+app.include_router(twilio_router)
 
 @app.get("/")
 async def root():
