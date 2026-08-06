@@ -22,7 +22,7 @@ from prospects.router import router as prospects_router
 from app_calendar.router import router as calendar_router
 from markets.router import router as markets_router
 from events.router import router as events_router
-from twilio.router import router as twilio_router
+from twilio_integration.router import router as twilio_router
 
 
 # Global database pool for the app

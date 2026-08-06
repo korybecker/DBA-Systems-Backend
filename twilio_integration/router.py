@@ -3,8 +3,8 @@
 import os
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel
-from service import TwilioService
-from tasks import process_sms_batch
+from .service import TwilioService
+from .tasks import process_sms_batch
 from leads.router import get_current_user
 from db.connection import get_db
 import asyncpg

@@ -2,9 +2,8 @@
 
 from celery import Celery
 import os
-from spintax import resolve_spintax
-from service import TwilioService
-import asyncio
+from .spintax import resolve_spintax
+from .service import TwilioService
 
 # Setup Celery to use Redis (you will add a Redis instance in Render)
 celery_app = Celery(
