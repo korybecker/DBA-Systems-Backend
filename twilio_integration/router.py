@@ -1,7 +1,7 @@
 # backend/twilio/router.py
 
 import os
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 from .service import TwilioService
 from .tasks import process_sms_batch
@@ -19,9 +19,23 @@ class SMSBatchRequest(BaseModel):
 @router.get("/token")
 async def get_voice_token(current_user: dict = Depends(get_current_user)):
     """Provides the WebRTC token for the Preact frontend."""
-    # Assuming current_user has an 'id'
-    token = twilio_svc.generate_voice_token(identity=current_user["id"])
-    return {"token": token}
+    try:
+        # Fallback to username/sub if 'id' key is not in current_user dict
+        identity = str(
+            current_user.get("id") or 
+            current_user.get("username") or 
+            current_user.get("sub") or 
+            "default_agent"
+        )
+        
+        token = twilio_svc.generate_voice_token(identity=identity)
+        return {"token": token}
+    except Exception as e:
+        print(f"Twilio Token Generation Error: {str(e)}")
+        raise HTTPException(
+            status_code=500, 
+            detail=f"Failed to generate Twilio token: {str(e)}"
+        )
 
 @router.post("/sms/batch")
 async def queue_sms_batch(req: SMSBatchRequest, current_user: dict = Depends(get_current_user)):
