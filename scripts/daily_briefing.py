@@ -1,54 +1,59 @@
 """
 backend/scripts/daily_briefing.py
 
-Standalone daily briefing email script (Phase 11d, FR-035).
-
-Queries the leads table for records where next_follow_up_at matches
-today's UTC date, builds an HTML summary email, and sends it via
-the configured local SMTP relay using smtplib.
+Daily briefing email script for Driven By Assets CRM.
+Queries the polymorphic events table for today's scheduled follow-ups
+(linked to leads or agents) and dispatches an HTML summary via Google Workspace SMTP.
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
-import sqlite3
 import smtplib
-from datetime import date, timezone
+from datetime import date
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Optional
 
+import asyncpg
+from dotenv import load_dotenv
 
-def get_todays_leads(db_path: str) -> list[dict]:
+
+async def get_todays_events(database_url: str) -> list[dict]:
     """
-    Query the leads table for records where next_follow_up_at matches
-    today's UTC date (YYYY-MM-DD) and deleted_at IS NULL.
-
-    Args:
-        db_path: Path to the SQLite database file.
-
-    Returns:
-        List of lead dicts scheduled for today.
+    Query the events table for records where event_time matches today's date (YYYY-MM-DD)
+    and deleted_at IS NULL. Joins leads and agents to pull full context.
     """
-    today_str = date.today().isoformat()  # YYYY-MM-DD
+    today_str = date.today().isoformat()  # e.g. "2026-08-06"
 
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
+    query = """
+        SELECT 
+            e.id,
+            e.event_time,
+            e.outcome_notes AS notes,
+            e.status,
+            e.lead_id,
+            e.agent_id,
+            l.address AS lead_address,
+            l.owner_name AS lead_owner,
+            l.owner_phone AS lead_phone,
+            a.full_name AS agent_name,
+            a.phone AS agent_phone
+        FROM events e
+        LEFT JOIN leads l ON e.lead_id = l.id
+        LEFT JOIN agents a ON e.agent_id = a.id
+        WHERE e.event_time LIKE $1
+          AND e.deleted_at IS NULL
+        ORDER BY e.event_time ASC;
+    """
+
+    conn = await asyncpg.connect(database_url, statement_cache_size=0)
     try:
-        cursor = conn.execute(
-            """
-            SELECT *
-            FROM leads
-            WHERE next_follow_up_at LIKE ?
-              AND deleted_at IS NULL
-            ORDER BY next_follow_up_at ASC
-            """,
-            (f"{today_str}%",),
-        )
-        rows = cursor.fetchall()
+        rows = await conn.fetch(query, f"{today_str}%")
         return [dict(row) for row in rows]
     finally:
-        conn.close()
+        await conn.close()
 
 
 def send_email(
@@ -60,108 +65,102 @@ def send_email(
     username: Optional[str] = None,
     password: Optional[str] = None,
 ) -> None:
-    """
-    Send an HTML email via smtplib.SMTP.
-
-    Constructs a MIMEMultipart message with an HTML payload, connects to
-    the SMTP relay, optionally performs STARTTLS and login, then calls
-    sendmail.
-
-    Args:
-        smtp_host: SMTP server hostname.
-        smtp_port: SMTP server port.
-        sender: From address.
-        recipients: List of recipient email addresses.
-        html_body: HTML body of the email.
-        username: Optional SMTP auth username.
-        password: Optional SMTP auth password.
-    """
+    """Send an HTML email via Google Workspace SMTP."""
     msg = MIMEMultipart("alternative")
-    msg["Subject"] = "Daily Briefing: Today's Follow-ups"
-    msg["From"] = sender
+    msg["Subject"] = f"Daily Briefing: Schedule for {date.today().strftime('%b %d, %Y')}"
+    msg["From"] = f"Driven By Assets CRM <{sender}>"
     msg["To"] = ", ".join(recipients)
 
     part = MIMEText(html_body, "html")
     msg.attach(part)
 
     with smtplib.SMTP(smtp_host, smtp_port) as server:
+        server.starttls()
         if username and password:
-            server.starttls()
             server.login(username, password)
         server.sendmail(sender, recipients, msg.as_string())
 
 
-def main() -> None:
-    """
-    Entry point for the daily briefing script.
+async def main() -> None:
+    load_dotenv()
 
-    Reads config from environment variables:
-        DB_PATH            — Path to the SQLite database
-        SMTP_HOST          — SMTP server hostname
-        SMTP_PORT          — SMTP server port
-        SMTP_USERNAME      — Optional SMTP auth username
-        SMTP_PASSWORD      — Optional SMTP auth password
-        SENDER_EMAIL       — From email address
-        RECIPIENT_EMAILS   — Comma-separated recipient list
-
-    Logic:
-        1. Query leads with follow-ups scheduled for today.
-        2. If none found, exit gracefully without sending.
-        3. Build an HTML table with lead details.
-        4. Send via SMTP relay.
-    """
-    db_path = os.environ["DB_PATH"]
-    smtp_host = os.environ["SMTP_HOST"]
-    smtp_port = int(os.environ["SMTP_PORT"])
-    smtp_username = os.environ.get("SMTP_USERNAME")
-    smtp_password = os.environ.get("SMTP_PASSWORD")
-    sender_email = os.environ["SENDER_EMAIL"]
+    database_url = os.environ["DATABASE_URL"]
+    
+    smtp_host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+    smtp_port = int(os.environ.get("SMTP_PORT", 587))
+    smtp_username = os.environ["SMTP_USERNAME"]  # acquisitions@drivenbyassets.com
+    smtp_password = os.environ["SMTP_PASSWORD"]  # 16-char App Password
+    sender_email = os.environ.get("SENDER_EMAIL", smtp_username)
     recipient_emails_raw = os.environ["RECIPIENT_EMAILS"]
 
-    leads = get_todays_leads(db_path)
+    events = await get_todays_events(database_url)
 
-    # Graceful exit if no leads match today
-    if not leads:
-        return
+    if events:
+        rows_html = ""
+        for event in events:
+            event_time_raw = str(event.get("event_time", ""))
+            
+            # Format time
+            time_str = "N/A"
+            if "T" in event_time_raw:
+                time_str = event_time_raw.split("T")[1][:5]
+            elif " " in event_time_raw:
+                time_str = event_time_raw.split(" ")[1][:5]
 
-    # Build HTML body
-    rows_html = ""
-    for lead in leads:
-        address = lead.get("address", "N/A")
-        next_at = lead.get("next_follow_up_at", "")
-        phone = lead.get("owner_phone", "N/A")
+            # Determine event target (Lead vs Agent)
+            if event.get("lead_id"):
+                event_type = "Lead Follow-up"
+                contact_name = event.get("lead_owner") or "N/A"
+                contact_phone = event.get("lead_phone") or "N/A"
+                detail = event.get("lead_address") or "N/A"
+            else:
+                event_type = "Agent Meeting"
+                contact_name = event.get("agent_name") or "N/A"
+                contact_phone = event.get("agent_phone") or "N/A"
+                detail = "Agent Contact"
 
-        # Extract time from ISO 8601 string (format: YYYY-MM-DDTHH:MM:SSZ)
-        time_str = "N/A"
-        if next_at and "T" in next_at:
-            time_part = next_at.split("T")[1]  # e.g. "09:00:00Z"
-            time_str = time_part[:5]  # "09:00"
+            notes = event.get("notes") or "No notes provided"
 
-        rows_html += (
-            f"<tr>"
-            f"<td>{address}</td>"
-            f"<td>{time_str}</td>"
-            f"<td>{phone}</td>"
-            f"</tr>\n"
-        )
+            rows_html += (
+                f"<tr>"
+                f"<td style='padding:8px;'><strong>{event_type}</strong></td>"
+                f"<td style='padding:8px;'>{time_str} UTC</td>"
+                f"<td style='padding:8px;'>{contact_name}<br><small>{contact_phone}</small></td>"
+                f"<td style='padding:8px;'>{detail}</td>"
+                f"<td style='padding:8px;'>{notes}</td>"
+                f"</tr>\n"
+            )
+
+        content_html = f"""
+        <table border="1" cellpadding="8" cellspacing="0" style="border-collapse:collapse; border: 1px solid #ddd; width: 100%;">
+        <thead>
+        <tr style="background-color: #f4f4f4;">
+        <th>Type</th><th>Time</th><th>Contact</th><th>Property / Target</th><th>Notes</th>
+        </tr>
+        </thead>
+        <tbody>
+        {rows_html}
+        </tbody>
+        </table>
+        """
+    else:
+        content_html = """
+        <div style="padding: 20px; background-color: #f9f9f9; border: 1px solid #e0e0e0; border-radius: 6px; text-align: center; color: #555;">
+            <p style="margin: 0; font-size: 16px; font-weight: bold;">🎉 All caught up!</p>
+            <p style="margin: 6px 0 0 0; font-size: 14px;">You have no follow-ups or meetings scheduled in the events table for today.</p>
+        </div>
+        """
 
     html_body = f"""\
 <html>
 <head><meta charset="utf-8"></head>
-<body>
-<h2>Daily Briefing: Today's Follow-ups</h2>
-<table border="1" cellpadding="6" cellspacing="0" style="border-collapse:collapse;">
-<thead>
-<tr><th>Address</th><th>Scheduled Time</th><th>Phone</th></tr>
-</thead>
-<tbody>
-{rows_html}
-</tbody>
-</table>
+<body style="font-family: Arial, sans-serif; color: #333; line-height: 1.5;">
+<h2>Driven By Assets — Daily Briefing</h2>
+<p>Here is your schedule for today ({date.today().strftime('%A, %B %d, %Y')}):</p>
+{content_html}
 </body>
 </html>"""
 
-    # Build recipient list (comma-separated)
     recipients = [r.strip() for r in recipient_emails_raw.split(",") if r.strip()]
 
     send_email(
@@ -173,7 +172,8 @@ def main() -> None:
         username=smtp_username,
         password=smtp_password,
     )
+    print(f"Daily briefing email sent successfully to {len(recipients)} recipient(s).")
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

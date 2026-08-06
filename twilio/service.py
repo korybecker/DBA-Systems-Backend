@@ -1,0 +1,49 @@
+# backend/twilio/service.py
+
+import os
+from twilio.rest import Client
+from twilio.jwt.access_token import AccessToken
+from twilio.jwt.access_token.grants import VoiceGrant
+
+class TwilioService:
+    def __init__(self):
+        # Base credentials
+        self.account_sid = os.getenv("TWILIO_ACCOUNT_SID")
+        self.auth_token = os.getenv("TWILIO_AUTH_TOKEN")
+        
+        # API Keys for generating WebRTC Voice tokens securely
+        self.api_key = os.getenv("TWILIO_API_KEY")
+        self.api_secret = os.getenv("TWILIO_API_SECRET")
+        
+        # TwiML App (handles webhook routing for browser calls)
+        self.twiml_app_sid = os.getenv("TWILIO_TWIML_APP_SID")
+        
+        # Messaging Service (Rule 3: Number Pool for A2P 10DLC)
+        self.messaging_service_sid = os.getenv("TWILIO_MESSAGING_SERVICE_SID")
+        
+        self.client = Client(self.account_sid, self.auth_token)
+
+    def generate_voice_token(self, agent_id: str) -> str:
+        """Generates a token for the Preact frontend JS SDK to make/receive browser calls."""
+        token = AccessToken(
+            self.account_sid, 
+            self.api_key, 
+            self.api_secret, 
+            identity=agent_id
+        )
+        
+        voice_grant = VoiceGrant(
+            outgoing_application_sid=self.twiml_app_sid,
+            incoming_allow=True
+        )
+        token.add_grant(voice_grant)
+        return token.to_jwt()
+
+    def send_sms_sync(self, to_number: str, body: str) -> str:
+        """Fires a single SMS through the Messaging Service pool."""
+        message = self.client.messages.create(
+            messaging_service_sid=self.messaging_service_sid,
+            to=to_number,
+            body=body
+        )
+        return message.sid
