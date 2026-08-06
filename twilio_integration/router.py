@@ -74,10 +74,19 @@ async def outbound_voice_webhook(request: Request):
     Returns TwiML XML telling Twilio to bridge the call to the target phone number.
     """
     form_data = await request.form()
-    to_number = form_data.get("To") or form_data.get("phoneNumber") or form_data.get("phone")
-    caller_id = os.getenv("TWILIO_CALLER_ID")  # Your Twilio phone number
+    print("📞 Twilio Outbound Webhook Received Payload:", dict(form_data))
 
-    # Return TwiML XML to bridge the browser call to the seller/agent's phone
+    # Check phoneNumber and phone FIRST because Twilio sets 'To' to the TwiML App SID (APxxx)
+    to_number = form_data.get("phoneNumber") or form_data.get("phone")
+    
+    # Fallback if 'To' is passed and isn't an Application SID (AP...)
+    if not to_number and form_data.get("To") and not form_data.get("To").startswith("AP"):
+        to_number = form_data.get("To")
+
+    caller_id = os.getenv("TWILIO_CALLER_ID")
+
+    print(f"🔗 Bridging WebRTC call from {caller_id} to destination {to_number}")
+
     xml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Dial callerId="{caller_id}">
