@@ -38,7 +38,10 @@ async def lifespan(app: FastAPI):
         await seed_operators_if_empty(db)
     
     # Create a persistent connection pool for the app
-    _app_db = await asyncpg.create_pool(dsn=DATABASE_URL)
+    _app_db = await asyncpg.create_pool(
+        dsn=DATABASE_URL,
+        statement_cache_size=0  # <--- FIX: Prevents InvalidSQLStatementNameError with PgBouncer
+    )
     
     app.state.db = _app_db
     
@@ -74,6 +77,7 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:5173",
         "http://localhost:3000",
+        "https://app.drivenbyassets.com",
         "https://www.zillow.com",
         "https://zillow.com",
     ],
