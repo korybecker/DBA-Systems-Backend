@@ -1,4 +1,8 @@
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+# backend/documenso/router.py
+
+from datetime import datetime, timezone
+import uuid
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 import asyncpg
 from typing import Optional
@@ -30,6 +34,7 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
     entity_id = req.prospect_or_lead_id
     contract_type = "agent" if req.dialer_source == "agents" else "dts"
     lead_id = entity_id
+    now_iso = datetime.now(timezone.utc).isoformat()  # Fixed: defined before use
 
     # 1. AGENTS DIALER FLOW
     if req.dialer_source == "agents":
@@ -37,20 +42,21 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
         if not agent:
             raise HTTPException(status_code=404, detail="Agent record not found")
         
-        # Fixed: Changed `owner_email` to `email`
         existing_lead = await db.fetchrow(
-            "SELECT * FROM leads WHERE email = $1 OR owner_name = $2", 
+            "SELECT * FROM leads WHERE owner_email = $1 OR owner_name = $2", 
             req.recipient_email, agent['full_name']
         )
         if existing_lead:
             lead_id = str(existing_lead['id'])
             lead_data = dict(existing_lead)
         else:
+            new_lead_id = str(uuid.uuid4())
             inserted_lead = await db.fetchrow("""
-                INSERT INTO leads (owner_name, owner_phone, email, address, status)
-                VALUES ($1, $2, $3, $4, 'Offer Generated')
+                INSERT INTO leads (id, owner_name, owner_phone, owner_email, address, kanban_stage, agent_id, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, $5, 'Offer Generated', $6, $7, $7)
                 RETURNING id
-            """, agent['full_name'], agent['phone'], req.recipient_email, agent.get('office_address') or 'On-Market Listing')
+            """, new_lead_id, agent['full_name'], agent['phone'], req.recipient_email, agent.get('office_address') or 'On-Market Listing', entity_id, now_iso)
+            
             lead_id = str(inserted_lead['id'])
             lead_data = dict(agent)
             lead_data['address'] = agent.get('office_address') or 'On-Market Listing'
@@ -60,11 +66,12 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
     else:
         prospect = await db.fetchrow("SELECT * FROM prospects WHERE id = $1", entity_id)
         if prospect:
+            new_lead_id = str(uuid.uuid4())
             inserted_lead = await db.fetchrow("""
-                INSERT INTO leads (owner_name, owner_phone, owner_email, address, status)
-                VALUES ($1, $2, $3, $4, 'Offer Generated')
+                INSERT INTO leads (id, owner_name, owner_phone, owner_email, address, kanban_stage, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, $5, 'Offer Generated', $6, $6)
                 RETURNING id
-            """, prospect['owner_name'], prospect['phone'], req.recipient_email, prospect['address'])
+            """, new_lead_id, prospect['owner_name'], prospect['phone'], req.recipient_email, prospect['address'], now_iso)
             
             lead_id = str(inserted_lead['id'])
             await db.execute("DELETE FROM prospects WHERE id = $1", entity_id)
@@ -88,11 +95,12 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
         contract_type=contract_type
     )
 
+    # Fixed: kanban_stage instead of status
     await db.execute("""
         UPDATE leads 
-        SET loi_pdf_path = $1, status = 'Offer Generated', updated_at = NOW()
-        WHERE id = $2
-    """, contract_path, lead_id)
+        SET loi_pdf_path = $1, kanban_stage = 'Offer Generated', updated_at = $2
+        WHERE id = $3
+    """, contract_path, now_iso, lead_id)
 
     return {
         "status": "success",
@@ -114,10 +122,32 @@ async def send_offer(req: SendOfferRequest, db: asyncpg.Connection = Depends(get
         lead_id=req.lead_id
     )
 
+    now_iso = datetime.now(timezone.utc).isoformat()
     await db.execute("""
         UPDATE leads 
-        SET status = 'Offer Submitted', documenso_document_id = $1, updated_at = NOW()
-        WHERE id = $2
-    """, result['document_id'], req.lead_id)
+        SET kanban_stage = 'Offer Submitted', 
+            documenso_document_id = $1, 
+            offer_submitted_at = $2,
+            updated_at = $2
+        WHERE id = $3
+    """, result['document_id'], now_iso, req.lead_id)
 
     return {"status": "success", "lead_status": "Offer Submitted", "documenso_id": result['document_id']}
+
+@router.post("/webhook")
+async def documenso_webhook(request: Request, db: asyncpg.Connection = Depends(get_db)):
+    payload = await request.json()
+    event_type = payload.get("event")
+    doc_id = payload.get("data", {}).get("id") or payload.get("documentId")
+
+    if event_type in ["DOCUMENT_SIGNED", "DOCUMENT_COMPLETED"] and doc_id:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        await db.execute("""
+            UPDATE leads 
+            SET kanban_stage = 'Under Contract', 
+                contract_signed_at = $1,
+                updated_at = $1
+            WHERE documenso_document_id = $2
+        """, now_iso, doc_id)
+
+    return Response(status_code=200)
