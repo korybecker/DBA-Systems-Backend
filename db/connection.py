@@ -59,18 +59,22 @@ async def init_database() -> None:
             )
         """)
 
-        # Seed the campaign lists (Swapped to ON CONFLICT DO NOTHING and NOW())
-        await conn.execute("""
-            INSERT INTO campaign_lists (id, name, created_at)
-            VALUES ('00000000-0000-0000-0000-000000000001', 'System: No Answer', NOW())
-            ON CONFLICT (id) DO NOTHING
-        """)
-
-        await conn.execute("""
-            INSERT INTO campaign_lists (id, name, created_at)
-            VALUES ('00000000-0000-0000-0000-000000000002', 'No Answer (Text)', NOW())
-            ON CONFLICT (id) DO NOTHING
-        """)
+        # Seed system campaign lists using readable slug IDs
+        system_lists = [
+            ('prospect-no-answer-list', 'System: No Answer'),
+            ('prospect-no-answer-text-list', 'No Answer (Text)'),
+            ('prospect-callbacks-list', 'System: Callbacks'),
+            ('agent-no-answer-list', 'Agent: No Answer'),
+            ('agent-callbacks-list', 'Agent: Callbacks'),
+            ('agent-nurture-list', 'Agent: Nurture'),
+            ('agent-active-deals-list', 'Agent: Active Deals'),
+        ]
+        for list_id, list_name in system_lists:
+            await conn.execute("""
+                INSERT INTO campaign_lists (id, name, created_at)
+                VALUES ($1, $2, NOW())
+                ON CONFLICT (id) DO NOTHING
+            """, list_id, list_name)
 
         # Create agents table
         await conn.execute("""
