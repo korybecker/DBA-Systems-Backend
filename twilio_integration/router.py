@@ -136,3 +136,87 @@ async def outbound_voice_webhook(request: Request, db: asyncpg.Connection = Depe
 </Response>"""
 
     return Response(content=xml_response, media_type="application/xml")
+
+import uuid
+
+@router.post("/webhooks/voice/inbound")
+async def inbound_voice_webhook(request: Request, db: asyncpg.Connection = Depends(get_db)):
+    """
+    Twilio posts here when someone calls any of your Twilio numbers.
+    Locks Sticky Caller ID and attempts to bridge to browser WebRTC for 15 seconds.
+    """
+    form_data = await request.form()
+    print("📥 Inbound Voice Call Received:", dict(form_data))
+
+    from_number = form_data.get("From")
+    to_number = form_data.get("To")
+
+    # 1. Lock Sticky Caller ID on inbound match if not already set
+    if from_number and to_number:
+        active_numbers = twilio_svc.get_active_caller_ids()
+        if to_number in active_numbers:
+            lead = await db.fetchrow("SELECT id, assigned_caller_id FROM leads WHERE owner_phone = $1", from_number)
+            if lead and not lead["assigned_caller_id"]:
+                await db.execute("UPDATE leads SET assigned_caller_id = $1 WHERE id = $2", to_number, lead["id"])
+            else:
+                agent = await db.fetchrow("SELECT id, assigned_caller_id FROM agents WHERE phone = $1", from_number)
+                if agent and not agent["assigned_caller_id"]:
+                    await db.execute("UPDATE agents SET assigned_caller_id = $1 WHERE id = $2", to_number, agent["id"])
+
+    # 2. Ring active WebRTC browser sessions for 15s; fallback to missed handler if unanswered
+    xml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Dial timeout="15" action="/api/twilio/webhooks/voice/fallback">
+        <Client>admin</Client>
+    </Dial>
+</Response>"""
+
+    return Response(content=xml_response, media_type="application/xml")
+
+
+@router.post("/webhooks/voice/fallback")
+async def voice_fallback_webhook(request: Request, db: asyncpg.Connection = Depends(get_db)):
+    """
+    Triggered when an inbound call goes unanswered or times out.
+    Moves the caller to the appropriate Callbacks list and plays voicemail greeting.
+    """
+    form_data = await request.form()
+    print("⚠️ Call Fallback Triggered:", dict(form_data))
+
+    from_number = form_data.get("From")
+    dial_status = form_data.get("DialCallStatus", "")
+
+    # If the call was NOT answered live by WebRTC
+    if dial_status != "completed" and from_number:
+        # Check Agent
+        agent = await db.fetchrow("SELECT id FROM agents WHERE phone = $1 AND deleted_at IS NULL", from_number)
+        if agent:
+            await db.execute(
+                "UPDATE agents SET list_id = 'agent-callbacks-list', updated_at = NOW()::text WHERE id = $1",
+                agent["id"]
+            )
+        else:
+            # Check Lead
+            lead = await db.fetchrow("SELECT id FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL", from_number)
+            if lead:
+                await db.execute(
+                    "UPDATE leads SET list_id = 'prospect-callbacks-list', updated_at = NOW()::text WHERE id = $1",
+                    lead["id"]
+                )
+            else:
+                # Fallback: Create new Prospect so zero calls are lost
+                new_id = str(uuid.uuid4())
+                to_number = form_data.get("To")
+                await db.execute("""
+                    INSERT INTO leads (id, address, owner_phone, kanban_stage, list_id, assigned_caller_id, created_at, updated_at)
+                    VALUES ($1, $2, $3, 'Prospect', 'prospect-callbacks-list', $4, NOW()::text, NOW()::text)
+                """, new_id, f"Inbound Call ({from_number})", from_number, to_number)
+
+    # TwiML Voicemail Greeting
+    xml_response = """<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Say>Thank you for calling Driven By Assets. Please leave a message after the tone.</Say>
+    <Record maxLength="120" />
+</Response>"""
+
+    return Response(content=xml_response, media_type="application/xml")
