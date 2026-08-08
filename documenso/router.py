@@ -63,24 +63,16 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
 
     # 2. PROSPECTS DIALER FLOW (DTS)
     else:
-        prospect = await db.fetchrow("SELECT * FROM prospects WHERE id = $1", entity_id)
-        if prospect:
-            new_lead_id = str(uuid.uuid4())
-            inserted_lead = await db.fetchrow("""
-                INSERT INTO leads (id, owner_name, owner_phone, owner_email, address, kanban_stage, created_at, updated_at)
-                VALUES ($1, $2, $3, $4, $5, 'Offer Generated', $6, $6)
-                RETURNING id
-            """, new_lead_id, prospect['owner_name'], prospect['phone'], req.recipient_email, prospect['address'], now_iso)
-            
-            lead_id = str(inserted_lead['id'])
-            await db.execute("DELETE FROM prospects WHERE id = $1", entity_id)
-            lead = await db.fetchrow("SELECT * FROM leads WHERE id = $1", lead_id)
-            lead_data = dict(lead)
-        else:
-            lead = await db.fetchrow("SELECT * FROM leads WHERE id = $1", lead_id)
-            if not lead:
-                raise HTTPException(status_code=404, detail="Record not found")
-            lead_data = dict(lead)
+        lead = await db.fetchrow("SELECT * FROM leads WHERE id = $1", entity_id)
+        if not lead:
+            raise HTTPException(status_code=404, detail="Lead record not found")
+        
+        # Ensure recipient_email is stored on the lead
+        if req.recipient_email:
+            await db.execute("UPDATE leads SET owner_email = $1 WHERE id = $2", req.recipient_email, entity_id)
+            lead = await db.fetchrow("SELECT * FROM leads WHERE id = $1", entity_id)
+
+        lead_data = dict(lead)
 
     # Generate in-memory HTML
     html_content = generator.generate_cash_loi(
