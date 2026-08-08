@@ -139,6 +139,7 @@ async def outbound_voice_webhook(request: Request, db: asyncpg.Connection = Depe
     
     query_str = f"?{'&'.join(query_params)}" if query_params else ""
     recording_callback = f"/api/twilio/webhooks/recording{query_str}"
+    amd_callback = f"/api/twilio/webhooks/amd{query_str}"
 
     # Create initial call record on call initiation
     call_sid = form_data.get("CallSid")
@@ -154,7 +155,9 @@ async def outbound_voice_webhook(request: Request, db: asyncpg.Connection = Depe
     xml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Dial callerId="{caller_id}" record="record-from-answer" recordingStatusCallback="{recording_callback}">
-        <Number>{to_number}</Number>
+        <Number machineDetection="Enable" asyncAmd="true" asyncAmdStatusCallback="{amd_callback}">
+            {to_number}
+        </Number>
     </Dial>
 </Response>"""
 
@@ -446,3 +449,59 @@ async def get_recording_audio(
             media_type="audio/mpeg",
             headers={"Accept-Ranges": "bytes"}
         )
+
+@router.post("/webhooks/amd")
+async def amd_webhook(request: Request, db: asyncpg.Connection = Depends(get_db)):
+    """
+    Twilio posts here asynchronously when Answering Machine Detection determines
+    if a human or machine answered the call.
+    """
+    form_data = await request.form()
+    print("🤖 AMD Callback Received:", dict(form_data))
+
+    answered_by = form_data.get("AnsweredBy", "")
+    call_sid = form_data.get("CallSid")
+
+    lead_id = request.query_params.get("lead_id")
+    agent_id = request.query_params.get("agent_id")
+
+    # If an answering machine was detected
+    if answered_by in ("machine_start", "machine_end_beep", "machine_end_silence", "machine_end_other"):
+        print(f"📠 Answering machine detected on CallSid {call_sid} ({answered_by}). Executing VM drop...")
+
+        # 1. Update contact list in DB to 'No Answer'
+        if lead_id:
+            await db.execute(
+                "UPDATE leads SET list_id = 'prospect-no-answer-list', updated_at = NOW()::text WHERE id = $1",
+                lead_id
+            )
+        elif agent_id:
+            await db.execute(
+                "UPDATE agents SET list_id = 'agent-no-answer-list', updated_at = NOW()::text WHERE id = $1",
+                agent_id
+            )
+
+        # 2. Redirect live call via Twilio REST API to speak TTS message and hang up
+        try:
+            tts_twiml = """<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Say voice="Polly.Matthew-Neural">
+        Hey there, this is Driven By Assets reaching out regarding your property. Please give us a call back at this number when you get a chance. Thanks!
+    </Say>
+    <Hangup/>
+</Response>"""
+            
+            # Execute live call update
+            twilio_svc.client.calls(call_sid).update(twiml=tts_twiml)
+
+            # Update call log disposition
+            if call_sid:
+                await db.execute(
+                    "UPDATE call_logs SET disposition = 'No Answer (VM Drop)' WHERE call_sid = $1",
+                    call_sid
+                )
+
+        except Exception as e:
+            print(f"⚠️ Failed to execute VM drop on CallSid {call_sid}: {e}")
+
+    return Response(content="<Response></Response>", media_type="application/xml")
