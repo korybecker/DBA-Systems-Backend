@@ -2,12 +2,11 @@
 
 from datetime import datetime, timezone
 import uuid
+from pathlib import Path
+from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 import asyncpg
-from typing import Optional
-
-from pathlib import Path
 
 from db.connection import get_db
 from loi.generator import LOIGenerator
@@ -16,25 +15,30 @@ from .service import DocumensoService
 router = APIRouter(prefix="/api/documenso", tags=["documenso"])
 documenso_svc = DocumensoService()
 
+
 class DraftOfferRequest(BaseModel):
     prospect_or_lead_id: str
-    dialer_source: Optional[str] = "prospects" # "prospects" vs "agents"
+    dialer_source: Optional[str] = "prospects"  # "prospects" vs "agents"
     purchase_price: float
     recipient_email: str
     earnest_money: float = 1000.0
     closing_days: int = 30
+
 
 class SendOfferRequest(BaseModel):
     lead_id: str
     recipient_email: str
     recipient_name: Optional[str] = "Property Owner"
 
-def get_outputs_dir(request: Request) -> Path:
-    outputs_dir = getattr(request.app.state, 'outputs_dir', None)
-    if outputs_dir is None:
-        outputs_dir = Path(__file__).parent.parent.parent / "outputs"
-        outputs_dir.mkdir(parents=True, exist_ok=True)
-    return Path(outputs_dir)
+
+def get_outputs_dir(request: Request = None) -> Path:
+    """
+    Forcefully resolves to <project_root>/outputs (sitting next to frontend/ and backend/).
+    """
+    outputs_dir = Path(__file__).resolve().parent.parent.parent / "outputs"
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    return outputs_dir
+
 
 @router.post("/draft-offer")
 async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Connection = Depends(get_db)):
@@ -43,7 +47,7 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
     entity_id = req.prospect_or_lead_id
     contract_type = "agent" if req.dialer_source == "agents" else "dts"
     lead_id = entity_id
-    now_iso = datetime.now(timezone.utc).isoformat()  # Fixed: defined before use
+    now_iso = datetime.now(timezone.utc).isoformat()
 
     # 1. AGENTS DIALER FLOW
     if req.dialer_source == "agents":
@@ -92,7 +96,7 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
                 raise HTTPException(status_code=404, detail="Record not found")
             lead_data = dict(lead)
 
-    # Render contract
+    # Render contract file directly to <project_root>/outputs/
     contract_path = generator.generate_cash_loi(
         lead_id=lead_id,
         address=lead_data.get('address', 'Property Address'),
@@ -104,7 +108,6 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
         contract_type=contract_type
     )
 
-    # Fixed: kanban_stage instead of status
     await db.execute("""
         UPDATE leads 
         SET loi_pdf_path = $1, kanban_stage = 'Offer Generated', updated_at = $2
@@ -117,6 +120,7 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
         "contract_path": contract_path,
         "contract_type": contract_type
     }
+
 
 @router.post("/send-offer")
 async def send_offer(req: SendOfferRequest, db: asyncpg.Connection = Depends(get_db)):
@@ -142,6 +146,7 @@ async def send_offer(req: SendOfferRequest, db: asyncpg.Connection = Depends(get
     """, result['document_id'], now_iso, req.lead_id)
 
     return {"status": "success", "lead_status": "Offer Submitted", "documenso_id": result['document_id']}
+
 
 @router.post("/webhook")
 async def documenso_webhook(request: Request, db: asyncpg.Connection = Depends(get_db)):

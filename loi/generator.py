@@ -1,3 +1,5 @@
+# backend/loi/generator.py
+
 from __future__ import annotations
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
@@ -12,9 +14,10 @@ class LOIGenerator:
     MST_STATES = {"AZ", "CO", "NM", "UT", "WY", "MT", "ID"}
 
     def __init__(self, output_dir: str | Path | None = None, template_dir: str | Path | None = None):
-        base_path = Path(__file__).parent.parent
+        base_path = Path(__file__).resolve().parent.parent
+        project_root = base_path.parent
         self.template_dir = Path(template_dir) if template_dir else base_path / "templates" / "contracts"
-        self.output_dir = Path(output_dir) if output_dir else base_path.parent / "outputs"
+        self.output_dir = Path(output_dir) if output_dir else project_root / "outputs"
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         self.env = Environment(loader=FileSystemLoader(str(self.template_dir)))
