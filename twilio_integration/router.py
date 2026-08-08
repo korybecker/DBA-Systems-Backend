@@ -220,3 +220,45 @@ async def voice_fallback_webhook(request: Request, db: asyncpg.Connection = Depe
 </Response>"""
 
     return Response(content=xml_response, media_type="application/xml")
+
+@router.get("/caller-lookup")
+async def caller_lookup(phone: str, db: asyncpg.Connection = Depends(get_db)):
+    """
+    Fast lookup for incoming WebRTC calls.
+    Returns entity type, display name, and property/status details.
+    """
+    clean_phone = phone.strip()
+
+    # 1. Check Agents
+    agent = await db.fetchrow(
+        "SELECT id, full_name, connection_status FROM agents WHERE phone = $1 AND deleted_at IS NULL", 
+        clean_phone
+    )
+    if agent:
+        return {
+            "type": "agent",
+            "name": agent["full_name"],
+            "detail": f"Agent ({agent['connection_status']})",
+            "id": agent["id"]
+        }
+
+    # 2. Check Leads / Prospects
+    lead = await db.fetchrow(
+        "SELECT id, address, owner_name, kanban_stage FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL", 
+        clean_phone
+    )
+    if lead:
+        return {
+            "type": "prospect",
+            "name": lead["owner_name"] or "Unknown Owner",
+            "detail": lead["address"],
+            "id": lead["id"]
+        }
+
+    # 3. Unknown Caller Fallback
+    return {
+        "type": "unknown",
+        "name": "Unknown Caller",
+        "detail": clean_phone,
+        "id": None
+    }
