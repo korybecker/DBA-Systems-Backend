@@ -129,9 +129,30 @@ async def outbound_voice_webhook(request: Request, db: asyncpg.Connection = Depe
 
     print(f"🔗 Bridging WebRTC call from (Sticky ID: {caller_id}) to destination {to_number}")
 
+    # Construct dynamic query string so Twilio echoes the IDs back in the recording webhook
+    query_params = []
+    if lead_id:
+        query_params.append(f"lead_id={lead_id}")
+    if agent_id:
+        query_params.append(f"agent_id={agent_id}")
+    
+    query_str = f"?{'&'.join(query_params)}" if query_params else ""
+    recording_callback = f"/api/twilio/webhooks/recording{query_str}"
+
+    # Create initial call record on call initiation
+    call_sid = form_data.get("CallSid")
+    if call_sid:
+        log_id = str(uuid.uuid4())
+        await db.execute("""
+            INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, created_at)
+            VALUES ($1, $2, $3, $4, 'outbound', NOW()::text)
+            ON CONFLICT (call_sid) DO UPDATE
+            SET lead_id = EXCLUDED.lead_id, agent_id = EXCLUDED.agent_id
+        """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None)
+
     xml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Dial callerId="{caller_id}" record="record-from-answer" recordingStatusCallback="/api/twilio/webhooks/recording">
+    <Dial callerId="{caller_id}" record="record-from-answer" recordingStatusCallback="{recording_callback}">
         <Number>{to_number}</Number>
     </Dial>
 </Response>"""
@@ -290,18 +311,24 @@ async def recording_webhook(request: Request, db: asyncpg.Connection = Depends(g
     recording_url = form_data.get("RecordingUrl")
     duration = int(form_data.get("RecordingDuration", 0))
 
+    # Read fallback query parameters passed back from TwiML callback URL
+    lead_id = request.query_params.get("lead_id")
+    agent_id = request.query_params.get("agent_id")
+
     if call_sid and recording_url:
         mp3_url = f"{recording_url}.mp3"
         log_id = str(uuid.uuid4())
 
         await db.execute("""
-            INSERT INTO call_logs (id, call_sid, recording_sid, direction, duration, recording_url, created_at)
-            VALUES ($1, $2, $3, 'outbound', $4, $5, NOW()::text)
+            INSERT INTO call_logs (id, call_sid, recording_sid, lead_id, agent_id, direction, duration, recording_url, created_at)
+            VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, NOW()::text)
             ON CONFLICT (call_sid) DO UPDATE 
             SET recording_sid = EXCLUDED.recording_sid,
                 recording_url = EXCLUDED.recording_url,
-                duration = EXCLUDED.duration
-        """, log_id, call_sid, recording_sid, duration, mp3_url)
+                duration = EXCLUDED.duration,
+                lead_id = COALESCE(call_logs.lead_id, EXCLUDED.lead_id),
+                agent_id = COALESCE(call_logs.agent_id, EXCLUDED.agent_id)
+        """, log_id, call_sid, recording_sid, lead_id, agent_id, duration, mp3_url)
 
     return Response(content="<Response></Response>", media_type="application/xml")
 
