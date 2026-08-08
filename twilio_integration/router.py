@@ -209,7 +209,7 @@ async def inbound_voice_webhook(request: Request, db: asyncpg.Connection = Depen
         log_id = str(uuid.uuid4())
         await db.execute("""
             INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, created_at)
-            VALUES ($1, $2, $3, $4, 'outbound', NOW()::text)
+            VALUES ($1, $2, $3, $4, 'inbound', NOW()::text)
             ON CONFLICT (call_sid) DO NOTHING
         """, log_id, call_sid, lead_id, agent_id)
 
