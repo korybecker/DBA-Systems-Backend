@@ -189,6 +189,22 @@ async def init_database() -> None:
             )
         """)
 
+        # Create call_logs table
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS call_logs (
+                id TEXT PRIMARY KEY,
+                call_sid TEXT UNIQUE,
+                recording_sid TEXT,
+                lead_id TEXT REFERENCES leads(id) ON DELETE CASCADE,
+                agent_id TEXT REFERENCES agents(id) ON DELETE CASCADE,
+                direction TEXT NOT NULL,
+                duration INTEGER DEFAULT 0,
+                recording_url TEXT,
+                disposition TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+
         # Create indexes
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_kanban_stage ON leads(kanban_stage)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_offer_submitted_at ON leads(offer_submitted_at)")
@@ -203,6 +219,8 @@ async def init_database() -> None:
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_events_lead_id ON events(lead_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_events_agent_id ON events(agent_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_events_event_time ON events(event_time)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_call_logs_lead_id ON call_logs(lead_id)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_call_logs_agent_id ON call_logs(agent_id)")
 
         await _apply_migrations(conn)
 
