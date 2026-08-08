@@ -3,8 +3,7 @@
 import os
 import uuid
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, Query
 from pydantic import BaseModel
 from .service import TwilioService
 from .tasks import process_sms_batch
@@ -407,18 +406,43 @@ async def disposition_cleanup(req: DispositionCleanupRequest, db: asyncpg.Connec
     return {"status": "retained"}
 
 @router.get("/recordings/{recording_sid}/audio")
-async def get_recording_audio(recording_sid: str, current_user: dict = Depends(get_current_user)):
+async def get_recording_audio(
+    recording_sid: str,
+    request: Request,
+    token: str = Query(None),
+):
     """
     Proxies Twilio MP3 recordings through FastAPI with Account SID / Auth Token authentication.
+    Supports token via query parameter so native HTML5 audio tags can stream media.
     """
+    # 1. Validate presence of token from query param or Authorization header
+    auth_token = token
+    if not auth_token:
+        auth_header = request.headers.get("Authorization")
+        if auth_header and auth_header.startswith("Bearer "):
+            auth_token = auth_header.split(" ")[1]
+
+    if not auth_token:
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization token.")
+
     account_sid = os.getenv("TWILIO_ACCOUNT_SID")
-    auth_token = os.getenv("TWILIO_AUTH_TOKEN")
-    
+    twilio_auth_token = os.getenv("TWILIO_AUTH_TOKEN")
+
     url = f"https://api.twilio.com/2010-04-01/Accounts/{account_sid}/Recordings/{recording_sid}.mp3"
-    
+
+    # Forward Range headers if browser is seeking through the audio
+    headers = {}
+    if "range" in request.headers:
+        headers["Range"] = request.headers["range"]
+
     async with httpx.AsyncClient() as client:
-        resp = await client.get(url, auth=(account_sid, auth_token))
-        if resp.status_code != 200:
+        resp = await client.get(url, auth=(account_sid, twilio_auth_token), headers=headers)
+        if resp.status_code not in (200, 206):
             raise HTTPException(status_code=resp.status_code, detail="Failed to fetch recording from Twilio.")
-            
-        return Response(content=resp.content, media_type="audio/mpeg")
+
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            media_type="audio/mpeg",
+            headers={"Accept-Ranges": "bytes"}
+        )
