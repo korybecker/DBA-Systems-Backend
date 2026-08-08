@@ -23,6 +23,26 @@ class TwilioService:
         
         self.client = Client(self.account_sid, self.auth_token)
 
+        # State tracker for round-robin rotation
+        self._caller_id_index = 0
+
+    def get_active_caller_ids(self) -> list[str]:
+        """Returns the list of currently configured Twilio caller IDs."""
+        raw_ids = os.getenv("TWILIO_CALLER_IDS") or os.getenv("TWILIO_CALLER_ID", "")
+        return [num.strip() for num in raw_ids.split(",") if num.strip()]
+
+    def get_next_caller_id(self) -> str:
+        """Rotates through available TWILIO_CALLER_IDS in round-robin sequence."""
+        raw_ids = os.getenv("TWILIO_CALLER_IDS") or os.getenv("TWILIO_CALLER_ID", "")
+        numbers = [num.strip() for num in raw_ids.split(",") if num.strip()]
+        
+        if not numbers:
+            raise ValueError("No TWILIO_CALLER_IDS or TWILIO_CALLER_ID configured in environment.")
+
+        selected_number = numbers[self._caller_id_index % len(numbers)]
+        self._caller_id_index = (self._caller_id_index + 1) % len(numbers)
+        return selected_number
+
     def generate_voice_token(self, identity: str) -> str:
         """Generates a token for the Preact frontend JS SDK to make/receive browser calls."""
         token = AccessToken(

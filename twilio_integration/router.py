@@ -68,24 +68,65 @@ async def inbound_sms_webhook(request: Request, db: asyncpg.Connection = Depends
     return Response(content="<Response></Response>", media_type="application/xml")
 
 @router.post("/voice/outbound")
-async def outbound_voice_webhook(request: Request):
+async def outbound_voice_webhook(request: Request, db: asyncpg.Connection = Depends(get_db)):
     """
     Twilio posts here when a WebRTC call is initiated from the browser.
-    Returns TwiML XML telling Twilio to bridge the call to the target phone number.
+    Resolves or assigns a Sticky Caller ID and returns TwiML XML.
     """
     form_data = await request.form()
     print("📞 Twilio Outbound Webhook Received Payload:", dict(form_data))
 
-    # Check phoneNumber and phone FIRST because Twilio sets 'To' to the TwiML App SID (APxxx)
     to_number = form_data.get("phoneNumber") or form_data.get("phone")
-    
-    # Fallback if 'To' is passed and isn't an Application SID (AP...)
     if not to_number and form_data.get("To") and not form_data.get("To").startswith("AP"):
         to_number = form_data.get("To")
 
-    caller_id = os.getenv("TWILIO_CALLER_ID")
+    lead_id = form_data.get("leadId") or form_data.get("lead_id")
+    agent_id = form_data.get("agentId") or form_data.get("agent_id")
 
-    print(f"🔗 Bridging WebRTC call from {caller_id} to destination {to_number}")
+    active_numbers = twilio_svc.get_active_caller_ids()
+    caller_id = None
+
+    # 1. Resolve Lead Sticky Caller ID
+    if lead_id:
+        row = await db.fetchrow("SELECT assigned_caller_id FROM leads WHERE id = $1", str(lead_id))
+        if row and row["assigned_caller_id"] in active_numbers:
+            caller_id = row["assigned_caller_id"]
+        else:
+            caller_id = twilio_svc.get_next_caller_id()
+            await db.execute("UPDATE leads SET assigned_caller_id = $1 WHERE id = $2", caller_id, str(lead_id))
+
+    # 2. Resolve Agent Sticky Caller ID
+    elif agent_id:
+        row = await db.fetchrow("SELECT assigned_caller_id FROM agents WHERE id = $1", str(agent_id))
+        if row and row["assigned_caller_id"] in active_numbers:
+            caller_id = row["assigned_caller_id"]
+        else:
+            caller_id = twilio_svc.get_next_caller_id()
+            await db.execute("UPDATE agents SET assigned_caller_id = $1 WHERE id = $2", caller_id, str(agent_id))
+
+    # 3. Fallback: Lookup entity by phone number if metadata IDs weren't passed
+    elif to_number:
+        lead_row = await db.fetchrow("SELECT id, assigned_caller_id FROM leads WHERE owner_phone = $1", to_number)
+        if lead_row:
+            if lead_row["assigned_caller_id"] in active_numbers:
+                caller_id = lead_row["assigned_caller_id"]
+            else:
+                caller_id = twilio_svc.get_next_caller_id()
+                await db.execute("UPDATE leads SET assigned_caller_id = $1 WHERE id = $2", caller_id, lead_row["id"])
+        else:
+            agent_row = await db.fetchrow("SELECT id, assigned_caller_id FROM agents WHERE phone = $1", to_number)
+            if agent_row:
+                if agent_row["assigned_caller_id"] in active_numbers:
+                    caller_id = agent_row["assigned_caller_id"]
+                else:
+                    caller_id = twilio_svc.get_next_caller_id()
+                    await db.execute("UPDATE agents SET assigned_caller_id = $1 WHERE id = $2", caller_id, agent_row["id"])
+
+    # 4. Final Fallback if unlinked call
+    if not caller_id:
+        caller_id = twilio_svc.get_next_caller_id()
+
+    print(f"🔗 Bridging WebRTC call from (Sticky ID: {caller_id}) to destination {to_number}")
 
     xml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
