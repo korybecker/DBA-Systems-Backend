@@ -2,7 +2,9 @@
 
 import os
 import uuid
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from .service import TwilioService
 from .tasks import process_sms_batch
@@ -403,3 +405,20 @@ async def disposition_cleanup(req: DispositionCleanupRequest, db: asyncpg.Connec
         return {"status": "purged"}
 
     return {"status": "retained"}
+
+@router.get("/recordings/{recording_sid}/audio")
+async def get_recording_audio(recording_sid: str, current_user: dict = Depends(get_current_user)):
+    """
+    Proxies Twilio MP3 recordings through FastAPI with Account SID / Auth Token authentication.
+    """
+    account_sid = os.getenv("TWILIO_ACCOUNT_SID")
+    auth_token = os.getenv("TWILIO_AUTH_TOKEN")
+    
+    url = f"https://api.twilio.com/2010-04-01/Accounts/{account_sid}/Recordings/{recording_sid}.mp3"
+    
+    async with httpx.AsyncClient() as client:
+        resp = await client.get(url, auth=(account_sid, auth_token))
+        if resp.status_code != 200:
+            raise HTTPException(status_code=resp.status_code, detail="Failed to fetch recording from Twilio.")
+            
+        return Response(content=resp.content, media_type="audio/mpeg")
