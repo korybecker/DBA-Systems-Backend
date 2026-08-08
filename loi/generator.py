@@ -22,10 +22,12 @@ class LOIGenerator:
     @staticmethod
     def _format_currency(value: float | int | None) -> str:
         if value is None:
-            return "$0.00"
+            return None
         return f"${float(value):,.2f}"
 
     def _extract_state(self, address: str) -> str:
+        if not address:
+            return "TN"
         match = re.search(r'\b([A-Z]{2})\s+\d{5}', address.upper())
         if match:
             return match.group(1)
@@ -50,10 +52,9 @@ class LOIGenerator:
         closing_date: str,
         due_diligence_days: int,
         lead_data: Optional[Dict[str, Any]] = None,
-        contract_type: str = "dts",  # "dts" or "agent"
+        contract_type: str = "dts",
         **kwargs
     ) -> str:
-        """Renders contract in memory and returns raw HTML string (Zero Disk Storage)."""
         template_name = "agent_purchase_agreement.html" if contract_type == "agent" else "dts_purchase_agreement.html"
         template = self.env.get_template(template_name)
         lead = lead_data or {}
@@ -89,9 +90,9 @@ class LOIGenerator:
             "purchase_price": purchase_price,
             "earnest_money": earnest_money_deposit,
 
-            "property_address": address,
-            "seller_name": lead.get("owner_name") or lead.get("full_name") or lead.get("seller_name") or "Property Owner of Record",
-            "county_name": lead.get("county") or "County of Record",
+            "property_address": address if address and address != "On-Market Listing" else None,
+            "seller_name": lead.get("owner_name") or lead.get("full_name") or lead.get("seller_name"),
+            "county_name": lead.get("county"),
             "parcel_id": lead.get("apn") or lead.get("parcel_id"),
             "listing_brokerage": lead.get("brokerage") or lead.get("agency"),
 
@@ -99,5 +100,4 @@ class LOIGenerator:
             "is_attorney_state": state_code in self.ATTORNEY_STATES,
         }
 
-        # Return in-memory string directly
         return template.render(**context)
