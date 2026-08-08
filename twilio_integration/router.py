@@ -169,36 +169,69 @@ async def outbound_voice_webhook(request: Request, db: asyncpg.Connection = Depe
 async def inbound_voice_webhook(request: Request, db: asyncpg.Connection = Depends(get_db)):
     """
     Twilio posts here when someone calls any of your Twilio numbers.
-    Locks Sticky Caller ID and attempts to bridge to browser WebRTC for 15 seconds.
+    Locks Sticky Caller ID, logs the call record, records the audio, and bridges to WebRTC.
     """
     form_data = await request.form()
     print("📥 Inbound Voice Call Received:", dict(form_data))
 
     from_number = form_data.get("From")
     to_number = form_data.get("To")
+    call_sid = form_data.get("CallSid")
+
+    lead_id = None
+    agent_id = None
+
+    # Resolve entity by phone number
+    if from_number:
+        agent = await db.fetchrow("SELECT id FROM agents WHERE phone = $1 AND deleted_at IS NULL", from_number)
+        if agent:
+            agent_id = agent["id"]
+        else:
+            lead = await db.fetchrow("SELECT id FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL", from_number)
+            if lead:
+                lead_id = lead["id"]
 
     # 1. Lock Sticky Caller ID on inbound match if not already set
     if from_number and to_number:
         active_numbers = twilio_svc.get_active_caller_ids()
         if to_number in active_numbers:
-            lead = await db.fetchrow("SELECT id, assigned_caller_id FROM leads WHERE owner_phone = $1", from_number)
-            if lead and not lead["assigned_caller_id"]:
-                await db.execute("UPDATE leads SET assigned_caller_id = $1 WHERE id = $2", to_number, lead["id"])
-            else:
-                agent = await db.fetchrow("SELECT id, assigned_caller_id FROM agents WHERE phone = $1", from_number)
-                if agent and not agent["assigned_caller_id"]:
-                    await db.execute("UPDATE agents SET assigned_caller_id = $1 WHERE id = $2", to_number, agent["id"])
+            if lead_id:
+                row = await db.fetchrow("SELECT assigned_caller_id FROM leads WHERE id = $1", lead_id)
+                if row and not row["assigned_caller_id"]:
+                    await db.execute("UPDATE leads SET assigned_caller_id = $1 WHERE id = $2", to_number, lead_id)
+            elif agent_id:
+                row = await db.fetchrow("SELECT assigned_caller_id FROM agents WHERE id = $1", agent_id)
+                if row and not row["assigned_caller_id"]:
+                    await db.execute("UPDATE agents SET assigned_caller_id = $1 WHERE id = $2", to_number, agent_id)
 
-    # 2. Ring active WebRTC browser sessions for 15s; fallback to missed handler if unanswered
+    # 2. Log initial call entry in call_logs
+    if call_sid:
+        log_id = str(uuid.uuid4())
+        await db.execute("""
+            INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, created_at)
+            VALUES ($1, $2, $3, $4, 'outbound', NOW()::text)
+            ON CONFLICT (call_sid) DO NOTHING
+        """, log_id, call_sid, lead_id, agent_id)
+
+    # 3. Construct recording callback URL with query parameters
+    query_params = []
+    if lead_id:
+        query_params.append(f"lead_id={lead_id}")
+    if agent_id:
+        query_params.append(f"agent_id={agent_id}")
+    
+    query_str = f"?{'&'.join(query_params)}" if query_params else ""
+    recording_callback = f"/api/twilio/webhooks/recording{query_str}"
+
+    # 4. Ring active WebRTC browser sessions for 15s with call recording enabled
     xml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Dial timeout="15" action="/api/twilio/webhooks/voice/fallback">
+    <Dial timeout="15" record="record-from-answer" recordingStatusCallback="{recording_callback}" action="/api/twilio/webhooks/voice/fallback">
         <Client>admin</Client>
     </Dial>
 </Response>"""
 
     return Response(content=xml_response, media_type="application/xml")
-
 
 @router.post("/webhooks/voice/fallback")
 async def voice_fallback_webhook(request: Request, db: asyncpg.Connection = Depends(get_db)):
