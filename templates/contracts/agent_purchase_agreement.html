@@ -14,26 +14,113 @@
                 color: #718096;
             }
         }
-        body { font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; color: #1a202c; line-height: 1.5; font-size: 10pt; }
-        .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #2b6cb0; padding-bottom: 12px; margin-bottom: 20px; }
-        .company-name { font-size: 16pt; font-weight: bold; color: #1a365d; text-transform: uppercase; }
-        .company-details { font-size: 8pt; color: #4a5568; text-align: right; }
-        .doc-title { text-align: center; font-size: 14pt; font-weight: bold; margin-bottom: 20px; color: #2d3748; }
-        .terms-table { width: 100%; border-collapse: collapse; margin-bottom: 20px; }
-        .terms-table th, .terms-table td { border: 1px solid #e2e8f0; padding: 8px 12px; text-align: left; }
-        .terms-table th { background-color: #f7fafc; font-size: 9pt; text-transform: uppercase; color: #4a5568; width: 35%; }
-        .section-title { font-weight: bold; font-size: 10pt; color: #2b6cb0; margin-top: 15px; margin-bottom: 5px; text-transform: uppercase; }
-        p, li { margin-bottom: 8px; text-align: justify; }
-        ol { padding-left: 20px; margin-top: 5px; }
-        .signature-container { margin-top: 30px; page-break-inside: avoid; }
-        .sig-grid { display: table; width: 100%; margin-top: 15px; }
-        .sig-col { display: table-cell; width: 48%; padding: 10px; vertical-align: top; background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px; }
-        .sig-col-space { display: table-cell; width: 4%; }
-        .sig-line { border-bottom: 1px solid #a0aec0; margin-top: 40px; margin-bottom: 5px; }
+        body {
+            font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
+            color: #1a202c;
+            line-height: 1.5;
+            font-size: 9.5pt;
+        }
+
+        /* Branding Header */
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 2px solid #2b6cb0;
+            padding-bottom: 12px;
+            margin-bottom: 20px;
+        }
+        .company-name {
+            font-size: 16pt;
+            font-weight: bold;
+            color: #1a365d;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+        .company-details {
+            font-size: 8pt;
+            color: #4a5568;
+            text-align: right;
+        }
+        .doc-title {
+            text-align: center;
+            font-size: 13pt;
+            font-weight: bold;
+            margin-bottom: 15px;
+            color: #2d3748;
+            letter-spacing: 0.5px;
+        }
+        .sub-title {
+            text-align: center;
+            font-size: 10pt;
+            font-style: italic;
+            color: #4a5568;
+            margin-top: -10px;
+            margin-bottom: 20px;
+        }
+
+        /* Legal Sections */
+        .section-title {
+            font-weight: bold;
+            font-size: 10pt;
+            color: #1a365d;
+            margin-top: 14px;
+            margin-bottom: 4px;
+            text-transform: uppercase;
+            border-bottom: 1px solid #e2e8f0;
+            padding-bottom: 2px;
+        }
+        p {
+            margin-bottom: 6px;
+            text-align: justify;
+        }
+        ul, ol {
+            margin-top: 4px;
+            margin-bottom: 6px;
+            padding-left: 20px;
+        }
+        li {
+            margin-bottom: 4px;
+            text-align: justify;
+        }
+        .field-label {
+            font-weight: bold;
+            color: #2d3748;
+        }
+
+        /* Signature Block */
+        .signature-container {
+            margin-top: 25px;
+            page-break-inside: avoid;
+        }
+        .sig-grid {
+            display: table;
+            width: 100%;
+            margin-top: 15px;
+        }
+        .sig-col {
+            display: table-cell;
+            width: 48%;
+            padding: 10px;
+            vertical-align: top;
+            background-color: #f8fafc;
+            border: 1px solid #cbd5e1;
+            border-radius: 4px;
+        }
+        .sig-col-space {
+            display: table-cell;
+            width: 4%;
+        }
+        .sig-line {
+            border-bottom: 1px solid #a0aec0;
+            margin-top: 35px;
+            margin-bottom: 5px;
+        }
     </style>
 </head>
 <body>
 
+    <!-- Header Block -->
     <div class="header">
         <div>
             <div class="company-name">{{ buyer_company_name }}</div>
@@ -46,49 +133,117 @@
     </div>
 
     <div class="doc-title">REAL ESTATE PURCHASE AND SALE AGREEMENT</div>
+    <div class="sub-title">(On-Market / Agent-Represented Seller)</div>
 
-    <p>This Agreement is entered into on <b>{{ offer_date }}</b>, by and between <b>{{ seller_name }}</b> ("Seller"), and <b>{{ buyer_company_name }} and/or assigns</b> ("Buyer").</p>
+    <p>This Purchase and Sale Agreement ("Agreement") is entered into this <b>{{ offer_date }}</b> ("Effective Date"), by and between:</p>
+    <p>
+        <span class="field-label">Seller(s):</span> <b>{{ seller_name }}</b><br>
+        <span class="field-label">Buyer:</span> <b>{{ buyer_company_name }} and/or assigns</b> ("Buyer").
+    </p>
 
-    <table class="terms-table">
-        <tr><th>Property Address</th><td><b>{{ property_address }}</b></td></tr>
-        <tr><th>County / APN</th><td>{{ county_name }} County | APN: {{ parcel_id or 'N/A' }}</td></tr>
-        <tr><th>Purchase Price</th><td><b>{{ purchase_price | currency }}</b> (USD)</td></tr>
-        <tr><th>Earnest Money Deposit</th><td>{{ earnest_money | currency }}</td></tr>
-        <tr><th>Inspection Period</th><td><b>{{ due_diligence_days }} Calendar Days</b></td></tr>
-        <tr><th>Closing Date</th><td><b>{{ closing_date }}</b></td></tr>
-    </table>
+    <!-- SECTION 1 -->
+    <div class="section-title">1. PROPERTY DESCRIPTION</div>
+    <p>Seller agrees to sell and convey to Buyer, and Buyer agrees to purchase, the real property located at:</p>
+    <ul>
+        <li><span class="field-label">Property Address:</span> <b>{{ property_address }}</b></li>
+        <li><span class="field-label">County:</span> {{ county_name }} County | <span class="field-label">APN / Parcel ID:</span> {{ parcel_id or 'N/A' }}</li>
+        <li><span class="field-label">Included Items:</span> The property is sold in <b>AS-IS condition</b>, including all attached fixtures, built-in appliances, window coverings, flooring, heating/cooling equipment, and all existing structures/improvements now on the premises. Any personal property remaining on the premises after closing shall become the property of the Buyer.</li>
+    </ul>
 
-    <div class="section-title">Terms & Conditions</div>
-    <ol>
-        <li><b>PROPERTY CONDITION:</b> Property is sold in AS-IS, WHERE-IS condition, including all existing fixtures and attached systems.</li>
-        
-        <li><b>REAL ESTATE COMMISSIONS:</b> Seller is represented by <b>{{ listing_brokerage or 'Listing Brokerage of Record' }}</b>. <b>Buyer agrees to pay all real estate commissions</b> owed to the Listing Broker (and cooperating brokerages) associated with this transaction pursuant to the existing listing agreement. Seller shall have no financial obligation for commissions at closing.</li>
-        
-        <li><b>INSPECTION & ACCESS:</b> Buyer shall have <b>{{ due_diligence_days }} days</b> from Effective Date to conduct inspections. Seller shall grant Buyer, contractors, and assignees access during normal business hours. Buyer may cancel in writing during this period for a 100% refund of EMD.</li>
-        
-        <li><b>ASSIGNMENT:</b> Buyer retains the absolute right to assign this Agreement to a third-party assignee prior to closing without requiring additional approval from Seller or Listing Broker.</li>
-        
-        <li><b>CLOSING COSTS:</b> <b>Buyer agrees to pay 100% of all closing costs</b>, including title insurance, escrow fees, settlement fees, transfer taxes, and recording fees.</li>
-        
-        <li><b>EXISTING LIENS & DEDUCTIONS:</b> Seller is responsible for satisfying all existing monetary liens, back taxes, utility liens, HOA assessments, and mortgage payoffs. All such payoffs shall be <b>deducted directly from the Purchase Price written in this Agreement</b> and paid out of Seller's net proceeds at closing.</li>
-        
-        <li><b>DEFAULT:</b> If Buyer defaults post-inspection, EMD serves as sole liquidated damages. If Seller defaults, Buyer retains rights to specific performance or full EMD refund.</li>
-    </ol>
+    <!-- SECTION 2 -->
+    <div class="section-title">2. PURCHASE PRICE & FINANCING</div>
+    <ul>
+        <li><span class="field-label">Purchase Price:</span> <b>{{ purchase_price | currency }}</b> (USD)</li>
+        <li><span class="field-label">Earnest Money Deposit (EMD):</span> <b>{{ earnest_money | currency }}</b></li>
+    </ul>
+    <p>EMD shall be deposited with the Title/Escrow Company within 3 business days of mutual execution of this Agreement.</p>
+    <p>EMD is fully refundable to Buyer during the Inspection Period as defined in Section 4.</p>
+    <p><span class="field-label">Balance at Closing:</span> Payable via certified funds or wire transfer.</p>
 
+    <!-- SECTION 3 -->
+    <div class="section-title">3. REAL ESTATE COMMISSIONS & AGENCY DISCLOSURE</div>
+    <ul>
+        <li><span class="field-label">Listing Brokerage:</span> Seller is represented by <b>{{ listing_brokerage or 'Listing Brokerage of Record' }}</b> ("Listing Broker").</li>
+        <li><span class="field-label">Buyer's Status:</span> Buyer is purchasing the property as a principal investor and is not acting as a real estate agent/broker in this transaction unless expressly disclosed in writing.</li>
+        <li><span class="field-label">Commissions:</span> <b>Buyer agrees to pay all real estate commissions</b> owed to the Listing Broker (and any cooperating brokerages) associated with the sale of the Property, pursuant to the existing listing agreement between Seller and Listing Broker. Seller shall have no financial obligation for real estate commissions at closing.</li>
+    </ul>
+
+    <!-- SECTION 4 -->
+    <div class="section-title">4. INSPECTION CONTINGENCY & DUE DILIGENCE</div>
+    <p><b>Inspection Period:</b> Buyer shall have <b>{{ due_diligence_days }} calendar days</b> from the Effective Date ("Inspection Period") to perform any and all inspections, property approvals, title reviews, feasibility studies, and contractor consultations.</p>
+    <p><b>Right to Cancel:</b> Buyer may, in Buyer’s sole and absolute discretion, terminate this Agreement by delivering written notice to Seller or Listing Broker at any time prior to the expiration of the Inspection Period. Upon such notification, the EMD shall be immediately refunded to Buyer in full without further consent required from Seller, and neither party shall have further liability hereunder.</p>
+
+    <!-- SECTION 5 -->
+    <div class="section-title">5. PROPERTY ACCESS</div>
+    <p>Seller shall provide Buyer, Buyer’s agents, inspectors, partners, contractors, and prospective buyers or assignees reasonable access to the Property during normal business hours throughout the duration of this Agreement for the purpose of conducting inspections, walkthroughs, and estimates.</p>
+
+    <!-- SECTION 6 -->
+    <div class="section-title">6. ASSIGNMENT & TRANSFER</div>
+    <p>Buyer retains the absolute right to assign, transfer, or convey all rights, title, and interest in this Agreement to any third party ("Assignee") at any time prior to closing, without requiring additional approval from Seller or Listing Broker. Upon assignment, Buyer shall remain responsible for ensuring closing occurs per the terms hereof unless Assignee assumes all obligations.</p>
+
+    <!-- SECTION 7 -->
+    <div class="section-title">7. TITLE, ESCROW & CLOSING</div>
+    <ul>
+        <li><span class="field-label">Closing Date:</span> Closing shall take place on or before <b>{{ closing_date }}</b> at a mutually agreed-upon title company or closing attorney.</li>
+        <li><span class="field-label">Title:</span> Seller shall convey marketable and insurable title to the Property via Warranty Deed (or local equivalent), free and clear of all liens, mortgages, encumbrances, back taxes, or judgments.</li>
+        <li><span class="field-label">Escrow Holder:</span> Title Company / Closing Attorney designated by Buyer.</li>
+    </ul>
+
+    <!-- SECTION 8 -->
+    <div class="section-title">8. PRORATIONS, CLOSING COSTS & LIEN PAYOFFS</div>
+    <ul>
+        <li><span class="field-label">Prorations:</span> Real estate taxes, HOA dues, utilities, and rental income (if applicable) shall be prorated to the date of closing.</li>
+        <li><span class="field-label">Closing Costs:</span> <b>Buyer agrees to pay 100% of all closing costs</b> related to the sale of the Property, including but not limited to title insurance, escrow fees, settlement fees, attorney fees, transfer taxes, and recording fees.</li>
+        <li><span class="field-label">Existing Liens & Payoffs:</span> Seller shall be responsible for satisfying all existing monetary encumbrances attached to the Property, including outstanding mortgages, deeds of trust, back taxes, tax liens, utility liens, municipal assessments, and HOA liens. All such payoffs, back taxes, and lien satisfactions shall be deducted directly from the Purchase Price written in Section 2 and paid in full out of the Seller’s net proceeds at closing, ensuring clear and marketable title is conveyed to Buyer.</li>
+    </ul>
+
+    <!-- SECTION 9 -->
+    <div class="section-title">9. PROPERTY CONDITION ("AS-IS")</div>
+    <p>Seller warrants that the Property will be delivered at closing in the same physical condition as of the Effective Date, free of debris and vacant (unless otherwise agreed to in writing). Buyer acknowledges that they are purchasing the property in <b>AS-IS, WHERE-IS condition</b>, subject only to Buyer’s inspection rights under Section 4.</p>
+
+    <!-- SECTION 10 -->
+    <div class="section-title">10. DEFAULT & REMEDIES</div>
+    <p><b>Buyer Default:</b> If Buyer fails to perform under this Agreement following the expiration of the Inspection Period (and without valid legal excuse), Seller’s sole and exclusive remedy shall be to retain the Earnest Money Deposit as liquidated damages.</p>
+    <p><b>Seller Default:</b> If Seller fails or refuses to convey title as required, Buyer shall have the right to seek specific performance or terminate this Agreement and receive an immediate refund of the Earnest Money Deposit, in addition to pursuing any legal remedies available under state law.</p>
+
+    <!-- SECTION 11 -->
+    <div class="section-title">11. ADDITIONAL TERMS & SPECIAL PROVISIONS</div>
+    <p>{{ additional_terms or 'None.' }}</p>
+
+    <!-- SIGNATURES -->
     <div class="signature-container">
-        <div class="section-title">Execution of Agreement</div>
+        <p style="font-size: 8.5pt; color: #4a5568; text-align: center;"><i>Each party acknowledges that they have read, understood, and agreed to all terms in this Agreement.</i></p>
+
         <div class="sig-grid">
+            <!-- Buyer Signature -->
             <div class="sig-col">
                 <b>BUYER: {{ buyer_company_name }}</b>
-                <div class="sig-line">{% raw %}{{signature, r1}}{% endraw %}</div>
-                <div style="font-size: 8pt;">Date: {% raw %}{{date, r1}}{% endraw %}</div>
+                <div class="sig-line">
+                    {% raw %}{{signature, r1}}{% endraw %}
+                </div>
+                <div style="font-size: 8pt; margin-top: 4px;">
+                    Date: {% raw %}{{date, r1}}{% endraw %}
+                </div>
             </div>
+
             <div class="sig-col-space"></div>
+
+            <!-- Seller Signature -->
             <div class="sig-col">
-                <b>SELLER / AGENT AUTHORIZED SIGNER: {{ seller_name }}</b>
-                <div class="sig-line">{% raw %}{{signature, r2}}{% endraw %}</div>
-                <div style="font-size: 8pt;">Date: {% raw %}{{date, r2}}{% endraw %}</div>
+                <b>SELLER: {{ seller_name }}</b>
+                <div class="sig-line">
+                    {% raw %}{{signature, r2}}{% endraw %}
+                </div>
+                <div style="font-size: 8pt; margin-top: 4px;">
+                    Date: {% raw %}{{date, r2}}{% endraw %}
+                </div>
             </div>
+        </div>
+
+        <!-- Optional Listing Broker Acknowledgement -->
+        <div style="margin-top: 20px; font-size: 8pt; color: #718096; border-top: 1px dashed #cbd5e1; padding-top: 8px;">
+            <b>Listing Agent / Broker Acknowledgement (Optional / Confirmation of receipt):</b><br>
+            Brokerage: {{ listing_brokerage or '__________________________________' }} | Signature: ______________________ | Date: __________
         </div>
     </div>
 
