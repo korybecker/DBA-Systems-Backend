@@ -222,9 +222,8 @@ async def init_database() -> None:
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_call_logs_lead_id ON call_logs(lead_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_call_logs_agent_id ON call_logs(agent_id)")
 
-        async with get_db_context() as conn:
-            await conn.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS owner_email TEXT;")
-            await conn.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS documenso_document_id TEXT;")
+        await conn.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS owner_email TEXT;")
+        await conn.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS documenso_document_id TEXT;")
 
         await _apply_migrations(conn)
 
