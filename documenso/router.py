@@ -7,6 +7,8 @@ from pydantic import BaseModel
 import asyncpg
 from typing import Optional
 
+from pathlib import Path
+
 from db.connection import get_db
 from loi.generator import LOIGenerator
 from .service import DocumensoService
@@ -27,9 +29,18 @@ class SendOfferRequest(BaseModel):
     recipient_email: str
     recipient_name: Optional[str] = "Property Owner"
 
+    from pathlib import Path
+
+def get_outputs_dir(request: Request) -> Path:
+    outputs_dir = getattr(request.app.state, 'outputs_dir', None)
+    if outputs_dir is None:
+        outputs_dir = Path(__file__).parent.parent.parent / "outputs"
+        outputs_dir.mkdir(parents=True, exist_ok=True)
+    return Path(outputs_dir)
+
 @router.post("/draft-offer")
 async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Connection = Depends(get_db)):
-    outputs_dir = getattr(request.app.state, 'outputs_dir', None)
+    outputs_dir = get_outputs_dir(request)
     generator = LOIGenerator(output_dir=outputs_dir)
     entity_id = req.prospect_or_lead_id
     contract_type = "agent" if req.dialer_source == "agents" else "dts"
