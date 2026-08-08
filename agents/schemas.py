@@ -86,6 +86,8 @@ class AgentResponse(BaseModel):
     updated_at: str
     list_id: Optional[str] = None
     description: Optional[str] = None
+    property_address: Optional[str] = None
+    property_price: Optional[int] = None
 
 
 class AgentListResponse(BaseModel):

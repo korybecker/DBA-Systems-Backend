@@ -67,44 +67,54 @@ class AgentService:
     async def get_agents(
         self,
         status: Optional[str] = None,
-        list_id: Optional[str] = None,  # <-- Add list_id parameter
+        list_id: Optional[str] = None,
         search: Optional[str] = None,
         page: int = 1,
         per_page: int = 50
     ) -> tuple[list[dict], int]:
         offset = (page - 1) * per_page
-        conditions = ["deleted_at IS NULL"]
+        conditions = ["a.deleted_at IS NULL"]
         params = []
         param_idx = 1 
 
         if status:
-            conditions.append(f"connection_status = ${param_idx}")
+            conditions.append(f"a.connection_status = ${param_idx}")
             params.append(status)
             param_idx += 1
 
         if list_id:
-            conditions.append(f"list_id = ${param_idx}")
+            conditions.append(f"a.list_id = ${param_idx}")
             params.append(list_id)
             param_idx += 1
 
         if search:
-            conditions.append(f"full_name ILIKE ${param_idx}")
+            conditions.append(f"a.full_name ILIKE ${param_idx}")
             params.append(f"%{search}%")
             param_idx += 1
 
         where_clause = " AND ".join(conditions)
         
         total = await self.db.fetchval(
-            f"SELECT COUNT(*) FROM agents WHERE {where_clause}",
+            f"SELECT COUNT(*) FROM agents a WHERE {where_clause}",
             *params
         )
         
         params.extend([per_page, offset])
         rows = await self.db.fetch(
             f"""
-            SELECT * FROM agents
+            SELECT a.*,
+                   l.address AS property_address,
+                   l.listed_price AS property_price
+            FROM agents a
+            LEFT JOIN LATERAL (
+                SELECT address, listed_price
+                FROM leads
+                WHERE agent_id = a.id AND deleted_at IS NULL
+                ORDER BY created_at DESC
+                LIMIT 1
+            ) l ON TRUE
             WHERE {where_clause}
-            ORDER BY last_contacted_at DESC NULLS LAST
+            ORDER BY a.last_contacted_at DESC NULLS LAST
             LIMIT ${param_idx} OFFSET ${param_idx + 1}
             """,
             *params
