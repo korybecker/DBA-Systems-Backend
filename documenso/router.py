@@ -37,20 +37,23 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
         if not agent:
             raise HTTPException(status_code=404, detail="Agent record not found")
         
-        # Check if lead exists for agent property, else promote agent entry to leads
-        existing_lead = await db.fetchrow("SELECT * FROM leads WHERE agent_id = $1 OR owner_email = $2", entity_id, req.recipient_email)
+        # Fixed: Changed `owner_email` to `email`
+        existing_lead = await db.fetchrow(
+            "SELECT * FROM leads WHERE email = $1 OR owner_name = $2", 
+            req.recipient_email, agent['full_name']
+        )
         if existing_lead:
             lead_id = str(existing_lead['id'])
             lead_data = dict(existing_lead)
         else:
             inserted_lead = await db.fetchrow("""
-                INSERT INTO leads (owner_name, owner_phone, owner_email, address, status, agent_id)
-                VALUES ($1, $2, $3, $4, 'Offer Generated', $5)
+                INSERT INTO leads (owner_name, owner_phone, email, address, status)
+                VALUES ($1, $2, $3, $4, 'Offer Generated')
                 RETURNING id
-            """, agent['full_name'], agent['phone'], req.recipient_email, agent.get('office_address', 'On-Market Listing'), entity_id)
+            """, agent['full_name'], agent['phone'], req.recipient_email, agent.get('office_address') or 'On-Market Listing')
             lead_id = str(inserted_lead['id'])
             lead_data = dict(agent)
-            lead_data['address'] = agent.get('office_address', 'On-Market Listing')
+            lead_data['address'] = agent.get('office_address') or 'On-Market Listing'
             lead_data['owner_name'] = agent['full_name']
 
     # 2. PROSPECTS DIALER FLOW (DTS)
