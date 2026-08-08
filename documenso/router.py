@@ -2,7 +2,6 @@
 
 from datetime import datetime, timezone
 import uuid
-from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
@@ -15,7 +14,6 @@ from .service import DocumensoService
 router = APIRouter(prefix="/api/documenso", tags=["documenso"])
 documenso_svc = DocumensoService()
 
-
 class DraftOfferRequest(BaseModel):
     prospect_or_lead_id: str
     dialer_source: Optional[str] = "prospects"  # "prospects" vs "agents"
@@ -24,26 +22,14 @@ class DraftOfferRequest(BaseModel):
     earnest_money: float = 1000.0
     closing_days: int = 30
 
-
 class SendOfferRequest(BaseModel):
     lead_id: str
     recipient_email: str
     recipient_name: Optional[str] = "Property Owner"
 
-
-def get_outputs_dir(request: Request = None) -> Path:
-    """
-    Forcefully resolves to <project_root>/outputs (sitting next to frontend/ and backend/).
-    """
-    outputs_dir = Path(__file__).resolve().parent.parent.parent / "outputs"
-    outputs_dir.mkdir(parents=True, exist_ok=True)
-    return outputs_dir
-
-
 @router.post("/draft-offer")
 async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Connection = Depends(get_db)):
-    outputs_dir = get_outputs_dir(request)
-    generator = LOIGenerator(output_dir=outputs_dir)
+    generator = LOIGenerator()
     entity_id = req.prospect_or_lead_id
     contract_type = "agent" if req.dialer_source == "agents" else "dts"
     lead_id = entity_id
@@ -96,8 +82,8 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
                 raise HTTPException(status_code=404, detail="Record not found")
             lead_data = dict(lead)
 
-    # Render contract file directly to <project_root>/outputs/
-    contract_path = generator.generate_cash_loi(
+    # Generate in-memory HTML
+    html_content = generator.generate_cash_loi(
         lead_id=lead_id,
         address=lead_data.get('address', 'Property Address'),
         purchase_price=req.purchase_price,
@@ -110,58 +96,13 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
 
     await db.execute("""
         UPDATE leads 
-        SET loi_pdf_path = $1, kanban_stage = 'Offer Generated', updated_at = $2
-        WHERE id = $3
-    """, contract_path, now_iso, lead_id)
+        SET kanban_stage = 'Offer Generated', updated_at = $1
+        WHERE id = $2
+    """, now_iso, lead_id)
 
     return {
         "status": "success",
         "lead_id": lead_id,
-        "contract_path": contract_path,
+        "html_content": html_content,
         "contract_type": contract_type
     }
-
-
-@router.post("/send-offer")
-async def send_offer(req: SendOfferRequest, db: asyncpg.Connection = Depends(get_db)):
-    lead = await db.fetchrow("SELECT * FROM leads WHERE id = $1", req.lead_id)
-    if not lead or not lead['loi_pdf_path']:
-        raise HTTPException(status_code=400, detail="Contract must be generated before sending.")
-
-    result = await documenso_svc.send_contract_for_signature(
-        file_path=lead['loi_pdf_path'],
-        recipient_email=req.recipient_email,
-        recipient_name=req.recipient_name or lead['owner_name'] or "Property Owner",
-        lead_id=req.lead_id
-    )
-
-    now_iso = datetime.now(timezone.utc).isoformat()
-    await db.execute("""
-        UPDATE leads 
-        SET kanban_stage = 'Offer Submitted', 
-            documenso_document_id = $1, 
-            offer_submitted_at = $2,
-            updated_at = $2
-        WHERE id = $3
-    """, result['document_id'], now_iso, req.lead_id)
-
-    return {"status": "success", "lead_status": "Offer Submitted", "documenso_id": result['document_id']}
-
-
-@router.post("/webhook")
-async def documenso_webhook(request: Request, db: asyncpg.Connection = Depends(get_db)):
-    payload = await request.json()
-    event_type = payload.get("event")
-    doc_id = payload.get("data", {}).get("id") or payload.get("documentId")
-
-    if event_type in ["DOCUMENT_SIGNED", "DOCUMENT_COMPLETED"] and doc_id:
-        now_iso = datetime.now(timezone.utc).isoformat()
-        await db.execute("""
-            UPDATE leads 
-            SET kanban_stage = 'Under Contract', 
-                contract_signed_at = $1,
-                updated_at = $1
-            WHERE documenso_document_id = $2
-        """, now_iso, doc_id)
-
-    return Response(status_code=200)

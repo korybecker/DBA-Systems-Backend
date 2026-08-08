@@ -13,13 +13,9 @@ class LOIGenerator:
     CST_STATES = {"TN", "TX", "AL", "MS", "IL", "OK", "MO", "AR", "LA", "KS", "NE", "IA", "MN", "WI"}
     MST_STATES = {"AZ", "CO", "NM", "UT", "WY", "MT", "ID"}
 
-    def __init__(self, output_dir: str | Path | None = None, template_dir: str | Path | None = None):
+    def __init__(self, template_dir: str | Path | None = None):
         base_path = Path(__file__).resolve().parent.parent
-        project_root = base_path.parent
         self.template_dir = Path(template_dir) if template_dir else base_path / "templates" / "contracts"
-        self.output_dir = Path(output_dir) if output_dir else project_root / "outputs"
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-
         self.env = Environment(loader=FileSystemLoader(str(self.template_dir)))
         self.env.filters["currency"] = self._format_currency
 
@@ -57,6 +53,7 @@ class LOIGenerator:
         contract_type: str = "dts",  # "dts" or "agent"
         **kwargs
     ) -> str:
+        """Renders contract in memory and returns raw HTML string (Zero Disk Storage)."""
         template_name = "agent_purchase_agreement.html" if contract_type == "agent" else "dts_purchase_agreement.html"
         template = self.env.get_template(template_name)
         lead = lead_data or {}
@@ -102,12 +99,5 @@ class LOIGenerator:
             "is_attorney_state": state_code in self.ATTORNEY_STATES,
         }
 
-        rendered_html = template.render(**context)
-        timestamp = now.strftime("%Y%m%d_%H%M%S")
-        filename = f"{lead_id}_{contract_type.upper()}_{timestamp}.html"
-        filepath = self.output_dir / filename
-
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write(rendered_html)
-
-        return str(filepath)
+        # Return in-memory string directly
+        return template.render(**context)
