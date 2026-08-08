@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Purchase and Sale Agreement (Direct-To-Seller)</title>
+    <style>
+        @page {
+            size: letter;
+            margin: 0.75in;
+            @bottom-right {
+                content: "Page " counter(page) " of " counter(pages);
+                font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
+                font-size: 8pt;
+                color: #718096;
+            }
+        }
+        body { font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; color: #1a202c; line-height: 1.5; font-size: 10pt; }
+        .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #2b6cb0; padding-bottom: 12px; margin-bottom: 20px; }
+        .company-name { font-size: 16pt; font-weight: bold; color: #1a365d; text-transform: uppercase; }
+        .company-details { font-size: 8pt; color: #4a5568; text-align: right; }
+        .doc-title { text-align: center; font-size: 14pt; font-weight: bold; margin-bottom: 20px; color: #2d3748; }
+        .terms-table { width: 100%; border-collapse: collapse; margin-bottom: 20px; }
+        .terms-table th, .terms-table td { border: 1px solid #e2e8f0; padding: 8px 12px; text-align: left; }
+        .terms-table th { background-color: #f7fafc; font-size: 9pt; text-transform: uppercase; color: #4a5568; width: 35%; }
+        .section-title { font-weight: bold; font-size: 10pt; color: #2b6cb0; margin-top: 15px; margin-bottom: 5px; text-transform: uppercase; }
+        p, li { margin-bottom: 8px; text-align: justify; }
+        ol { padding-left: 20px; margin-top: 5px; }
+        .signature-container { margin-top: 30px; page-break-inside: avoid; }
+        .sig-grid { display: table; width: 100%; margin-top: 15px; }
+        .sig-col { display: table-cell; width: 48%; padding: 10px; vertical-align: top; background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px; }
+        .sig-col-space { display: table-cell; width: 4%; }
+        .sig-line { border-bottom: 1px solid #a0aec0; margin-top: 40px; margin-bottom: 5px; }
+        .page-break { page-break-before: always; }
+    </style>
+</head>
+<body>
+
+    <div class="header">
+        <div>
+            <div class="company-name">{{ buyer_company_name }}</div>
+            <div style="font-size: 8pt; color: #718096;">Real Estate Acquisitions</div>
+        </div>
+        <div class="company-details">
+            {{ buyer_address }}<br>
+            Phone: {{ buyer_phone }} | Email: {{ buyer_email }}
+        </div>
+    </div>
+
+    <div class="doc-title">PURCHASE & SALE AGREEMENT</div>
+
+    <p>This agreement is made on this <b>{{ offer_date }}</b>, by and between <b>{{ seller_name }}</b> ("Seller"), and <b>{{ buyer_company_name }} and/or assigns</b> ("Buyer").</p>
+
+    <table class="terms-table">
+        <tr><th>Property Address</th><td><b>{{ property_address }}</b></td></tr>
+        <tr><th>County / APN</th><td>{{ county_name }} County | APN: {{ parcel_id or 'N/A' }}</td></tr>
+        <tr><th>Purchase Price</th><td><b>{{ purchase_price | currency }}</b> (USD)</td></tr>
+        <tr><th>Earnest Money Deposit</th><td>{{ earnest_money | currency }}</td></tr>
+        <tr><th>Target Closing Date</th><td><b>{{ closing_date }}</b></td></tr>
+    </table>
+
+    <div class="section-title">Terms & Conditions</div>
+    <ol>
+        <li><b>DESCRIPTION OF PREMISES:</b> Property sold in AS-IS condition including all fixtures, built-in appliances, window coverings, and attached items. Anything left on premises post-close becomes Buyer's property.</li>
+        <li><b>CLOSING COSTS:</b> All closing costs, attorney fees, title fees, and transfer taxes to be paid by Buyer.</li>
+        <li><b>PRORATIONS & LIENS:</b> Property taxes, sewer, trash, HOA fees prorated to close. Seller shall pay in full any existing monetary liens from proceeds.</li>
+        <li><b>INSPECTION CONTINGENCY:</b> Buyer has until close of escrow to complete all inspections and approvals. Buyer may terminate at any time prior to close for full EMD refund.</li>
+        <li><b>NOVATION & ASSIGNMENT:</b> Buyer reserves the right to assign or novate this Agreement with a third-party purchaser. Seller agrees to cooperate fully to transfer title directly.</li>
+        <li><b>MLS & MARKETING RIGHTS:</b> Seller grants Buyer full rights to list the property on the Multiple Listing Service (MLS) and market the property in any capacity.</li>
+        <li><b>PROFIT ACKNOWLEDGEMENT:</b> Seller acknowledges Buyer is purchasing the property to make a profit and price may not represent full market value.</li>
+        <li><b>AUTHORIZATION TO DISCUSS MORTGAGE:</b> Seller authorizes {{ buyer_company_name }} to discuss loan balances, payoffs, and lien details with lenders.</li>
+    </ol>
+
+    <div class="signature-container">
+        <div class="section-title">Execution of Agreement</div>
+        <div class="sig-grid">
+            <div class="sig-col">
+                <b>BUYER: {{ buyer_company_name }}</b>
+                <div class="sig-line">{% raw %}{{signature, r1}}{% endraw %}</div>
+                <div style="font-size: 8pt;">Date: {% raw %}{{date, r1}}{% endraw %}</div>
+            </div>
+            <div class="sig-col-space"></div>
+            <div class="sig-col">
+                <b>SELLER: {{ seller_name }}</b>
+                <div class="sig-line">{% raw %}{{signature, r2}}{% endraw %}</div>
+                <div style="font-size: 8pt;">Date: {% raw %}{{date, r2}}{% endraw %}</div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ADDENDUM PAGE: LIMITED POWER OF ATTORNEY -->
+    <div class="page-break"></div>
+    <div class="header">
+        <div class="company-name">{{ buyer_company_name }}</div>
+        <div class="company-details">Limited Power of Attorney Addendum</div>
+    </div>
+
+    <div class="doc-title" style="font-size: 12pt;">AUTHORIZATION TO SIGN LISTING DOCS AND OFFERS</div>
+
+    <p>BE IT ACKNOWLEDGED that I/We, <b>{{ seller_name }}</b> ("Seller"), grant a limited authorization to <b>{{ buyer_company_name }} / {{ buyer_representative_name }}</b> as my "Attorney-in-Fact".</p>
+
+    <p>Said Attorney-in-Fact shall have full power and authority to undertake the following acts related to <b>{{ property_address }}</b>:</p>
+    <ol>
+        <li>List the property on all Multiple Listing Services (MLS) for marketing and selling purposes.</li>
+        <li>Execute listing agreements, addendums, disclosures, sales contracts, and addendums required for MLS disposition.</li>
+    </ol>
+
+    <p>In the event the original Purchase Agreement is novated, this authorization survives to facilitate the sale. This authorization shall automatically be revoked upon my death or incapacitation, provided any person relying upon this power of attorney shall have full rights to accept and rely upon the authority of the Attorney-in-Fact until in receipt of actual notice of revocation.</p>
+
+    <div class="signature-container">
+        <div class="sig-grid">
+            <div class="sig-col">
+                <b>SELLER AUTHORIZATION: {{ seller_name }}</b>
+                <div class="sig-line">{% raw %}{{signature, r2}}{% endraw %}</div>
+                <div style="font-size: 8pt;">Date: {% raw %}{{date, r2}}{% endraw %}</div>
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>

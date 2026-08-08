@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Real Estate Purchase and Sale Agreement (Agent Represented)</title>
+    <style>
+        @page {
+            size: letter;
+            margin: 0.75in;
+            @bottom-right {
+                content: "Page " counter(page) " of " counter(pages);
+                font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
+                font-size: 8pt;
+                color: #718096;
+            }
+        }
+        body { font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; color: #1a202c; line-height: 1.5; font-size: 10pt; }
+        .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #2b6cb0; padding-bottom: 12px; margin-bottom: 20px; }
+        .company-name { font-size: 16pt; font-weight: bold; color: #1a365d; text-transform: uppercase; }
+        .company-details { font-size: 8pt; color: #4a5568; text-align: right; }
+        .doc-title { text-align: center; font-size: 14pt; font-weight: bold; margin-bottom: 20px; color: #2d3748; }
+        .terms-table { width: 100%; border-collapse: collapse; margin-bottom: 20px; }
+        .terms-table th, .terms-table td { border: 1px solid #e2e8f0; padding: 8px 12px; text-align: left; }
+        .terms-table th { background-color: #f7fafc; font-size: 9pt; text-transform: uppercase; color: #4a5568; width: 35%; }
+        .section-title { font-weight: bold; font-size: 10pt; color: #2b6cb0; margin-top: 15px; margin-bottom: 5px; text-transform: uppercase; }
+        p, li { margin-bottom: 8px; text-align: justify; }
+        ol { padding-left: 20px; margin-top: 5px; }
+        .signature-container { margin-top: 30px; page-break-inside: avoid; }
+        .sig-grid { display: table; width: 100%; margin-top: 15px; }
+        .sig-col { display: table-cell; width: 48%; padding: 10px; vertical-align: top; background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px; }
+        .sig-col-space { display: table-cell; width: 4%; }
+        .sig-line { border-bottom: 1px solid #a0aec0; margin-top: 40px; margin-bottom: 5px; }
+    </style>
+</head>
+<body>
+
+    <div class="header">
+        <div>
+            <div class="company-name">{{ buyer_company_name }}</div>
+            <div style="font-size: 8pt; color: #718096;">Real Estate Acquisitions</div>
+        </div>
+        <div class="company-details">
+            {{ buyer_address }}<br>
+            Phone: {{ buyer_phone }} | Email: {{ buyer_email }}
+        </div>
+    </div>
+
+    <div class="doc-title">REAL ESTATE PURCHASE AND SALE AGREEMENT</div>
+
+    <p>This Agreement is entered into on <b>{{ offer_date }}</b>, by and between <b>{{ seller_name }}</b> ("Seller"), and <b>{{ buyer_company_name }} and/or assigns</b> ("Buyer").</p>
+
+    <table class="terms-table">
+        <tr><th>Property Address</th><td><b>{{ property_address }}</b></td></tr>
+        <tr><th>County / APN</th><td>{{ county_name }} County | APN: {{ parcel_id or 'N/A' }}</td></tr>
+        <tr><th>Purchase Price</th><td><b>{{ purchase_price | currency }}</b> (USD)</td></tr>
+        <tr><th>Earnest Money Deposit</th><td>{{ earnest_money | currency }}</td></tr>
+        <tr><th>Inspection Period</th><td><b>{{ due_diligence_days }} Calendar Days</b></td></tr>
+        <tr><th>Closing Date</th><td><b>{{ closing_date }}</b></td></tr>
+    </table>
+
+    <div class="section-title">Terms & Conditions</div>
+    <ol>
+        <li><b>PROPERTY CONDITION:</b> Property is sold in AS-IS, WHERE-IS condition, including all existing fixtures and attached systems.</li>
+        
+        <li><b>REAL ESTATE COMMISSIONS:</b> Seller is represented by <b>{{ listing_brokerage or 'Listing Brokerage of Record' }}</b>. <b>Buyer agrees to pay all real estate commissions</b> owed to the Listing Broker (and cooperating brokerages) associated with this transaction pursuant to the existing listing agreement. Seller shall have no financial obligation for commissions at closing.</li>
+        
+        <li><b>INSPECTION & ACCESS:</b> Buyer shall have <b>{{ due_diligence_days }} days</b> from Effective Date to conduct inspections. Seller shall grant Buyer, contractors, and assignees access during normal business hours. Buyer may cancel in writing during this period for a 100% refund of EMD.</li>
+        
+        <li><b>ASSIGNMENT:</b> Buyer retains the absolute right to assign this Agreement to a third-party assignee prior to closing without requiring additional approval from Seller or Listing Broker.</li>
+        
+        <li><b>CLOSING COSTS:</b> <b>Buyer agrees to pay 100% of all closing costs</b>, including title insurance, escrow fees, settlement fees, transfer taxes, and recording fees.</li>
+        
+        <li><b>EXISTING LIENS & DEDUCTIONS:</b> Seller is responsible for satisfying all existing monetary liens, back taxes, utility liens, HOA assessments, and mortgage payoffs. All such payoffs shall be <b>deducted directly from the Purchase Price written in this Agreement</b> and paid out of Seller's net proceeds at closing.</li>
+        
+        <li><b>DEFAULT:</b> If Buyer defaults post-inspection, EMD serves as sole liquidated damages. If Seller defaults, Buyer retains rights to specific performance or full EMD refund.</li>
+    </ol>
+
+    <div class="signature-container">
+        <div class="section-title">Execution of Agreement</div>
+        <div class="sig-grid">
+            <div class="sig-col">
+                <b>BUYER: {{ buyer_company_name }}</b>
+                <div class="sig-line">{% raw %}{{signature, r1}}{% endraw %}</div>
+                <div style="font-size: 8pt;">Date: {% raw %}{{date, r1}}{% endraw %}</div>
+            </div>
+            <div class="sig-col-space"></div>
+            <div class="sig-col">
+                <b>SELLER / AGENT AUTHORIZED SIGNER: {{ seller_name }}</b>
+                <div class="sig-line">{% raw %}{{signature, r2}}{% endraw %}</div>
+                <div style="font-size: 8pt;">Date: {% raw %}{{date, r2}}{% endraw %}</div>
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>
