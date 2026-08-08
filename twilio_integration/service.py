@@ -67,3 +67,13 @@ class TwilioService:
             body=body
         )
         return message.sid
+
+    def delete_recording(self, recording_sid: str) -> bool:
+        """Deletes a recording file from Twilio storage to prevent unnecessary storage costs."""
+        try:
+            self.client.recordings(recording_sid).delete()
+            print(f"🗑️ Twilio Recording {recording_sid} successfully deleted.")
+            return True
+        except Exception as e:
+            print(f"⚠️ Failed to delete Twilio recording {recording_sid}: {e}")
+            return False

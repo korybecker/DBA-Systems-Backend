@@ -1,6 +1,7 @@
 # backend/twilio/router.py
 
 import os
+import uuid
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 from .service import TwilioService
@@ -130,14 +131,12 @@ async def outbound_voice_webhook(request: Request, db: asyncpg.Connection = Depe
 
     xml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Dial callerId="{caller_id}">
+    <Dial callerId="{caller_id}" record="record-from-answer" recordingStatusCallback="/api/twilio/webhooks/recording">
         <Number>{to_number}</Number>
     </Dial>
 </Response>"""
 
     return Response(content=xml_response, media_type="application/xml")
-
-import uuid
 
 @router.post("/webhooks/voice/inbound")
 async def inbound_voice_webhook(request: Request, db: asyncpg.Connection = Depends(get_db)):
@@ -178,45 +177,59 @@ async def inbound_voice_webhook(request: Request, db: asyncpg.Connection = Depen
 async def voice_fallback_webhook(request: Request, db: asyncpg.Connection = Depends(get_db)):
     """
     Triggered when an inbound call goes unanswered or times out.
-    Moves the caller to the appropriate Callbacks list and plays voicemail greeting.
+    Moves caller to Callbacks list, records voicemail, and creates a call_logs entry.
     """
     form_data = await request.form()
     print("⚠️ Call Fallback Triggered:", dict(form_data))
 
     from_number = form_data.get("From")
+    call_sid = form_data.get("CallSid")
     dial_status = form_data.get("DialCallStatus", "")
 
-    # If the call was NOT answered live by WebRTC
+    lead_id = None
+    agent_id = None
+
     if dial_status != "completed" and from_number:
         # Check Agent
         agent = await db.fetchrow("SELECT id FROM agents WHERE phone = $1 AND deleted_at IS NULL", from_number)
         if agent:
+            agent_id = agent["id"]
             await db.execute(
                 "UPDATE agents SET list_id = 'agent-callbacks-list', updated_at = NOW()::text WHERE id = $1",
-                agent["id"]
+                agent_id
             )
         else:
             # Check Lead
             lead = await db.fetchrow("SELECT id FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL", from_number)
             if lead:
+                lead_id = lead["id"]
                 await db.execute(
                     "UPDATE leads SET list_id = 'prospect-callbacks-list', updated_at = NOW()::text WHERE id = $1",
-                    lead["id"]
+                    lead_id
                 )
             else:
                 # Fallback: Create new Prospect so zero calls are lost
-                new_id = str(uuid.uuid4())
+                lead_id = str(uuid.uuid4())
                 to_number = form_data.get("To")
                 await db.execute("""
                     INSERT INTO leads (id, address, owner_phone, kanban_stage, list_id, assigned_caller_id, created_at, updated_at)
                     VALUES ($1, $2, $3, 'Prospect', 'prospect-callbacks-list', $4, NOW()::text, NOW()::text)
-                """, new_id, f"Inbound Call ({from_number})", from_number, to_number)
+                """, lead_id, f"Inbound Call ({from_number})", from_number, to_number)
 
-    # TwiML Voicemail Greeting
+        # Log inbound missed call to call_logs with timestamp
+        if call_sid:
+            log_id = str(uuid.uuid4())
+            await db.execute("""
+                INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, disposition, created_at)
+                VALUES ($1, $2, $3, $4, 'inbound', 'missed', NOW()::text)
+                ON CONFLICT (call_sid) DO NOTHING
+            """, log_id, call_sid, lead_id, agent_id)
+
+    # TwiML Voicemail Greeting with recording callback
     xml_response = """<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Say>Thank you for calling Driven By Assets. Please leave a message after the tone.</Say>
-    <Record maxLength="120" />
+    <Record maxLength="120" action="/api/twilio/webhooks/voicemail" />
 </Response>"""
 
     return Response(content=xml_response, media_type="application/xml")
@@ -262,3 +275,104 @@ async def caller_lookup(phone: str, db: asyncpg.Connection = Depends(get_db)):
         "detail": clean_phone,
         "id": None
     }
+
+@router.post("/webhooks/recording")
+async def recording_webhook(request: Request, db: asyncpg.Connection = Depends(get_db)):
+    """
+    Twilio posts here when an outbound call recording MP3 is ready.
+    Saves recording details into call_logs.
+    """
+    form_data = await request.form()
+    print("🎙️ Recording Callback Received:", dict(form_data))
+
+    call_sid = form_data.get("CallSid")
+    recording_sid = form_data.get("RecordingSid")
+    recording_url = form_data.get("RecordingUrl")
+    duration = int(form_data.get("RecordingDuration", 0))
+
+    if call_sid and recording_url:
+        mp3_url = f"{recording_url}.mp3"
+        log_id = str(uuid.uuid4())
+
+        await db.execute("""
+            INSERT INTO call_logs (id, call_sid, recording_sid, direction, duration, recording_url, created_at)
+            VALUES ($1, $2, $3, 'outbound', $4, $5, NOW()::text)
+            ON CONFLICT (call_sid) DO UPDATE 
+            SET recording_sid = EXCLUDED.recording_sid,
+                recording_url = EXCLUDED.recording_url,
+                duration = EXCLUDED.duration
+        """, log_id, call_sid, recording_sid, duration, mp3_url)
+
+    return Response(content="<Response></Response>", media_type="application/xml")
+
+
+@router.post("/webhooks/voicemail")
+async def voicemail_webhook(request: Request, db: asyncpg.Connection = Depends(get_db)):
+    """
+    Twilio posts here when an inbound voicemail recording is ready.
+    Attaches the audio URL to the recent inbound call_logs entry.
+    """
+    form_data = await request.form()
+    print("📟 Voicemail Callback Received:", dict(form_data))
+
+    call_sid = form_data.get("CallSid")
+    recording_sid = form_data.get("RecordingSid")
+    recording_url = form_data.get("RecordingUrl")
+    duration = int(form_data.get("RecordingDuration", 0))
+
+    if call_sid and recording_url:
+        mp3_url = f"{recording_url}.mp3"
+        await db.execute("""
+            UPDATE call_logs 
+            SET recording_sid = $1, recording_url = $2, duration = $3 
+            WHERE call_sid = $4
+        """, recording_sid, mp3_url, duration, call_sid)
+
+    return Response(content="<Response></Response>", media_type="application/xml")
+
+
+@router.get("/call-logs")
+async def get_call_logs(
+    lead_id: str = None, 
+    agent_id: str = None, 
+    db: asyncpg.Connection = Depends(get_db)
+):
+    """Fetches call logs for a specific Lead or Agent."""
+    if lead_id:
+        rows = await db.fetch(
+            "SELECT * FROM call_logs WHERE lead_id = $1 ORDER BY created_at DESC", 
+            str(lead_id)
+        )
+    elif agent_id:
+        rows = await db.fetch(
+            "SELECT * FROM call_logs WHERE agent_id = $1 ORDER BY created_at DESC", 
+            str(agent_id)
+        )
+    else:
+        return []
+
+    return [dict(row) for row in rows]
+
+class DispositionCleanupRequest(BaseModel):
+    call_sid: str
+    disposition: str
+
+@router.post("/disposition-cleanup")
+async def disposition_cleanup(req: DispositionCleanupRequest, db: asyncpg.Connection = Depends(get_db)):
+    """
+    Called after dispositioning. If disposition is Dead or No Answer,
+    purges audio from Twilio storage to keep costs at zero.
+    """
+    row = await db.fetchrow("SELECT recording_sid FROM call_logs WHERE call_sid = $1", req.call_sid)
+    
+    # Update disposition tag
+    await db.execute("UPDATE call_logs SET disposition = $1 WHERE call_sid = $2", req.disposition, req.call_sid)
+
+    if req.disposition in ("Dead", "No Answer") and row and row["recording_sid"]:
+        # Delete audio file from Twilio
+        twilio_svc.delete_recording(row["recording_sid"])
+        # Clear URL from database record
+        await db.execute("UPDATE call_logs SET recording_url = NULL, recording_sid = NULL WHERE call_sid = $1", req.call_sid)
+        return {"status": "purged"}
+
+    return {"status": "retained"}
