@@ -110,6 +110,7 @@ async def outbound_voice_webhook(request: Request, db: asyncpg.Connection = Depe
     elif to_number:
         lead_row = await db.fetchrow("SELECT id, assigned_caller_id FROM leads WHERE owner_phone = $1", to_number)
         if lead_row:
+            lead_id = lead_row["id"]  # 👈 FIX: Assign lead_id from lookup row
             if lead_row["assigned_caller_id"] in active_numbers:
                 caller_id = lead_row["assigned_caller_id"]
             else:
@@ -118,6 +119,7 @@ async def outbound_voice_webhook(request: Request, db: asyncpg.Connection = Depe
         else:
             agent_row = await db.fetchrow("SELECT id, assigned_caller_id FROM agents WHERE phone = $1", to_number)
             if agent_row:
+                agent_id = agent_row["id"]  # 👈 FIX: Assign agent_id from lookup row
                 if agent_row["assigned_caller_id"] in active_numbers:
                     caller_id = agent_row["assigned_caller_id"]
                 else:
@@ -319,20 +321,39 @@ async def recording_webhook(request: Request, db: asyncpg.Connection = Depends(g
     lead_id = request.query_params.get("lead_id")
     agent_id = request.query_params.get("agent_id")
 
+    # Sanitize stringified nulls
+    if lead_id in ("", "None", "undefined", "null"):
+        lead_id = None
+    if agent_id in ("", "None", "undefined", "null"):
+        agent_id = None
+
     if call_sid and recording_url:
         mp3_url = f"{recording_url}.mp3"
-        log_id = str(uuid.uuid4())
 
-        await db.execute("""
-            INSERT INTO call_logs (id, call_sid, recording_sid, lead_id, agent_id, direction, duration, recording_url, created_at)
-            VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, NOW()::text)
-            ON CONFLICT (call_sid) DO UPDATE 
-            SET recording_sid = EXCLUDED.recording_sid,
-                recording_url = EXCLUDED.recording_url,
-                duration = EXCLUDED.duration,
-                lead_id = COALESCE(call_logs.lead_id, EXCLUDED.lead_id),
-                agent_id = COALESCE(call_logs.agent_id, EXCLUDED.agent_id)
-        """, log_id, call_sid, recording_sid, lead_id, agent_id, duration, mp3_url)
+        # 1. Direct UPDATE for existing outbound call records
+        updated_row = await db.execute("""
+            UPDATE call_logs 
+            SET recording_sid = $1,
+                recording_url = $2,
+                duration = $3,
+                lead_id = COALESCE(call_logs.lead_id, $4),
+                agent_id = COALESCE(call_logs.agent_id, $5)
+            WHERE call_sid = $6
+        """, recording_sid, mp3_url, duration, lead_id, agent_id, call_sid)
+
+        # 2. Fallback: If no call log row existed yet for this CallSid, insert a new record
+        if updated_row == "UPDATE 0":
+            log_id = str(uuid.uuid4())
+            await db.execute("""
+                INSERT INTO call_logs (id, call_sid, recording_sid, lead_id, agent_id, direction, duration, recording_url, created_at)
+                VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, NOW()::text)
+                ON CONFLICT (call_sid) DO UPDATE 
+                SET recording_sid = EXCLUDED.recording_sid,
+                    recording_url = EXCLUDED.recording_url,
+                    duration = EXCLUDED.duration,
+                    lead_id = COALESCE(call_logs.lead_id, EXCLUDED.lead_id),
+                    agent_id = COALESCE(call_logs.agent_id, EXCLUDED.agent_id)
+            """, log_id, call_sid, recording_sid, lead_id, agent_id, duration, mp3_url)
 
     return Response(content="<Response></Response>", media_type="application/xml")
 
