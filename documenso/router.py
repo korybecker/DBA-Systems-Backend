@@ -29,8 +29,6 @@ class SendOfferRequest(BaseModel):
     recipient_email: str
     recipient_name: Optional[str] = "Property Owner"
 
-    from pathlib import Path
-
 def get_outputs_dir(request: Request) -> Path:
     outputs_dir = getattr(request.app.state, 'outputs_dir', None)
     if outputs_dir is None:
