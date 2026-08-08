@@ -113,15 +113,16 @@ async def create_event(
 async def list_events(
     agent_id: Optional[str] = None,
     lead_id: Optional[str] = None,
+    date: Optional[str] = None,
     db: asyncpg.Connection = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     """
     GET /api/events
-    Fetch a list of events, optionally filtered by agent_id or lead_id.
+    Fetch a list of events, optionally filtered by agent_id, lead_id, or date (YYYY-MM-DD).
     """
     service = EventService(db)
-    events = await service.get_events(agent_id=agent_id, lead_id=lead_id)
+    events = await service.get_events(agent_id=agent_id, lead_id=lead_id, date=date)
     
     return {"items": [EventResponse(**e).model_dump() for e in events]}
 

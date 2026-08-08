@@ -46,8 +46,13 @@ class EventService:
         )
         return dict(row) if row else None
 
-    async def get_events(self, agent_id: str | None = None, lead_id: str | None = None) -> list[dict]:
-        """Fetch pending events optionally filtered by agent_id or lead_id."""
+    async def get_events(
+        self,
+        agent_id: str | None = None,
+        lead_id: str | None = None,
+        date: str | None = None,
+    ) -> list[dict]:
+        """Fetch pending events optionally filtered by agent_id, lead_id, or date (YYYY-MM-DD)."""
         conditions = ["deleted_at IS NULL"]
         params = []
         idx = 1
@@ -60,6 +65,12 @@ class EventService:
         if lead_id:
             conditions.append(f"lead_id = ${idx}")
             params.append(lead_id)
+            idx += 1
+
+        if date:
+            # Matches ISO timestamps starting with YYYY-MM-DD (e.g., '2026-08-08%')
+            conditions.append(f"event_time LIKE ${idx}")
+            params.append(f"{date}%")
             idx += 1
 
         where_clause = " AND ".join(conditions)
@@ -75,7 +86,7 @@ class EventService:
         
         rows = await self.db.fetch(query, *params)
         return [dict(row) for row in rows]
-
+    
     async def soft_delete_event(self, event_id: str) -> bool:
         now = datetime.now(timezone.utc).isoformat()
         status = await self.db.execute(
