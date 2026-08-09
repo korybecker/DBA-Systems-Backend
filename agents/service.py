@@ -13,12 +13,15 @@ from typing import Optional
 
 import asyncpg
 
+from twilio_integration.service import TwilioService
+
 
 class AgentService:
     """Service class for agent database operations."""
     
     def __init__(self, db: asyncpg.Connection):
         self.db = db
+        self.twilio_svc = TwilioService()
     
     async def create_agent(self, data: dict) -> str:
         agent_id = str(uuid.uuid4())
@@ -218,17 +221,63 @@ class AgentService:
         return await self.get_agent_by_id(agent_id)
 
     async def permanent_delete_agent(self, agent_id: str) -> bool:
+        """
+        Permanently deletes an agent.
+        Cascades Twilio audio purges, deletes events/logs, and nullifies lead assignments.
+        """
+        # 1. Purge Twilio recordings
+        logs = await self.db.fetch(
+            "SELECT recording_sid FROM call_logs WHERE agent_id = $1 AND recording_sid IS NOT NULL", 
+            agent_id
+        )
+        for log in logs:
+            self.twilio_svc.delete_recording(log["recording_sid"])
+            
+        # 2. Cascade delete events and call logs
+        await self.db.execute("DELETE FROM call_logs WHERE agent_id = $1", agent_id)
+        await self.db.execute("DELETE FROM events WHERE agent_id = $1", agent_id)
+        
+        # 3. SAFETY: Nullify agent_id on any associated leads (Do NOT delete the leads)
+        await self.db.execute("UPDATE leads SET agent_id = NULL WHERE agent_id = $1", agent_id)
+        
+        # 4. Final permanent deletion
         status = await self.db.execute(
             "DELETE FROM agents WHERE id = $1 AND deleted_at IS NOT NULL",
             agent_id
         )
         return int(status.split()[-1]) > 0
 
-    async def get_trashed_agents(self) -> list[dict]:
-        rows = await self.db.fetch(
-            "SELECT * FROM agents WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC"
+    async def bulk_permanent_delete(self, agent_ids: list[str]) -> int:
+        count = 0
+        for agent_id in agent_ids:
+            if await self.permanent_delete_agent(agent_id):
+                count += 1
+        return count
+
+    async def bulk_restore(self, agent_ids: list[str]) -> int:
+        status = await self.db.execute(
+            "UPDATE agents SET deleted_at = NULL WHERE id = ANY($1)", 
+            agent_ids
         )
-        return [dict(row) for row in rows]
+        return int(status.split()[-1])
+
+    async def empty_trash(self) -> int:
+        rows = await self.db.fetch("SELECT id FROM agents WHERE deleted_at IS NOT NULL")
+        count = 0
+        for row in rows:
+            if await self.permanent_delete_agent(row["id"]):
+                count += 1
+        return count
+
+    async def get_trashed_agents(self, page: int = 1, per_page: int = 50) -> tuple[list[dict], int]:
+        offset = (page - 1) * per_page
+        total = await self.db.fetchval("SELECT COUNT(*) FROM agents WHERE deleted_at IS NOT NULL")
+        
+        rows = await self.db.fetch(
+            "SELECT * FROM agents WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT $1 OFFSET $2",
+            per_page, offset
+        )
+        return [dict(row) for row in rows], total or 0
 
     async def email_exists(self, email: str) -> bool:
         row = await self.db.fetchrow(
