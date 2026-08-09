@@ -56,7 +56,18 @@ class DocumensoService:
                 )
                 create_res.raise_for_status()
                 doc_data = create_res.json()
-                document_id = doc_data["id"]
+                
+                # Robustly extract document ID across different Documenso API response variants
+                document_id = (
+                    doc_data.get("id") or 
+                    doc_data.get("documentId") or 
+                    doc_data.get("data", {}).get("id") or
+                    doc_data.get("data", {}).get("documentId")
+                )
+                
+                if not document_id:
+                    logger.error(f"Documenso unexpected response payload: {doc_data}")
+                    raise ValueError(f"Could not extract document ID from Documenso response: {doc_data}")
 
                 # 2. Upload the In-Memory PDF (Multipart)
                 files = {
