@@ -6,6 +6,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any
 import re
 from jinja2 import Environment, FileSystemLoader
+from weasyprint import HTML
 
 class LOIGenerator:
     ATTORNEY_STATES = {"GA", "NY", "NC", "SC", "MA", "CT", "DE", "ME", "MD", "NH", "NJ", "RI", "VT", "WV"}
@@ -42,6 +43,13 @@ class LOIGenerator:
         elif state_code in self.CST_STATES: return "CST"
         elif state_code in self.MST_STATES: return "MST"
         return "PST"
+
+    def generate_pdf_bytes(self, html_content: str) -> bytes:
+        """
+        Converts a raw HTML string directly into a PDF byte buffer in memory,
+        bypassing physical disk storage.
+        """
+        return HTML(string=html_content).write_pdf()
 
     def generate_cash_loi(
         self,

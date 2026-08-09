@@ -14,18 +14,18 @@ class DocumensoService:
 
     async def send_contract_for_signature(
         self,
-        file_path: str,
+        pdf_bytes: bytes,
         recipient_email: str,
         recipient_name: str,
         lead_id: str,
         title: str = "Purchase and Sale Agreement"
     ) -> Dict[str, Any]:
         """
-        Creates a document in Documenso, attaches recipient field, and sends signing email.
-        Falls back to Mock mode if unconfigured.
+        Creates a document in Documenso, uploads the in-memory PDF, attaches 
+        the recipient field, and sends the signing email.
         """
         if self.api_key == "mock_key" or "mock" in self.api_url:
-            logger.info(f"📄 [MOCK DOCUMENSO] Contract '{file_path}' prepared for {recipient_email} (Lead ID: {lead_id})")
+            logger.info(f"📄 [MOCK DOCUMENSO] Contract prepared in-memory for {recipient_email} (Lead ID: {lead_id})")
             return {
                 "document_id": f"doc_mock_{lead_id}",
                 "status": "SENT",
@@ -33,8 +33,7 @@ class DocumensoService:
             }
 
         headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json"
+            "Authorization": f"Bearer {self.api_key}"
         }
 
         async with httpx.AsyncClient() as client:
@@ -43,13 +42,23 @@ class DocumensoService:
                 create_res = await client.post(
                     f"{self.api_url}/documents",
                     json={"title": title, "meta": {"lead_id": lead_id}},
-                    headers=headers
+                    headers={**headers, "Content-Type": "application/json"}
                 )
                 create_res.raise_for_status()
-                doc_data = create_res.json()
-                document_id = doc_data["id"]
+                document_id = create_res.json()["id"]
 
-                # 2. Add Recipient
+                # 2. Upload the In-Memory PDF (Multipart)
+                files = {
+                    'upload': (f"contract_{lead_id}.pdf", pdf_bytes, "application/pdf")
+                }
+                upload_res = await client.post(
+                    f"{self.api_url}/documents/{document_id}/upload",
+                    files=files,
+                    headers=headers # httpx automatically handles the multipart boundary header
+                )
+                upload_res.raise_for_status()
+
+                # 3. Add Recipient
                 recipient_res = await client.post(
                     f"{self.api_url}/documents/{document_id}/recipients",
                     json={
@@ -57,14 +66,14 @@ class DocumensoService:
                         "name": recipient_name,
                         "role": "SIGNER"
                     },
-                    headers=headers
+                    headers={**headers, "Content-Type": "application/json"}
                 )
                 recipient_res.raise_for_status()
 
-                # 3. Send Document via Email from acquisitions@drivenbyassets.com
+                # 4. Send Document
                 send_res = await client.post(
                     f"{self.api_url}/documents/{document_id}/send",
-                    headers=headers
+                    headers={**headers, "Content-Type": "application/json"}
                 )
                 send_res.raise_for_status()
 

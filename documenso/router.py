@@ -86,15 +86,66 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
         contract_type=contract_type
     )
 
+    # Convert HTML directly to PDF bytes in RAM
+    pdf_bytes = generator.generate_pdf_bytes(html_content)
+
+    # Dispatch to Documenso
+    owner_name = lead_data.get('owner_name') or lead_data.get('full_name') or "Property Owner"
+    documenso_res = await documenso_svc.send_contract_for_signature(
+        pdf_bytes=pdf_bytes,
+        recipient_email=req.recipient_email,
+        recipient_name=owner_name,
+        lead_id=lead_id
+    )
+    document_id = documenso_res["document_id"]
+
+    # Commit state & document tracking to database
     await db.execute("""
         UPDATE leads 
-        SET kanban_stage = 'Offer Generated', updated_at = $1
-        WHERE id = $2
-    """, now_iso, lead_id)
+        SET kanban_stage = 'Offer Generated', 
+            updated_at = $1,
+            documenso_document_id = $2
+        WHERE id = $3
+    """, now_iso, document_id, lead_id)
 
+    # Return success without bloating network response with raw HTML
     return {
         "status": "success",
         "lead_id": lead_id,
-        "html_content": html_content,
+        "document_id": document_id,
         "contract_type": contract_type
     }
+
+@router.post("/webhook")
+async def documenso_webhook(request: Request, db: asyncpg.Connection = Depends(get_db)):
+    """
+    Receives webhook events from Documenso (such as document completion)
+    and updates the lead's kanban stage to 'Under Contract'.
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return {"status": "ignored", "reason": "invalid json"}
+
+    # Extract event type and data payload structure from Documenso webhook
+    event_type = body.get("event") or body.get("type", "")
+    payload = body.get("data") or body.get("payload") or body
+
+    # Intercept document completion events
+    if "completed" in str(event_type).lower() or payload.get("status") == "COMPLETED":
+        doc_id = payload.get("id") or payload.get("documentId")
+        
+        if doc_id:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            
+            # Update the lead kanban stage and contract signed timestamp
+            await db.execute("""
+                UPDATE leads 
+                SET kanban_stage = 'Under Contract',
+                    contract_signed_at = $1,
+                    updated_at = $1
+                WHERE documenso_document_id = $2
+            """, now_iso, doc_id)
+
+    # Immediately acknowledge receipt with 200 OK to prevent timeout retries
+    return {"status": "success"}
