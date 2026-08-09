@@ -545,7 +545,7 @@ async def amd_webhook(request: Request, db: asyncpg.Connection = Depends(get_db)
     <Hangup/>
 </Response>"""
             
-            # Execute live call update
+            # Execute live call update to trigger immediate WebRTC disconnect
             twilio_svc.client.calls(call_sid).update(twiml=tts_twiml)
 
             # Update call log disposition
