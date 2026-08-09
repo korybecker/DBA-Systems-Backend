@@ -108,8 +108,9 @@ async def get_calendar(
         SELECT
             e.id, e.event_time, e.status, e.lead_id, e.agent_id,
             l.address, l.kanban_stage, l.owner_name, l.owner_phone,
-            l.listed_price, l.lead_source, e.outcome_notes AS lead_notes,
-            a.full_name AS agent_name, a.phone AS agent_phone
+            l.owner_email, l.listed_price, l.lead_source,
+            e.outcome_notes AS lead_notes,
+            a.full_name AS agent_name, a.phone AS agent_phone, a.email AS agent_email
         FROM events e
         LEFT JOIN leads l ON e.lead_id = l.id
         LEFT JOIN agents a ON e.agent_id = a.id
@@ -139,9 +140,11 @@ async def get_calendar(
             id=row["id"], event_time=event_time, status=row["status"],
             lead_id=row["lead_id"], agent_id=row["agent_id"], address=row["address"],
             kanban_stage=row["kanban_stage"], owner_name=row["owner_name"],
-            owner_phone=row["owner_phone"], listed_price=listed_price_dollars,
+            owner_phone=row["owner_phone"], owner_email=row["owner_email"],
+            listed_price=listed_price_dollars,
             lead_source=row["lead_source"], lead_notes=row["lead_notes"],
             agent_name=row["agent_name"], agent_phone=row["agent_phone"],
+            agent_email=row["agent_email"],
         )
 
         if date_key not in days:

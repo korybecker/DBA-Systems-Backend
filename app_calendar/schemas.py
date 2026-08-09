@@ -30,6 +30,7 @@ class CalendarDayItem(BaseModel):
     kanban_stage: Optional[str] = Field(None, description="Current Kanban stage (from lead)")
     owner_name: Optional[str] = Field(None, description="Seller/owner name (from lead)")
     owner_phone: Optional[str] = Field(None, description="Seller/owner phone (from lead)")
+    owner_email: Optional[str] = Field(None, description="Seller/owner email (from lead)")
     listed_price: Optional[float] = Field(
         None, description="Listed price in dollars (converted from cents, from lead)"
     )
@@ -39,6 +40,7 @@ class CalendarDayItem(BaseModel):
     # Joined fields from agents table
     agent_name: Optional[str] = Field(None, description="Agent full name (from agent)")
     agent_phone: Optional[str] = Field(None, description="Agent phone (from agent)")
+    agent_email: Optional[str] = Field(None, description="Agent email (from agent)")
 
 
 class CalendarResponse(BaseModel):
