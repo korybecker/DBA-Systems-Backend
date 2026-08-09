@@ -176,15 +176,37 @@ async def ingest_lead(
     }
 
     # Resolve agent: if the payload contains agent details (name/email/phone)
-    # but no explicit agent_id, look up or create the agent by email.
+    # but no explicit agent_id, look up or create the agent.
+    #
+    # Conflict resolution chain (first match wins) — guarantees the same
+    # Zillow agent is never duplicated in the agents table, so every
+    # scraped listing links to ONE agent record and all of them show up
+    # together in agent details and the agent power dialer:
+    #   1. Exact email match (bookmarklet emails are deterministic per agent)
+    #   2. Normalized phone match (catches legacy/variant placeholder emails)
+    #   3. Name match scoped to scraped agents (when no usable phone)
     if data.agent_id is None and data.agent_name and data.agent_email and data.agent_phone:
-        from agents.service import AgentService
-        import uuid
-        from datetime import datetime, timezone
-        
         agent_service = AgentService(db)
-        existing_agent = await agent_service.get_agent_by_email(data.agent_email)
-        
+
+        # 1. Email identity. Include soft-deleted rows: the email column is
+        #    UNIQUE across ALL rows, so a trashed agent re-scraped from a new
+        #    listing must be restored and linked — never duplicated or crashed on.
+        existing_agent = await agent_service.get_agent_by_email(data.agent_email, include_deleted=True)
+
+        if existing_agent and existing_agent.get("deleted_at"):
+            restored = await agent_service.restore_agent(existing_agent["id"])
+            existing_agent = restored or existing_agent
+
+        # 2. Phone identity (digit-normalized) for scrapes whose placeholder
+        #    email differs from the stored one (e.g. legacy zpid-suffixed rows).
+        if existing_agent is None:
+            existing_agent = await agent_service.get_agent_by_phone(data.agent_phone)
+
+        # 3. Name identity, scoped to scraped agents, when the scrape carries
+        #    no usable phone ('N/A').
+        if existing_agent is None:
+            existing_agent = await agent_service.get_scraped_agent_by_name(data.agent_name)
+
         if existing_agent:
             # STRICT 1-TO-1 RELATIONSHIP:
             # If the agent already exists, we do nothing to their list assignment.

@@ -7,6 +7,7 @@ Handles CRUD operations for agents with soft-delete support.
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -60,10 +61,71 @@ class AgentService:
         )
         return dict(row) if row else None
     
-    async def get_agent_by_email(self, email: str) -> Optional[dict]:
+    async def get_agent_by_email(self, email: str, include_deleted: bool = False) -> Optional[dict]:
+        """
+        Look up an agent by exact email match.
+
+        Args:
+            email: Email address (normalized to lower/strip before query).
+            include_deleted: When True, also matches soft-deleted rows.
+                Used by webhook ingestion so a re-scraped agent that was
+                trashed can be restored instead of crashing on the UNIQUE
+                email constraint or creating a duplicate.
+        """
+        deleted_clause = "" if include_deleted else "AND deleted_at IS NULL"
         row = await self.db.fetchrow(
-            "SELECT * FROM agents WHERE email = $1 AND deleted_at IS NULL",
+            f"SELECT * FROM agents WHERE email = $1 {deleted_clause}",
             email.lower().strip()
+        )
+        return dict(row) if row else None
+
+    async def get_agent_by_phone(self, phone: str) -> Optional[dict]:
+        """
+        Look up an agent by phone number using digit-only normalization
+        (last 10 digits) on both sides, so '(314) 555-1234', '314-555-1234'
+        and '+1 314 555 1234' all match the same record.
+
+        Returns None when the input carries fewer than 10 digits
+        (e.g. 'N/A' placeholders from the bookmarklet).
+        """
+        digits = re.sub(r"\D", "", phone or "")
+        if len(digits) < 10:
+            return None
+        phone_key = digits[-10:]
+        row = await self.db.fetchrow(
+            """
+            SELECT * FROM agents
+            WHERE right(regexp_replace(phone, '\\D', '', 'g'), 10) = $1
+              AND deleted_at IS NULL
+            ORDER BY created_at ASC
+            LIMIT 1
+            """,
+            phone_key
+        )
+        return dict(row) if row else None
+
+    async def get_scraped_agent_by_name(self, full_name: str) -> Optional[dict]:
+        """
+        Look up a scraped agent by normalized full name.
+
+        Scoped to agents with placeholder '@scraped.com' emails so that
+        manually-created agents who happen to share a name are never
+        auto-merged. Used as the last-resort dedup key when a scrape
+        carries no usable phone number.
+        """
+        name_key = (full_name or "").strip().lower()
+        if not name_key:
+            return None
+        row = await self.db.fetchrow(
+            """
+            SELECT * FROM agents
+            WHERE lower(btrim(full_name)) = $1
+              AND email LIKE '%@scraped.com'
+              AND deleted_at IS NULL
+            ORDER BY created_at ASC
+            LIMIT 1
+            """,
+            name_key
         )
         return dict(row) if row else None
 
