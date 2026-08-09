@@ -8,9 +8,10 @@ Based on SYSTEM_DESIGN.md Section 3.6.
 from __future__ import annotations
 
 from typing import Optional
+from pydantic import BaseModel
 from math import ceil
 
-from fastapi import APIRouter, Depends, Request, HTTPException, status
+from fastapi import APIRouter, Depends, Request, HTTPException, status, Query
 from fastapi.responses import Response
 
 from agents.schemas import (
@@ -24,6 +25,8 @@ from leads.router import get_current_user
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
 
+class BulkActionRequest(BaseModel):
+    ids: list[str]
 
 @router.post(
     "",
@@ -122,7 +125,6 @@ async def list_agents(
         pages=pages
     )
 
-
 @router.get(
     "/trash",
     response_model=AgentListResponse,
@@ -132,24 +134,58 @@ async def list_agents(
 )
 async def list_trashed_agents(
     request: Request,
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=100),
     current_user: dict = Depends(get_current_user)
 ):
     """
-    List all soft-deleted agents.
+    List all soft-deleted agents with pagination.
     """
     from agents.service import AgentService
 
     service = AgentService(request.app.state.db)
-    agents = await service.get_trashed_agents()
+    agents, total = await service.get_trashed_agents(page=page, per_page=per_page)
+    pages = ceil(total / per_page) if total > 0 else 0
 
     return AgentListResponse(
         items=[AgentResponse(**a) for a in agents],
-        total=len(agents),
-        page=1,
-        per_page=len(agents) or 1,
-        pages=1,
+        total=total,
+        page=page,
+        per_page=per_page,
+        pages=pages,
     )
 
+@router.post("/trash/bulk-restore", summary="Bulk restore trashed agents")
+async def bulk_restore_agents(
+    request: Request, 
+    data: BulkActionRequest, 
+    current_user: dict = Depends(get_current_user)
+):
+    from agents.service import AgentService
+    service = AgentService(request.app.state.db)
+    count = await service.bulk_restore(data.ids)
+    return {"restored_count": count}
+
+@router.post("/trash/bulk-permanent-delete", summary="Bulk permanent delete agents")
+async def bulk_permanent_delete_agents(
+    request: Request, 
+    data: BulkActionRequest, 
+    current_user: dict = Depends(get_current_user)
+):
+    from agents.service import AgentService
+    service = AgentService(request.app.state.db)
+    count = await service.bulk_permanent_delete(data.ids)
+    return {"deleted_count": count}
+
+@router.post("/trash/empty", summary="Empty the trash for agents")
+async def empty_agents_trash(
+    request: Request, 
+    current_user: dict = Depends(get_current_user)
+):
+    from agents.service import AgentService
+    service = AgentService(request.app.state.db)
+    count = await service.empty_trash()
+    return {"deleted_count": count}
 
 @router.get(
     "/{agent_id}",
