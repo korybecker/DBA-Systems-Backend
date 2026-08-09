@@ -110,7 +110,7 @@ async def outbound_voice_webhook(request: Request, db: asyncpg.Connection = Depe
     elif to_number:
         lead_row = await db.fetchrow("SELECT id, assigned_caller_id FROM leads WHERE owner_phone = $1", to_number)
         if lead_row:
-            lead_id = lead_row["id"]  # 👈 FIX: Assign lead_id from lookup row
+            lead_id = lead_row["id"]
             if lead_row["assigned_caller_id"] in active_numbers:
                 caller_id = lead_row["assigned_caller_id"]
             else:
@@ -119,7 +119,7 @@ async def outbound_voice_webhook(request: Request, db: asyncpg.Connection = Depe
         else:
             agent_row = await db.fetchrow("SELECT id, assigned_caller_id FROM agents WHERE phone = $1", to_number)
             if agent_row:
-                agent_id = agent_row["id"]  # 👈 FIX: Assign agent_id from lookup row
+                agent_id = agent_row["id"]
                 if agent_row["assigned_caller_id"] in active_numbers:
                     caller_id = agent_row["assigned_caller_id"]
                 else:
@@ -132,7 +132,7 @@ async def outbound_voice_webhook(request: Request, db: asyncpg.Connection = Depe
 
     print(f"🔗 Bridging WebRTC call from (Sticky ID: {caller_id}) to destination {to_number}")
 
-    # Construct dynamic query string so Twilio echoes the IDs back in the recording webhook
+    # Construct dynamic query string so Twilio echoes the IDs back in webhooks
     query_params = []
     if lead_id:
         query_params.append(f"lead_id={lead_id}")
@@ -157,7 +157,7 @@ async def outbound_voice_webhook(request: Request, db: asyncpg.Connection = Depe
     xml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Dial callerId="{caller_id}" record="record-from-answer" recordingStatusCallback="{recording_callback}">
-        <Number machineDetection="Enable" asyncAmd="true" asyncAmdStatusCallback="{amd_callback}">
+        <Number machineDetection="Enable" amdStatusCallback="{amd_callback}">
             {to_number}
         </Number>
     </Dial>
