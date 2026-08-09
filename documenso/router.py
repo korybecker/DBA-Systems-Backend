@@ -37,29 +37,40 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
 
     # 1. AGENTS DIALER FLOW
     if req.dialer_source == "agents":
-        agent = await db.fetchrow("SELECT * FROM agents WHERE id = $1", entity_id)
-        if not agent:
-            raise HTTPException(status_code=404, detail="Agent record not found")
-        
-        existing_lead = await db.fetchrow(
-            "SELECT * FROM leads WHERE owner_email = $1 OR owner_name = $2", 
-            req.recipient_email, agent['full_name']
-        )
-        if existing_lead:
-            lead_id = str(existing_lead['id'])
-            lead_data = dict(existing_lead)
+        # Check if entity_id is already a lead (passed via selectedPropertyId from the UI)
+        lead = await db.fetchrow("SELECT * FROM leads WHERE id = $1", entity_id)
+        if lead:
+            lead_id = str(lead['id'])
+            lead_data = dict(lead)
+            agent = await db.fetchrow("SELECT * FROM agents WHERE id = $1", lead['agent_id'])
+            if req.recipient_email and not lead.get('owner_email'):
+                await db.execute("UPDATE leads SET owner_email = $1 WHERE id = $2", req.recipient_email, lead_id)
+                lead_data['owner_email'] = req.recipient_email
         else:
-            new_lead_id = str(uuid.uuid4())
-            inserted_lead = await db.fetchrow("""
-                INSERT INTO leads (id, owner_name, owner_phone, owner_email, address, kanban_stage, agent_id, created_at, updated_at)
-                VALUES ($1, $2, $3, $4, $5, 'Offer Generated', $6, $7, $7)
-                RETURNING id
-            """, new_lead_id, agent['full_name'], agent['phone'], req.recipient_email, agent.get('office_address') or 'On-Market Listing', entity_id, now_iso)
+            # Fallback if entity_id was an agent ID directly
+            agent = await db.fetchrow("SELECT * FROM agents WHERE id = $1", entity_id)
+            if not agent:
+                raise HTTPException(status_code=404, detail="Agent or lead record not found")
             
-            lead_id = str(inserted_lead['id'])
-            lead_data = dict(agent)
-            lead_data['address'] = agent.get('office_address') or 'On-Market Listing'
-            lead_data['owner_name'] = agent['full_name']
+            existing_lead = await db.fetchrow(
+                "SELECT * FROM leads WHERE owner_email = $1 OR owner_name = $2", 
+                req.recipient_email, agent['full_name']
+            )
+            if existing_lead:
+                lead_id = str(existing_lead['id'])
+                lead_data = dict(existing_lead)
+            else:
+                new_lead_id = str(uuid.uuid4())
+                inserted_lead = await db.fetchrow("""
+                    INSERT INTO leads (id, owner_name, owner_phone, owner_email, address, kanban_stage, agent_id, created_at, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, 'Offer Generated', $6, $7, $7)
+                    RETURNING id
+                """, new_lead_id, agent['full_name'], agent['phone'], req.recipient_email, agent.get('office_address') or 'On-Market Listing', entity_id, now_iso)
+                
+                lead_id = str(inserted_lead['id'])
+                lead_data = dict(agent)
+                lead_data['address'] = agent.get('office_address') or 'On-Market Listing'
+                lead_data['owner_name'] = agent['full_name']
 
     # 2. PROSPECTS DIALER FLOW (DTS)
     else:
