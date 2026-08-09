@@ -16,12 +16,10 @@ from datetime import datetime, timezone
 import asyncpg
 
 from events.schemas import CreateEventRequest, UpdateEventRequest
-from twilio_integration.service import TwilioService
 
 class EventService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
-        self.twilio_svc = TwilioService()  # Initialize TwilioService for sending SMS notifications
 
     async def create_event(self, data: CreateEventRequest) -> dict | None:
         event_id = str(uuid.uuid4())
@@ -119,22 +117,49 @@ class EventService:
         return dict(row) if row else None
 
     async def permanent_delete_event(self, event_id: str) -> bool:
+        """Permanently deletes a single event."""
         status = await self.db.execute(
             "DELETE FROM events WHERE id = $1 AND deleted_at IS NOT NULL",
             event_id
         )
         return int(status.split()[-1]) > 0
 
-    async def get_trashed_events(self) -> list[dict]:
+    async def bulk_permanent_delete(self, event_ids: list[str]) -> int:
+        """Bulk permanent deletion utilizing asyncpg array matching."""
+        status = await self.db.execute(
+            "DELETE FROM events WHERE id = ANY($1) AND deleted_at IS NOT NULL", 
+            event_ids
+        )
+        return int(status.split()[-1])
+
+    async def bulk_restore(self, event_ids: list[str]) -> int:
+        """Bulk restore utilizing asyncpg array matching."""
+        now = datetime.now(timezone.utc).isoformat()
+        status = await self.db.execute(
+            "UPDATE events SET deleted_at = NULL, updated_at = $1 WHERE id = ANY($2)", 
+            now, event_ids
+        )
+        return int(status.split()[-1])
+
+    async def empty_trash(self) -> int:
+        """Directly wipes all soft-deleted events in one database transaction."""
+        status = await self.db.execute("DELETE FROM events WHERE deleted_at IS NOT NULL")
+        return int(status.split()[-1])
+
+    async def get_trashed_events(self, page: int = 1, per_page: int = 50) -> tuple[list[dict], int]:
+        offset = (page - 1) * per_page
+        total = await self.db.fetchval("SELECT COUNT(*) FROM events WHERE deleted_at IS NOT NULL")
+        
         rows = await self.db.fetch(
             """
             SELECT id, lead_id, agent_id, event_time,
                    outcome_notes AS notes,
                    status, created_at, updated_at
-            FROM events WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC
-            """
+            FROM events WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT $1 OFFSET $2
+            """,
+            per_page, offset
         )
-        return [dict(row) for row in rows]
+        return [dict(row) for row in rows], total or 0
 
     async def update_event(self, event_id: str, data: UpdateEventRequest) -> dict | None:
         now_utc = datetime.now(timezone.utc).isoformat()
