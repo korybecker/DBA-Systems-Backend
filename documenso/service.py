@@ -21,8 +21,10 @@ class DocumensoService:
         title: str = "Purchase and Sale Agreement"
     ) -> Dict[str, Any]:
         """
-        Creates a document via Documenso API v1 with both Buyer (r1) and Seller (r2) recipients,
-        uploads the PDF bytes to the returned uploadUrl, and sends the document for signature.
+        Creates a document via Documenso API v1 with Buyer and Seller recipients,
+        uploads the PDF bytes, programmatically creates valid signature fields using 
+        the correct API v1 coordinate schema (`page`, `positionX`, `positionY`), 
+        and sends the document for signature.
         """
         if self.api_key == "mock_key" or "mock" in self.api_url:
             logger.info(f"📄 [MOCK DOCUMENSO] Contract prepared in-memory for {recipient_email} (Lead ID: {lead_id})")
@@ -71,6 +73,7 @@ class DocumensoService:
                 
                 document_id = res_data.get("documentId") or res_data.get("id")
                 upload_url = res_data.get("uploadUrl")
+                recipients_res = res_data.get("recipients", [])
                 
                 if not document_id or not upload_url:
                     raise ValueError(f"Invalid Documenso v1 initialization response: {res_data}")
@@ -83,7 +86,27 @@ class DocumensoService:
                 )
                 upload_res.raise_for_status()
 
-                # 3. Send/Distribute the Document for Signing
+                # 3. Create Signature Fields for the recipients using correct API v1 schema keys
+                for recip in recipients_res:
+                    recip_id = recip.get("id") or recip.get("recipientId")
+                    if recip_id:
+                        field_payload = {
+                            "type": "SIGNATURE",
+                            "recipientId": recip_id,
+                            "page": 1,
+                            "positionX": 15,
+                            "positionY": 80,
+                            "width": 30,
+                            "height": 5
+                        }
+                        field_res = await client.post(
+                            f"{self.api_url}/documents/{document_id}/fields",
+                            json=field_payload,
+                            headers=headers
+                        )
+                        field_res.raise_for_status()
+
+                # 4. Send/Distribute the Document for Signing
                 send_res = await client.post(
                     f"{self.api_url}/documents/{document_id}/send",
                     headers=headers
