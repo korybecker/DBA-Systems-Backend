@@ -3,30 +3,31 @@ backend/agents/router.py
 
 FastAPI router for Agent / Birddog Ledger endpoints.
 Based on SYSTEM_DESIGN.md Section 3.6.
+
+Thin HTTP layer: all database operations live in agents/service.py.
 """
 
 from __future__ import annotations
 
 from typing import Optional
-from pydantic import BaseModel
 from math import ceil
 
 from fastapi import APIRouter, Depends, Request, HTTPException, status, Query
 from fastapi.responses import Response
 
+from core.deps import get_current_user
+from core.models import BulkActionRequest
 from agents.schemas import (
     AgentCreateRequest,
     AgentUpdateRequest,
     AgentResponse,
     AgentListResponse,
 )
-from leads.router import get_current_user
+from agents.service import AgentService
 
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
 
-class BulkActionRequest(BaseModel):
-    ids: list[str]
 
 @router.post(
     "",
@@ -57,13 +58,11 @@ async def create_agent(
 ):
     """
     Create a new agent.
-    
+
     Per SYSTEM_DESIGN.md Section 3.6 POST /api/agents.
     """
-    from agents.service import AgentService
-    
     service = AgentService(request.app.state.db)
-    
+
     try:
         agent_id = await service.create_agent(data.model_dump())
         agent = await service.get_agent_by_id(agent_id)
@@ -103,8 +102,6 @@ async def list_agents(
     Per SYSTEM_DESIGN.md Section 3.6 GET /api/agents.
     Default sort: last_contacted_at DESC (NULLs last).
     """
-    from agents.service import AgentService
-
     service = AgentService(request.app.state.db)
 
     agents, total = await service.get_agents(
@@ -114,9 +111,9 @@ async def list_agents(
         page=page,
         per_page=per_page
     )
-    
+
     pages = ceil(total / per_page) if per_page > 0 else 0
-    
+
     return AgentListResponse(
         items=[AgentResponse(**a) for a in agents],
         total=total,
@@ -141,8 +138,6 @@ async def list_trashed_agents(
     """
     List all soft-deleted agents with pagination.
     """
-    from agents.service import AgentService
-
     service = AgentService(request.app.state.db)
     agents, total = await service.get_trashed_agents(page=page, per_page=per_page)
     pages = ceil(total / per_page) if total > 0 else 0
@@ -157,32 +152,29 @@ async def list_trashed_agents(
 
 @router.post("/trash/bulk-restore", summary="Bulk restore trashed agents")
 async def bulk_restore_agents(
-    request: Request, 
-    data: BulkActionRequest, 
+    request: Request,
+    data: BulkActionRequest,
     current_user: dict = Depends(get_current_user)
 ):
-    from agents.service import AgentService
     service = AgentService(request.app.state.db)
     count = await service.bulk_restore(data.ids)
     return {"restored_count": count}
 
 @router.post("/trash/bulk-permanent-delete", summary="Bulk permanent delete agents")
 async def bulk_permanent_delete_agents(
-    request: Request, 
-    data: BulkActionRequest, 
+    request: Request,
+    data: BulkActionRequest,
     current_user: dict = Depends(get_current_user)
 ):
-    from agents.service import AgentService
     service = AgentService(request.app.state.db)
     count = await service.bulk_permanent_delete(data.ids)
     return {"deleted_count": count}
 
 @router.post("/trash/empty", summary="Empty the trash for agents")
 async def empty_agents_trash(
-    request: Request, 
+    request: Request,
     current_user: dict = Depends(get_current_user)
 ):
-    from agents.service import AgentService
     service = AgentService(request.app.state.db)
     count = await service.empty_trash()
     return {"deleted_count": count}
@@ -202,14 +194,12 @@ async def get_agent(
 ):
     """
     Get a single agent by ID.
-    
+
     Per SYSTEM_DESIGN.md Section 3.6 GET /api/agents/{id}.
     """
-    from agents.service import AgentService
-    
     service = AgentService(request.app.state.db)
     agent = await service.get_agent_by_id(agent_id)
-    
+
     if agent is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -221,7 +211,7 @@ async def get_agent(
                 "instance": f"/api/agents/{agent_id}",
             },
         )
-    
+
     return AgentResponse(**agent)
 
 
@@ -241,18 +231,16 @@ async def update_agent(
 ):
     """
     Update an agent.
-    
+
     Per SYSTEM_DESIGN.md Section 3.6 PATCH /api/agents/{id}.
     """
-    from agents.service import AgentService
-    
     service = AgentService(request.app.state.db)
-    
+
     # Filter out None values
     update_data = {k: v for k, v in data.model_dump().items() if v is not None}
 
     agent = await service.update_agent(agent_id, update_data, operator_id=current_user.get("sub"))
-    
+
     if agent is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -264,7 +252,7 @@ async def update_agent(
                 "instance": f"/api/agents/{agent_id}",
             },
         )
-    
+
     return AgentResponse(**agent)
 
 
@@ -284,8 +272,6 @@ async def restore_agent(
     """
     Restore a soft-deleted agent from trash.
     """
-    from agents.service import AgentService
-
     service = AgentService(request.app.state.db)
     agent = await service.restore_agent(agent_id)
 
@@ -320,8 +306,6 @@ async def permanent_delete_agent(
     """
     Permanently delete a soft-deleted agent from trash.
     """
-    from agents.service import AgentService
-
     service = AgentService(request.app.state.db)
     deleted = await service.permanent_delete_agent(agent_id)
 
@@ -359,8 +343,6 @@ async def delete_agent(
     Per SYSTEM_DESIGN.md Section 3.6 DELETE /api/agents/{id}.
     Sets deleted_at to current UTC timestamp.
     """
-    from agents.service import AgentService
-
     service = AgentService(request.app.state.db)
 
     deleted = await service.delete_agent(agent_id)

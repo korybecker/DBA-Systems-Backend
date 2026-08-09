@@ -4,43 +4,26 @@ backend/auth/router.py
 FastAPI router for authentication endpoints.
 Includes JWT middleware for protected routes.
 All error responses follow RFC 7807 Problem Details format per SYSTEM_DESIGN.md.
+
+Thin HTTP layer: authentication logic lives in auth/service.py; the shared
+bearer scheme and problem-details helpers live in core/.
 """
 
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, status, Request
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-import asyncpg
+from fastapi.security import HTTPAuthorizationCredentials
 
+from core.deps import bearer_scheme
+from core.errors import problem as create_problem_detail
 from auth.schemas import LoginRequest, TokenResponse
 from auth.service import AuthService
 
-# HTTP Bearer security scheme - auto_error=False allows manual 401 handling
-bearer_scheme = HTTPBearer(auto_error=False)
+# Re-exported for backwards compatibility (main.py imports it from here).
+__all__ = ["router", "bearer_scheme"]
 
 # Router for auth endpoints
 router = APIRouter(prefix="/api/auth", tags=["auth"])
-
-
-def create_problem_detail(
-    status_code: int,
-    error_type: str,
-    title: str,
-    detail: str,
-    instance: str,
-    errors: list[dict[str, str]] | None = None
-) -> dict:
-    """Create an RFC 7807 Problem Details response dict."""
-    response = {
-        "type": error_type,
-        "title": title,
-        "status": status_code,
-        "detail": detail,
-        "instance": instance,
-    }
-    if errors:
-        response["errors"] = errors
-    return response
 
 
 @router.post(
@@ -57,25 +40,22 @@ async def login(
 ):
     """
     POST /api/auth/login
-    
+
     Authenticate operator and return JWT access token.
-    
+
     Per SYSTEM_DESIGN.md Section 3.1:
     - Response 200 OK with access_token and token_type: "Bearer"
     - Response 401 Unauthorized with RFC 7807 format for invalid credentials
     - Response 422 Unprocessable Entity with RFC 7807 format for validation errors
     """
-    # Get database from app state
-    db = request.app.state.db
-    
-    auth_service = AuthService(db)
-    
+    auth_service = AuthService(request.app.state.db)
+
     # Authenticate user
     operator = await auth_service.authenticate_user(
         login_request.username,
         login_request.password
     )
-    
+
     if not operator:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -87,10 +67,10 @@ async def login(
                 instance="/api/auth/login"
             )
         )
-    
+
     # Create access token
     access_token = AuthService.create_access_token(subject=operator["username"])
-    
+
     return TokenResponse(access_token=access_token, token_type="Bearer")
 
 
@@ -107,10 +87,10 @@ async def logout(
 ):
     """
     POST /api/auth/logout
-    
+
     Logout endpoint - client discards JWT token.
     No server-side blocklist required per SYSTEM_DESIGN.md.
-    
+
     Per SYSTEM_DESIGN.md Section 3.1:
     - Response 204 No Content (empty body)
     - Auth required (Authorization: Bearer <token>)
@@ -127,7 +107,7 @@ async def logout(
             ),
             headers={"WWW-Authenticate": "Bearer"}
         )
-    
+
     # JWT is stateless, no server-side logout needed
     # Client should discard the token
     pass
@@ -144,15 +124,15 @@ async def get_me(
 ):
     """
     GET /api/auth/me
-    
+
     Get current authenticated operator info.
     Used to verify token validity.
     """
     token = credentials.credentials
-    
+
     # Verify token
     is_valid, error_type, error_detail = AuthService.verify_token(token)
-    
+
     if not is_valid:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -165,8 +145,8 @@ async def get_me(
             ),
             headers={"WWW-Authenticate": "Bearer"},
         )
-    
+
     # Decode token
     payload = AuthService.decode_token(token)
-    
+
     return {"username": payload["sub"]}

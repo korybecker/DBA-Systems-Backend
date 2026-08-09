@@ -1,6 +1,10 @@
 # backend/twilio/service.py
 
 import os
+import uuid
+
+import asyncpg
+import httpx
 from twilio.rest import Client
 from twilio.jwt.access_token import AccessToken
 from twilio.jwt.access_token.grants import VoiceGrant
@@ -77,3 +81,456 @@ class TwilioService:
         except Exception as e:
             print(f"⚠️ Failed to delete Twilio recording {recording_sid}: {e}")
             return False
+
+    async def fetch_recording_audio(self, recording_sid: str, range_header: str | None = None) -> tuple[int, bytes]:
+        """
+        Fetch a recording MP3 from the Twilio API with Account SID / Auth Token
+        authentication. Forwards a Range header when the browser is seeking.
+        Returns (status_code, content).
+        """
+        url = f"https://api.twilio.com/2010-04-01/Accounts/{self.account_sid}/Recordings/{recording_sid}.mp3"
+
+        headers = {}
+        if range_header:
+            headers["Range"] = range_header
+
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(url, auth=(self.account_sid, self.auth_token), headers=headers)
+            return resp.status_code, resp.content
+
+
+# Shared TwilioService singleton. Instantiated lazily so importing this module
+# has no side effects; reusing one instance preserves the round-robin caller
+# ID rotation state across requests.
+_twilio_singleton: TwilioService | None = None
+
+
+def get_twilio_service() -> TwilioService:
+    """Return the shared TwilioService, creating it on first use."""
+    global _twilio_singleton
+    if _twilio_singleton is None:
+        _twilio_singleton = TwilioService()
+    return _twilio_singleton
+
+
+# TwiML returned when an inbound call goes unanswered: voicemail greeting.
+VOICEMAIL_TWIML = """<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Say>Thank you for calling Driven By Assets. Please leave a message after the tone.</Say>
+    <Record maxLength="120" action="/api/twilio/webhooks/voicemail" />
+</Response>"""
+
+EMPTY_TWIML = "<Response></Response>"
+
+
+class CallService:
+    """
+    Telephony orchestration service.
+
+    Owns every database operation behind the Twilio webhooks and dialer
+    endpoints (sticky caller IDs, call_logs, list moves, caller lookup,
+    dispositions) plus TwiML construction; the router only parses form
+    payloads and wraps the results in XML Responses.
+    """
+
+    def __init__(self, db: asyncpg.Connection, twilio: TwilioService | None = None):
+        self.db = db
+        self.twilio = twilio or get_twilio_service()
+
+    async def opt_out_by_phone(self, from_number: str) -> None:
+        """Permanently flag a lead as do-not-contact (Rule 4)."""
+        await self.db.execute(
+            "UPDATE leads SET do_not_contact = 1 WHERE owner_phone = $1",
+            from_number
+        )
+        print(f"Opt-out processed for {from_number}")
+
+    async def prepare_outbound_call(
+        self,
+        lead_id: str | None,
+        agent_id: str | None,
+        to_number: str | None,
+        operator_id: str | None,
+        call_sid: str | None,
+    ) -> str:
+        """
+        Resolve (or assign) the Sticky Caller ID for an outbound WebRTC call,
+        create the initial call_logs record, and return the bridging TwiML.
+        """
+        db = self.db
+        active_numbers = self.twilio.get_active_caller_ids()
+        caller_id = None
+
+        # 1. Resolve Lead Sticky Caller ID
+        if lead_id:
+            row = await db.fetchrow("SELECT assigned_caller_id FROM leads WHERE id = $1", str(lead_id))
+            if row and row["assigned_caller_id"] in active_numbers:
+                caller_id = row["assigned_caller_id"]
+            else:
+                caller_id = self.twilio.get_next_caller_id()
+                await db.execute("UPDATE leads SET assigned_caller_id = $1 WHERE id = $2", caller_id, str(lead_id))
+
+        # 2. Resolve Agent Sticky Caller ID
+        elif agent_id:
+            row = await db.fetchrow("SELECT assigned_caller_id FROM agents WHERE id = $1", str(agent_id))
+            if row and row["assigned_caller_id"] in active_numbers:
+                caller_id = row["assigned_caller_id"]
+            else:
+                caller_id = self.twilio.get_next_caller_id()
+                await db.execute("UPDATE agents SET assigned_caller_id = $1 WHERE id = $2", caller_id, str(agent_id))
+
+        # 3. Fallback: Lookup entity by phone number if metadata IDs weren't passed
+        elif to_number:
+            lead_row = await db.fetchrow("SELECT id, assigned_caller_id FROM leads WHERE owner_phone = $1", to_number)
+            if lead_row:
+                lead_id = lead_row["id"]
+                if lead_row["assigned_caller_id"] in active_numbers:
+                    caller_id = lead_row["assigned_caller_id"]
+                else:
+                    caller_id = self.twilio.get_next_caller_id()
+                    await db.execute("UPDATE leads SET assigned_caller_id = $1 WHERE id = $2", caller_id, lead_row["id"])
+            else:
+                agent_row = await db.fetchrow("SELECT id, assigned_caller_id FROM agents WHERE phone = $1", to_number)
+                if agent_row:
+                    agent_id = agent_row["id"]
+                    if agent_row["assigned_caller_id"] in active_numbers:
+                        caller_id = agent_row["assigned_caller_id"]
+                    else:
+                        caller_id = self.twilio.get_next_caller_id()
+                        await db.execute("UPDATE agents SET assigned_caller_id = $1 WHERE id = $2", caller_id, agent_row["id"])
+
+        # 4. Final Fallback if unlinked call
+        if not caller_id:
+            caller_id = self.twilio.get_next_caller_id()
+
+        print(f"🔗 Bridging WebRTC call from (Sticky ID: {caller_id}) to destination {to_number}")
+
+        # Construct dynamic query string so Twilio echoes the IDs back in webhooks
+        query_params = []
+        if lead_id:
+            query_params.append(f"lead_id={lead_id}")
+        if agent_id:
+            query_params.append(f"agent_id={agent_id}")
+
+        query_str = f"?{'&'.join(query_params)}" if query_params else ""
+        recording_callback = f"/api/twilio/webhooks/recording{query_str}"
+        amd_callback = f"/api/twilio/webhooks/amd{query_str}"
+
+        # Create initial call record on call initiation
+        if call_sid:
+            log_id = str(uuid.uuid4())
+            await db.execute("""
+                INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, operator_id, created_at)
+                VALUES ($1, $2, $3, $4, 'outbound', $5, NOW()::text)
+                ON CONFLICT (call_sid) DO UPDATE
+                SET lead_id = EXCLUDED.lead_id, agent_id = EXCLUDED.agent_id,
+                    operator_id = COALESCE(EXCLUDED.operator_id, call_logs.operator_id)
+            """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, operator_id)
+
+        return f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Dial callerId="{caller_id}" record="record-from-answer" recordingStatusCallback="{recording_callback}" machineDetection="Enable" amdStatusCallback="{amd_callback}">
+        <Number>
+            {to_number}
+        </Number>
+    </Dial>
+</Response>"""
+
+    async def handle_inbound_voice(
+        self,
+        from_number: str | None,
+        to_number: str | None,
+        call_sid: str | None,
+    ) -> str:
+        """
+        Resolve the calling entity, lock the Sticky Caller ID, log the call,
+        and return the TwiML bridging the call to the WebRTC browser client.
+        """
+        db = self.db
+        lead_id = None
+        agent_id = None
+
+        # Resolve entity by phone number
+        if from_number:
+            agent = await db.fetchrow("SELECT id FROM agents WHERE phone = $1 AND deleted_at IS NULL", from_number)
+            if agent:
+                agent_id = agent["id"]
+            else:
+                lead = await db.fetchrow("SELECT id FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL", from_number)
+                if lead:
+                    lead_id = lead["id"]
+
+        # 1. Lock Sticky Caller ID on inbound match if not already set
+        if from_number and to_number:
+            active_numbers = self.twilio.get_active_caller_ids()
+            if to_number in active_numbers:
+                if lead_id:
+                    row = await db.fetchrow("SELECT assigned_caller_id FROM leads WHERE id = $1", lead_id)
+                    if row and not row["assigned_caller_id"]:
+                        await db.execute("UPDATE leads SET assigned_caller_id = $1 WHERE id = $2", to_number, lead_id)
+                elif agent_id:
+                    row = await db.fetchrow("SELECT assigned_caller_id FROM agents WHERE id = $1", agent_id)
+                    if row and not row["assigned_caller_id"]:
+                        await db.execute("UPDATE agents SET assigned_caller_id = $1 WHERE id = $2", to_number, agent_id)
+
+        # 2. Log initial call entry in call_logs
+        if call_sid:
+            log_id = str(uuid.uuid4())
+            await db.execute("""
+                INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, created_at)
+                VALUES ($1, $2, $3, $4, 'inbound', NOW()::text)
+                ON CONFLICT (call_sid) DO NOTHING
+            """, log_id, call_sid, lead_id, agent_id)
+
+        # 3. Construct recording callback URL with query parameters
+        query_params = []
+        if lead_id:
+            query_params.append(f"lead_id={lead_id}")
+        if agent_id:
+            query_params.append(f"agent_id={agent_id}")
+
+        query_str = f"?{'&'.join(query_params)}" if query_params else ""
+        recording_callback = f"/api/twilio/webhooks/recording{query_str}"
+
+        # 4. Ring active WebRTC browser sessions for 15s with call recording enabled
+        return f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Dial timeout="15" record="record-from-answer" recordingStatusCallback="{recording_callback}" action="/api/twilio/webhooks/voice/fallback">
+        <Client>admin</Client>
+    </Dial>
+</Response>"""
+
+    async def handle_voice_fallback(
+        self,
+        from_number: str | None,
+        to_number: str | None,
+        call_sid: str | None,
+        dial_status: str,
+    ) -> str:
+        """
+        Handle an unanswered/timed-out inbound call: move the caller to the
+        Callbacks list (creating a Prospect so zero calls are lost), record
+        the missed call, and return the voicemail TwiML.
+        """
+        db = self.db
+        lead_id = None
+        agent_id = None
+
+        if dial_status != "completed" and from_number:
+            # Check Agent
+            agent = await db.fetchrow("SELECT id FROM agents WHERE phone = $1 AND deleted_at IS NULL", from_number)
+            if agent:
+                agent_id = agent["id"]
+                await db.execute(
+                    "UPDATE agents SET list_id = 'agent-callbacks-list', updated_at = NOW()::text WHERE id = $1",
+                    agent_id
+                )
+            else:
+                # Check Lead
+                lead = await db.fetchrow("SELECT id FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL", from_number)
+                if lead:
+                    lead_id = lead["id"]
+                    await db.execute(
+                        "UPDATE leads SET list_id = 'prospect-callbacks-list', updated_at = NOW()::text WHERE id = $1",
+                        lead_id
+                    )
+                else:
+                    # Fallback: Create new Prospect so zero calls are lost
+                    lead_id = str(uuid.uuid4())
+                    await db.execute("""
+                        INSERT INTO leads (id, address, owner_phone, kanban_stage, list_id, assigned_caller_id, created_at, updated_at)
+                        VALUES ($1, $2, $3, 'Prospect', 'prospect-callbacks-list', $4, NOW()::text, NOW()::text)
+                    """, lead_id, f"Inbound Call ({from_number})", from_number, to_number)
+
+            # Log inbound missed call to call_logs with timestamp
+            if call_sid:
+                log_id = str(uuid.uuid4())
+                await db.execute("""
+                    INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, disposition, created_at)
+                    VALUES ($1, $2, $3, $4, 'inbound', 'missed', NOW()::text)
+                    ON CONFLICT (call_sid) DO NOTHING
+                """, log_id, call_sid, lead_id, agent_id)
+
+        # TwiML Voicemail Greeting with recording callback
+        return VOICEMAIL_TWIML
+
+    async def caller_lookup(self, phone: str) -> dict:
+        """
+        Fast lookup for incoming WebRTC calls.
+        Returns entity type, display name, and property/status details.
+        """
+        clean_phone = phone.strip()
+
+        # 1. Check Agents
+        agent = await self.db.fetchrow(
+            "SELECT id, full_name, connection_status FROM agents WHERE phone = $1 AND deleted_at IS NULL",
+            clean_phone
+        )
+        if agent:
+            return {
+                "type": "agent",
+                "name": agent["full_name"],
+                "detail": f"Agent ({agent['connection_status']})",
+                "id": agent["id"]
+            }
+
+        # 2. Check Leads / Prospects
+        lead = await self.db.fetchrow(
+            "SELECT id, address, owner_name, kanban_stage FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL",
+            clean_phone
+        )
+        if lead:
+            return {
+                "type": "prospect",
+                "name": lead["owner_name"] or "Unknown Owner",
+                "detail": lead["address"],
+                "id": lead["id"]
+            }
+
+        # 3. Unknown Caller Fallback
+        return {
+            "type": "unknown",
+            "name": "Unknown Caller",
+            "detail": clean_phone,
+            "id": None
+        }
+
+    async def handle_recording(
+        self,
+        call_sid: str | None,
+        recording_sid: str | None,
+        recording_url: str | None,
+        duration: int,
+        lead_id: str | None,
+        agent_id: str | None,
+    ) -> None:
+        """Persist an outbound call recording onto its call_logs entry."""
+        if call_sid and recording_url:
+            mp3_url = f"{recording_url}.mp3"
+
+            # 1. Direct UPDATE for existing outbound call records
+            updated_row = await self.db.execute("""
+                UPDATE call_logs
+                SET recording_sid = $1,
+                    recording_url = $2,
+                    duration = $3,
+                    lead_id = COALESCE(call_logs.lead_id, $4),
+                    agent_id = COALESCE(call_logs.agent_id, $5)
+                WHERE call_sid = $6
+            """, recording_sid, mp3_url, duration, lead_id, agent_id, call_sid)
+
+            # 2. Fallback: If no call log row existed yet for this CallSid, insert a new record
+            if updated_row == "UPDATE 0":
+                log_id = str(uuid.uuid4())
+                await self.db.execute("""
+                    INSERT INTO call_logs (id, call_sid, recording_sid, lead_id, agent_id, direction, duration, recording_url, created_at)
+                    VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, NOW()::text)
+                    ON CONFLICT (call_sid) DO UPDATE
+                    SET recording_sid = EXCLUDED.recording_sid,
+                        recording_url = EXCLUDED.recording_url,
+                        duration = EXCLUDED.duration,
+                        lead_id = COALESCE(call_logs.lead_id, EXCLUDED.lead_id),
+                        agent_id = COALESCE(call_logs.agent_id, EXCLUDED.agent_id)
+                """, log_id, call_sid, recording_sid, lead_id, agent_id, duration, mp3_url)
+
+    async def handle_voicemail(
+        self,
+        call_sid: str | None,
+        recording_sid: str | None,
+        recording_url: str | None,
+        duration: int,
+    ) -> None:
+        """Attach an inbound voicemail recording to its call_logs entry."""
+        if call_sid and recording_url:
+            mp3_url = f"{recording_url}.mp3"
+            await self.db.execute("""
+                UPDATE call_logs
+                SET recording_sid = $1, recording_url = $2, duration = $3
+                WHERE call_sid = $4
+            """, recording_sid, mp3_url, duration, call_sid)
+
+    async def get_call_logs(self, lead_id: str | None, agent_id: str | None) -> list[dict]:
+        """Fetch call logs for a specific Lead or Agent (newest first)."""
+        if lead_id:
+            rows = await self.db.fetch(
+                "SELECT * FROM call_logs WHERE lead_id = $1 ORDER BY created_at DESC",
+                str(lead_id)
+            )
+        elif agent_id:
+            rows = await self.db.fetch(
+                "SELECT * FROM call_logs WHERE agent_id = $1 ORDER BY created_at DESC",
+                str(agent_id)
+            )
+        else:
+            return []
+
+        return [dict(row) for row in rows]
+
+    async def apply_disposition(self, call_sid: str, disposition: str) -> dict:
+        """
+        Tag a call with its disposition. For Dead / No Answer, purge the
+        audio from Twilio storage to keep costs at zero.
+        """
+        row = await self.db.fetchrow("SELECT recording_sid FROM call_logs WHERE call_sid = $1", call_sid)
+
+        # Update disposition tag
+        await self.db.execute("UPDATE call_logs SET disposition = $1 WHERE call_sid = $2", disposition, call_sid)
+
+        if disposition in ("Dead", "No Answer") and row and row["recording_sid"]:
+            # Delete audio file from Twilio
+            self.twilio.delete_recording(row["recording_sid"])
+            # Clear URL from database record
+            await self.db.execute("UPDATE call_logs SET recording_url = NULL, recording_sid = NULL WHERE call_sid = $1", call_sid)
+            return {"status": "purged"}
+
+        return {"status": "retained"}
+
+    async def handle_amd(
+        self,
+        answered_by: str,
+        call_sid: str | None,
+        lead_id: str | None,
+        agent_id: str | None,
+    ) -> None:
+        """
+        Answering Machine Detection: on a machine result, move the contact to
+        the No Answer list and redirect the live call to a TTS voicemail drop.
+        """
+        # If an answering machine was detected
+        if answered_by in ("machine_start", "machine_end_beep", "machine_end_silence", "machine_end_other"):
+            print(f"📠 Answering machine detected on CallSid {call_sid} ({answered_by}). Executing VM drop...")
+
+            # 1. Update contact list in DB to 'No Answer'
+            if lead_id:
+                await self.db.execute(
+                    "UPDATE leads SET list_id = 'prospect-no-answer-list', updated_at = NOW()::text WHERE id = $1",
+                    lead_id
+                )
+            elif agent_id:
+                await self.db.execute(
+                    "UPDATE agents SET list_id = 'agent-no-answer-list', updated_at = NOW()::text WHERE id = $1",
+                    agent_id
+                )
+
+            # 2. Redirect live call via Twilio REST API to speak TTS message and hang up
+            try:
+                tts_twiml = """<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Say voice="Polly.Matthew-Neural">
+        Hey there, this is Driven By Assets reaching out regarding your property. Please give us a call back at this number when you get a chance. Thanks!
+    </Say>
+    <Hangup/>
+</Response>"""
+
+                # Execute live call update to trigger immediate WebRTC disconnect
+                self.twilio.client.calls(call_sid).update(twiml=tts_twiml)
+
+                # Update call log disposition
+                if call_sid:
+                    await self.db.execute(
+                        "UPDATE call_logs SET disposition = 'No Answer (VM Drop)' WHERE call_sid = $1",
+                        call_sid
+                    )
+
+            except Exception as e:
+                print(f"⚠️ Failed to execute VM drop on CallSid {call_sid}: {e}")

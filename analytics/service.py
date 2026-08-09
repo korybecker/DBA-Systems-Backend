@@ -13,14 +13,64 @@ inside the query.
 
 from __future__ import annotations
 
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from typing import Literal, Optional
 
 import asyncpg
+
+Period = Literal["daily", "weekly", "monthly"]
+
+_TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def period_bounds(period: Period) -> tuple[str, str]:
+    """Return (start, end) ISO strings for the requested period (UTC)."""
+    now = datetime.now(timezone.utc)
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    if period == "daily":
+        start = day_start
+    elif period == "weekly":
+        start = day_start - timedelta(days=day_start.weekday())  # Monday
+    else:  # monthly
+        start = day_start.replace(day=1)
+
+    end = now
+    return start.strftime(_TS_FMT), end.strftime(_TS_FMT)
+
+
+def since(days: int) -> str:
+    """Return the ISO bound for `days` ago (UTC)."""
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime(_TS_FMT)
 
 
 class AnalyticsService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
+
+    # ==========================================================================
+    # Period/days-based entry points used by the router
+    # ==========================================================================
+
+    async def get_activity_by_period(self, period: Period) -> dict:
+        """Activity metrics plus the resolved period bounds."""
+        start, end = period_bounds(period)
+        data = await self.get_activity(start, end)
+        return {"period_start": start, "period_end": end, **data}
+
+    async def get_funnel_last_days(self, days: int) -> dict:
+        """Pipeline funnel over the last `days` days."""
+        return await self.get_funnel(since(days))
+
+    async def get_sources_last_days(self, days: int) -> list[dict]:
+        """Source ROI over the last `days` days."""
+        return await self.get_sources(since(days))
+
+    async def get_operators_by_period(self, period: Period) -> dict:
+        """Per-operator leaderboard plus the resolved period bounds."""
+        start, end = period_bounds(period)
+        operators = await self.get_operators(start, end)
+        return {"period_start": start, "period_end": end, "operators": operators}
 
     # ==========================================================================
     # Activity

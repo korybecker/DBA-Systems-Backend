@@ -15,69 +15,24 @@ Per SYSTEM_DESIGN.md Section 3.4:
 - Response 201 Created with the persisted event
 - Response 422 for orphan/mutant events (handled by Pydantic validator)
 - Response 401 for missing/invalid JWT
+
+Thin HTTP layer: all database operations live in events/service.py.
 """
 
 from __future__ import annotations
 import math
-from pydantic import BaseModel
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from fastapi.responses import Response
-import asyncpg
+from typing import Optional
 
-from auth.service import AuthService
-from db.connection import get_db
+from core.deps import get_db, get_current_user
+from core.models import BulkActionRequest
 from events.schemas import CreateEventRequest, EventResponse, UpdateEventRequest
 from events.service import EventService
-from typing import Optional
 
 
 router = APIRouter(prefix="/api", tags=["events"])
-
-class BulkActionRequest(BaseModel):
-    ids: list[str]
-
-def get_current_user(request: Request) -> dict:
-    """
-    Dependency that validates JWT token and returns the current user.
-    Raises 401 if token is missing, invalid, or expired.
-    """
-    auth_header = request.headers.get("Authorization")
-
-    if not auth_header or not auth_header.startswith("Bearer "):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={
-                "type": "https://dba-system.example.com/errors/auth-failed",
-                "title": "Authentication Failed",
-                "status": 401,
-                "detail": "Missing or invalid Authorization header.",
-                "instance": request.url.path,
-            },
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    token = auth_header.replace("Bearer ", "")
-
-    is_valid, error_type, error_detail = AuthService.verify_token(token)
-
-    if not is_valid:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={
-                "type": error_type,
-                "title": "Authentication Failed",
-                "status": 401,
-                "detail": error_detail,
-                "instance": request.url.path,
-            },
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    # Return the decoded payload so downstream handlers can attribute
-    # activity to the operator (JWT `sub` = username) for analytics.
-    payload = AuthService.decode_token(token)
-    return {"authenticated": True, "sub": payload.get("sub")}
 
 
 @router.post(
@@ -92,8 +47,8 @@ def get_current_user(request: Request) -> dict:
     ),
 )
 async def create_event(
+    request: Request,
     data: CreateEventRequest,
-    db: asyncpg.Connection = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     """
@@ -107,8 +62,7 @@ async def create_event(
     - Response 422 for validation errors (orphan/mutant events)
     - Response 401 for missing or invalid JWT
     """
-    service = EventService(db)
-
+    service = EventService(get_db(request))
     event = await service.create_event(data, operator_id=current_user.get("sub"))
 
     return EventResponse(**event)
@@ -118,19 +72,19 @@ async def create_event(
     summary="List events",
 )
 async def list_events(
+    request: Request,
     agent_id: Optional[str] = None,
     lead_id: Optional[str] = None,
     date: Optional[str] = None,
-    db: asyncpg.Connection = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     """
     GET /api/events
     Fetch a list of events, optionally filtered by agent_id, lead_id, or date (YYYY-MM-DD).
     """
-    service = EventService(db)
+    service = EventService(get_db(request))
     events = await service.get_events(agent_id=agent_id, lead_id=lead_id, date=date)
-    
+
     return {"items": [EventResponse(**e).model_dump() for e in events]}
 
 @router.patch(
@@ -139,13 +93,13 @@ async def list_events(
     summary="Update an event",
 )
 async def update_event(
+    request: Request,
     event_id: str,
     data: UpdateEventRequest,
-    db: asyncpg.Connection = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     """PATCH /api/events/{id} - Update event notes or time."""
-    service = EventService(db)
+    service = EventService(get_db(request))
     event = await service.update_event(event_id, data)
 
     if not event:
@@ -160,15 +114,15 @@ async def update_event(
     summary="Soft-delete an event",
 )
 async def delete_event(
+    request: Request,
     event_id: str,
-    db: asyncpg.Connection = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     """
     DELETE /api/events/{id}
     Soft-deletes an event by setting deleted_at.
     """
-    service = EventService(db)
+    service = EventService(get_db(request))
     deleted = await service.soft_delete_event(event_id)
 
     if not deleted:
@@ -192,15 +146,15 @@ async def delete_event(
     summary="Restore a soft-deleted event",
 )
 async def restore_event(
+    request: Request,
     event_id: str,
-    db: asyncpg.Connection = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     """
     POST /api/events/{id}/restore
     Restore a soft-deleted event from trash.
     """
-    service = EventService(db)
+    service = EventService(get_db(request))
     event = await service.restore_event(event_id)
 
     if event is None:
@@ -224,15 +178,15 @@ async def restore_event(
     summary="Permanently delete an event",
 )
 async def permanent_delete_event(
+    request: Request,
     event_id: str,
-    db: asyncpg.Connection = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     """
     DELETE /api/events/{id}/permanent
     Permanently delete a soft-deleted event from trash.
     """
-    service = EventService(db)
+    service = EventService(get_db(request))
     deleted = await service.permanent_delete_event(event_id)
 
     if not deleted:
@@ -254,19 +208,19 @@ async def permanent_delete_event(
     summary="List soft-deleted events with pagination",
 )
 async def list_trashed_events(
+    request: Request,
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=100),
-    db: asyncpg.Connection = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     """
     GET /api/events/trash
     List all soft-deleted events (paginated).
     """
-    service = EventService(db)
+    service = EventService(get_db(request))
     events, total = await service.get_trashed_events(page=page, per_page=per_page)
     pages = math.ceil(total / per_page) if total > 0 else 0
-    
+
     return {
         "items": [EventResponse(**e).model_dump() for e in events],
         "total": total,
@@ -277,29 +231,29 @@ async def list_trashed_events(
 
 @router.post("/events/trash/bulk-restore", summary="Bulk restore trashed events")
 async def bulk_restore_events(
-    data: BulkActionRequest, 
-    db: asyncpg.Connection = Depends(get_db), 
+    request: Request,
+    data: BulkActionRequest,
     current_user: dict = Depends(get_current_user)
 ):
-    service = EventService(db)
+    service = EventService(get_db(request))
     count = await service.bulk_restore(data.ids)
     return {"restored_count": count}
 
 @router.post("/events/trash/bulk-permanent-delete", summary="Bulk permanent delete events")
 async def bulk_permanent_delete_events(
-    data: BulkActionRequest, 
-    db: asyncpg.Connection = Depends(get_db), 
+    request: Request,
+    data: BulkActionRequest,
     current_user: dict = Depends(get_current_user)
 ):
-    service = EventService(db)
+    service = EventService(get_db(request))
     count = await service.bulk_permanent_delete(data.ids)
     return {"deleted_count": count}
 
 @router.post("/events/trash/empty", summary="Empty the trash for events")
 async def empty_events_trash(
-    db: asyncpg.Connection = Depends(get_db), 
+    request: Request,
     current_user: dict = Depends(get_current_user)
 ):
-    service = EventService(db)
+    service = EventService(get_db(request))
     count = await service.empty_trash()
     return {"deleted_count": count}

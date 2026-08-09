@@ -12,6 +12,8 @@ Updated for Off-Market & Campaign List architecture:
 
 from __future__ import annotations
 
+import csv
+import io
 import uuid
 import json
 from datetime import datetime, timezone
@@ -19,6 +21,8 @@ from typing import Optional
 
 import asyncpg
 
+from agents.service import AgentService
+from leads.schemas import BulkLeadItem, WebhookIngestRequest
 from twilio_integration.service import TwilioService
 
 def calculate_mao(arv_cents: int, repairs_cents: int) -> int:
@@ -346,8 +350,29 @@ class LeadService:
         )
         return [dict(row) for row in rows], total or 0
 
-    async def bulk_import(self, list_name: str, leads_data: list[dict]) -> Optional[dict]:
+    async def bulk_import(self, list_name: str, leads: list[BulkLeadItem]) -> Optional[dict]:
         from collections import defaultdict
+
+        # Map validated request items onto lead column dicts.
+        # Note: listed_price is already converted to cents (or None) by Pydantic.
+        leads_data = [
+            {
+                "source_url": item.source_url,
+                "address": item.address,
+                "listed_price": item.listed_price,
+                "owner_name": item.owner_name,
+                "owner_phone": item.owner_phone,
+                "lead_source": item.lead_source,
+                "agent_id": item.agent_id,
+                "beds": item.beds,
+                "baths": item.baths,
+                "sqft": item.sqft,
+                "year_built": item.year_built,
+                "dom": item.dom,
+                "raw_description": item.raw_description,
+            }
+            for item in leads
+        ]
 
         list_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
@@ -442,3 +467,220 @@ class LeadService:
         except Exception as e:
             print(f"🚨 BULK IMPORT DB ERROR: {e}")
             return None
+
+    # ==========================================================================
+    # Webhook ingestion
+    # ==========================================================================
+
+    async def get_or_create_agent_campaign_list(self, list_name: str) -> str:
+        """Find an AGENT campaign list by name, creating it when missing."""
+        list_id = await self.db.fetchval(
+            "SELECT id FROM campaign_lists WHERE name = $1 AND list_type = 'AGENT'",
+            list_name
+        )
+
+        if not list_id:
+            list_id = str(uuid.uuid4())
+            now = datetime.now(timezone.utc).isoformat()
+            await self.db.execute(
+                """
+                INSERT INTO campaign_lists (id, name, list_type, created_at)
+                VALUES ($1, $2, 'AGENT', $3)
+                """,
+                list_id, list_name, now
+            )
+
+        return list_id
+
+    async def resolve_scraped_agent_id(
+        self,
+        agent_name: str,
+        agent_email: str,
+        agent_phone: str,
+        address: Optional[str] = None,
+    ) -> str:
+        """
+        Resolve the scraped listing agent to a single canonical agents row.
+
+        Conflict resolution chain (first match wins) — guarantees the same
+        Zillow agent is never duplicated in the agents table, so every
+        scraped listing links to ONE agent record and all of them show up
+        together in agent details and the agent power dialer:
+          1. Exact email match (bookmarklet emails are deterministic per agent)
+          2. Normalized phone match (catches legacy/variant placeholder emails)
+          3. Name match scoped to scraped agents (when no usable phone)
+
+        When no match exists, the agent is created and assigned to the
+        market's AGENT campaign list (created on demand).
+        """
+        agent_service = AgentService(self.db)
+
+        # 1. Email identity. Include soft-deleted rows: the email column is
+        #    UNIQUE across ALL rows, so a trashed agent re-scraped from a new
+        #    listing must be restored and linked — never duplicated or crashed on.
+        existing_agent = await agent_service.get_agent_by_email(agent_email, include_deleted=True)
+
+        if existing_agent and existing_agent.get("deleted_at"):
+            restored = await agent_service.restore_agent(existing_agent["id"])
+            existing_agent = restored or existing_agent
+
+        # 2. Phone identity (digit-normalized) for scrapes whose placeholder
+        #    email differs from the stored one (e.g. legacy zpid-suffixed rows).
+        if existing_agent is None:
+            existing_agent = await agent_service.get_agent_by_phone(agent_phone)
+
+        # 3. Name identity, scoped to scraped agents, when the scrape carries
+        #    no usable phone ('N/A').
+        if existing_agent is None:
+            existing_agent = await agent_service.get_scraped_agent_by_name(agent_name)
+
+        if existing_agent:
+            # STRICT 1-TO-1 RELATIONSHIP:
+            # If the agent already exists, we do nothing to their list assignment.
+            return existing_agent["id"]
+
+        # 1. Parse City and State from the address (e.g., "123 Main St, Saint Louis, MO 63111")
+        list_name = "Agent List - Unknown Market"
+        if address and address != 'Address not available':
+            parts = [p.strip() for p in address.split(',')]
+            if len(parts) >= 3:
+                city = parts[-2].strip().title()
+                state_zip = parts[-1].strip()
+                state = state_zip.split(' ')[0].upper()
+                list_name = f"{city}, {state}"
+
+        # 2. Find or create the Agent Campaign List for this market
+        list_id = await self.get_or_create_agent_campaign_list(list_name)
+
+        # 3. Create the new agent and assign them to this list
+        return await agent_service.create_agent({
+            "full_name": agent_name,
+            "email": agent_email,
+            "phone": agent_phone,
+            "connection_status": "Cold",
+            "list_id": list_id  # <--- Link the agent to the new market list!
+        })
+
+    async def ingest_webhook_lead(self, data: WebhookIngestRequest) -> str:
+        """
+        Ingest a new lead from the bookmarklet webhook.
+
+        Maps the request onto lead columns, resolves the scraped agent (when
+        agent details are supplied without an explicit agent_id), and creates
+        the lead. Returns the new lead id.
+        """
+        # Note: listed_price is already converted to cents (or None) by Pydantic
+        # validator; price_cuts is converted to a JSON string of cents here.
+        lead_data = {
+            "source_url": data.source_url,
+            "address": data.address,
+            "listed_price": data.listed_price,  # Already in cents (or None)
+            "beds": data.beds,
+            "baths": data.baths,
+            "sqft": data.sqft,
+            "year_built": data.year_built,
+            "dom": data.dom,
+            "price_cuts": json.dumps([int(round(p * 100)) for p in data.price_cuts]) if data.price_cuts else None,
+            "raw_description": data.raw_description,
+            "owner_name": data.owner_name,
+            "owner_phone": data.owner_phone,
+            "lead_source": data.lead_source,
+            "agent_id": data.agent_id,
+            # Only pass kanban_stage if explicitly set to "Agent Listing";
+            # otherwise let create_lead default to "Ingested"
+            "kanban_stage": data.kanban_stage if data.kanban_stage == "Agent Listing" else "Ingested",
+        }
+
+        if data.agent_id is None and data.agent_name and data.agent_email and data.agent_phone:
+            lead_data["agent_id"] = await self.resolve_scraped_agent_id(
+                agent_name=data.agent_name,
+                agent_email=data.agent_email,
+                agent_phone=data.agent_phone,
+                address=data.address,
+            )
+
+        return await self.create_lead(lead_data)
+
+    # ==========================================================================
+    # CSV export
+    # ==========================================================================
+
+    async def export_leads_csv(self) -> tuple[str, str]:
+        """
+        Export all non-deleted leads as CSV.
+
+        Returns (filename, csv_text). Price fields are converted from cents
+        to dollars for the export.
+        """
+        rows = await self.db.fetch(
+            """
+            SELECT address, listed_price, arv_override, kanban_stage,
+                   offer_submitted_at, contract_signed_at, estimated_repairs, motivation_level
+            FROM leads
+            WHERE deleted_at IS NULL
+            ORDER BY created_at DESC
+            """
+        )
+
+        output = io.StringIO()
+        writer = csv.writer(output)
+
+        writer.writerow([
+            "address", "listed_price", "arv_override", "kanban_stage",
+            "offer_submitted_at", "contract_signed_at", "estimated_repairs", "motivation_level"
+        ])
+
+        for row in rows:
+            writer.writerow([
+                row["address"],
+                row["listed_price"] / 100.0 if row["listed_price"] else "",
+                row["arv_override"] / 100.0 if row["arv_override"] else "",
+                row["kanban_stage"] or "",
+                row["offer_submitted_at"] or "",
+                row["contract_signed_at"] or "",
+                row["estimated_repairs"] / 100.0 if row["estimated_repairs"] else "",
+                row["motivation_level"] or ""
+            ])
+
+        today = datetime.now(timezone.utc).strftime("%Y%m%d")
+        filename = f"leads_export_{today}.csv"
+        return filename, output.getvalue()
+
+    # ==========================================================================
+    # Offer submission
+    # ==========================================================================
+
+    async def submit_lead(self, lead_id: str, current_stage: Optional[str], operator_id: Optional[str] = None) -> dict:
+        """
+        Transition a lead to 'Offer Submitted', stamping offer_submitted_at
+        and writing the funnel audit trail. Returns the response payload.
+        """
+        now_utc = datetime.now(timezone.utc)
+        offer_submitted_at = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        await self.db.execute(
+            """
+            UPDATE leads
+            SET kanban_stage = 'Offer Submitted',
+                offer_submitted_at = $1,
+                updated_at = $1
+            WHERE id = $2
+            """,
+            offer_submitted_at, lead_id
+        )
+
+        # Funnel audit trail
+        await self.db.execute(
+            """
+            INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+            VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
+            """,
+            str(uuid.uuid4()), lead_id, current_stage,
+            operator_id, offer_submitted_at
+        )
+
+        return {
+            "id": lead_id,
+            "kanban_stage": "Offer Submitted",
+            "offer_submitted_at": offer_submitted_at,
+        }

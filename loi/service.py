@@ -1,0 +1,164 @@
+"""
+backend/loi/service.py
+
+LOI generation service.
+Owns the offer-type dispatch, cents-to-dollars conversions, PDF path
+resolution, and lead updates; the router only parses the request and maps
+results onto responses.
+
+Based on SYSTEM_DESIGN.md Section 3.5.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+import asyncpg
+
+from leads.service import LeadService
+from loi.generator import LOIGenerator
+
+
+class LOIValidationError(Exception):
+    """
+    Validation failure during LOI generation.
+    The router maps this to a 422 RFC 7807 response carrying str(self).
+    """
+
+
+class LOIService:
+    """Service class for LOI generation and retrieval."""
+
+    def __init__(self, db: asyncpg.Connection, outputs_dir: Path):
+        self.db = db
+        self.outputs_dir = Path(outputs_dir)
+        self.leads = LeadService(db)
+
+    async def generate_loi(self, lead_id: str, lead: dict, offer_type: str, data: dict) -> str:
+        """
+        Generate an LOI PDF for the lead with the given offer terms,
+        persist offer_type/loi_pdf_path on the lead, and return the pdf_url.
+
+        Raises LOIValidationError for invalid offer_type or missing
+        offer-type-specific fields.
+        """
+        generator = LOIGenerator(self.outputs_dir)
+
+        address = lead["address"]
+        arv = lead.get("arv_override")
+        if arv:
+            arv = arv / 100.0  # Convert cents to dollars
+        estimated_repairs = lead.get("estimated_repairs")
+        if estimated_repairs:
+            estimated_repairs = estimated_repairs / 100.0  # Convert cents to dollars
+
+        if offer_type == "Cash":
+            # Validate cash-specific fields
+            purchase_price = data.get("purchase_price")
+            earnest_money_deposit = data.get("earnest_money_deposit")
+            closing_date = data.get("closing_date")
+            due_diligence_days = data.get("due_diligence_days", 30)
+
+            if purchase_price is None or earnest_money_deposit is None or closing_date is None:
+                raise LOIValidationError(
+                    "purchase_price, earnest_money_deposit, and closing_date are required for Cash offers."
+                )
+
+            pdf_path = generator.generate_cash_loi(
+                lead_id=lead_id,
+                address=address,
+                purchase_price=purchase_price,
+                earnest_money_deposit=earnest_money_deposit,
+                closing_date=closing_date,
+                due_diligence_days=due_diligence_days,
+                arv=arv,
+                estimated_repairs=estimated_repairs,
+                lead_data=dict(lead),
+            )
+
+        elif offer_type == "Subject-To":
+            # Validate subject-to specific fields
+            cash_to_seller = data.get("cash_to_seller")
+            arrears_to_be_paid = data.get("arrears_to_be_paid")
+            existing_monthly_payment = data.get("existing_monthly_payment")
+            estimated_principal_balance = data.get("estimated_principal_balance")
+
+            if None in [cash_to_seller, arrears_to_be_paid, existing_monthly_payment, estimated_principal_balance]:
+                raise LOIValidationError(
+                    "cash_to_seller, arrears_to_be_paid, existing_monthly_payment, and estimated_principal_balance are required for Subject-To offers."
+                )
+
+            pdf_path = generator.generate_subject_to_loi(
+                lead_id=lead_id,
+                address=address,
+                cash_to_seller=cash_to_seller,
+                arrears_to_be_paid=arrears_to_be_paid,
+                existing_monthly_payment=existing_monthly_payment,
+                estimated_principal_balance=estimated_principal_balance,
+                arv=arv,
+                estimated_repairs=estimated_repairs,
+            )
+
+        elif offer_type == "Seller Finance":
+            # Validate seller finance specific fields
+            total_purchase_price = data.get("total_purchase_price")
+            down_payment = data.get("down_payment")
+            financed_amount = data.get("financed_amount")
+
+            if None in [total_purchase_price, down_payment, financed_amount]:
+                raise LOIValidationError(
+                    "total_purchase_price, down_payment, and financed_amount are required for Seller Finance offers."
+                )
+
+            interest_rate = data.get("interest_rate", 4.0)
+            amortization_months = data.get("amortization_months", 360)
+            balloon_months = data.get("balloon_months", 60)
+
+            pdf_path = generator.generate_seller_finance_loi(
+                lead_id=lead_id,
+                address=address,
+                total_purchase_price=total_purchase_price,
+                down_payment=down_payment,
+                financed_amount=financed_amount,
+                interest_rate=interest_rate,
+                amortization_months=amortization_months,
+                balloon_months=balloon_months,
+                arv=arv,
+                estimated_repairs=estimated_repairs,
+            )
+
+        else:
+            raise LOIValidationError(
+                f"Invalid offer_type '{offer_type}'. Must be one of: Cash, Subject-To, Seller Finance."
+            )
+
+        # Update lead with offer_type and loi_pdf_path
+        await self.leads.update_lead_loi(lead_id, offer_type, pdf_path)
+
+        filename = Path(pdf_path).name
+        return f"/api/loi/{filename}"
+
+    def resolve_pdf_path(self, filename: str) -> Optional[Path]:
+        """
+        Resolve a filename to a path inside outputs_dir.
+
+        Returns None when the path escapes outputs_dir (path traversal)
+        or the file does not exist.
+        """
+        file_path = self.outputs_dir / filename
+
+        # Security check: ensure the file is within outputs_dir
+        # This prevents path traversal attacks
+        try:
+            file_path = file_path.resolve()
+            outputs_dir_resolved = self.outputs_dir.resolve()
+            if not str(file_path).startswith(str(outputs_dir_resolved)):
+                return None
+        except Exception:
+            return None
+
+        if not file_path.exists():
+            return None
+
+        return file_path

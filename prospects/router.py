@@ -5,6 +5,8 @@ FastAPI router for prospects endpoints.
 
 Based on SYSTEM_DESIGN.md:
 - GET /api/prospects/lists (Protected)
+
+Thin HTTP layer: all database operations live in prospects/service.py.
 """
 
 from __future__ import annotations
@@ -12,27 +14,13 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Request
-import asyncpg
 
+from core.deps import get_db, get_current_user
 from prospects.schemas import CampaignListResponse
 from prospects.service import ProspectService
 
 
 router = APIRouter(prefix="/api/prospects", tags=["prospects"])
-
-
-def get_db(request: Request) -> asyncpg.Connection:
-    """Get database connection from app state."""
-    return request.app.state.db
-
-
-def get_current_user(request: Request) -> dict:
-    """
-    Dependency that validates JWT token and returns the current user.
-    Reuses the same logic as leads/router.py to maintain consistency.
-    """
-    from leads.router import get_current_user as _auth
-    return _auth(request)
 
 
 @router.get(
@@ -56,9 +44,7 @@ async def list_campaign_lists(
     - Ordered by created_at DESC
     - Each item has: id, name, created_at
     """
-    db = get_db(request)
-    service = ProspectService(db)
-
+    service = ProspectService(get_db(request))
     lists = await service.get_campaign_lists(list_type=list_type)
 
     return [CampaignListResponse(**lst) for lst in lists]

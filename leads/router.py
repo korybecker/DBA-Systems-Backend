@@ -4,6 +4,10 @@ backend/leads/router.py
 FastAPI router for leads endpoints.
 Implements RFC 7807 Problem Details for error responses.
 
+Thin HTTP layer: receives requests, delegates to LeadService, returns
+responses. All SQL, external API calls, and data transformations live in
+leads/service.py. Shared dependencies come from core/.
+
 Based on SYSTEM_DESIGN.md contracts:
 - POST /api/webhook/ingest (Public)
 - POST /api/leads/import (Protected, bulk CSV import)
@@ -19,20 +23,14 @@ Updated for Off-Market & Campaign List architecture.
 
 from __future__ import annotations
 
-import csv
-import io
-import json
 import math
-import uuid
-from datetime import datetime, timezone
 from typing import Optional
-from pydantic import BaseModel
 
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
-from fastapi.responses import JSONResponse, Response, StreamingResponse
-import asyncpg
+from fastapi.responses import Response, StreamingResponse
 
-from auth.service import AuthService
+from core.deps import get_db, get_current_user
+from core.models import BulkActionRequest
 from leads.schemas import (
     WebhookIngestRequest,
     WebhookIngestResponse,
@@ -47,80 +45,12 @@ from leads.schemas import (
     VALID_KANBAN_STAGES,
 )
 from leads.service import LeadService
-from agents.service import AgentService
 
 
 router = APIRouter(prefix="/api", tags=["leads"])
 
-class BulkActionRequest(BaseModel):
-    ids: list[str]
-
-def get_db(request: Request) -> asyncpg.Connection:
-    """Get database connection from app state."""
-    return request.app.state.db
-
-
-def get_current_user(request: Request) -> dict:
-    """
-    Dependency that validates JWT token and returns the current user.
-    Raises 401 if token is missing, invalid, or expired.
-    """
-    auth_header = request.headers.get("Authorization")
-
-    if not auth_header or not auth_header.startswith("Bearer "):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={
-                "type": "https://dba-system.example.com/errors/auth-failed",
-                "title": "Authentication Failed",
-                "status": 401,
-                "detail": "Missing or invalid Authorization header.",
-                "instance": request.url.path,
-            },
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    token = auth_header.replace("Bearer ", "")
-
-    is_valid, error_type, error_detail = AuthService.verify_token(token)
-
-    if not is_valid:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={
-                "type": error_type,
-                "title": "Authentication Failed",
-                "status": 401,
-                "detail": error_detail,
-                "instance": request.url.path,
-            },
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    # Return the decoded payload so downstream handlers can attribute
-    # activity to the operator (JWT `sub` = username) for analytics.
-    payload = AuthService.decode_token(token)
-    return {"authenticated": True, "sub": payload.get("sub")}
-
-
-def create_error_response(
-    status_code: int,
-    error_type: str,
-    title: str,
-    detail: str,
-    instance: str
-) -> JSONResponse:
-    """Create an RFC 7807 Problem Details error response."""
-    return JSONResponse(
-        status_code=status_code,
-        content={
-            "type": error_type,
-            "title": title,
-            "status": status_code,
-            "detail": detail,
-            "instance": instance,
-        }
-    )
+# Note: get_current_user is imported from core.deps and remains accessible as
+# leads.router.get_current_user for any legacy consumers.
 
 
 # ==============================================================================
@@ -149,109 +79,8 @@ async def ingest_lead(
     - Response 201 Created with lead_id
     - Response 422 for validation errors
     """
-    db = get_db(request)
-    service = LeadService(db)
-
-    # Convert Pydantic model to dict for service
-    # Note: listed_price is already converted to cents (or None) by Pydantic validator
-    # price_cuts needs to be converted to JSON string of cents
-    lead_data = {
-        "source_url": data.source_url,
-        "address": data.address,
-        "listed_price": data.listed_price,  # Already in cents (or None)
-        "beds": data.beds,
-        "baths": data.baths,
-        "sqft": data.sqft,
-        "year_built": data.year_built,
-        "dom": data.dom,
-        "price_cuts": json.dumps([int(round(p * 100)) for p in data.price_cuts]) if data.price_cuts else None,
-        "raw_description": data.raw_description,
-        "owner_name": data.owner_name,
-        "owner_phone": data.owner_phone,
-        "lead_source": data.lead_source,
-        "agent_id": data.agent_id,
-        # Only pass kanban_stage if explicitly set to "Agent Listing";
-        # otherwise let create_lead default to "Ingested"
-        "kanban_stage": data.kanban_stage if data.kanban_stage == "Agent Listing" else "Ingested",
-    }
-
-    # Resolve agent: if the payload contains agent details (name/email/phone)
-    # but no explicit agent_id, look up or create the agent.
-    #
-    # Conflict resolution chain (first match wins) — guarantees the same
-    # Zillow agent is never duplicated in the agents table, so every
-    # scraped listing links to ONE agent record and all of them show up
-    # together in agent details and the agent power dialer:
-    #   1. Exact email match (bookmarklet emails are deterministic per agent)
-    #   2. Normalized phone match (catches legacy/variant placeholder emails)
-    #   3. Name match scoped to scraped agents (when no usable phone)
-    if data.agent_id is None and data.agent_name and data.agent_email and data.agent_phone:
-        agent_service = AgentService(db)
-
-        # 1. Email identity. Include soft-deleted rows: the email column is
-        #    UNIQUE across ALL rows, so a trashed agent re-scraped from a new
-        #    listing must be restored and linked — never duplicated or crashed on.
-        existing_agent = await agent_service.get_agent_by_email(data.agent_email, include_deleted=True)
-
-        if existing_agent and existing_agent.get("deleted_at"):
-            restored = await agent_service.restore_agent(existing_agent["id"])
-            existing_agent = restored or existing_agent
-
-        # 2. Phone identity (digit-normalized) for scrapes whose placeholder
-        #    email differs from the stored one (e.g. legacy zpid-suffixed rows).
-        if existing_agent is None:
-            existing_agent = await agent_service.get_agent_by_phone(data.agent_phone)
-
-        # 3. Name identity, scoped to scraped agents, when the scrape carries
-        #    no usable phone ('N/A').
-        if existing_agent is None:
-            existing_agent = await agent_service.get_scraped_agent_by_name(data.agent_name)
-
-        if existing_agent:
-            # STRICT 1-TO-1 RELATIONSHIP:
-            # If the agent already exists, we do nothing to their list assignment.
-            lead_data["agent_id"] = existing_agent["id"]
-        else:
-            # 1. Parse City and State from the address (e.g., "123 Main St, Saint Louis, MO 63111")
-            list_name = "Agent List - Unknown Market"
-            if data.address and data.address != 'Address not available':
-                parts = [p.strip() for p in data.address.split(',')]
-                if len(parts) >= 3:
-                    city = parts[-2].strip().title()
-                    state_zip = parts[-1].strip()
-                    state = state_zip.split(' ')[0].upper()
-                    list_name = f"{city}, {state}"
-
-            # 2. Check if this Agent Campaign List already exists
-            list_id = await db.fetchval(
-                "SELECT id FROM campaign_lists WHERE name = $1 AND list_type = 'AGENT'",
-                list_name
-            )
-
-            # 3. If it doesn't exist, create it
-            if not list_id:
-                list_id = str(uuid.uuid4())
-                now = datetime.now(timezone.utc).isoformat()
-                await db.execute(
-                    """
-                    INSERT INTO campaign_lists (id, name, list_type, created_at)
-                    VALUES ($1, $2, 'AGENT', $3)
-                    """,
-                    list_id, list_name, now
-                )
-
-            # 4. Create the new agent and assign them to this list
-            new_agent_id = await agent_service.create_agent({
-                "full_name": data.agent_name,
-                "email": data.agent_email,
-                "phone": data.agent_phone,
-                "connection_status": "Cold",
-                "list_id": list_id  # <--- Link the agent to the new market list!
-            })
-            lead_data["agent_id"] = new_agent_id
-
-    lead_id = await service.create_lead(lead_data)
-
+    service = LeadService(get_db(request))
+    lead_id = await service.ingest_webhook_lead(data)
     return WebhookIngestResponse(lead_id=lead_id)
 
 
@@ -274,12 +103,6 @@ async def bulk_import_leads(
     data: BulkImportRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    # --- SURGICAL LOGGING (Remove later) ---
-    raw_body = await request.body()
-    print("====== [ROUTE ENTRY] RAW REQUEST BODY ======")
-    print(raw_body.decode('utf-8')[:1000]) # Print first 1000 chars just in case it's huge
-    print("============================================")
-    # ---------------------------------------
     """
     POST /api/leads/import
 
@@ -292,30 +115,8 @@ async def bulk_import_leads(
     - If any lead fails validation, the entire batch is rolled back
     - Returns 201 Created with list_id, list_name, imported_count, lead_ids
     """
-    db = get_db(request)
-    service = LeadService(db)
-
-    # Convert Pydantic models to dicts for the service layer
-    leads_data = []
-    for item in data.leads:
-        lead_dict = {
-            "source_url": item.source_url,
-            "address": item.address,
-            "listed_price": item.listed_price,  # Already in cents (or None)
-            "owner_name": item.owner_name,
-            "owner_phone": item.owner_phone,
-            "lead_source": item.lead_source,
-            "agent_id": item.agent_id,
-            "beds": item.beds,
-            "baths": item.baths,
-            "sqft": item.sqft,
-            "year_built": item.year_built,
-            "dom": item.dom,
-            "raw_description": item.raw_description,
-        }
-        leads_data.append(lead_dict)
-
-    result = await service.bulk_import(data.list_name, leads_data)
+    service = LeadService(get_db(request))
+    result = await service.bulk_import(data.list_name, data.leads)
 
     if result is None:
         raise HTTPException(
@@ -359,8 +160,7 @@ async def list_leads(
     - Query params: stage (filter), list_id (filter), page (default 1), per_page (default 50, max 100)
     - Response 200 OK with paginated list
     """
-    db = get_db(request)
-    service = LeadService(db)
+    service = LeadService(get_db(request))
 
     # Validate pagination params
     page = max(1, page)
@@ -371,11 +171,8 @@ async def list_leads(
     # Calculate pages
     pages = math.ceil(total / per_page) if total > 0 else 0
 
-    # Convert to response models
-    items = [LeadResponse(**lead) for lead in leads]
-
     return LeadListResponse(
-        items=items,
+        items=[LeadResponse(**lead) for lead in leads],
         total=total,
         page=page,
         per_page=per_page,
@@ -399,50 +196,11 @@ async def export_leads(
       offer_submitted_at, contract_signed_at, estimated_repairs, motivation_level
     - Excludes leads where deleted_at IS NOT NULL
     """
-    db = get_db(request)
+    service = LeadService(get_db(request))
+    filename, csv_text = await service.export_leads_csv()
 
-    # Query all non-deleted leads
-    cursor = await db.execute(
-        """
-        SELECT address, listed_price, arv_override, kanban_stage,
-               offer_submitted_at, contract_signed_at, estimated_repairs, motivation_level
-        FROM leads
-        WHERE deleted_at IS NULL
-        ORDER BY created_at DESC
-        """
-    )
-    rows = await cursor.fetchall()
-
-    # Create CSV output
-    output = io.StringIO()
-    writer = csv.writer(output)
-
-    # Write header
-    writer.writerow([
-        "address", "listed_price", "arv_override", "kanban_stage",
-        "offer_submitted_at", "contract_signed_at", "estimated_repairs", "motivation_level"
-    ])
-
-    # Write data rows (convert cents to dollars for price fields)
-    for row in rows:
-        writer.writerow([
-            row["address"],
-            row["listed_price"] / 100.0 if row["listed_price"] else "",
-            row["arv_override"] / 100.0 if row["arv_override"] else "",
-            row["kanban_stage"] or "",
-            row["offer_submitted_at"] or "",
-            row["contract_signed_at"] or "",
-            row["estimated_repairs"] / 100.0 if row["estimated_repairs"] else "",
-            row["motivation_level"] or ""
-        ])
-
-    # Generate filename with current date
-    today = datetime.now(timezone.utc).strftime("%Y%m%d")
-    filename = f"leads_export_{today}.csv"
-
-    output.seek(0)
     return StreamingResponse(
-        iter([output.getvalue()]),
+        iter([csv_text]),
         media_type="text/csv",
         headers={"Content-Disposition": f"attachment; filename={filename}"}
     )
@@ -466,8 +224,7 @@ async def create_lead(
     Protected endpoint requiring JWT authentication.
     Creates a new lead in the 'Ingested' kanban stage.
     """
-    db = get_db(request)
-    service = LeadService(db)
+    service = LeadService(get_db(request))
 
     lead_data = {
         "address": data.address,
@@ -507,15 +264,13 @@ async def list_trashed_leads(
     GET /api/leads/trash
     List soft-deleted leads with pagination and database-level stage filtering.
     """
-    db = get_db(request)
-    service = LeadService(db)
+    service = LeadService(get_db(request))
 
     leads, total = await service.get_trashed_leads(is_prospect=is_prospect, page=page, per_page=per_page)
     pages = math.ceil(total / per_page) if total > 0 else 0
-    items = [LeadResponse(**lead) for lead in leads]
 
     return LeadListResponse(
-        items=items,
+        items=[LeadResponse(**lead) for lead in leads],
         total=total,
         page=page,
         per_page=per_page,
@@ -528,8 +283,7 @@ async def bulk_restore_leads(
     data: BulkActionRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    db = get_db(request)
-    service = LeadService(db)
+    service = LeadService(get_db(request))
     count = await service.bulk_restore(data.ids)
     return {"restored_count": count}
 
@@ -539,8 +293,7 @@ async def bulk_permanent_delete_leads(
     data: BulkActionRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    db = get_db(request)
-    service = LeadService(db)
+    service = LeadService(get_db(request))
     count = await service.bulk_permanent_delete(data.ids)
     return {"deleted_count": count}
 
@@ -550,8 +303,7 @@ async def empty_leads_trash(
     is_prospect: bool = Query(False, description="Empty prospects or leads"),
     current_user: dict = Depends(get_current_user),
 ):
-    db = get_db(request)
-    service = LeadService(db)
+    service = LeadService(get_db(request))
     count = await service.empty_trash(is_prospect=is_prospect)
     return {"deleted_count": count}
 
@@ -575,8 +327,7 @@ async def get_lead(
     - Response 200 OK with lead object
     - Response 404 Not Found (RFC 7807) if lead doesn't exist
     """
-    db = get_db(request)
-    service = LeadService(db)
+    service = LeadService(get_db(request))
 
     lead = await service.get_lead_by_id(lead_id)
 
@@ -616,8 +367,7 @@ async def update_lead(
     - Response 200 OK with updated lead
     - Response 404 Not Found if lead doesn't exist
     """
-    db = get_db(request)
-    service = LeadService(db)
+    service = LeadService(get_db(request))
 
     # Check lead exists
     existing = await service.get_lead_by_id(lead_id)
@@ -636,14 +386,14 @@ async def update_lead(
     # Build update fields dict (all fields from the request)
     # Note: arv_override is already converted to cents by Pydantic
     fields_to_update = {}
-    
+
     # Explicitly check for None for arv_override to allow clearing
     if data.arv_override is not None:
         fields_to_update["arv_override"] = data.arv_override
     elif "arv_override" in data.model_dump() and data.model_dump().get("arv_override") is None:
         # User explicitly set arv_override to null — clear it
         fields_to_update["arv_override"] = None
-    
+
     if data.owner_name is not None:
         fields_to_update["owner_name"] = data.owner_name
     if data.owner_phone is not None:
@@ -652,7 +402,7 @@ async def update_lead(
         fields_to_update["lead_source"] = data.lead_source
     if data.agent_id is not None:
         fields_to_update["agent_id"] = data.agent_id
-    
+
     # next_follow_up_at: only include when explicitly sent in the request body
     explicit_fields = data.model_dump(exclude_unset=True)
     if "next_follow_up_at" in explicit_fields:
@@ -709,8 +459,7 @@ async def update_lead_stage(
     - Stamps contract_signed_at when progressing to 'Under Contract'
     - Nullifies timestamps when moving backwards in the pipeline
     """
-    db = get_db(request)
-    service = LeadService(db)
+    service = LeadService(get_db(request))
 
     # Manually validate stage since we removed Pydantic validator
     stage = data.kanban_stage
@@ -761,8 +510,7 @@ async def delete_lead(
     Protected endpoint requiring JWT authentication.
     Soft-deletes a lead by setting deleted_at.
     """
-    db = get_db(request)
-    service = LeadService(db)
+    service = LeadService(get_db(request))
 
     deleted = await service.soft_delete_lead(lead_id)
 
@@ -798,8 +546,7 @@ async def submit_lead(
     - Response 400 Bad Request (RFC 7807) if lead already submitted
     - Response 404 Not Found if lead doesn't exist
     """
-    db = get_db(request)
-    service = LeadService(db)
+    service = LeadService(get_db(request))
 
     # Check if lead exists
     lead = await service.get_lead_by_id(lead_id)
@@ -828,36 +575,13 @@ async def submit_lead(
             },
         )
 
-    # Update to Offer Submitted with current UTC timestamp
-    now_utc = datetime.now(timezone.utc)
-    offer_submitted_at = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    await db.execute(
-        """
-        UPDATE leads
-        SET kanban_stage = 'Offer Submitted',
-            offer_submitted_at = $1,
-            updated_at = $1
-        WHERE id = $2
-        """,
-        offer_submitted_at, lead_id
+    result = await service.submit_lead(
+        lead_id,
+        current_stage=lead.get("kanban_stage"),
+        operator_id=current_user.get("sub"),
     )
 
-    # Funnel audit trail
-    await db.execute(
-        """
-        INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
-        VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
-        """,
-        str(uuid.uuid4()), lead_id, lead.get("kanban_stage"),
-        current_user.get("sub"), offer_submitted_at
-    )
-
-    return LeadSubmitResponse(
-        id=lead_id,
-        kanban_stage="Offer Submitted",
-        offer_submitted_at=offer_submitted_at
-    )
+    return LeadSubmitResponse(**result)
 
 
 @router.post(
@@ -874,8 +598,7 @@ async def restore_lead(
     POST /api/leads/{id}/restore
     Restore a soft-deleted lead from trash.
     """
-    db = get_db(request)
-    service = LeadService(db)
+    service = LeadService(get_db(request))
 
     lead = await service.restore_lead(lead_id)
 
@@ -908,8 +631,7 @@ async def permanent_delete_lead(
     DELETE /api/leads/{id}/permanent
     Permanently delete a soft-deleted lead from trash.
     """
-    db = get_db(request)
-    service = LeadService(db)
+    service = LeadService(get_db(request))
 
     deleted = await service.permanent_delete_lead(lead_id)
 
