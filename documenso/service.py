@@ -62,7 +62,7 @@ class DocumensoService:
                             "name": recipient_name,
                             "email": recipient_email,
                             "role": "SIGNER",
-                            "signingOrder": 2
+                            "signingOrder": 1
                         }
                     ]
                 }
