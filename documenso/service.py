@@ -21,8 +21,8 @@ class DocumensoService:
         title: str = "Purchase and Sale Agreement"
     ) -> Dict[str, Any]:
         """
-        Creates a document in Documenso, uploads the in-memory PDF, attaches 
-        the recipient field, and sends the signing email.
+        Creates a document in Documenso with recipients, uploads the in-memory PDF, 
+        and sends the signing email.
         """
         if self.api_key == "mock_key" or "mock" in self.api_url:
             logger.info(f"📄 [MOCK DOCUMENSO] Contract prepared in-memory for {recipient_email} (Lead ID: {lead_id})")
@@ -38,14 +38,25 @@ class DocumensoService:
 
         async with httpx.AsyncClient() as client:
             try:
-                # 1. Create Document Shell
+                # 1. Create Document Shell with required recipients payload
                 create_res = await client.post(
                     f"{self.api_url}/documents",
-                    json={"title": title, "meta": {"lead_id": lead_id}},
+                    json={
+                        "title": title,
+                        "meta": {"lead_id": lead_id},
+                        "recipients": [
+                            {
+                                "name": recipient_name,
+                                "email": recipient_email,
+                                "role": "SIGNER"
+                            }
+                        ]
+                    },
                     headers={**headers, "Content-Type": "application/json"}
                 )
                 create_res.raise_for_status()
-                document_id = create_res.json()["id"]
+                doc_data = create_res.json()
+                document_id = doc_data["id"]
 
                 # 2. Upload the In-Memory PDF (Multipart)
                 files = {
@@ -54,23 +65,11 @@ class DocumensoService:
                 upload_res = await client.post(
                     f"{self.api_url}/documents/{document_id}/upload",
                     files=files,
-                    headers=headers # httpx automatically handles the multipart boundary header
+                    headers=headers
                 )
                 upload_res.raise_for_status()
 
-                # 3. Add Recipient
-                recipient_res = await client.post(
-                    f"{self.api_url}/documents/{document_id}/recipients",
-                    json={
-                        "email": recipient_email,
-                        "name": recipient_name,
-                        "role": "SIGNER"
-                    },
-                    headers={**headers, "Content-Type": "application/json"}
-                )
-                recipient_res.raise_for_status()
-
-                # 4. Send Document
+                # 3. Send Document
                 send_res = await client.post(
                     f"{self.api_url}/documents/{document_id}/send",
                     headers={**headers, "Content-Type": "application/json"}
