@@ -21,8 +21,8 @@ class DocumensoService:
         title: str = "Purchase and Sale Agreement"
     ) -> Dict[str, Any]:
         """
-        Creates a document in Documenso with recipients, uploads the in-memory PDF, 
-        and sends the signing email.
+        Creates a document in Documenso with the PDF payload and recipient, 
+        then dispatches the signing request.
         """
         if self.api_key == "mock_key" or "mock" in self.api_url:
             logger.info(f"📄 [MOCK DOCUMENSO] Contract prepared in-memory for {recipient_email} (Lead ID: {lead_id})")
@@ -38,26 +38,25 @@ class DocumensoService:
 
         async with httpx.AsyncClient() as client:
             try:
-                # 1. Create Document Shell with required recipients payload
+                # 1. Create document and upload PDF simultaneously via multipart form data
+                files = {
+                    'file': (f"contract_{lead_id}.pdf", pdf_bytes, "application/pdf")
+                }
+                data = {
+                    "title": title,
+                    "meta": f'{{"lead_id": "{lead_id}"}}',
+                    "recipients": f'[{{"name": "{recipient_name}", "email": "{recipient_email}", "role": "SIGNER"}}]'
+                }
+                
                 create_res = await client.post(
                     f"{self.api_url}/documents",
-                    json={
-                        "title": title,
-                        "meta": {"lead_id": lead_id},
-                        "recipients": [
-                            {
-                                "name": recipient_name,
-                                "email": recipient_email,
-                                "role": "SIGNER"
-                            }
-                        ]
-                    },
-                    headers={**headers, "Content-Type": "application/json"}
+                    data=data,
+                    files=files,
+                    headers=headers
                 )
                 create_res.raise_for_status()
                 doc_data = create_res.json()
                 
-                # Robustly extract document ID across different Documenso API response variants
                 document_id = (
                     doc_data.get("id") or 
                     doc_data.get("documentId") or 
@@ -66,21 +65,9 @@ class DocumensoService:
                 )
                 
                 if not document_id:
-                    logger.error(f"Documenso unexpected response payload: {doc_data}")
                     raise ValueError(f"Could not extract document ID from Documenso response: {doc_data}")
 
-                # 2. Upload the In-Memory PDF (Multipart)
-                files = {
-                    'upload': (f"contract_{lead_id}.pdf", pdf_bytes, "application/pdf")
-                }
-                upload_res = await client.post(
-                    f"{self.api_url}/documents/{document_id}/upload",
-                    files=files,
-                    headers=headers
-                )
-                upload_res.raise_for_status()
-
-                # 3. Send Document
+                # 2. Trigger Document Send/Dispatch
                 send_res = await client.post(
                     f"{self.api_url}/documents/{document_id}/send",
                     headers={**headers, "Content-Type": "application/json"}
