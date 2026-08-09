@@ -19,6 +19,7 @@ from typing import Optional
 
 import asyncpg
 
+from twilio_integration import TwilioService
 
 def calculate_mao(arv_cents: int, repairs_cents: int) -> int:
     """
@@ -63,6 +64,7 @@ def _get_stage_index(stage: str) -> int:
 class LeadService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
+        self.twilio_svc = TwilioService()
 
     async def create_lead(self, data: dict) -> str:
         lead_id = str(uuid.uuid4())
@@ -265,17 +267,77 @@ class LeadService:
         return await self.get_lead_by_id(lead_id)
 
     async def permanent_delete_lead(self, lead_id: str) -> bool:
-        status = await self.db.execute(
-            "DELETE FROM leads WHERE id = $1 AND deleted_at IS NOT NULL",
+        """
+        Permanently deletes a lead. 
+        Cascades Twilio audio purges, call_logs, and events.
+        """
+        # 1. Fetch all associated call logs that have recordings
+        logs = await self.db.fetch(
+            "SELECT recording_sid FROM call_logs WHERE lead_id = $1 AND recording_sid IS NOT NULL", 
             lead_id
         )
+        
+        # 2. Trigger Twilio API to purge MP3 files
+        for log in logs:
+            self.twilio_svc.delete_recording(log["recording_sid"])
+            
+        # 3. Cascade delete relational database rows
+        await self.db.execute("DELETE FROM call_logs WHERE lead_id = $1", lead_id)
+        await self.db.execute("DELETE FROM events WHERE lead_id = $1", lead_id)
+        
+        # 4. Final permanent deletion
+        status = await self.db.execute("DELETE FROM leads WHERE id = $1 AND deleted_at IS NOT NULL", lead_id)
         return int(status.split()[-1]) > 0
 
-    async def get_trashed_leads(self) -> list[dict]:
-        rows = await self.db.fetch(
-            "SELECT * FROM leads WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC"
+    async def bulk_permanent_delete(self, lead_ids: list[str]) -> int:
+        """Executes full cascading permanent deletion on a batch of leads."""
+        count = 0
+        for lead_id in lead_ids:
+            if await self.permanent_delete_lead(lead_id):
+                count += 1
+        return count
+
+    async def bulk_restore(self, lead_ids: list[str]) -> int:
+        """Restores a batch of soft-deleted leads."""
+        status = await self.db.execute(
+            "UPDATE leads SET deleted_at = NULL WHERE id = ANY($1)", 
+            lead_ids
         )
-        return [dict(row) for row in rows]
+        return int(status.split()[-1])
+
+    async def empty_trash(self, is_prospect: bool = False) -> int:
+        """
+        Purges all soft-deleted records based on kanban_stage.
+        Forces the loop to ensure Twilio audio is cleanly removed.
+        """
+        stage_condition = (
+            "kanban_stage = 'Prospect'" 
+            if is_prospect 
+            else "(kanban_stage != 'Prospect' OR kanban_stage IS NULL)"
+        )
+        
+        rows = await self.db.fetch(
+            f"SELECT id FROM leads WHERE deleted_at IS NOT NULL AND {stage_condition}"
+        )
+        
+        count = 0
+        for row in rows:
+            if await self.permanent_delete_lead(row["id"]):
+                count += 1
+        return count
+
+    async def get_trashed_leads(self, is_prospect: bool = False, page: int = 1, per_page: int = 50) -> tuple[list[dict], int]:
+        """Paginated fetch for trashed leads/prospects to support Phase 2."""
+        offset = (page - 1) * per_page
+        stage_cond = "kanban_stage = 'Prospect'" if is_prospect else "(kanban_stage != 'Prospect' OR kanban_stage IS NULL)"
+        
+        total = await self.db.fetchval(f"SELECT COUNT(*) FROM leads WHERE deleted_at IS NOT NULL AND {stage_cond}")
+        
+        rows = await self.db.fetch(
+            f"SELECT * FROM leads WHERE deleted_at IS NOT NULL AND {stage_cond} ORDER BY deleted_at DESC LIMIT $1 OFFSET $2",
+            per_page, offset
+        )
+        return [dict(row) for row in rows], total or 0
 
     async def bulk_import(self, list_name: str, leads_data: list[dict]) -> Optional[dict]:
         from collections import defaultdict
