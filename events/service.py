@@ -16,10 +16,12 @@ from datetime import datetime, timezone
 import asyncpg
 
 from events.schemas import CreateEventRequest, UpdateEventRequest
+from twilio_integration.service import TwilioService
 
 class EventService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
+        self.twilio_svc = TwilioService()  # Initialize TwilioService for sending SMS notifications
 
     async def create_event(self, data: CreateEventRequest) -> dict | None:
         event_id = str(uuid.uuid4())
