@@ -1,0 +1,93 @@
+# backend/communications/resend_service.py
+
+import base64
+import logging
+import os
+from typing import Any, Dict, Optional
+
+import httpx
+
+logger = logging.getLogger("resend")
+
+RESEND_API_URL = "https://api.resend.com/emails"
+
+
+class ResendService:
+    """
+    Thin wrapper around the Resend email API.
+
+    Used exclusively by the offer "Review-and-Trigger" draft path to dispatch
+    a flat, token-free PDF draft as an email attachment. This service never
+    touches Documenso machinery, and the Documenso module never imports this
+    service (P2: fork at the edge, share only the render core).
+
+    Mirrors DocumensoService's configuration pattern: API key from env with a
+    mock/log-only mode for local development when no key is provisioned.
+    """
+
+    def __init__(self):
+        self.api_key = os.getenv("RESEND_API_KEY") or os.getenv("NEXT_PRIVATE_RESEND_API_KEY", "")
+        self.from_email = (
+            os.getenv("RESEND_FROM_EMAIL")
+            or os.getenv("SENDER_EMAIL")
+            or "acquisitions@drivenbyassets.com"
+        )
+
+    async def send_draft_pdf(
+        self,
+        to_email: str,
+        subject: str,
+        html_body: str,
+        pdf_bytes: bytes,
+        filename: str,
+        reply_to: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Send an email with a single PDF attachment via Resend.
+
+        `pdf_bytes` is the in-memory WeasyPrint output; it is base64-encoded
+        for the Resend attachments payload and never touches disk.
+        """
+        if not self.api_key:
+            logger.info(
+                f"📧 [MOCK RESEND] Draft PDF '{filename}' ({len(pdf_bytes)} bytes) "
+                f"emailed to {to_email} | Subject: {subject}"
+            )
+            return {"id": f"resend_mock_{filename}", "status": "SENT", "mock": True}
+
+        payload = {
+            "from": f"Driven By Assets Acquisitions <{self.from_email}>",
+            "to": [to_email],
+            "subject": subject,
+            "html": html_body,
+            "reply_to": reply_to or self.from_email,
+            "attachments": [
+                {
+                    "filename": filename,
+                    "content": base64.b64encode(pdf_bytes).decode("ascii"),
+                }
+            ],
+        }
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            try:
+                res = await client.post(
+                    RESEND_API_URL,
+                    json=payload,
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                    },
+                )
+                res.raise_for_status()
+                data = res.json()
+                return {"id": data.get("id"), "status": "SENT"}
+            except httpx.HTTPStatusError as e:
+                logger.error(
+                    f"Resend API {e.response.status_code} on {e.request.method} "
+                    f"{e.request.url}: {e.response.text}"
+                )
+                raise RuntimeError(f"Resend API failed: {e.response.status_code} - {e.response.text}")
+            except Exception as e:
+                logger.error(f"Resend API Error: {str(e)}")
+                raise RuntimeError(f"Resend API failed: {str(e)}")

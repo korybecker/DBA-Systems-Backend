@@ -224,6 +224,7 @@ async def init_database() -> None:
 
         await conn.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS owner_email TEXT;")
         await conn.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS documenso_document_id TEXT;")
+        await conn.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS draft_sent_at TEXT;")
 
         await _apply_migrations(conn)
 

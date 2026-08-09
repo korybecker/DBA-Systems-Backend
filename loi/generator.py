@@ -10,8 +10,8 @@ from weasyprint import HTML
 import pymupdf
 
 PLACEHOLDER_TOKENS = (
-    "{{signature, r1}}", "{{signature, r2}}",
-    "{{date, r1}}", "{{date, r2}}",
+    "{{signature, r1}}", "{{signature, r2}}", "{{signature, r3}}",
+    "{{date, r1}}", "{{date, r2}}", "{{date, r3}}",
     "{{text, r1}}", "{{text, r2}}",
 )
 
@@ -106,10 +106,19 @@ class LOIGenerator:
             "earnest_money": earnest_money_deposit,
 
             "property_address": address if address and address != "On-Market Listing" else None,
-            "seller_name": lead.get("owner_name") or lead.get("full_name") or lead.get("seller_name"),
+            # Precedence (P3): manual operator input -> lead DB record -> None
+            # (the template falls back to a fill-in token / blank line).
+            "seller_name": kwargs.get("seller_name") or lead.get("owner_name") or lead.get("full_name") or lead.get("seller_name"),
             "county_name": lead.get("county"),
             "parcel_id": lead.get("apn") or lead.get("parcel_id"),
-            "listing_brokerage": lead.get("brokerage") or lead.get("agency"),
+            "agent_name": kwargs.get("agent_name") or lead.get("agent_name"),
+            "listing_brokerage": kwargs.get("listing_brokerage") or lead.get("brokerage") or lead.get("agency"),
+
+            # Single control signal (P1) + render-mode flag (P4). The draft
+            # render (is_draft=True) is structurally incapable of emitting
+            # Documenso placeholder tokens.
+            "require_agent_signature": bool(kwargs.get("require_agent_signature", False)),
+            "is_draft": bool(kwargs.get("is_draft", False)),
 
             "state_code": state_code,
             "is_attorney_state": state_code in self.ATTORNEY_STATES,

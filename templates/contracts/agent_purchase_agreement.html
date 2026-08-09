@@ -87,6 +87,8 @@
         This Purchase and Sale Agreement ("Agreement") is entered into this <span class="underline"><b>{{ offer_date }}</b></span> ("Effective Date"), by and between 
         {% if seller_name %}
             <span class="underline"><b>{{ seller_name }}</b></span>
+        {% elif is_draft %}
+            <u>_______________________________</u>
         {% else %}
             <u>{% raw %}{{text, r2}}{% endraw %}</u>
         {% endif %}, hereinafter called Seller(s), and 
@@ -98,6 +100,8 @@
     Seller agrees to sell and convey to Buyer, and Buyer agrees to purchase, the real property located at: 
     {% if property_address %}
         <span class="underline"><b>{{ property_address }}</b></span>.
+    {% elif is_draft %}
+        <u>_______________________________</u>.
     {% else %}
         <u>{% raw %}{{text, r1}}{% endraw %}</u>.
     {% endif %}
@@ -105,12 +109,16 @@
     <p><b>County:</b> 
     {% if county_name %}
         <span class="underline"><b>{{ county_name }}</b></span> County
+    {% elif is_draft %}
+        <u>____________________</u> County
     {% else %}
         <u>{% raw %}{{text, r1}}{% endraw %}</u> County
     {% endif %}
     | <b>APN / Parcel ID:</b> 
     {% if parcel_id %}
         <span class="underline"><b>{{ parcel_id }}</b></span>
+    {% elif is_draft %}
+        <u>____________________</u>
     {% else %}
         <u>{% raw %}{{text, r1}}{% endraw %}</u>
     {% endif %}
@@ -123,11 +131,15 @@
     The Purchase Price for the Property shall be 
     {% if purchase_price %}
         <span class="underline"><b>{{ purchase_price | currency }}</b></span>
+    {% elif is_draft %}
+        $<u>____________________</u>
     {% else %}
         $<u>{% raw %}{{text, r1}}{% endraw %}</u>
     {% endif %} (USD), with an Earnest Money Deposit (EMD) in the amount of $
     {% if earnest_money %}
         <span class="underline"><b>{{ earnest_money | currency }}</b></span>
+    {% elif is_draft %}
+        <u>____________________</u>
     {% else %}
         <u>{% raw %}{{text, r1}}{% endraw %}</u>
     {% endif %}.
@@ -137,8 +149,13 @@
     <!-- SECTION III -->
     <p><b>III. REAL ESTATE COMMISSIONS & AGENCY DISCLOSURE</b><br>
     Seller is represented by 
+    {% if agent_name %}
+        <span class="underline"><b>{{ agent_name }}</b></span> of 
+    {% endif %}
     {% if listing_brokerage %}
         <span class="underline"><b>{{ listing_brokerage }}</b></span>
+    {% elif is_draft %}
+        <u>_______________________________</u>
     {% else %}
         <u>{% raw %}{{text, r2}}{% endraw %}</u>
     {% endif %} ("Listing Broker"). Buyer is purchasing the property as a principal investor and is not acting as a real estate agent/broker in this transaction unless expressly disclosed in writing.</p>
@@ -187,28 +204,45 @@
         <div class="sig-grid">
             <div class="sig-col">
                 <b>SELLER:</b>
-                <div class="sig-line">{% raw %}{{signature, r2}}{% endraw %}</div>
-                <div style="font-size: 8.5pt;">Seller Signature / Date: {% raw %}{{date, r2}}{% endraw %}</div>
+                {% if is_draft %}
+                    <div class="sig-line"></div>
+                    <div style="font-size: 8.5pt;">Seller Signature / Date: ____________________</div>
+                {% else %}
+                    <div class="sig-line">{% raw %}{{signature, r2}}{% endraw %}</div>
+                    <div style="font-size: 8.5pt;">Seller Signature / Date: {% raw %}{{date, r2}}{% endraw %}</div>
+                {% endif %}
             </div>
             <div class="sig-col-space"></div>
             <div class="sig-col">
                 <b>BUYER: {{ buyer_company_name }}</b>
-                <div class="sig-line">{% raw %}{{signature, r1}}{% endraw %}</div>
-                <div style="font-size: 8.5pt;">Buyer Signature / Date: {% raw %}{{date, r1}}{% endraw %}</div>
+                {% if is_draft %}
+                    <div class="sig-line"></div>
+                    <div style="font-size: 8.5pt;">Buyer Signature / Date: ____________________</div>
+                {% else %}
+                    <div class="sig-line">{% raw %}{{signature, r1}}{% endraw %}</div>
+                    <div style="font-size: 8.5pt;">Buyer Signature / Date: {% raw %}{{date, r1}}{% endraw %}</div>
+                {% endif %}
             </div>
         </div>
 
-        <!-- Listing Broker Acknowledgement -->
+        {% if require_agent_signature %}
+        <!-- Listing Broker Acknowledgement (rendered only when an agent
+             signature is required; carries the r3 Documenso tags) -->
         <div style="margin-top: 25px; font-size: 8.5pt; border-top: 1px solid #000000; padding-top: 8px;">
-            <b>Listing Agent / Broker Acknowledgement (Optional / Confirmation of receipt):</b><br>
+            <b>Listing Agent / Broker Acknowledgement (Confirmation of receipt):</b><br>
+            {% if agent_name %}
+                Agent: <u>{{ agent_name }}</u> | 
+            {% endif %}
             Brokerage: 
             {% if listing_brokerage %}
                 <u>{{ listing_brokerage }}</u>
             {% else %}
                 <u>{% raw %}{{text, r2}}{% endraw %}</u>
-            {% endif %} 
-            | Signature: ______________________ | Date: __________
+            {% endif %}
+            <div class="sig-line" style="max-width: 320px;">{% raw %}{{signature, r3}}{% endraw %}</div>
+            <div>Agent Signature / Date: {% raw %}{{date, r3}}{% endraw %}</div>
         </div>
+        {% endif %}
     </div>
 
 </body>

@@ -18,9 +18,12 @@ class DocumensoService:
     async def send_contract_for_signature(
         self,
         pdf_bytes: bytes,
-        recipient_email: str,
-        recipient_name: str,
         lead_id: str,
+        seller_name: str,
+        seller_email: str,
+        agent_name: Optional[str] = None,
+        agent_email: Optional[str] = None,
+        require_agent_signature: bool = False,
         placeholder_positions: Optional[Dict[str, Any]] = None,
         title: str = "Purchase and Sale Agreement"
     ) -> Dict[str, Any]:
@@ -32,9 +35,18 @@ class DocumensoService:
              placeholder positions from the PDF (v1 keys: pageNumber, pageX, pageY,
              pageWidth, pageHeight; top-left percentage origin)
           4. POST /documents/:id/send    -> distribute (a JSON body is required)
+
+        Recipients are built dynamically (P5): Buyer (r1) and Seller (r2) are
+        always present; the Listing Agent (r3) is appended only when
+        `require_agent_signature` is true. All recipients carry
+        `signingOrder: 1` under a PARALLEL document meta so every party is
+        notified simultaneously on send.
         """
         if self.api_key == "mock_key" or "mock" in self.api_url:
-            logger.info(f"📄 [MOCK DOCUMENSO] Contract prepared in-memory for {recipient_email} (Lead ID: {lead_id})")
+            parties = f"buyer={BUYER_EMAIL}, seller={seller_email}"
+            if require_agent_signature:
+                parties += f", agent={agent_email}"
+            logger.info(f"📄 [MOCK DOCUMENSO] Contract prepared in-memory ({parties}) (Lead ID: {lead_id})")
             return {
                 "document_id": f"doc_mock_{lead_id}",
                 "status": "SENT",
@@ -48,8 +60,33 @@ class DocumensoService:
 
         async with httpx.AsyncClient(timeout=30.0) as client:
             try:
-                # 1. Initialize Document Creation with both recipients (r1 = Buyer, r2 = Seller).
+                # 1. Initialize Document Creation with a dynamically built recipient
+                #    array. Fixed order (buyer r1, seller r2, agent r3) keeps the
+                #    recipient index <-> rN correspondence human-auditable in logs;
+                #    correctness never depends on order (binding is by email/token).
                 #    `externalId` is the v1-sanctioned field for our internal lead tracking.
+                recipients = [
+                    {
+                        "name": BUYER_NAME,
+                        "email": BUYER_EMAIL,
+                        "role": "SIGNER",
+                        "signingOrder": 1
+                    },
+                    {
+                        "name": seller_name,
+                        "email": seller_email,
+                        "role": "SIGNER",
+                        "signingOrder": 1
+                    }
+                ]
+                if require_agent_signature:
+                    recipients.append({
+                        "name": agent_name,
+                        "email": agent_email,
+                        "role": "SIGNER",
+                        "signingOrder": 1
+                    })
+
                 payload = {
                     "title": title,
                     "externalId": lead_id,
@@ -57,20 +94,7 @@ class DocumensoService:
                     # explicit meta, a SEQUENTIAL document meta only emails the first
                     # recipient and holds the seller invite until the buyer signs.
                     "meta": {"signingOrder": "PARALLEL"},
-                    "recipients": [
-                        {
-                            "name": BUYER_NAME,
-                            "email": BUYER_EMAIL,
-                            "role": "SIGNER",
-                            "signingOrder": 1
-                        },
-                        {
-                            "name": recipient_name,
-                            "email": recipient_email,
-                            "role": "SIGNER",
-                            "signingOrder": 1
-                        }
-                    ]
+                    "recipients": recipients
                 }
 
                 create_res = await client.post(
@@ -104,13 +128,32 @@ class DocumensoService:
                     if r.get("recipientId") and r.get("email")
                 }
 
+                # Explicit token-suffix -> party map. The previous binary heuristic
+                # (r1 = buyer, everything else = seller) would silently misroute r3
+                # fields to the seller; each suffix now binds to exactly one party.
+                party_email_by_suffix = {
+                    "r1}}": BUYER_EMAIL,
+                    "r2}}": seller_email,
+                }
+                if require_agent_signature and agent_email:
+                    party_email_by_suffix["r3}}"] = agent_email
+
                 fields_payload = []
                 for token, coords in (placeholder_positions or {}).items():
                     if not coords:
                         continue
 
-                    is_buyer = token.endswith("r1}}")
-                    email = BUYER_EMAIL if is_buyer else recipient_email
+                    email = next(
+                        (addr for suffix, addr in party_email_by_suffix.items() if token.endswith(suffix)),
+                        None
+                    )
+                    if not email:
+                        # A token whose party is absent from the recipient array
+                        # (e.g., an r3 token with the flag false) is skipped with a
+                        # warning — never misrouted to another signer.
+                        logger.warning(f"Skipping placeholder token with no matching recipient: {token}")
+                        continue
+
                     recipient_id = recipient_id_by_email.get(email.lower())
                     if not recipient_id:
                         continue
@@ -155,7 +198,7 @@ class DocumensoService:
                 )
                 send_res.raise_for_status()
 
-                seller = next((r for r in recipients_res if r.get("email", "").lower() == recipient_email.lower()), {})
+                seller = next((r for r in recipients_res if r.get("email", "").lower() == seller_email.lower()), {})
 
                 return {
                     "document_id": str(document_id),

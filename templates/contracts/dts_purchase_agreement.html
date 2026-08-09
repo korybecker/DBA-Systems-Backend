@@ -83,6 +83,8 @@
         This agreement is made on this <span class="underline"><b>{{ offer_date }}</b></span>, by and between 
         {% if seller_name %}
             <span class="underline"><b>{{ seller_name }}</b></span>
+        {% elif is_draft %}
+            <u>_______________________________</u>
         {% else %}
             <u>{% raw %}{{text, r2}}{% endraw %}</u>
         {% endif %}, hereinafter called Seller(s), and 
@@ -93,6 +95,8 @@
     Seller(s) agrees to sell to Buyer the property located at: 
     {% if property_address %}
         <span class="underline"><b>{{ property_address }}</b></span>.
+    {% elif is_draft %}
+        <u>_______________________________</u>.
     {% else %}
         <u>{% raw %}{{text, r1}}{% endraw %}</u>.
     {% endif %}
@@ -106,17 +110,23 @@
     The Seller agrees to convey property to Buyer for 
     {% if purchase_price %}
         <span class="underline"><b>{{ purchase_price | currency }}</b></span>
+    {% elif is_draft %}
+        $<u>____________________</u>
     {% else %}
         $<u>{% raw %}{{text, r1}}{% endraw %}</u>
     {% endif %}
     and No/100 Dollars ($
     {% if purchase_price %}
         <span class="underline"><b>{{ purchase_price | currency }}</b></span>
+    {% elif is_draft %}
+        <u>____________________</u>
     {% else %}
         <u>{% raw %}{{text, r1}}{% endraw %}</u>
     {% endif %}) with Earnest Money Deposit in the amount of $
     {% if earnest_money %}
         <span class="underline"><b>{{ earnest_money | currency }}</b></span>
+    {% elif is_draft %}
+        <u>____________________</u>
     {% else %}
         <u>{% raw %}{{text, r1}}{% endraw %}</u>
     {% endif %}.
@@ -149,14 +159,24 @@
         <div class="sig-grid">
             <div class="sig-col">
                 <b>SELLER:</b>
-                <div class="sig-line">{% raw %}{{signature, r2}}{% endraw %}</div>
-                <div style="font-size: 8.5pt;">Seller Signature / Date: {% raw %}{{date, r2}}{% endraw %}</div>
+                {% if is_draft %}
+                    <div class="sig-line"></div>
+                    <div style="font-size: 8.5pt;">Seller Signature / Date: ____________________</div>
+                {% else %}
+                    <div class="sig-line">{% raw %}{{signature, r2}}{% endraw %}</div>
+                    <div style="font-size: 8.5pt;">Seller Signature / Date: {% raw %}{{date, r2}}{% endraw %}</div>
+                {% endif %}
             </div>
             <div class="sig-col-space"></div>
             <div class="sig-col">
                 <b>BUYER: {{ buyer_company_name }}</b>
-                <div class="sig-line">{% raw %}{{signature, r1}}{% endraw %}</div>
-                <div style="font-size: 8.5pt;">Buyer Signature / Date: {% raw %}{{date, r1}}{% endraw %}</div>
+                {% if is_draft %}
+                    <div class="sig-line"></div>
+                    <div style="font-size: 8.5pt;">Buyer Signature / Date: ____________________</div>
+                {% else %}
+                    <div class="sig-line">{% raw %}{{signature, r1}}{% endraw %}</div>
+                    <div style="font-size: 8.5pt;">Buyer Signature / Date: {% raw %}{{date, r1}}{% endraw %}</div>
+                {% endif %}
             </div>
         </div>
     </div>
@@ -170,6 +190,8 @@
         BE IT ACKNOWLEDGED that I/We, 
         {% if seller_name %}
             <span class="underline"><b>{{ seller_name }}</b></span>
+        {% elif is_draft %}
+            <u>_______________________________</u>
         {% else %}
             <u>{% raw %}{{text, r2}}{% endraw %}</u>
         {% endif %}, the "Seller", do hereby grant a limited and specific authorization to sign <b>{{ buyer_company_name }} / {{ buyer_representative_name }}</b> as my "Attorney-in-Fact".
@@ -179,6 +201,8 @@
         Said Attorney-in-Fact shall have full power and authority to undertake and perform the following acts on my behalf, related to 
         {% if property_address %}
             <span class="underline"><b>{{ property_address }}</b></span>
+        {% elif is_draft %}
+            <u>_______________________________</u>
         {% else %}
             <u>{% raw %}{{text, r1}}{% endraw %}</u>
         {% endif %} ("Property"):
@@ -197,8 +221,13 @@
     <div class="signature-container" style="margin-top: 40px;">
         <div class="sig-grid">
             <div class="sig-col">
-                <div class="sig-line">{% raw %}{{signature, r2}}{% endraw %}</div>
-                <div style="font-size: 8.5pt;">Seller Signature / Date: {% raw %}{{date, r2}}{% endraw %}</div>
+                {% if is_draft %}
+                    <div class="sig-line"></div>
+                    <div style="font-size: 8.5pt;">Seller Signature / Date: ____________________</div>
+                {% else %}
+                    <div class="sig-line">{% raw %}{{signature, r2}}{% endraw %}</div>
+                    <div style="font-size: 8.5pt;">Seller Signature / Date: {% raw %}{{date, r2}}{% endraw %}</div>
+                {% endif %}
             </div>
         </div>
     </div>
