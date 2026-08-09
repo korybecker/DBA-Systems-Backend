@@ -50,7 +50,8 @@ class DocumensoService:
             return {
                 "document_id": f"doc_mock_{lead_id}",
                 "status": "SENT",
-                "signing_url": f"https://sign.drivenbyassets.com/sign/mock_{lead_id}"
+                "signing_url": f"https://sign.drivenbyassets.com/sign/mock_{lead_id}",
+                "mock": True
             }
 
         headers = {

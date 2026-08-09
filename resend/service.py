@@ -1,4 +1,4 @@
-# backend/communications/resend_service.py
+# backend/resend/service.py
 
 import base64
 import logging

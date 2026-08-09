@@ -214,7 +214,7 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
     """
 
     try:
-        await resend_svc.send_draft_pdf(
+        email_res = await resend_svc.send_draft_pdf(
             to_email=req.agent_email,
             subject=subject,
             html_body=html_body,
@@ -239,6 +239,9 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
         "status": "success",
         "lead_id": lead_id,
         "draft_sent_to": req.agent_email,
+        # True when the server has no Resend API key configured — the "send"
+        # was log-only and no real email left the building. The UI must say so.
+        "mock": bool(email_res.get("mock")),
         "contract_type": contract_type
     }
 
@@ -311,6 +314,9 @@ async def send_offer(req: SendOfferRequest, request: Request, db: asyncpg.Connec
         "status": "success",
         "lead_id": lead_id,
         "document_id": document_id,
+        # True when the server has no real Documenso API key — the envelope was
+        # log-only and no real signature request email was dispatched.
+        "mock": bool(documenso_res.get("mock")),
         "contract_type": contract_type
     }
 
