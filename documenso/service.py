@@ -51,6 +51,10 @@ class DocumensoService:
                 payload = {
                     "title": title,
                     "externalId": lead_id,
+                    # PARALLEL: notify ALL recipients immediately on send. Without an
+                    # explicit meta, a SEQUENTIAL document meta only emails the first
+                    # recipient and holds the seller invite until the buyer signs.
+                    "meta": {"signingOrder": "PARALLEL"},
                     "recipients": [
                         {
                             "name": BUYER_NAME,
