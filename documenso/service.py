@@ -21,8 +21,8 @@ class DocumensoService:
         title: str = "Purchase and Sale Agreement"
     ) -> Dict[str, Any]:
         """
-        Creates a document in Documenso with the PDF payload and recipient, 
-        then dispatches the signing request.
+        Creates a document via Documenso API v1, uploads the PDF bytes to the returned uploadUrl,
+        and sends the document for signature.
         """
         if self.api_key == "mock_key" or "mock" in self.api_url:
             logger.info(f"📄 [MOCK DOCUMENSO] Contract prepared in-memory for {recipient_email} (Lead ID: {lead_id})")
@@ -33,49 +33,59 @@ class DocumensoService:
             }
 
         headers = {
-            "Authorization": f"Bearer {self.api_key}"
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json"
         }
 
         async with httpx.AsyncClient() as client:
             try:
-                # 1. Create document and upload PDF simultaneously via multipart form data
-                files = {
-                    'file': (f"contract_{lead_id}.pdf", pdf_bytes, "application/pdf")
-                }
-                data = {
+                # 1. Initialize Document Creation via API v1 JSON endpoint
+                payload = {
                     "title": title,
-                    "meta": f'{{"lead_id": "{lead_id}"}}',
-                    "recipients": f'[{{"name": "{recipient_name}", "email": "{recipient_email}", "role": "SIGNER"}}]'
+                    "recipients": [
+                        {
+                            "name": recipient_name,
+                            "email": recipient_email,
+                            "role": "SIGNER",
+                            "signingOrder": 1
+                        }
+                    ],
+                    "meta": {
+                        "lead_id": lead_id
+                    }
                 }
                 
                 create_res = await client.post(
                     f"{self.api_url}/documents",
-                    data=data,
-                    files=files,
+                    json=payload,
                     headers=headers
                 )
                 create_res.raise_for_status()
-                doc_data = create_res.json()
+                res_data = create_res.json()
                 
-                document_id = (
-                    doc_data.get("id") or 
-                    doc_data.get("documentId") or 
-                    doc_data.get("data", {}).get("id") or
-                    doc_data.get("data", {}).get("documentId")
-                )
+                document_id = res_data.get("documentId") or res_data.get("id")
+                upload_url = res_data.get("uploadUrl")
                 
-                if not document_id:
-                    raise ValueError(f"Could not extract document ID from Documenso response: {doc_data}")
+                if not document_id or not upload_url:
+                    raise ValueError(f"Invalid Documenso v1 initialization response: {res_data}")
 
-                # 2. Trigger Document Send/Dispatch
+                # 2. Upload the PDF binary bytes to the pre-signed uploadUrl
+                upload_res = await client.put(
+                    upload_url,
+                    content=pdf_bytes,
+                    headers={"Content-Type": "application/octet-stream"}
+                )
+                upload_res.raise_for_status()
+
+                # 3. Send/Distribute the Document for Signing
                 send_res = await client.post(
                     f"{self.api_url}/documents/{document_id}/send",
-                    headers={**headers, "Content-Type": "application/json"}
+                    headers=headers
                 )
                 send_res.raise_for_status()
 
                 return {
-                    "document_id": document_id,
+                    "document_id": str(document_id),
                     "status": "SENT"
                 }
 
