@@ -25,8 +25,9 @@ import json
 import math
 from datetime import datetime, timezone
 from typing import Optional
+from pydantic import BaseModel
 
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 import asyncpg
 
@@ -50,6 +51,8 @@ from agents.service import AgentService
 
 router = APIRouter(prefix="/api", tags=["leads"])
 
+class BulkActionRequest(BaseModel):
+    ids: list[str]
 
 def get_db(request: Request) -> asyncpg.Connection:
     """Get database connection from app state."""
@@ -465,29 +468,66 @@ async def create_lead(
 @router.get(
     "/leads/trash",
     response_model=LeadListResponse,
-    summary="List soft-deleted leads",
+    summary="List soft-deleted leads and prospects",
 )
 async def list_trashed_leads(
     request: Request,
+    is_prospect: bool = Query(False, description="Filter for prospects vs leads"),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=100),
     current_user: dict = Depends(get_current_user),
 ):
     """
     GET /api/leads/trash
-    List all soft-deleted leads.
+    List soft-deleted leads with pagination and database-level stage filtering.
     """
     db = get_db(request)
     service = LeadService(db)
 
-    leads = await service.get_trashed_leads()
+    leads, total = await service.get_trashed_leads(is_prospect=is_prospect, page=page, per_page=per_page)
+    pages = math.ceil(total / per_page) if total > 0 else 0
     items = [LeadResponse(**lead) for lead in leads]
 
     return LeadListResponse(
         items=items,
-        total=len(items),
-        page=1,
-        per_page=len(items) or 1,
-        pages=1,
+        total=total,
+        page=page,
+        per_page=per_page,
+        pages=pages,
     )
+
+@router.post("/leads/trash/bulk-restore", summary="Bulk restore trashed leads")
+async def bulk_restore_leads(
+    request: Request,
+    data: BulkActionRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    db = get_db(request)
+    service = LeadService(db)
+    count = await service.bulk_restore(data.ids)
+    return {"restored_count": count}
+
+@router.post("/leads/trash/bulk-permanent-delete", summary="Bulk permanent delete leads")
+async def bulk_permanent_delete_leads(
+    request: Request,
+    data: BulkActionRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    db = get_db(request)
+    service = LeadService(db)
+    count = await service.bulk_permanent_delete(data.ids)
+    return {"deleted_count": count}
+
+@router.post("/leads/trash/empty", summary="Empty the trash for leads or prospects")
+async def empty_leads_trash(
+    request: Request,
+    is_prospect: bool = Query(False, description="Empty prospects or leads"),
+    current_user: dict = Depends(get_current_user),
+):
+    db = get_db(request)
+    service = LeadService(db)
+    count = await service.empty_trash(is_prospect=is_prospect)
+    return {"deleted_count": count}
 
 
 @router.get(
