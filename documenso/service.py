@@ -21,14 +21,16 @@ class DocumensoService:
         recipient_email: str,
         recipient_name: str,
         lead_id: str,
+        placeholder_positions: Optional[Dict[str, Any]] = None,
         title: str = "Purchase and Sale Agreement"
     ) -> Dict[str, Any]:
         """
         Documenso API v1 lifecycle:
           1. POST /documents             -> returns uploadUrl, documentId, recipients[]
           2. PUT  uploadUrl              -> raw PDF bytes to the pre-signed S3 URL
-          3. POST /documents/:id/fields  -> bind SIGNATURE fields using the v1 request
-             schema keys: pageNumber, pageX, pageY, pageWidth, pageHeight
+          3. POST /documents/:id/fields  -> bind SIGNATURE/DATE fields at the exact
+             placeholder positions from the PDF (v1 keys: pageNumber, pageX, pageY,
+             pageWidth, pageHeight; top-left percentage origin)
           4. POST /documents/:id/send    -> distribute (a JSON body is required)
         """
         if self.api_key == "mock_key" or "mock" in self.api_url:
@@ -94,24 +96,47 @@ class DocumensoService:
                 )
                 upload_res.raise_for_status()
 
-                # 3. Bind one SIGNATURE field per recipient. Static two-column placement
-                #    matching the contract signature blocks: seller left, buyer right.
-                positions = {
-                    recipient_email.lower(): {"pageNumber": 1, "pageX": 15, "pageY": 80, "pageWidth": 30, "pageHeight": 5},
-                    BUYER_EMAIL.lower(): {"pageNumber": 1, "pageX": 55, "pageY": 80, "pageWidth": 30, "pageHeight": 5},
+                # 3. Bind SIGNATURE + DATE fields at the exact PDF coordinates where the
+                #    placeholder tokens render (extracted from the same bytes being uploaded).
+                recipient_id_by_email = {
+                    r.get("email", "").lower(): r["recipientId"]
+                    for r in recipients_res
+                    if r.get("recipientId") and r.get("email")
                 }
-                fields_payload = [
-                    {
-                        "recipientId": recip["recipientId"],
-                        "type": "SIGNATURE",
-                        **positions[recip.get("email", "").lower()]
-                    }
-                    for recip in recipients_res
-                    if recip.get("recipientId") and recip.get("email", "").lower() in positions
-                ]
 
-                if len(fields_payload) != len(recipients_res):
-                    raise ValueError(f"Could not map Documenso recipients to signature fields: {recipients_res}")
+                fields_payload = []
+                for token, coords in (placeholder_positions or {}).items():
+                    if not coords:
+                        continue
+
+                    is_buyer = token.endswith("r1}}")
+                    email = BUYER_EMAIL if is_buyer else recipient_email
+                    recipient_id = recipient_id_by_email.get(email.lower())
+                    if not recipient_id:
+                        continue
+
+                    if "signature" in token:
+                        field_type, min_width, field_height = "SIGNATURE", 30.0, 5.0
+                    elif "date" in token:
+                        field_type, min_width, field_height = "DATE", 15.0, 3.0
+                    else:
+                        continue
+
+                    for coord in coords:
+                        # Documenso v1 coordinates are % from the top-left of the page.
+                        fields_payload.append({
+                            "recipientId": recipient_id,
+                            "type": field_type,
+                            "pageNumber": coord["page"],
+                            "pageX": coord["pageX"],
+                            "pageY": max(0.0, coord["pageY"] - (field_height - coord["pageHeight"]) / 2),
+                            "pageWidth": max(coord["pageWidth"], min_width),
+                            "pageHeight": field_height,
+                        })
+
+                signature_recipients = {f["recipientId"] for f in fields_payload if f["type"] == "SIGNATURE"}
+                if not signature_recipients or not all(rid in signature_recipients for rid in recipient_id_by_email.values()):
+                    raise ValueError(f"Could not map placeholders to signature fields: {placeholder_positions}")
 
                 field_res = await client.post(
                     f"{self.api_url}/documents/{document_id}/fields",

@@ -7,6 +7,13 @@ from typing import Optional, Dict, Any
 import re
 from jinja2 import Environment, FileSystemLoader
 from weasyprint import HTML
+import pymupdf
+
+PLACEHOLDER_TOKENS = (
+    "{{signature, r1}}", "{{signature, r2}}",
+    "{{date, r1}}", "{{date, r2}}",
+    "{{text, r1}}", "{{text, r2}}",
+)
 
 class LOIGenerator:
     ATTORNEY_STATES = {"GA", "NY", "NC", "SC", "MA", "CT", "DE", "ME", "MD", "NH", "NJ", "RI", "VT", "WV"}
@@ -108,4 +115,42 @@ class LOIGenerator:
             "is_attorney_state": state_code in self.ATTORNEY_STATES,
         }
 
-        return template.render(**context)
+        return self._hide_placeholder_tokens(template.render(**context))
+
+    @staticmethod
+    def _hide_placeholder_tokens(html: str) -> str:
+        """
+        Wraps Documenso placeholder tokens ({{signature, r1}}, etc.) in white
+        spans so they occupy exactly the same layout space in the rendered PDF
+        but are invisible in the final document. The tokens remain present in
+        the PDF text layer so their positions can still be extracted.
+        """
+        for token in PLACEHOLDER_TOKENS:
+            html = html.replace(token, f'<span style="color: #ffffff;">{token}</span>')
+        return html
+
+    @staticmethod
+    def extract_placeholder_positions(pdf_bytes: bytes) -> Dict[str, list]:
+        """
+        Locates every placeholder token in a rendered contract PDF and returns
+        Documenso v1 field coordinates (top-left percentage origin, 1-based page):
+        {token: [{"page", "pageX", "pageY", "pageWidth", "pageHeight"}, ...]}
+        One entry per occurrence, so repeated signature blocks get their own field.
+        """
+        positions: Dict[str, list] = {token: [] for token in PLACEHOLDER_TOKENS}
+
+        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+            for page_index, page in enumerate(doc):
+                page_width = page.rect.width
+                page_height = page.rect.height
+                for token in PLACEHOLDER_TOKENS:
+                    for rect in page.search_for(token):
+                        positions[token].append({
+                            "page": page_index + 1,
+                            "pageX": round(rect.x0 / page_width * 100, 2),
+                            "pageY": round(rect.y0 / page_height * 100, 2),
+                            "pageWidth": round(rect.width / page_width * 100, 2),
+                            "pageHeight": round(rect.height / page_height * 100, 2),
+                        })
+
+        return positions

@@ -100,13 +100,19 @@ async def draft_offer(req: DraftOfferRequest, request: Request, db: asyncpg.Conn
     # Convert HTML directly to PDF bytes in RAM
     pdf_bytes = generator.generate_pdf_bytes(html_content)
 
+    # Locate the placeholder tokens in the rendered PDF so Documenso fields
+    # are placed exactly over them (the tokens are hidden in the document but
+    # remain extractable from the PDF text layer).
+    placeholder_positions = generator.extract_placeholder_positions(pdf_bytes)
+
     # Dispatch to Documenso
     owner_name = lead_data.get('owner_name') or lead_data.get('full_name') or "Property Owner"
     documenso_res = await documenso_svc.send_contract_for_signature(
         pdf_bytes=pdf_bytes,
         recipient_email=req.recipient_email,
         recipient_name=owner_name,
-        lead_id=lead_id
+        lead_id=lead_id,
+        placeholder_positions=placeholder_positions
     )
     document_id = documenso_res["document_id"]
 

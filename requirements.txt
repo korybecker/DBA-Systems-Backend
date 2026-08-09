@@ -45,4 +45,5 @@ twilio
 celery
 redis
 python-multipart
+pymupdf
 weasyprint
