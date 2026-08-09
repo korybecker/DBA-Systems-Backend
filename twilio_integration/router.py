@@ -84,6 +84,8 @@ async def outbound_voice_webhook(request: Request, db: asyncpg.Connection = Depe
 
     lead_id = form_data.get("leadId") or form_data.get("lead_id")
     agent_id = form_data.get("agentId") or form_data.get("agent_id")
+    # Operator attribution for analytics (passed from the WebRTC frontend)
+    operator_id = form_data.get("operator") or form_data.get("operator_id")
 
     active_numbers = twilio_svc.get_active_caller_ids()
     caller_id = None
@@ -148,11 +150,12 @@ async def outbound_voice_webhook(request: Request, db: asyncpg.Connection = Depe
     if call_sid:
         log_id = str(uuid.uuid4())
         await db.execute("""
-            INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, created_at)
-            VALUES ($1, $2, $3, $4, 'outbound', NOW()::text)
+            INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, operator_id, created_at)
+            VALUES ($1, $2, $3, $4, 'outbound', $5, NOW()::text)
             ON CONFLICT (call_sid) DO UPDATE
-            SET lead_id = EXCLUDED.lead_id, agent_id = EXCLUDED.agent_id
-        """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None)
+            SET lead_id = EXCLUDED.lead_id, agent_id = EXCLUDED.agent_id,
+                operator_id = COALESCE(EXCLUDED.operator_id, call_logs.operator_id)
+        """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, operator_id)
 
     xml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
@@ -438,6 +441,12 @@ async def get_call_logs(
 
     return [dict(row) for row in rows]
 
+# Canonical disposition values — constrained at write time so analytics
+# (contact rate, conversation counts) can rely on them.
+VALID_DISPOSITIONS = frozenset([
+    "Answered", "No Answer", "No Answer (VM Drop)", "Dead", "Follow-up", "missed",
+])
+
 class DispositionCleanupRequest(BaseModel):
     call_sid: str
     disposition: str
@@ -448,8 +457,14 @@ async def disposition_cleanup(req: DispositionCleanupRequest, db: asyncpg.Connec
     Called after dispositioning. If disposition is Dead or No Answer,
     purges audio from Twilio storage to keep costs at zero.
     """
+    if req.disposition not in VALID_DISPOSITIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid disposition '{req.disposition}'. Valid: {sorted(VALID_DISPOSITIONS)}",
+        )
+
     row = await db.fetchrow("SELECT recording_sid FROM call_logs WHERE call_sid = $1", req.call_sid)
-    
+
     # Update disposition tag
     await db.execute("UPDATE call_logs SET disposition = $1 WHERE call_sid = $2", req.disposition, req.call_sid)
 

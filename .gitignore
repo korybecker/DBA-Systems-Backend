@@ -9,6 +9,4 @@ seed_markets.py
 tests/
 pytest.ini
 
-db/migrations/
-
 dba_system.db

@@ -143,10 +143,10 @@ class LeadService:
 
         return [dict(row) for row in rows], total or 0
 
-    async def update_lead_stage(self, lead_id: str, kanban_stage: str) -> Optional[dict]:
+    async def update_lead_stage(self, lead_id: str, kanban_stage: str, operator_id: Optional[str] = None) -> Optional[dict]:
         now = datetime.now(timezone.utc).isoformat()
         current_lead = await self.get_lead_by_id(lead_id)
-        
+
         if current_lead is None:
             return None
 
@@ -187,6 +187,13 @@ class LeadService:
 
         if int(status.split()[-1]) == 0:
             return None
+
+        # Funnel audit trail — only record actual transitions
+        if current_stage != kanban_stage:
+            await self.db.execute("""
+                INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                VALUES ($1, $2, $3, $4, $5, $6)
+            """, str(uuid.uuid4()), lead_id, current_stage, kanban_stage, operator_id, now)
 
         return await self.get_lead_by_id(lead_id)
 

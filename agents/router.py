@@ -250,8 +250,8 @@ async def update_agent(
     
     # Filter out None values
     update_data = {k: v for k, v in data.model_dump().items() if v is not None}
-    
-    agent = await service.update_agent(agent_id, update_data)
+
+    agent = await service.update_agent(agent_id, update_data, operator_id=current_user.get("sub"))
     
     if agent is None:
         raise HTTPException(

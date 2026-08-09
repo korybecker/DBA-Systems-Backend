@@ -301,14 +301,16 @@ async def send_offer(req: SendOfferRequest, request: Request, db: asyncpg.Connec
     )
     document_id = documenso_res["document_id"]
 
-    # Commit state & document tracking to database
+    # Commit state, document tracking, and offer economics to database
     await db.execute("""
         UPDATE leads
         SET kanban_stage = 'Offer Generated',
             updated_at = $1,
-            documenso_document_id = $2
-        WHERE id = $3
-    """, now_iso, document_id, lead_id)
+            documenso_document_id = $2,
+            offer_price = $3,
+            offer_sent_at = $1
+        WHERE id = $4
+    """, now_iso, document_id, int(round(req.purchase_price * 100)), lead_id)
 
     return {
         "status": "success",
@@ -343,6 +345,12 @@ async def documenso_webhook(request: Request, db: asyncpg.Connection = Depends(g
         if doc_id:
             now_iso = datetime.now(timezone.utc).isoformat()
 
+            # Capture the current stage before transition for the audit trail
+            lead_row = await db.fetchrow(
+                "SELECT id, kanban_stage FROM leads WHERE documenso_document_id = $1",
+                doc_id
+            )
+
             # Update the lead kanban stage and contract signed timestamp
             await db.execute("""
                 UPDATE leads
@@ -351,6 +359,13 @@ async def documenso_webhook(request: Request, db: asyncpg.Connection = Depends(g
                     updated_at = $1
                 WHERE documenso_document_id = $2
             """, now_iso, doc_id)
+
+            # Funnel audit trail (system-driven transition, no operator)
+            if lead_row and lead_row["kanban_stage"] != "Under Contract":
+                await db.execute("""
+                    INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                    VALUES ($1, $2, $3, 'Under Contract', NULL, $4)
+                """, str(uuid.uuid4()), lead_row["id"], lead_row["kanban_stage"], now_iso)
 
     # Immediately acknowledge receipt with 200 OK to prevent timeout retries
     return {"status": "success"}

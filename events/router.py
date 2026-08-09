@@ -74,7 +74,10 @@ def get_current_user(request: Request) -> dict:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    return {"authenticated": True}
+    # Return the decoded payload so downstream handlers can attribute
+    # activity to the operator (JWT `sub` = username) for analytics.
+    payload = AuthService.decode_token(token)
+    return {"authenticated": True, "sub": payload.get("sub")}
 
 
 @router.post(
@@ -106,7 +109,7 @@ async def create_event(
     """
     service = EventService(db)
 
-    event = await service.create_event(data)
+    event = await service.create_event(data, operator_id=current_user.get("sub"))
 
     return EventResponse(**event)
 

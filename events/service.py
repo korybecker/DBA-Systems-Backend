@@ -21,18 +21,18 @@ class EventService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
 
-    async def create_event(self, data: CreateEventRequest) -> dict | None:
+    async def create_event(self, data: CreateEventRequest, operator_id: str | None = None) -> dict | None:
         event_id = str(uuid.uuid4())
         now_utc = datetime.now(timezone.utc).isoformat()
 
         await self.db.execute(
             """
             INSERT INTO events (id, lead_id, agent_id, event_time, outcome_notes,
-                                status, created_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                                status, operator_id, created_at, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             """,
             event_id, data.lead_id, data.agent_id, data.event_time,
-            data.notes, 'Pending', now_utc, now_utc
+            data.notes, 'Pending', operator_id, now_utc, now_utc
         )
 
         row = await self.db.fetchrow(

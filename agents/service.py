@@ -125,11 +125,11 @@ class AgentService:
         
         return [dict(row) for row in rows], total or 0
     
-    async def update_agent(self, agent_id: str, data: dict) -> Optional[dict]:
+    async def update_agent(self, agent_id: str, data: dict, operator_id: Optional[str] = None) -> Optional[dict]:
         existing = await self.get_agent_by_id(agent_id)
         if existing is None:
             return None
-        
+
         now = datetime.now(timezone.utc).isoformat()
         
         update_fields = []
@@ -198,7 +198,15 @@ class AgentService:
             """,
             *params
         )
-        
+
+        # Funnel audit trail for connection_status transitions
+        new_status = data.get("connection_status")
+        if new_status is not None and new_status != existing.get("connection_status"):
+            await self.db.execute("""
+                INSERT INTO agent_status_history (id, agent_id, from_status, to_status, operator_id, changed_at)
+                VALUES ($1, $2, $3, $4, $5, $6)
+            """, str(uuid.uuid4()), agent_id, existing.get("connection_status"), new_status, operator_id, now)
+
         return await self.get_agent_by_id(agent_id)
     
     async def delete_agent(self, agent_id: str) -> bool:

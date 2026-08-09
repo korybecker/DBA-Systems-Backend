@@ -23,6 +23,7 @@ import csv
 import io
 import json
 import math
+import uuid
 from datetime import datetime, timezone
 from typing import Optional
 from pydantic import BaseModel
@@ -96,7 +97,10 @@ def get_current_user(request: Request) -> dict:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    return {"authenticated": True}
+    # Return the decoded payload so downstream handlers can attribute
+    # activity to the operator (JWT `sub` = username) for analytics.
+    payload = AuthService.decode_token(token)
+    return {"authenticated": True, "sub": payload.get("sub")}
 
 
 def create_error_response(
@@ -702,7 +706,7 @@ async def update_lead_stage(
         )
 
     # Update the stage with one-way ratchet timestamp management
-    lead = await service.update_lead_stage(lead_id, stage)
+    lead = await service.update_lead_stage(lead_id, stage, operator_id=current_user.get("sub"))
 
     if lead is None:
         raise HTTPException(
@@ -810,13 +814,22 @@ async def submit_lead(
         """
         UPDATE leads
         SET kanban_stage = 'Offer Submitted',
-            offer_submitted_at = ?,
-            updated_at = ?
-        WHERE id = ?
+            offer_submitted_at = $1,
+            updated_at = $1
+        WHERE id = $2
         """,
-        (offer_submitted_at, offer_submitted_at, lead_id)
+        offer_submitted_at, lead_id
     )
-    await db.commit()
+
+    # Funnel audit trail
+    await db.execute(
+        """
+        INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+        VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
+        """,
+        str(uuid.uuid4()), lead_id, lead.get("kanban_stage"),
+        current_user.get("sub"), offer_submitted_at
+    )
 
     return LeadSubmitResponse(
         id=lead_id,
