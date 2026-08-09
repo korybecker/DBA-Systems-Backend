@@ -45,3 +45,4 @@ twilio
 celery
 redis
 python-multipart
+weasyprint
