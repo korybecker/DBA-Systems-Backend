@@ -18,8 +18,10 @@ Per SYSTEM_DESIGN.md Section 3.4:
 """
 
 from __future__ import annotations
+import math
+from pydantic import BaseModel
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from fastapi.responses import Response
 import asyncpg
 
@@ -32,6 +34,8 @@ from typing import Optional
 
 router = APIRouter(prefix="/api", tags=["events"])
 
+class BulkActionRequest(BaseModel):
+    ids: list[str]
 
 def get_current_user(request: Request) -> dict:
     """
@@ -242,20 +246,57 @@ async def permanent_delete_event(
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
-
 @router.get(
     "/events/trash",
-    response_model=list[EventResponse],
-    summary="List soft-deleted events",
+    summary="List soft-deleted events with pagination",
 )
 async def list_trashed_events(
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=100),
     db: asyncpg.Connection = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     """
     GET /api/events/trash
-    List all soft-deleted events.
+    List all soft-deleted events (paginated).
     """
     service = EventService(db)
-    events = await service.get_trashed_events()
-    return [EventResponse(**e) for e in events]
+    events, total = await service.get_trashed_events(page=page, per_page=per_page)
+    pages = math.ceil(total / per_page) if total > 0 else 0
+    
+    return {
+        "items": [EventResponse(**e).model_dump() for e in events],
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "pages": pages
+    }
+
+@router.post("/events/trash/bulk-restore", summary="Bulk restore trashed events")
+async def bulk_restore_events(
+    data: BulkActionRequest, 
+    db: asyncpg.Connection = Depends(get_db), 
+    current_user: dict = Depends(get_current_user)
+):
+    service = EventService(db)
+    count = await service.bulk_restore(data.ids)
+    return {"restored_count": count}
+
+@router.post("/events/trash/bulk-permanent-delete", summary="Bulk permanent delete events")
+async def bulk_permanent_delete_events(
+    data: BulkActionRequest, 
+    db: asyncpg.Connection = Depends(get_db), 
+    current_user: dict = Depends(get_current_user)
+):
+    service = EventService(db)
+    count = await service.bulk_permanent_delete(data.ids)
+    return {"deleted_count": count}
+
+@router.post("/events/trash/empty", summary="Empty the trash for events")
+async def empty_events_trash(
+    db: asyncpg.Connection = Depends(get_db), 
+    current_user: dict = Depends(get_current_user)
+):
+    service = EventService(db)
+    count = await service.empty_trash()
+    return {"deleted_count": count}
