@@ -19,7 +19,7 @@ from typing import Optional
 
 import asyncpg
 
-from twilio_integration import TwilioService
+from twilio_integration.service import TwilioService
 
 def calculate_mao(arv_cents: int, repairs_cents: int) -> int:
     """
