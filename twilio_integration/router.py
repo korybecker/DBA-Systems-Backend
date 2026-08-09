@@ -156,8 +156,8 @@ async def outbound_voice_webhook(request: Request, db: asyncpg.Connection = Depe
 
     xml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Dial callerId="{caller_id}" record="record-from-answer" recordingStatusCallback="{recording_callback}">
-        <Number machineDetection="Enable" amdStatusCallback="{amd_callback}">
+    <Dial callerId="{caller_id}" record="record-from-answer" recordingStatusCallback="{recording_callback}" machineDetection="Enable" amdStatusCallback="{amd_callback}">
+        <Number>
             {to_number}
         </Number>
     </Dial>
