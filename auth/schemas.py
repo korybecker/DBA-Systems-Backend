@@ -22,7 +22,7 @@ class LoginRequest(BaseModel):
         ...,
         min_length=1,
         description="Operator password",
-        examples=["Admin123!"]
+        examples=["correct-horse-battery-staple"]
     )
 
 

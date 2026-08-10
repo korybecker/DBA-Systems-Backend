@@ -12,3 +12,5 @@ pytest.ini
 dba_system.db
 
 test*
+
+AGENTS.md

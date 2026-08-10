@@ -9,7 +9,7 @@ processing live in documenso/service.py (OfferService).
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from core.deps import get_db
+from core.deps import get_db, get_current_user
 from .schemas import DraftOfferRequest, SendOfferRequest
 from .service import OfferService, OfferError
 
@@ -17,12 +17,17 @@ router = APIRouter(prefix="/api/documenso", tags=["documenso"])
 
 
 @router.post("/draft-offer")
-async def draft_offer(req: DraftOfferRequest, request: Request):
+async def draft_offer(
+    req: DraftOfferRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
     """
     Review-and-Trigger draft path: compile the Jinja HTML, render a flat PDF
     in RAM via WeasyPrint, and email it as a Resend attachment directly to the
     listing agent. This route never calls Documenso, never extracts placeholder
     positions, and never writes `documenso_document_id`.
+    Protected: dispatches real email from the company domain (P0-1).
     """
     service = OfferService(get_db(request))
     try:
@@ -32,13 +37,18 @@ async def draft_offer(req: DraftOfferRequest, request: Request):
 
 
 @router.post("/send-offer")
-async def send_offer(req: SendOfferRequest, request: Request):
+async def send_offer(
+    req: SendOfferRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
     """
     Official signature path: render the token-bearing contract, extract
     placeholder positions, and dispatch the Documenso envelope with a dynamic
     recipient array (Buyer r1 + Seller r2, plus Agent r3 iff
     require_agent_signature). The model validator has already guaranteed agent
     identity is present when the flag is set.
+    Protected: dispatches legally-binding e-signature envelopes (P0-1).
     """
     service = OfferService(get_db(request))
     try:

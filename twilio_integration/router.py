@@ -9,6 +9,7 @@ live in twilio_integration/service.py (CallService / TwilioService).
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, Query
 
+from auth.service import AuthService
 from core.deps import get_db, get_current_user
 from .schemas import SMSBatchRequest, DispositionCleanupRequest, VALID_DISPOSITIONS
 from .service import CallService, get_twilio_service
@@ -133,10 +134,15 @@ async def voice_fallback_webhook(request: Request):
     return Response(content=xml_response, media_type="application/xml")
 
 @router.get("/caller-lookup")
-async def caller_lookup(request: Request, phone: str):
+async def caller_lookup(
+    request: Request,
+    phone: str,
+    current_user: dict = Depends(get_current_user),
+):
     """
     Fast lookup for incoming WebRTC calls.
     Returns entity type, display name, and property/status details.
+    Protected: returns CRM PII, so a valid operator JWT is required (P0-2).
     """
     service = CallService(get_db(request))
     return await service.caller_lookup(phone)
@@ -208,17 +214,27 @@ async def get_call_logs(
     request: Request,
     lead_id: str = None,
     agent_id: str = None,
+    current_user: dict = Depends(get_current_user),
 ):
-    """Fetches call logs for a specific Lead or Agent."""
+    """
+    Fetches call logs for a specific Lead or Agent.
+    Protected: logs carry recording SIDs/URLs and dispositions (P0-2).
+    """
     service = CallService(get_db(request))
     return await service.get_call_logs(lead_id=lead_id, agent_id=agent_id)
 
 
 @router.post("/disposition-cleanup")
-async def disposition_cleanup(req: DispositionCleanupRequest, request: Request):
+async def disposition_cleanup(
+    req: DispositionCleanupRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
     """
     Called after dispositioning. If disposition is Dead or No Answer,
     purges audio from Twilio storage to keep costs at zero.
+    Protected: this is a destructive purge, so a valid operator JWT is
+    required (P0-4).
     """
     if req.disposition not in VALID_DISPOSITIONS:
         raise HTTPException(
@@ -239,14 +255,21 @@ async def get_recording_audio(
     Proxies Twilio MP3 recordings through FastAPI with Account SID / Auth Token authentication.
     Supports token via query parameter so native HTML5 audio tags can stream media.
     """
-    # 1. Validate presence of token from query param or Authorization header
+    # 1. Resolve the operator JWT from the query param (HTML5 audio tag)
+    #    or the Authorization header.
     auth_token = token
     if not auth_token:
         auth_header = request.headers.get("Authorization")
         if auth_header and auth_header.startswith("Bearer "):
             auth_token = auth_header.split(" ")[1]
 
+    # 2. Validate the JWT signature/expiry — token presence alone is not
+    #    authentication (P0-3). Expired or forged tokens are rejected.
     if not auth_token:
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization token.")
+
+    is_valid, _, _ = AuthService.verify_token(auth_token)
+    if not is_valid:
         raise HTTPException(status_code=401, detail="Missing or invalid Authorization token.")
 
     # Forward Range header if browser is seeking through the audio
