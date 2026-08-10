@@ -182,10 +182,11 @@ class AgentService:
             f"""
             SELECT a.*,
                    l.address AS property_address,
-                   l.listed_price AS property_price
+                   l.listed_price AS property_price,
+                   l.source_url AS property_source_url
             FROM agents a
             LEFT JOIN LATERAL (
-                SELECT address, listed_price
+                SELECT address, listed_price, source_url
                 FROM leads
                 WHERE agent_id = a.id AND deleted_at IS NULL
                 ORDER BY created_at DESC

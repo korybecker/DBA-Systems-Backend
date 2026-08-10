@@ -91,6 +91,9 @@ class AgentResponse(BaseModel):
     source: Optional[str] = None
     property_address: Optional[str] = None
     property_price: Optional[int] = None
+    # Latest listing's source_url (Zillow) — surfaced so the agent power
+    # dialer can link the "Listed Property" banner to the source listing.
+    property_source_url: Optional[str] = None
 
 
 class AgentListResponse(BaseModel):
