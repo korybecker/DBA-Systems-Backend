@@ -63,12 +63,12 @@ async def get_sources(
     days: int = Query(90, ge=1, le=365),
     current_user: dict = Depends(get_current_user),
 ):
-    """Source ROI: lead volume, contact/offer/contract rates by lead_source."""
+    """Source ROI: prospect rates by lead_source, agent rates by source."""
     service = AnalyticsService(get_db(request))
-    sources = await service.get_sources_last_days(
+    data = await service.get_sources_last_days(
         days, organization_id=current_user.get("organization_id")
     )
-    return SourcesResponse(days=days, sources=sources)
+    return SourcesResponse(days=days, **data)
 
 
 @router.get("/operators", response_model=OperatorsResponse)

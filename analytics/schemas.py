@@ -113,9 +113,21 @@ class SourceRow(BaseModel):
     avg_days_to_offer: Optional[float]
 
 
+class AgentSourceRow(BaseModel):
+    source: str
+    agents: int
+    dials: int
+    conversations: int
+    contact_rate: float
+    nurtured: int
+    active_deals: int
+    conversion_rate: float                 # active_deals / agents
+
+
 class SourcesResponse(BaseModel):
     days: int
     sources: list[SourceRow]
+    agent_sources: list[AgentSourceRow] = []   # default keeps older clients valid
 
 
 # ==============================================================================

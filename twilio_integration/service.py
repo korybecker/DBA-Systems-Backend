@@ -1,7 +1,20 @@
-# backend/twilio/service.py
+"""
+backend/twilio_integration/service.py
+
+Telephony orchestration: TwilioService (API/token singleton) and CallService
+(DB operations behind the Twilio webhooks and dialer endpoints).
+
+All timestamps are written as ISO-8601 UTC TEXT via
+datetime.now(timezone.utc).isoformat(). NOW()::text renders with a space
+separator in the session TimeZone, which silently fails the lexicographic
+window filters used by the analytics/dashboard queries.
+"""
+
+from __future__ import annotations
 
 import os
 import uuid
+from datetime import datetime, timezone
 from xml.sax.saxutils import escape as _xml_escape
 
 import asyncpg
@@ -231,13 +244,14 @@ class CallService:
         # Create initial call record on call initiation
         if call_sid:
             log_id = str(uuid.uuid4())
+            now = datetime.now(timezone.utc).isoformat()
             await db.execute("""
                 INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, operator_id, created_at)
-                VALUES ($1, $2, $3, $4, 'outbound', $5, NOW()::text)
+                VALUES ($1, $2, $3, $4, 'outbound', $5, $6)
                 ON CONFLICT (call_sid) DO UPDATE
                 SET lead_id = EXCLUDED.lead_id, agent_id = EXCLUDED.agent_id,
                     operator_id = COALESCE(EXCLUDED.operator_id, call_logs.operator_id)
-            """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, operator_id)
+            """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, operator_id, now)
 
         # P2-5: every interpolated value is XML-escaped — to_number and the
         # callback query params originate from request data.
@@ -305,11 +319,12 @@ class CallService:
         # 2. Log initial call entry in call_logs
         if call_sid:
             log_id = str(uuid.uuid4())
+            now = datetime.now(timezone.utc).isoformat()
             await db.execute("""
                 INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, created_at)
-                VALUES ($1, $2, $3, $4, 'inbound', NOW()::text)
+                VALUES ($1, $2, $3, $4, 'inbound', $5)
                 ON CONFLICT (call_sid) DO NOTHING
-            """, log_id, call_sid, lead_id, agent_id)
+            """, log_id, call_sid, lead_id, agent_id, now)
 
         # 3. Construct recording callback URL with query parameters
         query_params = []
@@ -415,8 +430,8 @@ class CallService:
             if agent:
                 agent_id = agent["id"]
                 await db.execute(
-                    "UPDATE agents SET list_id = 'agent-callbacks-list', updated_at = NOW()::text WHERE id = $1",
-                    agent_id
+                    "UPDATE agents SET list_id = 'agent-callbacks-list', updated_at = $2 WHERE id = $1",
+                    agent_id, datetime.now(timezone.utc).isoformat()
                 )
             else:
                 # Check Lead
@@ -424,16 +439,17 @@ class CallService:
                 if lead:
                     lead_id = lead["id"]
                     await db.execute(
-                        "UPDATE leads SET list_id = 'prospect-callbacks-list', updated_at = NOW()::text WHERE id = $1",
-                        lead_id
+                        "UPDATE leads SET list_id = 'prospect-callbacks-list', updated_at = $2 WHERE id = $1",
+                        lead_id, datetime.now(timezone.utc).isoformat()
                     )
                 else:
                     # Fallback: Create new Prospect so zero calls are lost
                     lead_id = str(uuid.uuid4())
+                    now = datetime.now(timezone.utc).isoformat()
                     await db.execute("""
                         INSERT INTO leads (id, address, owner_phone, kanban_stage, list_id, assigned_caller_id, created_at, updated_at)
-                        VALUES ($1, $2, $3, 'Prospect', 'prospect-callbacks-list', $4, NOW()::text, NOW()::text)
-                    """, lead_id, f"Inbound Call ({from_number})", from_number, to_number)
+                        VALUES ($1, $2, $3, 'Prospect', 'prospect-callbacks-list', $4, $5, $5)
+                    """, lead_id, f"Inbound Call ({from_number})", from_number, to_number, now)
 
             # Prefer UPDATE of the row created on ring; INSERT if missing
             if call_sid:
@@ -452,11 +468,12 @@ class CallService:
                 )
                 if int(str(updated).split()[-1]) == 0:
                     log_id = str(uuid.uuid4())
+                    now = datetime.now(timezone.utc).isoformat()
                     await db.execute("""
                         INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, disposition, created_at)
-                        VALUES ($1, $2, $3, $4, 'inbound', $5, NOW()::text)
+                        VALUES ($1, $2, $3, $4, 'inbound', $5, $6)
                         ON CONFLICT (call_sid) DO UPDATE SET disposition = EXCLUDED.disposition
-                    """, log_id, call_sid, lead_id, agent_id, disposition)
+                    """, log_id, call_sid, lead_id, agent_id, disposition, now)
 
         # TwiML Voicemail Greeting with recording callback
         return VOICEMAIL_TWIML
@@ -515,12 +532,15 @@ class CallService:
         if call_sid and recording_url:
             mp3_url = f"{recording_url}.mp3"
 
-            # 1. Direct UPDATE for existing outbound call records
+            # 1. Direct UPDATE for existing outbound call records.
+            # Duration guard: a missing/zero RecordingDuration must never
+            # clobber a previously stored duration (conversation threshold
+            # in analytics is duration > 30s).
             updated_row = await self.db.execute("""
                 UPDATE call_logs
                 SET recording_sid = $1,
                     recording_url = $2,
-                    duration = $3,
+                    duration = CASE WHEN $3 > 0 THEN $3 ELSE COALESCE(call_logs.duration, 0) END,
                     lead_id = COALESCE(call_logs.lead_id, $4),
                     agent_id = COALESCE(call_logs.agent_id, $5)
                 WHERE call_sid = $6
@@ -529,16 +549,18 @@ class CallService:
             # 2. Fallback: If no call log row existed yet for this CallSid, insert a new record
             if updated_row == "UPDATE 0":
                 log_id = str(uuid.uuid4())
+                now = datetime.now(timezone.utc).isoformat()
                 await self.db.execute("""
                     INSERT INTO call_logs (id, call_sid, recording_sid, lead_id, agent_id, direction, duration, recording_url, created_at)
-                    VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, NOW()::text)
+                    VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, $8)
                     ON CONFLICT (call_sid) DO UPDATE
                     SET recording_sid = EXCLUDED.recording_sid,
                         recording_url = EXCLUDED.recording_url,
-                        duration = EXCLUDED.duration,
+                        duration = CASE WHEN EXCLUDED.duration > 0 THEN EXCLUDED.duration
+                                        ELSE COALESCE(call_logs.duration, 0) END,
                         lead_id = COALESCE(call_logs.lead_id, EXCLUDED.lead_id),
                         agent_id = COALESCE(call_logs.agent_id, EXCLUDED.agent_id)
-                """, log_id, call_sid, recording_sid, lead_id, agent_id, duration, mp3_url)
+                """, log_id, call_sid, recording_sid, lead_id, agent_id, duration, mp3_url, now)
 
     async def handle_voicemail(
         self,
@@ -610,13 +632,13 @@ class CallService:
             # 1. Update contact list in DB to 'No Answer'
             if lead_id:
                 await self.db.execute(
-                    "UPDATE leads SET list_id = 'prospect-no-answer-list', updated_at = NOW()::text WHERE id = $1",
-                    lead_id
+                    "UPDATE leads SET list_id = 'prospect-no-answer-list', updated_at = $2 WHERE id = $1",
+                    lead_id, datetime.now(timezone.utc).isoformat()
                 )
             elif agent_id:
                 await self.db.execute(
-                    "UPDATE agents SET list_id = 'agent-no-answer-list', updated_at = NOW()::text WHERE id = $1",
-                    agent_id
+                    "UPDATE agents SET list_id = 'agent-no-answer-list', updated_at = $2 WHERE id = $1",
+                    agent_id, datetime.now(timezone.utc).isoformat()
                 )
 
             # 2. Redirect live call via Twilio REST API to speak TTS message and hang up

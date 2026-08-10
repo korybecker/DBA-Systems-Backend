@@ -62,8 +62,8 @@ class AnalyticsService:
         """Pipeline funnel over the last `days` days."""
         return await self.get_funnel(since(days), organization_id=organization_id)
 
-    async def get_sources_last_days(self, days: int, organization_id: Optional[str] = None) -> list[dict]:
-        """Source ROI over the last `days` days."""
+    async def get_sources_last_days(self, days: int, organization_id: Optional[str] = None) -> dict:
+        """Source ROI over the last `days` days (prospects and agents)."""
         return await self.get_sources(since(days), organization_id=organization_id)
 
     async def get_operators_by_period(self, period: Period, organization_id: Optional[str] = None) -> dict:
@@ -81,12 +81,14 @@ class AnalyticsService:
         # their operator/lead/agent links; rows with NO attribution at all
         # (e.g. inbound calls from unknown numbers) carry no tenant signal and
         # remain visible to every org.
+        # NOTE: operator_id stores the JWT `sub` (username), not operators.id —
+        # the org subquery must compare against operators.username.
         calls_org = ""
         calls_params: list = [start, end]
         if organization_id:
             calls_org = """
               AND (
-                    operator_id IN (SELECT id FROM operators WHERE organization_id = $3)
+                    operator_id IN (SELECT username FROM operators WHERE organization_id = $3)
                  OR lead_id IN (SELECT id FROM leads WHERE organization_id = $3)
                  OR agent_id IN (SELECT id FROM agents WHERE organization_id = $3)
                  OR (operator_id IS NULL AND lead_id IS NULL AND agent_id IS NULL)
@@ -108,7 +110,7 @@ class AnalyticsService:
                     WHERE direction = 'outbound' AND COALESCE(duration, 0) > 30
                 ), 0) AS avg_conversation_seconds,
                 COUNT(*) FILTER (WHERE direction = 'inbound') AS inbound_calls,
-                COUNT(*) FILTER (WHERE disposition IN ('missed', 'busy')) AS missed_inbound,
+                COUNT(*) FILTER (WHERE direction = 'inbound' AND disposition IN ('missed', 'busy')) AS missed_inbound,
                 COUNT(*) FILTER (WHERE disposition = 'No Answer (VM Drop)') AS vm_drops
             FROM call_logs
             WHERE created_at >= $1 AND created_at < $2{calls_org}
@@ -461,11 +463,17 @@ class AnalyticsService:
     # Sources
     # ==========================================================================
 
-    async def get_sources(self, since: str, organization_id: Optional[str] = None) -> list[dict]:
+    async def get_sources(self, since: str, organization_id: Optional[str] = None) -> dict:
+        # Window is [since, now]. The explicit upper bound keeps the call_logs
+        # join predicate symmetric with the entity created_at filters — without
+        # it the dials/conversations columns were all-time counts under a
+        # "Last N Days" heading.
+        end = datetime.now(timezone.utc).strftime(_TS_FMT)
+
         src_org = ""
-        src_params: list = [since]
+        src_params: list = [since, end]
         if organization_id:
-            src_org = " AND l.organization_id = $2"
+            src_org = " AND l.organization_id = $3"
             src_params.append(organization_id)
 
         rows = await self.db.fetch(
@@ -485,8 +493,10 @@ class AnalyticsService:
                       AND COALESCE(c.disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
                 ) AS conversations
             FROM leads l
-            LEFT JOIN call_logs c ON c.lead_id = l.id
-            WHERE l.deleted_at IS NULL AND l.created_at >= $1{src_org}
+            LEFT JOIN call_logs c
+                ON c.lead_id = l.id
+               AND c.created_at >= $1 AND c.created_at < $2
+            WHERE l.deleted_at IS NULL AND l.created_at >= $1 AND l.created_at < $2{src_org}
             GROUP BY COALESCE(l.lead_source, 'Unknown')
             ORDER BY leads DESC
             """,
@@ -512,7 +522,57 @@ class AnalyticsService:
                 "contract_rate": (contracts / leads) if leads else 0.0,
                 "avg_days_to_offer": float(r["avg_days_to_offer"]) if r["avg_days_to_offer"] is not None else None,
             })
-        return sources
+
+        # Agent branch: agents.source (migration 004) mirrors leads.lead_source;
+        # dials/conversations attribute via call_logs.agent_id.
+        agent_org = ""
+        agent_params: list = [since, end]
+        if organization_id:
+            agent_org = " AND a.organization_id = $3"
+            agent_params.append(organization_id)
+
+        agent_rows = await self.db.fetch(
+            f"""
+            SELECT
+                COALESCE(a.source, 'Unknown') AS source,
+                COUNT(DISTINCT a.id) AS agents,
+                COUNT(DISTINCT a.id) FILTER (WHERE a.connection_status = 'Nurture') AS nurtured,
+                COUNT(DISTINCT a.id) FILTER (WHERE a.connection_status = 'Active Deals') AS active_deals,
+                COUNT(c.id) FILTER (WHERE c.direction = 'outbound') AS dials,
+                COUNT(c.id) FILTER (
+                    WHERE c.direction = 'outbound'
+                      AND COALESCE(c.duration, 0) > 30
+                      AND COALESCE(c.disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                ) AS conversations
+            FROM agents a
+            LEFT JOIN call_logs c
+                ON c.agent_id = a.id
+               AND c.created_at >= $1 AND c.created_at < $2
+            WHERE a.deleted_at IS NULL AND a.created_at >= $1 AND a.created_at < $2{agent_org}
+            GROUP BY COALESCE(a.source, 'Unknown')
+            ORDER BY agents DESC
+            """,
+            *agent_params,
+        )
+
+        agent_sources = []
+        for r in agent_rows:
+            agents = r["agents"] or 0
+            dials = r["dials"] or 0
+            conversations = r["conversations"] or 0
+            active_deals = r["active_deals"] or 0
+            agent_sources.append({
+                "source": r["source"],
+                "agents": agents,
+                "dials": dials,
+                "conversations": conversations,
+                "contact_rate": (conversations / dials) if dials else 0.0,
+                "nurtured": r["nurtured"] or 0,
+                "active_deals": active_deals,
+                "conversion_rate": (active_deals / agents) if agents else 0.0,
+            })
+
+        return {"sources": sources, "agent_sources": agent_sources}
 
     # ==========================================================================
     # Operators
@@ -520,10 +580,12 @@ class AnalyticsService:
 
     async def get_operators(self, start: str, end: str, organization_id: Optional[str] = None) -> list[dict]:
         # P1-5: only the organization's own operators appear on the leaderboard.
+        # operator_id stores the JWT `sub` (username) — match operators.username,
+        # not operators.id, or the scoped leaderboard is always empty.
         ops_org = ""
         ops_params: list = [start, end]
         if organization_id:
-            ops_org = " AND operator_id IN (SELECT id FROM operators WHERE organization_id = $3)"
+            ops_org = " AND operator_id IN (SELECT username FROM operators WHERE organization_id = $3)"
             ops_params.append(organization_id)
 
         rows = await self.db.fetch(
