@@ -11,6 +11,8 @@ from __future__ import annotations
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 import os
+import time
+import uuid
 
 import jwt
 import bcrypt
@@ -26,6 +28,36 @@ load_dotenv()
 SECRET_KEY = os.getenv("SECRET_KEY")
 ALGORITHM = os.getenv("ALGORITHM")
 ACCESS_TOKEN_EXPIRE_HOURS = int(os.getenv("ACCESS_TOKEN_EXPIRE_HOURS"))
+
+# P3-3: constant-time login for unknown usernames. When the account does not
+# exist we still run a bcrypt comparison against this dummy hash, so response
+# timing no longer reveals whether a username is registered.
+_DUMMY_HASH = bcrypt.hashpw(b"timing-equalization", bcrypt.gensalt())
+
+# P3-6: in-memory token denylist (jti -> exp epoch). Logged-out tokens are
+# rejected until their natural expiry, then purged. Process-local by design —
+# matches the single-worker deployment; the live operator reload in
+# get_current_user remains the deactivation backstop.
+_revoked_tokens: dict[str, float] = {}
+
+
+def revoke_token(jti: Optional[str], exp: Optional[int]) -> None:
+    """
+    Mark a token id as revoked until its own expiry. No-op for legacy tokens
+    minted before the jti claim existed (they expire naturally, as before).
+    """
+    if not jti or not exp:
+        return
+    now = time.time()
+    # Lazy purge keeps the dict bounded to unexpired revoked tokens.
+    expired = [key for key, expiry in _revoked_tokens.items() if expiry <= now]
+    for key in expired:
+        del _revoked_tokens[key]
+    _revoked_tokens[jti] = float(exp)
+
+
+def _is_revoked(jti: Optional[str]) -> bool:
+    return bool(jti) and jti in _revoked_tokens
 
 
 class AccountDeactivatedError(Exception):
@@ -88,6 +120,9 @@ class AuthService:
         )
 
         if not row:
+            # P3-3: burn a bcrypt comparison so unknown usernames take the
+            # same time as known ones (username-enumeration timing oracle).
+            bcrypt.checkpw(password.encode("utf-8"), _DUMMY_HASH)
             print(f"🚨 LOGIN FAILED: User '{username}' not found in database.")
             return None
 
@@ -156,6 +191,8 @@ class AuthService:
             "sub": subject,
             "exp": int(expire.timestamp()),
             "iat": int(now.timestamp()),
+            # P3-6: unique token id enables logout revocation via the denylist.
+            "jti": str(uuid.uuid4()),
         }
         if extra_claims:
             # Never allow extras to override the core identity/timestamp claims.
@@ -196,6 +233,9 @@ class AuthService:
         """
         try:
             payload = AuthService.decode_token(token)
+            # P3-6: revoked (logged-out) tokens are rejected like invalid ones.
+            if _is_revoked(payload.get("jti")):
+                return False, "https://dba-system.example.com/errors/auth-failed", "Token has been revoked."
             return True, None, None
         except jwt.ExpiredSignatureError:
             return False, "https://dba-system.example.com/errors/auth-failed", "Token has expired."

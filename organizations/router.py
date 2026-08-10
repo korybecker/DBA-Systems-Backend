@@ -60,25 +60,17 @@ async def signup_organization(
             email=data.email,
             password=data.password,
         )
-    except OrganizationExistsError:
+    except (OrganizationExistsError, EmailTakenError):
+        # P3-3: one generic 409 for both duplicate-org and duplicate-email —
+        # distinct messages would let anonymous callers enumerate which
+        # organizations/emails are registered.
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=create_problem_detail(
                 status_code=409,
-                error_type="https://dba-system.example.com/errors/duplicate-organization",
+                error_type="https://dba-system.example.com/errors/duplicate-resource",
                 title="Duplicate Resource",
-                detail="An organization with this name is already registered.",
-                instance="/api/organizations/signup",
-            ),
-        )
-    except EmailTakenError:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=create_problem_detail(
-                status_code=409,
-                error_type="https://dba-system.example.com/errors/duplicate-email",
-                title="Duplicate Resource",
-                detail="An account with this email already exists.",
+                detail="An organization or account with these details already exists.",
                 instance="/api/organizations/signup",
             ),
         )

@@ -148,12 +148,13 @@ class LOIService:
         """
         file_path = self.outputs_dir / filename
 
-        # Security check: ensure the file is within outputs_dir
-        # This prevents path traversal attacks
+        # Security check: ensure the file is within outputs_dir.
+        # P3-4: path-aware containment — string startswith would also match
+        # sibling prefixes like "outputs-evil/".
         try:
             file_path = file_path.resolve()
             outputs_dir_resolved = self.outputs_dir.resolve()
-            if not str(file_path).startswith(str(outputs_dir_resolved)):
+            if not file_path.is_relative_to(outputs_dir_resolved):
                 return None
         except Exception:
             return None

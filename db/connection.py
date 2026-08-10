@@ -13,11 +13,15 @@ load_dotenv()
 # Load Supabase connection string from .env
 DATABASE_URL = os.getenv("DATABASE_URL")
 
+# P3-5: TLS is required by default (Supabase enforces it server-side);
+# set DB_SSL=disable only for a local Postgres without TLS support.
+DB_SSL = os.getenv("DB_SSL", "require")
+
 async def get_db() -> AsyncGenerator[asyncpg.Connection, None]:
     """
     FastAPI dependency that provides an asyncpg database connection.
     """
-    conn = await asyncpg.connect(DATABASE_URL, statement_cache_size=0)
+    conn = await asyncpg.connect(DATABASE_URL, statement_cache_size=0, ssl=DB_SSL)
     try:
         yield conn
     finally:
@@ -28,7 +32,7 @@ async def get_db_context() -> AsyncGenerator[asyncpg.Connection, None]:
     """
     Context manager for database connections outside of FastAPI routes.
     """
-    conn = await asyncpg.connect(DATABASE_URL, statement_cache_size=0)
+    conn = await asyncpg.connect(DATABASE_URL, statement_cache_size=0, ssl=DB_SSL)
     try:
         yield conn
     finally:

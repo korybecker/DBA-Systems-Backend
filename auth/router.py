@@ -22,6 +22,7 @@ from auth.service import (
     AuthService,
     AccountDeactivatedError,
     OrganizationPendingError,
+    revoke_token,
 )
 
 # Re-exported for backwards compatibility (main.py imports it from here).
@@ -127,8 +128,10 @@ async def logout(
     """
     POST /api/auth/logout
 
-    Logout endpoint - client discards JWT token.
-    No server-side blocklist required per SYSTEM_DESIGN.md.
+    Logout endpoint - client discards JWT token. Server-side, the token's
+    jti is added to the in-memory denylist so it cannot be replayed until
+    its natural expiry (P3-6). Legacy tokens minted without a jti simply
+    expire as before.
 
     Per SYSTEM_DESIGN.md Section 3.1:
     - Response 204 No Content (empty body)
@@ -147,9 +150,13 @@ async def logout(
             headers={"WWW-Authenticate": "Bearer"}
         )
 
-    # JWT is stateless, no server-side logout needed
-    # Client should discard the token
-    pass
+    # Best-effort revocation — logout never fails on bookkeeping, and an
+    # expired/forged token needs no revocation (it is already rejected).
+    try:
+        payload = AuthService.decode_token(credentials.credentials)
+        revoke_token(payload.get("jti"), payload.get("exp"))
+    except Exception:
+        pass
 
 
 @router.get(

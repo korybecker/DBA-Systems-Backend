@@ -5,6 +5,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import asyncpg
+import os
 
 from pathlib import Path
 
@@ -33,10 +34,47 @@ from admin.router import router as admin_router
 _app_db: asyncpg.Pool = None
 
 
+def validate_required_config() -> None:
+    """
+    P3-2: fail fast at startup when security-critical configuration is
+    missing, instead of failing late at first request (or worse, running
+    with None keys). Integration keys warn loudly instead — mock/log-only
+    modes are deliberate for local development.
+    """
+    missing = []
+    if not SECRET_KEY:
+        missing.append("SECRET_KEY")
+    if not ALGORITHM:
+        missing.append("ALGORITHM")
+    if not DATABASE_URL:
+        missing.append("DATABASE_URL")
+    if missing:
+        raise RuntimeError(
+            "Missing required environment variables: "
+            + ", ".join(missing)
+            + ". Set them in the environment (Render dashboard / .env) before starting."
+        )
+
+    if len(SECRET_KEY) < 32:
+        print("⚠️  WARNING: SECRET_KEY is shorter than 32 bytes — use a longer random secret (RFC 7518).")
+
+    for var in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_API_KEY",
+                "TWILIO_API_SECRET", "TWILIO_TWIML_APP_SID"):
+        if not os.getenv(var):
+            print(f"⚠️  WARNING: {var} not set — Twilio features will fail at request time.")
+
+    if not os.getenv("DOCUMENSO_API_KEY"):
+        print("⚠️  WARNING: DOCUMENSO_API_KEY not set — Documenso runs in MOCK mode; no envelopes will be dispatched.")
+    if not (os.getenv("RESEND_API_KEY") or os.getenv("NEXT_PRIVATE_RESEND_API_KEY")):
+        print("⚠️  WARNING: RESEND_API_KEY not set — draft-offer emails are log-only (mock mode).")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _app_db
-    
+
+    validate_required_config()
+
     await init_database()
     
     async with get_db_context() as db:
@@ -45,7 +83,8 @@ async def lifespan(app: FastAPI):
     # Create a persistent connection pool for the app
     _app_db = await asyncpg.create_pool(
         dsn=DATABASE_URL,
-        statement_cache_size=0  # <--- FIX: Prevents InvalidSQLStatementNameError with PgBouncer
+        statement_cache_size=0,  # <--- FIX: Prevents InvalidSQLStatementNameError with PgBouncer
+        ssl=os.getenv("DB_SSL", "require"),  # P3-5: TLS by default; DB_SSL=disable for local Postgres
     )
     
     app.state.db = _app_db
