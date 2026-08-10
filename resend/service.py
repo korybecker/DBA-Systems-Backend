@@ -83,11 +83,16 @@ class ResendService:
                 data = res.json()
                 return {"id": data.get("id"), "status": "SENT"}
             except httpx.HTTPStatusError as e:
+                # P2-1: upstream response bodies stay in server logs; the raised
+                # message is sanitized because it propagates to the client via
+                # OfferError -> HTTPException detail (ASVS V7.4.1).
                 logger.error(
                     f"Resend API {e.response.status_code} on {e.request.method} "
                     f"{e.request.url}: {e.response.text}"
                 )
-                raise RuntimeError(f"Resend API failed: {e.response.status_code} - {e.response.text}")
+                raise RuntimeError(
+                    f"Email provider rejected the request (status {e.response.status_code})."
+                )
             except Exception as e:
                 logger.error(f"Resend API Error: {str(e)}")
-                raise RuntimeError(f"Resend API failed: {str(e)}")
+                raise RuntimeError("Email provider request failed.")

@@ -160,7 +160,7 @@ async def logout(
 )
 async def get_me(
     request: Request,
-    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)
 ):
     """
     GET /api/auth/me
@@ -169,6 +169,21 @@ async def get_me(
     Used to verify token validity and hydrate the client profile
     (role, scopes, organization) for UI gating.
     """
+    # bearer_scheme runs with auto_error=False, so a missing Authorization
+    # header arrives as None — return the contract 401 instead of a 500 (P2-8).
+    if not credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=create_problem_detail(
+                status_code=401,
+                error_type="https://dba-system.example.com/errors/auth-failed",
+                title="Authentication Failed",
+                detail="Missing or invalid Authorization header.",
+                instance="/api/auth/me"
+            ),
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     token = credentials.credentials
 
     # Verify token

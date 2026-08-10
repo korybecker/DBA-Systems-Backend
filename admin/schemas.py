@@ -8,7 +8,13 @@ from __future__ import annotations
 
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from core.validation import (
+    MAX_PASSWORD_LENGTH,
+    MIN_PASSWORD_LENGTH,
+    validate_password_strength,
+)
 
 
 VALID_ROLES = ("ADMIN", "COLD_CALLER")
@@ -19,7 +25,17 @@ class EmployeeCreateRequest(BaseModel):
     first_name: str = Field(..., min_length=1, max_length=100)
     last_name: str = Field(..., min_length=1, max_length=100)
     email: str = Field(..., min_length=3, max_length=320)
-    password: str = Field(..., min_length=8, max_length=200)
+    password: str = Field(
+        ...,
+        min_length=MIN_PASSWORD_LENGTH,
+        max_length=MAX_PASSWORD_LENGTH,
+        description="8–64 chars, at least one letter and one number",
+    )
+
+    @field_validator("password")
+    @classmethod
+    def _password_strength(cls, v: str) -> str:
+        return validate_password_strength(v)
     role: str = Field(default="COLD_CALLER", description="ADMIN or COLD_CALLER")
     prospect_dialer_access: bool = True
     agent_dialer_access: bool = True

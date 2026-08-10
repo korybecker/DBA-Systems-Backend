@@ -2,12 +2,22 @@
 
 import os
 import uuid
+from xml.sax.saxutils import escape as _xml_escape
 
 import asyncpg
 import httpx
 from twilio.rest import Client
 from twilio.jwt.access_token import AccessToken
 from twilio.jwt.access_token.grants import VoiceGrant
+
+
+def _xml_attr(value: object) -> str:
+    """
+    Escape a value interpolated into TwiML (P2-5). xml.sax.saxutils.escape
+    also converts '&' to '&amp;', which makes multi-param callback URLs in
+    XML attributes well-formed; Twilio decodes them back on fetch.
+    """
+    return _xml_escape(str(value))
 
 class TwilioService:
     def __init__(self):
@@ -143,7 +153,8 @@ class CallService:
             "UPDATE leads SET do_not_contact = 1 WHERE owner_phone = $1",
             from_number
         )
-        print(f"Opt-out processed for {from_number}")
+        # P2-7: phone numbers are PII — log the event without the number.
+        print("Opt-out processed for inbound SMS sender")
 
     async def prepare_outbound_call(
         self,
@@ -203,7 +214,8 @@ class CallService:
         if not caller_id:
             caller_id = self.twilio.get_next_caller_id()
 
-        print(f"🔗 Bridging WebRTC call from (Sticky ID: {caller_id}) to destination {to_number}")
+        # P2-7: no phone numbers in logs (PII) — CallSid correlates the call.
+        print(f"🔗 Bridging outbound WebRTC call (CallSid: {call_sid})")
 
         # Construct dynamic query string so Twilio echoes the IDs back in webhooks
         query_params = []
@@ -227,11 +239,13 @@ class CallService:
                     operator_id = COALESCE(EXCLUDED.operator_id, call_logs.operator_id)
             """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, operator_id)
 
+        # P2-5: every interpolated value is XML-escaped — to_number and the
+        # callback query params originate from request data.
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Dial callerId="{caller_id}" record="record-from-answer" recordingStatusCallback="{recording_callback}" machineDetection="Enable" amdStatusCallback="{amd_callback}">
+    <Dial callerId="{_xml_attr(caller_id)}" record="record-from-answer" recordingStatusCallback="{_xml_attr(recording_callback)}" machineDetection="Enable" amdStatusCallback="{_xml_attr(amd_callback)}">
         <Number>
-            {to_number}
+            {_xml_attr(to_number)}
         </Number>
     </Dial>
 </Response>"""
@@ -293,9 +307,10 @@ class CallService:
         recording_callback = f"/api/twilio/webhooks/recording{query_str}"
 
         # 4. Ring active WebRTC browser sessions for 15s with call recording enabled
+        # P2-5: the callback URL carries request-derived IDs — XML-escape it.
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Dial timeout="15" record="record-from-answer" recordingStatusCallback="{recording_callback}" action="/api/twilio/webhooks/voice/fallback">
+    <Dial timeout="15" record="record-from-answer" recordingStatusCallback="{_xml_attr(recording_callback)}" action="/api/twilio/webhooks/voice/fallback">
         <Client>admin</Client>
     </Dial>
 </Response>"""

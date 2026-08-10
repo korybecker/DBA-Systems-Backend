@@ -34,10 +34,12 @@ async def get_voice_token(current_user: dict = Depends(get_current_user)):
         token = get_twilio_service().generate_voice_token(identity=identity)
         return {"token": token}
     except Exception as e:
+        # P2-1: the exception detail stays in server logs; clients receive a
+        # generic message (ASVS V7.4.1 — no internal detail leakage).
         print(f"Twilio Token Generation Error: {str(e)}")
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to generate Twilio token: {str(e)}"
+            detail="Failed to generate Twilio token."
         )
 
 @router.post("/sms/batch")
@@ -82,7 +84,9 @@ async def outbound_voice_webhook(
     PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()
-    print("📞 Twilio Outbound Webhook Received Payload:", dict(form_data))
+    # P2-7: never log the full form payload — it contains phone numbers (PII).
+    # CallSid is a pseudonymous reference and safe to log for traceability.
+    print(f"📞 Outbound voice webhook received (CallSid: {form_data.get('CallSid')})")
 
     to_number = form_data.get("phoneNumber") or form_data.get("phone")
     if not to_number and form_data.get("To") and not form_data.get("To").startswith("AP"):
@@ -116,7 +120,8 @@ async def inbound_voice_webhook(
     PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()
-    print("📥 Inbound Voice Call Received:", dict(form_data))
+    # P2-7: no payload logging (PII) — CallSid only.
+    print(f"📥 Inbound voice call received (CallSid: {form_data.get('CallSid')})")
 
     service = CallService(get_db(request))
     xml_response = await service.handle_inbound_voice(
@@ -138,7 +143,8 @@ async def voice_fallback_webhook(
     PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()
-    print("⚠️ Call Fallback Triggered:", dict(form_data))
+    # P2-7: no payload logging (PII) — CallSid only.
+    print(f"⚠️ Call fallback triggered (CallSid: {form_data.get('CallSid')})")
 
     service = CallService(get_db(request))
     xml_response = await service.handle_voice_fallback(
@@ -175,7 +181,8 @@ async def recording_webhook(
     PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()
-    print("🎙️ Recording Callback Received:", dict(form_data))
+    # P2-7: no payload logging (PII) — CallSid only.
+    print(f"🎙️ Recording callback received (CallSid: {form_data.get('CallSid')})")
 
     call_sid = form_data.get("CallSid")
     recording_sid = form_data.get("RecordingSid")
@@ -216,7 +223,8 @@ async def voicemail_webhook(
     PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()
-    print("📟 Voicemail Callback Received:", dict(form_data))
+    # P2-7: no payload logging (PII) — CallSid only.
+    print(f"📟 Voicemail callback received (CallSid: {form_data.get('CallSid')})")
 
     call_sid = form_data.get("CallSid")
     recording_sid = form_data.get("RecordingSid")
@@ -324,7 +332,8 @@ async def amd_webhook(
     PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()
-    print("🤖 AMD Callback Received:", dict(form_data))
+    # P2-7: no payload logging (PII) — CallSid only.
+    print(f"🤖 AMD callback received (CallSid: {form_data.get('CallSid')})")
 
     answered_by = form_data.get("AnsweredBy", "")
     call_sid = form_data.get("CallSid")

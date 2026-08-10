@@ -68,15 +68,39 @@ app = FastAPI(
 )
 
 @app.middleware("http")
-async def add_pna_headers(request: Request, call_next):
-    # Intercept the request and execute it
+async def add_security_headers(request: Request, call_next):
+    """
+    Security response headers (P2-2, ASVS V14.4) plus the Private Network
+    Access header.
+
+    PNA is scoped to the ingest webhook: it exists so the Zillow bookmarklet
+    (public origin) can reach a *local* dev backend (private address) during
+    development. The production Render backend is a public address, where PNA
+    never applies — so the header is no longer stamped on every response.
+    """
     response = await call_next(request)
-    
-    # Inject the required Private Network Access header into the response
-    response.headers["Access-Control-Allow-Private-Network"] = "true"
+
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+
+    # CSP for a JSON API. Skipped on the LOI download route: the inline PDF
+    # preview renders in the browser's PDF viewer, which a restrictive CSP
+    # can break.
+    if not request.url.path.startswith("/api/loi/"):
+        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+
+    if request.url.path == "/api/webhook/ingest":
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+
     return response
 
 # 2. Standard CORS Middleware
+# P2-3: explicit method/header allowlists instead of wildcards, and
+# credentials disabled — the SPA is same-origin (Vercel rewrite) and the
+# bookmarklet authenticates via the X-Ingest-Secret header, so no
+# cross-origin flow uses browser credentials (cookies).
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -87,9 +111,9 @@ app.add_middleware(
         "https://zillow.com",
     ],
     allow_origin_regex=r"https://.*\.zillow\.com",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Ingest-Secret"],
 )
 
 from fastapi.exceptions import RequestValidationError

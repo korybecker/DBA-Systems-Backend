@@ -236,12 +236,16 @@ class DocumensoService:
                 }
 
             except httpx.HTTPStatusError as e:
-                # Documenso returns {"message": "..."} on 4xx/5xx — surface it for debugging.
+                # P2-1: Documenso returns {"message": "..."} on 4xx/5xx — keep it
+                # in server logs for debugging, but raise a sanitized message
+                # (ASVS V7.4.1 — upstream bodies never reach API clients).
                 logger.error(f"Documenso API {e.response.status_code} on {e.request.method} {e.request.url}: {e.response.text}")
-                raise RuntimeError(f"Documenso API failed: {e.response.status_code} - {e.response.text}")
+                raise RuntimeError(
+                    f"Signature provider rejected the request (status {e.response.status_code})."
+                )
             except Exception as e:
                 logger.error(f"Documenso API Error: {str(e)}")
-                raise RuntimeError(f"Documenso API failed: {str(e)}")
+                raise RuntimeError("Signature provider request failed.")
 
 
 class OfferService:

@@ -134,13 +134,16 @@ async def generate_loi(
             },
         )
     except Exception as e:
+        # P2-1: log the real exception server-side; the client gets a generic
+        # message (ASVS V7.4.1 — no internal detail leakage).
+        print(f"🚨 LOI GENERATION ERROR for lead {lead_id}: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={
                 "type": "https://dba-system.example.com/errors/internal",
                 "title": "Internal Server Error",
                 "status": 500,
-                "detail": f"Failed to generate LOI PDF: {str(e)}",
+                "detail": "Failed to generate LOI PDF.",
                 "instance": "/api/loi/generate",
             },
         )
