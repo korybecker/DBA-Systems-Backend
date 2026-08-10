@@ -33,9 +33,9 @@ class AgentService:
                 INSERT INTO agents (
                     id, full_name, phone, email, state_licensed,
                     license_number, connection_status, last_contacted_at,
-                    created_at, updated_at, list_id
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-            """, 
+                    created_at, updated_at, list_id, source
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            """,
                 agent_id,
                 data["full_name"],
                 data["phone"],
@@ -46,7 +46,8 @@ class AgentService:
                 None,
                 now,
                 now,
-                data.get("list_id")  # $11
+                data.get("list_id"),  # $11
+                data.get("source")    # $12
             )
             return agent_id
         except asyncpg.IntegrityError as e:
@@ -242,7 +243,12 @@ class AgentService:
             update_fields.append(f"description = ${param_idx}")
             params.append(data["description"])
             param_idx += 1
-        
+
+        if "source" in data:
+            update_fields.append(f"source = ${param_idx}")
+            params.append(data["source"])
+            param_idx += 1
+
         if not update_fields:
             return existing
         

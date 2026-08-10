@@ -30,6 +30,7 @@ class AgentCreateRequest(BaseModel):
     license_number: Optional[str] = None
     connection_status: ConnectionStatus = "Cold"
     list_id: Optional[str] = None
+    source: Optional[str] = None
     
     @field_validator("email", mode="before")
     @classmethod
@@ -60,6 +61,7 @@ class AgentUpdateRequest(BaseModel):
     last_contacted_at: Optional[str] = None  # ISO 8601 UTC
     list_id: Optional[str] = None
     description: Optional[str] = None
+    source: Optional[str] = None
     
     @field_validator("email", mode="before")
     @classmethod
@@ -86,6 +88,7 @@ class AgentResponse(BaseModel):
     updated_at: str
     list_id: Optional[str] = None
     description: Optional[str] = None
+    source: Optional[str] = None
     property_address: Optional[str] = None
     property_price: Optional[int] = None
 
