@@ -1,0 +1,179 @@
+"""
+backend/admin/router.py
+
+FastAPI router for ADMIN-only team management (/api/admin/team).
+Thin HTTP layer: all database operations live in admin/service.py.
+"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+
+from core.deps import get_db, require_admin
+from core.errors import problem as create_problem_detail
+from admin.schemas import EmployeeCreateRequest, EmployeeUpdateRequest, EmployeeResponse
+from admin.service import (
+    AdminService,
+    EmailTakenError,
+    EmployeeNotFoundError,
+    SelfModificationError,
+)
+
+
+router = APIRouter(prefix="/api/admin/team", tags=["admin"])
+
+
+@router.get(
+    "",
+    response_model=list[EmployeeResponse],
+    summary="List team members (ADMIN only)",
+    responses={401: {"description": "Authentication Failed"}, 403: {"description": "Forbidden"}},
+)
+async def list_team(
+    request: Request,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    GET /api/admin/team
+
+    Returns every operator in the admin's organization with role, scopes,
+    activation state, and currently claimed lists.
+    """
+    service = AdminService(get_db(request))
+    employees = await service.list_employees(current_user.get("organization_id"))
+    return [EmployeeResponse(**emp) for emp in employees]
+
+
+@router.post(
+    "",
+    response_model=EmployeeResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create an employee account (ADMIN only)",
+    responses={
+        401: {"description": "Authentication Failed"},
+        403: {"description": "Forbidden"},
+        409: {"description": "Email already registered"},
+        422: {"description": "Input Validation Failed"},
+    },
+)
+async def create_employee(
+    request: Request,
+    data: EmployeeCreateRequest,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    POST /api/admin/team
+
+    Creates an ADMIN or COLD_CALLER account in the admin's organization,
+    with prospect/agent dialer access scopes for cold callers.
+    """
+    service = AdminService(get_db(request))
+
+    try:
+        employee = await service.create_employee(
+            organization_id=current_user.get("organization_id"),
+            first_name=data.first_name,
+            last_name=data.last_name,
+            email=data.email,
+            password=data.password,
+            role=data.role,
+            prospect_dialer_access=data.prospect_dialer_access,
+            agent_dialer_access=data.agent_dialer_access,
+        )
+    except EmailTakenError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=create_problem_detail(
+                status_code=409,
+                error_type="https://dba-system.example.com/errors/duplicate-email",
+                title="Duplicate Resource",
+                detail="An account with this email already exists.",
+                instance="/api/admin/team",
+            ),
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Input Validation Failed",
+                detail=str(e),
+                instance="/api/admin/team",
+            ),
+        )
+
+    return EmployeeResponse(**employee)
+
+
+@router.patch(
+    "/{employee_id}",
+    response_model=EmployeeResponse,
+    summary="Update an employee (activation, role, scopes) (ADMIN only)",
+    responses={
+        401: {"description": "Authentication Failed"},
+        403: {"description": "Forbidden"},
+        404: {"description": "Employee not found"},
+        409: {"description": "Self-deactivation not allowed"},
+        422: {"description": "Input Validation Failed"},
+    },
+)
+async def update_employee(
+    employee_id: str,
+    request: Request,
+    data: EmployeeUpdateRequest,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    PATCH /api/admin/team/{employee_id}
+
+    Toggles account activation (instantly revoking access and releasing the
+    employee's claimed lists), or updates role/scopes.
+    """
+    service = AdminService(get_db(request))
+
+    try:
+        employee = await service.update_employee(
+            organization_id=current_user.get("organization_id"),
+            employee_id=employee_id,
+            requesting_admin_id=current_user["operator_id"],
+            is_active=data.is_active,
+            role=data.role,
+            prospect_dialer_access=data.prospect_dialer_access,
+            agent_dialer_access=data.agent_dialer_access,
+        )
+    except EmployeeNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail="Employee not found in your organization.",
+                instance=f"/api/admin/team/{employee_id}",
+            ),
+        )
+    except SelfModificationError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=create_problem_detail(
+                status_code=409,
+                error_type="https://dba-system.example.com/errors/self-deactivation",
+                title="Action Not Allowed",
+                detail="You cannot deactivate your own administrator account.",
+                instance=f"/api/admin/team/{employee_id}",
+            ),
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Input Validation Failed",
+                detail=str(e),
+                instance=f"/api/admin/team/{employee_id}",
+            ),
+        )
+
+    return EmployeeResponse(**employee)

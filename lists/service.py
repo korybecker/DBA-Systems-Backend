@@ -1,0 +1,185 @@
+"""
+backend/lists/service.py
+
+Service layer for the explicit List Claiming engine.
+
+Rules (per Phase 5A design):
+- A COLD_CALLER may hold at most MAX_ACTIVE_CLAIMS claimed lists at once,
+  across both Prospect and Agent lists. ADMINs are exempt from the cap.
+- COLD_CALLERs may only claim list types covered by their access scopes
+  (prospect_dialer_access / agent_dialer_access). ADMINs bypass scope checks.
+- Claims are atomic: the UPDATE only succeeds while the list is unclaimed,
+  so two callers can never claim the same list concurrently.
+- Unclaiming is allowed for the claim owner; ADMINs may force-release any list.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Optional
+
+import asyncpg
+
+MAX_ACTIVE_CLAIMS = 2
+
+CLAIM_LIMIT_MESSAGE = (
+    "You have reached your limit of 2 active claimed lists. "
+    "Please unclaim or finish a list before claiming a new one."
+)
+
+
+class ListNotFoundError(Exception):
+    """Raised when the target campaign list does not exist."""
+
+
+class AlreadyClaimedError(Exception):
+    """Raised when the list is already claimed by another caller."""
+
+    def __init__(self, claimed_by_name: Optional[str] = None):
+        super().__init__("List already claimed")
+        self.claimed_by_name = claimed_by_name
+
+
+class ClaimLimitReachedError(Exception):
+    """Raised when the caller already holds the maximum number of claims."""
+
+
+class ScopeForbiddenError(Exception):
+    """Raised when the caller lacks the dialer scope for this list type."""
+
+
+class NotClaimOwnerError(Exception):
+    """Raised when a non-admin tries to unclaim someone else's list."""
+
+
+class ListClaimService:
+    """Service class for campaign list claiming operations."""
+
+    def __init__(self, db: asyncpg.Connection):
+        self.db = db
+
+    async def _get_list(self, conn: asyncpg.Connection, list_id: str) -> Optional[dict]:
+        row = await conn.fetchrow(
+            """
+            SELECT cl.id, cl.name, cl.list_type,
+                   cl.claimed_by_user_id, cl.claimed_at,
+                   TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')) AS claimed_by_name,
+                   op.username AS claimed_by_username
+            FROM campaign_lists cl
+            LEFT JOIN operators op ON op.id = cl.claimed_by_user_id
+            WHERE cl.id = $1
+            """,
+            list_id,
+        )
+        return dict(row) if row else None
+
+    @staticmethod
+    def _display_name(user: dict) -> str:
+        full = f"{user.get('first_name') or ''} {user.get('last_name') or ''}".strip()
+        return full or user.get("username") or "Unknown"
+
+    async def claim_list(self, list_id: str, user: dict) -> dict:
+        """
+        Atomically claim a list for the given operator.
+
+        Raises ListNotFoundError, ScopeForbiddenError, ClaimLimitReachedError,
+        or AlreadyClaimedError.
+        """
+        is_admin = user.get("role") == "ADMIN"
+        now = datetime.now(timezone.utc).isoformat()
+
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                lst = await self._get_list(conn, list_id)
+                if not lst:
+                    raise ListNotFoundError(list_id)
+
+                # Scope gate for cold callers (admins dial everything).
+                if not is_admin:
+                    list_type = (lst.get("list_type") or "PROSPECT").upper()
+                    if list_type == "AGENT" and not user.get("agent_dialer_access", True):
+                        raise ScopeForbiddenError("agent")
+                    if list_type != "AGENT" and not user.get("prospect_dialer_access", True):
+                        raise ScopeForbiddenError("prospect")
+
+                    # Max-2 active claims gate.
+                    active_claims = await conn.fetchval(
+                        "SELECT COUNT(*) FROM campaign_lists WHERE claimed_by_user_id = $1",
+                        user["operator_id"],
+                    )
+                    if (active_claims or 0) >= MAX_ACTIVE_CLAIMS and lst["claimed_by_user_id"] != user["operator_id"]:
+                        raise ClaimLimitReachedError()
+
+                # Atomic claim: only succeeds while the list is unclaimed or
+                # already owned by this same caller (idempotent re-claim).
+                result = await conn.execute(
+                    """
+                    UPDATE campaign_lists
+                    SET claimed_by_user_id = $1, claimed_at = $2
+                    WHERE id = $3
+                      AND (claimed_by_user_id IS NULL OR claimed_by_user_id = $1)
+                    """,
+                    user["operator_id"], now, list_id,
+                )
+
+                if result.endswith(" 0"):
+                    current = await self._get_list(conn, list_id)
+                    raise AlreadyClaimedError(
+                        (current or {}).get("claimed_by_name")
+                        or (current or {}).get("claimed_by_username")
+                    )
+
+                claimed = await self._get_list(conn, list_id)
+
+        return {
+            "list_id": claimed["id"],
+            "list_name": claimed["name"],
+            "claimed_by_user_id": claimed["claimed_by_user_id"],
+            "claimed_by_name": self._display_name(user),
+            "claimed_at": claimed["claimed_at"],
+        }
+
+    async def unclaim_list(self, list_id: str, user: dict) -> dict:
+        """
+        Release a claim. The owner may unclaim their own list; ADMINs may
+        force-release any list (the "Admin Release" action).
+        """
+        is_admin = user.get("role") == "ADMIN"
+
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                lst = await self._get_list(conn, list_id)
+                if not lst:
+                    raise ListNotFoundError(list_id)
+
+                if lst["claimed_by_user_id"] and lst["claimed_by_user_id"] != user["operator_id"] and not is_admin:
+                    raise NotClaimOwnerError(list_id)
+
+                await conn.execute(
+                    """
+                    UPDATE campaign_lists
+                    SET claimed_by_user_id = NULL, claimed_at = NULL
+                    WHERE id = $1
+                    """,
+                    list_id,
+                )
+
+        return {
+            "list_id": lst["id"],
+            "list_name": lst["name"],
+            "claimed_by_user_id": None,
+            "claimed_by_name": None,
+            "claimed_at": None,
+        }
+
+    async def release_all_for_operator(self, conn: asyncpg.Connection, operator_id: str) -> None:
+        """Release every list claimed by an operator (used on deactivation)."""
+        await conn.execute(
+            """
+            UPDATE campaign_lists
+            SET claimed_by_user_id = NULL, claimed_at = NULL
+            WHERE claimed_by_user_id = $1
+            """,
+            operator_id,
+        )

@@ -17,7 +17,11 @@ from fastapi.security import HTTPAuthorizationCredentials
 from core.deps import bearer_scheme
 from core.errors import problem as create_problem_detail
 from auth.schemas import LoginRequest, TokenResponse
-from auth.service import AuthService
+from auth.service import (
+    AuthService,
+    AccountDeactivatedError,
+    OrganizationPendingError,
+)
 
 # Re-exported for backwards compatibility (main.py imports it from here).
 __all__ = ["router", "bearer_scheme"]
@@ -51,10 +55,33 @@ async def login(
     auth_service = AuthService(request.app.state.db)
 
     # Authenticate user
-    operator = await auth_service.authenticate_user(
-        login_request.username,
-        login_request.password
-    )
+    try:
+        operator = await auth_service.authenticate_user(
+            login_request.username,
+            login_request.password
+        )
+    except AccountDeactivatedError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/account-deactivated",
+                title="Account Deactivated",
+                detail="This account has been deactivated. Contact your organization administrator.",
+                instance="/api/auth/login"
+            ) | {"code": "ACCOUNT_DEACTIVATED"}
+        )
+    except OrganizationPendingError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/org-pending",
+                title="Organization Pending Activation",
+                detail="Organization pending activation",
+                instance="/api/auth/login"
+            ) | {"code": "ORG_PENDING", "organization_name": exc.organization_name}
+        )
 
     if not operator:
         raise HTTPException(
@@ -68,8 +95,16 @@ async def login(
             )
         )
 
-    # Create access token
-    access_token = AuthService.create_access_token(subject=operator["username"])
+    # Create access token (identity claims ride along for downstream routing;
+    # core.deps still re-validates role/status against the DB per request).
+    access_token = AuthService.create_access_token(
+        subject=operator["username"],
+        extra_claims={
+            "oid": operator.get("id"),
+            "role": operator.get("role"),
+            "org": operator.get("organization_id"),
+        },
+    )
 
     return TokenResponse(access_token=access_token, token_type="Bearer")
 
@@ -120,13 +155,15 @@ async def logout(
     }
 )
 async def get_me(
+    request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)
 ):
     """
     GET /api/auth/me
 
     Get current authenticated operator info.
-    Used to verify token validity.
+    Used to verify token validity and hydrate the client profile
+    (role, scopes, organization) for UI gating.
     """
     token = credentials.credentials
 
@@ -149,4 +186,34 @@ async def get_me(
     # Decode token
     payload = AuthService.decode_token(token)
 
-    return {"username": payload["sub"]}
+    auth_service = AuthService(request.app.state.db)
+    profile = await auth_service.get_operator_profile(payload["sub"])
+
+    if not profile or not profile.get("is_active", 1):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=create_problem_detail(
+                status_code=401,
+                error_type="https://dba-system.example.com/errors/auth-failed",
+                title="Authentication Failed",
+                detail="Account is no longer active.",
+                instance="/api/auth/me"
+            ),
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return {
+        "username": profile["username"],
+        "id": profile["id"],
+        "email": profile.get("email"),
+        "first_name": profile.get("first_name"),
+        "last_name": profile.get("last_name"),
+        "role": profile.get("role", "ADMIN"),
+        "prospect_dialer_access": bool(profile.get("prospect_dialer_access", 1)),
+        "agent_dialer_access": bool(profile.get("agent_dialer_access", 1)),
+        "organization": {
+            "id": profile.get("organization_id"),
+            "name": profile.get("organization_name"),
+            "is_approved": bool(profile.get("organization_is_approved", 1)),
+        } if profile.get("organization_id") else None,
+    }

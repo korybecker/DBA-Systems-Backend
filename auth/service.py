@@ -28,9 +28,21 @@ ALGORITHM = os.getenv("ALGORITHM")
 ACCESS_TOKEN_EXPIRE_HOURS = int(os.getenv("ACCESS_TOKEN_EXPIRE_HOURS"))
 
 
+class AccountDeactivatedError(Exception):
+    """Raised when a deactivated operator attempts to authenticate."""
+
+
+class OrganizationPendingError(Exception):
+    """Raised when an operator's organization is not yet approved (PoC lock)."""
+
+    def __init__(self, organization_name: Optional[str] = None):
+        super().__init__("Organization pending activation")
+        self.organization_name = organization_name
+
+
 class AuthService:
     """Service class for authentication operations."""
-    
+
     def __init__(self, db: asyncpg.Connection):
         self.db = db
     
@@ -54,56 +66,103 @@ class AuthService:
     
     async def authenticate_user(self, username: str, password: str) -> Optional[dict]:
         """
-        Authenticate a user by username and password.
+        Authenticate a user by username (or email) and password.
+
+        Raises AccountDeactivatedError / OrganizationPendingError for accounts
+        that exist and match, but are not allowed to log in (PoC global lock).
+        Returns None for plain credential mismatches.
         """
         row = await self.db.fetchrow(
             """
-            SELECT id, username, password_hash, created_at, deleted_at
-            FROM operators
-            WHERE LOWER(username) = LOWER($1) AND deleted_at IS NULL
+            SELECT
+                o.id, o.username, o.password_hash, o.created_at, o.deleted_at,
+                o.email, o.first_name, o.last_name, o.role, o.organization_id,
+                o.is_active, o.prospect_dialer_access, o.agent_dialer_access,
+                org.name AS organization_name, org.is_approved AS organization_is_approved
+            FROM operators o
+            LEFT JOIN organizations org ON org.id = o.organization_id
+            WHERE (LOWER(o.username) = LOWER($1) OR LOWER(o.email) = LOWER($1))
+              AND o.deleted_at IS NULL
             """,
             username
         )
-        
+
         if not row:
             print(f"🚨 LOGIN FAILED: User '{username}' not found in database.")
             return None
-            
+
         operator = dict(row)
-        
+
         if not self.verify_password(password, operator["password_hash"]):
             print(f"🚨 LOGIN FAILED: Password mismatch for user '{username}'.")
             return None
-            
+
+        # PoC global lock + deactivation gates (only after password matches,
+        # so unapproved/deactivated status never leaks to invalid logins).
+        if not operator.get("is_active", 1):
+            print(f"🚨 LOGIN BLOCKED: User '{username}' is deactivated.")
+            raise AccountDeactivatedError()
+
+        if operator.get("organization_id") and not operator.get("organization_is_approved", 1):
+            print(f"🚨 LOGIN BLOCKED: User '{username}' org pending activation.")
+            raise OrganizationPendingError(operator.get("organization_name"))
+
         print(f"✅ LOGIN SUCCESS: User '{username}' authenticated successfully.")
         return operator
+
+    async def get_operator_profile(self, username: str) -> Optional[dict]:
+        """Load the full operator profile (with organization) for /auth/me."""
+        row = await self.db.fetchrow(
+            """
+            SELECT
+                o.id, o.username, o.email, o.first_name, o.last_name, o.role,
+                o.organization_id, o.is_active,
+                o.prospect_dialer_access, o.agent_dialer_access,
+                org.name AS organization_name, org.is_approved AS organization_is_approved
+            FROM operators o
+            LEFT JOIN organizations org ON org.id = o.organization_id
+            WHERE LOWER(o.username) = LOWER($1) AND o.deleted_at IS NULL
+            """,
+            username
+        )
+        return dict(row) if row else None
     
     @staticmethod
-    def create_access_token(subject: str, expires_delta: Optional[timedelta] = None) -> str:
+    def create_access_token(
+        subject: str,
+        expires_delta: Optional[timedelta] = None,
+        extra_claims: Optional[dict] = None,
+    ) -> str:
         """
         Create a JWT access token.
         Uses datetime.now(timezone.utc) for all timestamps per NFR-007.
-        
+
         Args:
             subject: Token subject (typically username)
             expires_delta: Optional custom expiration time
-            
+            extra_claims: Optional additional JWT claims (e.g. operator role/org)
+
         Returns:
             Encoded JWT token string
         """
         now = datetime.now(timezone.utc)
-        
+
         if expires_delta:
             expire = now + expires_delta
         else:
             expire = now + timedelta(hours=ACCESS_TOKEN_EXPIRE_HOURS)
-        
+
         payload = {
             "sub": subject,
             "exp": int(expire.timestamp()),
             "iat": int(now.timestamp()),
         }
-        
+        if extra_claims:
+            # Never allow extras to override the core identity/timestamp claims.
+            for key, value in extra_claims.items():
+                if key not in payload and value is not None:
+                    payload[key] = value
+
         return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
     
     @staticmethod

@@ -6,6 +6,8 @@ Pydantic V2 models for prospects endpoints.
 
 from __future__ import annotations
 
+from typing import Optional
+
 from pydantic import BaseModel
 
 
@@ -17,8 +19,13 @@ class CampaignListResponse(BaseModel):
     - id: TEXT PRIMARY KEY
     - name: TEXT NOT NULL
     - created_at: TEXT NOT NULL (ISO 8601 UTC)
+
+    Claim fields are additive (nullable) for the List Claiming engine.
     """
     id: str
     name: str
     created_at: str
     list_type: str = "PROSPECT"
+    claimed_by_user_id: Optional[str] = None
+    claimed_by_name: Optional[str] = None
+    claimed_at: Optional[str] = None

@@ -1,0 +1,55 @@
+"""
+backend/admin/schemas.py
+
+Pydantic V2 models for the admin team-management endpoints.
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from pydantic import BaseModel, Field
+
+
+VALID_ROLES = ("ADMIN", "COLD_CALLER")
+
+
+class EmployeeCreateRequest(BaseModel):
+    """Request body for POST /api/admin/team."""
+    first_name: str = Field(..., min_length=1, max_length=100)
+    last_name: str = Field(..., min_length=1, max_length=100)
+    email: str = Field(..., min_length=3, max_length=320)
+    password: str = Field(..., min_length=8, max_length=200)
+    role: str = Field(default="COLD_CALLER", description="ADMIN or COLD_CALLER")
+    prospect_dialer_access: bool = True
+    agent_dialer_access: bool = True
+
+
+class EmployeeUpdateRequest(BaseModel):
+    """Request body for PATCH /api/admin/team/{employee_id}."""
+    is_active: Optional[bool] = None
+    role: Optional[str] = None
+    prospect_dialer_access: Optional[bool] = None
+    agent_dialer_access: Optional[bool] = None
+
+
+class ClaimedListInfo(BaseModel):
+    id: str
+    name: str
+    list_type: str = "PROSPECT"
+
+
+class EmployeeResponse(BaseModel):
+    """A single team member row for the admin employee table."""
+    id: str
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    display_name: str
+    email: Optional[str] = None
+    username: str
+    role: str
+    is_active: bool
+    prospect_dialer_access: bool
+    agent_dialer_access: bool
+    claimed_lists: list[ClaimedListInfo] = []
+    created_at: str
