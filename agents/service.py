@@ -251,15 +251,20 @@ class AgentService:
         param_idx += 1
         
         params.append(agent_id)
-        
-        await self.db.execute(
-            f"""
-            UPDATE agents
-            SET {', '.join(update_fields)}
-            WHERE id = ${param_idx} AND deleted_at IS NULL
-            """,
-            *params
-        )
+
+        try:
+            await self.db.execute(
+                f"""
+                UPDATE agents
+                SET {', '.join(update_fields)}
+                WHERE id = ${param_idx} AND deleted_at IS NULL
+                """,
+                *params
+            )
+        except asyncpg.IntegrityError as e:
+            if "duplicate key value violates unique constraint" in str(e) and "email" in str(e):
+                raise ValueError(f"An agent with email '{data['email']}' already exists.")
+            raise
 
         # Funnel audit trail for connection_status transitions
         new_status = data.get("connection_status")

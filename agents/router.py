@@ -239,7 +239,19 @@ async def update_agent(
     # Filter out None values
     update_data = {k: v for k, v in data.model_dump().items() if v is not None}
 
-    agent = await service.update_agent(agent_id, update_data, operator_id=current_user.get("sub"))
+    try:
+        agent = await service.update_agent(agent_id, update_data, operator_id=current_user.get("sub"))
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "type": "https://dba-system.example.com/errors/duplicate-email",
+                "title": "Duplicate Resource",
+                "status": 409,
+                "detail": str(e),
+                "instance": f"/api/agents/{agent_id}",
+            },
+        )
 
     if agent is None:
         raise HTTPException(
