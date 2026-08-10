@@ -115,14 +115,13 @@ async def init_database() -> None:
                 raw_description TEXT,
                 kanban_stage TEXT NOT NULL DEFAULT 'Prospect'
                     CHECK (kanban_stage IN (
-                        'Prospect', 'Agent Listing', 'Ingested', 'Underwriting', 'Offer Generated',
+                        'Prospect', 'Agent Listing', 'Ingested', 'Offer Generated',
                         'Offer Submitted', 'Under Contract', 'Dead'
                     )),
                 estimated_repairs INTEGER,
                 hvac_condition TEXT CHECK (hvac_condition IN ('Good', 'Fair', 'Poor')),
                 roof_condition TEXT CHECK (roof_condition IN ('Good', 'Fair', 'Poor')),
                 motivation_level TEXT CHECK (motivation_level IN ('High', 'Medium', 'Low')),
-                underwriting_error INTEGER DEFAULT 0,
                 offer_type TEXT CHECK (offer_type IN ('Cash', 'Subject-To', 'Seller Finance')),
                 loi_pdf_path TEXT,
                 offer_submitted_at TEXT,

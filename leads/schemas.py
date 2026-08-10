@@ -19,7 +19,7 @@ import json
 
 # Valid kanban stages per REQUIREMENTS.md FR-009
 VALID_KANBAN_STAGES = frozenset([
-    "Prospect", "Agent Listing", "Ingested", "Underwriting", "Offer Generated",
+    "Prospect", "Agent Listing", "Ingested", "Offer Generated",
     "Offer Submitted", "Drip Follow-up", "Under Contract", "Dead"
 ])
 
@@ -102,7 +102,6 @@ class LeadResponse(BaseModel):
     hvac_condition: Optional[str] = None
     roof_condition: Optional[str] = None
     motivation_level: Optional[str] = None
-    underwriting_error: bool = False
     offer_type: Optional[str] = None
     loi_pdf_path: Optional[str] = None
     offer_submitted_at: Optional[str] = None

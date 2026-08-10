@@ -25,31 +25,12 @@ from agents.service import AgentService
 from leads.schemas import BulkLeadItem, WebhookIngestRequest
 from twilio_integration.service import TwilioService
 
-def calculate_mao(arv_cents: int, repairs_cents: int) -> int:
-    """
-    Calculate the Maximum Allowable Offer (MAO) for a property.
-
-    Formula: (ARV * 0.70) - Repairs - $5,000
-
-    Args:
-        arv_cents: The After Repair Value in cents.
-        repairs_cents: The estimated repairs cost in cents.
-
-    Returns:
-        The MAO in cents.
-    """
-    fixed_costs_cents = 500_000  # $5,000 in cents
-    arv_70_percent = int(arv_cents * 0.70)
-    return arv_70_percent - repairs_cents - fixed_costs_cents
-
-
 # Pipeline stage ordering for one-way ratchet logic
 # Lower index = earlier stage
 STAGE_ORDER = [
     "Prospect",
     "Agent Listing",
     "Ingested",
-    "Underwriting",
     "Offer Generated",
     "Offer Submitted",
     "Under Contract",
@@ -171,7 +152,7 @@ class LeadService:
             if current_stage == "Under Contract" or current_stage == "Dead":
                 contract_signed_at = None
 
-            if kanban_stage in ("Dead", "Prospect", "Ingested", "Underwriting", "Offer Generated"):
+            if kanban_stage in ("Dead", "Prospect", "Ingested", "Offer Generated"):
                 if new_idx < _get_stage_index("Offer Submitted"):
                     offer_submitted_at = None
                     contract_signed_at = None

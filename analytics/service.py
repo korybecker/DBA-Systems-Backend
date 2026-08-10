@@ -211,7 +211,7 @@ class AnalyticsService:
         current_by_stage = {r["kanban_stage"]: r["current_count"] for r in current_rows}
 
         stage_order = [
-            "Prospect", "Agent Listing", "Ingested", "Underwriting",
+            "Prospect", "Agent Listing", "Ingested",
             "Offer Generated", "Offer Submitted", "Under Contract", "Dead",
         ]
         lead_funnel = []
@@ -229,8 +229,7 @@ class AnalyticsService:
         lead_conversions = []
         funnel_pairs = [
             ("Prospect", "Ingested"),
-            ("Ingested", "Underwriting"),
-            ("Underwriting", "Offer Generated"),
+            ("Ingested", "Offer Generated"),
             ("Offer Generated", "Offer Submitted"),
             ("Offer Submitted", "Under Contract"),
         ]

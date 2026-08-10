@@ -13,7 +13,6 @@ from auth.service import SECRET_KEY, ALGORITHM
 from db.connection import init_database, get_db_context, DATABASE_URL
 from db.seed import seed_operators_if_empty
 from leads.router import router as leads_router
-from underwriting.router import router as underwriting_router, detail_router as underwriting_detail_router
 from loi.router import router as loi_router
 from agents.router import router as agents_router
 from dashboard.router import router as dashboard_router
@@ -118,8 +117,6 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 app.include_router(auth_router)
 app.include_router(leads_router)
-app.include_router(underwriting_router)
-app.include_router(underwriting_detail_router)
 app.include_router(loi_router)
 app.include_router(agents_router)
 app.include_router(dashboard_router)

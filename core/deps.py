@@ -16,15 +16,13 @@ Routers must NOT redefine these locally — import from here instead:
   "operator_id", "role", "organization_id", "prospect_dialer_access",
   "agent_dialer_access", "first_name", "last_name"}.
 - require_admin: builds on get_current_user and rejects non-ADMIN users (403).
-- get_current_operator: HTTPBearer-based variant that returns the full
-  decoded JWT payload (used by the underwriting module).
 - bearer_scheme: the shared HTTPBearer security scheme.
 """
 
 from __future__ import annotations
 
 from fastapi import Depends, HTTPException, Request, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import HTTPBearer
 import asyncpg
 
 from auth.service import AuthService
@@ -147,28 +145,3 @@ async def require_admin(
             },
         )
     return current_user
-
-
-async def get_current_operator(
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-) -> dict:
-    """
-    HTTPBearer-based JWT dependency that returns the full decoded payload.
-    Used by the underwriting endpoints.
-    """
-    if credentials is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing authentication token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    token = credentials.credentials
-    # Handles the tuple return from verify_token based on auth/service.py
-    is_valid, error_type, error_detail = AuthService.verify_token(token)
-    if not is_valid:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    return AuthService.decode_token(token)
