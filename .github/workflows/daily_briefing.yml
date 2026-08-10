@@ -3,7 +3,7 @@ name: Daily Briefing Email
 on:
   schedule:
     # 12:00 UTC = 7:00 AM Central Daylight Time (CDT)
-    - cron: '30 19 * * *'
+    - cron: '47 19 * * *'
   workflow_dispatch: # Allows manual trigger from GitHub UI for testing
 
 jobs:
@@ -29,4 +29,4 @@ jobs:
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           RECIPIENT_EMAILS: ${{ secrets.RECIPIENT_EMAILS }}
-        run: python backend/scripts/daily_briefing.py
+        run: python scripts/daily_briefing.py
