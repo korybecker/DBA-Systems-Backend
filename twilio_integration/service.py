@@ -287,6 +287,21 @@ class CallService:
                     if row and not row["assigned_caller_id"]:
                         await db.execute("UPDATE agents SET assigned_caller_id = $1 WHERE id = $2", to_number, agent_id)
 
+        # Resolve tenant for inbound ring targets (never cross-org).
+        organization_id = None
+        if lead_id:
+            org_row = await db.fetchrow(
+                "SELECT organization_id FROM leads WHERE id = $1", lead_id
+            )
+            if org_row:
+                organization_id = org_row["organization_id"]
+        elif agent_id:
+            org_row = await db.fetchrow(
+                "SELECT organization_id FROM agents WHERE id = $1", agent_id
+            )
+            if org_row:
+                organization_id = org_row["organization_id"]
+
         # 2. Log initial call entry in call_logs
         if call_sid:
             log_id = str(uuid.uuid4())
@@ -306,14 +321,61 @@ class CallService:
         query_str = f"?{'&'.join(query_params)}" if query_params else ""
         recording_callback = f"/api/twilio/webhooks/recording{query_str}"
 
-        # 4. Ring active WebRTC browser sessions for 15s with call recording enabled
-        # P2-5: the callback URL carries request-derived IDs — XML-escape it.
+        # 4. Ring org-scoped WebRTC identities for 15s (multi-user, tenant-safe).
+        # Token identity is JWT sub (= username). Unknown callers use default only.
+        # P2-5: callback URL and client identities are request/DB-derived — XML-escape.
+        client_twiml = await self._inbound_client_dial_targets(organization_id)
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Dial timeout="15" record="record-from-answer" recordingStatusCallback="{_xml_attr(recording_callback)}" action="/api/twilio/webhooks/voice/fallback">
-        <Client>admin</Client>
+{client_twiml}
     </Dial>
 </Response>"""
+
+    async def _inbound_client_dial_targets(self, organization_id: str | None) -> str:
+        """
+        Build <Client> elements for active operators in the caller's organization.
+
+        Never rings every operator in the DB (cross-tenant leak). Unknown callers
+        (no org) dial only TWILIO_DEFAULT_CLIENT_IDENTITY or the legacy "admin"
+        seed identity so busy soft-reject disposition stays meaningful.
+        """
+        identities: list[str] = []
+        seen: set[str] = set()
+
+        def _add(name: str | None) -> None:
+            cleaned = (name or "").strip()
+            if not cleaned:
+                return
+            key = cleaned.lower()
+            if key in seen:
+                return
+            seen.add(key)
+            identities.append(cleaned)
+
+        if organization_id:
+            rows = await self.db.fetch(
+                """
+                SELECT username FROM operators
+                WHERE deleted_at IS NULL
+                  AND COALESCE(is_active, 1) = 1
+                  AND organization_id = $1
+                ORDER BY username
+                """,
+                organization_id,
+            )
+            for row in rows:
+                _add(row["username"])
+
+        if not identities:
+            default_identity = (
+                os.getenv("TWILIO_DEFAULT_CLIENT_IDENTITY") or "admin"
+            ).strip() or "admin"
+            _add(default_identity)
+
+        return "\n".join(
+            f'        <Client>{_xml_attr(identity)}</Client>' for identity in identities
+        )
 
     async def handle_voice_fallback(
         self,
@@ -323,15 +385,31 @@ class CallService:
         dial_status: str,
     ) -> str:
         """
-        Handle an unanswered/timed-out inbound call: move the caller to the
+        Handle an unanswered/busy/rejected inbound call: move the caller to the
         Callbacks list (creating a Prospect so zero calls are lost), record
-        the missed call, and return the voicemail TwiML.
+        missed or busy disposition, and return the voicemail TwiML.
+
+        DialCallStatus from Twilio after <Dial>: completed | busy | no-answer |
+        failed | canceled. When every Client rejects (Option A soft-reject or
+        single default identity busy), status is busy → disposition "busy";
+        mixed offline/timeout remains "missed".
         """
         db = self.db
         lead_id = None
         agent_id = None
 
-        if dial_status != "completed" and from_number:
+        # Normalize Twilio DialCallStatus → canonical disposition
+        status_norm = (dial_status or "").strip().lower()
+        # Answered leg already finished — do not play voicemail or rewrite lists
+        if status_norm == "completed":
+            return EMPTY_TWIML
+
+        if status_norm == "busy":
+            disposition = "busy"
+        else:
+            disposition = "missed"
+
+        if from_number:
             # Check Agent
             agent = await db.fetchrow("SELECT id FROM agents WHERE phone = $1 AND deleted_at IS NULL", from_number)
             if agent:
@@ -357,14 +435,28 @@ class CallService:
                         VALUES ($1, $2, $3, 'Prospect', 'prospect-callbacks-list', $4, NOW()::text, NOW()::text)
                     """, lead_id, f"Inbound Call ({from_number})", from_number, to_number)
 
-            # Log inbound missed call to call_logs with timestamp
+            # Prefer UPDATE of the row created on ring; INSERT if missing
             if call_sid:
-                log_id = str(uuid.uuid4())
-                await db.execute("""
-                    INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, disposition, created_at)
-                    VALUES ($1, $2, $3, $4, 'inbound', 'missed', NOW()::text)
-                    ON CONFLICT (call_sid) DO NOTHING
-                """, log_id, call_sid, lead_id, agent_id)
+                updated = await db.execute(
+                    """
+                    UPDATE call_logs
+                    SET disposition = $1,
+                        lead_id = COALESCE(lead_id, $2),
+                        agent_id = COALESCE(agent_id, $3)
+                    WHERE call_sid = $4
+                    """,
+                    disposition,
+                    lead_id,
+                    agent_id,
+                    call_sid,
+                )
+                if int(str(updated).split()[-1]) == 0:
+                    log_id = str(uuid.uuid4())
+                    await db.execute("""
+                        INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, disposition, created_at)
+                        VALUES ($1, $2, $3, $4, 'inbound', $5, NOW()::text)
+                        ON CONFLICT (call_sid) DO UPDATE SET disposition = EXCLUDED.disposition
+                    """, log_id, call_sid, lead_id, agent_id, disposition)
 
         # TwiML Voicemail Greeting with recording callback
         return VOICEMAIL_TWIML

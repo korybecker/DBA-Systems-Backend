@@ -138,8 +138,9 @@ async def voice_fallback_webhook(
     _verified: None = Depends(verify_twilio_signature),
 ):
     """
-    Triggered when an inbound call goes unanswered or times out.
-    Moves caller to Callbacks list, records voicemail, and creates a call_logs entry.
+    Triggered when an inbound <Dial> ends without completion (no-answer, busy,
+    failed, canceled). Moves caller to Callbacks, tags call_logs as missed/busy,
+    and returns voicemail TwiML. Frontend Option A soft-reject yields busy.
     PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()

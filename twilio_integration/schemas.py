@@ -16,7 +16,13 @@ class SMSBatchRequest(BaseModel):
 # Canonical disposition values — constrained at write time so analytics
 # (contact rate, conversation counts) can rely on them.
 VALID_DISPOSITIONS = frozenset([
-    "Answered", "No Answer", "No Answer (VM Drop)", "Dead", "Follow-up", "missed",
+    "Answered",
+    "No Answer",
+    "No Answer (VM Drop)",
+    "Dead",
+    "Follow-up",
+    "missed",
+    "busy",  # inbound rejected because operator was already on a call
 ])
 
 

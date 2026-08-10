@@ -102,13 +102,13 @@ class AnalyticsService:
                 COUNT(*) FILTER (
                     WHERE direction = 'outbound'
                       AND COALESCE(duration, 0) > 30
-                      AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed')
+                      AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
                 ) AS conversations,
                 COALESCE(AVG(duration) FILTER (
                     WHERE direction = 'outbound' AND COALESCE(duration, 0) > 30
                 ), 0) AS avg_conversation_seconds,
                 COUNT(*) FILTER (WHERE direction = 'inbound') AS inbound_calls,
-                COUNT(*) FILTER (WHERE disposition = 'missed') AS missed_inbound,
+                COUNT(*) FILTER (WHERE disposition IN ('missed', 'busy')) AS missed_inbound,
                 COUNT(*) FILTER (WHERE disposition = 'No Answer (VM Drop)') AS vm_drops
             FROM call_logs
             WHERE created_at >= $1 AND created_at < $2{calls_org}
@@ -482,7 +482,7 @@ class AnalyticsService:
                 COUNT(c.id) FILTER (
                     WHERE c.direction = 'outbound'
                       AND COALESCE(c.duration, 0) > 30
-                      AND COALESCE(c.disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed')
+                      AND COALESCE(c.disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
                 ) AS conversations
             FROM leads l
             LEFT JOIN call_logs c ON c.lead_id = l.id
@@ -535,7 +535,7 @@ class AnalyticsService:
                     COUNT(*) FILTER (
                         WHERE direction = 'outbound'
                           AND COALESCE(duration, 0) > 30
-                          AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed')
+                          AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
                     ) AS conversations,
                     COALESCE(AVG(duration) FILTER (
                         WHERE direction = 'outbound' AND COALESCE(duration, 0) > 30
