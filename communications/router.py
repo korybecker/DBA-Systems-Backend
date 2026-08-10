@@ -31,8 +31,12 @@ from communications.service import CommunicationService
 router = APIRouter(prefix="/api", tags=["communications"])
 
 
-async def _get_lead_or_404(service: CommunicationService, lead_id: str) -> dict:
-    lead = await service.get_lead(lead_id)
+async def _get_lead_or_404(
+    service: CommunicationService,
+    lead_id: str,
+    organization_id: str | None = None,
+) -> dict:
+    lead = await service.get_lead(lead_id, organization_id=organization_id)
 
     if lead is None:
         raise HTTPException(
@@ -74,7 +78,7 @@ async def get_communications(
     - sms: body is URL-encoded and truncated to 160 characters maximum
     """
     service = CommunicationService(get_db(request))
-    lead = await _get_lead_or_404(service, lead_id)
+    lead = await _get_lead_or_404(service, lead_id, current_user.get("organization_id"))
 
     links = service.build_communication_links(
         lead, username=current_user.get("username", "Agent")
@@ -108,7 +112,7 @@ async def schedule_drip(
     current_user: dict = Depends(get_current_user),
 ) -> DripScheduleResponse:
     service = CommunicationService(get_db(request))
-    await _get_lead_or_404(service, lead_id)
+    await _get_lead_or_404(service, lead_id, current_user.get("organization_id"))
 
     drip_ids = await service.schedule_drip(lead_id, schedule_request)
 
@@ -132,7 +136,9 @@ async def get_drip_timeline(
     current_user: dict = Depends(get_current_user),
 ) -> DripTimelineResponse:
     service = CommunicationService(get_db(request))
-    actions = await service.get_drip_timeline(lead_id)
+    actions = await service.get_drip_timeline(
+        lead_id, organization_id=current_user.get("organization_id")
+    )
 
     return DripTimelineResponse(
         lead_id=lead_id,

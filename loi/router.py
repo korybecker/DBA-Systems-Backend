@@ -96,9 +96,11 @@ async def generate_loi(
             },
         )
 
-    # Fetch the lead
+    # Fetch the lead (P1-5: scoped to the caller's organization)
     lead_service = LeadService(get_db(request))
-    lead = await lead_service.get_lead_by_id(lead_id)
+    lead = await lead_service.get_lead_by_id(
+        lead_id, organization_id=current_user.get("organization_id")
+    )
     if lead is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -114,7 +116,10 @@ async def generate_loi(
     service = LOIService(get_db(request), get_outputs_dir(request))
 
     try:
-        pdf_url = await service.generate_loi(lead_id, lead, offer_type, data)
+        pdf_url = await service.generate_loi(
+            lead_id, lead, offer_type, data,
+            organization_id=current_user.get("organization_id"),
+        )
         return LOIGenerateResponse(pdf_url=pdf_url)
 
     except LOIValidationError as e:

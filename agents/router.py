@@ -64,8 +64,11 @@ async def create_agent(
     service = AgentService(request.app.state.db)
 
     try:
-        agent_id = await service.create_agent(data.model_dump())
-        agent = await service.get_agent_by_id(agent_id)
+        agent_id = await service.create_agent(
+            data.model_dump(),
+            organization_id=current_user.get("organization_id"),
+        )
+        agent = await service.get_agent_by_id(agent_id, organization_id=current_user.get("organization_id"))
         return AgentResponse(**agent)
     except ValueError as e:
         raise HTTPException(
@@ -109,7 +112,8 @@ async def list_agents(
         list_id=list_id,
         search=search,
         page=page,
-        per_page=per_page
+        per_page=per_page,
+        organization_id=current_user.get("organization_id"),
     )
 
     pages = ceil(total / per_page) if per_page > 0 else 0
@@ -139,7 +143,10 @@ async def list_trashed_agents(
     List all soft-deleted agents with pagination.
     """
     service = AgentService(request.app.state.db)
-    agents, total = await service.get_trashed_agents(page=page, per_page=per_page)
+    agents, total = await service.get_trashed_agents(
+        page=page, per_page=per_page,
+        organization_id=current_user.get("organization_id"),
+    )
     pages = ceil(total / per_page) if total > 0 else 0
 
     return AgentListResponse(
@@ -157,7 +164,7 @@ async def bulk_restore_agents(
     current_user: dict = Depends(get_current_user)
 ):
     service = AgentService(request.app.state.db)
-    count = await service.bulk_restore(data.ids)
+    count = await service.bulk_restore(data.ids, organization_id=current_user.get("organization_id"))
     return {"restored_count": count}
 
 @router.post("/trash/bulk-permanent-delete", summary="Bulk permanent delete agents")
@@ -167,7 +174,7 @@ async def bulk_permanent_delete_agents(
     current_user: dict = Depends(get_current_user)
 ):
     service = AgentService(request.app.state.db)
-    count = await service.bulk_permanent_delete(data.ids)
+    count = await service.bulk_permanent_delete(data.ids, organization_id=current_user.get("organization_id"))
     return {"deleted_count": count}
 
 @router.post("/trash/empty", summary="Empty the trash for agents")
@@ -176,7 +183,7 @@ async def empty_agents_trash(
     current_user: dict = Depends(get_current_user)
 ):
     service = AgentService(request.app.state.db)
-    count = await service.empty_trash()
+    count = await service.empty_trash(organization_id=current_user.get("organization_id"))
     return {"deleted_count": count}
 
 @router.get(
@@ -198,7 +205,7 @@ async def get_agent(
     Per SYSTEM_DESIGN.md Section 3.6 GET /api/agents/{id}.
     """
     service = AgentService(request.app.state.db)
-    agent = await service.get_agent_by_id(agent_id)
+    agent = await service.get_agent_by_id(agent_id, organization_id=current_user.get("organization_id"))
 
     if agent is None:
         raise HTTPException(
@@ -240,7 +247,11 @@ async def update_agent(
     update_data = {k: v for k, v in data.model_dump().items() if v is not None}
 
     try:
-        agent = await service.update_agent(agent_id, update_data, operator_id=current_user.get("sub"))
+        agent = await service.update_agent(
+            agent_id, update_data,
+            operator_id=current_user.get("sub"),
+            organization_id=current_user.get("organization_id"),
+        )
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -285,7 +296,7 @@ async def restore_agent(
     Restore a soft-deleted agent from trash.
     """
     service = AgentService(request.app.state.db)
-    agent = await service.restore_agent(agent_id)
+    agent = await service.restore_agent(agent_id, organization_id=current_user.get("organization_id"))
 
     if agent is None:
         raise HTTPException(
@@ -319,7 +330,7 @@ async def permanent_delete_agent(
     Permanently delete a soft-deleted agent from trash.
     """
     service = AgentService(request.app.state.db)
-    deleted = await service.permanent_delete_agent(agent_id)
+    deleted = await service.permanent_delete_agent(agent_id, organization_id=current_user.get("organization_id"))
 
     if not deleted:
         raise HTTPException(
@@ -357,7 +368,7 @@ async def delete_agent(
     """
     service = AgentService(request.app.state.db)
 
-    deleted = await service.delete_agent(agent_id)
+    deleted = await service.delete_agent(agent_id, organization_id=current_user.get("organization_id"))
 
     if not deleted:
         raise HTTPException(

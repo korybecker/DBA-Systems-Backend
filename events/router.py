@@ -63,7 +63,11 @@ async def create_event(
     - Response 401 for missing or invalid JWT
     """
     service = EventService(get_db(request))
-    event = await service.create_event(data, operator_id=current_user.get("sub"))
+    event = await service.create_event(
+        data,
+        operator_id=current_user.get("sub"),
+        organization_id=current_user.get("organization_id"),
+    )
 
     return EventResponse(**event)
 
@@ -83,7 +87,10 @@ async def list_events(
     Fetch a list of events, optionally filtered by agent_id, lead_id, or date (YYYY-MM-DD).
     """
     service = EventService(get_db(request))
-    events = await service.get_events(agent_id=agent_id, lead_id=lead_id, date=date)
+    events = await service.get_events(
+        agent_id=agent_id, lead_id=lead_id, date=date,
+        organization_id=current_user.get("organization_id"),
+    )
 
     return {"items": [EventResponse(**e).model_dump() for e in events]}
 
@@ -100,7 +107,9 @@ async def update_event(
 ):
     """PATCH /api/events/{id} - Update event notes or time."""
     service = EventService(get_db(request))
-    event = await service.update_event(event_id, data)
+    event = await service.update_event(
+        event_id, data, organization_id=current_user.get("organization_id")
+    )
 
     if not event:
         raise HTTPException(status_code=404, detail="Event not found")
@@ -123,7 +132,9 @@ async def delete_event(
     Soft-deletes an event by setting deleted_at.
     """
     service = EventService(get_db(request))
-    deleted = await service.soft_delete_event(event_id)
+    deleted = await service.soft_delete_event(
+        event_id, organization_id=current_user.get("organization_id")
+    )
 
     if not deleted:
         raise HTTPException(
@@ -155,7 +166,9 @@ async def restore_event(
     Restore a soft-deleted event from trash.
     """
     service = EventService(get_db(request))
-    event = await service.restore_event(event_id)
+    event = await service.restore_event(
+        event_id, organization_id=current_user.get("organization_id")
+    )
 
     if event is None:
         raise HTTPException(
@@ -187,7 +200,9 @@ async def permanent_delete_event(
     Permanently delete a soft-deleted event from trash.
     """
     service = EventService(get_db(request))
-    deleted = await service.permanent_delete_event(event_id)
+    deleted = await service.permanent_delete_event(
+        event_id, organization_id=current_user.get("organization_id")
+    )
 
     if not deleted:
         raise HTTPException(
@@ -218,7 +233,10 @@ async def list_trashed_events(
     List all soft-deleted events (paginated).
     """
     service = EventService(get_db(request))
-    events, total = await service.get_trashed_events(page=page, per_page=per_page)
+    events, total = await service.get_trashed_events(
+        page=page, per_page=per_page,
+        organization_id=current_user.get("organization_id"),
+    )
     pages = math.ceil(total / per_page) if total > 0 else 0
 
     return {
@@ -236,7 +254,7 @@ async def bulk_restore_events(
     current_user: dict = Depends(get_current_user)
 ):
     service = EventService(get_db(request))
-    count = await service.bulk_restore(data.ids)
+    count = await service.bulk_restore(data.ids, organization_id=current_user.get("organization_id"))
     return {"restored_count": count}
 
 @router.post("/events/trash/bulk-permanent-delete", summary="Bulk permanent delete events")
@@ -246,7 +264,9 @@ async def bulk_permanent_delete_events(
     current_user: dict = Depends(get_current_user)
 ):
     service = EventService(get_db(request))
-    count = await service.bulk_permanent_delete(data.ids)
+    count = await service.bulk_permanent_delete(
+        data.ids, organization_id=current_user.get("organization_id")
+    )
     return {"deleted_count": count}
 
 @router.post("/events/trash/empty", summary="Empty the trash for events")
@@ -255,5 +275,5 @@ async def empty_events_trash(
     current_user: dict = Depends(get_current_user)
 ):
     service = EventService(get_db(request))
-    count = await service.empty_trash()
+    count = await service.empty_trash(organization_id=current_user.get("organization_id"))
     return {"deleted_count": count}

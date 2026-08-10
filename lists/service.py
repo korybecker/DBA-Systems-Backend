@@ -63,7 +63,7 @@ class ListClaimService:
         row = await conn.fetchrow(
             """
             SELECT cl.id, cl.name, cl.list_type,
-                   cl.claimed_by_user_id, cl.claimed_at,
+                   cl.claimed_by_user_id, cl.claimed_at, cl.organization_id,
                    TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')) AS claimed_by_name,
                    op.username AS claimed_by_username
             FROM campaign_lists cl
@@ -73,6 +73,18 @@ class ListClaimService:
             list_id,
         )
         return dict(row) if row else None
+
+    @staticmethod
+    def _check_tenant_scope(lst: dict, user: dict) -> None:
+        """
+        P1-5: a list owned by another organization is invisible (reported as
+        not-found so its existence never leaks). Lists with no owner
+        organization are seeded system lists — shared across all orgs.
+        """
+        list_org = lst.get("organization_id")
+        user_org = user.get("organization_id")
+        if list_org and user_org and list_org != user_org:
+            raise ListNotFoundError(lst.get("id"))
 
     @staticmethod
     def _display_name(user: dict) -> str:
@@ -94,6 +106,7 @@ class ListClaimService:
                 lst = await self._get_list(conn, list_id)
                 if not lst:
                     raise ListNotFoundError(list_id)
+                self._check_tenant_scope(lst, user)
 
                 # Scope gate for cold callers (admins dial everything).
                 if not is_admin:
@@ -152,6 +165,7 @@ class ListClaimService:
                 lst = await self._get_list(conn, list_id)
                 if not lst:
                     raise ListNotFoundError(list_id)
+                self._check_tenant_scope(lst, user)
 
                 if lst["claimed_by_user_id"] and lst["claimed_by_user_id"] != user["operator_id"] and not is_admin:
                     raise NotClaimOwnerError(list_id)

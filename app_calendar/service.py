@@ -18,7 +18,7 @@ class CalendarService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
 
-    async def get_month(self, year: int, month: int) -> dict:
+    async def get_month(self, year: int, month: int, organization_id: str | None = None) -> dict:
         """
         Fetch all events in the given calendar month, grouped by date.
 
@@ -32,8 +32,12 @@ class CalendarService:
         next_year = year + (month // 12)
         end_date = f"{next_year:04d}-{next_month:02d}-01"
 
+        # P1-5: tenant scope
+        org_clause = " AND e.organization_id = $3" if organization_id else ""
+        params = [start_date, end_date, organization_id] if organization_id else [start_date, end_date]
+
         rows = await self.db.fetch(
-            """
+            f"""
             SELECT
                 e.id, e.event_time, e.status, e.lead_id, e.agent_id,
                 l.address, l.kanban_stage, l.owner_name, l.owner_phone,
@@ -47,10 +51,10 @@ class CalendarService:
               AND e.event_time < $2
               AND e.status != 'Canceled'
               AND e.deleted_at IS NULL
-              AND (e.lead_id IS NULL OR l.deleted_at IS NULL)
+              AND (e.lead_id IS NULL OR l.deleted_at IS NULL){org_clause}
             ORDER BY e.event_time ASC
             """,
-            start_date, end_date
+            *params
         )
 
         days: dict[str, list[dict]] = {}

@@ -24,7 +24,15 @@ class LOIGenerator:
     def __init__(self, template_dir: str | Path | None = None):
         base_path = Path(__file__).resolve().parent.parent
         self.template_dir = Path(template_dir) if template_dir else base_path / "templates" / "contracts"
-        self.env = Environment(loader=FileSystemLoader(str(self.template_dir)))
+        # autoescape=True (P1-4): lead/agent-controlled fields (owner_name,
+        # address, ...) flow into these templates from the public ingest
+        # webhook, so every {{ var }} must be HTML-escaped. The Documenso
+        # placeholder tokens are unaffected — templates wrap them in
+        # {% raw %} blocks, which emit literal text regardless of autoescape.
+        self.env = Environment(
+            loader=FileSystemLoader(str(self.template_dir)),
+            autoescape=True,
+        )
         self.env.filters["currency"] = self._format_currency
 
     @staticmethod

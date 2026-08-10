@@ -52,33 +52,49 @@ class AnalyticsService:
     # Period/days-based entry points used by the router
     # ==========================================================================
 
-    async def get_activity_by_period(self, period: Period) -> dict:
+    async def get_activity_by_period(self, period: Period, organization_id: Optional[str] = None) -> dict:
         """Activity metrics plus the resolved period bounds."""
         start, end = period_bounds(period)
-        data = await self.get_activity(start, end)
+        data = await self.get_activity(start, end, organization_id=organization_id)
         return {"period_start": start, "period_end": end, **data}
 
-    async def get_funnel_last_days(self, days: int) -> dict:
+    async def get_funnel_last_days(self, days: int, organization_id: Optional[str] = None) -> dict:
         """Pipeline funnel over the last `days` days."""
-        return await self.get_funnel(since(days))
+        return await self.get_funnel(since(days), organization_id=organization_id)
 
-    async def get_sources_last_days(self, days: int) -> list[dict]:
+    async def get_sources_last_days(self, days: int, organization_id: Optional[str] = None) -> list[dict]:
         """Source ROI over the last `days` days."""
-        return await self.get_sources(since(days))
+        return await self.get_sources(since(days), organization_id=organization_id)
 
-    async def get_operators_by_period(self, period: Period) -> dict:
+    async def get_operators_by_period(self, period: Period, organization_id: Optional[str] = None) -> dict:
         """Per-operator leaderboard plus the resolved period bounds."""
         start, end = period_bounds(period)
-        operators = await self.get_operators(start, end)
+        operators = await self.get_operators(start, end, organization_id=organization_id)
         return {"period_start": start, "period_end": end, "operators": operators}
 
     # ==========================================================================
     # Activity
     # ==========================================================================
 
-    async def get_activity(self, start: str, end: str) -> dict:
+    async def get_activity(self, start: str, end: str, organization_id: Optional[str] = None) -> dict:
+        # P1-5: tenant scope. call_logs/message_logs rows are attributed via
+        # their operator/lead/agent links; rows with NO attribution at all
+        # (e.g. inbound calls from unknown numbers) carry no tenant signal and
+        # remain visible to every org.
+        calls_org = ""
+        calls_params: list = [start, end]
+        if organization_id:
+            calls_org = """
+              AND (
+                    operator_id IN (SELECT id FROM operators WHERE organization_id = $3)
+                 OR lead_id IN (SELECT id FROM leads WHERE organization_id = $3)
+                 OR agent_id IN (SELECT id FROM agents WHERE organization_id = $3)
+                 OR (operator_id IS NULL AND lead_id IS NULL AND agent_id IS NULL)
+              )"""
+            calls_params.append(organization_id)
+
         calls = await self.db.fetchrow(
-            """
+            f"""
             SELECT
                 COUNT(*) FILTER (WHERE direction = 'outbound' AND agent_id IS NULL) AS prospect_dials,
                 COUNT(*) FILTER (WHERE direction = 'outbound' AND agent_id IS NOT NULL) AS agent_dials,
@@ -95,58 +111,90 @@ class AnalyticsService:
                 COUNT(*) FILTER (WHERE disposition = 'missed') AS missed_inbound,
                 COUNT(*) FILTER (WHERE disposition = 'No Answer (VM Drop)') AS vm_drops
             FROM call_logs
-            WHERE created_at >= $1 AND created_at < $2
+            WHERE created_at >= $1 AND created_at < $2{calls_org}
             """,
-            start, end,
+            *calls_params,
         )
 
+        offers_org = ""
+        offers_params: list = [start, end]
+        if organization_id:
+            offers_org = " AND organization_id = $3"
+            offers_params.append(organization_id)
+
         offers = await self.db.fetchrow(
-            """
+            f"""
             SELECT
                 COUNT(*) FILTER (WHERE draft_sent_at >= $1 AND draft_sent_at < $2) AS drafts_sent,
                 COUNT(*) FILTER (WHERE offer_sent_at >= $1 AND offer_sent_at < $2) AS offers_sent,
                 COUNT(*) FILTER (WHERE offer_submitted_at >= $1 AND offer_submitted_at < $2) AS offers_submitted,
                 COUNT(*) FILTER (WHERE contract_signed_at >= $1 AND contract_signed_at < $2) AS contracts_signed
             FROM leads
-            WHERE deleted_at IS NULL
+            WHERE deleted_at IS NULL{offers_org}
             """,
-            start, end,
+            *offers_params,
         )
 
+        sched_org = ""
+        sched_params: list = [start, end, end]
+        if organization_id:
+            sched_org = " AND organization_id = $4"
+            sched_params.append(organization_id)
+
         scheduling = await self.db.fetchrow(
-            """
+            f"""
             SELECT
                 COUNT(*) FILTER (WHERE created_at >= $1 AND created_at < $2) AS followups_scheduled,
                 COUNT(*) FILTER (WHERE status = 'Completed' AND updated_at >= $1 AND updated_at < $2) AS followups_completed,
                 COUNT(*) FILTER (WHERE status = 'Canceled' AND updated_at >= $1 AND updated_at < $2) AS followups_canceled,
                 COUNT(*) FILTER (WHERE status = 'Pending' AND event_time < $3) AS followups_overdue
             FROM events
-            WHERE deleted_at IS NULL
+            WHERE deleted_at IS NULL{sched_org}
             """,
-            start, end, end,
+            *sched_params,
         )
 
+        agents_org = ""
+        sourcing_params: list = [start, end]
+        if organization_id:
+            agents_org = " AND organization_id = $3"
+            sourcing_params.append(organization_id)
+
         sourcing_agents = await self.db.fetchval(
-            "SELECT COUNT(*) FROM agents WHERE created_at >= $1 AND created_at < $2",
-            start, end,
+            f"SELECT COUNT(*) FROM agents WHERE created_at >= $1 AND created_at < $2{agents_org}",
+            *sourcing_params,
         )
+
+        prospects_org = ""
+        prospects_params: list = [start, end]
+        if organization_id:
+            prospects_org = " AND organization_id = $3"
+            prospects_params.append(organization_id)
+
         sourcing_prospects = await self.db.fetchval(
-            """
+            f"""
             SELECT COUNT(*) FROM leads
             WHERE kanban_stage = 'Prospect' AND deleted_at IS NULL
-              AND created_at >= $1 AND created_at < $2
+              AND created_at >= $1 AND created_at < $2{prospects_org}
             """,
-            start, end,
+            *prospects_params,
         )
+
+        sms_org = ""
+        sms_params: list = [start, end]
+        if organization_id:
+            sms_org = " AND (lead_id IN (SELECT id FROM leads WHERE organization_id = $3) OR lead_id IS NULL)"
+            sms_params.append(organization_id)
+
         sms = await self.db.fetchrow(
-            """
+            f"""
             SELECT
                 COUNT(*) FILTER (WHERE status = 'sent') AS sms_sent,
                 COUNT(*) FILTER (WHERE status = 'failed') AS sms_failed
             FROM message_logs
-            WHERE created_at >= $1 AND created_at < $2
+            WHERE created_at >= $1 AND created_at < $2{sms_org}
             """,
-            start, end,
+            *sms_params,
         )
 
         total_dials = calls["total_dials"] or 0
@@ -188,23 +236,39 @@ class AnalyticsService:
     # Funnel
     # ==========================================================================
 
-    async def get_funnel(self, since: str) -> dict:
+    async def get_funnel(self, since: str, organization_id: Optional[str] = None) -> dict:
+        # P1-5: history tables carry no org column, so they are scoped through
+        # their parent lead/agent row.
+        stage_org = ""
+        stage_params: list = [since]
+        if organization_id:
+            stage_org = " AND lead_id IN (SELECT id FROM leads WHERE organization_id = $2)"
+            stage_params.append(organization_id)
+
         stage_rows = await self.db.fetch(
-            """
+            f"""
             SELECT to_stage, COUNT(*) AS entries, COUNT(DISTINCT lead_id) AS unique_leads
             FROM lead_stage_history
-            WHERE changed_at >= $1
+            WHERE changed_at >= $1{stage_org}
             GROUP BY to_stage
             """,
-            since,
+            *stage_params,
         )
+
+        current_org = ""
+        current_params: list = []
+        if organization_id:
+            current_org = " AND organization_id = $1"
+            current_params.append(organization_id)
+
         current_rows = await self.db.fetch(
-            """
+            f"""
             SELECT kanban_stage, COUNT(*) AS current_count
             FROM leads
-            WHERE deleted_at IS NULL
+            WHERE deleted_at IS NULL{current_org}
             GROUP BY kanban_stage
             """,
+            *current_params,
         )
 
         history_by_stage = {r["to_stage"]: r for r in stage_rows}
@@ -234,15 +298,21 @@ class AnalyticsService:
             ("Offer Submitted", "Under Contract"),
         ]
         for from_stage, to_stage in funnel_pairs:
+            conv_org = ""
+            conv_params: list = [from_stage, to_stage, since]
+            if organization_id:
+                conv_org = " AND lead_id IN (SELECT id FROM leads WHERE organization_id = $4)"
+                conv_params.append(organization_id)
+
             row = await self.db.fetchrow(
-                """
+                f"""
                 SELECT
                     COUNT(DISTINCT CASE WHEN to_stage = $2 THEN lead_id END) AS converted,
                     COUNT(DISTINCT CASE WHEN to_stage = $1 THEN lead_id END) AS base
                 FROM lead_stage_history
-                WHERE changed_at >= $3 AND to_stage IN ($1, $2)
+                WHERE changed_at >= $3 AND to_stage IN ($1, $2){conv_org}
                 """,
-                from_stage, to_stage, since,
+                *conv_params,
             )
             base = row["base"] or 0
             converted = row["converted"] or 0
@@ -254,21 +324,35 @@ class AnalyticsService:
             })
 
         # Agent pipeline funnel
+        agent_current_org = ""
+        agent_current_params: list = []
+        if organization_id:
+            agent_current_org = " AND organization_id = $1"
+            agent_current_params.append(organization_id)
+
         agent_current = await self.db.fetch(
-            """
+            f"""
             SELECT connection_status, COUNT(*) AS current_count
-            FROM agents WHERE deleted_at IS NULL
+            FROM agents WHERE deleted_at IS NULL{agent_current_org}
             GROUP BY connection_status
             """,
+            *agent_current_params,
         )
+
+        agent_trans_org = ""
+        agent_trans_params: list = [since]
+        if organization_id:
+            agent_trans_org = " AND agent_id IN (SELECT id FROM agents WHERE organization_id = $2)"
+            agent_trans_params.append(organization_id)
+
         agent_transitions = await self.db.fetch(
-            """
+            f"""
             SELECT to_status, COUNT(*) AS transitions_in
             FROM agent_status_history
-            WHERE changed_at >= $1
+            WHERE changed_at >= $1{agent_trans_org}
             GROUP BY to_status
             """,
-            since,
+            *agent_trans_params,
         )
         agent_current_map = {r["connection_status"]: r["current_count"] for r in agent_current}
         agent_trans_map = {r["to_status"]: r["transitions_in"] for r in agent_transitions}
@@ -281,22 +365,35 @@ class AnalyticsService:
             for status in ("Cold", "Nurture", "Active Deals")
         ]
 
+        pocket_org = ""
+        pocket_params: list = []
+        if organization_id:
+            pocket_org = " AND a.organization_id = $1"
+            pocket_params.append(organization_id)
+
         pocket = await self.db.fetchrow(
-            """
+            f"""
             SELECT
                 COUNT(*) FILTER (WHERE l.kanban_stage = 'Agent Listing') AS pocket_listings,
                 COUNT(DISTINCT a.id) FILTER (WHERE a.connection_status = 'Active Deals') AS active_agents
             FROM agents a
             LEFT JOIN leads l ON l.agent_id = a.id AND l.deleted_at IS NULL
-            WHERE a.deleted_at IS NULL
+            WHERE a.deleted_at IS NULL{pocket_org}
             """,
+            *pocket_params,
         )
         active_agents = pocket["active_agents"] or 0
         pocket_per_agent = (pocket["pocket_listings"] / active_agents) if active_agents else 0.0
 
         # Speed metrics (timestamps stored as ISO TEXT — cast for math)
+        speed_org = ""
+        speed_params: list = [since]
+        if organization_id:
+            speed_org = " AND l.organization_id = $2"
+            speed_params.append(organization_id)
+
         speed_first_call = await self.db.fetchval(
-            """
+            f"""
             SELECT COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY hours), NULL)
             FROM (
                 SELECT EXTRACT(EPOCH FROM (
@@ -304,14 +401,21 @@ class AnalyticsService:
                 )) / 3600.0 AS hours
                 FROM leads l
                 JOIN call_logs c ON c.lead_id = l.id
-                WHERE l.deleted_at IS NULL AND l.created_at >= $1
+                WHERE l.deleted_at IS NULL AND l.created_at >= $1{speed_org}
                 GROUP BY l.id
             ) t
             """,
-            since,
+            *speed_params,
         )
+
+        speed2_org = ""
+        speed2_params: list = [since]
+        if organization_id:
+            speed2_org = " AND organization_id = $2"
+            speed2_params.append(organization_id)
+
         speed_to_offer = await self.db.fetchval(
-            """
+            f"""
             SELECT COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY days), NULL)
             FROM (
                 SELECT EXTRACT(EPOCH FROM (
@@ -319,13 +423,13 @@ class AnalyticsService:
                 )) / 86400.0 AS days
                 FROM leads
                 WHERE deleted_at IS NULL AND offer_submitted_at IS NOT NULL
-                  AND created_at >= $1
+                  AND created_at >= $1{speed2_org}
             ) t
             """,
-            since,
+            *speed2_params,
         )
         speed_offer_to_contract = await self.db.fetchval(
-            """
+            f"""
             SELECT COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY days), NULL)
             FROM (
                 SELECT EXTRACT(EPOCH FROM (
@@ -335,10 +439,10 @@ class AnalyticsService:
                 WHERE deleted_at IS NULL
                   AND offer_submitted_at IS NOT NULL
                   AND contract_signed_at IS NOT NULL
-                  AND contract_signed_at >= $1
+                  AND contract_signed_at >= $1{speed2_org}
             ) t
             """,
-            since,
+            *speed2_params,
         )
 
         return {
@@ -357,9 +461,15 @@ class AnalyticsService:
     # Sources
     # ==========================================================================
 
-    async def get_sources(self, since: str) -> list[dict]:
+    async def get_sources(self, since: str, organization_id: Optional[str] = None) -> list[dict]:
+        src_org = ""
+        src_params: list = [since]
+        if organization_id:
+            src_org = " AND l.organization_id = $2"
+            src_params.append(organization_id)
+
         rows = await self.db.fetch(
-            """
+            f"""
             SELECT
                 COALESCE(l.lead_source, 'Unknown') AS lead_source,
                 COUNT(DISTINCT l.id) AS leads,
@@ -376,11 +486,11 @@ class AnalyticsService:
                 ) AS conversations
             FROM leads l
             LEFT JOIN call_logs c ON c.lead_id = l.id
-            WHERE l.deleted_at IS NULL AND l.created_at >= $1
+            WHERE l.deleted_at IS NULL AND l.created_at >= $1{src_org}
             GROUP BY COALESCE(l.lead_source, 'Unknown')
             ORDER BY leads DESC
             """,
-            since,
+            *src_params,
         )
 
         sources = []
@@ -408,9 +518,16 @@ class AnalyticsService:
     # Operators
     # ==========================================================================
 
-    async def get_operators(self, start: str, end: str) -> list[dict]:
+    async def get_operators(self, start: str, end: str, organization_id: Optional[str] = None) -> list[dict]:
+        # P1-5: only the organization's own operators appear on the leaderboard.
+        ops_org = ""
+        ops_params: list = [start, end]
+        if organization_id:
+            ops_org = " AND operator_id IN (SELECT id FROM operators WHERE organization_id = $3)"
+            ops_params.append(organization_id)
+
         rows = await self.db.fetch(
-            """
+            f"""
             WITH call_stats AS (
                 SELECT
                     operator_id,
@@ -424,14 +541,14 @@ class AnalyticsService:
                         WHERE direction = 'outbound' AND COALESCE(duration, 0) > 30
                     ), 0) AS avg_conversation_seconds
                 FROM call_logs
-                WHERE operator_id IS NOT NULL AND created_at >= $1 AND created_at < $2
+                WHERE operator_id IS NOT NULL AND created_at >= $1 AND created_at < $2{ops_org}
                 GROUP BY operator_id
             ),
             followup_stats AS (
                 SELECT operator_id, COUNT(*) AS followups_scheduled
                 FROM events
                 WHERE operator_id IS NOT NULL AND deleted_at IS NULL
-                  AND created_at >= $1 AND created_at < $2
+                  AND created_at >= $1 AND created_at < $2{ops_org}
                 GROUP BY operator_id
             ),
             offer_stats AS (
@@ -439,7 +556,7 @@ class AnalyticsService:
                     COUNT(*) FILTER (WHERE to_stage = 'Offer Submitted') AS offers_submitted,
                     COUNT(*) FILTER (WHERE to_stage = 'Under Contract') AS contracts_signed
                 FROM lead_stage_history
-                WHERE operator_id IS NOT NULL AND changed_at >= $1 AND changed_at < $2
+                WHERE operator_id IS NOT NULL AND changed_at >= $1 AND changed_at < $2{ops_org}
                 GROUP BY operator_id
             )
             SELECT
@@ -455,7 +572,7 @@ class AnalyticsService:
             FULL OUTER JOIN offer_stats o ON o.operator_id = COALESCE(c.operator_id, f.operator_id)
             ORDER BY dials DESC
             """,
-            start, end,
+            *ops_params,
         )
 
         operators = []

@@ -7,13 +7,52 @@ only. All lead/party resolution, rendering, dispatch, and webhook
 processing live in documenso/service.py (OfferService).
 """
 
+import hmac
+import logging
+import os
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from core.deps import get_db, get_current_user
+from core.errors import problem as create_problem_detail
 from .schemas import DraftOfferRequest, SendOfferRequest
 from .service import OfferService, OfferError
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/documenso", tags=["documenso"])
+
+
+def _verify_webhook_secret(request: Request) -> None:
+    """
+    P1-2: Documenso authenticates webhooks by sending the webhook's shared
+    secret in the X-Documenso-Secret header. When DOCUMENSO_WEBHOOK_SECRET is
+    configured, requests without a matching header are rejected (403).
+
+    When the env var is not configured (local/mock mode), the check is skipped
+    with a warning — mirroring the existing DOCUMENSO_API_KEY=mock_key
+    development fallback. Production MUST configure the secret.
+    """
+    expected = os.getenv("DOCUMENSO_WEBHOOK_SECRET")
+    if not expected:
+        logger.warning(
+            "DOCUMENSO_WEBHOOK_SECRET not set — accepting webhook without "
+            "signature verification (mock/dev mode)."
+        )
+        return
+
+    provided = request.headers.get("x-documenso-secret", "")
+    if not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=403,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail="Invalid Documenso webhook secret.",
+                instance=request.url.path,
+            ),
+        )
 
 
 @router.post("/draft-offer")
@@ -31,7 +70,9 @@ async def draft_offer(
     """
     service = OfferService(get_db(request))
     try:
-        return await service.send_draft_offer(req)
+        return await service.send_draft_offer(
+            req, organization_id=current_user.get("organization_id")
+        )
     except OfferError as e:
         raise HTTPException(status_code=e.status_code, detail=e.detail)
 
@@ -52,7 +93,9 @@ async def send_offer(
     """
     service = OfferService(get_db(request))
     try:
-        return await service.send_offer(req)
+        return await service.send_offer(
+            req, organization_id=current_user.get("organization_id")
+        )
     except OfferError as e:
         raise HTTPException(status_code=e.status_code, detail=e.detail)
 
@@ -62,7 +105,11 @@ async def documenso_webhook(request: Request):
     """
     Receives webhook events from Documenso (such as document completion)
     and updates the lead's kanban stage to 'Under Contract'.
+    PUBLIC (Documenso-originated): X-Documenso-Secret verified when
+    DOCUMENSO_WEBHOOK_SECRET is configured (P1-2).
     """
+    _verify_webhook_secret(request)
+
     try:
         body = await request.json()
     except Exception:

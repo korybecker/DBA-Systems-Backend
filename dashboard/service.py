@@ -36,7 +36,7 @@ class DashboardService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
 
-    async def get_daily_offers(self) -> dict:
+    async def get_daily_offers(self, organization_id: str | None = None) -> dict:
         """
         Today's offer count against the daily target.
 
@@ -50,13 +50,17 @@ class DashboardService:
         day_start_str = day_start.strftime(_TS_FMT)
         day_end_str = day_end.strftime(_TS_FMT)
 
+        # P1-5: tenant scope
+        org_clause = " AND organization_id = $3" if organization_id else ""
+        params = [day_start_str, day_end_str, organization_id] if organization_id else [day_start_str, day_end_str]
+
         row = await self.db.fetchrow(
-            """
+            f"""
             SELECT COUNT(*) as count
             FROM leads
-            WHERE offer_submitted_at >= $1 AND offer_submitted_at < $2
+            WHERE offer_submitted_at >= $1 AND offer_submitted_at < $2{org_clause}
             """,
-            day_start_str, day_end_str
+            *params
         )
         count = row["count"] if row else 0
 
@@ -70,7 +74,7 @@ class DashboardService:
             "progress_percent": progress_percent,
         }
 
-    async def get_metrics(self) -> dict:
+    async def get_metrics(self, organization_id: str | None = None) -> dict:
         """
         Aggregated daily/monthly/yearly offer and contract counts.
 
@@ -99,8 +103,21 @@ class DashboardService:
         year_start_str = year_start.strftime(_TS_FMT)
         year_end_str = year_end.strftime(_TS_FMT)
 
+        # P1-5: tenant scope (org rides as $13 after the twelve window bounds)
+        org_clause = " AND organization_id = $13" if organization_id else ""
+        params: list = [
+            day_start_str, day_end_str,
+            month_start_str, month_end_str,
+            year_start_str, year_end_str,
+            day_start_str, day_end_str,
+            month_start_str, month_end_str,
+            year_start_str, year_end_str,
+        ]
+        if organization_id:
+            params.append(organization_id)
+
         row = await self.db.fetchrow(
-            """
+            f"""
             SELECT
                 COALESCE(SUM(CASE WHEN offer_submitted_at >= $1 AND offer_submitted_at < $2 THEN 1 ELSE 0 END), 0) AS offers_daily,
                 COALESCE(SUM(CASE WHEN offer_submitted_at >= $3 AND offer_submitted_at < $4 THEN 1 ELSE 0 END), 0) AS offers_monthly,
@@ -109,14 +126,9 @@ class DashboardService:
                 COALESCE(SUM(CASE WHEN contract_signed_at >= $9 AND contract_signed_at < $10 THEN 1 ELSE 0 END), 0) AS contracts_monthly,
                 COALESCE(SUM(CASE WHEN contract_signed_at >= $11 AND contract_signed_at < $12 THEN 1 ELSE 0 END), 0) AS contracts_yearly
             FROM leads
-            WHERE deleted_at IS NULL
+            WHERE deleted_at IS NULL{org_clause}
             """,
-            day_start_str, day_end_str,
-            month_start_str, month_end_str,
-            year_start_str, year_end_str,
-            day_start_str, day_end_str,
-            month_start_str, month_end_str,
-            year_start_str, year_end_str,
+            *params
         )
 
         offers_daily = row["offers_daily"] if row else 0

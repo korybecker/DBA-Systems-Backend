@@ -264,6 +264,7 @@ class OfferService:
         prospect_or_lead_id: str,
         dialer_source: Optional[str],
         seller_email: Optional[str],
+        organization_id: Optional[str] = None,
     ) -> Tuple[str, dict, str]:
         """
         Shared lead-resolution block for both offer paths (P2: fork at the edge,
@@ -273,6 +274,9 @@ class OfferService:
           (reusing an existing lead match or creating an 'Offer Generated' lead).
         - prospects dialer: the id must be an existing lead.
         - `seller_email` is upserted onto the lead when provided.
+
+        P1-5: when `organization_id` is supplied, leads/agents outside that
+        organization resolve as not-found.
 
         Returns (lead_id, lead_data, contract_type). When an agent record is
         involved, its name/email are stashed on lead_data as agent_name /
@@ -285,10 +289,14 @@ class OfferService:
         now_iso = datetime.now(timezone.utc).isoformat()
         agent = None
 
+        # P1-5 tenant-scope fragments (parameterized; empty when unscoped)
+        lead_scope = " AND organization_id = $2" if organization_id else ""
+        lead_params = [entity_id, organization_id] if organization_id else [entity_id]
+
         # 1. AGENTS DIALER FLOW
         if dialer_source == "agents":
             # Check if entity_id is already a lead (passed via selectedPropertyId from the UI)
-            lead = await db.fetchrow("SELECT * FROM leads WHERE id = $1", entity_id)
+            lead = await db.fetchrow(f"SELECT * FROM leads WHERE id = $1{lead_scope}", *lead_params)
             if lead:
                 lead_id = str(lead['id'])
                 lead_data = dict(lead)
@@ -298,24 +306,32 @@ class OfferService:
                     lead_data['owner_email'] = seller_email
             else:
                 # Fallback if entity_id was an agent ID directly
-                agent = await db.fetchrow("SELECT * FROM agents WHERE id = $1", entity_id)
+                agent_scope = " AND organization_id = $2" if organization_id else ""
+                agent_params = [entity_id, organization_id] if organization_id else [entity_id]
+                agent = await db.fetchrow(f"SELECT * FROM agents WHERE id = $1{agent_scope}", *agent_params)
                 if not agent:
                     raise OfferError(status_code=404, detail="Agent or lead record not found")
 
-                existing_lead = await db.fetchrow(
-                    "SELECT * FROM leads WHERE owner_email = $1 OR owner_name = $2",
-                    seller_email, agent['full_name']
-                )
+                if organization_id:
+                    existing_lead = await db.fetchrow(
+                        "SELECT * FROM leads WHERE (owner_email = $1 OR owner_name = $2) AND organization_id = $3",
+                        seller_email, agent['full_name'], organization_id
+                    )
+                else:
+                    existing_lead = await db.fetchrow(
+                        "SELECT * FROM leads WHERE owner_email = $1 OR owner_name = $2",
+                        seller_email, agent['full_name']
+                    )
                 if existing_lead:
                     lead_id = str(existing_lead['id'])
                     lead_data = dict(existing_lead)
                 else:
                     new_lead_id = str(uuid.uuid4())
                     inserted_lead = await db.fetchrow("""
-                        INSERT INTO leads (id, owner_name, owner_phone, owner_email, address, kanban_stage, agent_id, created_at, updated_at)
-                        VALUES ($1, $2, $3, $4, $5, 'Offer Generated', $6, $7, $7)
+                        INSERT INTO leads (id, owner_name, owner_phone, owner_email, address, kanban_stage, agent_id, created_at, updated_at, organization_id)
+                        VALUES ($1, $2, $3, $4, $5, 'Offer Generated', $6, $7, $7, $8)
                         RETURNING id
-                    """, new_lead_id, agent['full_name'], agent['phone'], seller_email, agent.get('office_address') or 'On-Market Listing', entity_id, now_iso)
+                    """, new_lead_id, agent['full_name'], agent['phone'], seller_email, agent.get('office_address') or 'On-Market Listing', entity_id, now_iso, organization_id)
 
                     lead_id = str(inserted_lead['id'])
                     lead_data = dict(agent)
@@ -324,14 +340,14 @@ class OfferService:
 
         # 2. PROSPECTS DIALER FLOW (DTS)
         else:
-            lead = await db.fetchrow("SELECT * FROM leads WHERE id = $1", entity_id)
+            lead = await db.fetchrow(f"SELECT * FROM leads WHERE id = $1{lead_scope}", *lead_params)
             if not lead:
                 raise OfferError(status_code=404, detail="Lead record not found")
 
             # Ensure seller_email is stored on the lead
             if seller_email:
                 await db.execute("UPDATE leads SET owner_email = $1 WHERE id = $2", seller_email, entity_id)
-                lead = await db.fetchrow("SELECT * FROM leads WHERE id = $1", entity_id)
+                lead = await db.fetchrow(f"SELECT * FROM leads WHERE id = $1{lead_scope}", *lead_params)
 
             lead_data = dict(lead)
 
@@ -343,7 +359,7 @@ class OfferService:
 
         return lead_id, lead_data, contract_type
 
-    async def send_draft_offer(self, req: DraftOfferRequest) -> dict:
+    async def send_draft_offer(self, req: DraftOfferRequest, organization_id: Optional[str] = None) -> dict:
         """
         Review-and-Trigger draft path: compile the Jinja HTML, render a flat PDF
         in RAM via WeasyPrint, and email it as a Resend attachment directly to the
@@ -351,7 +367,8 @@ class OfferService:
         positions, and never writes `documenso_document_id`.
         """
         lead_id, lead_data, contract_type = await self.resolve_lead_and_parties(
-            req.prospect_or_lead_id, req.dialer_source, req.seller_email
+            req.prospect_or_lead_id, req.dialer_source, req.seller_email,
+            organization_id=organization_id,
         )
 
         # Draft render: token-free by construction (P4). require_agent_signature is
@@ -435,7 +452,7 @@ class OfferService:
             "contract_type": contract_type
         }
 
-    async def send_offer(self, req: SendOfferRequest) -> dict:
+    async def send_offer(self, req: SendOfferRequest, organization_id: Optional[str] = None) -> dict:
         """
         Official signature path: render the token-bearing contract, extract
         placeholder positions, and dispatch the Documenso envelope with a dynamic
@@ -446,7 +463,8 @@ class OfferService:
         now_iso = datetime.now(timezone.utc).isoformat()
 
         lead_id, lead_data, contract_type = await self.resolve_lead_and_parties(
-            req.prospect_or_lead_id, req.dialer_source, req.seller_email
+            req.prospect_or_lead_id, req.dialer_source, req.seller_email,
+            organization_id=organization_id,
         )
 
         # Official render: tokens present; the r3 acknowledgement block renders iff

@@ -49,6 +49,9 @@ async def get_calendar(
     resolved_month = month if month is not None else now.month
 
     service = CalendarService(get_db(request))
-    data = await service.get_month(resolved_year, resolved_month)
+    data = await service.get_month(
+        resolved_year, resolved_month,
+        organization_id=current_user.get("organization_id"),
+    )
 
     return CalendarResponse(**data)

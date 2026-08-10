@@ -37,7 +37,9 @@ async def get_activity(
 ):
     """Activity metrics: calls, offers, scheduling, sourcing for the period."""
     service = AnalyticsService(get_db(request))
-    data = await service.get_activity_by_period(period)
+    data = await service.get_activity_by_period(
+        period, organization_id=current_user.get("organization_id")
+    )
     return ActivityResponse(period=period, **data)
 
 
@@ -49,7 +51,9 @@ async def get_funnel(
 ):
     """Pipeline funnel: stage entries, conversions, agent funnel, speed metrics."""
     service = AnalyticsService(get_db(request))
-    data = await service.get_funnel_last_days(days)
+    data = await service.get_funnel_last_days(
+        days, organization_id=current_user.get("organization_id")
+    )
     return FunnelResponse(days=days, **data)
 
 
@@ -61,7 +65,9 @@ async def get_sources(
 ):
     """Source ROI: lead volume, contact/offer/contract rates by lead_source."""
     service = AnalyticsService(get_db(request))
-    sources = await service.get_sources_last_days(days)
+    sources = await service.get_sources_last_days(
+        days, organization_id=current_user.get("organization_id")
+    )
     return SourcesResponse(days=days, sources=sources)
 
 
@@ -73,5 +79,7 @@ async def get_operators(
 ):
     """Per-operator leaderboard: dials, conversations, follow-ups, offers, contracts."""
     service = AnalyticsService(get_db(request))
-    data = await service.get_operators_by_period(period)
+    data = await service.get_operators_by_period(
+        period, organization_id=current_user.get("organization_id")
+    )
     return OperatorsResponse(period=period, **data)

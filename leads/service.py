@@ -22,6 +22,7 @@ from typing import Optional
 import asyncpg
 
 from agents.service import AgentService
+from core.models import DEFAULT_ORG_ID
 from leads.schemas import BulkLeadItem, WebhookIngestRequest
 from twilio_integration.service import TwilioService
 
@@ -51,7 +52,7 @@ class LeadService:
         self.db = db
         self.twilio_svc = TwilioService()
 
-    async def create_lead(self, data: dict) -> str:
+    async def create_lead(self, data: dict, organization_id: Optional[str] = None) -> str:
         lead_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
 
@@ -60,9 +61,10 @@ class LeadService:
                 id, source_url, address, listed_price, arv_override,
                 owner_name, owner_phone, lead_source, agent_id,
                 beds, baths, sqft, year_built, dom, price_cuts,
-                raw_description, kanban_stage, created_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
-        """, 
+                raw_description, kanban_stage, created_at, updated_at,
+                organization_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+        """,
             lead_id,
             data.get("source_url"),
             data["address"],
@@ -81,18 +83,23 @@ class LeadService:
             data.get("raw_description"),
             data.get("kanban_stage", "Ingested"),
             now,
-            now
+            now,
+            organization_id
         )
         return lead_id
 
-    async def get_lead_by_id(self, lead_id: str) -> Optional[dict]:
+    async def get_lead_by_id(self, lead_id: str, organization_id: Optional[str] = None) -> Optional[dict]:
+        # P1-5: when an organization scope is supplied, rows outside it are
+        # invisible (treated as non-existent -> router 404).
+        org_clause = " AND organization_id = $2" if organization_id else ""
+        params = [lead_id, organization_id] if organization_id else [lead_id]
         row = await self.db.fetchrow(
-            "SELECT * FROM leads WHERE id = $1 AND deleted_at IS NULL",
-            lead_id
+            f"SELECT * FROM leads WHERE id = $1 AND deleted_at IS NULL{org_clause}",
+            *params
         )
         return dict(row) if row else None
 
-    async def get_leads(self, stage: Optional[str] = None, list_id: Optional[str] = None, agent_id: Optional[str] = None, page: int = 1, per_page: int = 50) -> tuple[list[dict], int]:
+    async def get_leads(self, stage: Optional[str] = None, list_id: Optional[str] = None, agent_id: Optional[str] = None, page: int = 1, per_page: int = 50, organization_id: Optional[str] = None) -> tuple[list[dict], int]:
         per_page = min(max(1, per_page), 100)
         offset = (page - 1) * per_page
 
@@ -115,6 +122,12 @@ class LeadService:
             params.append(agent_id)
             param_idx += 1
 
+        # P1-5: tenant scope
+        if organization_id:
+            where_clauses.append(f"organization_id = ${param_idx}")
+            params.append(organization_id)
+            param_idx += 1
+
         where_sql = " AND ".join(where_clauses)
         base_query = f"FROM leads WHERE {where_sql}"
 
@@ -128,9 +141,9 @@ class LeadService:
 
         return [dict(row) for row in rows], total or 0
 
-    async def update_lead_stage(self, lead_id: str, kanban_stage: str, operator_id: Optional[str] = None) -> Optional[dict]:
+    async def update_lead_stage(self, lead_id: str, kanban_stage: str, operator_id: Optional[str] = None, organization_id: Optional[str] = None) -> Optional[dict]:
         now = datetime.now(timezone.utc).isoformat()
-        current_lead = await self.get_lead_by_id(lead_id)
+        current_lead = await self.get_lead_by_id(lead_id, organization_id=organization_id)
 
         if current_lead is None:
             return None
@@ -161,14 +174,21 @@ class LeadService:
             offer_submitted_at = None
             contract_signed_at = None
 
-        status = await self.db.execute("""
+        # P1-5: tenant scope on the mutation itself (defense in depth beyond
+        # the get_lead_by_id gate above).
+        org_clause = " AND organization_id = $6" if organization_id else ""
+        params = [kanban_stage, offer_submitted_at, contract_signed_at, now, lead_id]
+        if organization_id:
+            params.append(organization_id)
+
+        status = await self.db.execute(f"""
             UPDATE leads
             SET kanban_stage = $1,
                 offer_submitted_at = $2,
                 contract_signed_at = $3,
                 updated_at = $4
-            WHERE id = $5 AND deleted_at IS NULL
-        """, kanban_stage, offer_submitted_at, contract_signed_at, now, lead_id)
+            WHERE id = $5 AND deleted_at IS NULL{org_clause}
+        """, *params)
 
         if int(status.split()[-1]) == 0:
             return None
@@ -180,158 +200,198 @@ class LeadService:
                 VALUES ($1, $2, $3, $4, $5, $6)
             """, str(uuid.uuid4()), lead_id, current_stage, kanban_stage, operator_id, now)
 
-        return await self.get_lead_by_id(lead_id)
+        return await self.get_lead_by_id(lead_id, organization_id=organization_id)
 
-    async def update_lead_arv(self, lead_id: str, arv_override: Optional[int]) -> Optional[dict]:
+    async def update_lead_arv(self, lead_id: str, arv_override: Optional[int], organization_id: Optional[str] = None) -> Optional[dict]:
         now = datetime.now(timezone.utc).isoformat()
-        status = await self.db.execute("""
+        org_clause = " AND organization_id = $4" if organization_id else ""
+        params = [arv_override, now, lead_id, organization_id] if organization_id else [arv_override, now, lead_id]
+        status = await self.db.execute(f"""
             UPDATE leads
             SET arv_override = $1, updated_at = $2
-            WHERE id = $3 AND deleted_at IS NULL
-        """, arv_override, now, lead_id)
+            WHERE id = $3 AND deleted_at IS NULL{org_clause}
+        """, *params)
 
         if int(status.split()[-1]) == 0:
             return None
 
-        return await self.get_lead_by_id(lead_id)
+        return await self.get_lead_by_id(lead_id, organization_id=organization_id)
 
-    async def update_lead_fields(self, lead_id: str, fields: dict) -> Optional[dict]:
+    async def update_lead_fields(self, lead_id: str, fields: dict, organization_id: Optional[str] = None) -> Optional[dict]:
         now = datetime.now(timezone.utc).isoformat()
 
         set_clauses = []
         params = []
         param_idx = 1
-        
+
         for key, value in fields.items():
             set_clauses.append(f"{key} = ${param_idx}")
             params.append(value)
             param_idx += 1
 
         if not set_clauses:
-            return await self.get_lead_by_id(lead_id)
+            return await self.get_lead_by_id(lead_id, organization_id=organization_id)
 
         set_clauses.append(f"updated_at = ${param_idx}")
         params.append(now)
         param_idx += 1
 
         params.append(lead_id)
+        id_idx = param_idx
+        param_idx += 1
+
+        # P1-5: tenant scope
+        org_clause = ""
+        if organization_id:
+            org_clause = f" AND organization_id = ${param_idx}"
+            params.append(organization_id)
 
         status = await self.db.execute(f"""
             UPDATE leads
             SET {', '.join(set_clauses)}
-            WHERE id = ${param_idx} AND deleted_at IS NULL
+            WHERE id = ${id_idx} AND deleted_at IS NULL{org_clause}
         """, *params)
 
         if int(status.split()[-1]) == 0:
             return None
 
-        return await self.get_lead_by_id(lead_id)
+        return await self.get_lead_by_id(lead_id, organization_id=organization_id)
 
-    async def update_lead_loi(self, lead_id: str, offer_type: str, loi_pdf_path: str) -> Optional[dict]:
+    async def update_lead_loi(self, lead_id: str, offer_type: str, loi_pdf_path: str, organization_id: Optional[str] = None) -> Optional[dict]:
         now = datetime.now(timezone.utc).isoformat()
-        status = await self.db.execute("""
+        org_clause = " AND organization_id = $5" if organization_id else ""
+        params = [offer_type, loi_pdf_path, now, lead_id, organization_id] if organization_id else [offer_type, loi_pdf_path, now, lead_id]
+        status = await self.db.execute(f"""
             UPDATE leads
             SET offer_type = $1, loi_pdf_path = $2, kanban_stage = 'Offer Generated', updated_at = $3
-            WHERE id = $4 AND deleted_at IS NULL
-        """, offer_type, loi_pdf_path, now, lead_id)
+            WHERE id = $4 AND deleted_at IS NULL{org_clause}
+        """, *params)
 
         if int(status.split()[-1]) == 0:
             return None
 
-        return await self.get_lead_by_id(lead_id)
+        return await self.get_lead_by_id(lead_id, organization_id=organization_id)
 
-    async def soft_delete_lead(self, lead_id: str) -> bool:
+    async def soft_delete_lead(self, lead_id: str, organization_id: Optional[str] = None) -> bool:
         now = datetime.now(timezone.utc).isoformat()
+        org_clause = " AND organization_id = $4" if organization_id else ""
+        params = [now, now, lead_id, organization_id] if organization_id else [now, now, lead_id]
         status = await self.db.execute(
-            "UPDATE leads SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL",
-            now, now, lead_id
+            f"UPDATE leads SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL{org_clause}",
+            *params
         )
         return int(status.split()[-1]) > 0
 
-    async def restore_lead(self, lead_id: str) -> Optional[dict]:
+    async def restore_lead(self, lead_id: str, organization_id: Optional[str] = None) -> Optional[dict]:
         now = datetime.now(timezone.utc).isoformat()
+        org_clause = " AND organization_id = $3" if organization_id else ""
+        params = [now, lead_id, organization_id] if organization_id else [now, lead_id]
         status = await self.db.execute(
-            "UPDATE leads SET deleted_at = NULL, updated_at = $1 WHERE id = $2 AND deleted_at IS NOT NULL",
-            now, lead_id
+            f"UPDATE leads SET deleted_at = NULL, updated_at = $1 WHERE id = $2 AND deleted_at IS NOT NULL{org_clause}",
+            *params
         )
         if int(status.split()[-1]) == 0:
             return None
-        return await self.get_lead_by_id(lead_id)
+        return await self.get_lead_by_id(lead_id, organization_id=organization_id)
 
-    async def permanent_delete_lead(self, lead_id: str) -> bool:
+    async def permanent_delete_lead(self, lead_id: str, organization_id: Optional[str] = None) -> bool:
         """
-        Permanently deletes a lead. 
+        Permanently deletes a lead.
         Cascades Twilio audio purges, call_logs, and events.
         """
+        # P1-5: verify the row belongs to the caller's org before any cascade.
+        if organization_id:
+            owner = await self.db.fetchval(
+                "SELECT 1 FROM leads WHERE id = $1 AND organization_id = $2 AND deleted_at IS NOT NULL",
+                lead_id, organization_id
+            )
+            if not owner:
+                return False
+
         # 1. Fetch all associated call logs that have recordings
         logs = await self.db.fetch(
-            "SELECT recording_sid FROM call_logs WHERE lead_id = $1 AND recording_sid IS NOT NULL", 
+            "SELECT recording_sid FROM call_logs WHERE lead_id = $1 AND recording_sid IS NOT NULL",
             lead_id
         )
-        
+
         # 2. Trigger Twilio API to purge MP3 files
         for log in logs:
             self.twilio_svc.delete_recording(log["recording_sid"])
-            
+
         # 3. Cascade delete relational database rows
         await self.db.execute("DELETE FROM call_logs WHERE lead_id = $1", lead_id)
         await self.db.execute("DELETE FROM events WHERE lead_id = $1", lead_id)
-        
+
         # 4. Final permanent deletion
         status = await self.db.execute("DELETE FROM leads WHERE id = $1 AND deleted_at IS NOT NULL", lead_id)
         return int(status.split()[-1]) > 0
 
-    async def bulk_permanent_delete(self, lead_ids: list[str]) -> int:
+    async def bulk_permanent_delete(self, lead_ids: list[str], organization_id: Optional[str] = None) -> int:
         """Executes full cascading permanent deletion on a batch of leads."""
         count = 0
         for lead_id in lead_ids:
-            if await self.permanent_delete_lead(lead_id):
+            if await self.permanent_delete_lead(lead_id, organization_id=organization_id):
                 count += 1
         return count
 
-    async def bulk_restore(self, lead_ids: list[str]) -> int:
+    async def bulk_restore(self, lead_ids: list[str], organization_id: Optional[str] = None) -> int:
         """Restores a batch of soft-deleted leads."""
+        org_clause = " AND organization_id = $2" if organization_id else ""
+        params = [lead_ids, organization_id] if organization_id else [lead_ids]
         status = await self.db.execute(
-            "UPDATE leads SET deleted_at = NULL WHERE id = ANY($1)", 
-            lead_ids
+            f"UPDATE leads SET deleted_at = NULL WHERE id = ANY($1){org_clause}",
+            *params
         )
         return int(status.split()[-1])
 
-    async def empty_trash(self, is_prospect: bool = False) -> int:
+    async def empty_trash(self, is_prospect: bool = False, organization_id: Optional[str] = None) -> int:
         """
         Purges all soft-deleted records based on kanban_stage.
         Forces the loop to ensure Twilio audio is cleanly removed.
         """
         stage_condition = (
-            "kanban_stage = 'Prospect'" 
-            if is_prospect 
+            "kanban_stage = 'Prospect'"
+            if is_prospect
             else "(kanban_stage != 'Prospect' OR kanban_stage IS NULL)"
         )
-        
+
+        org_clause = " AND organization_id = $1" if organization_id else ""
+        params = [organization_id] if organization_id else []
         rows = await self.db.fetch(
-            f"SELECT id FROM leads WHERE deleted_at IS NOT NULL AND {stage_condition}"
+            f"SELECT id FROM leads WHERE deleted_at IS NOT NULL AND {stage_condition}{org_clause}",
+            *params
         )
-        
+
         count = 0
         for row in rows:
-            if await self.permanent_delete_lead(row["id"]):
+            if await self.permanent_delete_lead(row["id"], organization_id=organization_id):
                 count += 1
         return count
 
-    async def get_trashed_leads(self, is_prospect: bool = False, page: int = 1, per_page: int = 50) -> tuple[list[dict], int]:
+    async def get_trashed_leads(self, is_prospect: bool = False, page: int = 1, per_page: int = 50, organization_id: Optional[str] = None) -> tuple[list[dict], int]:
         """Paginated fetch for trashed leads/prospects to support Phase 2."""
         offset = (page - 1) * per_page
         stage_cond = "kanban_stage = 'Prospect'" if is_prospect else "(kanban_stage != 'Prospect' OR kanban_stage IS NULL)"
-        
-        total = await self.db.fetchval(f"SELECT COUNT(*) FROM leads WHERE deleted_at IS NOT NULL AND {stage_cond}")
-        
-        rows = await self.db.fetch(
-            f"SELECT * FROM leads WHERE deleted_at IS NOT NULL AND {stage_cond} ORDER BY deleted_at DESC LIMIT $1 OFFSET $2",
-            per_page, offset
-        )
+
+        # P1-5: tenant scope (org param rides after the pagination params).
+        if organization_id:
+            total = await self.db.fetchval(
+                f"SELECT COUNT(*) FROM leads WHERE deleted_at IS NOT NULL AND {stage_cond} AND organization_id = $1",
+                organization_id
+            )
+            rows = await self.db.fetch(
+                f"SELECT * FROM leads WHERE deleted_at IS NOT NULL AND {stage_cond} AND organization_id = $3 ORDER BY deleted_at DESC LIMIT $1 OFFSET $2",
+                per_page, offset, organization_id
+            )
+        else:
+            total = await self.db.fetchval(f"SELECT COUNT(*) FROM leads WHERE deleted_at IS NOT NULL AND {stage_cond}")
+            rows = await self.db.fetch(
+                f"SELECT * FROM leads WHERE deleted_at IS NOT NULL AND {stage_cond} ORDER BY deleted_at DESC LIMIT $1 OFFSET $2",
+                per_page, offset
+            )
         return [dict(row) for row in rows], total or 0
 
-    async def bulk_import(self, list_name: str, leads: list[BulkLeadItem]) -> Optional[dict]:
+    async def bulk_import(self, list_name: str, leads: list[BulkLeadItem], organization_id: Optional[str] = None) -> Optional[dict]:
         from collections import defaultdict
 
         # Map validated request items onto lead column dicts.
@@ -365,9 +425,9 @@ class LeadService:
                 async with conn.transaction():
                     
                     await conn.execute("""
-                        INSERT INTO campaign_lists (id, name, created_at)
-                        VALUES ($1, $2, $3)
-                    """, list_id, list_name, now)
+                        INSERT INTO campaign_lists (id, name, created_at, organization_id)
+                        VALUES ($1, $2, $3, $4)
+                    """, list_id, list_name, now, organization_id)
 
                     address_groups: dict[str, list[dict]] = defaultdict(list)
                     for lead_data in leads_data:
@@ -413,17 +473,18 @@ class LeadService:
                                 owner_name, owner_phone, potential_contacts, lead_source,
                                 beds, baths, sqft, year_built, dom,
                                 raw_description, kanban_stage,
-                                list_id, agent_id, created_at, updated_at
-                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+                                list_id, agent_id, created_at, updated_at,
+                                organization_id
+                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
                             ON CONFLICT (address) DO NOTHING
-                        """, 
+                        """,
                             lead_id,
                             merged.get("source_url"),
                             address,
                             merged.get("listed_price"),
-                            None,                         
-                            None,                         
-                            potential_contacts_json,      
+                            None,
+                            None,
+                            potential_contacts_json,
                             merged.get("lead_source"),
                             merged.get("beds"),
                             merged.get("baths"),
@@ -431,11 +492,12 @@ class LeadService:
                             merged.get("year_built"),
                             merged.get("dom"),
                             merged.get("raw_description"),
-                            "Prospect",                   
+                            "Prospect",
                             list_id,
                             merged.get("agent_id"),
                             now,
-                            now
+                            now,
+                            organization_id
                         )
 
             return {
@@ -463,12 +525,14 @@ class LeadService:
         if not list_id:
             list_id = str(uuid.uuid4())
             now = datetime.now(timezone.utc).isoformat()
+            # P1-5: ingest-created lists belong to the default organization,
+            # matching the ingested leads/agents they hold.
             await self.db.execute(
                 """
-                INSERT INTO campaign_lists (id, name, list_type, created_at)
-                VALUES ($1, $2, 'AGENT', $3)
+                INSERT INTO campaign_lists (id, name, list_type, created_at, organization_id)
+                VALUES ($1, $2, 'AGENT', $3, $4)
                 """,
-                list_id, list_name, now
+                list_id, list_name, now, DEFAULT_ORG_ID
             )
 
         return list_id
@@ -534,13 +598,15 @@ class LeadService:
         list_id = await self.get_or_create_agent_campaign_list(list_name)
 
         # 3. Create the new agent and assign them to this list
+        # P1-5: scraped agents belong to the default organization (the
+        # public ingest webhook carries no operator identity).
         return await agent_service.create_agent({
             "full_name": agent_name,
             "email": agent_email,
             "phone": agent_phone,
             "connection_status": "Cold",
             "list_id": list_id  # <--- Link the agent to the new market list!
-        })
+        }, organization_id=DEFAULT_ORG_ID)
 
     async def ingest_webhook_lead(self, data: WebhookIngestRequest) -> str:
         """
@@ -580,27 +646,32 @@ class LeadService:
                 address=data.address,
             )
 
-        return await self.create_lead(lead_data)
+        # P1-5: the public webhook carries no operator identity, so ingested
+        # rows are attributed to the default organization.
+        return await self.create_lead(lead_data, organization_id=DEFAULT_ORG_ID)
 
     # ==========================================================================
     # CSV export
     # ==========================================================================
 
-    async def export_leads_csv(self) -> tuple[str, str]:
+    async def export_leads_csv(self, organization_id: Optional[str] = None) -> tuple[str, str]:
         """
         Export all non-deleted leads as CSV.
 
         Returns (filename, csv_text). Price fields are converted from cents
         to dollars for the export.
         """
+        org_clause = " AND organization_id = $1" if organization_id else ""
+        params = [organization_id] if organization_id else []
         rows = await self.db.fetch(
-            """
+            f"""
             SELECT address, listed_price, arv_override, kanban_stage,
                    offer_submitted_at, contract_signed_at, estimated_repairs, motivation_level
             FROM leads
-            WHERE deleted_at IS NULL
+            WHERE deleted_at IS NULL{org_clause}
             ORDER BY created_at DESC
-            """
+            """,
+            *params
         )
 
         output = io.StringIO()
@@ -631,7 +702,7 @@ class LeadService:
     # Offer submission
     # ==========================================================================
 
-    async def submit_lead(self, lead_id: str, current_stage: Optional[str], operator_id: Optional[str] = None) -> dict:
+    async def submit_lead(self, lead_id: str, current_stage: Optional[str], operator_id: Optional[str] = None, organization_id: Optional[str] = None) -> dict:
         """
         Transition a lead to 'Offer Submitted', stamping offer_submitted_at
         and writing the funnel audit trail. Returns the response payload.
@@ -639,15 +710,17 @@ class LeadService:
         now_utc = datetime.now(timezone.utc)
         offer_submitted_at = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
+        org_clause = " AND organization_id = $3" if organization_id else ""
+        params = [offer_submitted_at, lead_id, organization_id] if organization_id else [offer_submitted_at, lead_id]
         await self.db.execute(
-            """
+            f"""
             UPDATE leads
             SET kanban_stage = 'Offer Submitted',
                 offer_submitted_at = $1,
                 updated_at = $1
-            WHERE id = $2
+            WHERE id = $2{org_clause}
             """,
-            offer_submitted_at, lead_id
+            *params
         )
 
         # Funnel audit trail

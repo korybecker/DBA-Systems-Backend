@@ -16,6 +16,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 
 from core.deps import bearer_scheme
 from core.errors import problem as create_problem_detail
+from core.ratelimit import rate_limit
 from auth.schemas import LoginRequest, TokenResponse
 from auth.service import (
     AuthService,
@@ -40,7 +41,9 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 )
 async def login(
     request: Request,
-    login_request: LoginRequest
+    login_request: LoginRequest,
+    # P1-7: brute-force throttle — 10 attempts/minute per client IP.
+    _limited: None = Depends(rate_limit("auth-login", 10, 60)),
 ):
     """
     POST /api/auth/login
@@ -51,6 +54,7 @@ async def login(
     - Response 200 OK with access_token and token_type: "Bearer"
     - Response 401 Unauthorized with RFC 7807 format for invalid credentials
     - Response 422 Unprocessable Entity with RFC 7807 format for validation errors
+    - Response 429 when the per-IP rate limit is exceeded
     """
     auth_service = AuthService(request.app.state.db)
 

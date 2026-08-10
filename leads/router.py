@@ -23,14 +23,19 @@ Updated for Off-Market & Campaign List architecture.
 
 from __future__ import annotations
 
+import hmac
+import logging
 import math
+import os
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
 from fastapi.responses import Response, StreamingResponse
 
 from core.deps import get_db, get_current_user
+from core.errors import problem as create_problem_detail
 from core.models import BulkActionRequest
+from core.ratelimit import rate_limit
 from leads.schemas import (
     WebhookIngestRequest,
     WebhookIngestResponse,
@@ -49,8 +54,42 @@ from leads.service import LeadService
 
 router = APIRouter(prefix="/api", tags=["leads"])
 
+logger = logging.getLogger(__name__)
+
 # Note: get_current_user is imported from core.deps and remains accessible as
 # leads.router.get_current_user for any legacy consumers.
+
+
+async def verify_ingest_secret(request: Request) -> None:
+    """
+    P1-3: shared-secret gate for the public ingest webhook.
+
+    When INGEST_WEBHOOK_SECRET is configured, requests must carry it in the
+    X-Ingest-Secret header (the operator bookmarklet sends it). When the env
+    var is not configured, the check is skipped with a warning so existing
+    bookmarklets keep working until the secret is deployed — production MUST
+    configure it.
+    """
+    expected = os.getenv("INGEST_WEBHOOK_SECRET")
+    if not expected:
+        logger.warning(
+            "INGEST_WEBHOOK_SECRET not set — ingest webhook is unauthenticated. "
+            "Configure it and update the bookmarklet."
+        )
+        return
+
+    provided = request.headers.get("x-ingest-secret", "")
+    if not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail="Invalid ingest webhook secret.",
+                instance=request.url.path,
+            ),
+        )
 
 
 # ==============================================================================
@@ -66,18 +105,23 @@ router = APIRouter(prefix="/api", tags=["leads"])
 )
 async def ingest_lead(
     request: Request,
-    data: WebhookIngestRequest
+    data: WebhookIngestRequest,
+    # P1-3: shared-secret gate (when configured) + P1-7 flood throttle.
+    _secret: None = Depends(verify_ingest_secret),
+    _limited: None = Depends(rate_limit("webhook-ingest", 30, 60)),
 ):
     """
     POST /api/webhook/ingest
 
-    Public endpoint (no auth required) that ingests a new lead.
-    The lead is placed in 'Ingested' stage by default.
+    Public endpoint (shared-secret gated when INGEST_WEBHOOK_SECRET is set)
+    that ingests a new lead. The lead is placed in 'Ingested' stage by default.
 
     Per SYSTEM_DESIGN.md Section 3.2:
     - Request: WebhookIngestRequest with source_url (nullable), address, listed_price (nullable), etc.
     - Response 201 Created with lead_id
+    - Response 403 when the ingest secret is configured but missing/invalid
     - Response 422 for validation errors
+    - Response 429 when the per-IP rate limit is exceeded
     """
     service = LeadService(get_db(request))
     lead_id = await service.ingest_webhook_lead(data)
@@ -116,7 +160,10 @@ async def bulk_import_leads(
     - Returns 201 Created with list_id, list_name, imported_count, lead_ids
     """
     service = LeadService(get_db(request))
-    result = await service.bulk_import(data.list_name, data.leads)
+    result = await service.bulk_import(
+        data.list_name, data.leads,
+        organization_id=current_user.get("organization_id"),
+    )
 
     if result is None:
         raise HTTPException(
@@ -166,7 +213,10 @@ async def list_leads(
     page = max(1, page)
     per_page = min(max(1, per_page), 100)
 
-    leads, total = await service.get_leads(stage=stage, list_id=list_id, agent_id=agent_id, page=page, per_page=per_page)
+    leads, total = await service.get_leads(
+        stage=stage, list_id=list_id, agent_id=agent_id, page=page, per_page=per_page,
+        organization_id=current_user.get("organization_id"),
+    )
 
     # Calculate pages
     pages = math.ceil(total / per_page) if total > 0 else 0
@@ -197,7 +247,9 @@ async def export_leads(
     - Excludes leads where deleted_at IS NOT NULL
     """
     service = LeadService(get_db(request))
-    filename, csv_text = await service.export_leads_csv()
+    filename, csv_text = await service.export_leads_csv(
+        organization_id=current_user.get("organization_id")
+    )
 
     return StreamingResponse(
         iter([csv_text]),
@@ -242,8 +294,8 @@ async def create_lead(
         "kanban_stage": "Ingested",
     }
 
-    lead_id = await service.create_lead(lead_data)
-    lead = await service.get_lead_by_id(lead_id)
+    lead_id = await service.create_lead(lead_data, organization_id=current_user.get("organization_id"))
+    lead = await service.get_lead_by_id(lead_id, organization_id=current_user.get("organization_id"))
 
     return LeadResponse(**lead)
 
@@ -266,7 +318,10 @@ async def list_trashed_leads(
     """
     service = LeadService(get_db(request))
 
-    leads, total = await service.get_trashed_leads(is_prospect=is_prospect, page=page, per_page=per_page)
+    leads, total = await service.get_trashed_leads(
+        is_prospect=is_prospect, page=page, per_page=per_page,
+        organization_id=current_user.get("organization_id"),
+    )
     pages = math.ceil(total / per_page) if total > 0 else 0
 
     return LeadListResponse(
@@ -284,7 +339,7 @@ async def bulk_restore_leads(
     current_user: dict = Depends(get_current_user),
 ):
     service = LeadService(get_db(request))
-    count = await service.bulk_restore(data.ids)
+    count = await service.bulk_restore(data.ids, organization_id=current_user.get("organization_id"))
     return {"restored_count": count}
 
 @router.post("/leads/trash/bulk-permanent-delete", summary="Bulk permanent delete leads")
@@ -294,7 +349,7 @@ async def bulk_permanent_delete_leads(
     current_user: dict = Depends(get_current_user),
 ):
     service = LeadService(get_db(request))
-    count = await service.bulk_permanent_delete(data.ids)
+    count = await service.bulk_permanent_delete(data.ids, organization_id=current_user.get("organization_id"))
     return {"deleted_count": count}
 
 @router.post("/leads/trash/empty", summary="Empty the trash for leads or prospects")
@@ -304,7 +359,7 @@ async def empty_leads_trash(
     current_user: dict = Depends(get_current_user),
 ):
     service = LeadService(get_db(request))
-    count = await service.empty_trash(is_prospect=is_prospect)
+    count = await service.empty_trash(is_prospect=is_prospect, organization_id=current_user.get("organization_id"))
     return {"deleted_count": count}
 
 
@@ -329,7 +384,7 @@ async def get_lead(
     """
     service = LeadService(get_db(request))
 
-    lead = await service.get_lead_by_id(lead_id)
+    lead = await service.get_lead_by_id(lead_id, organization_id=current_user.get("organization_id"))
 
     if lead is None:
         raise HTTPException(
@@ -370,7 +425,7 @@ async def update_lead(
     service = LeadService(get_db(request))
 
     # Check lead exists
-    existing = await service.get_lead_by_id(lead_id)
+    existing = await service.get_lead_by_id(lead_id, organization_id=current_user.get("organization_id"))
     if existing is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -413,7 +468,7 @@ async def update_lead(
         fields_to_update["list_id"] = data.list_id
 
     if fields_to_update:
-        lead = await service.update_lead_fields(lead_id, fields_to_update)
+        lead = await service.update_lead_fields(lead_id, fields_to_update, organization_id=current_user.get("organization_id"))
         if lead is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -477,7 +532,11 @@ async def update_lead_stage(
         )
 
     # Update the stage with one-way ratchet timestamp management
-    lead = await service.update_lead_stage(lead_id, stage, operator_id=current_user.get("sub"))
+    lead = await service.update_lead_stage(
+        lead_id, stage,
+        operator_id=current_user.get("sub"),
+        organization_id=current_user.get("organization_id"),
+    )
 
     if lead is None:
         raise HTTPException(
@@ -512,7 +571,7 @@ async def delete_lead(
     """
     service = LeadService(get_db(request))
 
-    deleted = await service.soft_delete_lead(lead_id)
+    deleted = await service.soft_delete_lead(lead_id, organization_id=current_user.get("organization_id"))
 
     if not deleted:
         raise HTTPException(
@@ -549,7 +608,7 @@ async def submit_lead(
     service = LeadService(get_db(request))
 
     # Check if lead exists
-    lead = await service.get_lead_by_id(lead_id)
+    lead = await service.get_lead_by_id(lead_id, organization_id=current_user.get("organization_id"))
     if lead is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -579,6 +638,7 @@ async def submit_lead(
         lead_id,
         current_stage=lead.get("kanban_stage"),
         operator_id=current_user.get("sub"),
+        organization_id=current_user.get("organization_id"),
     )
 
     return LeadSubmitResponse(**result)
@@ -600,7 +660,7 @@ async def restore_lead(
     """
     service = LeadService(get_db(request))
 
-    lead = await service.restore_lead(lead_id)
+    lead = await service.restore_lead(lead_id, organization_id=current_user.get("organization_id"))
 
     if lead is None:
         raise HTTPException(
@@ -633,7 +693,7 @@ async def permanent_delete_lead(
     """
     service = LeadService(get_db(request))
 
-    deleted = await service.permanent_delete_lead(lead_id)
+    deleted = await service.permanent_delete_lead(lead_id, organization_id=current_user.get("organization_id"))
 
     if not deleted:
         raise HTTPException(

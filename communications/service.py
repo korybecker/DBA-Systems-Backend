@@ -26,11 +26,17 @@ class CommunicationService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
 
-    async def get_lead(self, lead_id: str) -> Optional[dict]:
-        """Fetch a non-deleted lead by id, or None when it does not exist."""
+    async def get_lead(self, lead_id: str, organization_id: Optional[str] = None) -> Optional[dict]:
+        """Fetch a non-deleted lead by id, or None when it does not exist.
+
+        P1-5: when an organization scope is supplied, rows outside it are
+        invisible (treated as non-existent -> router 404).
+        """
+        org_clause = " AND organization_id = $2" if organization_id else ""
+        params = [lead_id, organization_id] if organization_id else [lead_id]
         row = await self.db.fetchrow(
-            "SELECT * FROM leads WHERE id = $1 AND deleted_at IS NULL",
-            lead_id
+            f"SELECT * FROM leads WHERE id = $1 AND deleted_at IS NULL{org_clause}",
+            *params
         )
         return dict(row) if row else None
 
@@ -82,20 +88,35 @@ class CommunicationService:
 
         return drip_ids
 
-    async def get_drip_timeline(self, lead_id: str) -> list[dict]:
+    async def get_drip_timeline(self, lead_id: str, organization_id: Optional[str] = None) -> list[dict]:
         """
         Fetch the drip timeline for a lead, oldest first, with the
         is_past_due flag computed for each action.
+
+        P1-5: when an organization scope is supplied, timelines for leads
+        outside it resolve as empty (no existence leak, no contract change).
         """
-        rows = await self.db.fetch(
-            """
-            SELECT id, action_type, template_key, scheduled_at, executed_at
-            FROM drip_actions
-            WHERE lead_id = $1
-            ORDER BY scheduled_at ASC
-            """,
-            lead_id
-        )
+        if organization_id:
+            rows = await self.db.fetch(
+                """
+                SELECT d.id, d.action_type, d.template_key, d.scheduled_at, d.executed_at
+                FROM drip_actions d
+                JOIN leads l ON l.id = d.lead_id
+                WHERE d.lead_id = $1 AND l.organization_id = $2
+                ORDER BY d.scheduled_at ASC
+                """,
+                lead_id, organization_id
+            )
+        else:
+            rows = await self.db.fetch(
+                """
+                SELECT id, action_type, template_key, scheduled_at, executed_at
+                FROM drip_actions
+                WHERE lead_id = $1
+                ORDER BY scheduled_at ASC
+                """,
+                lead_id
+            )
 
         now = datetime.now(timezone.utc)
         actions: list[dict] = []

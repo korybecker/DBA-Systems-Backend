@@ -18,7 +18,11 @@ class ProspectService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
 
-    async def get_campaign_lists(self, list_type: Optional[str] = None) -> list[dict]:
+    async def get_campaign_lists(
+        self,
+        list_type: Optional[str] = None,
+        organization_id: Optional[str] = None,
+    ) -> list[dict]:
         # Claim state is joined in so sidebars can render Unclaimed / Claimed
         # badges without a second round-trip.
         base_select = """
@@ -28,18 +32,25 @@ class ProspectService:
                 FROM campaign_lists cl
                 LEFT JOIN operators op ON op.id = cl.claimed_by_user_id
         """
+        # P1-5: tenant scope. Lists with organization_id IS NULL are the
+        # seeded system lists — shared infrastructure visible to every org.
+        conditions = []
+        params = []
         if list_type:
-            rows = await self.db.fetch(
-                base_select + """
-                WHERE cl.list_type = $1
+            params.append(list_type)
+            conditions.append(f"cl.list_type = ${len(params)}")
+        if organization_id:
+            params.append(organization_id)
+            conditions.append(f"(cl.organization_id = ${len(params)} OR cl.organization_id IS NULL)")
+
+        where_sql = ""
+        if conditions:
+            where_sql = "\n                WHERE " + "\n                  AND ".join(conditions)
+
+        rows = await self.db.fetch(
+            base_select + where_sql + """
                 ORDER BY cl.created_at DESC
                 """,
-                list_type
-            )
-        else:
-            rows = await self.db.fetch(
-                base_select + """
-                ORDER BY cl.created_at DESC
-                """
-            )
+            *params
+        )
         return [dict(row) for row in rows]

@@ -35,7 +35,7 @@ class LOIService:
         self.outputs_dir = Path(outputs_dir)
         self.leads = LeadService(db)
 
-    async def generate_loi(self, lead_id: str, lead: dict, offer_type: str, data: dict) -> str:
+    async def generate_loi(self, lead_id: str, lead: dict, offer_type: str, data: dict, organization_id: Optional[str] = None) -> str:
         """
         Generate an LOI PDF for the lead with the given offer terms,
         persist offer_type/loi_pdf_path on the lead, and return the pdf_url.
@@ -133,8 +133,8 @@ class LOIService:
                 f"Invalid offer_type '{offer_type}'. Must be one of: Cash, Subject-To, Seller Finance."
             )
 
-        # Update lead with offer_type and loi_pdf_path
-        await self.leads.update_lead_loi(lead_id, offer_type, pdf_path)
+        # Update lead with offer_type and loi_pdf_path (P1-5: org-scoped)
+        await self.leads.update_lead_loi(lead_id, offer_type, pdf_path, organization_id=organization_id)
 
         filename = Path(pdf_path).name
         return f"/api/loi/{filename}"

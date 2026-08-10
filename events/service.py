@@ -21,18 +21,18 @@ class EventService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
 
-    async def create_event(self, data: CreateEventRequest, operator_id: str | None = None) -> dict | None:
+    async def create_event(self, data: CreateEventRequest, operator_id: str | None = None, organization_id: str | None = None) -> dict | None:
         event_id = str(uuid.uuid4())
         now_utc = datetime.now(timezone.utc).isoformat()
 
         await self.db.execute(
             """
             INSERT INTO events (id, lead_id, agent_id, event_time, outcome_notes,
-                                status, operator_id, created_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                                status, operator_id, created_at, updated_at, organization_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             """,
             event_id, data.lead_id, data.agent_id, data.event_time,
-            data.notes, 'Pending', operator_id, now_utc, now_utc
+            data.notes, 'Pending', operator_id, now_utc, now_utc, organization_id
         )
 
         row = await self.db.fetchrow(
@@ -51,6 +51,7 @@ class EventService:
         agent_id: str | None = None,
         lead_id: str | None = None,
         date: str | None = None,
+        organization_id: str | None = None,
     ) -> list[dict]:
         """Fetch pending events optionally filtered by agent_id, lead_id, or date (YYYY-MM-DD)."""
         conditions = ["deleted_at IS NULL"]
@@ -73,6 +74,12 @@ class EventService:
             params.append(f"{date}%")
             idx += 1
 
+        # P1-5: tenant scope
+        if organization_id:
+            conditions.append(f"organization_id = ${idx}")
+            params.append(organization_id)
+            idx += 1
+
         where_clause = " AND ".join(conditions)
         
         query = f"""
@@ -87,19 +94,23 @@ class EventService:
         rows = await self.db.fetch(query, *params)
         return [dict(row) for row in rows]
     
-    async def soft_delete_event(self, event_id: str) -> bool:
+    async def soft_delete_event(self, event_id: str, organization_id: str | None = None) -> bool:
         now = datetime.now(timezone.utc).isoformat()
+        org_clause = " AND organization_id = $4" if organization_id else ""
+        params = [now, now, event_id, organization_id] if organization_id else [now, now, event_id]
         status = await self.db.execute(
-            "UPDATE events SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL",
-            now, now, event_id
+            f"UPDATE events SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL{org_clause}",
+            *params
         )
         return int(status.split()[-1]) > 0
 
-    async def restore_event(self, event_id: str) -> dict | None:
+    async def restore_event(self, event_id: str, organization_id: str | None = None) -> dict | None:
         now = datetime.now(timezone.utc).isoformat()
+        org_clause = " AND organization_id = $3" if organization_id else ""
+        params = [now, event_id, organization_id] if organization_id else [now, event_id]
         status = await self.db.execute(
-            "UPDATE events SET deleted_at = NULL, updated_at = $1 WHERE id = $2 AND deleted_at IS NOT NULL",
-            now, event_id
+            f"UPDATE events SET deleted_at = NULL, updated_at = $1 WHERE id = $2 AND deleted_at IS NOT NULL{org_clause}",
+            *params
         )
         
         if int(status.split()[-1]) == 0:
@@ -116,52 +127,78 @@ class EventService:
         )
         return dict(row) if row else None
 
-    async def permanent_delete_event(self, event_id: str) -> bool:
+    async def permanent_delete_event(self, event_id: str, organization_id: str | None = None) -> bool:
         """Permanently deletes a single event."""
+        org_clause = " AND organization_id = $2" if organization_id else ""
+        params = [event_id, organization_id] if organization_id else [event_id]
         status = await self.db.execute(
-            "DELETE FROM events WHERE id = $1 AND deleted_at IS NOT NULL",
-            event_id
+            f"DELETE FROM events WHERE id = $1 AND deleted_at IS NOT NULL{org_clause}",
+            *params
         )
         return int(status.split()[-1]) > 0
 
-    async def bulk_permanent_delete(self, event_ids: list[str]) -> int:
+    async def bulk_permanent_delete(self, event_ids: list[str], organization_id: str | None = None) -> int:
         """Bulk permanent deletion utilizing asyncpg array matching."""
+        org_clause = " AND organization_id = $2" if organization_id else ""
+        params = [event_ids, organization_id] if organization_id else [event_ids]
         status = await self.db.execute(
-            "DELETE FROM events WHERE id = ANY($1) AND deleted_at IS NOT NULL", 
-            event_ids
+            f"DELETE FROM events WHERE id = ANY($1) AND deleted_at IS NOT NULL{org_clause}",
+            *params
         )
         return int(status.split()[-1])
 
-    async def bulk_restore(self, event_ids: list[str]) -> int:
+    async def bulk_restore(self, event_ids: list[str], organization_id: str | None = None) -> int:
         """Bulk restore utilizing asyncpg array matching."""
         now = datetime.now(timezone.utc).isoformat()
+        org_clause = " AND organization_id = $3" if organization_id else ""
+        params = [now, event_ids, organization_id] if organization_id else [now, event_ids]
         status = await self.db.execute(
-            "UPDATE events SET deleted_at = NULL, updated_at = $1 WHERE id = ANY($2)", 
-            now, event_ids
+            f"UPDATE events SET deleted_at = NULL, updated_at = $1 WHERE id = ANY($2){org_clause}",
+            *params
         )
         return int(status.split()[-1])
 
-    async def empty_trash(self) -> int:
+    async def empty_trash(self, organization_id: str | None = None) -> int:
         """Directly wipes all soft-deleted events in one database transaction."""
-        status = await self.db.execute("DELETE FROM events WHERE deleted_at IS NOT NULL")
+        org_clause = " AND organization_id = $1" if organization_id else ""
+        params = [organization_id] if organization_id else []
+        status = await self.db.execute(
+            f"DELETE FROM events WHERE deleted_at IS NOT NULL{org_clause}",
+            *params
+        )
         return int(status.split()[-1])
 
-    async def get_trashed_events(self, page: int = 1, per_page: int = 50) -> tuple[list[dict], int]:
+    async def get_trashed_events(self, page: int = 1, per_page: int = 50, organization_id: str | None = None) -> tuple[list[dict], int]:
         offset = (page - 1) * per_page
-        total = await self.db.fetchval("SELECT COUNT(*) FROM events WHERE deleted_at IS NOT NULL")
-        
-        rows = await self.db.fetch(
-            """
-            SELECT id, lead_id, agent_id, event_time,
-                   outcome_notes AS notes,
-                   status, created_at, updated_at
-            FROM events WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT $1 OFFSET $2
-            """,
-            per_page, offset
-        )
+        if organization_id:
+            total = await self.db.fetchval(
+                "SELECT COUNT(*) FROM events WHERE deleted_at IS NOT NULL AND organization_id = $1",
+                organization_id
+            )
+            rows = await self.db.fetch(
+                """
+                SELECT id, lead_id, agent_id, event_time,
+                       outcome_notes AS notes,
+                       status, created_at, updated_at
+                FROM events WHERE deleted_at IS NOT NULL AND organization_id = $3
+                ORDER BY deleted_at DESC LIMIT $1 OFFSET $2
+                """,
+                per_page, offset, organization_id
+            )
+        else:
+            total = await self.db.fetchval("SELECT COUNT(*) FROM events WHERE deleted_at IS NOT NULL")
+            rows = await self.db.fetch(
+                """
+                SELECT id, lead_id, agent_id, event_time,
+                       outcome_notes AS notes,
+                       status, created_at, updated_at
+                FROM events WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT $1 OFFSET $2
+                """,
+                per_page, offset
+            )
         return [dict(row) for row in rows], total or 0
 
-    async def update_event(self, event_id: str, data: UpdateEventRequest) -> dict | None:
+    async def update_event(self, event_id: str, data: UpdateEventRequest, organization_id: str | None = None) -> dict | None:
         now_utc = datetime.now(timezone.utc).isoformat()
         
         updates = []
@@ -184,14 +221,23 @@ class EventService:
         updates.append(f"updated_at = ${idx}")
         values.append(now_utc)
         idx += 1 # <-- THIS WAS THE MISSING LINE!
-        
+
+        id_idx = idx
+        values.append(event_id)
+        idx += 1
+
+        # P1-5: tenant scope on the mutation
+        org_clause = ""
+        if organization_id:
+            org_clause = f" AND organization_id = ${idx}"
+            values.append(organization_id)
+
         query = f"""
-            UPDATE events 
+            UPDATE events
             SET {', '.join(updates)}
-            WHERE id = ${idx} AND deleted_at IS NULL
+            WHERE id = ${id_idx} AND deleted_at IS NULL{org_clause}
             RETURNING id, lead_id, agent_id, event_time, outcome_notes AS notes, status, created_at, updated_at
         """
-        values.append(event_id)
         
         row = await self.db.fetchrow(query, *values)
         return dict(row) if row else None

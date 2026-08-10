@@ -45,6 +45,9 @@ async def list_campaign_lists(
     - Each item has: id, name, created_at
     """
     service = ProspectService(get_db(request))
-    lists = await service.get_campaign_lists(list_type=list_type)
+    lists = await service.get_campaign_lists(
+        list_type=list_type,
+        organization_id=current_user.get("organization_id"),
+    )
 
     return [CampaignListResponse(**lst) for lst in lists]

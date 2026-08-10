@@ -7,10 +7,11 @@ Thin HTTP layer: all database operations live in organizations/service.py.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from core.deps import get_db
 from core.errors import problem as create_problem_detail
+from core.ratelimit import rate_limit
 from organizations.schemas import OrganizationSignupRequest, OrganizationSignupResponse
 from organizations.service import (
     OrganizationService,
@@ -40,6 +41,8 @@ router = APIRouter(prefix="/api/organizations", tags=["organizations"])
 async def signup_organization(
     request: Request,
     data: OrganizationSignupRequest,
+    # P1-7: enrollment spam/enumeration throttle — 5 signups/minute per IP.
+    _limited: None = Depends(rate_limit("org-signup", 5, 60)),
 ):
     """
     POST /api/organizations/signup

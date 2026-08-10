@@ -31,7 +31,7 @@ async def get_daily_offers(request: Request, current_user: dict = Depends(get_cu
     Protected endpoint requiring JWT authentication.
     """
     service = DashboardService(get_db(request))
-    data = await service.get_daily_offers()
+    data = await service.get_daily_offers(organization_id=current_user.get("organization_id"))
     return DailyOffersResponse(**data)
 
 
@@ -44,5 +44,5 @@ async def get_metrics(request: Request, current_user: dict = Depends(get_current
     Aggregated daily/monthly/yearly offer and contract counts.
     """
     service = DashboardService(get_db(request))
-    data = await service.get_metrics()
+    data = await service.get_metrics(organization_id=current_user.get("organization_id"))
     return MetricsResponse(**data)

@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, Query
 from auth.service import AuthService
 from core.deps import get_db, get_current_user
 from .schemas import SMSBatchRequest, DispositionCleanupRequest, VALID_DISPOSITIONS
+from .security import verify_twilio_signature
 from .service import CallService, get_twilio_service
 from .tasks import process_sms_batch
 
@@ -47,10 +48,14 @@ async def queue_sms_batch(req: SMSBatchRequest, current_user: dict = Depends(get
     return {"status": "queued", "count": len(req.leads)}
 
 @router.post("/webhooks/sms")
-async def inbound_sms_webhook(request: Request):
+async def inbound_sms_webhook(
+    request: Request,
+    _verified: None = Depends(verify_twilio_signature),
+):
     """
     Twilio posts here when a lead texts back.
     Automatically handles Opt-Outs (Rule 4).
+    PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()
     from_number = form_data.get("From")
@@ -67,10 +72,14 @@ async def inbound_sms_webhook(request: Request):
     return Response(content="<Response></Response>", media_type="application/xml")
 
 @router.post("/voice/outbound")
-async def outbound_voice_webhook(request: Request):
+async def outbound_voice_webhook(
+    request: Request,
+    _verified: None = Depends(verify_twilio_signature),
+):
     """
     Twilio posts here when a WebRTC call is initiated from the browser.
     Resolves or assigns a Sticky Caller ID and returns TwiML XML.
+    PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()
     print("📞 Twilio Outbound Webhook Received Payload:", dict(form_data))
@@ -97,10 +106,14 @@ async def outbound_voice_webhook(request: Request):
     return Response(content=xml_response, media_type="application/xml")
 
 @router.post("/webhooks/voice/inbound")
-async def inbound_voice_webhook(request: Request):
+async def inbound_voice_webhook(
+    request: Request,
+    _verified: None = Depends(verify_twilio_signature),
+):
     """
     Twilio posts here when someone calls any of your Twilio numbers.
     Locks Sticky Caller ID, logs the call record, records the audio, and bridges to WebRTC.
+    PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()
     print("📥 Inbound Voice Call Received:", dict(form_data))
@@ -115,10 +128,14 @@ async def inbound_voice_webhook(request: Request):
     return Response(content=xml_response, media_type="application/xml")
 
 @router.post("/webhooks/voice/fallback")
-async def voice_fallback_webhook(request: Request):
+async def voice_fallback_webhook(
+    request: Request,
+    _verified: None = Depends(verify_twilio_signature),
+):
     """
     Triggered when an inbound call goes unanswered or times out.
     Moves caller to Callbacks list, records voicemail, and creates a call_logs entry.
+    PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()
     print("⚠️ Call Fallback Triggered:", dict(form_data))
@@ -148,10 +165,14 @@ async def caller_lookup(
     return await service.caller_lookup(phone)
 
 @router.post("/webhooks/recording")
-async def recording_webhook(request: Request):
+async def recording_webhook(
+    request: Request,
+    _verified: None = Depends(verify_twilio_signature),
+):
     """
     Twilio posts here when an outbound call recording MP3 is ready.
     Saves recording details into call_logs.
+    PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()
     print("🎙️ Recording Callback Received:", dict(form_data))
@@ -185,10 +206,14 @@ async def recording_webhook(request: Request):
 
 
 @router.post("/webhooks/voicemail")
-async def voicemail_webhook(request: Request):
+async def voicemail_webhook(
+    request: Request,
+    _verified: None = Depends(verify_twilio_signature),
+):
     """
     Twilio posts here when an inbound voicemail recording is ready.
     Attaches the audio URL to the recent inbound call_logs entry.
+    PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()
     print("📟 Voicemail Callback Received:", dict(form_data))
@@ -289,10 +314,14 @@ async def get_recording_audio(
     )
 
 @router.post("/webhooks/amd")
-async def amd_webhook(request: Request):
+async def amd_webhook(
+    request: Request,
+    _verified: None = Depends(verify_twilio_signature),
+):
     """
     Twilio posts here asynchronously when Answering Machine Detection determines
     if a human or machine answered the call.
+    PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()
     print("🤖 AMD Callback Received:", dict(form_data))

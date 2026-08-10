@@ -24,17 +24,17 @@ class AgentService:
         self.db = db
         self.twilio_svc = TwilioService()
     
-    async def create_agent(self, data: dict) -> str:
+    async def create_agent(self, data: dict, organization_id: Optional[str] = None) -> str:
         agent_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
-        
+
         try:
             await self.db.execute("""
                 INSERT INTO agents (
                     id, full_name, phone, email, state_licensed,
                     license_number, connection_status, last_contacted_at,
-                    created_at, updated_at, list_id, source
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                    created_at, updated_at, list_id, source, organization_id
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
             """,
                 agent_id,
                 data["full_name"],
@@ -47,7 +47,8 @@ class AgentService:
                 now,
                 now,
                 data.get("list_id"),  # $11
-                data.get("source")    # $12
+                data.get("source"),   # $12
+                organization_id       # $13 (P1-5 tenant scope)
             )
             return agent_id
         except asyncpg.IntegrityError as e:
@@ -55,10 +56,14 @@ class AgentService:
                 raise ValueError(f"An agent with email '{data['email']}' already exists.")
             raise
     
-    async def get_agent_by_id(self, agent_id: str) -> Optional[dict]:
+    async def get_agent_by_id(self, agent_id: str, organization_id: Optional[str] = None) -> Optional[dict]:
+        # P1-5: when an organization scope is supplied, rows outside it are
+        # invisible (treated as non-existent -> router 404).
+        org_clause = " AND organization_id = $2" if organization_id else ""
+        params = [agent_id, organization_id] if organization_id else [agent_id]
         row = await self.db.fetchrow(
-            "SELECT * FROM agents WHERE id = $1 AND deleted_at IS NULL",
-            agent_id
+            f"SELECT * FROM agents WHERE id = $1 AND deleted_at IS NULL{org_clause}",
+            *params
         )
         return dict(row) if row else None
     
@@ -136,12 +141,13 @@ class AgentService:
         list_id: Optional[str] = None,
         search: Optional[str] = None,
         page: int = 1,
-        per_page: int = 50
+        per_page: int = 50,
+        organization_id: Optional[str] = None,
     ) -> tuple[list[dict], int]:
         offset = (page - 1) * per_page
         conditions = ["a.deleted_at IS NULL"]
         params = []
-        param_idx = 1 
+        param_idx = 1
 
         if status:
             conditions.append(f"a.connection_status = ${param_idx}")
@@ -156,6 +162,12 @@ class AgentService:
         if search:
             conditions.append(f"a.full_name ILIKE ${param_idx}")
             params.append(f"%{search}%")
+            param_idx += 1
+
+        # P1-5: tenant scope
+        if organization_id:
+            conditions.append(f"a.organization_id = ${param_idx}")
+            params.append(organization_id)
             param_idx += 1
 
         where_clause = " AND ".join(conditions)
@@ -188,8 +200,8 @@ class AgentService:
         
         return [dict(row) for row in rows], total or 0
     
-    async def update_agent(self, agent_id: str, data: dict, operator_id: Optional[str] = None) -> Optional[dict]:
-        existing = await self.get_agent_by_id(agent_id)
+    async def update_agent(self, agent_id: str, data: dict, operator_id: Optional[str] = None, organization_id: Optional[str] = None) -> Optional[dict]:
+        existing = await self.get_agent_by_id(agent_id, organization_id=organization_id)
         if existing is None:
             return None
 
@@ -251,19 +263,27 @@ class AgentService:
 
         if not update_fields:
             return existing
-        
+
         update_fields.append(f"updated_at = ${param_idx}")
         params.append(now)
         param_idx += 1
-        
+
         params.append(agent_id)
+        id_idx = param_idx
+        param_idx += 1
+
+        # P1-5: tenant scope on the mutation (defense in depth)
+        org_clause = ""
+        if organization_id:
+            org_clause = f" AND organization_id = ${param_idx}"
+            params.append(organization_id)
 
         try:
             await self.db.execute(
                 f"""
                 UPDATE agents
                 SET {', '.join(update_fields)}
-                WHERE id = ${param_idx} AND deleted_at IS NULL
+                WHERE id = ${id_idx} AND deleted_at IS NULL{org_clause}
                 """,
                 *params
             )
@@ -280,47 +300,60 @@ class AgentService:
                 VALUES ($1, $2, $3, $4, $5, $6)
             """, str(uuid.uuid4()), agent_id, existing.get("connection_status"), new_status, operator_id, now)
 
-        return await self.get_agent_by_id(agent_id)
-    
-    async def delete_agent(self, agent_id: str) -> bool:
+        return await self.get_agent_by_id(agent_id, organization_id=organization_id)
+
+    async def delete_agent(self, agent_id: str, organization_id: Optional[str] = None) -> bool:
         now = datetime.now(timezone.utc).isoformat()
+        org_clause = " AND organization_id = $3" if organization_id else ""
+        params = [now, agent_id, organization_id] if organization_id else [now, agent_id]
         status = await self.db.execute(
-            "UPDATE agents SET deleted_at = $1 WHERE id = $2 AND deleted_at IS NULL",
-            now, agent_id
+            f"UPDATE agents SET deleted_at = $1 WHERE id = $2 AND deleted_at IS NULL{org_clause}",
+            *params
         )
         # Check if the execution returned 'UPDATE 1' or higher
         return int(status.split()[-1]) > 0
-    
-    async def restore_agent(self, agent_id: str) -> Optional[dict]:
+
+    async def restore_agent(self, agent_id: str, organization_id: Optional[str] = None) -> Optional[dict]:
         now = datetime.now(timezone.utc).isoformat()
+        org_clause = " AND organization_id = $3" if organization_id else ""
+        params = [now, agent_id, organization_id] if organization_id else [now, agent_id]
         status = await self.db.execute(
-            "UPDATE agents SET deleted_at = NULL, updated_at = $1 WHERE id = $2 AND deleted_at IS NOT NULL",
-            now, agent_id
+            f"UPDATE agents SET deleted_at = NULL, updated_at = $1 WHERE id = $2 AND deleted_at IS NOT NULL{org_clause}",
+            *params
         )
         if int(status.split()[-1]) == 0:
             return None
-        return await self.get_agent_by_id(agent_id)
+        return await self.get_agent_by_id(agent_id, organization_id=organization_id)
 
-    async def permanent_delete_agent(self, agent_id: str) -> bool:
+    async def permanent_delete_agent(self, agent_id: str, organization_id: Optional[str] = None) -> bool:
         """
         Permanently deletes an agent.
         Cascades Twilio audio purges, deletes events/logs, and nullifies lead assignments.
         """
+        # P1-5: verify the row belongs to the caller's org before any cascade.
+        if organization_id:
+            owner = await self.db.fetchval(
+                "SELECT 1 FROM agents WHERE id = $1 AND organization_id = $2 AND deleted_at IS NOT NULL",
+                agent_id, organization_id
+            )
+            if not owner:
+                return False
+
         # 1. Purge Twilio recordings
         logs = await self.db.fetch(
-            "SELECT recording_sid FROM call_logs WHERE agent_id = $1 AND recording_sid IS NOT NULL", 
+            "SELECT recording_sid FROM call_logs WHERE agent_id = $1 AND recording_sid IS NOT NULL",
             agent_id
         )
         for log in logs:
             self.twilio_svc.delete_recording(log["recording_sid"])
-            
+
         # 2. Cascade delete events and call logs
         await self.db.execute("DELETE FROM call_logs WHERE agent_id = $1", agent_id)
         await self.db.execute("DELETE FROM events WHERE agent_id = $1", agent_id)
-        
+
         # 3. SAFETY: Nullify agent_id on any associated leads (Do NOT delete the leads)
         await self.db.execute("UPDATE leads SET agent_id = NULL WHERE agent_id = $1", agent_id)
-        
+
         # 4. Final permanent deletion
         status = await self.db.execute(
             "DELETE FROM agents WHERE id = $1 AND deleted_at IS NOT NULL",
@@ -328,36 +361,55 @@ class AgentService:
         )
         return int(status.split()[-1]) > 0
 
-    async def bulk_permanent_delete(self, agent_ids: list[str]) -> int:
+    async def bulk_permanent_delete(self, agent_ids: list[str], organization_id: Optional[str] = None) -> int:
         count = 0
         for agent_id in agent_ids:
-            if await self.permanent_delete_agent(agent_id):
+            if await self.permanent_delete_agent(agent_id, organization_id=organization_id):
                 count += 1
         return count
 
-    async def bulk_restore(self, agent_ids: list[str]) -> int:
+    async def bulk_restore(self, agent_ids: list[str], organization_id: Optional[str] = None) -> int:
+        org_clause = " AND organization_id = $2" if organization_id else ""
+        params = [agent_ids, organization_id] if organization_id else [agent_ids]
         status = await self.db.execute(
-            "UPDATE agents SET deleted_at = NULL WHERE id = ANY($1)", 
-            agent_ids
+            f"UPDATE agents SET deleted_at = NULL WHERE id = ANY($1){org_clause}",
+            *params
         )
         return int(status.split()[-1])
 
-    async def empty_trash(self) -> int:
-        rows = await self.db.fetch("SELECT id FROM agents WHERE deleted_at IS NOT NULL")
+    async def empty_trash(self, organization_id: Optional[str] = None) -> int:
+        org_clause = " AND organization_id = $1" if organization_id else ""
+        params = [organization_id] if organization_id else []
+        rows = await self.db.fetch(
+            f"SELECT id FROM agents WHERE deleted_at IS NOT NULL{org_clause}",
+            *params
+        )
         count = 0
         for row in rows:
-            if await self.permanent_delete_agent(row["id"]):
+            if await self.permanent_delete_agent(row["id"], organization_id=organization_id):
                 count += 1
         return count
 
-    async def get_trashed_agents(self, page: int = 1, per_page: int = 50) -> tuple[list[dict], int]:
+    async def get_trashed_agents(self, page: int = 1, per_page: int = 50, organization_id: Optional[str] = None) -> tuple[list[dict], int]:
         offset = (page - 1) * per_page
-        total = await self.db.fetchval("SELECT COUNT(*) FROM agents WHERE deleted_at IS NOT NULL")
-        
-        rows = await self.db.fetch(
-            "SELECT * FROM agents WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT $1 OFFSET $2",
-            per_page, offset
-        )
+        org_clause = " AND organization_id = $3" if organization_id else ""
+        count_clause = " AND organization_id = $1" if organization_id else ""
+
+        if organization_id:
+            total = await self.db.fetchval(
+                f"SELECT COUNT(*) FROM agents WHERE deleted_at IS NOT NULL{count_clause}",
+                organization_id
+            )
+            rows = await self.db.fetch(
+                f"SELECT * FROM agents WHERE deleted_at IS NOT NULL{org_clause} ORDER BY deleted_at DESC LIMIT $1 OFFSET $2",
+                per_page, offset, organization_id
+            )
+        else:
+            total = await self.db.fetchval("SELECT COUNT(*) FROM agents WHERE deleted_at IS NOT NULL")
+            rows = await self.db.fetch(
+                "SELECT * FROM agents WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT $1 OFFSET $2",
+                per_page, offset
+            )
         return [dict(row) for row in rows], total or 0
 
     async def email_exists(self, email: str) -> bool:
