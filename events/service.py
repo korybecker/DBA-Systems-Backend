@@ -6,6 +6,12 @@ Handles CRUD for polymorphic events (lead follow-ups, agent meetings).
 
 Maps the API field `notes` to the DB column `outcome_notes`
 to match the SYSTEM_DESIGN.md schema.
+
+Lifecycle rules (DIAGRAMS.md 6c):
+- Past events are NEVER auto-soft-deleted; `deleted_at` is set only by
+  manual user deletion (trash), keeping historical timelines intact.
+- Finished/called-off events are marked via the `status` column
+  ('Completed'/'Canceled'), never via soft-delete.
 """
 
 from __future__ import annotations
@@ -198,29 +204,54 @@ class EventService:
             )
         return [dict(row) for row in rows], total or 0
 
+    async def _fetch_event(self, event_id: str) -> dict | None:
+        """Shared SELECT for the event response shape (notes maps outcome_notes)."""
+        row = await self.db.fetchrow(
+            """
+            SELECT id, lead_id, agent_id, event_time,
+                   outcome_notes AS notes,
+                   status, created_at, updated_at
+            FROM events WHERE id = $1
+            """,
+            event_id
+        )
+        return dict(row) if row else None
+
     async def update_event(self, event_id: str, data: UpdateEventRequest, organization_id: str | None = None) -> dict | None:
         now_utc = datetime.now(timezone.utc).isoformat()
-        
+
         updates = []
         values = []
         idx = 1
-        
+
         if data.notes is not None:
             updates.append(f"outcome_notes = ${idx}")
             values.append(data.notes)
             idx += 1
-            
+
         if data.event_time is not None:
             updates.append(f"event_time = ${idx}")
             values.append(data.event_time)
             idx += 1
-            
+
+        if data.status is not None:
+            # Explicit lifecycle transition: 'Completed' (finished) or
+            # 'Canceled' (called off). Never touches deleted_at.
+            updates.append(f"status = ${idx}")
+            values.append(data.status)
+            idx += 1
+        elif data.event_time is not None:
+            # DIAGRAMS.md 6c: Canceled --> Pending when rescheduled to a new
+            # event_time. An explicit status in the same request wins.
+            updates.append("status = CASE WHEN status = 'Canceled' THEN 'Pending' ELSE status END")
+
         if not updates:
-            return await self.get_event(event_id) # Optional: implement get_event or return None if no updates
-            
+            # No-op PATCH: return the current row (get_event never existed).
+            return await self._fetch_event(event_id)
+
         updates.append(f"updated_at = ${idx}")
         values.append(now_utc)
-        idx += 1 # <-- THIS WAS THE MISSING LINE!
+        idx += 1
 
         id_idx = idx
         values.append(event_id)

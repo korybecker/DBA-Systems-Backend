@@ -22,7 +22,11 @@ class CalendarService:
         """
         Fetch all events in the given calendar month, grouped by date.
 
-        Excludes canceled events and events linked to soft-deleted leads.
+        Returns every non-deleted event regardless of age or status —
+        Completed and Canceled events stay visible so users can inspect
+        historical dates (the frontend renders them with completed /
+        strikethrough styling). Only trashed events (deleted_at IS NOT NULL)
+        and events linked to soft-deleted leads are excluded.
         Returns a dict matching CalendarResponse:
         year, month, days (date -> list of CalendarDayItem-shaped dicts),
         total_count, day_counts.
@@ -49,7 +53,6 @@ class CalendarService:
             LEFT JOIN agents a ON e.agent_id = a.id
             WHERE e.event_time >= $1
               AND e.event_time < $2
-              AND e.status != 'Canceled'
               AND e.deleted_at IS NULL
               AND (e.lead_id IS NULL OR l.deleted_at IS NULL){org_clause}
             ORDER BY e.event_time ASC

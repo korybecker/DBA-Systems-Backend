@@ -32,10 +32,12 @@ router = APIRouter(prefix="/api", tags=["calendar"])
     response_model=CalendarResponse,
     summary="Get calendar events grouped by date",
     description=(
-        "Returns all events whose event_time falls within the requested "
-        "calendar month, excluding canceled events and events linked to "
-        "soft-deleted leads. Events are grouped by date (YYYY-MM-DD) and "
-        "sorted by event_time ASC within each date group."
+        "Returns all non-deleted events whose event_time falls within the "
+        "requested calendar month — including Completed and Canceled events "
+        "of any age, so historical dates remain inspectable — excluding only "
+        "trashed events and events linked to soft-deleted leads. Events are "
+        "grouped by date (YYYY-MM-DD) and sorted by event_time ASC within "
+        "each date group."
     ),
 )
 async def get_calendar(
