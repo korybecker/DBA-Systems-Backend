@@ -234,7 +234,7 @@ async def get_me(
         "email": profile.get("email"),
         "first_name": profile.get("first_name"),
         "last_name": profile.get("last_name"),
-        "role": profile.get("role", "ADMIN"),
+        "role": profile.get("role", "admin"),
         "prospect_dialer_access": bool(profile.get("prospect_dialer_access", 1)),
         "agent_dialer_access": bool(profile.get("agent_dialer_access", 1)),
         "organization": {

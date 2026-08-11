@@ -7,10 +7,11 @@ results in Responses. All SQL, Twilio API calls, and TwiML construction
 live in twilio_integration/service.py (CallService / TwilioService).
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, Query, status
 
 from auth.service import AuthService
-from core.deps import get_db, get_current_user
+from core.deps import ROLE_ADMIN, get_db, get_current_user, require_prospect_access
+from core.errors import problem as create_problem_detail
 from .schemas import SMSBatchRequest, DispositionCleanupRequest, VALID_DISPOSITIONS
 from .security import verify_twilio_signature
 from .service import CallService, get_twilio_service
@@ -43,8 +44,11 @@ async def get_voice_token(current_user: dict = Depends(get_current_user)):
         )
 
 @router.post("/sms/batch")
-async def queue_sms_batch(req: SMSBatchRequest, current_user: dict = Depends(get_current_user)):
-    """Queues a bulk SMS payload to Celery without blocking the HTTP response."""
+async def queue_sms_batch(req: SMSBatchRequest, current_user: dict = Depends(require_prospect_access)):
+    """
+    Queues a bulk SMS payload to Celery without blocking the HTTP response.
+    Domain scope: SMS batches target leads, so prospect access is required.
+    """
     # Dispatch to Celery background worker
     process_sms_batch.delay(req.leads, req.template)
     return {"status": "queued", "count": len(req.leads)}
@@ -145,7 +149,9 @@ async def voice_fallback_webhook(
     """
     form_data = await request.form()
     # P2-7: no payload logging (PII) — CallSid only.
-    print(f"⚠️ Call fallback triggered (CallSid: {form_data.get('CallSid')})")
+    # [FALLBACK] tag is ASCII-only: the former warning emoji's VS16 byte
+    # (0x8F) is undecodable under the Windows cp1252 locale (Semgrep MCP).
+    print(f"[FALLBACK] Call fallback triggered (CallSid: {form_data.get('CallSid')})")
 
     service = CallService(get_db(request))
     xml_response = await service.handle_voice_fallback(
@@ -183,7 +189,9 @@ async def recording_webhook(
     """
     form_data = await request.form()
     # P2-7: no payload logging (PII) — CallSid only.
-    print(f"🎙️ Recording callback received (CallSid: {form_data.get('CallSid')})")
+    # [RECORDING] tag is ASCII-only: the former microphone emoji's VS16 byte
+    # (0x8F) is undecodable under the Windows cp1252 locale (Semgrep MCP).
+    print(f"[RECORDING] Recording callback received (CallSid: {form_data.get('CallSid')})")
 
     call_sid = form_data.get("CallSid")
     recording_sid = form_data.get("RecordingSid")
@@ -253,7 +261,33 @@ async def get_call_logs(
     """
     Fetches call logs for a specific Lead or Agent.
     Protected: logs carry recording SIDs/URLs and dispositions (P0-2).
+    Domain scope: lead logs need prospect access, agent logs need agent
+    access (admins bypass) — the scope gate matches the record's domain.
     """
+    is_admin = current_user.get("role") == ROLE_ADMIN
+    if lead_id and not is_admin and not current_user.get("prospect_dialer_access", False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=status.HTTP_403_FORBIDDEN,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail="You do not have prospect dialer access. Contact your administrator.",
+                instance=request.url.path,
+            ),
+        )
+    if agent_id and not is_admin and not current_user.get("agent_dialer_access", False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=status.HTTP_403_FORBIDDEN,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail="You do not have agent dialer access. Contact your administrator.",
+                instance=request.url.path,
+            ),
+        )
+
     service = CallService(get_db(request))
     return await service.get_call_logs(lead_id=lead_id, agent_id=agent_id)
 

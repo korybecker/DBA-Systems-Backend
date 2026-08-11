@@ -64,8 +64,8 @@ async def create_employee(
     """
     POST /api/admin/team
 
-    Creates an ADMIN or COLD_CALLER account in the admin's organization,
-    with prospect/agent dialer access scopes for cold callers.
+    Creates an admin, manager, or employee account in the admin's
+    organization, with prospect/agent dialer access scopes for non-admins.
     """
     service = AdminService(get_db(request))
 

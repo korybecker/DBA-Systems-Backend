@@ -5,6 +5,11 @@ FastAPI router for Agent / Birddog Ledger endpoints.
 Based on SYSTEM_DESIGN.md Section 3.6.
 
 Thin HTTP layer: all database operations live in agents/service.py.
+
+Domain scope: every route requires agent-domain access
+(core.deps.require_agent_access — admins bypass, other roles need
+agent_dialer_access). This also gates the agent trash endpoints, so
+operators only see/restore soft-deleted agents inside their allowed domain.
 """
 
 from __future__ import annotations
@@ -15,7 +20,7 @@ from math import ceil
 from fastapi import APIRouter, Depends, Request, HTTPException, status, Query
 from fastapi.responses import Response
 
-from core.deps import get_current_user
+from core.deps import require_agent_access
 from core.models import BulkActionRequest
 from agents.schemas import (
     AgentCreateRequest,
@@ -54,7 +59,7 @@ router = APIRouter(prefix="/api/agents", tags=["agents"])
 async def create_agent(
     request: Request,
     data: AgentCreateRequest,
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_agent_access)
 ):
     """
     Create a new agent.
@@ -97,7 +102,7 @@ async def list_agents(
     search: Optional[str] = None,
     page: int = 1,
     per_page: int = 50,
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_agent_access)
 ):
     """
     List agents with optional status filter, search, and pagination.
@@ -137,7 +142,7 @@ async def list_trashed_agents(
     request: Request,
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=100),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_agent_access)
 ):
     """
     List all soft-deleted agents with pagination.
@@ -161,7 +166,7 @@ async def list_trashed_agents(
 async def bulk_restore_agents(
     request: Request,
     data: BulkActionRequest,
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_agent_access)
 ):
     service = AgentService(request.app.state.db)
     count = await service.bulk_restore(data.ids, organization_id=current_user.get("organization_id"))
@@ -171,7 +176,7 @@ async def bulk_restore_agents(
 async def bulk_permanent_delete_agents(
     request: Request,
     data: BulkActionRequest,
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_agent_access)
 ):
     service = AgentService(request.app.state.db)
     count = await service.bulk_permanent_delete(data.ids, organization_id=current_user.get("organization_id"))
@@ -180,7 +185,7 @@ async def bulk_permanent_delete_agents(
 @router.post("/trash/empty", summary="Empty the trash for agents")
 async def empty_agents_trash(
     request: Request,
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_agent_access)
 ):
     service = AgentService(request.app.state.db)
     count = await service.empty_trash(organization_id=current_user.get("organization_id"))
@@ -197,7 +202,7 @@ async def empty_agents_trash(
 async def get_agent(
     request: Request,
     agent_id: str,
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_agent_access)
 ):
     """
     Get a single agent by ID.
@@ -234,7 +239,7 @@ async def update_agent(
     request: Request,
     agent_id: str,
     data: AgentUpdateRequest,
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_agent_access)
 ):
     """
     Update an agent.
@@ -290,7 +295,7 @@ async def update_agent(
 async def restore_agent(
     request: Request,
     agent_id: str,
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_agent_access)
 ):
     """
     Restore a soft-deleted agent from trash.
@@ -324,7 +329,7 @@ async def restore_agent(
 async def permanent_delete_agent(
     request: Request,
     agent_id: str,
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_agent_access)
 ):
     """
     Permanently delete a soft-deleted agent from trash.
@@ -358,7 +363,7 @@ async def permanent_delete_agent(
 async def delete_agent(
     request: Request,
     agent_id: str,
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_agent_access)
 ):
     """
     Soft-delete an agent.

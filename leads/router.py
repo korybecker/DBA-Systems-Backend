@@ -33,7 +33,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
 from fastapi.responses import Response, StreamingResponse
 
 from apikeys.service import ApiKeysService
-from core.deps import get_db, get_current_user
+from core.deps import get_db, get_current_user, require_prospect_access
 from core.errors import problem as create_problem_detail
 from core.models import BulkActionRequest, DEFAULT_ORG_ID
 from core.ratelimit import rate_limit
@@ -59,6 +59,12 @@ logger = logging.getLogger(__name__)
 
 # Note: get_current_user is imported from core.deps and remains accessible as
 # leads.router.get_current_user for any legacy consumers.
+#
+# Domain scope: every protected route below requires prospect-domain access
+# (require_prospect_access — admins bypass, other roles need
+# prospect_dialer_access). This also gates the prospect trash endpoints, so
+# operators only see/restore soft-deleted leads inside their allowed domain.
+# The public ingest webhook keeps its own API-key gate (ingest_identity).
 
 
 async def verify_ingest_secret(request: Request) -> None:
@@ -200,7 +206,7 @@ async def ingest_lead(
 async def bulk_import_leads(
     request: Request,
     data: BulkImportRequest,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_prospect_access),
 ):
     """
     POST /api/leads/import
@@ -246,7 +252,7 @@ async def bulk_import_leads(
 )
 async def list_leads(
     request: Request,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_prospect_access),
     stage: Optional[str] = None,
     list_id: Optional[str] = None,
     agent_id: Optional[str] = None,
@@ -288,7 +294,7 @@ async def list_leads(
 @router.get("/leads/export")
 async def export_leads(
     request: Request,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_prospect_access),
 ):
     """
     GET /api/leads/export
@@ -323,7 +329,7 @@ async def export_leads(
 async def create_lead(
     request: Request,
     data: LeadCreateRequest,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_prospect_access),
 ):
     """
     POST /api/leads
@@ -365,7 +371,7 @@ async def list_trashed_leads(
     is_prospect: bool = Query(False, description="Filter for prospects vs leads"),
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=100),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_prospect_access),
 ):
     """
     GET /api/leads/trash
@@ -391,7 +397,7 @@ async def list_trashed_leads(
 async def bulk_restore_leads(
     request: Request,
     data: BulkActionRequest,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_prospect_access),
 ):
     service = LeadService(get_db(request))
     count = await service.bulk_restore(data.ids, organization_id=current_user.get("organization_id"))
@@ -401,7 +407,7 @@ async def bulk_restore_leads(
 async def bulk_permanent_delete_leads(
     request: Request,
     data: BulkActionRequest,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_prospect_access),
 ):
     service = LeadService(get_db(request))
     count = await service.bulk_permanent_delete(data.ids, organization_id=current_user.get("organization_id"))
@@ -411,7 +417,7 @@ async def bulk_permanent_delete_leads(
 async def empty_leads_trash(
     request: Request,
     is_prospect: bool = Query(False, description="Empty prospects or leads"),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_prospect_access),
 ):
     service = LeadService(get_db(request))
     count = await service.empty_trash(is_prospect=is_prospect, organization_id=current_user.get("organization_id"))
@@ -426,7 +432,7 @@ async def empty_leads_trash(
 async def get_lead(
     request: Request,
     lead_id: str,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_prospect_access),
 ):
     """
     GET /api/leads/{id}
@@ -465,7 +471,7 @@ async def update_lead(
     request: Request,
     lead_id: str,
     data: LeadUpdateRequest,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_prospect_access),
 ):
     """
     PATCH /api/leads/{id}
@@ -550,7 +556,7 @@ async def update_lead_stage(
     request: Request,
     lead_id: str,
     data: LeadStageUpdateRequest,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_prospect_access),
 ):
     """
     PATCH /api/leads/{id}/stage
@@ -616,7 +622,7 @@ async def update_lead_stage(
 async def delete_lead(
     request: Request,
     lead_id: str,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_prospect_access),
 ):
     """
     DELETE /api/leads/{id}
@@ -647,7 +653,7 @@ async def delete_lead(
 async def submit_lead(
     lead_id: str,
     request: Request,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_prospect_access),
 ):
     """
     PATCH /api/leads/{id}/submit
@@ -707,7 +713,7 @@ async def submit_lead(
 async def restore_lead(
     request: Request,
     lead_id: str,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_prospect_access),
 ):
     """
     POST /api/leads/{id}/restore
@@ -740,7 +746,7 @@ async def restore_lead(
 async def permanent_delete_lead(
     request: Request,
     lead_id: str,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_prospect_access),
 ):
     """
     DELETE /api/leads/{id}/permanent

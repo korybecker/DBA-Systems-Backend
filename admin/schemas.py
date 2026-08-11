@@ -17,7 +17,7 @@ from core.validation import (
 )
 
 
-VALID_ROLES = ("ADMIN", "COLD_CALLER")
+VALID_ROLES = ("admin", "manager", "employee")
 
 
 class EmployeeCreateRequest(BaseModel):
@@ -36,7 +36,7 @@ class EmployeeCreateRequest(BaseModel):
     @classmethod
     def _password_strength(cls, v: str) -> str:
         return validate_password_strength(v)
-    role: str = Field(default="COLD_CALLER", description="ADMIN or COLD_CALLER")
+    role: str = Field(default="employee", description="admin, manager, or employee")
     prospect_dialer_access: bool = True
     agent_dialer_access: bool = True
 

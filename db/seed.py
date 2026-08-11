@@ -26,6 +26,13 @@ SEED_PASSWORD_ENV_VARS = {
     "operator": "SEED_OPERATOR_PASSWORD",
 }
 
+# Migration 013 flipped the role column default to 'employee' — seeds must
+# assign roles explicitly so the bootstrap 'admin' account keeps full access.
+SEED_ROLES = {
+    "admin": "admin",
+    "operator": "employee",
+}
+
 # ─────────────────────────────────────────────────────────────────────────────
 # BILLING SEEDS — static infrastructure expenses (migration 009)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -84,10 +91,10 @@ async def seed_operators(db: asyncpg.Connection) -> None:
         # Changed ? to $1, $2, etc., and removed the tuple wrap for args
         await db.execute(
             """
-            INSERT INTO operators (id, username, password_hash, created_at, deleted_at)
-            VALUES ($1, $2, $3, $4, NULL)
+            INSERT INTO operators (id, username, password_hash, created_at, deleted_at, role)
+            VALUES ($1, $2, $3, $4, NULL, $5)
             """,
-            operator_id, username, password_hash, now
+            operator_id, username, password_hash, now, SEED_ROLES[username]
         )
 
     # Changed INSERT OR IGNORE to ON CONFLICT DO NOTHING

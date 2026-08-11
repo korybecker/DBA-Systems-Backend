@@ -4,13 +4,13 @@ backend/lists/service.py
 Service layer for the explicit List Claiming engine.
 
 Rules (per Phase 5A design):
-- A COLD_CALLER may hold at most MAX_ACTIVE_CLAIMS claimed lists at once,
-  across both Prospect and Agent lists. ADMINs are exempt from the cap.
-- COLD_CALLERs may only claim list types covered by their access scopes
-  (prospect_dialer_access / agent_dialer_access). ADMINs bypass scope checks.
+- An employee may hold at most MAX_ACTIVE_CLAIMS claimed lists at once,
+  across both Prospect and Agent lists. Admins are exempt from the cap.
+- Non-admin roles may only claim list types covered by their access scopes
+  (prospect_dialer_access / agent_dialer_access). Admins bypass scope checks.
 - Claims are atomic: the UPDATE only succeeds while the list is unclaimed,
   so two callers can never claim the same list concurrently.
-- Unclaiming is allowed for the claim owner; ADMINs may force-release any list.
+- Unclaiming is allowed for the claim owner; admins may force-release any list.
 """
 
 from __future__ import annotations
@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 from typing import Optional
 
 import asyncpg
+
+from core.deps import ROLE_ADMIN
 
 MAX_ACTIVE_CLAIMS = 2
 
@@ -98,7 +100,7 @@ class ListClaimService:
         Raises ListNotFoundError, ScopeForbiddenError, ClaimLimitReachedError,
         or AlreadyClaimedError.
         """
-        is_admin = user.get("role") == "ADMIN"
+        is_admin = user.get("role") == ROLE_ADMIN
         now = datetime.now(timezone.utc).isoformat()
 
         async with self.db.acquire() as conn:
@@ -108,7 +110,7 @@ class ListClaimService:
                     raise ListNotFoundError(list_id)
                 self._check_tenant_scope(lst, user)
 
-                # Scope gate for cold callers (admins dial everything).
+                # Scope gate for non-admin roles (admins dial everything).
                 if not is_admin:
                     list_type = (lst.get("list_type") or "PROSPECT").upper()
                     if list_type == "AGENT" and not user.get("agent_dialer_access", True):
@@ -155,10 +157,10 @@ class ListClaimService:
 
     async def unclaim_list(self, list_id: str, user: dict) -> dict:
         """
-        Release a claim. The owner may unclaim their own list; ADMINs may
+        Release a claim. The owner may unclaim their own list; admins may
         force-release any list (the "Admin Release" action).
         """
-        is_admin = user.get("role") == "ADMIN"
+        is_admin = user.get("role") == ROLE_ADMIN
 
         async with self.db.acquire() as conn:
             async with conn.transaction():

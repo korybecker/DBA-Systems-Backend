@@ -15,7 +15,11 @@ Routers must NOT redefine these locally — import from here instead:
   identity dict: {"authenticated": True, "sub": <username>, "username": <username>,
   "operator_id", "role", "organization_id", "prospect_dialer_access",
   "agent_dialer_access", "first_name", "last_name"}.
-- require_admin: builds on get_current_user and rejects non-ADMIN users (403).
+- require_admin: builds on get_current_user and rejects non-admin users (403).
+- require_prospect_access / require_agent_access: domain-scope gates for the
+  prospect vs. agent surfaces (/api/leads, /api/agents, dialer endpoints).
+  Admins bypass scope checks; every other role needs the matching
+  prospect_dialer_access / agent_dialer_access flag (403 otherwise).
 - bearer_scheme: the shared HTTPBearer security scheme.
 """
 
@@ -30,8 +34,12 @@ from auth.service import AuthService
 # HTTP Bearer security scheme - auto_error=False allows manual 401 handling
 bearer_scheme = HTTPBearer(auto_error=False)
 
-ROLE_ADMIN = "ADMIN"
-ROLE_COLD_CALLER = "COLD_CALLER"
+# Operator role vocabulary — mirrors the operators_role_check CHECK constraint
+# added by migration 013 (db/migrations/013_operator_hierarchy.py). Legacy
+# 'ADMIN'/'COLD_CALLER' values were normalized to 'admin'/'employee' there.
+ROLE_ADMIN = "admin"
+ROLE_MANAGER = "manager"
+ROLE_EMPLOYEE = "employee"
 
 
 def get_db(request: Request) -> asyncpg.Pool:
@@ -130,7 +138,7 @@ async def require_admin(
     current_user: dict = Depends(get_current_user),
 ) -> dict:
     """
-    Dependency that restricts an endpoint to ADMIN-role operators.
+    Dependency that restricts an endpoint to admin-role operators.
     Raises 403 (RFC 7807) for authenticated non-admin users.
     """
     if current_user.get("role") != ROLE_ADMIN:
@@ -145,3 +153,55 @@ async def require_admin(
             },
         )
     return current_user
+
+
+def _require_scope(
+    request: Request,
+    current_user: dict,
+    scope_field: str,
+    scope_label: str,
+) -> dict:
+    """
+    Shared domain-scope gate behind require_prospect_access /
+    require_agent_access. Admins bypass scope checks (matching the
+    list-claiming rule); every other role needs its scope flag set.
+    """
+    if current_user.get("role") == ROLE_ADMIN:
+        return current_user
+    if not current_user.get(scope_field, False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "type": "https://dba-system.example.com/errors/forbidden",
+                "title": "Forbidden",
+                "status": 403,
+                # Wording mirrors the list-claim scope gate (lists/router.py).
+                "detail": f"You do not have {scope_label} dialer access. Contact your administrator.",
+                "instance": request.url.path,
+            },
+        )
+    return current_user
+
+
+async def require_prospect_access(
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+) -> dict:
+    """
+    Dependency that restricts an endpoint to operators with prospect-domain
+    scope (admins bypass). Gates /api/leads and prospect dialer surfaces.
+    Raises 403 (RFC 7807) for authenticated operators without the scope.
+    """
+    return _require_scope(request, current_user, "prospect_dialer_access", "prospect")
+
+
+async def require_agent_access(
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+) -> dict:
+    """
+    Dependency that restricts an endpoint to operators with agent-domain
+    scope (admins bypass). Gates /api/agents and agent dialer surfaces.
+    Raises 403 (RFC 7807) for authenticated operators without the scope.
+    """
+    return _require_scope(request, current_user, "agent_dialer_access", "agent")

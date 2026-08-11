@@ -19,7 +19,8 @@ from auth.service import AuthService
 from lists.service import ListClaimService
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-VALID_ROLES = ("ADMIN", "COLD_CALLER")
+# Mirrors the operators_role_check CHECK constraint (migration 013).
+VALID_ROLES = ("admin", "manager", "employee")
 
 
 class EmailTakenError(Exception):
@@ -90,7 +91,7 @@ class AdminService:
                     "display_name": _display_name(emp),
                     "email": emp.get("email"),
                     "username": emp["username"],
-                    "role": emp.get("role") or "ADMIN",
+                    "role": emp.get("role") or "admin",
                     "is_active": bool(emp.get("is_active", 1)),
                     "prospect_dialer_access": bool(emp.get("prospect_dialer_access", 1)),
                     "agent_dialer_access": bool(emp.get("agent_dialer_access", 1)),
@@ -117,7 +118,7 @@ class AdminService:
         if not EMAIL_RE.match(email):
             raise ValueError("A valid email address is required.")
         if role not in VALID_ROLES:
-            raise ValueError("Role must be ADMIN or COLD_CALLER.")
+            raise ValueError("Role must be admin, manager, or employee.")
 
         existing = await self.db.fetchval(
             """
@@ -183,7 +184,7 @@ class AdminService:
         claimed lists so nothing stays locked.
         """
         if role is not None and role not in VALID_ROLES:
-            raise ValueError("Role must be ADMIN or COLD_CALLER.")
+            raise ValueError("Role must be admin, manager, or employee.")
 
         if is_active is False and employee_id == requesting_admin_id:
             raise SelfModificationError()
@@ -206,7 +207,7 @@ class AdminService:
                 emp = dict(row)
 
                 new_is_active = emp["is_active"] if is_active is None else (1 if is_active else 0)
-                new_role = role if role is not None else (emp.get("role") or "ADMIN")
+                new_role = role if role is not None else (emp.get("role") or "admin")
                 new_prospect = (
                     emp["prospect_dialer_access"] if prospect_dialer_access is None
                     else (1 if prospect_dialer_access else 0)

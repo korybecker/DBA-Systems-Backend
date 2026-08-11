@@ -24,6 +24,8 @@ from twilio.rest import Client
 from twilio.jwt.access_token import AccessToken
 from twilio.jwt.access_token.grants import VoiceGrant
 
+from core.deps import ROLE_ADMIN
+
 
 def _xml_attr(value: object) -> str:
     """
@@ -241,6 +243,13 @@ VOICEMAIL_TWIML = """<?xml version="1.0" encoding="UTF-8"?>
 
 EMPTY_TWIML = "<Response></Response>"
 
+# Returned when the dial-time scope backstop rejects an out-of-scope call:
+# the WebRTC caller hears the message instead of being bridged to the PSTN.
+SCOPE_REJECT_TWIML = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    "<Response><Say>Your account is not permitted to dial this record.</Say><Hangup/></Response>"
+)
+
 
 class CallService:
     """
@@ -318,6 +327,36 @@ class CallService:
                     else:
                         caller_id = self.twilio.get_next_caller_id()
                         await db.execute("UPDATE agents SET assigned_caller_id = $1 WHERE id = $2", caller_id, agent_row["id"])
+
+        # Domain-scope backstop at dial time: list claiming and the dialer
+        # queue fetches are scope-gated upstream, but a crafted WebRTC request
+        # could pass an arbitrary leadId/agentId — re-verify the operator's
+        # dialer scope against the resolved entity's domain before bridging.
+        # `operator_id` carries the WebRTC identity (the token's username), so
+        # accept username or id. Unresolvable/absent identities fall through
+        # (legacy behavior) — scoping applies only when the operator resolves.
+        if operator_id and (lead_id or agent_id):
+            scope_row = await db.fetchrow(
+                """
+                SELECT role, prospect_dialer_access, agent_dialer_access
+                FROM operators
+                WHERE (id = $1 OR LOWER(username) = LOWER($1))
+                  AND deleted_at IS NULL
+                """,
+                str(operator_id),
+            )
+            if scope_row and scope_row["role"] != ROLE_ADMIN:
+                has_scope = (
+                    bool(scope_row["agent_dialer_access"]) if agent_id
+                    else bool(scope_row["prospect_dialer_access"])
+                )
+                if not has_scope:
+                    domain = "agent" if agent_id else "prospect"
+                    # P2-7: no entity ids or phone numbers in logs (PII).
+                    # [BLOCKED] tag is ASCII-only: emoji bytes are undecodable
+                    # under the Windows cp1252 locale and break Semgrep MCP.
+                    print(f"[BLOCKED] Outbound call rejected: operator lacks {domain} dialer scope (CallSid: {call_sid})")
+                    return SCOPE_REJECT_TWIML
 
         # 4. Final Fallback if unlinked call
         if not caller_id:
