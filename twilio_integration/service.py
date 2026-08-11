@@ -416,6 +416,7 @@ class CallService:
         # customer leg connects (startConferenceOnEnter=true starts the room
         # immediately; endConferenceOnExit=true tears it down when the agent
         # hangs up).
+        # 1. Start the conference for the browser leg (WebRTC operator)
         call_id = str(uuid.uuid4())
         conference_name = f"conf_{call_id}"
         conference_callback = f"/api/twilio/webhooks/conference?call_id={call_id}"
@@ -448,17 +449,27 @@ class CallService:
                 datetime.now(timezone.utc).isoformat(),
             )
 
-        # P2-5: every interpolated value is XML-escaped — to_number and the
-        # callback query params originate from request data.
+        # 2. Dial the outbound customer phone number into the conference via Twilio REST API
+        if to_number and self.twilio.is_configured():
+            try:
+                self.twilio.client.conferences(conference_name).participants.create(
+                    from_=caller_id,
+                    to=to_number,
+                    start_conference_on_enter=True,
+                    end_conference_on_exit=True,
+                    record=True,
+                    recording_status_callback=f"{os.getenv('BACKEND_URL', '')}{recording_callback}",
+                )
+            except Exception as e:
+                print(f"[ERROR] Failed to dial customer participant into conference: {e}")
+
+        # 3. Return the browser TwiML: operator enters the conference quietly
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Dial callerId="{_xml_attr(caller_id)}" record="record-from-answer" machineDetection="Enable" amdStatusCallback="{_xml_attr(amd_callback)}">
-        <Conference startConferenceOnEnter="true" endConferenceOnExit="true" waitUrl="http://com.twilio.sounds.music.s3.amazonaws.com/ClockworkRings.mp3" beep="false" statusCallbackEvent="start end join leave" recordingStatusCallback="{_xml_attr(recording_callback)}" statusCallback="{_xml_attr(conference_callback)}">
+    <Dial>
+        <Conference startConferenceOnEnter="true" endConferenceOnExit="true" waitUrl="http://com.twilio.sounds.music.s3.amazonaws.com/ClockworkRings.mp3" beep="false" statusCallbackEvent="start end join leave" statusCallback="{_xml_attr(conference_callback)}">
             {_xml_attr(conference_name)}
         </Conference>
-        <Number>
-            {_xml_attr(to_number)}
-        </Number>
     </Dial>
 </Response>"""
 
