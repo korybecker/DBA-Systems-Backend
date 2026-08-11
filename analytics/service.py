@@ -276,9 +276,11 @@ class AnalyticsService:
         history_by_stage = {r["to_stage"]: r for r in stage_rows}
         current_by_stage = {r["kanban_stage"]: r["current_count"] for r in current_rows}
 
+        # 'Offer Generated' was removed (migration 010) — offers move straight
+        # to 'Offer Submitted' when sent, so the funnel skips it entirely.
         stage_order = [
             "Prospect", "Agent Listing", "Ingested",
-            "Offer Generated", "Offer Submitted", "Under Contract", "Dead",
+            "Offer Submitted", "Under Contract", "Dead",
         ]
         lead_funnel = []
         for stage in stage_order:
@@ -295,8 +297,7 @@ class AnalyticsService:
         lead_conversions = []
         funnel_pairs = [
             ("Prospect", "Ingested"),
-            ("Ingested", "Offer Generated"),
-            ("Offer Generated", "Offer Submitted"),
+            ("Ingested", "Offer Submitted"),
             ("Offer Submitted", "Under Contract"),
         ]
         for from_stage, to_stage in funnel_pairs:

@@ -28,11 +28,12 @@ from twilio_integration.service import TwilioService
 
 # Pipeline stage ordering for one-way ratchet logic
 # Lower index = earlier stage
+# ('Offer Generated' was removed — offers go straight to 'Offer Submitted'
+# when sent; see migration 010.)
 STAGE_ORDER = [
     "Prospect",
     "Agent Listing",
     "Ingested",
-    "Offer Generated",
     "Offer Submitted",
     "Under Contract",
     "Dead",
@@ -165,7 +166,7 @@ class LeadService:
             if current_stage == "Under Contract" or current_stage == "Dead":
                 contract_signed_at = None
 
-            if kanban_stage in ("Dead", "Prospect", "Ingested", "Offer Generated"):
+            if kanban_stage in ("Dead", "Prospect", "Ingested"):
                 if new_idx < _get_stage_index("Offer Submitted"):
                     offer_submitted_at = None
                     contract_signed_at = None
@@ -257,18 +258,42 @@ class LeadService:
 
         return await self.get_lead_by_id(lead_id, organization_id=organization_id)
 
-    async def update_lead_loi(self, lead_id: str, offer_type: str, loi_pdf_path: str, organization_id: Optional[str] = None) -> Optional[dict]:
+    async def update_lead_loi(self, lead_id: str, offer_type: str, loi_pdf_path: str, operator_id: Optional[str] = None, organization_id: Optional[str] = None) -> Optional[dict]:
+        """
+        Persist the generated LOI and advance the lead straight to
+        'Offer Submitted' — an offer cannot be generated without being
+        submitted, so the intermediate 'Offer Generated' stage was removed
+        (migration 010). Stamps offer_submitted_at on first submission only
+        (COALESCE ratchet) and writes the funnel audit trail.
+        """
         now = datetime.now(timezone.utc).isoformat()
+
+        current_lead = await self.get_lead_by_id(lead_id, organization_id=organization_id)
+        if current_lead is None:
+            return None
+        current_stage = current_lead["kanban_stage"]
+
         org_clause = " AND organization_id = $5" if organization_id else ""
         params = [offer_type, loi_pdf_path, now, lead_id, organization_id] if organization_id else [offer_type, loi_pdf_path, now, lead_id]
         status = await self.db.execute(f"""
             UPDATE leads
-            SET offer_type = $1, loi_pdf_path = $2, kanban_stage = 'Offer Generated', updated_at = $3
+            SET offer_type = $1,
+                loi_pdf_path = $2,
+                kanban_stage = 'Offer Submitted',
+                offer_submitted_at = COALESCE(offer_submitted_at, $3),
+                updated_at = $3
             WHERE id = $4 AND deleted_at IS NULL{org_clause}
         """, *params)
 
         if int(status.split()[-1]) == 0:
             return None
+
+        # Funnel audit trail — only record actual transitions
+        if current_stage != "Offer Submitted":
+            await self.db.execute("""
+                INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
+            """, str(uuid.uuid4()), lead_id, current_stage, operator_id, now)
 
         return await self.get_lead_by_id(lead_id, organization_id=organization_id)
 
@@ -600,12 +625,15 @@ class LeadService:
         # 3. Create the new agent and assign them to this list
         # P1-5: scraped agents belong to the default organization (the
         # public ingest webhook carries no operator identity).
+        # source='Zillow': this resolver only runs for bookmarklet scrapes,
+        # which exclusively target zillow.com.
         return await agent_service.create_agent({
             "full_name": agent_name,
             "email": agent_email,
             "phone": agent_phone,
             "connection_status": "Cold",
-            "list_id": list_id  # <--- Link the agent to the new market list!
+            "list_id": list_id,  # <--- Link the agent to the new market list!
+            "source": "Zillow",
         }, organization_id=DEFAULT_ORG_ID)
 
     async def ingest_webhook_lead(self, data: WebhookIngestRequest) -> str:
@@ -616,6 +644,18 @@ class LeadService:
         agent details are supplied without an explicit agent_id), and creates
         the lead. Returns the new lead id.
         """
+        # Only pass kanban_stage if explicitly set to "Agent Listing";
+        # otherwise let create_lead default to "Ingested"
+        kanban_stage = data.kanban_stage if data.kanban_stage == "Agent Listing" else "Ingested"
+
+        # Zillow bookmarklet scrapes arrive as 'Agent Listing' with embedded
+        # agent fields. Older bookmarklet builds did not send lead_source, so
+        # backstop the attribution here — every scraped listing must carry
+        # lead_source='Zillow' even from a stale bookmarklet install.
+        lead_source = data.lead_source
+        if kanban_stage == "Agent Listing" and not lead_source:
+            lead_source = "Zillow"
+
         # Note: listed_price is already converted to cents (or None) by Pydantic
         # validator; price_cuts is converted to a JSON string of cents here.
         lead_data = {
@@ -631,11 +671,9 @@ class LeadService:
             "raw_description": data.raw_description,
             "owner_name": data.owner_name,
             "owner_phone": data.owner_phone,
-            "lead_source": data.lead_source,
+            "lead_source": lead_source,
             "agent_id": data.agent_id,
-            # Only pass kanban_stage if explicitly set to "Agent Listing";
-            # otherwise let create_lead default to "Ingested"
-            "kanban_stage": data.kanban_stage if data.kanban_stage == "Agent Listing" else "Ingested",
+            "kanban_stage": kanban_stage,
         }
 
         if data.agent_id is None and data.agent_name and data.agent_email and data.agent_phone:

@@ -275,7 +275,8 @@ class OfferService:
         share only the core). Semantics preserved from the original /draft-offer:
 
         - agents dialer: accept a lead id directly, or fall back to an agent id
-          (reusing an existing lead match or creating an 'Offer Generated' lead).
+          (reusing an existing lead match or creating an 'Ingested' lead —
+          the official send path moves it straight to 'Offer Submitted').
         - prospects dialer: the id must be an existing lead.
         - `seller_email` is upserted onto the lead when provided.
 
@@ -331,9 +332,12 @@ class OfferService:
                     lead_data = dict(existing_lead)
                 else:
                     new_lead_id = str(uuid.uuid4())
+                    # New leads enter at 'Ingested'; send_offer moves them
+                    # straight to 'Offer Submitted' once the envelope is
+                    # dispatched ('Offer Generated' was removed, migration 010).
                     inserted_lead = await db.fetchrow("""
                         INSERT INTO leads (id, owner_name, owner_phone, owner_email, address, kanban_stage, agent_id, created_at, updated_at, organization_id)
-                        VALUES ($1, $2, $3, $4, $5, 'Offer Generated', $6, $7, $7, $8)
+                        VALUES ($1, $2, $3, $4, $5, 'Ingested', $6, $7, $7, $8)
                         RETURNING id
                     """, new_lead_id, agent['full_name'], agent['phone'], seller_email, agent.get('office_address') or 'On-Market Listing', entity_id, now_iso, organization_id)
 
@@ -456,13 +460,18 @@ class OfferService:
             "contract_type": contract_type
         }
 
-    async def send_offer(self, req: SendOfferRequest, organization_id: Optional[str] = None) -> dict:
+    async def send_offer(self, req: SendOfferRequest, organization_id: Optional[str] = None, operator_id: Optional[str] = None) -> dict:
         """
         Official signature path: render the token-bearing contract, extract
         placeholder positions, and dispatch the Documenso envelope with a dynamic
         recipient array (Buyer r1 + Seller r2, plus Agent r3 iff
         require_agent_signature). The model validator has already guaranteed agent
         identity is present when the flag is set.
+
+        A dispatched envelope IS the offer submission — the lead moves straight
+        to 'Offer Submitted' (the intermediate 'Offer Generated' stage was
+        removed in migration 010), stamping offer_submitted_at on first send
+        and writing the funnel audit trail.
         """
         now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -510,16 +519,32 @@ class OfferService:
         )
         document_id = documenso_res["document_id"]
 
-        # Commit state, document tracking, and offer economics to database
+        # Commit state, document tracking, and offer economics to database.
+        # The offer cannot be generated without being submitted, so the lead
+        # skips the removed 'Offer Generated' stage and lands directly on
+        # 'Offer Submitted'. offer_submitted_at is a COALESCE ratchet: a
+        # re-sent envelope never moves the original submission timestamp.
+        current_stage = await self.db.fetchval(
+            "SELECT kanban_stage FROM leads WHERE id = $1", lead_id
+        )
+
         await self.db.execute("""
             UPDATE leads
-            SET kanban_stage = 'Offer Generated',
+            SET kanban_stage = 'Offer Submitted',
                 updated_at = $1,
                 documenso_document_id = $2,
                 offer_price = $3,
-                offer_sent_at = $1
+                offer_sent_at = $1,
+                offer_submitted_at = COALESCE(offer_submitted_at, $1)
             WHERE id = $4
         """, now_iso, document_id, int(round(req.purchase_price * 100)), lead_id)
+
+        # Funnel audit trail — only record actual transitions (operator-driven)
+        if current_stage and current_stage != "Offer Submitted":
+            await self.db.execute("""
+                INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
+            """, str(uuid.uuid4()), lead_id, current_stage, operator_id, now_iso)
 
         return {
             "status": "success",

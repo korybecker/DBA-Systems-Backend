@@ -35,10 +35,14 @@ class LOIService:
         self.outputs_dir = Path(outputs_dir)
         self.leads = LeadService(db)
 
-    async def generate_loi(self, lead_id: str, lead: dict, offer_type: str, data: dict, organization_id: Optional[str] = None) -> str:
+    async def generate_loi(self, lead_id: str, lead: dict, offer_type: str, data: dict, operator_id: Optional[str] = None, organization_id: Optional[str] = None) -> str:
         """
         Generate an LOI PDF for the lead with the given offer terms,
         persist offer_type/loi_pdf_path on the lead, and return the pdf_url.
+
+        Generation is inseparable from submission: the lead advances straight
+        to 'Offer Submitted' (the 'Offer Generated' stage was removed in
+        migration 010) via update_lead_loi.
 
         Raises LOIValidationError for invalid offer_type or missing
         offer-type-specific fields.
@@ -133,8 +137,13 @@ class LOIService:
                 f"Invalid offer_type '{offer_type}'. Must be one of: Cash, Subject-To, Seller Finance."
             )
 
-        # Update lead with offer_type and loi_pdf_path (P1-5: org-scoped)
-        await self.leads.update_lead_loi(lead_id, offer_type, pdf_path, organization_id=organization_id)
+        # Update lead with offer_type/loi_pdf_path and advance it to
+        # 'Offer Submitted' (P1-5: org-scoped; operator recorded for the
+        # funnel audit trail).
+        await self.leads.update_lead_loi(
+            lead_id, offer_type, pdf_path,
+            operator_id=operator_id, organization_id=organization_id,
+        )
 
         filename = Path(pdf_path).name
         return f"/api/loi/{filename}"

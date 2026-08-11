@@ -94,7 +94,9 @@ async def send_offer(
     service = OfferService(get_db(request))
     try:
         return await service.send_offer(
-            req, organization_id=current_user.get("organization_id")
+            req,
+            organization_id=current_user.get("organization_id"),
+            operator_id=current_user.get("sub"),
         )
     except OfferError as e:
         raise HTTPException(status_code=e.status_code, detail=e.detail)

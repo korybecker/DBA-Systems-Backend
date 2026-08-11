@@ -118,6 +118,7 @@ async def generate_loi(
     try:
         pdf_url = await service.generate_loi(
             lead_id, lead, offer_type, data,
+            operator_id=current_user.get("sub"),
             organization_id=current_user.get("organization_id"),
         )
         return LOIGenerateResponse(pdf_url=pdf_url)
