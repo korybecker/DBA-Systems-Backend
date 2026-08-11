@@ -150,20 +150,6 @@ async def init_database() -> None:
             )
         """)
 
-        # Create drip_actions table
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS drip_actions (
-                id TEXT PRIMARY KEY,
-                lead_id TEXT NOT NULL,
-                action_type TEXT NOT NULL CHECK (action_type IN ('email', 'sms')),
-                template_key TEXT NOT NULL,
-                scheduled_at TEXT NOT NULL,
-                executed_at TEXT,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (lead_id) REFERENCES leads(id) ON DELETE CASCADE
-            )
-        """)
-
         # Create loi_templates table
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS loi_templates (
@@ -213,7 +199,6 @@ async def init_database() -> None:
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_offer_submitted_at ON leads(offer_submitted_at)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_contract_signed_at ON leads(contract_signed_at)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_connection_status ON agents(connection_status)")
-        await conn.execute("CREATE INDEX IF NOT EXISTS idx_drip_actions_lead_id ON drip_actions(lead_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_deleted_at ON leads(deleted_at)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_deleted_at ON agents(deleted_at)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_list_id ON leads(list_id)")

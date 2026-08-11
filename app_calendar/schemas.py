@@ -35,7 +35,7 @@ class CalendarDayItem(BaseModel):
         None, description="Listed price in dollars (converted from cents, from lead)"
     )
     lead_source: Optional[str] = Field(None, description="Lead origin channel (from lead)")
-    lead_notes: Optional[str] = Field(None, description="Latest note or drip action text")
+    lead_notes: Optional[str] = Field(None, description="Latest note text (from event outcome)")
 
     # Joined fields from agents table
     agent_name: Optional[str] = Field(None, description="Agent full name (from agent)")
