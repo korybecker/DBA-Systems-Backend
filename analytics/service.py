@@ -377,7 +377,7 @@ class AnalyticsService:
         pocket = await self.db.fetchrow(
             f"""
             SELECT
-                COUNT(*) FILTER (WHERE l.kanban_stage = 'Agent Listing') AS pocket_listings,
+                COUNT(*) FILTER (WHERE l.kanban_stage = 'Agent Listing' AND a.connection_status = 'Active Deals') AS pocket_listings,
                 COUNT(DISTINCT a.id) FILTER (WHERE a.connection_status = 'Active Deals') AS active_agents
             FROM agents a
             LEFT JOIN leads l ON l.agent_id = a.id AND l.deleted_at IS NULL
