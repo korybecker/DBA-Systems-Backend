@@ -416,8 +416,7 @@ class CallService:
         # customer leg connects (startConferenceOnEnter=true starts the room
         # immediately; endConferenceOnExit=true tears it down when the agent
         # hangs up).
-        # 1. Start the conference for the browser leg (WebRTC operator)
-        # Create initial call record on call initiation
+        # 1. Create initial call record on call initiation
         if call_sid:
             log_id = str(uuid.uuid4())
             now = datetime.now(timezone.utc).isoformat()
@@ -429,7 +428,7 @@ class CallService:
                     operator_id = COALESCE(EXCLUDED.operator_id, call_logs.operator_id)
             """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, operator_id, now)
 
-        # 1. Start tracking the conference for the browser leg
+        # 2. Start tracking the conference for the browser leg
         call_id = str(uuid.uuid4())
         conference_name = f"conf_{call_id}"
         conference_callback = f"/api/twilio/webhooks/conference?call_id={call_id}"
@@ -455,7 +454,7 @@ class CallService:
                 "agent" if agent_id else "prospect", datetime.now(timezone.utc).isoformat(),
             )
 
-        # 2. Dial the outbound customer into the conference via Twilio REST API
+        # 3. Dial the outbound customer into the conference via Twilio REST API
         if to_number and self.twilio.is_configured():
             try:
                 # Resolve absolute URL for Twilio REST API callbacks
@@ -464,9 +463,9 @@ class CallService:
                 self.twilio.client.conferences(conference_name).participants.create(
                     from_=caller_id,
                     to=to_number,
-                    early_media=True,                 # Pipes the PSTN ringing tone to the operator
-                    end_conference_on_exit=True,      # Ends the call if the customer hangs up
-                    machine_detection="Enable",
+                    early_media=True,
+                    end_conference_on_exit=True,
+                    machine_detection="DetectMessageEnd",  # Kimi's Fix: Wait for the beep, don't guess at start
                     amd_status_callback=f"{base_url}{amd_callback}",
                     record=True,
                     recording_status_callback=f"{base_url}{recording_callback}"
@@ -474,7 +473,7 @@ class CallService:
             except Exception as e:
                 print(f"[ERROR] Failed to dial customer participant into conference: {e}")
 
-        # 3. Return the browser TwiML: operator enters the conference silently and hears the early_media ringing
+        # 4. Return the browser TwiML: operator enters the conference silently and hears the early_media ringing
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Dial>
@@ -1032,8 +1031,8 @@ class CallService:
         Answering Machine Detection: on a machine result, move the contact to
         the No Answer list and redirect the live call to a TTS voicemail drop.
         """
-        # If an answering machine was detected
-        if answered_by in ("machine_start", "machine_end_beep", "machine_end_silence", "machine_end_other"):
+        # If an answering machine was detected (REMOVED 'machine_start' to prevent false positives on fast human answers)
+        if answered_by in ("machine_end_beep", "machine_end_silence", "machine_end_other"):
             print(f"📠 Answering machine detected on CallSid {call_sid} ({answered_by}). Executing VM drop...")
 
             # 1. Update contact list in DB to 'No Answer'
