@@ -411,6 +411,11 @@ class CallService:
         # tracked so the active-calls endpoint and coaching join can resolve it
         # (only when the calling operator resolves — legacy/untracked calls
         # still bridge, just without coaching).
+        # waitUrl="" suppresses Twilio's default hold music so the operator
+        # hears a normal ring path instead of elevator music while the
+        # customer leg connects (startConferenceOnEnter=true starts the room
+        # immediately; endConferenceOnExit=true tears it down when the agent
+        # hangs up).
         call_id = str(uuid.uuid4())
         conference_name = f"conf_{call_id}"
         conference_callback = f"/api/twilio/webhooks/conference?call_id={call_id}"
@@ -448,7 +453,7 @@ class CallService:
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Dial callerId="{_xml_attr(caller_id)}" record="record-from-answer" machineDetection="Enable" amdStatusCallback="{_xml_attr(amd_callback)}">
-        <Conference startConferenceOnEnter="true" endConferenceOnExit="true" recordingStatusCallback="{_xml_attr(recording_callback)}" statusCallback="{_xml_attr(conference_callback)}">
+        <Conference startConferenceOnEnter="true" endConferenceOnExit="true" waitUrl="" beep="false" recordingStatusCallback="{_xml_attr(recording_callback)}" statusCallback="{_xml_attr(conference_callback)}">
             {_xml_attr(conference_name)}
         </Conference>
         <Number>
@@ -946,13 +951,22 @@ class CallService:
         - whisper: coach + unmuted -> hears everyone, only the coached agent
                    hears the manager
         - barge:   no coach, unmuted -> full 3-way conversation
+
+        Coach legs never end the conference on exit (agent owns the room) and
+        use waitUrl="" so a late join does not play hold music.
         """
+        # Shared flags for every coach leg: join quietly, leave without
+        # tearing down the agent↔customer conference.
+        base = (
+            'startConferenceOnEnter="false" endConferenceOnExit="false" '
+            'waitUrl="" beep="false"'
+        )
         if mode == "listen":
-            attrs = f'muted="true" coach="{_xml_attr(coach_call_sid or "")}"'
+            attrs = f'{base} muted="true" coach="{_xml_attr(coach_call_sid or "")}"'
         elif mode == "whisper":
-            attrs = f'muted="false" coach="{_xml_attr(coach_call_sid or "")}"'
+            attrs = f'{base} muted="false" coach="{_xml_attr(coach_call_sid or "")}"'
         elif mode == "barge":
-            attrs = 'muted="false"'
+            attrs = f'{base} muted="false"'
         else:
             # Unknown mode on a public webhook — fail safe, no PII surfaced.
             return EMPTY_TWIML
