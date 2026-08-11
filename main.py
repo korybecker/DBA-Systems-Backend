@@ -29,6 +29,7 @@ from organizations.router import router as organizations_router
 from lists.router import router as lists_router
 from admin.router import router as admin_router
 from billing.router import router as billing_router
+from apikeys.router import router as apikeys_router
 
 
 # Global database pool for the app
@@ -202,6 +203,7 @@ app.include_router(organizations_router)
 app.include_router(lists_router)
 app.include_router(admin_router)
 app.include_router(billing_router)
+app.include_router(apikeys_router)
 
 @app.get("/")
 async def root():

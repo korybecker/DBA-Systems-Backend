@@ -540,7 +540,9 @@ class LeadService:
     # Webhook ingestion
     # ==========================================================================
 
-    async def get_or_create_agent_campaign_list(self, list_name: str) -> str:
+    async def get_or_create_agent_campaign_list(
+        self, list_name: str, organization_id: Optional[str] = None
+    ) -> str:
         """Find an AGENT campaign list by name, creating it when missing."""
         list_id = await self.db.fetchval(
             "SELECT id FROM campaign_lists WHERE name = $1 AND list_type = 'AGENT'",
@@ -550,14 +552,15 @@ class LeadService:
         if not list_id:
             list_id = str(uuid.uuid4())
             now = datetime.now(timezone.utc).isoformat()
-            # P1-5: ingest-created lists belong to the default organization,
-            # matching the ingested leads/agents they hold.
+            # Ingest-created lists belong to the scraping operator's
+            # organization (API-key identity); the legacy no-identity path
+            # falls back to the default organization.
             await self.db.execute(
                 """
                 INSERT INTO campaign_lists (id, name, list_type, created_at, organization_id)
                 VALUES ($1, $2, 'AGENT', $3, $4)
                 """,
-                list_id, list_name, now, DEFAULT_ORG_ID
+                list_id, list_name, now, organization_id or DEFAULT_ORG_ID
             )
 
         return list_id
@@ -568,6 +571,7 @@ class LeadService:
         agent_email: str,
         agent_phone: str,
         address: Optional[str] = None,
+        organization_id: Optional[str] = None,
     ) -> str:
         """
         Resolve the scraped listing agent to a single canonical agents row.
@@ -620,11 +624,12 @@ class LeadService:
                 list_name = f"{city}, {state}"
 
         # 2. Find or create the Agent Campaign List for this market
-        list_id = await self.get_or_create_agent_campaign_list(list_name)
+        list_id = await self.get_or_create_agent_campaign_list(list_name, organization_id)
 
         # 3. Create the new agent and assign them to this list
-        # P1-5: scraped agents belong to the default organization (the
-        # public ingest webhook carries no operator identity).
+        # Scraped agents belong to the scraping operator's organization
+        # (API-key identity); the legacy no-identity path falls back to the
+        # default organization (formerly unconditional, P1-5).
         # source='Zillow': this resolver only runs for bookmarklet scrapes,
         # which exclusively target zillow.com.
         return await agent_service.create_agent({
@@ -634,15 +639,21 @@ class LeadService:
             "connection_status": "Cold",
             "list_id": list_id,  # <--- Link the agent to the new market list!
             "source": "Zillow",
-        }, organization_id=DEFAULT_ORG_ID)
+        }, organization_id=organization_id or DEFAULT_ORG_ID)
 
-    async def ingest_webhook_lead(self, data: WebhookIngestRequest) -> str:
+    async def ingest_webhook_lead(
+        self, data: WebhookIngestRequest, organization_id: Optional[str] = None
+    ) -> str:
         """
         Ingest a new lead from the bookmarklet webhook.
 
         Maps the request onto lead columns, resolves the scraped agent (when
         agent details are supplied without an explicit agent_id), and creates
         the lead. Returns the new lead id.
+
+        organization_id comes from the operator's API-key identity; the
+        legacy no-identity path (deprecated shared secret) passes None and
+        falls back to the default organization.
         """
         # Only pass kanban_stage if explicitly set to "Agent Listing";
         # otherwise let create_lead default to "Ingested"
@@ -682,11 +693,15 @@ class LeadService:
                 agent_email=data.agent_email,
                 agent_phone=data.agent_phone,
                 address=data.address,
+                organization_id=organization_id,
             )
 
-        # P1-5: the public webhook carries no operator identity, so ingested
-        # rows are attributed to the default organization.
-        return await self.create_lead(lead_data, organization_id=DEFAULT_ORG_ID)
+        # API-key-authenticated scrapes attribute rows to the operator's
+        # organization; the legacy no-identity path (P1-5) falls back to the
+        # default organization.
+        return await self.create_lead(
+            lead_data, organization_id=organization_id or DEFAULT_ORG_ID
+        )
 
     # ==========================================================================
     # CSV export

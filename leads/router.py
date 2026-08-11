@@ -9,7 +9,7 @@ responses. All SQL, external API calls, and data transformations live in
 leads/service.py. Shared dependencies come from core/.
 
 Based on SYSTEM_DESIGN.md contracts:
-- POST /api/webhook/ingest (Public)
+- POST /api/webhook/ingest (API-key authenticated; legacy shared-secret deprecated)
 - POST /api/leads/import (Protected, bulk CSV import)
 - GET /api/leads (Protected)
 - GET /api/leads/{id} (Protected)
@@ -32,9 +32,10 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
 from fastapi.responses import Response, StreamingResponse
 
+from apikeys.service import ApiKeysService
 from core.deps import get_db, get_current_user
 from core.errors import problem as create_problem_detail
-from core.models import BulkActionRequest
+from core.models import BulkActionRequest, DEFAULT_ORG_ID
 from core.ratelimit import rate_limit
 from leads.schemas import (
     WebhookIngestRequest,
@@ -64,11 +65,11 @@ async def verify_ingest_secret(request: Request) -> None:
     """
     P1-3: shared-secret gate for the public ingest webhook.
 
-    When INGEST_WEBHOOK_SECRET is configured, requests must carry it in the
-    X-Ingest-Secret header (the operator bookmarklet sends it). When the env
-    var is not configured, the check is skipped with a warning so existing
-    bookmarklets keep working until the secret is deployed — production MUST
-    configure it.
+    DEPRECATED: superseded by per-operator API keys (see ingest_identity).
+    Retained for one release so legacy bookmarklets keep working during the
+    transition. When INGEST_WEBHOOK_SECRET is configured, requests must carry
+    it in the X-Ingest-Secret header. When the env var is not configured, the
+    check is skipped with a warning.
     """
     expected = os.getenv("INGEST_WEBHOOK_SECRET")
     if not expected:
@@ -92,6 +93,50 @@ async def verify_ingest_secret(request: Request) -> None:
         )
 
 
+async def ingest_identity(request: Request) -> Optional[dict]:
+    """
+    Authentication gate for the ingest webhook.
+
+    Primary path: a per-operator API key in `Authorization: Bearer dba_...`
+    (created in Settings → API Keys). The key authenticates the operator and
+    scopes the request to ingest only; the returned identity lets the service
+    attribute scraped rows to the operator's organization.
+
+    Legacy path (deprecated): the X-Ingest-Secret shared secret, or — while
+    INGEST_WEBHOOK_SECRET is unset — no credential at all. Both legacy forms
+    return None (no operator identity) so rows fall back to the default
+    organization. A `dba_`-prefixed bearer token that fails validation is a
+    hard 401, never a silent downgrade to the legacy path.
+    """
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer dba_"):
+        raw_key = auth_header.removeprefix("Bearer ").strip()
+        service = ApiKeysService(get_db(request))
+        identity = await service.authenticate_ingest_key(raw_key)
+        if identity is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=create_problem_detail(
+                    status_code=401,
+                    error_type="https://dba-system.example.com/errors/auth-failed",
+                    title="Authentication Failed",
+                    detail="Invalid, revoked, or expired API key.",
+                    instance=request.url.path,
+                ),
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return identity
+
+    # Legacy path — no operator identity available.
+    await verify_ingest_secret(request)
+    logger.warning(
+        "Ingest webhook called without an operator API key (legacy path) — "
+        "rows will be attributed to the default organization. Create a key in "
+        "Settings → API Keys and update the bookmarklet."
+    )
+    return None
+
+
 # ==============================================================================
 # PUBLIC WEBHOOK ENDPOINT
 # ==============================================================================
@@ -101,30 +146,40 @@ async def verify_ingest_secret(request: Request) -> None:
     response_model=WebhookIngestResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Ingest a new lead from bookmarklet",
-    description="Public endpoint for operator-executed bookmarklet to submit listing data."
+    description="API-key authenticated endpoint for the operator-executed bookmarklet to submit listing data."
 )
 async def ingest_lead(
     request: Request,
     data: WebhookIngestRequest,
-    # P1-3: shared-secret gate (when configured) + P1-7 flood throttle.
-    _secret: None = Depends(verify_ingest_secret),
+    # Operator API key (primary) or legacy shared secret (deprecated) +
+    # P1-7 flood throttle.
+    identity: Optional[dict] = Depends(ingest_identity),
     _limited: None = Depends(rate_limit("webhook-ingest", 30, 60)),
 ):
     """
     POST /api/webhook/ingest
 
-    Public endpoint (shared-secret gated when INGEST_WEBHOOK_SECRET is set)
-    that ingests a new lead. The lead is placed in 'Ingested' stage by default.
+    Ingests a new lead from the Zillow bookmarklet. Authenticated by a
+    per-operator API key (`Authorization: Bearer dba_...`); the legacy
+    X-Ingest-Secret shared-secret path is deprecated but still accepted
+    during the transition. The lead is placed in 'Ingested' stage by default.
 
     Per SYSTEM_DESIGN.md Section 3.2:
     - Request: WebhookIngestRequest with source_url (nullable), address, listed_price (nullable), etc.
     - Response 201 Created with lead_id
-    - Response 403 when the ingest secret is configured but missing/invalid
+    - Response 401 when a `dba_` API key is presented but invalid/revoked
+    - Response 403 when the legacy ingest secret is configured but missing/invalid
     - Response 422 for validation errors
     - Response 429 when the per-IP rate limit is exceeded
     """
+    # Direct handler calls in tests bypass FastAPI DI, so the dependency
+    # sentinel arrives instead of an identity dict — normalize to None.
+    if not isinstance(identity, dict):
+        identity = None
+    organization_id = identity.get("organization_id") if identity else None
+
     service = LeadService(get_db(request))
-    lead_id = await service.ingest_webhook_lead(data)
+    lead_id = await service.ingest_webhook_lead(data, organization_id=organization_id)
     return WebhookIngestResponse(lead_id=lead_id)
 
 
