@@ -35,6 +35,22 @@ def _xml_attr(value: object) -> str:
     """
     return _xml_escape(str(value))
 
+
+def _parse_iso(value: str | None) -> datetime | None:
+    """Parse an ISO-8601 TEXT timestamp (with or without a trailing Z)."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _display_name(row: dict) -> str:
+    """Operator display name: 'First Last', falling back to the username."""
+    full = f"{row.get('first_name') or ''} {row.get('last_name') or ''}".strip()
+    return full or row.get("username") or "Unknown"
+
 class TwilioService:
     def __init__(self):
         # Base credentials
@@ -388,11 +404,53 @@ class CallService:
                     operator_id = COALESCE(EXCLUDED.operator_id, call_logs.operator_id)
             """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, operator_id, now)
 
+        # Live-coaching session: every outbound call executes inside a Twilio
+        # Conference room (conf_{call_id}) so managers can listen / whisper /
+        # barge. The browser (agent) leg joins the conference first; the
+        # customer <Number> is dialed into the same conference. The session is
+        # tracked so the active-calls endpoint and coaching join can resolve it
+        # (only when the calling operator resolves — legacy/untracked calls
+        # still bridge, just without coaching).
+        call_id = str(uuid.uuid4())
+        conference_name = f"conf_{call_id}"
+        conference_callback = f"/api/twilio/webhooks/conference?call_id={call_id}"
+
+        operator_row = None
+        if operator_id:
+            operator_row = await db.fetchrow(
+                """
+                SELECT id, organization_id FROM operators
+                WHERE (id = $1 OR LOWER(username) = LOWER($1))
+                  AND deleted_at IS NULL
+                """,
+                str(operator_id),
+            )
+
+        if operator_row:
+            await db.execute(
+                """
+                INSERT INTO active_call_sessions (
+                    id, operator_id, organization_id, agent_call_sid,
+                    lead_id, agent_id, lead_type, status, started_at, deleted_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8, NULL)
+                """,
+                call_id, operator_row["id"], operator_row["organization_id"],
+                call_sid,
+                str(lead_id) if lead_id else None,
+                str(agent_id) if agent_id else None,
+                "agent" if agent_id else "prospect",
+                datetime.now(timezone.utc).isoformat(),
+            )
+
         # P2-5: every interpolated value is XML-escaped — to_number and the
         # callback query params originate from request data.
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Dial callerId="{_xml_attr(caller_id)}" record="record-from-answer" recordingStatusCallback="{_xml_attr(recording_callback)}" machineDetection="Enable" amdStatusCallback="{_xml_attr(amd_callback)}">
+    <Dial callerId="{_xml_attr(caller_id)}" record="record-from-answer" machineDetection="Enable" amdStatusCallback="{_xml_attr(amd_callback)}">
+        <Conference startConferenceOnEnter="true" endConferenceOnExit="true" recordingStatusCallback="{_xml_attr(recording_callback)}" statusCallback="{_xml_attr(conference_callback)}">
+            {_xml_attr(conference_name)}
+        </Conference>
         <Number>
             {_xml_attr(to_number)}
         </Number>
@@ -713,22 +771,200 @@ class CallService:
                 WHERE call_sid = $4
             """, recording_sid, mp3_url, duration, call_sid)
 
-    async def get_call_logs(self, lead_id: str | None, agent_id: str | None) -> list[dict]:
-        """Fetch call logs for a specific Lead or Agent (newest first)."""
+    async def get_call_logs(self, lead_id: str | None, agent_id: str | None, operator_ids: list[str] | None = None) -> list[dict]:
+        """
+        Fetch call logs for a specific Lead or Agent (newest first).
+
+        operator_ids (operators.id list from get_scoped_operator_ids, None
+        for admins) restricts the returned rows to calls made by allowed
+        operators. call_logs.operator_id stores the JWT `sub` (username), so
+        the filter maps ids -> usernames via a subquery. Rows with no
+        operator attribution (e.g. inbound calls from unknown numbers) are
+        only visible to unrestricted (admin) callers.
+        """
+        where: list[str] = []
+        params: list = []
         if lead_id:
-            rows = await self.db.fetch(
-                "SELECT * FROM call_logs WHERE lead_id = $1 ORDER BY created_at DESC",
-                str(lead_id)
-            )
+            where.append("lead_id = $1")
+            params.append(str(lead_id))
         elif agent_id:
-            rows = await self.db.fetch(
-                "SELECT * FROM call_logs WHERE agent_id = $1 ORDER BY created_at DESC",
-                str(agent_id)
-            )
+            where.append("agent_id = $1")
+            params.append(str(agent_id))
         else:
             return []
+        if operator_ids:
+            where.append("operator_id IN (SELECT username FROM operators WHERE id = ANY($2))")
+            params.append(list(operator_ids))
 
+        rows = await self.db.fetch(
+            f"SELECT * FROM call_logs WHERE {' AND '.join(where)} ORDER BY created_at DESC",
+            *params,
+        )
         return [dict(row) for row in rows]
+
+    # ==========================================================================
+    # Active call sessions (live-coaching tracking)
+    # ==========================================================================
+
+    async def get_active_call(self, call_id: str) -> dict | None:
+        """Fetch a currently-active call session by its internal call_id."""
+        row = await self.db.fetchrow(
+            """
+            SELECT * FROM active_call_sessions
+            WHERE id = $1 AND status = 'active' AND deleted_at IS NULL
+            """,
+            str(call_id),
+        )
+        return dict(row) if row else None
+
+    async def set_conference_sid(self, call_id: str, conference_sid: str) -> None:
+        """Record the real ConferenceSid once the conference starts."""
+        await self.db.execute(
+            "UPDATE active_call_sessions SET conference_sid = $1 WHERE id = $2",
+            conference_sid, str(call_id),
+        )
+
+    async def set_customer_call_sid(self, call_id: str, customer_sid: str) -> None:
+        """
+        Record the PSTN leg's CallSid. Guarded with `customer_call_sid IS NULL`
+        so a manager who later joins (barge) never overwrites the customer leg.
+        """
+        await self.db.execute(
+            """
+            UPDATE active_call_sessions SET customer_call_sid = $1
+            WHERE id = $2 AND customer_call_sid IS NULL
+            """,
+            customer_sid, str(call_id),
+        )
+
+    async def close_active_call(self, call_id: str) -> None:
+        """Close the session when the conference ends (agent hangs up)."""
+        await self.db.execute(
+            """
+            UPDATE active_call_sessions SET status = 'ended', ended_at = $1
+            WHERE id = $2 AND status = 'active'
+            """,
+            datetime.now(timezone.utc).isoformat(), str(call_id),
+        )
+
+    async def handle_conference_event(
+        self,
+        call_id: str,
+        event: str | None,
+        call_sid: str | None,
+        conference_sid: str | None,
+    ) -> None:
+        """
+        Twilio conference-status webhook handler: keeps the active session's
+        conference_sid / customer_call_sid current and closes the session when
+        the conference ends (the agent's endConferenceOnExit=true leg).
+        """
+        row = await self.db.fetchrow(
+            "SELECT * FROM active_call_sessions WHERE id = $1 AND deleted_at IS NULL",
+            str(call_id),
+        )
+        if not row:
+            return
+        session = dict(row)
+        if event == "conference-start" and conference_sid:
+            await self.set_conference_sid(call_id, conference_sid)
+        elif event == "participant-join" and call_sid and call_sid != session.get("agent_call_sid"):
+            await self.set_customer_call_sid(call_id, call_sid)
+        elif event == "conference-end":
+            await self.close_active_call(call_id)
+
+    async def list_active_calls(
+        self,
+        operator_ids: list[str] | None,
+        organization_id: str | None,
+    ) -> list[dict]:
+        """
+        Active sessions for the given scoped operator ids (None = admin,
+        unrestricted within the organization). Each row carries the resolved
+        operator name and the dialed entity's display name/phone.
+        """
+        where = ["a.status = 'active'", "a.deleted_at IS NULL"]
+        params: list = []
+        param_idx = 1
+        if operator_ids is not None:
+            where.append(f"a.operator_id = ANY(${param_idx})")
+            params.append(list(operator_ids))
+            param_idx += 1
+        if organization_id:
+            where.append(f"a.organization_id = ${param_idx}")
+            params.append(organization_id)
+            param_idx += 1
+
+        rows = await self.db.fetch(
+            f"""
+            SELECT
+                a.id AS call_id, a.operator_id, a.lead_id, a.agent_id, a.lead_type,
+                a.agent_call_sid, a.customer_call_sid, a.conference_sid, a.started_at,
+                o.username, o.first_name, o.last_name,
+                CASE WHEN a.lead_type = 'agent' THEN ag.full_name ELSE l.owner_name END AS lead_name,
+                CASE WHEN a.lead_type = 'agent' THEN ag.phone ELSE l.owner_phone END AS lead_phone
+            FROM active_call_sessions a
+            LEFT JOIN operators o ON o.id = a.operator_id
+            LEFT JOIN leads l ON l.id = a.lead_id
+            LEFT JOIN agents ag ON ag.id = a.agent_id
+            WHERE {" AND ".join(where)}
+            ORDER BY a.started_at DESC
+            """,
+            *params,
+        )
+
+        now = datetime.now(timezone.utc)
+        calls = []
+        for r in rows:
+            started = _parse_iso(r["started_at"])
+            calls.append({
+                "call_id": r["call_id"],
+                "operator_id": r["operator_id"],
+                "operator_name": _display_name(r),
+                "lead_name": r.get("lead_name"),
+                "lead_phone": r.get("lead_phone"),
+                "lead_type": r.get("lead_type") or "prospect",
+                "duration_seconds": (
+                    max(0, int((now - started).total_seconds())) if started else 0
+                ),
+            })
+        return calls
+
+    def build_coaching_twiml(
+        self,
+        mode: str,
+        conference: str,
+        coach_call_sid: str | None,
+    ) -> str:
+        """
+        Conference-join TwiML for the manager's browser leg. The same TwiML
+        App route (/voice/outbound) serves both the agent dial and the
+        coaching join — the coaching params branch here.
+
+        Mode semantics (Twilio Conference coaching):
+        - listen:  coach + muted -> hears everyone, is heard by no one
+        - whisper: coach + unmuted -> hears everyone, only the coached agent
+                   hears the manager
+        - barge:   no coach, unmuted -> full 3-way conversation
+        """
+        if mode == "listen":
+            attrs = f'muted="true" coach="{_xml_attr(coach_call_sid or "")}"'
+        elif mode == "whisper":
+            attrs = f'muted="false" coach="{_xml_attr(coach_call_sid or "")}"'
+        elif mode == "barge":
+            attrs = 'muted="false"'
+        else:
+            # Unknown mode on a public webhook — fail safe, no PII surfaced.
+            return EMPTY_TWIML
+
+        return f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Dial>
+        <Conference {attrs}>
+            {_xml_attr(conference)}
+        </Conference>
+    </Dial>
+</Response>"""
 
     async def apply_disposition(self, call_sid: str, disposition: str) -> dict:
         """

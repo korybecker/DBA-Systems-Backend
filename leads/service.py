@@ -100,7 +100,7 @@ class LeadService:
         )
         return dict(row) if row else None
 
-    async def get_leads(self, stage: Optional[str] = None, list_id: Optional[str] = None, agent_id: Optional[str] = None, page: int = 1, per_page: int = 50, organization_id: Optional[str] = None) -> tuple[list[dict], int]:
+    async def get_leads(self, stage: Optional[str] = None, list_id: Optional[str] = None, agent_id: Optional[str] = None, page: int = 1, per_page: int = 50, organization_id: Optional[str] = None, assigned_operator_id: Optional[str] = None) -> tuple[list[dict], int]:
         per_page = min(max(1, per_page), 100)
         offset = (page - 1) * per_page
 
@@ -121,6 +121,16 @@ class LeadService:
         if agent_id:
             where_clauses.append(f"agent_id = ${param_idx}")
             params.append(agent_id)
+            param_idx += 1
+
+        # "Assigned operator" = the operator who has the lead's list claimed
+        # (the dialer works out of claimed lists). The router enforces that
+        # non-admins may only filter operators inside their scoped ID list.
+        if assigned_operator_id:
+            where_clauses.append(
+                f"list_id IN (SELECT id FROM campaign_lists WHERE claimed_by_user_id = ${param_idx})"
+            )
+            params.append(assigned_operator_id)
             param_idx += 1
 
         # P1-5: tenant scope

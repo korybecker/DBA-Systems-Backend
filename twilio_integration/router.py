@@ -10,7 +10,7 @@ live in twilio_integration/service.py (CallService / TwilioService).
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, Query, status
 
 from auth.service import AuthService
-from core.deps import ROLE_ADMIN, get_db, get_current_user, require_prospect_access
+from core.deps import ROLE_ADMIN, get_db, get_current_user, get_scoped_operator_ids, require_prospect_access
 from core.errors import problem as create_problem_detail
 from .schemas import SMSBatchRequest, DispositionCleanupRequest, VALID_DISPOSITIONS
 from .security import verify_twilio_signature
@@ -84,13 +84,30 @@ async def outbound_voice_webhook(
 ):
     """
     Twilio posts here when a WebRTC call is initiated from the browser.
-    Resolves or assigns a Sticky Caller ID and returns TwiML XML.
+    Two flows share this TwiML App route:
+    - Agent dial: resolves/assigns a Sticky Caller ID and returns the
+      conference-bridging TwiML (agent joins conf_{call_id}, customer is
+      dialed into the same conference).
+    - Manager coaching join: when the `coaching` param is present, returns
+      the conference-join TwiML for the manager's mode (listen/whisper/barge).
     PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()
     # P2-7: never log the full form payload — it contains phone numbers (PII).
     # CallSid is a pseudonymous reference and safe to log for traceability.
     print(f"📞 Outbound voice webhook received (CallSid: {form_data.get('CallSid')})")
+
+    service = CallService(get_db(request))
+
+    # Coaching join branch (manager's browser leg). The gated coaching/join
+    # endpoint issued the token; this route just returns the join TwiML for
+    # the requested mode against the live conference.
+    coaching_mode = form_data.get("coaching")
+    conference = form_data.get("conference")
+    if coaching_mode and conference:
+        coach_sid = form_data.get("coachCallSid") or form_data.get("coach_call_sid")
+        xml_response = service.build_coaching_twiml(coaching_mode, conference, coach_sid)
+        return Response(content=xml_response, media_type="application/xml")
 
     to_number = form_data.get("phoneNumber") or form_data.get("phone")
     if not to_number and form_data.get("To") and not form_data.get("To").startswith("AP"):
@@ -102,7 +119,6 @@ async def outbound_voice_webhook(
     operator_id = form_data.get("operator") or form_data.get("operator_id")
     call_sid = form_data.get("CallSid")
 
-    service = CallService(get_db(request))
     xml_response = await service.prepare_outbound_call(
         lead_id=lead_id,
         agent_id=agent_id,
@@ -112,6 +128,34 @@ async def outbound_voice_webhook(
     )
 
     return Response(content=xml_response, media_type="application/xml")
+
+
+@router.post("/webhooks/conference")
+async def conference_webhook(
+    request: Request,
+    _verified: None = Depends(verify_twilio_signature),
+):
+    """
+    Twilio conference-status callback for conf_{call_id} sessions: keeps the
+    active-call tracking row's conference_sid / customer_call_sid current and
+    closes the session when the conference ends.
+    PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
+    """
+    form_data = await request.form()
+    # P2-7: no payload logging (PII) — CallSid only.
+    print(f"📞 Conference status callback (CallSid: {form_data.get('CallSid')})")
+
+    call_id = request.query_params.get("call_id")
+    service = CallService(get_db(request))
+    await service.handle_conference_event(
+        call_id=call_id,
+        event=form_data.get("StatusCallbackEvent"),
+        call_sid=form_data.get("CallSid"),
+        conference_sid=form_data.get("ConferenceSid"),
+    )
+
+    return Response(content="<Response></Response>", media_type="application/xml")
+
 
 @router.post("/webhooks/voice/inbound")
 async def inbound_voice_webhook(
@@ -263,6 +307,9 @@ async def get_call_logs(
     Protected: logs carry recording SIDs/URLs and dispositions (P0-2).
     Domain scope: lead logs need prospect access, agent logs need agent
     access (admins bypass) — the scope gate matches the record's domain.
+    Data scope: non-admins only see calls made by operators in their
+    allowed ID list (self for employees, self + direct reports for
+    managers) — get_scoped_operator_ids.
     """
     is_admin = current_user.get("role") == ROLE_ADMIN
     if lead_id and not is_admin and not current_user.get("prospect_dialer_access", False):
@@ -288,8 +335,12 @@ async def get_call_logs(
             ),
         )
 
-    service = CallService(get_db(request))
-    return await service.get_call_logs(lead_id=lead_id, agent_id=agent_id)
+    db = get_db(request)
+    operator_ids = await get_scoped_operator_ids(current_user, db)
+    service = CallService(db)
+    return await service.get_call_logs(
+        lead_id=lead_id, agent_id=agent_id, operator_ids=operator_ids
+    )
 
 
 @router.post("/disposition-cleanup")

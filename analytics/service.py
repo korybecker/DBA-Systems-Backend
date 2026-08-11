@@ -23,6 +23,12 @@ Period = Literal["daily", "weekly", "monthly"]
 _TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
 
 
+def _display_name(row: dict) -> str:
+    """Operator display name: 'First Last', falling back to the username."""
+    full = f"{row.get('first_name') or ''} {row.get('last_name') or ''}".strip()
+    return full or row.get("username") or "Unknown"
+
+
 def period_bounds(period: Period) -> tuple[str, str]:
     """Return (start, end) ISO strings for the requested period (UTC)."""
     now = datetime.now(timezone.utc)
@@ -71,6 +77,136 @@ class AnalyticsService:
         start, end = period_bounds(period)
         operators = await self.get_operators(start, end, organization_id=organization_id)
         return {"period_start": start, "period_end": end, "operators": operators}
+
+    # ==========================================================================
+    # Team performance leaderboard (admin/manager only — scoped by team)
+    # ==========================================================================
+
+    async def get_team_last_days(
+        self,
+        days: int,
+        organization_id: Optional[str] = None,
+        operator_ids: Optional[list[str]] = None,
+    ) -> dict:
+        """
+        Team-performance stats over the last `days` days.
+
+        operator_ids is the scoped operators.id list from
+        core.deps.get_scoped_operator_ids: None (admin) means every operator
+        in the organization; a list (manager) means self + direct reports.
+        """
+        start = since(days)
+        end = datetime.now(timezone.utc).strftime(_TS_FMT)
+        operators = await self.get_team_stats(
+            start, end, organization_id=organization_id, operator_ids=operator_ids
+        )
+        return {"period_start": start, "period_end": end, "operators": operators}
+
+    async def get_team_stats(
+        self,
+        start: str,
+        end: str,
+        organization_id: Optional[str] = None,
+        operator_ids: Optional[list[str]] = None,
+    ) -> list[dict]:
+        """
+        Per-operator dials, talk time, leads claimed, and leads converted for
+        [start, end). Rows are only produced for operators in the scoped set
+        (or every active org operator when operator_ids is None).
+        """
+        # Resolve the scoped operator set (ids + usernames + display names).
+        # call_logs / lead_stage_history store the JWT `sub` (username), while
+        # campaign_lists.claimed_by_user_id stores operators.id — both joins
+        # below need their matching key.
+        if operator_ids is None:
+            rows = await self.db.fetch(
+                """
+                SELECT id, username, first_name, last_name
+                FROM operators
+                WHERE deleted_at IS NULL AND is_active = 1
+                  AND ($1::TEXT IS NULL OR organization_id = $1)
+                """,
+                organization_id,
+            )
+        else:
+            rows = await self.db.fetch(
+                """
+                SELECT id, username, first_name, last_name
+                FROM operators
+                WHERE deleted_at IS NULL AND is_active = 1
+                  AND id = ANY($1)
+                """,
+                list(operator_ids),
+            )
+        ops = [dict(r) for r in rows]
+        if not ops:
+            return []
+        usernames = [o["username"] for o in ops]
+        op_ids = [o["id"] for o in ops]
+
+        # Dials + talk time (outbound calls only).
+        call_rows = await self.db.fetch(
+            """
+            SELECT operator_id,
+                   COUNT(*) AS dials_count,
+                   COALESCE(SUM(COALESCE(duration, 0)), 0) AS talk_time_seconds
+            FROM call_logs
+            WHERE direction = 'outbound'
+              AND operator_id IS NOT NULL
+              AND created_at >= $1 AND created_at < $2
+              AND operator_id = ANY($3)
+            GROUP BY operator_id
+            """,
+            start, end, usernames,
+        )
+
+        # Conversions: distinct leads moved to 'Under Contract' by the
+        # operator inside the window.
+        conversion_rows = await self.db.fetch(
+            """
+            SELECT operator_id, COUNT(DISTINCT lead_id) AS leads_converted
+            FROM lead_stage_history
+            WHERE to_stage = 'Under Contract'
+              AND operator_id IS NOT NULL
+              AND changed_at >= $1 AND changed_at < $2
+              AND operator_id = ANY($3)
+            GROUP BY operator_id
+            """,
+            start, end, usernames,
+        )
+
+        # Leads claimed: leads in lists the operator claimed inside the window
+        # (claim = list-level; claimed_at is the current claim's timestamp).
+        claim_rows = await self.db.fetch(
+            """
+            SELECT cl.claimed_by_user_id AS operator_id,
+                   COUNT(DISTINCT l.id) AS leads_claimed
+            FROM campaign_lists cl
+            JOIN leads l ON l.list_id = cl.id AND l.deleted_at IS NULL
+            WHERE cl.claimed_by_user_id = ANY($1)
+              AND cl.claimed_at >= $2 AND cl.claimed_at < $3
+            GROUP BY cl.claimed_by_user_id
+            """,
+            op_ids, start, end,
+        )
+
+        calls_by_username = {r["operator_id"]: r for r in call_rows}
+        conv_by_username = {r["operator_id"]: r["leads_converted"] for r in conversion_rows}
+        claimed_by_id = {r["operator_id"]: r["leads_claimed"] for r in claim_rows}
+
+        stats = []
+        for op in ops:
+            dials = calls_by_username.get(op["username"])
+            stats.append({
+                "operator_id": op["id"],
+                "operator_name": _display_name(op),
+                "dials_count": dials["dials_count"] if dials else 0,
+                "talk_time_seconds": dials["talk_time_seconds"] if dials else 0,
+                "leads_claimed": claimed_by_id.get(op["id"], 0),
+                "leads_converted": conv_by_username.get(op["username"], 0),
+            })
+        stats.sort(key=lambda s: (-s["dials_count"], s["operator_name"]))
+        return stats
 
     # ==========================================================================
     # Activity

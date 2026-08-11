@@ -16,14 +16,21 @@ Routers must NOT redefine these locally — import from here instead:
   "operator_id", "role", "organization_id", "prospect_dialer_access",
   "agent_dialer_access", "first_name", "last_name"}.
 - require_admin: builds on get_current_user and rejects non-admin users (403).
+- require_manager_or_admin: builds on get_current_user and rejects employees
+  (403) — gates team-performance surfaces.
 - require_prospect_access / require_agent_access: domain-scope gates for the
   prospect vs. agent surfaces (/api/leads, /api/agents, dialer endpoints).
   Admins bypass scope checks; every other role needs the matching
   prospect_dialer_access / agent_dialer_access flag (403 otherwise).
+- get_scoped_operator_ids(current_user, db): resolves the operators the
+  current user may see as a list of operators.id values — None for admins
+  (unrestricted), [self] + direct reports for managers, [self] for employees.
 - bearer_scheme: the shared HTTPBearer security scheme.
 """
 
 from __future__ import annotations
+
+from typing import Optional
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer
@@ -153,6 +160,63 @@ async def require_admin(
             },
         )
     return current_user
+
+
+async def require_manager_or_admin(
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+) -> dict:
+    """
+    Dependency that restricts an endpoint to admin or manager roles (the
+    team-leadership surfaces). Raises 403 (RFC 7807) for employees.
+    """
+    if current_user.get("role") not in (ROLE_ADMIN, ROLE_MANAGER):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "type": "https://dba-system.example.com/errors/forbidden",
+                "title": "Forbidden",
+                "status": 403,
+                "detail": "Manager or administrator role required.",
+                "instance": request.url.path,
+            },
+        )
+    return current_user
+
+
+async def get_scoped_operator_ids(current_user: dict, db) -> Optional[list[str]]:
+    """
+    Resolve the operators the current user may see, as operators.id values:
+
+    - admin:    returns None (unrestricted across the organization)
+    - manager:  [current_user.id] + direct reports (active operators whose
+                manager_id == current_user.id)
+    - employee: [current_user.id]
+
+    Services pass the result as an `operator_ids` scoping parameter: None
+    means no operator restriction, a list means "only these operators". Call
+    logs and stage-history tables store the JWT `sub` (username) in their
+    operator_id columns, so callers translate ids -> usernames (via a
+    `username IN (SELECT ... WHERE id = ANY($n))` subquery) when filtering.
+    """
+    role = current_user.get("role")
+    if role == ROLE_ADMIN:
+        return None
+
+    operator_id = current_user.get("operator_id")
+    if role == ROLE_MANAGER:
+        rows = await db.fetch(
+            """
+            SELECT id FROM operators
+            WHERE manager_id = $1 AND deleted_at IS NULL AND is_active = 1
+              AND ($2::TEXT IS NULL OR organization_id = $2)
+            """,
+            operator_id,
+            current_user.get("organization_id"),
+        )
+        return [operator_id] + [row["id"] for row in rows]
+
+    return [operator_id]
 
 
 def _require_scope(

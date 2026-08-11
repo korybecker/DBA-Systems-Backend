@@ -150,3 +150,23 @@ class OperatorsResponse(BaseModel):
     period_start: str
     period_end: str
     operators: list[OperatorRow]
+
+
+# ==============================================================================
+# /api/analytics/team (manager/admin team-performance leaderboard)
+# ==============================================================================
+
+class TeamOperatorRow(BaseModel):
+    operator_id: str
+    operator_name: str
+    dials_count: int
+    talk_time_seconds: int
+    leads_claimed: int
+    leads_converted: int
+
+
+class TeamMetricsResponse(BaseModel):
+    days: int
+    period_start: str
+    period_end: str
+    operators: list[TeamOperatorRow]

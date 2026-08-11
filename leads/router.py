@@ -33,7 +33,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
 from fastapi.responses import Response, StreamingResponse
 
 from apikeys.service import ApiKeysService
-from core.deps import get_db, get_current_user, require_prospect_access
+from core.deps import get_db, get_current_user, get_scoped_operator_ids, require_prospect_access
 from core.errors import problem as create_problem_detail
 from core.models import BulkActionRequest, DEFAULT_ORG_ID
 from core.ratelimit import rate_limit
@@ -256,6 +256,7 @@ async def list_leads(
     stage: Optional[str] = None,
     list_id: Optional[str] = None,
     agent_id: Optional[str] = None,
+    operator_id: Optional[str] = Query(None, description="Filter to leads assigned to this operator (leads in lists they have claimed)."),
     page: int = 1,
     per_page: int = 50,
 ):
@@ -265,8 +266,13 @@ async def list_leads(
     Protected endpoint requiring JWT authentication.
 
     Per SYSTEM_DESIGN.md Section 3.4:
-    - Query params: stage (filter), list_id (filter), page (default 1), per_page (default 50, max 100)
+    - Query params: stage (filter), list_id (filter), operator_id (assigned
+      operator filter), page (default 1), per_page (default 50, max 100)
     - Response 200 OK with paginated list
+
+    Data scoping: non-admins may only filter by operators inside their
+    scoped ID list (self for employees, self + direct reports for managers)
+    — requesting any other operator_id returns 403.
     """
     service = LeadService(get_db(request))
 
@@ -274,9 +280,26 @@ async def list_leads(
     page = max(1, page)
     per_page = min(max(1, per_page), 100)
 
+    # Operator-filter scoping: an out-of-scope operator_id is rejected rather
+    # than silently ignored, so a manager can never probe another team's book.
+    if operator_id:
+        scoped_ids = await get_scoped_operator_ids(current_user, get_db(request))
+        if scoped_ids is not None and operator_id not in scoped_ids:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=create_problem_detail(
+                    status_code=403,
+                    error_type="https://dba-system.example.com/errors/forbidden",
+                    title="Forbidden",
+                    detail="You can only query leads assigned to operators in your team.",
+                    instance=request.url.path,
+                ),
+            )
+
     leads, total = await service.get_leads(
         stage=stage, list_id=list_id, agent_id=agent_id, page=page, per_page=per_page,
         organization_id=current_user.get("organization_id"),
+        assigned_operator_id=operator_id,
     )
 
     # Calculate pages

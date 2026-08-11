@@ -39,6 +39,13 @@ class EmployeeCreateRequest(BaseModel):
     role: str = Field(default="employee", description="admin, manager, or employee")
     prospect_dialer_access: bool = True
     agent_dialer_access: bool = True
+    manager_id: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional manager for employee accounts: must reference an active "
+            "operator with the manager or admin role in the same organization."
+        ),
+    )
 
 
 class EmployeeUpdateRequest(BaseModel):
@@ -47,6 +54,10 @@ class EmployeeUpdateRequest(BaseModel):
     role: Optional[str] = None
     prospect_dialer_access: Optional[bool] = None
     agent_dialer_access: Optional[bool] = None
+    # manager_id follows clear-vs-ignore PATCH semantics: omitted = unchanged,
+    # explicit null = clear the assignment (see model_dump(exclude_unset=True)
+    # in the router).
+    manager_id: Optional[str] = None
 
 
 class ClaimedListInfo(BaseModel):
@@ -67,5 +78,7 @@ class EmployeeResponse(BaseModel):
     is_active: bool
     prospect_dialer_access: bool
     agent_dialer_access: bool
+    manager_id: Optional[str] = None
+    manager_name: Optional[str] = None
     claimed_lists: list[ClaimedListInfo] = []
     created_at: str

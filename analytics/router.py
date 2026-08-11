@@ -7,6 +7,7 @@ FastAPI router for analytics & KPI endpoints.
 - GET /api/analytics/funnel?days=30
 - GET /api/analytics/sources?days=90
 - GET /api/analytics/operators?period=daily|weekly|monthly
+- GET /api/analytics/team?days=30   (admin/manager team-performance leaderboard)
 
 All endpoints require JWT authentication. Thin HTTP layer: all queries and
 period math live in analytics/service.py.
@@ -16,12 +17,13 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Request, Query
 
-from core.deps import get_db, get_current_user
+from core.deps import get_db, get_current_user, get_scoped_operator_ids, require_manager_or_admin
 from analytics.schemas import (
     ActivityResponse,
     FunnelResponse,
     SourcesResponse,
     OperatorsResponse,
+    TeamMetricsResponse,
 )
 from analytics.service import AnalyticsService, Period
 
@@ -83,3 +85,28 @@ async def get_operators(
         period, organization_id=current_user.get("organization_id")
     )
     return OperatorsResponse(period=period, **data)
+
+
+@router.get("/team", response_model=TeamMetricsResponse)
+async def get_team(
+    request: Request,
+    days: int = Query(30, ge=1, le=365),
+    current_user: dict = Depends(require_manager_or_admin),
+):
+    """
+    GET /api/analytics/team
+
+    Manager/admin team-performance leaderboard over the last `days` days.
+    Respects get_scoped_operator_ids: managers see themselves + direct
+    reports, admins see every operator in the organization. Returns
+    per-operator dials, talk time, leads claimed, and leads converted.
+    """
+    db = get_db(request)
+    service = AnalyticsService(db)
+    operator_ids = await get_scoped_operator_ids(current_user, db)
+    data = await service.get_team_last_days(
+        days,
+        organization_id=current_user.get("organization_id"),
+        operator_ids=operator_ids,
+    )
+    return TeamMetricsResponse(days=days, **data)

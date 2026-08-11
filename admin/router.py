@@ -79,6 +79,7 @@ async def create_employee(
             role=data.role,
             prospect_dialer_access=data.prospect_dialer_access,
             agent_dialer_access=data.agent_dialer_access,
+            manager_id=data.manager_id,
         )
     except EmailTakenError:
         raise HTTPException(
@@ -132,6 +133,10 @@ async def update_employee(
     """
     service = AdminService(get_db(request))
 
+    # clear-vs-ignore PATCH semantics for manager_id (backend/AGENTS.md):
+    # omitted -> unchanged; explicit null -> clear the assignment.
+    patch_fields = data.model_dump(exclude_unset=True)
+
     try:
         employee = await service.update_employee(
             organization_id=current_user.get("organization_id"),
@@ -141,6 +146,8 @@ async def update_employee(
             role=data.role,
             prospect_dialer_access=data.prospect_dialer_access,
             agent_dialer_access=data.agent_dialer_access,
+            manager_id=patch_fields.get("manager_id"),
+            manager_id_set="manager_id" in patch_fields,
         )
     except EmployeeNotFoundError:
         raise HTTPException(

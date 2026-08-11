@@ -151,11 +151,13 @@ class AuthService:
             """
             SELECT
                 o.id, o.username, o.email, o.first_name, o.last_name, o.role,
-                o.organization_id, o.is_active,
+                o.organization_id, o.is_active, o.manager_id,
+                TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name,
                 o.prospect_dialer_access, o.agent_dialer_access,
                 org.name AS organization_name, org.is_approved AS organization_is_approved
             FROM operators o
             LEFT JOIN organizations org ON org.id = o.organization_id
+            LEFT JOIN operators m ON m.id = o.manager_id
             WHERE LOWER(o.username) = LOWER($1) AND o.deleted_at IS NULL
             """,
             username

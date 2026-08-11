@@ -46,19 +46,78 @@ class AdminService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
 
+    async def _validate_manager(
+        self,
+        conn: asyncpg.Connection,
+        manager_id: str,
+        operator_id: str,
+        organization_id: Optional[str],
+    ) -> dict:
+        """
+        Validate a manager assignment and return the manager's operator row.
+
+        Raises ValueError (surfaced as 422 by the router) when the target
+        operator does not exist, is in another organization, is the operator
+        being edited themselves, lacks the manager/admin role, or is inactive.
+        """
+        row = await conn.fetchrow(
+            """
+            SELECT id, first_name, last_name, username, role, is_active, organization_id
+            FROM operators
+            WHERE id = $1 AND deleted_at IS NULL
+            """,
+            manager_id,
+        )
+        if not row:
+            raise ValueError("Assigned manager does not exist.")
+        if row["organization_id"] != organization_id:
+            raise ValueError("Assigned manager must be in the same organization.")
+        if row["id"] == operator_id:
+            raise ValueError("An operator cannot manage themselves.")
+        if row["role"] not in ("manager", "admin"):
+            raise ValueError("Assigned manager must have the manager or admin role.")
+        if not row["is_active"]:
+            raise ValueError("Assigned manager must be an active account.")
+        return dict(row)
+
+    async def _check_no_cycle(self, conn: asyncpg.Connection, operator_id: str, manager_id: str) -> None:
+        """
+        Reject circular management chains.
+
+        Walking up the manager chain from the new manager must never reach the
+        operator being edited (a cycle exists iff the operator is an ancestor
+        of the new manager). The depth cap guards against corrupt data; 100
+        levels is far beyond any realistic org tree.
+        """
+        current = manager_id
+        depth = 0
+        while current and current != operator_id and depth < 100:
+            row = await conn.fetchrow(
+                "SELECT manager_id FROM operators WHERE id = $1 AND deleted_at IS NULL",
+                current,
+            )
+            current = row["manager_id"] if row else None
+            depth += 1
+        if current == operator_id:
+            raise ValueError("Assigning this manager would create a circular management chain.")
+
     async def list_employees(self, organization_id: Optional[str]) -> list[dict]:
         """
         List all operators in the admin's organization, each annotated with
-        the campaign lists they currently have claimed.
+        the campaign lists they currently have claimed and the display name of
+        their assigned manager (LEFT JOIN on the self-referencing manager_id).
         """
         rows = await self.db.fetch(
             """
-            SELECT id, username, email, first_name, last_name, role, is_active,
-                   prospect_dialer_access, agent_dialer_access, created_at
-            FROM operators
-            WHERE deleted_at IS NULL
-              AND ($1::TEXT IS NULL OR organization_id = $1)
-            ORDER BY created_at ASC
+            SELECT o.id, o.username, o.email, o.first_name, o.last_name, o.role,
+                   o.is_active, o.prospect_dialer_access, o.agent_dialer_access,
+                   o.created_at, o.manager_id,
+                   TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name
+            FROM operators o
+            LEFT JOIN operators m ON m.id = o.manager_id
+            WHERE o.deleted_at IS NULL
+              AND ($1::TEXT IS NULL OR o.organization_id = $1)
+            ORDER BY o.created_at ASC
             """,
             organization_id,
         )
@@ -95,6 +154,8 @@ class AdminService:
                     "is_active": bool(emp.get("is_active", 1)),
                     "prospect_dialer_access": bool(emp.get("prospect_dialer_access", 1)),
                     "agent_dialer_access": bool(emp.get("agent_dialer_access", 1)),
+                    "manager_id": emp.get("manager_id"),
+                    "manager_name": emp.get("manager_name") or None,
                     "claimed_lists": claims_by_user.get(emp["id"], []),
                     "created_at": emp["created_at"],
                 }
@@ -111,6 +172,7 @@ class AdminService:
         role: str,
         prospect_dialer_access: bool,
         agent_dialer_access: bool,
+        manager_id: Optional[str] = None,
     ) -> dict:
         """Create an employee account in the admin's organization."""
         email = email.strip().lower()
@@ -135,21 +197,30 @@ class AdminService:
         now = datetime.now(timezone.utc).isoformat()
         password_hash = AuthService.hash_password(password)
 
+        # A new operator has no subordinates yet, so a cycle is impossible —
+        # only existence/org/role/active checks apply on create.
+        manager_name = None
+        if manager_id:
+            manager = await self._validate_manager(self.db, manager_id, operator_id, organization_id)
+            manager_name = _display_name(manager)
+
         await self.db.execute(
             """
             INSERT INTO operators (
                 id, username, password_hash, created_at, deleted_at,
                 email, first_name, last_name, role, organization_id,
-                is_active, prospect_dialer_access, agent_dialer_access
+                is_active, prospect_dialer_access, agent_dialer_access,
+                manager_id
             )
             VALUES ($1, $2, $3, $4, NULL,
                     $5, $6, $7, $8, $9,
-                    1, $10, $11)
+                    1, $10, $11, $12)
             """,
             operator_id, email, password_hash, now,
             email, first_name.strip(), last_name.strip(), role, organization_id,
             1 if prospect_dialer_access else 0,
             1 if agent_dialer_access else 0,
+            manager_id,
         )
 
         return {
@@ -163,6 +234,8 @@ class AdminService:
             "is_active": True,
             "prospect_dialer_access": prospect_dialer_access,
             "agent_dialer_access": agent_dialer_access,
+            "manager_id": manager_id,
+            "manager_name": manager_name,
             "claimed_lists": [],
             "created_at": now,
         }
@@ -176,12 +249,18 @@ class AdminService:
         role: Optional[str] = None,
         prospect_dialer_access: Optional[bool] = None,
         agent_dialer_access: Optional[bool] = None,
+        manager_id: Optional[str] = None,
+        manager_id_set: bool = False,
     ) -> dict:
         """
-        Update an employee's activation state, role, or scopes.
+        Update an employee's activation state, role, scopes, or manager.
         Deactivation instantly revokes access (enforced per-request in
         core.deps.get_current_user) and releases all of the employee's
         claimed lists so nothing stays locked.
+
+        manager_id follows clear-vs-ignore semantics: pass manager_id_set=True
+        with manager_id=None to clear the assignment, or omit the flag entirely
+        to leave it untouched.
         """
         if role is not None and role not in VALID_ROLES:
             raise ValueError("Role must be admin, manager, or employee.")
@@ -193,11 +272,14 @@ class AdminService:
             async with conn.transaction():
                 row = await conn.fetchrow(
                     """
-                    SELECT id, username, email, first_name, last_name, role, is_active,
-                           prospect_dialer_access, agent_dialer_access, created_at
-                    FROM operators
-                    WHERE id = $1 AND deleted_at IS NULL
-                      AND ($2::TEXT IS NULL OR organization_id = $2)
+                    SELECT o.id, o.username, o.email, o.first_name, o.last_name,
+                           o.role, o.is_active, o.prospect_dialer_access,
+                           o.agent_dialer_access, o.created_at, o.manager_id,
+                           TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name
+                    FROM operators o
+                    LEFT JOIN operators m ON m.id = o.manager_id
+                    WHERE o.id = $1 AND o.deleted_at IS NULL
+                      AND ($2::TEXT IS NULL OR o.organization_id = $2)
                     """,
                     employee_id, organization_id,
                 )
@@ -217,14 +299,32 @@ class AdminService:
                     else (1 if agent_dialer_access else 0)
                 )
 
+                # Manager reassignment: validate the target (existence, org,
+                # role, active, no self-management) and reject any chain that
+                # would loop back to this operator.
+                new_manager_id = emp.get("manager_id")
+                new_manager_name = emp.get("manager_name") or None
+                if manager_id_set:
+                    if manager_id is None:
+                        new_manager_id = None
+                        new_manager_name = None
+                    else:
+                        manager = await self._validate_manager(
+                            conn, manager_id, employee_id, organization_id
+                        )
+                        await self._check_no_cycle(conn, employee_id, manager_id)
+                        new_manager_id = manager_id
+                        new_manager_name = _display_name(manager)
+
                 await conn.execute(
                     """
                     UPDATE operators
                     SET is_active = $1, role = $2,
-                        prospect_dialer_access = $3, agent_dialer_access = $4
-                    WHERE id = $5
+                        prospect_dialer_access = $3, agent_dialer_access = $4,
+                        manager_id = $5
+                    WHERE id = $6
                     """,
-                    new_is_active, new_role, new_prospect, new_agent, employee_id,
+                    new_is_active, new_role, new_prospect, new_agent, new_manager_id, employee_id,
                 )
 
                 # A deactivated caller must never keep lists locked.
@@ -250,6 +350,8 @@ class AdminService:
             "is_active": bool(new_is_active),
             "prospect_dialer_access": bool(new_prospect),
             "agent_dialer_access": bool(new_agent),
+            "manager_id": new_manager_id,
+            "manager_name": new_manager_name,
             "claimed_lists": [
                 {"id": c["id"], "name": c["name"], "list_type": c["list_type"] or "PROSPECT"}
                 for c in claim_rows
