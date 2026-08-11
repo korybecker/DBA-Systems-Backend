@@ -25,8 +25,8 @@ def get_migration_sql() -> list[str]:
         """
         UPDATE leads
         SET kanban_stage = 'Offer Submitted',
-            offer_submitted_at = COALESCE(offer_submitted_at, offer_sent_at, NOW()),
-            updated_at = NOW()
+            offer_submitted_at = COALESCE(offer_submitted_at, offer_sent_at, NOW()::text),
+            updated_at = NOW()::text
         WHERE kanban_stage = 'Offer Generated'
         """,
 
