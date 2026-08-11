@@ -453,9 +453,12 @@ class CallService:
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Dial callerId="{_xml_attr(caller_id)}" record="record-from-answer" machineDetection="Enable" amdStatusCallback="{_xml_attr(amd_callback)}">
-        <Conference startConferenceOnEnter="true" endConferenceOnExit="true" waitUrl="http://com.twilio.sounds.music.s3.amazonaws.com/ClockworkRings.mp3" beep="false" recordingStatusCallback="{_xml_attr(recording_callback)}" statusCallback="{_xml_attr(conference_callback)}">
+        <Conference startConferenceOnEnter="true" endConferenceOnExit="true" waitUrl="http://com.twilio.sounds.music.s3.amazonaws.com/ClockworkRings.mp3" beep="false" statusCallbackEvent="start end join leave" recordingStatusCallback="{_xml_attr(recording_callback)}" statusCallback="{_xml_attr(conference_callback)}">
             {_xml_attr(conference_name)}
         </Conference>
+        <Number>
+            {_xml_attr(to_number)}
+        </Number>
     </Dial>
 </Response>"""
 
