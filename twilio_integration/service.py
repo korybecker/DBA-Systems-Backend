@@ -417,6 +417,19 @@ class CallService:
         # immediately; endConferenceOnExit=true tears it down when the agent
         # hangs up).
         # 1. Start the conference for the browser leg (WebRTC operator)
+        # Create initial call record on call initiation
+        if call_sid:
+            log_id = str(uuid.uuid4())
+            now = datetime.now(timezone.utc).isoformat()
+            await db.execute("""
+                INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, operator_id, created_at)
+                VALUES ($1, $2, $3, $4, 'outbound', $5, $6)
+                ON CONFLICT (call_sid) DO UPDATE
+                SET lead_id = EXCLUDED.lead_id, agent_id = EXCLUDED.agent_id,
+                    operator_id = COALESCE(EXCLUDED.operator_id, call_logs.operator_id)
+            """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, operator_id, now)
+
+        # 1. Start tracking the conference for the browser leg
         call_id = str(uuid.uuid4())
         conference_name = f"conf_{call_id}"
         conference_callback = f"/api/twilio/webhooks/conference?call_id={call_id}"
@@ -424,11 +437,7 @@ class CallService:
         operator_row = None
         if operator_id:
             operator_row = await db.fetchrow(
-                """
-                SELECT id, organization_id FROM operators
-                WHERE (id = $1 OR LOWER(username) = LOWER($1))
-                  AND deleted_at IS NULL
-                """,
+                "SELECT id, organization_id FROM operators WHERE (id = $1 OR LOWER(username) = LOWER($1)) AND deleted_at IS NULL",
                 str(operator_id),
             )
 
@@ -442,32 +451,34 @@ class CallService:
                 VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8, NULL)
                 """,
                 call_id, operator_row["id"], operator_row["organization_id"],
-                call_sid,
-                str(lead_id) if lead_id else None,
-                str(agent_id) if agent_id else None,
-                "agent" if agent_id else "prospect",
-                datetime.now(timezone.utc).isoformat(),
+                call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None,
+                "agent" if agent_id else "prospect", datetime.now(timezone.utc).isoformat(),
             )
 
-        # 2. Dial the outbound customer phone number into the conference via Twilio REST API
+        # 2. Dial the outbound customer into the conference via Twilio REST API
         if to_number and self.twilio.is_configured():
             try:
+                # Resolve absolute URL for Twilio REST API callbacks
+                base_url = os.getenv("BACKEND_URL", "https://dba-systems-backend.onrender.com").rstrip("/")
+                
                 self.twilio.client.conferences(conference_name).participants.create(
                     from_=caller_id,
                     to=to_number,
-                    start_conference_on_enter=True,
-                    end_conference_on_exit=True,
+                    early_media=True,                 # Pipes the PSTN ringing tone to the operator
+                    end_conference_on_exit=True,      # Ends the call if the customer hangs up
+                    machine_detection="Enable",
+                    amd_status_callback=f"{base_url}{amd_callback}",
                     record=True,
-                    recording_status_callback=f"{os.getenv('BACKEND_URL', '')}{recording_callback}",
+                    recording_status_callback=f"{base_url}{recording_callback}"
                 )
             except Exception as e:
                 print(f"[ERROR] Failed to dial customer participant into conference: {e}")
 
-        # 3. Return the browser TwiML: operator enters the conference quietly
+        # 3. Return the browser TwiML: operator enters the conference silently and hears the early_media ringing
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Dial>
-        <Conference startConferenceOnEnter="true" endConferenceOnExit="true" waitUrl="http://com.twilio.sounds.music.s3.amazonaws.com/ClockworkRings.mp3" beep="false" statusCallbackEvent="start end join leave" statusCallback="{_xml_attr(conference_callback)}">
+        <Conference startConferenceOnEnter="true" endConferenceOnExit="true" waitUrl="" beep="false" statusCallbackEvent="start end join leave" statusCallback="{_xml_attr(conference_callback)}">
             {_xml_attr(conference_name)}
         </Conference>
     </Dial>
