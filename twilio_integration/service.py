@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from xml.sax.saxutils import escape as _xml_escape
 
 import asyncpg
@@ -99,10 +100,14 @@ class TwilioService:
         """Deletes a recording file from Twilio storage to prevent unnecessary storage costs."""
         try:
             self.client.recordings(recording_sid).delete()
-            print(f"🗑️ Twilio Recording {recording_sid} successfully deleted.")
+            # No emoji: the wastebasket + variation selector's UTF-8 bytes
+            # break cp1252-locale tooling (see main.py [WARNING] note).
+            print(f"Twilio Recording {recording_sid} successfully deleted.")
             return True
         except Exception as e:
-            print(f"⚠️ Failed to delete Twilio recording {recording_sid}: {e}")
+            # [WARNING] tag is ASCII-only (see main.py note on emoji bytes
+            # breaking cp1252-locale tooling).
+            print(f"[WARNING] Failed to delete Twilio recording {recording_sid}: {e}")
             return False
 
     async def fetch_recording_audio(self, recording_sid: str, range_header: str | None = None) -> tuple[int, bytes]:
@@ -120,6 +125,97 @@ class TwilioService:
         async with httpx.AsyncClient() as client:
             resp = await client.get(url, auth=(self.account_sid, self.auth_token), headers=headers)
             return resp.status_code, resp.content
+
+    def is_configured(self) -> bool:
+        """True when the base REST credentials exist (mock mode otherwise)."""
+        return bool(self.account_sid and self.auth_token)
+
+    async def fetch_usage_records(
+        self,
+        category: str,
+        start_date: str,
+        end_date: str,
+    ) -> list[dict]:
+        """
+        Fetch daily usage records for one category from the Twilio Usage
+        Records API (GET /2010-04-01/Accounts/{sid}/Usage/Records/Daily.json)
+        for the inclusive [start_date, end_date] window (YYYY-MM-DD, GMT).
+
+        Used by the Billing module (billing/service.py) — cross-domain calls
+        go through this service, never raw httpx from another domain. Async
+        httpx is used instead of the synchronous twilio.rest.Client to keep
+        the backend async end-to-end.
+
+        Returns one normalized dict per day:
+            category, usage_date, usage_quantity (decimal string, exactly as
+            Twilio returns it), usage_unit, usage_count (int | None),
+            price_cents (int), description.
+
+        Twilio's `price` is a USD decimal string with sub-cent precision
+        (e.g. "1.23456"); it is converted with Decimal and rounded half-up
+        to integer cents — never float math (money rule). Usage data lags
+        (minutes to hours) and the current day is partial until the day
+        closes; re-syncs correct it via upsert.
+
+        Raises RuntimeError when credentials are missing, httpx.HTTPError on
+        transport/API failure — the caller maps both to RFC 7807 responses.
+        """
+        if not self.is_configured():
+            raise RuntimeError("Twilio credentials not configured (TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN).")
+
+        url = f"https://api.twilio.com/2010-04-01/Accounts/{self.account_sid}/Usage/Records/Daily.json"
+        params = {
+            "Category": category,
+            "StartDate": start_date,
+            "EndDate": end_date,
+            "PageSize": 1000,
+        }
+
+        records: list[dict] = []
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            while url:
+                resp = await client.get(
+                    url,
+                    params=params,
+                    auth=(self.account_sid, self.auth_token),
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+
+                for record in payload.get("usage_records", []):
+                    records.append(self._normalize_usage_record(record))
+
+                # Paginate: next_page_uri is a path relative to the API host.
+                next_page_uri = payload.get("next_page_uri")
+                url = f"https://api.twilio.com{next_page_uri}" if next_page_uri else None
+                params = None  # query params are baked into next_page_uri
+
+        return records
+
+    @staticmethod
+    def _normalize_usage_record(record: dict) -> dict:
+        """Map one raw Twilio usage record to the snapshot row shape."""
+        raw_price = record.get("price") or "0"
+        price_cents = int(
+            (Decimal(str(raw_price)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
+
+        raw_count = record.get("count")
+        try:
+            usage_count = int(raw_count) if raw_count is not None else None
+        except (TypeError, ValueError):
+            usage_count = None
+
+        return {
+            "category": record.get("category", ""),
+            # Daily records span a single day: start_date == end_date.
+            "usage_date": record.get("start_date", ""),
+            "usage_quantity": record.get("usage"),
+            "usage_unit": record.get("usage_unit"),
+            "usage_count": usage_count,
+            "price_cents": price_cents,
+            "description": record.get("description"),
+        }
 
 
 # Shared TwilioService singleton. Instantiated lazily so importing this module
@@ -662,4 +758,4 @@ class CallService:
                     )
 
             except Exception as e:
-                print(f"⚠️ Failed to execute VM drop on CallSid {call_sid}: {e}")
+                print(f"[WARNING] Failed to execute VM drop on CallSid {call_sid}: {e}")

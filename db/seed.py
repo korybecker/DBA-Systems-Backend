@@ -26,6 +26,29 @@ SEED_PASSWORD_ENV_VARS = {
     "operator": "SEED_OPERATOR_PASSWORD",
 }
 
+# ─────────────────────────────────────────────────────────────────────────────
+# BILLING SEEDS — static infrastructure expenses (migration 009)
+# ─────────────────────────────────────────────────────────────────────────────
+
+# The default organization owns these rows: they are the platform owner's real
+# bills, and org-scoped billing queries (migration 006 pattern) must see them.
+# New organizations signing up later do NOT inherit another org's expenses.
+DEFAULT_ORG_ID = "org-driven-by-assets"
+
+# Well-known seed IDs live in a dedicated zero-UUID block (...0101+) so they
+# can never collide with the system campaign-list IDs (...0001 / ...0002).
+#
+# Twilio phone-number rental is deliberately NOT seeded: the Twilio Usage
+# Records "phonenumbers" category is the single source of truth for that cost
+# (approved billing plan, decision D4) — seeding it here would double-count.
+SEED_EXPENSE_ITEMS = (
+    # (id, name, vendor, amount_cents, cadence, start_date)
+    ("00000000-0000-0000-0000-000000000101", "Digital Ocean Droplet", "DigitalOcean", 1200, "monthly", "2026-08-09"),
+    ("00000000-0000-0000-0000-000000000102", "CloudFlare Domain", "Cloudflare", 1046, "yearly", "2026-08-04"),
+    ("00000000-0000-0000-0000-000000000103", "Render Backend Hosting", "Render", 700, "monthly", "2026-08-05"),
+    ("00000000-0000-0000-0000-000000000104", "Google Workspace", "Google", 840, "monthly", "2026-08-20"),
+)
+
 
 def hash_password(password: str) -> str:
     password_bytes = password.encode('utf-8')
@@ -92,3 +115,30 @@ async def seed_operators_if_empty(db: asyncpg.Connection) -> None:
 
     if count == 0:
         await seed_operators(db)
+
+
+async def seed_expense_items(db: asyncpg.Connection) -> None:
+    """
+    Seed the platform's static infrastructure expenses (Billing module).
+
+    Runs on every startup, unlike seed_operators_if_empty: ON CONFLICT (id)
+    DO NOTHING makes re-runs no-ops, and because conflict detection is on the
+    primary key, admin edits and soft-deletes of seeded rows are respected —
+    the row still physically exists, so it is never overwritten or
+    resurrected by a restart.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+
+    for expense_id, name, vendor, amount_cents, cadence, start_date in SEED_EXPENSE_ITEMS:
+        await db.execute(
+            """
+            INSERT INTO expense_items (
+                id, organization_id, name, vendor, amount_cents, cadence,
+                start_date, end_date, notes, created_at, updated_at, deleted_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, $8, $8, NULL)
+            ON CONFLICT (id) DO NOTHING
+            """,
+            expense_id, DEFAULT_ORG_ID, name, vendor, amount_cents, cadence,
+            start_date, now,
+        )

@@ -12,7 +12,7 @@ from pathlib import Path
 from auth.router import router as auth_router, bearer_scheme
 from auth.service import SECRET_KEY, ALGORITHM
 from db.connection import init_database, get_db_context, DATABASE_URL
-from db.seed import seed_operators_if_empty
+from db.seed import seed_operators_if_empty, seed_expense_items
 from leads.router import router as leads_router
 from loi.router import router as loi_router
 from agents.router import router as agents_router
@@ -28,6 +28,7 @@ from analytics.router import router as analytics_router
 from organizations.router import router as organizations_router
 from lists.router import router as lists_router
 from admin.router import router as admin_router
+from billing.router import router as billing_router
 
 
 # Global database pool for the app
@@ -56,17 +57,20 @@ def validate_required_config() -> None:
         )
 
     if len(SECRET_KEY) < 32:
-        print("⚠️  WARNING: SECRET_KEY is shorter than 32 bytes — use a longer random secret (RFC 7518).")
+        # [WARNING] tag is ASCII-only: the warning-triangle emoji's UTF-8
+        # bytes are undecodable under the Windows cp1252 locale and break
+        # tooling that reads sources with the default encoding (Semgrep MCP).
+        print("[WARNING] SECRET_KEY is shorter than 32 bytes — use a longer random secret (RFC 7518).")
 
     for var in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_API_KEY",
                 "TWILIO_API_SECRET", "TWILIO_TWIML_APP_SID"):
         if not os.getenv(var):
-            print(f"⚠️  WARNING: {var} not set — Twilio features will fail at request time.")
+            print(f"[WARNING] {var} not set — Twilio features will fail at request time.")
 
     if not os.getenv("DOCUMENSO_API_KEY"):
-        print("⚠️  WARNING: DOCUMENSO_API_KEY not set — Documenso runs in MOCK mode; no envelopes will be dispatched.")
+        print("[WARNING] DOCUMENSO_API_KEY not set — Documenso runs in MOCK mode; no envelopes will be dispatched.")
     if not (os.getenv("RESEND_API_KEY") or os.getenv("NEXT_PRIVATE_RESEND_API_KEY")):
-        print("⚠️  WARNING: RESEND_API_KEY not set — draft-offer emails are log-only (mock mode).")
+        print("[WARNING] RESEND_API_KEY not set — draft-offer emails are log-only (mock mode).")
 
 
 @asynccontextmanager
@@ -79,6 +83,9 @@ async def lifespan(app: FastAPI):
     
     async with get_db_context() as db:
         await seed_operators_if_empty(db)
+        # Idempotent (ON CONFLICT DO NOTHING): safe to run on every startup,
+        # and runs after init_database() so migration 009's table exists.
+        await seed_expense_items(db)
     
     # Create a persistent connection pool for the app
     _app_db = await asyncpg.create_pool(
@@ -194,6 +201,7 @@ app.include_router(analytics_router)
 app.include_router(organizations_router)
 app.include_router(lists_router)
 app.include_router(admin_router)
+app.include_router(billing_router)
 
 @app.get("/")
 async def root():
