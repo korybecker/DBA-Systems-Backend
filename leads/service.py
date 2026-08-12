@@ -100,7 +100,7 @@ class LeadService:
         )
         return dict(row) if row else None
 
-    async def get_leads(self, stage: Optional[str] = None, list_id: Optional[str] = None, agent_id: Optional[str] = None, page: int = 1, per_page: int = 50, organization_id: Optional[str] = None, assigned_operator_id: Optional[str] = None) -> tuple[list[dict], int]:
+    async def get_leads(self, stage: Optional[str] = None, list_id: Optional[str] = None, agent_id: Optional[str] = None, page: int = 1, per_page: int = 50, organization_id: Optional[str] = None, assigned_operator_id: Optional[str] = None, search: Optional[str] = None) -> tuple[list[dict], int]:
         per_page = min(max(1, per_page), 100)
         offset = (page - 1) * per_page
 
@@ -121,6 +121,16 @@ class LeadService:
         if agent_id:
             where_clauses.append(f"agent_id = ${param_idx}")
             params.append(agent_id)
+            param_idx += 1
+
+        # Free-text search across the identity fields a user is most likely
+        # to type: property address, owner name/phone/email.
+        if search:
+            where_clauses.append(
+                f"(address ILIKE ${param_idx} OR owner_name ILIKE ${param_idx} "
+                f"OR owner_phone ILIKE ${param_idx} OR owner_email ILIKE ${param_idx})"
+            )
+            params.append(f"%{search}%")
             param_idx += 1
 
         # "Assigned operator" = the operator who has the lead's list claimed

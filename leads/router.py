@@ -256,6 +256,7 @@ async def list_leads(
     stage: Optional[str] = None,
     list_id: Optional[str] = None,
     agent_id: Optional[str] = None,
+    search: Optional[str] = None,
     operator_id: Optional[str] = Query(None, description="Filter to leads assigned to this operator (leads in lists they have claimed)."),
     page: int = 1,
     per_page: int = 50,
@@ -266,8 +267,9 @@ async def list_leads(
     Protected endpoint requiring JWT authentication.
 
     Per SYSTEM_DESIGN.md Section 3.4:
-    - Query params: stage (filter), list_id (filter), operator_id (assigned
-      operator filter), page (default 1), per_page (default 50, max 100)
+    - Query params: stage (filter), list_id (filter), agent_id (filter),
+      search (free-text across address/owner identity fields), operator_id
+      (assigned operator filter), page (default 1), per_page (default 50, max 100)
     - Response 200 OK with paginated list
 
     Data scoping: non-admins may only filter by operators inside their
@@ -297,7 +299,7 @@ async def list_leads(
             )
 
     leads, total = await service.get_leads(
-        stage=stage, list_id=list_id, agent_id=agent_id, page=page, per_page=per_page,
+        stage=stage, list_id=list_id, agent_id=agent_id, search=search, page=page, per_page=per_page,
         organization_id=current_user.get("organization_id"),
         assigned_operator_id=operator_id,
     )
