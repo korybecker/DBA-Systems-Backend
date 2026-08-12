@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, Query, Response
 from fastapi.responses import JSONResponse
 
 import json as _json
@@ -188,63 +188,31 @@ async def download_document_pdf(
     current_user: dict = Depends(get_current_user),
 ):
     """
-    GET /api/documents/{documentId}/pdf
+    GET /api/documents/{document_id}/pdf
 
-    Protected endpoint requiring JWT authentication. The Gatekeeper read path:
-    resolves the document row scoped to the caller's organization, verifies a
-    signed archive exists, then streams the PDF bytes from R2 through the
-    backend — the browser never holds bucket credentials or object URLs.
-
-    Cross-org and nonexistent document IDs return the identical RFC 7807 404
-    so tenant existence cannot be probed; a completed-but-unarchived document
-    returns 409 Conflict (a reconciliation pass will backfill it).
+    Streams the permanent, archived PDF binary directly from R2. 
+    Bypasses expiring pre-signed links entirely.
     """
     service = DocumentService(get_db(request))
     row = await service.get_document_by_id(
         document_id, organization_id=current_user.get("organization_id")
     )
-    if row is None:
+    if row is None or not row.get("pdf_storage_key"):
         raise not_found(
             detail=f"Document '{document_id}' does not exist.",
             instance=f"/api/documents/{document_id}/pdf",
         )
-    if not row.get("pdf_storage_key"):
-        raise HTTPException(
-            status_code=409,
-            detail=create_problem_detail(
-                status_code=409,
-                error_type="https://dba-system.example.com/errors/conflict",
-                title="Conflict",
-                detail="Signed contract has not been archived yet.",
-                instance=f"/api/documents/{document_id}/pdf",
-            ),
-        )
+    
     try:
         stored_bytes = await get_storage().get_object(row["pdf_storage_key"])
     except KeyNotFoundError:
-        # The row points at a missing object (deleted from the bucket) — same
-        # 404 shape as an absent document, no existence signal beyond that.
         raise not_found(
             detail=f"Archived contract for document '{document_id}' does not exist.",
             instance=f"/api/documents/{document_id}/pdf",
         )
-    # Documenso stores a JSON pointer (not the PDF) — parse it and surface the
-    # presigned downloadUrl for the frontend to open in a new tab.
-    try:
-        pointer = _json.loads(stored_bytes)
-        download_url = pointer.get("downloadUrl")
-    except Exception:
-        raise not_found(
-            detail=f"Archived contract for document '{document_id}' is malformed.",
-            instance=f"/api/documents/{document_id}/pdf",
-        )
-    if not download_url:
-        raise not_found(
-            detail=f"Archived contract for document '{document_id}' has no download URL.",
-            instance=f"/api/documents/{document_id}/pdf",
-        )
-    return JSONResponse(content={"downloadUrl": download_url})
-
+    
+    # Return the actual PDF bytes directly with the correct media type
+    return Response(content=stored_bytes, media_type="application/pdf")
 
 @router.get(
     "/contract-templates",
