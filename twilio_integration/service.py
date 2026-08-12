@@ -476,7 +476,12 @@ class CallService:
         # 2. Start tracking the conference for the browser leg
         call_id = str(uuid.uuid4())
         conference_name = f"conf_{call_id}"
-        conference_callback = f"/api/twilio/webhooks/conference?call_id={call_id}"
+
+        # Twilio requires an absolute URL for the REST-API conference status
+        # callback (participants.create), so resolve the public base URL here
+        # and reuse it for both the REST dial and the TwiML statusCallback.
+        base_url = os.getenv("BACKEND_URL", "https://dba-systems-backend.onrender.com").rstrip("/")
+        conference_callback = f"{base_url}/api/twilio/webhooks/conference?call_id={call_id}"
 
         operator_row = None
         if operator_id:
@@ -509,8 +514,6 @@ class CallService:
         if to_number and self.twilio.is_configured():
             try:
                 # Resolve absolute URL for Twilio REST API callbacks
-                base_url = os.getenv("BACKEND_URL", "https://dba-systems-backend.onrender.com").rstrip("/")
-
                 participant_params = dict(
                     from_=caller_id,
                     to=to_number,
@@ -519,6 +522,20 @@ class CallService:
                     machine_detection="DetectMessageEnd",  # Kimi's Fix: Wait for the beep, don't guess at start
                     amd_status_callback=f"{base_url}{amd_callback}",
                 )
+                # The customer leg is the FIRST participant to join the
+                # conference (the REST dial runs before the browser leg's
+                # TwiML is returned). Twilio only honors the
+                # conference_status_callback set by the first participant —
+                # the browser leg's statusCallback is silently ignored once a
+                # conference already exists. Without this, the conference-end
+                # webhook never fires and sessions strand as 'active' forever
+                # (the 4h stale-sweep is only a backstop). See Twilio docs:
+                #   ConferenceStatusCallback: "Only the value set by the first
+                #   participant to join the conference is used."
+                participant_params["conference_status_callback"] = conference_callback
+                participant_params["conference_status_callback_event"] = [
+                    "start", "end", "join", "leave",
+                ]
                 if record_calls:
                     participant_params["record"] = True
                     participant_params["recording_status_callback"] = f"{base_url}{recording_callback}"
