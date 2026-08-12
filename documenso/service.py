@@ -769,7 +769,8 @@ class OfferService:
         )
 
         pdf_bytes = await self.documenso_svc.download_completed_pdf(row["documenso_document_id"])
-        await self.storage.put_object(key, pdf_bytes, content_type="application/pdf")
+        # Documenso stores a JSON pointer (with presigned downloadUrl), not the PDF itself
+        await self.storage.put_object(key, pdf_bytes, content_type="application/json")
 
         now_iso = datetime.now(timezone.utc).isoformat()
         await self.db.execute(

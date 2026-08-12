@@ -18,7 +18,9 @@ import math
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse
+
+import json as _json
 
 from core.deps import get_db, get_current_user, require_admin
 from core.errors import not_found, problem as create_problem_detail
@@ -218,7 +220,7 @@ async def download_document_pdf(
             ),
         )
     try:
-        pdf_bytes = await get_storage().get_object(row["pdf_storage_key"])
+        stored_bytes = await get_storage().get_object(row["pdf_storage_key"])
     except KeyNotFoundError:
         # The row points at a missing object (deleted from the bucket) — same
         # 404 shape as an absent document, no existence signal beyond that.
@@ -226,12 +228,22 @@ async def download_document_pdf(
             detail=f"Archived contract for document '{document_id}' does not exist.",
             instance=f"/api/documents/{document_id}/pdf",
         )
-    filename = row["pdf_storage_key"].rsplit("/", 1)[-1]
-    return Response(
-        content=pdf_bytes,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f"inline; filename=\"{filename}\""},
-    )
+    # Documenso stores a JSON pointer (not the PDF) — parse it and surface the
+    # presigned downloadUrl for the frontend to open in a new tab.
+    try:
+        pointer = _json.loads(stored_bytes)
+        download_url = pointer.get("downloadUrl")
+    except Exception:
+        raise not_found(
+            detail=f"Archived contract for document '{document_id}' is malformed.",
+            instance=f"/api/documents/{document_id}/pdf",
+        )
+    if not download_url:
+        raise not_found(
+            detail=f"Archived contract for document '{document_id}' has no download URL.",
+            instance=f"/api/documents/{document_id}/pdf",
+        )
+    return JSONResponse(content={"downloadUrl": download_url})
 
 
 @router.get(
