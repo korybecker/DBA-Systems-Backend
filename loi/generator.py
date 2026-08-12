@@ -6,7 +6,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any
 import re
 from jinja2 import Environment, FileSystemLoader
-from weasyprint import HTML
+
 import pymupdf
 
 PLACEHOLDER_TOKENS = (
@@ -60,6 +60,7 @@ class LOIGenerator:
         return "PST"
 
     def generate_pdf_bytes(self, html_content: str) -> bytes:
+        from weasyprint import HTML
         """
         Converts a raw HTML string directly into a PDF byte buffer in memory,
         bypassing physical disk storage.
