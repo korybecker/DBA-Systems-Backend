@@ -248,8 +248,9 @@ async def update_agent(
     """
     service = AgentService(request.app.state.db)
 
-    # Filter out None values
-    update_data = {k: v for k, v in data.model_dump().items() if v is not None}
+    # exclude_unset so omitted fields are ignored, but explicit nulls
+    # (e.g. list_id=null to clear a list assignment) still reach the service.
+    update_data = data.model_dump(exclude_unset=True)
 
     try:
         agent = await service.update_agent(

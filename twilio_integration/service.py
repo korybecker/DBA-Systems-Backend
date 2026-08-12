@@ -441,6 +441,14 @@ class CallService:
                     operator_id = COALESCE(EXCLUDED.operator_id, call_logs.operator_id)
             """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, operator_id, now)
 
+            # Stamp the agent's "Last Contacted" on every outbound attempt —
+            # the agents list and details modal surface this timestamp.
+            if agent_id:
+                await db.execute(
+                    "UPDATE agents SET last_contacted_at = $2, updated_at = $2 WHERE id = $1",
+                    agent_id, now
+                )
+
         # 2. Start tracking the conference for the browser leg
         call_id = str(uuid.uuid4())
         conference_name = f"conf_{call_id}"
@@ -661,9 +669,10 @@ class CallService:
             agent = await db.fetchrow("SELECT id FROM agents WHERE phone = $1 AND deleted_at IS NULL", from_number)
             if agent:
                 agent_id = agent["id"]
+                now = datetime.now(timezone.utc).isoformat()
                 await db.execute(
-                    "UPDATE agents SET list_id = 'agent-callbacks-list', updated_at = $2 WHERE id = $1",
-                    agent_id, datetime.now(timezone.utc).isoformat()
+                    "UPDATE agents SET list_id = 'agent-callbacks-list', last_contacted_at = $2, updated_at = $2 WHERE id = $1",
+                    agent_id, now
                 )
             else:
                 # Check Lead
@@ -1080,9 +1089,10 @@ class CallService:
                     lead_id, datetime.now(timezone.utc).isoformat()
                 )
             elif agent_id:
-                await self.db.execute(
-                    "UPDATE agents SET list_id = 'agent-no-answer-list', updated_at = $2 WHERE id = $1",
-                    agent_id, datetime.now(timezone.utc).isoformat()
+                now = datetime.now(timezone.utc).isoformat()
+                await db.execute(
+                    "UPDATE agents SET list_id = 'agent-no-answer-list', last_contacted_at = $2, updated_at = $2 WHERE id = $1",
+                    agent_id, now
                 )
 
             # 2. Redirect live call via Twilio REST API to speak TTS message and hang up
