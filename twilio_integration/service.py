@@ -25,6 +25,7 @@ from twilio.jwt.access_token import AccessToken
 from twilio.jwt.access_token.grants import VoiceGrant
 
 from core.deps import ROLE_ADMIN
+from db.seed import DEFAULT_ORG_ID
 
 
 def _xml_attr(value: object) -> str:
@@ -270,6 +271,14 @@ VOICEMAIL_TWIML = """<?xml version="1.0" encoding="UTF-8"?>
     <Record maxLength="120" action="/api/twilio/webhooks/voicemail" />
 </Response>"""
 
+# Same greeting without the <Record> verb: returned when the org has disabled
+# call recording. Twilio bills recording minutes when <Record> executes even
+# if the callback is never consumed, so the verb must be omitted entirely.
+VOICEMAIL_TWIML_NO_RECORD = """<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Say>Thank you for calling Driven By Assets. Please leave a message after the tone.</Say>
+</Response>"""
+
 EMPTY_TWIML = "<Response></Response>"
 
 # Returned when the dial-time scope backstop rejects an out-of-scope call:
@@ -293,6 +302,21 @@ class CallService:
     def __init__(self, db: asyncpg.Connection, twilio: TwilioService | None = None):
         self.db = db
         self.twilio = twilio or get_twilio_service()
+
+    async def _recordings_enabled(self, organization_id: str | None) -> bool:
+        """
+        Whether Twilio call recording is enabled for the calling organization.
+
+        A NULL/unknown org (seeded org-less operators, inbound calls from
+        unknown numbers) resolves to the default org's row; a missing org row
+        counts as enabled — the pre-toggle default (migration 016 DEFAULT 1),
+        so enabling the feature never changes existing recording behavior.
+        """
+        row = await self.db.fetchrow(
+            "SELECT call_recordings_enabled FROM organizations WHERE id = $1",
+            organization_id or DEFAULT_ORG_ID,
+        )
+        return bool(row["call_recordings_enabled"]) if row else True
 
     async def opt_out_by_phone(self, from_number: str) -> None:
         """Permanently flag a lead as do-not-contact (Rule 4)."""
@@ -475,21 +499,32 @@ class CallService:
                 "agent" if agent_id else "prospect", datetime.now(timezone.utc).isoformat(),
             )
 
-        # 3. Dial the outbound customer into the conference via Twilio REST API
+        # 3. Dial the outbound customer into the conference via Twilio REST API.
+        # record=True + the recording callback are only passed while the org has
+        # call recording enabled — omitting `record` keeps the call itself
+        # untouched and simply leaves Twilio's default (do-not-record) in place.
+        record_calls = await self._recordings_enabled(
+            operator_row["organization_id"] if operator_row else None
+        )
         if to_number and self.twilio.is_configured():
             try:
                 # Resolve absolute URL for Twilio REST API callbacks
                 base_url = os.getenv("BACKEND_URL", "https://dba-systems-backend.onrender.com").rstrip("/")
-                
-                self.twilio.client.conferences(conference_name).participants.create(
+
+                participant_params = dict(
                     from_=caller_id,
                     to=to_number,
                     early_media=True,
                     end_conference_on_exit=True,
                     machine_detection="DetectMessageEnd",  # Kimi's Fix: Wait for the beep, don't guess at start
                     amd_status_callback=f"{base_url}{amd_callback}",
-                    record=True,
-                    recording_status_callback=f"{base_url}{recording_callback}"
+                )
+                if record_calls:
+                    participant_params["record"] = True
+                    participant_params["recording_status_callback"] = f"{base_url}{recording_callback}"
+
+                self.twilio.client.conferences(conference_name).participants.create(
+                    **participant_params
                 )
             except Exception as e:
                 print(f"[ERROR] Failed to dial customer participant into conference: {e}")
@@ -579,10 +614,19 @@ class CallService:
         # 4. Ring org-scoped WebRTC identities for 15s (multi-user, tenant-safe).
         # Token identity is JWT sub (= username). Unknown callers use default only.
         # P2-5: callback URL and client identities are request/DB-derived — XML-escape.
+        # Recording is opt-out per org: while disabled, the record attribute and
+        # its callback are omitted entirely (Twilio's <Dial> default is
+        # do-not-record), so the call still bridges — only the recording is off.
+        record_calls = await self._recordings_enabled(organization_id)
+        dial_attrs = (
+            ' timeout="15" action="/api/twilio/webhooks/voice/fallback"'
+            if not record_calls
+            else f' timeout="15" record="record-from-answer" recordingStatusCallback="{_xml_attr(recording_callback)}" action="/api/twilio/webhooks/voice/fallback"'
+        )
         client_twiml = await self._inbound_client_dial_targets(organization_id)
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Dial timeout="15" record="record-from-answer" recordingStatusCallback="{_xml_attr(recording_callback)}" action="/api/twilio/webhooks/voice/fallback">
+    <Dial{dial_attrs}>
 {client_twiml}
     </Dial>
 </Response>"""
@@ -716,8 +760,28 @@ class CallService:
                         ON CONFLICT (call_sid) DO UPDATE SET disposition = EXCLUDED.disposition
                     """, log_id, call_sid, lead_id, agent_id, disposition, now)
 
-        # TwiML Voicemail Greeting with recording callback
-        return VOICEMAIL_TWIML
+        # TwiML Voicemail Greeting with recording callback. When the caller's
+        # org has disabled recording, return the greeting WITHOUT the <Record>
+        # verb so no recording minutes are billed (the verb's absence is the
+        # only change — the caller still hears the message and the call still
+        # lands on the Callbacks list above).
+        organization_id = None
+        if lead_id:
+            org_row = await db.fetchrow(
+                "SELECT organization_id FROM leads WHERE id = $1", lead_id
+            )
+            if org_row:
+                organization_id = org_row["organization_id"]
+        elif agent_id:
+            org_row = await db.fetchrow(
+                "SELECT organization_id FROM agents WHERE id = $1", agent_id
+            )
+            if org_row:
+                organization_id = org_row["organization_id"]
+
+        if await self._recordings_enabled(organization_id):
+            return VOICEMAIL_TWIML
+        return VOICEMAIL_TWIML_NO_RECORD
 
     async def caller_lookup(self, phone: str) -> dict:
         """

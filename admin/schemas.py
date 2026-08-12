@@ -82,3 +82,20 @@ class EmployeeResponse(BaseModel):
     manager_name: Optional[str] = None
     claimed_lists: list[ClaimedListInfo] = []
     created_at: str
+
+
+class OrgSettingsResponse(BaseModel):
+    """Organization telephony settings surfaced on the admin Team page."""
+    call_recordings_enabled: bool = Field(
+        ...,
+        description="Whether Twilio records calls for this organization "
+                    "(recording-only switch; calling is unaffected).",
+    )
+
+
+class OrgSettingsUpdateRequest(BaseModel):
+    """Request body for PATCH /api/admin/settings."""
+    call_recordings_enabled: bool = Field(
+        ...,
+        description="Enable (true) or disable (false) Twilio call recording.",
+    )

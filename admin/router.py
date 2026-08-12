@@ -11,7 +11,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from core.deps import get_db, require_admin
 from core.errors import problem as create_problem_detail
-from admin.schemas import EmployeeCreateRequest, EmployeeUpdateRequest, EmployeeResponse
+from admin.schemas import (
+    EmployeeCreateRequest,
+    EmployeeUpdateRequest,
+    EmployeeResponse,
+    OrgSettingsResponse,
+    OrgSettingsUpdateRequest,
+)
 from admin.service import (
     AdminService,
     EmailTakenError,
@@ -20,11 +26,11 @@ from admin.service import (
 )
 
 
-router = APIRouter(prefix="/api/admin/team", tags=["admin"])
+router = APIRouter(prefix="/api/admin", tags=["admin"])
 
 
 @router.get(
-    "",
+    "/team",
     response_model=list[EmployeeResponse],
     summary="List team members (ADMIN only)",
     responses={401: {"description": "Authentication Failed"}, 403: {"description": "Forbidden"}},
@@ -45,7 +51,7 @@ async def list_team(
 
 
 @router.post(
-    "",
+    "/team",
     response_model=EmployeeResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Create an employee account (ADMIN only)",
@@ -108,7 +114,7 @@ async def create_employee(
 
 
 @router.patch(
-    "/{employee_id}",
+    "/team/{employee_id}",
     response_model=EmployeeResponse,
     summary="Update an employee (activation, role, scopes) (ADMIN only)",
     responses={
@@ -184,3 +190,53 @@ async def update_employee(
         )
 
     return EmployeeResponse(**employee)
+
+
+@router.get(
+    "/settings",
+    response_model=OrgSettingsResponse,
+    summary="Read organization telephony settings (ADMIN only)",
+    responses={401: {"description": "Authentication Failed"}, 403: {"description": "Forbidden"}},
+)
+async def get_settings(
+    request: Request,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    GET /api/admin/settings
+
+    Returns the admin's organization settings that gate telephony behavior
+    (currently the Twilio call-recording toggle).
+    """
+    service = AdminService(get_db(request))
+    settings = await service.get_org_settings(current_user.get("organization_id"))
+    return OrgSettingsResponse(**settings)
+
+
+@router.patch(
+    "/settings",
+    response_model=OrgSettingsResponse,
+    summary="Update organization telephony settings (ADMIN only)",
+    responses={
+        401: {"description": "Authentication Failed"},
+        403: {"description": "Forbidden"},
+        422: {"description": "Input Validation Failed"},
+    },
+)
+async def update_settings(
+    request: Request,
+    data: OrgSettingsUpdateRequest,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    PATCH /api/admin/settings
+
+    Toggles Twilio call recording for the admin's organization. Recording-only
+    switch: calls keep working with recording disabled.
+    """
+    service = AdminService(get_db(request))
+    settings = await service.update_org_settings(
+        current_user.get("organization_id"),
+        call_recordings_enabled=data.call_recordings_enabled,
+    )
+    return OrgSettingsResponse(**settings)

@@ -17,6 +17,7 @@ import asyncpg
 
 from auth.service import AuthService
 from lists.service import ListClaimService
+from db.seed import DEFAULT_ORG_ID
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # Mirrors the operators_role_check CHECK constraint (migration 013).
@@ -358,3 +359,47 @@ class AdminService:
             ],
             "created_at": emp["created_at"],
         }
+
+    # ── Organization telephony settings ──────────────────────────────────────
+    # Org-less admins (seeded/legacy platform accounts, migration 003's
+    # backfill) read and write the default org's row so the Team-page toggle
+    # always has somewhere to live. CallService resolves NULL operator orgs to
+    # the same DEFAULT_ORG_ID, keeping both sides consistent.
+
+    @staticmethod
+    def _settings_org(organization_id: Optional[str]) -> str:
+        return organization_id or DEFAULT_ORG_ID
+
+    async def get_org_settings(self, organization_id: Optional[str]) -> dict:
+        """
+        Return the organization's telephony settings (recording toggle).
+        A missing org row defaults to enabled — the pre-toggle behavior.
+        """
+        row = await self.db.fetchrow(
+            "SELECT call_recordings_enabled FROM organizations WHERE id = $1",
+            self._settings_org(organization_id),
+        )
+        return {
+            "call_recordings_enabled": bool(row["call_recordings_enabled"]) if row else True,
+        }
+
+    async def update_org_settings(
+        self, organization_id: Optional[str], call_recordings_enabled: bool
+    ) -> dict:
+        """
+        Persist the organization's call-recording toggle.
+        Upsert keeps the write idempotent for any org row (the default org
+        always exists via migration 003's backfill; a fallback row is created
+        only in the impossible case it does not).
+        """
+        org_id = self._settings_org(organization_id)
+        now = datetime.now(timezone.utc).isoformat()
+        await self.db.execute(
+            """
+            INSERT INTO organizations (id, name, is_approved, created_at, call_recordings_enabled)
+            VALUES ($1, $2, 0, $3, $4)
+            ON CONFLICT (id) DO UPDATE SET call_recordings_enabled = EXCLUDED.call_recordings_enabled
+            """,
+            org_id, org_id, now, 1 if call_recordings_enabled else 0,
+        )
+        return {"call_recordings_enabled": call_recordings_enabled}
