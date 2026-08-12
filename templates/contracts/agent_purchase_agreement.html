@@ -128,15 +128,23 @@
 
     <!-- SECTION II -->
     <p><b>II. PURCHASE PRICE & FINANCING</b><br>
-    The Purchase Price for the Property shall be <span class="underline"><b>$249,900</b></span> (USD), with an Earnest Money Deposit (EMD) in the amount of $<span class="underline"><b>1,000</b></span>.</p>
-    <p>The balance of the Purchase Price shall be financed by the Seller under the following terms:
-    <ul>
-        <li><b>Down Payment:</b> $10,000</li>
-        <li><b>Amortization Period:</b> 30 years</li>
-        <li><b>Interest Rate:</b> 5.9% per annum</li>
-    </ul>
+    The Purchase Price for the Property shall be 
+    {% if purchase_price %}
+        <span class="underline"><b>{{ purchase_price | currency }}</b></span>
+    {% elif is_draft %}
+        $<u>____________________</u>
+    {% else %}
+        $<u>{% raw %}{{text, r1}}{% endraw %}</u>
+    {% endif %} (USD), with an Earnest Money Deposit (EMD) in the amount of $
+    {% if earnest_money %}
+        <span class="underline"><b>{{ earnest_money | currency }}</b></span>
+    {% elif is_draft %}
+        <u>____________________</u>
+    {% else %}
+        <u>{% raw %}{{text, r1}}{% endraw %}</u>
+    {% endif %}.
     </p>
-    <p>EMD shall be deposited with the Title/Escrow Company within 3 business days of mutual execution of this Agreement. EMD is fully refundable to Buyer during the Inspection Period as defined in Section IV. The balance of the down payment and any other required funds at closing shall be payable via certified funds or wire transfer.</p>
+    <p>EMD shall be deposited with the Title/Escrow Company within 3 business days of mutual execution of this Agreement. EMD is fully refundable to Buyer during the Inspection Period as defined in Section IV. Balance at closing shall be payable via certified funds or wire transfer.</p>
 
     <!-- SECTION III -->
     <p><b>III. REAL ESTATE COMMISSIONS & AGENCY DISCLOSURE</b><br>

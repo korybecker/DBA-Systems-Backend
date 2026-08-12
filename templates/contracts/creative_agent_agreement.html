@@ -127,7 +127,7 @@
     <p><b>Included Items:</b> The property is sold in <u><b>AS-IS condition</b></u>, including all attached fixtures, built-in appliances, window coverings, flooring, heating/cooling equipment, and all existing structures/improvements now on the premises. Any personal property remaining on the premises after closing shall become the property of the Buyer.</p>
 
     <!-- SECTION II -->
-    <p><b>II. PURCHASE PRICE & FINANCING</b><br>
+    <p><b>II. PURCHASE PRICE &amp; FINANCING</b><br>
     The Purchase Price for the Property shall be 
     {% if purchase_price %}
         <span class="underline"><b>{{ purchase_price | currency }}</b></span>
@@ -142,9 +142,30 @@
         <u>____________________</u>
     {% else %}
         <u>{% raw %}{{text, r1}}{% endraw %}</u>
-    {% endif %}.
+    {% endif %}.</p>
+    <p>The balance of the Purchase Price shall be financed by the Seller under the following terms:
+    <ul>
+        <li><b>Down Payment:</b>
+        {% if down_payment %}
+            $<span class="underline"><b>{{ down_payment | currency }}</b></span>
+        {% else %}
+            $<u>____________________</u>
+        {% endif %}</li>
+        <li><b>Amortization Period:</b>
+        {% if amortization_period %}
+            <span class="underline"><b>{{ amortization_period }} years</b></span>
+        {% else %}
+            <u>____________________</u> years
+        {% endif %}</li>
+        {% if interest_rate is not none %}
+        <li><b>Interest Rate:</b> <span class="underline"><b>{{ interest_rate }}% per annum</b></span></li>
+        {% endif %}
+        {% if balloon %}
+        <li><b>Balloon Payment:</b> <span class="underline"><b>{{ balloon | currency }}</b></span> due and payable at the end of the financing term.</li>
+        {% endif %}
+    </ul>
     </p>
-    <p>EMD shall be deposited with the Title/Escrow Company within 3 business days of mutual execution of this Agreement. EMD is fully refundable to Buyer during the Inspection Period as defined in Section IV. Balance at closing shall be payable via certified funds or wire transfer.</p>
+    <p>EMD shall be deposited with the Title/Escrow Company within 3 business days of the conclusion of the Inspection Period. EMD is fully refundable to Buyer. The balance of the down payment and any other required funds at closing shall be payable via certified funds or wire transfer.</p>
 
     <!-- SECTION III -->
     <p><b>III. REAL ESTATE COMMISSIONS & AGENCY DISCLOSURE</b><br>
@@ -164,7 +185,7 @@
     <!-- SECTION IV -->
     <p><b>IV. INSPECTION CONTINGENCY & DUE DILIGENCE</b><br>
     <b>Inspection Period:</b> Buyer shall have <span class="underline"><b>{{ due_diligence_days }} calendar days</b></span> from the Effective Date ("Inspection Period") to perform any and all inspections, property approvals, title reviews, feasibility studies, and contractor consultations.</p>
-    <p><b>Right to Cancel:</b> Buyer may, in Buyer’s sole and absolute discretion, terminate this Agreement by delivering written notice to Seller or Listing Broker at any time prior to the expiration of the Inspection Period. Upon such notification, the EMD shall be immediately refunded to Buyer in full without further consent required from Seller, and neither party shall have further liability hereunder.</p>
+    <p><b>Right to Cancel:</b> Buyer may, in Buyer’s sole and absolute discretion, terminate this Agreement by delivering written notice to Seller or Listing Broker at any time. Upon such notification, the EMD shall be immediately refunded to Buyer in full without further consent required from Seller, and neither party shall have further liability hereunder.</p>
 
     <!-- SECTION V -->
     <p><b>V. PROPERTY ACCESS</b><br>
@@ -190,7 +211,7 @@
 
     <!-- SECTION X -->
     <p><b>X. DEFAULT & REMEDIES</b><br>
-    <b>Buyer Default:</b> If Buyer fails to perform under this Agreement following the expiration of the Inspection Period (and without valid legal excuse), Seller’s sole and exclusive remedy shall be to retain the Earnest Money Deposit as liquidated damages.</p>
+    <b>Buyer Default:</b> If Buyer fails to perform under this Agreement following the expiration of the Inspection Period (and without valid legal excuse), Seller’s sole and exclusive remedy shall be to seek any legal remedies under state law.</p>
     <p><b>Seller Default:</b> If Seller fails or refuses to convey title as required, Buyer shall have the right to seek specific performance or terminate this Agreement and receive an immediate refund of the Earnest Money Deposit, in addition to pursuing any legal remedies available under state law.</p>
 
     <!-- SECTION XI -->

@@ -78,7 +78,14 @@ class LOIGenerator:
         contract_type: str = "dts",
         **kwargs
     ) -> str:
-        template_name = "agent_purchase_agreement.html" if contract_type == "agent" else "dts_purchase_agreement.html"
+        # Creative (seller-financing) deals are agent-only: the operator toggles
+        # the creative template on for on-market agent deals; every other
+        # contract keeps the existing template selection unchanged.
+        creative_deal = bool(kwargs.get("creative_deal", False)) and contract_type == "agent"
+        if creative_deal:
+            template_name = "creative_agent_agreement.html"
+        else:
+            template_name = "agent_purchase_agreement.html" if contract_type == "agent" else "dts_purchase_agreement.html"
         template = self.env.get_template(template_name)
         lead = lead_data or {}
 
@@ -127,6 +134,13 @@ class LOIGenerator:
             # Documenso placeholder tokens.
             "require_agent_signature": bool(kwargs.get("require_agent_signature", False)),
             "is_draft": bool(kwargs.get("is_draft", False)),
+
+            # Creative (seller-financing) terms — consumed only by the
+            # creative_agent_agreement template; None for every other contract.
+            "down_payment": kwargs.get("down_payment"),
+            "amortization_period": kwargs.get("amortization_period"),
+            "interest_rate": kwargs.get("interest_rate"),
+            "balloon": kwargs.get("balloon"),
 
             "state_code": state_code,
             "is_attorney_state": state_code in self.ATTORNEY_STATES,

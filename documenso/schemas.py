@@ -4,16 +4,46 @@ Request models for the Documenso offer endpoints.
 
 Draft path (Review-and-Trigger): flat PDF emailed to the listing agent.
 Official path: Documenso e-signature envelope for all parties.
+
+Both models share the optional creative (seller-financing) terms block
+(CreativeTermsMixin) so the agent agreement can render owner-financed terms —
+Down Payment, Amortization Period, Interest Rate, Balloon — whenever the
+operator toggles a creative deal on.
 """
 
 from __future__ import annotations
 
 from typing import Optional
 
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 
-class DraftOfferRequest(BaseModel):
+class CreativeTermsMixin(BaseModel):
+    """
+    Optional seller-financing (creative) terms rendered only by the
+    creative agent agreement. The mixin's validator enforces the core pair
+    (down_payment + amortization_period) whenever creative_deal is on;
+    interest_rate and balloon are individually optional by design.
+    """
+    creative_deal: bool = Field(default=False, description="When true, render the creative (seller-financing) agent agreement")
+    down_payment: Optional[float] = Field(default=None, gt=0, description="Down payment in dollars (required when creative_deal)")
+    amortization_period: Optional[int] = Field(default=None, gt=0, description="Amortization period in years (required when creative_deal)")
+    interest_rate: Optional[float] = Field(default=None, ge=0, le=100, description="Interest rate as a percentage per annum (optional)")
+    balloon: Optional[float] = Field(default=None, gt=0, description="Balloon payment in dollars due at the end of the financing term (optional)")
+
+    @model_validator(mode="after")
+    def _creative_terms_required_when_creative_deal(self):
+        """Fail fast (HTTP 422) when a creative deal is selected but the core
+        financing terms (down payment + amortization period) are missing."""
+        if self.creative_deal:
+            if self.down_payment is None or self.down_payment <= 0:
+                raise ValueError("down_payment is required when creative_deal is true")
+            if self.amortization_period is None or self.amortization_period <= 0:
+                raise ValueError("amortization_period is required when creative_deal is true")
+        return self
+
+
+class DraftOfferRequest(CreativeTermsMixin):
     """Draft path payload — flat PDF compiled in RAM and emailed to the
     listing agent via Resend. Never touches Documenso."""
     prospect_or_lead_id: str
@@ -28,7 +58,7 @@ class DraftOfferRequest(BaseModel):
     agent_email: str                     # Resend delivery target (required)
 
 
-class SendOfferRequest(BaseModel):
+class SendOfferRequest(CreativeTermsMixin):
     """Official path payload — Documenso e-signature envelope for Buyer (r1),
     Seller (r2), and conditionally the Listing Agent (r3)."""
     prospect_or_lead_id: str

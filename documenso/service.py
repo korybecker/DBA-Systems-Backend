@@ -394,6 +394,11 @@ class OfferService:
             agent_name=req.agent_name,
             require_agent_signature=False,
             is_draft=True,
+            creative_deal=req.creative_deal,
+            down_payment=req.down_payment,
+            amortization_period=req.amortization_period,
+            interest_rate=req.interest_rate,
+            balloon=req.balloon,
         )
 
         # Defensive assertion: a draft render must contain zero placeholder tokens
@@ -495,6 +500,11 @@ class OfferService:
             agent_name=req.agent_name,
             require_agent_signature=req.require_agent_signature,
             is_draft=False,
+            creative_deal=req.creative_deal,
+            down_payment=req.down_payment,
+            amortization_period=req.amortization_period,
+            interest_rate=req.interest_rate,
+            balloon=req.balloon,
         )
 
         # Convert HTML directly to PDF bytes in RAM
