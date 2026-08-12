@@ -18,9 +18,6 @@ import math
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Query, Response
-from fastapi.responses import JSONResponse
-
-import json as _json
 
 from core.deps import get_db, get_current_user, require_admin
 from core.errors import not_found, problem as create_problem_detail
@@ -178,8 +175,6 @@ async def get_document(
     )
 
 
-from fastapi.responses import Response
-
 @router.get(
     "/documents/{document_id}/pdf",
     summary="View a signed contract PDF (Gatekeeper)",
@@ -192,28 +187,49 @@ async def download_document_pdf(
     """
     GET /api/documents/{document_id}/pdf
 
-    Streams the permanent, archived PDF binary directly from R2. 
+    Streams the permanent, archived PDF binary directly from R2. The browser's
+    native PDF viewer renders it — no expirable presigned URLs, the contract is
+    always viewable from the CRM as long as the archived object exists.
+
+    Cross-org and nonexistent document IDs return the identical RFC 7807 404
+    so tenant existence cannot be probed; a completed-but-unarchived document
+    returns 409 Conflict (a reconciliation pass will backfill it).
     """
     service = DocumentService(get_db(request))
     row = await service.get_document_by_id(
         document_id, organization_id=current_user.get("organization_id")
     )
-    if row is None or not row.get("pdf_storage_key"):
+    if row is None:
         raise not_found(
             detail=f"Document '{document_id}' does not exist.",
             instance=f"/api/documents/{document_id}/pdf",
         )
-    
+    if not row.get("pdf_storage_key"):
+        raise HTTPException(
+            status_code=409,
+            detail=create_problem_detail(
+                status_code=409,
+                error_type="https://dba-system.example.com/errors/conflict",
+                title="Conflict",
+                detail="Signed contract has not been archived yet.",
+                instance=f"/api/documents/{document_id}/pdf",
+            ),
+        )
+
     try:
-        stored_bytes = await get_storage().get_object(row["pdf_storage_key"])
+        pdf_bytes = await get_storage().get_object(row["pdf_storage_key"])
     except KeyNotFoundError:
         raise not_found(
             detail=f"Archived contract for document '{document_id}' does not exist.",
             instance=f"/api/documents/{document_id}/pdf",
         )
-    
-    # Return the raw PDF binary directly with the correct media type
-    return Response(content=stored_bytes, media_type="application/pdf")
+
+    filename = row["pdf_storage_key"].rsplit("/", 1)[-1]
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{filename}"'},
+    )
 
 @router.get(
     "/contract-templates",
