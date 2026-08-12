@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from xml.sax.saxutils import escape as _xml_escape
 
@@ -50,6 +50,19 @@ def _display_name(row: dict) -> str:
     """Operator display name: 'First Last', falling back to the username."""
     full = f"{row.get('first_name') or ''} {row.get('last_name') or ''}".strip()
     return full or row.get("username") or "Unknown"
+
+
+# Self-healing ceiling for the live-calls list. A session is flipped to
+# 'ended' only by the Twilio conference-end webhook, and that webhook is
+# best-effort: a signature mismatch from the TLS-terminating proxy
+# (security.py reconstructs the external URL), transient backend downtime,
+# or a Twilio delivery hiccup can silently drop it and strand the row as
+# 'active' forever — the dashboard then shows ghost calls that ended long
+# ago. 4h matches Twilio's own maximum call duration, so a session older
+# than this is definitionally a ghost; list_active_calls auto-closes it so
+# the live list reflects reality.
+MAX_ACTIVE_CALL_DURATION = timedelta(hours=4)
+
 
 class TwilioService:
     def __init__(self):
@@ -899,6 +912,26 @@ class CallService:
         elif event == "conference-end":
             await self.close_active_call(call_id)
 
+    async def _sweep_stale_active_calls(self) -> None:
+        """
+        Self-heal ghost sessions: close any 'active' row whose started_at is
+        older than MAX_ACTIVE_CALL_DURATION. The conference-end webhook is the
+        only normal path to 'ended', and it is best-effort — a single dropped
+        webhook (proxy signature mismatch, downtime, Twilio hiccup) would
+        otherwise strand the row as 'active' forever. Idempotent and guarded
+        so it only ever touches rows still marked 'active'.
+        """
+        now = datetime.now(timezone.utc)
+        cutoff = (now - MAX_ACTIVE_CALL_DURATION).isoformat()
+        await self.db.execute(
+            """
+            UPDATE active_call_sessions SET status = 'ended', ended_at = $1
+            WHERE status = 'active' AND deleted_at IS NULL
+              AND started_at IS NOT NULL AND started_at < $2
+            """,
+            now.isoformat(), cutoff,
+        )
+
     async def list_active_calls(
         self,
         operator_ids: list[str] | None,
@@ -909,6 +942,11 @@ class CallService:
         unrestricted within the organization). Each row carries the resolved
         operator name and the dialed entity's display name/phone.
         """
+        # Self-heal before reading: a missed conference-end webhook would
+        # otherwise strand a row as 'active' forever and surface a ghost call
+        # whose Twilio conference actually ended long ago.
+        await self._sweep_stale_active_calls()
+
         where = ["a.status = 'active'", "a.deleted_at IS NULL"]
         params: list = []
         param_idx = 1
