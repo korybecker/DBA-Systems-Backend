@@ -768,24 +768,23 @@ class OfferService:
             f"signed_purchase_agreement_{deal_type}.pdf"
         )
 
+        # Download the actual PDF binary bytes from Documenso
         pdf_bytes = await self.documenso_svc.download_completed_pdf(row["documenso_document_id"])
-        # Documenso stores a JSON pointer (with presigned downloadUrl), not the PDF itself
-        await self.storage.put_object(key, pdf_bytes, content_type="application/json")
+        
+        # Store the raw PDF binary directly in R2 with the correct content type
+        await self.storage.put_object(key, pdf_bytes, content_type="application/pdf")
 
         now_iso = datetime.now(timezone.utc).isoformat()
         await self.db.execute(
             "UPDATE documents SET pdf_storage_key = $1, updated_at = $2 WHERE id = $3 AND pdf_storage_key IS NULL",
             key, now_iso, row["id"],
         )
-        # Append-only audit: a distinct actor/meta from the status-mirror event
-        # so the archive transition is traceable even when both fire in one
-        # webhook delivery.
         await self.db.execute(
             "INSERT INTO document_events (id, document_id, event_type, actor, meta_json, created_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING",
             str(uuid.uuid4()), row["id"], "completed", "system:archive",
             _json.dumps({"storage_key": key}), now_iso,
         )
-
+        
     async def handle_webhook(self, body: dict) -> None:
         """
         Process a Documenso webhook payload (such as document completion)

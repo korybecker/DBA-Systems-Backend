@@ -178,6 +178,8 @@ async def get_document(
     )
 
 
+from fastapi.responses import Response
+
 @router.get(
     "/documents/{document_id}/pdf",
     summary="View a signed contract PDF (Gatekeeper)",
@@ -191,7 +193,6 @@ async def download_document_pdf(
     GET /api/documents/{document_id}/pdf
 
     Streams the permanent, archived PDF binary directly from R2. 
-    Bypasses expiring pre-signed links entirely.
     """
     service = DocumentService(get_db(request))
     row = await service.get_document_by_id(
@@ -211,7 +212,7 @@ async def download_document_pdf(
             instance=f"/api/documents/{document_id}/pdf",
         )
     
-    # Return the actual PDF bytes directly with the correct media type
+    # Return the raw PDF binary directly with the correct media type
     return Response(content=stored_bytes, media_type="application/pdf")
 
 @router.get(
