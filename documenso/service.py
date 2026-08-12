@@ -728,9 +728,9 @@ class OfferService:
 
         # Intercept document completion events (existing funnel promotion)
         if "completed" in str(event_type).lower() or payload.get("status") == "COMPLETED":
-            doc_id = payload.get("id") or payload.get("documentId")
+            doc_id = str(payload.get("id") or payload.get("documentId")) # <-- ADD str() HERE
 
-            if doc_id:
+            if doc_id and doc_id != "None":
                 now_iso = datetime.now(timezone.utc).isoformat()
 
                 # Capture the current stage before transition for the audit trail
