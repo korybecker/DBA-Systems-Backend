@@ -17,10 +17,12 @@ from __future__ import annotations
 import math
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Request, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, Query
+from fastapi.responses import Response
 
 from core.deps import get_db, get_current_user, require_admin
-from core.errors import not_found
+from core.errors import not_found, problem as create_problem_detail
+from core.storage import KeyNotFoundError, get_storage
 from documents.schemas import (
     ContractTemplateListResponse,
     ContractTemplateResponse,
@@ -171,6 +173,64 @@ async def get_document(
     return DocumentTimelineResponse(
         document=_row_to_doc(row),
         events=[DocumentEventResponse(**e) for e in (events or [])],
+    )
+
+
+@router.get(
+    "/documents/{document_id}/pdf",
+    summary="View a signed contract PDF (Gatekeeper)",
+)
+async def download_document_pdf(
+    request: Request,
+    document_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    GET /api/documents/{documentId}/pdf
+
+    Protected endpoint requiring JWT authentication. The Gatekeeper read path:
+    resolves the document row scoped to the caller's organization, verifies a
+    signed archive exists, then streams the PDF bytes from R2 through the
+    backend — the browser never holds bucket credentials or object URLs.
+
+    Cross-org and nonexistent document IDs return the identical RFC 7807 404
+    so tenant existence cannot be probed; a completed-but-unarchived document
+    returns 409 Conflict (a reconciliation pass will backfill it).
+    """
+    service = DocumentService(get_db(request))
+    row = await service.get_document_by_id(
+        document_id, organization_id=current_user.get("organization_id")
+    )
+    if row is None:
+        raise not_found(
+            detail=f"Document '{document_id}' does not exist.",
+            instance=f"/api/documents/{document_id}/pdf",
+        )
+    if not row.get("pdf_storage_key"):
+        raise HTTPException(
+            status_code=409,
+            detail=create_problem_detail(
+                status_code=409,
+                error_type="https://dba-system.example.com/errors/conflict",
+                title="Conflict",
+                detail="Signed contract has not been archived yet.",
+                instance=f"/api/documents/{document_id}/pdf",
+            ),
+        )
+    try:
+        pdf_bytes = await get_storage().get_object(row["pdf_storage_key"])
+    except KeyNotFoundError:
+        # The row points at a missing object (deleted from the bucket) — same
+        # 404 shape as an absent document, no existence signal beyond that.
+        raise not_found(
+            detail=f"Archived contract for document '{document_id}' does not exist.",
+            instance=f"/api/documents/{document_id}/pdf",
+        )
+    filename = row["pdf_storage_key"].rsplit("/", 1)[-1]
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"inline; filename=\"{filename}\""},
     )
 
 

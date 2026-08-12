@@ -12,6 +12,9 @@ from typing import Dict, Any, Optional, Tuple
 import asyncpg
 import httpx
 
+from core.models import DEFAULT_ORG_ID
+from core.storage import R2Storage, get_storage
+from documents.schemas import TEMPLATE_KEY_TO_DEAL_TYPE
 from loi.generator import LOIGenerator
 from resend.service import ResendService
 from .schemas import DraftOfferRequest, SendOfferRequest
@@ -248,6 +251,41 @@ class DocumensoService:
                 logger.error(f"Documenso API Error: {str(e)}")
                 raise RuntimeError("Signature provider request failed.")
 
+    async def download_completed_pdf(self, document_id: str) -> bytes:
+        """
+        Fetch the signed PDF for a completed Documenso envelope.
+
+        Uses the v1 download endpoint (GET /api/v1/documents/:id/download) —
+        the layout-agnostic authority for the signed bytes — so the CRM never
+        depends on Documenso's internal R2 key scheme (dba-contracts/{random}/...).
+        In mock mode the envelope never really signed, so log-only and return
+        empty bytes (the archive step stores a zero-byte placeholder).
+        """
+        if self.api_key == "mock_key" or "mock" in self.api_url:
+            logger.info(f"[MOCK DOCUMENSO] Signed PDF download requested for {document_id} — no real bytes.")
+            return b""
+
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            try:
+                res = await client.get(
+                    f"{self.api_url}/documents/{document_id}/download",
+                    headers=headers,
+                )
+                res.raise_for_status()
+                return res.content
+            except httpx.HTTPStatusError as e:
+                # P2-1: keep upstream bodies server-side, sanitized message out.
+                logger.error(
+                    f"Documenso API {e.response.status_code} downloading signed document {document_id}: {e.response.text}"
+                )
+                raise RuntimeError(
+                    f"Signature provider rejected the download (status {e.response.status_code})."
+                )
+            except Exception as e:
+                logger.error(f"Documenso API download error for {document_id}: {str(e)}")
+                raise RuntimeError("Signature provider download failed.")
+
 
 class OfferService:
     """
@@ -258,11 +296,18 @@ class OfferService:
     and maps OfferError onto HTTPException.
     """
 
-    def __init__(self, db: asyncpg.Connection):
+    def __init__(
+        self,
+        db: asyncpg.Connection,
+        documenso_svc: Optional[DocumensoService] = None,
+        storage: Optional[R2Storage] = None,
+    ):
         self.db = db
         self.generator = LOIGenerator()
         self.resend_svc = ResendService()
-        self.documenso_svc = DocumensoService()
+        self.documenso_svc = documenso_svc or DocumensoService()
+        # Gatekeeper storage half: R2 client owned here, injected for tests.
+        self.storage = storage or get_storage()
 
     async def resolve_lead_and_parties(
         self,
@@ -649,6 +694,81 @@ class OfferService:
             "contract_type": contract_type
         }
 
+    async def archive_completed_document(self, documenso_document_id: str) -> None:
+        """
+        Archive a signed contract into R2 under the tenant-aware key
+        `organizations/{org_id}/leads/{lead_id}/contracts/signed_purchase_agreement_{deal_type}.pdf`
+        and record it on `documents.pdf_storage_key`.
+
+        Called from the completion webhook (and reusable by a reconciliation
+        script for pre-existing completed rows). Idempotent: rows that already
+        carry a pdf_storage_key are skipped, and the UPDATE is guarded on
+        `pdf_storage_key IS NULL` so concurrent webhook retries cannot double
+        upload. Failures are logged and swallowed per row — the webhook must
+        still ACK 200 so Documenso stops retrying; a later pass retries.
+
+        org/lead resolution: the document row's organization_id wins, then the
+        lead's, then DEFAULT_ORG_ID (legacy/NULL-org rows); deal_type derives
+        from template_key via TEMPLATE_KEY_TO_DEAL_TYPE (documents/schemas.py).
+        """
+        rows = await self.db.fetch(
+            "SELECT * FROM documents WHERE documenso_document_id = $1 AND deleted_at IS NULL",
+            documenso_document_id,
+        )
+        if not rows:
+            logger.warning(
+                "Archive skipped: no documents row for Documenso document %s", documenso_document_id
+            )
+            return
+
+        for raw_row in rows:
+            row = dict(raw_row)
+            if row.get("pdf_storage_key"):
+                continue
+            try:
+                await self._archive_document_row(row)
+            except Exception as exc:
+                logger.error("Failed to archive signed document %s: %s", row.get("id"), exc)
+
+    async def _archive_document_row(self, row: dict) -> None:
+        """Upload one document's signed PDF and stamp pdf_storage_key."""
+        org_id = row.get("organization_id")
+        if not org_id and row.get("lead_id"):
+            lead_row = await self.db.fetchrow(
+                "SELECT organization_id FROM leads WHERE id = $1", row["lead_id"]
+            )
+            if lead_row:
+                org_id = lead_row["organization_id"]
+        org_id = org_id or DEFAULT_ORG_ID
+
+        lead_id = row.get("lead_id")
+        if not lead_id:
+            logger.warning("Archive skipped for document %s: no lead_id to build the key.", row.get("id"))
+            return
+
+        deal_type = TEMPLATE_KEY_TO_DEAL_TYPE.get(row.get("template_key") or "", "dts")
+        key = (
+            f"organizations/{org_id}/leads/{lead_id}/contracts/"
+            f"signed_purchase_agreement_{deal_type}.pdf"
+        )
+
+        pdf_bytes = await self.documenso_svc.download_completed_pdf(row["documenso_document_id"])
+        await self.storage.put_object(key, pdf_bytes, content_type="application/pdf")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        await self.db.execute(
+            "UPDATE documents SET pdf_storage_key = $1, updated_at = $2 WHERE id = $3 AND pdf_storage_key IS NULL",
+            key, now_iso, row["id"],
+        )
+        # Append-only audit: a distinct actor/meta from the status-mirror event
+        # so the archive transition is traceable even when both fire in one
+        # webhook delivery.
+        await self.db.execute(
+            "INSERT INTO document_events (id, document_id, event_type, actor, meta_json, created_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING",
+            str(uuid.uuid4()), row["id"], "completed", "system:archive",
+            _json.dumps({"storage_key": key}), now_iso,
+        )
+
     async def handle_webhook(self, body: dict) -> None:
         """
         Process a Documenso webhook payload (such as document completion)
@@ -754,3 +874,14 @@ class OfferService:
                         INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
                         VALUES ($1, $2, $3, 'Under Contract', NULL, $4)
                     """, str(uuid.uuid4()), lead_row["id"], lead_row["kanban_stage"], now_iso)
+
+                # Gatekeeper storage half: copy the signed PDF from Documenso
+                # into R2 under organizations/{org}/leads/{lead}/contracts/...
+                # so the CRM's GET /api/documents/{id}/pdf endpoint can serve
+                # it. Best-effort and idempotent; failures never fail the ACK.
+                try:
+                    await self.archive_completed_document(doc_id)
+                except Exception:
+                    logger.exception(
+                        "Archive step failed for completed Documenso document %s", doc_id
+                    )

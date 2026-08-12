@@ -39,6 +39,21 @@ VALID_DOCUMENT_EVENT_TYPES = frozenset({
     "signed", "completed", "declined", "expired", "voided", "webhook",
 })
 
+# Contract archive vocabulary: maps a documents.template_key to the deal-type
+# slug used in the R2 archival key and signed filename —
+#   organizations/{org_id}/leads/{lead_id}/contracts/signed_purchase_agreement_{deal_type}.pdf
+# deal_type is DTS (direct-to-seller), DTA (through listing agent), creative
+# (seller-financing agent deal), or novation (renovate/flip agent deal). The
+# legacy cash LOI path shares the DTS template family, so it falls back to 'dts'.
+# Mirror: backend/documenso/service.py (archive step) — update together.
+TEMPLATE_KEY_TO_DEAL_TYPE: dict[str, str] = {
+    "dts_purchase_agreement": "dts",
+    "agent_purchase_agreement": "dta",
+    "creative_agent_agreement": "creative",
+    "novation_agreement": "novation",
+    "cash_purchase_agreement": "dts",
+}
+
 
 class ContractTemplateUpdateRequest(BaseModel):
     """Patch body for per-org contract defaults (ADMIN only, Phase 2)."""

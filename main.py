@@ -74,6 +74,8 @@ def validate_required_config() -> None:
         print("[WARNING] DOCUMENSO_API_KEY not set — Documenso runs in MOCK mode; no envelopes will be dispatched.")
     if not (os.getenv("RESEND_API_KEY") or os.getenv("NEXT_PRIVATE_RESEND_API_KEY")):
         print("[WARNING] RESEND_API_KEY not set — draft-offer emails are log-only (mock mode).")
+    if not (os.getenv("R2_ACCESS_KEY_ID") and os.getenv("R2_SECRET_ACCESS_KEY") and os.getenv("R2_BUCKET")):
+        print("[WARNING] R2 credentials not set — signed contracts are archived to the in-memory mock store only; GET /api/documents/{id}/pdf will not serve real files.")
 
 
 @asynccontextmanager
@@ -134,10 +136,13 @@ async def add_security_headers(request: Request, call_next):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
 
-    # CSP for a JSON API. Skipped on the LOI download route: the inline PDF
-    # preview renders in the browser's PDF viewer, which a restrictive CSP
-    # can break.
-    if not request.url.path.startswith("/api/loi/"):
+    # CSP for a JSON API. Skipped on the LOI download route and the signed-
+    # contract PDF route: inline PDF previews render in the browser's PDF
+    # viewer, which a restrictive CSP can break.
+    path = request.url.path
+    if not path.startswith("/api/loi/") and not (
+        path.startswith("/api/documents/") and path.endswith("/pdf")
+    ):
         response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
 
     if request.url.path == "/api/webhook/ingest":
