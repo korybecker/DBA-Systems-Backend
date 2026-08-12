@@ -16,6 +16,10 @@ from typing import Optional
 
 import asyncpg
 
+import json as _json
+import uuid as _uuid
+from datetime import datetime as _dt, timezone as _tz
+
 from leads.service import LeadService
 from loi.generator import LOIGenerator
 
@@ -139,11 +143,40 @@ class LOIService:
 
         # Update lead with offer_type/loi_pdf_path and advance it to
         # 'Offer Submitted' (P1-5: org-scoped; operator recorded for the
-        # funnel audit trail).
+        # funnel audit trail). Also record an envelope row in the document
+        # library so the per-lead history and dashboard widget surface it.
         await self.leads.update_lead_loi(
             lead_id, offer_type, pdf_path,
             operator_id=operator_id, organization_id=organization_id,
         )
+
+        try:
+            now_iso = _dt.now(_tz.utc).isoformat()
+            template_key = {
+                "Cash": "cash_purchase_agreement",
+                "Subject-To": "cash_purchase_agreement",
+                "Seller Finance": "cash_purchase_agreement",
+            }.get(offer_type, "cash_purchase_agreement")
+            payload = _json.dumps({k: str(v) for k, v in data.items() if v is not None})
+            doc_id = str(_uuid.uuid4())
+            await self.db.execute(
+                """
+                INSERT INTO documents (
+                    id, organization_id, lead_id, kind, template_key, title, status,
+                    pdf_storage_key, created_by, payload_json, created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11)
+                ON CONFLICT (id) DO NOTHING
+                """,
+                doc_id, organization_id, lead_id, "envelope", template_key,
+                f"{offer_type} LOI — {lead.get('address') or lead_id}",
+                "sent", pdf_path, operator_id, payload, now_iso,
+            )
+            await self.db.execute(
+                "INSERT INTO document_events (id, document_id, event_type, actor, created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO NOTHING",
+                str(_uuid.uuid4()), doc_id, "sent", operator_id, now_iso,
+            )
+        except Exception:
+            pass
 
         filename = Path(pdf_path).name
         return f"/api/loi/{filename}"

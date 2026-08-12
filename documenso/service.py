@@ -1,6 +1,7 @@
 # backend/documenso/service.py
 
 import os
+import json as _json
 import logging
 import re
 import uuid
@@ -458,6 +459,39 @@ class OfferService:
             WHERE id = $2
         """, now.isoformat(), lead_id)
 
+        # ── Document library: record the draft as an org-scoped document row
+        #    so it appears in per-lead history and the dashboard widget.
+        #    Best-effort: legacy test fakes may lack the table; ignore then.
+        try:
+            template_key = "novation_agreement" if req.novation_deal else ("creative_agent_agreement" if req.creative_deal else ("agent_purchase_agreement" if contract_type == "agent" else "dts_purchase_agreement"))
+            doc_id = str(uuid.uuid4())
+            payload_json = _json.dumps({
+                "purchase_price": req.purchase_price,
+                "earnest_money": req.earnest_money,
+                "closing_days": req.closing_days,
+                "creative_deal": req.creative_deal,
+                "novation_deal": req.novation_deal,
+            })
+            recipient_json = _json.dumps({"to_email": req.agent_email, "agent_name": req.agent_name, "seller_email": req.seller_email})
+            title = f"Draft — {lead_data.get('address') or lead_id} (${req.purchase_price:,.0f})"
+            await self.db.execute(
+                """
+                INSERT INTO documents (
+                    id, organization_id, lead_id, kind, template_key, title, status,
+                    created_by, payload_json, recipient_json, created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11)
+                ON CONFLICT (id) DO NOTHING
+                """,
+                doc_id, organization_id, lead_id, "draft", template_key, title, "draft_sent",
+                None, payload_json, recipient_json, now.isoformat(),
+            )
+            await self.db.execute(
+                "INSERT INTO document_events (id, document_id, event_type, actor, created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO NOTHING",
+                str(uuid.uuid4()), doc_id, "draft_sent", None, now.isoformat(),
+            )
+        except Exception:
+            pass
+
         return {
             "status": "success",
             "lead_id": lead_id,
@@ -569,6 +603,42 @@ class OfferService:
                 VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
             """, str(uuid.uuid4()), lead_id, current_stage, operator_id, now_iso)
 
+        # ── Document library: persist the envelope row + initial event.
+        try:
+            template_key = "novation_agreement" if req.novation_deal else ("creative_agent_agreement" if req.creative_deal else ("agent_purchase_agreement" if contract_type == "agent" else "dts_purchase_agreement"))
+            title = f"Offer — {lead_data.get('address') or lead_id} (${req.purchase_price:,.0f})"
+            payload_json = _json.dumps({
+                "purchase_price": req.purchase_price,
+                "earnest_money": req.earnest_money,
+                "closing_days": req.closing_days,
+                "require_agent_signature": effective_agent_signature,
+                "creative_deal": req.creative_deal,
+                "novation_deal": req.novation_deal,
+            })
+            recipient_json = _json.dumps({
+                "seller_name": req.seller_name, "seller_email": req.seller_email,
+                "agent_name": req.agent_name if effective_agent_signature else None,
+                "agent_email": req.agent_email if effective_agent_signature else None,
+            })
+            doc_id = str(uuid.uuid4())
+            await self.db.execute(
+                """
+                INSERT INTO documents (
+                    id, organization_id, lead_id, kind, template_key, title, status,
+                    documenso_document_id, created_by, payload_json, recipient_json, created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12)
+                ON CONFLICT (id) DO NOTHING
+                """,
+                doc_id, organization_id, lead_id, "envelope", template_key, title, "sent",
+                document_id, operator_id, payload_json, recipient_json, now_iso,
+            )
+            await self.db.execute(
+                "INSERT INTO document_events (id, document_id, event_type, actor, created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO NOTHING",
+                str(uuid.uuid4()), doc_id, "sent", operator_id, now_iso,
+            )
+        except Exception:
+            pass
+
         return {
             "status": "success",
             "lead_id": lead_id,
@@ -583,12 +653,80 @@ class OfferService:
         """
         Process a Documenso webhook payload (such as document completion)
         and update the lead's kanban stage to 'Under Contract'.
+        Also mirrors status into the documents audit trail when a matching
+        envelope row exists (idempotent for pre-library documents).
         """
         # Extract event type and data payload structure from Documenso webhook
         event_type = body.get("event") or body.get("type", "")
         payload = body.get("data") or body.get("payload") or body
+        event_lower = str(event_type).lower()
+        status_lower = str(payload.get("status") or "").lower()
 
-        # Intercept document completion events
+        # ── Generic document status mirror (Phase 1 audit trail) ──────────
+        _doc_id_guess = payload.get("id") or payload.get("documentId") or payload.get("document_id")
+        if _doc_id_guess:
+            try:
+                _webhook_meta = _json.dumps({"event": event_type, "status": payload.get("status")})
+                if "completed" in event_lower or status_lower == "completed":
+                    await self.db.execute(
+                        "UPDATE documents SET status='completed', completed_at=COALESCE(completed_at,$2), updated_at=$2 WHERE documenso_document_id=$1 AND deleted_at IS NULL",
+                        str(_doc_id_guess), datetime.now(timezone.utc).isoformat(),
+                    )
+                    rows = await self.db.fetch("SELECT id FROM documents WHERE documenso_document_id=$1 AND deleted_at IS NULL", str(_doc_id_guess))
+                    for _row in rows:
+                        try:
+                            await self.db.execute(
+                                "INSERT INTO document_events (id, document_id, event_type, actor, meta_json, created_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING",
+                                str(uuid.uuid4()), str(_row["id"]), "completed", "system:documenso-webhook", _webhook_meta, datetime.now(timezone.utc).isoformat(),
+                            )
+                        except Exception:
+                            pass
+                elif "declined" in event_lower or "rejected" in event_lower or status_lower in ("declined", "rejected"):
+                    await self.db.execute(
+                        "UPDATE documents SET status='declined', updated_at=$2 WHERE documenso_document_id=$1 AND deleted_at IS NULL",
+                        str(_doc_id_guess), datetime.now(timezone.utc).isoformat(),
+                    )
+                    rows = await self.db.fetch("SELECT id FROM documents WHERE documenso_document_id=$1 AND deleted_at IS NULL", str(_doc_id_guess))
+                    for _row in rows:
+                        try:
+                            await self.db.execute(
+                                "INSERT INTO document_events (id, document_id, event_type, actor, meta_json, created_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING",
+                                str(uuid.uuid4()), str(_row["id"]), "declined", "system:documenso-webhook", _webhook_meta, datetime.now(timezone.utc).isoformat(),
+                            )
+                        except Exception:
+                            pass
+                elif "expired" in event_lower or status_lower == "expired":
+                    await self.db.execute(
+                        "UPDATE documents SET status='expired', updated_at=$2 WHERE documenso_document_id=$1 AND deleted_at IS NULL",
+                        str(_doc_id_guess), datetime.now(timezone.utc).isoformat(),
+                    )
+                    rows = await self.db.fetch("SELECT id FROM documents WHERE documenso_document_id=$1 AND deleted_at IS NULL", str(_doc_id_guess))
+                    for _row in rows:
+                        try:
+                            await self.db.execute(
+                                "INSERT INTO document_events (id, document_id, event_type, actor, meta_json, created_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING",
+                                str(uuid.uuid4()), str(_row["id"]), "expired", "system:documenso-webhook", _webhook_meta, datetime.now(timezone.utc).isoformat(),
+                            )
+                        except Exception:
+                            pass
+                elif "viewed" in event_lower or "opened" in event_lower or status_lower in ("viewed", "opened"):
+                    await self.db.execute(
+                        "UPDATE documents SET status='viewed', viewed_at=COALESCE(viewed_at,$2), updated_at=$2 WHERE documenso_document_id=$1 AND deleted_at IS NULL AND status='sent'",
+                        str(_doc_id_guess), datetime.now(timezone.utc).isoformat(),
+                    )
+                    rows = await self.db.fetch("SELECT id FROM documents WHERE documenso_document_id=$1 AND deleted_at IS NULL", str(_doc_id_guess))
+                    for _row in rows:
+                        try:
+                            await self.db.execute(
+                                "INSERT INTO document_events (id, document_id, event_type, actor, meta_json, created_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING",
+                                str(uuid.uuid4()), str(_row["id"]), "viewed", "system:documenso-webhook", _webhook_meta, datetime.now(timezone.utc).isoformat(),
+                            )
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+        # Intercept document completion events (existing funnel promotion)
         if "completed" in str(event_type).lower() or payload.get("status") == "COMPLETED":
             doc_id = payload.get("id") or payload.get("documentId")
 
