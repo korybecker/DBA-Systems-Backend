@@ -135,7 +135,7 @@
         $<u>____________________</u>
     {% else %}
         $<u>{% raw %}{{text, r1}}{% endraw %}</u>
-    {% endif %} (USD), with an Earnest Money Deposit (EMD) in the amount of $
+    {% endif %} (USD), with an Earnest Money Deposit (EMD) in the amount of 
     {% if earnest_money %}
         <span class="underline"><b>{{ earnest_money | currency }}</b></span>
     {% elif is_draft %}
@@ -147,7 +147,7 @@
     <ul>
         <li><b>Down Payment:</b>
         {% if down_payment %}
-            $<span class="underline"><b>{{ down_payment | currency }}</b></span>
+            <span class="underline"><b>{{ down_payment | currency }}</b></span>
         {% else %}
             $<u>____________________</u>
         {% endif %}</li>
