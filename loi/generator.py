@@ -78,13 +78,12 @@ class LOIGenerator:
         contract_type: str = "dts",
         **kwargs
     ) -> str:
-        # Creative (seller-financing) deals are agent-only: the operator toggles
-        # the creative template on for on-market agent deals. Novation (flip)
-        # deals are prospect-only: the operator toggles the renovation/marketing/
-        # novation template on for direct-to-seller deals. Every other contract
-        # keeps the existing template selection unchanged.
+        # Creative (seller-financing) and novation (renovate/flip) deals are
+        # both agent-dialer agreements: the operator toggles the matching
+        # template on for on-market agent deals. Every other contract keeps the
+        # existing template selection unchanged.
         creative_deal = bool(kwargs.get("creative_deal", False)) and contract_type == "agent"
-        novation_deal = bool(kwargs.get("novation_deal", False)) and contract_type == "dts"
+        novation_deal = bool(kwargs.get("novation_deal", False)) and contract_type == "agent"
         if creative_deal:
             template_name = "creative_agent_agreement.html"
         elif novation_deal:

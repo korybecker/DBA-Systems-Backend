@@ -490,6 +490,13 @@ class OfferService:
 
         # Official render: tokens present; the r3 acknowledgement block renders iff
         # require_agent_signature is true (P1 — the flag passes through verbatim).
+        # Exception: the novation agreement has no agent acknowledgement (r3)
+        # block, so an agent signature is structurally impossible on that
+        # contract — the flag is forced off before rendering and dispatch so the
+        # recipient array stays Buyer+Seller and field binding never looks for
+        # r3 tokens that the template cannot emit.
+        effective_agent_signature = req.require_agent_signature and not req.novation_deal
+
         html_content = self.generator.generate_cash_loi(
             lead_id=lead_id,
             address=lead_data.get('address', 'Property Address'),
@@ -501,7 +508,7 @@ class OfferService:
             contract_type=contract_type,
             seller_name=req.seller_name,
             agent_name=req.agent_name,
-            require_agent_signature=req.require_agent_signature,
+            require_agent_signature=effective_agent_signature,
             is_draft=False,
             creative_deal=req.creative_deal,
             down_payment=req.down_payment,
@@ -528,9 +535,9 @@ class OfferService:
             lead_id=lead_id,
             seller_name=req.seller_name,
             seller_email=req.seller_email,
-            agent_name=req.agent_name if req.require_agent_signature else None,
-            agent_email=req.agent_email if req.require_agent_signature else None,
-            require_agent_signature=req.require_agent_signature,
+            agent_name=req.agent_name if effective_agent_signature else None,
+            agent_email=req.agent_email if effective_agent_signature else None,
+            require_agent_signature=effective_agent_signature,
             placeholder_positions=placeholder_positions
         )
         document_id = documenso_res["document_id"]
