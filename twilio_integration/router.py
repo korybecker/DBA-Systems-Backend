@@ -14,7 +14,7 @@ from core.deps import ROLE_ADMIN, get_db, get_current_user, get_scoped_operator_
 from core.errors import problem as create_problem_detail
 from .schemas import SMSBatchRequest, DispositionCleanupRequest, VALID_DISPOSITIONS
 from .security import verify_twilio_signature
-from .service import CallService, get_twilio_service
+from .service import CallService, get_twilio_service, get_voice_token_ttl_seconds
 from .tasks import process_sms_batch
 
 router = APIRouter(prefix="/api/twilio", tags=["twilio"])
@@ -22,7 +22,13 @@ router = APIRouter(prefix="/api/twilio", tags=["twilio"])
 
 @router.get("/token")
 async def get_voice_token(current_user: dict = Depends(get_current_user)):
-    """Provides the WebRTC token for the Preact frontend."""
+    """
+    Provides the WebRTC token for the Preact frontend.
+
+    `expires_in` mirrors the token's TTL so the client can schedule the
+    SDK refresh window without decoding the JWT; the token itself is minted
+    with the same TTL (TWILIO_TOKEN_TTL, default 3600s).
+    """
     try:
         # Fallback to username/sub if 'id' key is not in current_user dict
         identity = str(
@@ -32,8 +38,9 @@ async def get_voice_token(current_user: dict = Depends(get_current_user)):
             "admin"
         )
 
-        token = get_twilio_service().generate_voice_token(identity=identity)
-        return {"token": token}
+        ttl = get_voice_token_ttl_seconds()
+        token = get_twilio_service().generate_voice_token(identity=identity, ttl=ttl)
+        return {"token": token, "expires_in": ttl}
     except Exception as e:
         # P2-1: the exception detail stays in server logs; clients receive a
         # generic message (ASVS V7.4.1 — no internal detail leakage).

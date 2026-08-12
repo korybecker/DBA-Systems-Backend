@@ -64,6 +64,36 @@ def _display_name(row: dict) -> str:
 # the live list reflects reality.
 MAX_ACTIVE_CALL_DURATION = timedelta(hours=4)
 
+# Voice Access Token lifetime. Twilio rejects tokens outside [60s, 24h] (the
+# JWTTokenExpirationTooLong signaling error), and the frontend refreshes
+# proactively via the SDK's `tokenWillExpire` event before `exp`, so 1h is the
+# sweet spot: short enough to bound the blast radius of a leaked token, long
+# enough that the refresh fetch (30s SDK margin) never races expiry.
+VOICE_TOKEN_TTL_DEFAULT = 3600
+VOICE_TOKEN_TTL_MIN = 60
+VOICE_TOKEN_TTL_MAX = 86400
+
+
+def get_voice_token_ttl_seconds() -> int:
+    """
+    Lifetime (seconds) for generated Voice tokens, from TWILIO_TOKEN_TTL.
+
+    Clamped to Twilio's allowed [VOICE_TOKEN_TTL_MIN, VOICE_TOKEN_TTL_MAX]
+    range; a malformed value silently falls back to the default (defensive
+    normalization at the config boundary). The router surfaces the same value
+    as `expires_in` so the frontend knows the exact validity window without
+    decoding the JWT.
+    """
+    raw = os.getenv("TWILIO_TOKEN_TTL")
+    if raw:
+        try:
+            ttl = int(raw)
+        except ValueError:
+            ttl = VOICE_TOKEN_TTL_DEFAULT
+    else:
+        ttl = VOICE_TOKEN_TTL_DEFAULT
+    return max(VOICE_TOKEN_TTL_MIN, min(VOICE_TOKEN_TTL_MAX, ttl))
+
 
 class TwilioService:
     def __init__(self):
@@ -103,13 +133,18 @@ class TwilioService:
         self._caller_id_index = (self._caller_id_index + 1) % len(numbers)
         return selected_number
 
-    def generate_voice_token(self, identity: str) -> str:
-        """Generates a token for the Preact frontend JS SDK to make/receive browser calls."""
+    def generate_voice_token(self, identity: str, ttl: int | None = None) -> str:
+        """
+        Generates a token for the Preact frontend JS SDK to make/receive
+        browser calls. `ttl` overrides the TWILIO_TOKEN_TTL default (used by
+        the token endpoint to echo `expires_in` to the client).
+        """
         token = AccessToken(
             self.account_sid, 
             self.api_key, 
             self.api_secret, 
-            identity=identity
+            identity=identity,
+            ttl=ttl if ttl is not None else get_voice_token_ttl_seconds(),
         )
         
         voice_grant = VoiceGrant(
