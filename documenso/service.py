@@ -268,12 +268,29 @@ class DocumensoService:
         headers = {"Authorization": f"Bearer {self.api_key}"}
         async with httpx.AsyncClient(timeout=30.0) as client:
             try:
+                # 1. Fetch the JSON response containing the pre-signed downloadUrl
                 res = await client.get(
                     f"{self.api_url}/documents/{document_id}/download",
                     headers=headers,
                 )
                 res.raise_for_status()
+                
+                # Documenso v1 returns a JSON structure with a temporary downloadUrl.
+                # We defensively fall back to res.content if it's already raw bytes.
+                try:
+                    data = res.json()
+                    download_url = data.get("downloadUrl")
+                except Exception:
+                    download_url = None
+
+                if download_url:
+                    # 2. Follow the pre-signed URL to stream the actual PDF binary bytes
+                    pdf_res = await client.get(download_url)
+                    pdf_res.raise_for_status()
+                    return pdf_res.content
+                
                 return res.content
+
             except httpx.HTTPStatusError as e:
                 # P2-1: keep upstream bodies server-side, sanitized message out.
                 logger.error(
@@ -285,7 +302,6 @@ class DocumensoService:
             except Exception as e:
                 logger.error(f"Documenso API download error for {document_id}: {str(e)}")
                 raise RuntimeError("Signature provider download failed.")
-
 
 class OfferService:
     """
