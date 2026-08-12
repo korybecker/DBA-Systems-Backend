@@ -399,6 +399,9 @@ class OfferService:
             amortization_period=req.amortization_period,
             interest_rate=req.interest_rate,
             balloon=req.balloon,
+            novation_deal=req.novation_deal,
+            seller_net=req.seller_net,
+            flip_days=req.flip_days,
         )
 
         # Defensive assertion: a draft render must contain zero placeholder tokens
@@ -505,6 +508,9 @@ class OfferService:
             amortization_period=req.amortization_period,
             interest_rate=req.interest_rate,
             balloon=req.balloon,
+            novation_deal=req.novation_deal,
+            seller_net=req.seller_net,
+            flip_days=req.flip_days,
         )
 
         # Convert HTML directly to PDF bytes in RAM

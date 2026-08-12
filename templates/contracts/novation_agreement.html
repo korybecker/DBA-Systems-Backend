@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Property Renovation, Marketing, and Novation Agreement</title>
+    <style>
+        @page {
+            size: letter;
+            margin: 0.75in;
+            @bottom-right {
+                content: "Page " counter(page) " of " counter(pages);
+                font-family: 'Courier New', Courier, monospace;
+                font-size: 8.5pt;
+            }
+        }
+        body {
+            font-family: 'Courier New', Courier, monospace;
+            color: #000000;
+            line-height: 1.4;
+            font-size: 9.5pt;
+        }
+
+        .doc-title {
+            text-align: center;
+            font-weight: bold;
+            text-decoration: underline;
+            font-size: 12pt;
+            margin-bottom: 20px;
+            text-transform: uppercase;
+        }
+
+        p {
+            margin-bottom: 8px;
+            text-align: justify;
+        }
+        ol, ul {
+            margin-top: 4px;
+            margin-bottom: 8px;
+            padding-left: 20px;
+        }
+        li {
+            margin-bottom: 6px;
+            text-align: justify;
+        }
+        .underline {
+            text-decoration: underline;
+        }
+
+        /* Signature Block */
+        .signature-container {
+            margin-top: 25px;
+            page-break-inside: avoid;
+        }
+        .sig-grid {
+            display: table;
+            width: 100%;
+            margin-top: 15px;
+        }
+        .sig-col {
+            display: table-cell;
+            width: 48%;
+            vertical-align: top;
+        }
+        .sig-col-space {
+            display: table-cell;
+            width: 4%;
+        }
+        .sig-line {
+            border-bottom: 1px solid #000000;
+            margin-top: 35px;
+            margin-bottom: 4px;
+        }
+        .page-break {
+            page-break-before: always;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="doc-title">PROPERTY RENOVATION, MARKETING, AND NOVATION AGREEMENT</div>
+
+    <p>
+        This agreement is made on this <span class="underline"><b>{{ offer_date }}</b></span>, by and between 
+        {% if seller_name %}
+            <span class="underline"><b>{{ seller_name }}</b></span>
+        {% elif is_draft %}
+            <u>_______________________________</u>
+        {% else %}
+            <u>{% raw %}{{text, r2}}{% endraw %}</u>
+        {% endif %}, hereinafter called Seller(s), and 
+        <span class="underline"><b>{{ buyer_company_name | default('Driven By Assets LLC') }}</b></span> and/or assigns, hereinafter called Facilitator/Original Buyer. 
+    </p>
+
+    <p><b>I. DESCRIPTION OF THE PREMISES & RIGHTS GRANTED</b><br>
+    Seller(s) agrees to grant Facilitator/Original Buyer the exclusive right to renovate, market, and eventually novate or assign the purchase of the real property located at: 
+    {% if property_address %}
+        <span class="underline"><b>{{ property_address }}</b></span>.
+    {% elif is_draft %}
+        <u>_______________________________</u>.
+    {% else %}
+        <u>{% raw %}{{text, r1}}{% endraw %}</u>.
+    {% endif %}
+    </p>
+
+    <p><b>Description Written as Follows:</b> <u><b>AS-IS Condition</b></u></p>
+
+    <p>Description includes any fixtures, window and floor coverings, built-in appliances, draperies including hardware, shades, blinds, window and door screens, awnings, outdoor plants, trees, and other permanently attached items now on premises. Anything left inside or outside the Property after the close shall become the Buyer's.</p>
+
+    <p><b>II. SELLER'S NET PROCEEDS</b><br>
+    The Seller agrees to a fixed net payout of 
+    {% if seller_net %}
+        <span class="underline"><b>{{ seller_net | currency }}</b></span>
+    {% elif is_draft %}
+        $<u>____________________</u>
+    {% else %}
+        $<u>{% raw %}{{text, r1}}{% endraw %}</u>
+    {% endif %}
+    at the time of closing. 
+    </p>
+
+    <p><b>III. TERMS & PROVISIONS</b><br>The following terms are applicable to this contract:</p>
+    
+    <ol>
+        <li><b>Closing Costs & Fees:</b> All closing costs, attorney fees, title fees, transfer taxes, and real estate commissions related to the sale of the Property are to be paid by Facilitator/Original Buyer or the final Replacement Buyer. Seller shall have no financial obligation for real estate commissions at closing.</li>
+        <li><b>Liens &amp; Encumbrances:</b> Seller will pay in full any existing liens. Seller shall be responsible for satisfying all existing monetary encumbrances attached to the Property, including outstanding mortgages, deeds of trust, back taxes, tax liens, utility liens, municipal assessments, and HOA liens. All such payoffs and back taxes shall be deducted directly from the Seller's 
+        {% if seller_net %}
+            <span class="underline"><b>{{ seller_net | currency }}</b></span>
+        {% elif is_draft %}
+            $<u>____________________</u>
+        {% else %}
+            $<u>{% raw %}{{text, r1}}{% endraw %}</u>
+        {% endif %} net proceeds and paid in full out of the Seller’s funds at closing, ensuring clear and marketable title is conveyed.</li>
+        <li><b>Facilitator Compensation:</b> Facilitator/Original Buyer shall be compensated for the renovation, marketing, and facilitation of the sale by retaining any and all proceeds from the final sale of the property that exceed the Seller’s 
+        {% if seller_net %}
+            <span class="underline"><b>{{ seller_net | currency }}</b></span>
+        {% elif is_draft %}
+            $<u>____________________</u>
+        {% else %}
+            $<u>{% raw %}{{text, r1}}{% endraw %}</u>
+        {% endif %} net amount.</li>
+        <li><b>Renovation Rights:</b> Seller grants Facilitator/Original Buyer and their contractors absolute access to the property to perform repairs, renovations, and upgrades at Facilitator/Original Buyer’s sole expense during the term of this agreement. Property must be delivered vacant prior to the commencement of renovations.</li>
+        <li><b>Right to List the Property:</b> Seller gives the buyer rights to list the property on the Multiple Listing Service (MLS) and to market the property in any capacity in order to secure a final Replacement Buyer.</li>
+        <li><b>Novation and Release of Liability:</b> Facilitator/Original Buyer reserves the right to novate this Agreement with a replacement agreement with a third-party purchaser. Upon the execution of a replacement Purchase and Sale Agreement with a final end buyer, this original agreement shall be novated. At that time, Facilitator/Original Buyer shall be fully released from any and all liability, obligations, or performance requirements under this contract, and the final end buyer shall assume all buyer responsibilities for closing.</li>
+        <li><b>Term:</b> Facilitator/Original Buyer shall have 
+        {% if flip_days %}
+            <span class="underline"><b>{{ flip_days }}</b></span>
+        {% else %}
+            <u>____________________</u>
+        {% endif %} days from the effective date of this agreement to complete renovations and secure a final end buyer. Close of escrow shall take place on or before <span class="underline"><b>{{ closing_date }}</b></span>.</li>
+        <li><b>Escrow to be with:</b> Title Company / Closing Attorney designated by Buyer.</li>
+        <li>Seller acknowledges that Facilitator/Original Buyer is entering this transaction to make a profit and that the net purchase price may not necessarily represent the current or post-renovation market value.</li>
+        <li><b>Additional Terms:</b> {{ additional_terms or 'None.' }}</li>
+    </ol>
+
+    <p>Each party acknowledges that he/she has read, understood, and agrees to be bound to each and every provision in this agreement and all signed addendums. This is a Legally Binding Contract.</p>
+
+    <!-- SIGNATURES -->
+    <div class="signature-container">
+        <div class="sig-grid">
+            <div class="sig-col">
+                <b>SELLER:</b>
+                {% if is_draft %}
+                    <div class="sig-line"></div>
+                    <div style="font-size: 8.5pt;">Seller Signature / Date: ____________________</div>
+                {% else %}
+                    <div class="sig-line">{% raw %}{{signature, r2}}{% endraw %}</div>
+                    <div style="font-size: 8.5pt;">Seller Signature / Date: {% raw %}{{date, r2}}{% endraw %}</div>
+                {% endif %}
+            </div>
+            <div class="sig-col-space"></div>
+            <div class="sig-col">
+                <b>FACILITATOR / ORIGINAL BUYER: {{ buyer_company_name | default('Driven By Assets LLC') }}</b>
+                {% if is_draft %}
+                    <div class="sig-line"></div>
+                    <div style="font-size: 8.5pt;">Buyer Signature / Date: ____________________</div>
+                {% else %}
+                    <div class="sig-line">{% raw %}{{signature, r1}}{% endraw %}</div>
+                    <div style="font-size: 8.5pt;">Buyer Signature / Date: {% raw %}{{date, r1}}{% endraw %}</div>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+
+    <!-- ADDENDUM PAGE: LIMITED POWER OF ATTORNEY -->
+    <div class="page-break"></div>
+
+    <div class="doc-title" style="font-size: 11pt;">AUTHORIZATION TO SIGN LISTING DOCS AND OFFERS</div>
+
+    <p>
+        BE IT ACKNOWLEDGED that I/We, 
+        {% if seller_name %}
+            <span class="underline"><b>{{ seller_name }}</b></span>
+        {% elif is_draft %}
+            <u>_______________________________</u>
+        {% else %}
+            <u>{% raw %}{{text, r2}}{% endraw %}</u>
+        {% endif %}, the "Seller", do hereby grant a limited and specific authorization to sign <b>{{ buyer_company_name | default('Driven By Assets LLC') }} / {{ buyer_representative_name }}</b> as my "Attorney-in-Fact".
+    </p>
+
+    <p>
+        Said Attorney-in-Fact shall have full power and authority to undertake and perform the following acts on my behalf, related to 
+        {% if property_address %}
+            <span class="underline"><b>{{ property_address }}</b></span>
+        {% elif is_draft %}
+            <u>_______________________________</u>
+        {% else %}
+            <u>{% raw %}{{text, r1}}{% endraw %}</u>
+        {% endif %} ("Property"):
+    </p>
+
+    <ol>
+        <li>Seller specifically authorizes and gives permission to the Attorney-in-Fact to list the property on all multiple listing service(s) (MLS) for the purpose of marketing & selling the Property. This includes executing listing agreement(s), listing agreement addendum(s), disclosures, sales contracts & addendums.</li>
+        <li>The authority herein shall include such incidental acts as are reasonably required to carry authorities granted herein.</li>
+        <li>In the event the original agreement between Facilitator/Original Buyer and Seller is novated, this authorization survives in connection with the facilitation of the sale of the Property.</li>
+    </ol>
+
+    <p>This authorization is effective upon execution. This authorization may be revoked when the above stated one (1) time power or responsibility has been completed.</p>
+
+    <p>This authorization form shall automatically be revoked upon my death or incapacitation, provided any person relying upon this power of attorney shall have full rights to accept and rely upon the authority of the Attorney-in-Fact until in receipt of actual notice of revocation.</p>
+
+    <div class="signature-container" style="margin-top: 40px;">
+        <div class="sig-grid">
+            <div class="sig-col">
+                {% if is_draft %}
+                    <div class="sig-line"></div>
+                    <div style="font-size: 8.5pt;">Seller Signature / Date: ____________________</div>
+                {% else %}
+                    <div class="sig-line">{% raw %}{{signature, r2}}{% endraw %}</div>
+                    <div style="font-size: 8.5pt;">Seller Signature / Date: {% raw %}{{date, r2}}{% endraw %}</div>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>

@@ -8,7 +8,9 @@ Official path: Documenso e-signature envelope for all parties.
 Both models share the optional creative (seller-financing) terms block
 (CreativeTermsMixin) so the agent agreement can render owner-financed terms —
 Down Payment, Amortization Period, Interest Rate, Balloon — whenever the
-operator toggles a creative deal on.
+operator toggles a creative deal on, and the optional novation terms block
+(NovationTermsMixin) so the direct-to-seller agreement can render a fixed
+net-payout flip deal — Seller Net Proceeds, Flip Days.
 """
 
 from __future__ import annotations
@@ -43,7 +45,26 @@ class CreativeTermsMixin(BaseModel):
         return self
 
 
-class DraftOfferRequest(CreativeTermsMixin):
+class NovationTermsMixin(BaseModel):
+    """
+    Optional novation (renovate/flip) terms rendered only by the direct-to-seller
+    novation agreement. The validator enforces the fixed seller net payout
+    whenever novation_deal is on; flip_days is optional and defaults to 120.
+    """
+    novation_deal: bool = Field(default=False, description="When true, render the renovation/marketing/novation (flip) agreement")
+    seller_net: Optional[float] = Field(default=None, gt=0, description="Fixed seller net payout in dollars at closing (required when novation_deal)")
+    flip_days: Optional[int] = Field(default=None, ge=1, le=365, description="Days to renovate and secure a final end buyer (optional, default 120)")
+
+    @model_validator(mode="after")
+    def _novation_terms_required_when_novation_deal(self):
+        """Fail fast (HTTP 422) when a novation deal is selected but the fixed
+        seller net payout is missing."""
+        if self.novation_deal and (self.seller_net is None or self.seller_net <= 0):
+            raise ValueError("seller_net is required when novation_deal is true")
+        return self
+
+
+class DraftOfferRequest(CreativeTermsMixin, NovationTermsMixin):
     """Draft path payload — flat PDF compiled in RAM and emailed to the
     listing agent via Resend. Never touches Documenso."""
     prospect_or_lead_id: str
@@ -58,7 +79,7 @@ class DraftOfferRequest(CreativeTermsMixin):
     agent_email: str                     # Resend delivery target (required)
 
 
-class SendOfferRequest(CreativeTermsMixin):
+class SendOfferRequest(CreativeTermsMixin, NovationTermsMixin):
     """Official path payload — Documenso e-signature envelope for Buyer (r1),
     Seller (r2), and conditionally the Listing Agent (r3)."""
     prospect_or_lead_id: str

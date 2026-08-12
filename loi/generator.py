@@ -79,11 +79,16 @@ class LOIGenerator:
         **kwargs
     ) -> str:
         # Creative (seller-financing) deals are agent-only: the operator toggles
-        # the creative template on for on-market agent deals; every other
-        # contract keeps the existing template selection unchanged.
+        # the creative template on for on-market agent deals. Novation (flip)
+        # deals are prospect-only: the operator toggles the renovation/marketing/
+        # novation template on for direct-to-seller deals. Every other contract
+        # keeps the existing template selection unchanged.
         creative_deal = bool(kwargs.get("creative_deal", False)) and contract_type == "agent"
+        novation_deal = bool(kwargs.get("novation_deal", False)) and contract_type == "dts"
         if creative_deal:
             template_name = "creative_agent_agreement.html"
+        elif novation_deal:
+            template_name = "novation_agreement.html"
         else:
             template_name = "agent_purchase_agreement.html" if contract_type == "agent" else "dts_purchase_agreement.html"
         template = self.env.get_template(template_name)
@@ -141,6 +146,11 @@ class LOIGenerator:
             "amortization_period": kwargs.get("amortization_period"),
             "interest_rate": kwargs.get("interest_rate"),
             "balloon": kwargs.get("balloon"),
+
+            # Novation (flip) terms — consumed only by the novation_agreement
+            # template; flip_days defaults to 120 when the operator omits it.
+            "seller_net": kwargs.get("seller_net"),
+            "flip_days": kwargs.get("flip_days") or 120,
 
             "state_code": state_code,
             "is_attorney_state": state_code in self.ATTORNEY_STATES,
