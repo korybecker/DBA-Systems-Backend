@@ -505,7 +505,9 @@ async def update_lead(
     Protected endpoint requiring JWT authentication.
 
     Per SYSTEM_DESIGN.md Section 3.4:
-    - Request: { arv_override, owner_name, owner_phone, lead_source, agent_id, next_follow_up_at }
+    - Request: { arv_override, owner_name, owner_phone, lead_source, agent_id,
+      next_follow_up_at, address, listed_price, beds, baths, sqft } — only
+      explicitly-sent keys are applied (null clears, absence leaves untouched)
     - Response 200 OK with updated lead
     - Response 404 Not Found if lead doesn't exist
     """
@@ -525,34 +527,20 @@ async def update_lead(
             },
         )
 
-    # Build update fields dict (all fields from the request)
-    # Note: arv_override is already converted to cents by Pydantic
+    # Build update fields dict from explicitly-sent keys only (clear-vs-ignore
+    # PATCH semantics): a key present in the body is applied verbatim — null
+    # clears, a value sets — while absent keys are left untouched. arv_override
+    # and listed_price are already converted to cents by Pydantic validators.
+    explicit_fields = data.model_dump(exclude_unset=True)
     fields_to_update = {}
 
-    # Explicitly check for None for arv_override to allow clearing
-    if data.arv_override is not None:
-        fields_to_update["arv_override"] = data.arv_override
-    elif "arv_override" in data.model_dump() and data.model_dump().get("arv_override") is None:
-        # User explicitly set arv_override to null — clear it
-        fields_to_update["arv_override"] = None
-
-    if data.owner_name is not None:
-        fields_to_update["owner_name"] = data.owner_name
-    if data.owner_phone is not None:
-        fields_to_update["owner_phone"] = data.owner_phone
-    if data.lead_source is not None:
-        fields_to_update["lead_source"] = data.lead_source
-    if data.agent_id is not None:
-        fields_to_update["agent_id"] = data.agent_id
-
-    # next_follow_up_at: only include when explicitly sent in the request body
-    explicit_fields = data.model_dump(exclude_unset=True)
-    if "next_follow_up_at" in explicit_fields:
-        fields_to_update["next_follow_up_at"] = data.next_follow_up_at
-
-    # list_id: only include when explicitly sent (supports reassignment and clearing)
-    if "list_id" in explicit_fields:
-        fields_to_update["list_id"] = data.list_id
+    for key in (
+        "arv_override", "owner_name", "owner_phone", "lead_source",
+        "agent_id", "list_id", "next_follow_up_at",
+        "address", "listed_price", "beds", "baths", "sqft",
+    ):
+        if key in explicit_fields:
+            fields_to_update[key] = explicit_fields[key]
 
     if fields_to_update:
         lead = await service.update_lead_fields(lead_id, fields_to_update, organization_id=current_user.get("organization_id"))

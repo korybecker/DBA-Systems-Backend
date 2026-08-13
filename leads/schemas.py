@@ -186,6 +186,8 @@ class LeadUpdateRequest(BaseModel):
     - agent_id: nullable string (UUID)
     - list_id: nullable string (UUID of campaign list for reassignment)
     - next_follow_up_at: nullable ISO 8601 UTC string
+    - address, listed_price, beds, baths, sqft: property details editable
+      from the lead detail page
     """
     arv_override: Optional[float] = Field(None, description="ARV override in dollars")
     owner_name: Optional[str] = Field(None, description="Seller/owner name")
@@ -194,11 +196,24 @@ class LeadUpdateRequest(BaseModel):
     agent_id: Optional[str] = Field(None, description="UUID of the referring agent")
     list_id: Optional[str] = Field(None, description="UUID of campaign list for reassignment")
     next_follow_up_at: Optional[str] = Field(None, description="ISO 8601 UTC follow-up timestamp")
+    address: Optional[str] = Field(None, min_length=1, description="Property address")
+    listed_price: Optional[float] = Field(None, gt=0, description="Listed price in dollars")
+    beds: Optional[int] = Field(None, ge=0, description="Number of bedrooms")
+    baths: Optional[float] = Field(None, ge=0, description="Number of bathrooms")
+    sqft: Optional[int] = Field(None, ge=0, description="Square footage")
 
     @field_validator('arv_override', mode='before')
     @classmethod
     def convert_arv_override_to_cents(cls, v: Optional[float]) -> Optional[int]:
         """Convert ARV dollar float to cents integer for storage."""
+        if v is None:
+            return None
+        return int(round(v * 100))
+
+    @field_validator('listed_price', mode='before')
+    @classmethod
+    def convert_listed_price_to_cents(cls, v: Optional[float]) -> Optional[int]:
+        """Convert listed-price dollar float to cents integer for storage."""
         if v is None:
             return None
         return int(round(v * 100))
