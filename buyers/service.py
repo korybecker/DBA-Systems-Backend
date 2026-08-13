@@ -125,25 +125,27 @@ class BuyerService:
                 )
         else:
             buyer_id = str(uuid.uuid4())
-            async with self.db.transaction():
-                await self.db.execute(
-                    """
-                    INSERT INTO buyers (
-                        id, organization_id, full_name, phone, email,
-                        source, created_at, updated_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
-                    """,
-                    buyer_id, organization_id, full_name, phone, email,
-                    source, now,
-                )
-                for market in markets:
-                    await self.db.execute(
+            # Acquire a connection from the pool
+            async with self.db.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
                         """
-                        INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
-                        VALUES ($1, $2, $3, $4, $5)
+                        INSERT INTO buyers (
+                            id, organization_id, full_name, phone, email,
+                            source, created_at, updated_at
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
                         """,
-                        str(uuid.uuid4()), buyer_id, market.get("city"), market["state"], now,
+                        buyer_id, organization_id, full_name, phone, email,
+                        source, now,
                     )
+                    for market in markets:
+                        await conn.execute(
+                            """
+                            INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
+                            VALUES ($1, $2, $3, $4, $5)
+                            """,
+                            str(uuid.uuid4()), buyer_id, market.get("city"), market["state"], now,
+                        )
 
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
 
@@ -265,18 +267,20 @@ class BuyerService:
             return None
 
         if "markets" in fields:
-            async with self.db.transaction():
-                await self.db.execute(
-                    "DELETE FROM buyer_markets WHERE buyer_id = $1", buyer_id
-                )
-                for market in fields["markets"]:
-                    await self.db.execute(
-                        """
-                        INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
-                        VALUES ($1, $2, $3, $4, $5)
-                        """,
-                        str(uuid.uuid4()), buyer_id, market.get("city"), market["state"], now,
+            # Acquire a connection from the pool
+            async with self.db.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        "DELETE FROM buyer_markets WHERE buyer_id = $1", buyer_id
                     )
+                    for market in fields["markets"]:
+                        await conn.execute(
+                            """
+                            INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
+                            VALUES ($1, $2, $3, $4, $5)
+                            """,
+                            str(uuid.uuid4()), buyer_id, market.get("city"), market["state"], now,
+                        )
 
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
 
