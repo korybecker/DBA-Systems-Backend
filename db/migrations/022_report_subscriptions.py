@@ -105,7 +105,7 @@ def get_migration_sql() -> list[str]:
         # NOT EXISTS guard instead of ON CONFLICT: PG unique indexes treat
         # NULLs as distinct, so (NULL, report_type) rows never conflict and
         # a conflict-target insert would duplicate on re-runs.
-        """
+        f"""
         INSERT INTO report_subscriptions (
             id, organization_id, report_type, recipients_json, schedule,
             enabled, created_at, updated_at
