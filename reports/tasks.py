@@ -186,12 +186,12 @@ async def _build_daily_briefing(
         </div>
         """
 
-    subject = f"{org_name} Daily Briefing: Schedule for {date.today().strftime('%b %d, %Y')}"
+    subject = f"{org_name} Follow-up Briefings: Schedule for {date.today().strftime('%b %d, %Y')}"
     html_body = f"""\
 <html>
 <head><meta charset="utf-8"></head>
 <body style="font-family: Arial, sans-serif; color: #333; line-height: 1.5;">
-<h2>{html.escape(org_name)} — Daily Briefing</h2>
+<h2>{html.escape(org_name)} — Follow-up Briefings</h2>
 <p>Here is your organization's schedule for today ({date.today().strftime('%A, %B %d, %Y')}):</p>
 {content_html}
 </body>
@@ -240,12 +240,12 @@ async def _build_monthly_financial_summary(
     """
 
     month_label = date.today().strftime("%B %Y")
-    subject = f"{org_name} Monthly Financial Summary: {month_label}"
+    subject = f"{org_name} Financial Summary: {month_label}"
     html_body = f"""\
 <html>
 <head><meta charset="utf-8"></head>
 <body style="font-family: Arial, sans-serif; color: #333; line-height: 1.6;">
-<h2>{html.escape(org_name)} — Monthly Financial Summary</h2>
+<h2>{html.escape(org_name)} — Financial Summary</h2>
 <p>Your organization's activity and costs for <strong>{month_label}</strong>:</p>
 <table cellpadding="8" style="border-collapse: collapse; border: 1px solid #ddd; width: 100%; max-width: 520px;">
 <tbody>
@@ -304,12 +304,12 @@ async def _build_weekly_team_performance(
 
     week_end = date.today()
     week_start = date.fromisoformat(team["period_start"][:10])
-    subject = f"{org_name} Weekly Team Performance: {week_start.strftime('%b %d')} – {week_end.strftime('%b %d, %Y')}"
+    subject = f"{org_name} Team Performance: {week_start.strftime('%b %d')} – {week_end.strftime('%b %d, %Y')}"
     html_body = f"""\
 <html>
 <head><meta charset="utf-8"></head>
 <body style="font-family: Arial, sans-serif; color: #333; line-height: 1.5;">
-<h2>{html.escape(org_name)} — Weekly Team Performance</h2>
+<h2>{html.escape(org_name)} — Team Performance</h2>
 <p>Per-operator activity for the last 7 days:</p>
 {content_html}
 </body>

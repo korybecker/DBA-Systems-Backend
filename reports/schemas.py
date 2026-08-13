@@ -37,19 +37,21 @@ VALID_SCHEDULES = ("daily", "weekly", "monthly")
 # frontend/src/hooks/useReportSettings.ts.
 REPORT_CATALOG: dict[str, dict[str, object]] = {
     "daily_briefing": {
-        "label": "Daily Briefing",
+        # Frequency-neutral name: the delivery schedule is a per-org setting
+        # independent of the type name (a briefing can run weekly/monthly).
+        "label": "Follow-up Briefings",
         "description": "Today's scheduled follow-ups and agent meetings.",
         "default_schedule": "daily",
         "allowed_schedules": ("daily", "weekly", "monthly"),
     },
     "monthly_financial_summary": {
-        "label": "Monthly Financial Summary",
+        "label": "Financial Summary",
         "description": "Month-to-date infrastructure costs, Twilio usage, and deal activity.",
         "default_schedule": "monthly",
         "allowed_schedules": ("monthly",),
     },
     "weekly_team_performance": {
-        "label": "Weekly Team Performance",
+        "label": "Team Performance",
         "description": "Per-operator dials, talk time, leads claimed, and conversions.",
         "default_schedule": "weekly",
         "allowed_schedules": ("weekly", "monthly"),

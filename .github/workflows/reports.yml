@@ -3,9 +3,9 @@ name: Email Reports
 on:
   schedule:
     # 12:00 UTC = 7:00 AM Central Daylight Time (CDT)
-    - cron: '0 12 * * *'   # Daily briefing — every day
-    - cron: '0 12 1 * *'   # Monthly financial summary — 1st of each month
-    - cron: '0 12 * * 1'   # Weekly team performance — Mondays
+    - cron: '0 12 * * *'   # Follow-up briefings — every day
+    - cron: '0 12 1 * *'   # Financial summary — 1st of each month
+    - cron: '0 12 * * 1'   # Team performance — Mondays
   workflow_dispatch: # Allows manual trigger from GitHub UI for testing
     inputs:
       report_type:
