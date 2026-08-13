@@ -212,7 +212,8 @@ async def _process(blast_id: str, database_url: str) -> None:
                     to_email=recipient["email"],
                     subject=subject,
                     html_body=html_body,
-                    reply_to="acquisitions@drivenbyassets.com",
+                    from_email="deals@drivenbyassets.com",
+                    reply_to="deals@drivenbyassets.com",
                     attachments=attachments,
                 )
                 sent_count += 1

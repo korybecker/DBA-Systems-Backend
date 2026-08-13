@@ -1,0 +1,53 @@
+name: Email Reports
+
+on:
+  schedule:
+    # 12:00 UTC = 7:00 AM Central Daylight Time (CDT)
+    - cron: '0 12 * * *'   # Daily briefing — every day
+    - cron: '0 12 1 * *'   # Monthly financial summary — 1st of each month
+    - cron: '0 12 * * 1'   # Weekly team performance — Mondays
+  workflow_dispatch: # Allows manual trigger from GitHub UI for testing
+    inputs:
+      report_type:
+        description: 'Report type to dispatch'
+        required: false
+        default: 'daily_briefing'
+        type: choice
+        options:
+          - daily_briefing
+          - monthly_financial_summary
+          - weekly_team_performance
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run report
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            REPORT_TYPE="${{ github.event.inputs.report_type }}"
+          elif [ "${{ github.event.schedule }}" = "0 12 1 * *" ]; then
+            REPORT_TYPE="monthly_financial_summary"
+          elif [ "${{ github.event.schedule }}" = "0 12 * * 1" ]; then
+            REPORT_TYPE="weekly_team_performance"
+          else
+            REPORT_TYPE="daily_briefing"
+          fi
+          echo "Dispatching report: $REPORT_TYPE"
+          python scripts/run_report.py --report-type "$REPORT_TYPE"

@@ -40,6 +40,7 @@ class ResendService:
         html_body: str,
         reply_to: Optional[str] = None,
         attachments: Optional[list[dict]] = None,
+        from_email: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Send an HTML email via Resend, optionally with file attachments.
@@ -53,6 +54,9 @@ class ResendService:
         `attachments` is a list of dicts with keys 'filename' (str) and
         'content' (str — base64-encoded file bytes), matching the Resend API
         attachments shape.
+
+        `from_email` overrides the service default sender for this call only
+        (buyer blasts use deals@; draft PDFs keep the shared default).
         """
         if not self.api_key:
             attach_desc = (
@@ -63,12 +67,13 @@ class ResendService:
             )
             return {"id": f"resend_mock_{to_email}", "status": "SENT", "mock": True}
 
+        sender = from_email or self.from_email
         payload: dict[str, object] = {
-            "from": f"Driven By Assets Acquisitions <{self.from_email}>",
+            "from": f"Driven By Assets Acquisitions <{sender}>",
             "to": [to_email],
             "subject": subject,
             "html": html_body,
-            "reply_to": reply_to or self.from_email,
+            "reply_to": reply_to or sender,
         }
         if attachments:
             payload["attachments"] = attachments
