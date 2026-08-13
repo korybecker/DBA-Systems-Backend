@@ -408,24 +408,26 @@ class BuyerService:
         now = datetime.now(timezone.utc).isoformat()
         blast_org = lead["organization_id"]
 
-        async with self.db.transaction():
-            await self.db.execute(
-                """
-                INSERT INTO blast_queue (
-                    id, lead_id, organization_id, status,
-                    recipient_count, sent_count, created_at
-                ) VALUES ($1, $2, $3, 'pending', $4, 0, $5)
-                """,
-                blast_id, lead_id, blast_org, len(buyers), now,
-            )
-            for buyer in buyers:
-                await self.db.execute(
+        # Acquire a connection from the pool (Pool has no transaction() method)
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
                     """
-                    INSERT INTO blast_recipients (id, blast_id, buyer_id, email, status)
-                    VALUES ($1, $2, $3, $4, 'queued')
+                    INSERT INTO blast_queue (
+                        id, lead_id, organization_id, status,
+                        recipient_count, sent_count, created_at
+                    ) VALUES ($1, $2, $3, 'pending', $4, 0, $5)
                     """,
-                    str(uuid.uuid4()), blast_id, buyer["id"], buyer["email"],
+                    blast_id, lead_id, blast_org, len(buyers), now,
                 )
+                for buyer in buyers:
+                    await conn.execute(
+                        """
+                        INSERT INTO blast_recipients (id, blast_id, buyer_id, email, status)
+                        VALUES ($1, $2, $3, $4, 'queued')
+                        """,
+                        str(uuid.uuid4()), blast_id, buyer["id"], buyer["email"],
+                    )
 
         # Register the in-app background task: run the blast after the
         # response is sent. Prefer the per-call handle (router dependency),
