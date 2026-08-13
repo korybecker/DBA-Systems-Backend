@@ -871,7 +871,7 @@ class OfferService:
 
                 # Capture the current stage before transition for the audit trail
                 lead_row = await self.db.fetchrow(
-                    "SELECT id, kanban_stage FROM leads WHERE documenso_document_id = $1",
+                    "SELECT id, kanban_stage, organization_id FROM leads WHERE documenso_document_id = $1",
                     doc_id
                 )
 
@@ -890,6 +890,24 @@ class OfferService:
                         INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
                         VALUES ($1, $2, $3, 'Under Contract', NULL, $4)
                     """, str(uuid.uuid4()), lead_row["id"], lead_row["kanban_stage"], now_iso)
+
+                    # Automated buyer blast: every buyer whose markets contain
+                    # this lead's market gets emailed by the background worker.
+                    # Fires only on the actual transition (webhook retries find
+                    # the stage already 'Under Contract' and skip). Best-effort
+                    # and idempotent — failures never fail the webhook ACK,
+                    # mirroring the archive step below.
+                    try:
+                        from buyers.service import BuyerService
+                        await BuyerService(self.db).enqueue_blast(
+                            lead_row["id"],
+                            organization_id=lead_row["organization_id"],
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Buyer blast enqueue failed for lead %s (Documenso completion)",
+                            lead_row["id"],
+                        )
 
                 # Gatekeeper storage half: copy the signed PDF from Documenso
                 # into R2 under organizations/{org}/leads/{lead}/contracts/...

@@ -32,6 +32,7 @@ from admin.router import router as admin_router
 from billing.router import router as billing_router
 from apikeys.router import router as apikeys_router
 from documents.router import router as documents_router
+from buyers.router import router as buyers_router
 
 
 # Global database pool for the app
@@ -161,6 +162,10 @@ app.add_middleware(
         "http://localhost:5173",
         "http://localhost:3000",
         "https://app.drivenbyassets.com",
+        # Main website (www.drivenbyassets.com) — hosts the public buyer
+        # self-signup form that POSTs to /api/buyers/signup (P2-3).
+        "https://www.drivenbyassets.com",
+        "https://drivenbyassets.com",
         "https://www.zillow.com",
         "https://zillow.com",
     ],
@@ -213,6 +218,7 @@ app.include_router(admin_router)
 app.include_router(billing_router)
 app.include_router(apikeys_router)
 app.include_router(documents_router)
+app.include_router(buyers_router)
 
 @app.get("/")
 async def root():

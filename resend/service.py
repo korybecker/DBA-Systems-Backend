@@ -33,6 +33,64 @@ class ResendService:
             or "acquisitions@drivenbyassets.com"
         )
 
+    async def send_html(
+        self,
+        to_email: str,
+        subject: str,
+        html_body: str,
+        reply_to: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Send a plain HTML email (no attachments) via Resend.
+
+        Used by the buyer-blaster background task to notify every buyer whose
+        markets match an Under Contract lead. Mirrors send_draft_pdf's
+        mock/log-only mode and error sanitization (ASVS V7.4.1): upstream
+        response bodies go to server logs, clients only ever see a generic
+        message.
+        """
+        if not self.api_key:
+            logger.info(
+                f"📧 [MOCK RESEND] HTML email '{subject}' sent to {to_email}"
+            )
+            return {"id": f"resend_mock_{to_email}", "status": "SENT", "mock": True}
+
+        payload = {
+            "from": f"Driven By Assets Acquisitions <{self.from_email}>",
+            "to": [to_email],
+            "subject": subject,
+            "html": html_body,
+            "reply_to": reply_to or self.from_email,
+        }
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            try:
+                res = await client.post(
+                    RESEND_API_URL,
+                    json=payload,
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                    },
+                )
+                res.raise_for_status()
+                data = res.json()
+                return {"id": data.get("id"), "status": "SENT"}
+            except httpx.HTTPStatusError as e:
+                # P2-1: upstream response bodies stay in server logs; the raised
+                # message is sanitized because it can propagate to task logs
+                # (ASVS V7.4.1).
+                logger.error(
+                    f"Resend API {e.response.status_code} on {e.request.method} "
+                    f"{e.request.url}: {e.response.text}"
+                )
+                raise RuntimeError(
+                    f"Email provider rejected the request (status {e.response.status_code})."
+                )
+            except Exception as e:
+                logger.error(f"Resend API Error: {str(e)}")
+                raise RuntimeError("Email provider request failed.")
+
     async def send_draft_pdf(
         self,
         to_email: str,

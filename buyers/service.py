@@ -1,0 +1,499 @@
+"""
+backend/buyers/service.py
+
+BuyerService: all SQL and business rules for the buyer-blaster module.
+
+Owns:
+- buyer CRUD (admin-managed + public self-signup with restore-on-resign)
+- buyer_markets (multiple markets per buyer; city NULL = entire state)
+- market matching: parse a lead's free-text address into (city, state) and
+  return every active buyer whose markets contain that lead
+- the blast_queue / blast_recipients task-queue pattern: enqueue_blast is the
+  idempotency gate (one pending/in_progress blast per lead unless force=true),
+  writes the queue + recipient snapshot rows, then dispatches the Celery task.
+
+Address parsing mirrors leads/service.py resolve_scraped_agent_id: split on
+commas, second-to-last token = city, last token = "STATE ZIP" -> state.
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from datetime import datetime, timezone
+from typing import Callable, Optional
+
+import asyncpg
+
+logger = logging.getLogger(__name__)
+
+
+class BuyerEmailTakenError(Exception):
+    """Raised when creating/restoring a buyer whose email is already active."""
+
+
+def _default_dispatch(blast_id: str) -> None:
+    """
+    Dispatch a blast to the Celery background worker.
+
+    Lazy import inside the function so importing the service never pulls in
+    the Celery machinery (keeps unit tests and direct-service callers light).
+    """
+    from buyers.tasks import process_buyer_blast
+
+    process_buyer_blast.delay(blast_id)
+
+
+def parse_address_market(address: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """
+    Extract (city, state) from a free-text property address.
+
+    Expects the "123 Main St, Nashville, TN 37201" shape used across the
+    system (see leads/service.py resolve_scraped_agent_id). Returns
+    (None, None) when the address cannot be parsed — callers treat that as
+    "no market, no blast" rather than crashing.
+    """
+    if not address or not str(address).strip():
+        return None, None
+    parts = [p.strip() for p in str(address).split(",")]
+    if len(parts) < 2:
+        return None, None
+    city = parts[-2].strip().title()
+    state_token = parts[-1].strip().split(" ")[0].upper()
+    if len(state_token) != 2 or not state_token.isalpha():
+        return None, None
+    return (city or None), state_token
+
+
+class BuyerService:
+    def __init__(
+        self,
+        db: asyncpg.Connection,
+        dispatch_task: Optional[Callable[[str], None]] = None,
+    ):
+        self.db = db
+        self.dispatch_task = dispatch_task or _default_dispatch
+
+    # ==========================================================================
+    # BUYER CRUD
+    # ==========================================================================
+
+    async def create_buyer(
+        self,
+        full_name: str,
+        phone: str,
+        email: str,
+        markets: list[dict],
+        source: str = "manual",
+        organization_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """
+        Insert a buyer plus their markets in one transaction.
+
+        Email identity rules (mirrors the agents restore-on-rescrape pattern):
+        - active buyer with this email -> raise BuyerEmailTakenError
+        - soft-deleted buyer with this email -> restore the row, replace
+          markets, and update the contact fields (re-subscription)
+        - no match -> fresh insert
+
+        Returns the created buyer (with markets) or None on unexpected failure.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+
+        existing = await self.db.fetchrow(
+            "SELECT * FROM buyers WHERE LOWER(email) = LOWER($1)",
+            email,
+        )
+
+        if existing and existing.get("deleted_at") is None:
+            raise BuyerEmailTakenError(email)
+
+        if existing:
+            # Re-subscription: restore the soft-deleted row and refresh fields.
+            buyer_id = existing["id"]
+            await self.db.execute(
+                """
+                UPDATE buyers
+                SET full_name = $1, phone = $2, email = $3,
+                    source = $4, updated_at = $5, deleted_at = NULL
+                WHERE id = $6
+                """,
+                full_name, phone, email, source, now, buyer_id,
+            )
+            await self.db.execute(
+                "DELETE FROM buyer_markets WHERE buyer_id = $1", buyer_id
+            )
+            for market in markets:
+                await self.db.execute(
+                    """
+                    INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
+                    VALUES ($1, $2, $3, $4, $5)
+                    """,
+                    str(uuid.uuid4()), buyer_id, market.get("city"), market["state"], now,
+                )
+        else:
+            buyer_id = str(uuid.uuid4())
+            async with self.db.transaction():
+                await self.db.execute(
+                    """
+                    INSERT INTO buyers (
+                        id, organization_id, full_name, phone, email,
+                        source, created_at, updated_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+                    """,
+                    buyer_id, organization_id, full_name, phone, email,
+                    source, now,
+                )
+                for market in markets:
+                    await self.db.execute(
+                        """
+                        INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
+                        VALUES ($1, $2, $3, $4, $5)
+                        """,
+                        str(uuid.uuid4()), buyer_id, market.get("city"), market["state"], now,
+                    )
+
+        return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+
+    async def get_buyer_by_id(
+        self, buyer_id: str, organization_id: Optional[str] = None
+    ) -> Optional[dict]:
+        """Fetch one non-deleted buyer with their markets (org-scoped)."""
+        org_clause = ""
+        params: list = [buyer_id]
+        if organization_id:
+            # Shared-pool buyers (NULL org) are visible to every org.
+            org_clause = " AND (organization_id IS NULL OR organization_id = $2)"
+            params.append(organization_id)
+        row = await self.db.fetchrow(
+            f"SELECT * FROM buyers WHERE id = $1 AND deleted_at IS NULL{org_clause}",
+            *params,
+        )
+        if row is None:
+            return None
+        result = dict(row)
+        result["markets"] = (await self._get_markets_for_buyers([buyer_id])).get(buyer_id, [])
+        return result
+
+    async def _get_markets_for_buyers(self, buyer_ids: list[str]) -> dict[str, list[dict]]:
+        """Load markets for many buyer ids in one query, keyed by buyer_id."""
+        if not buyer_ids:
+            return {}
+        rows = await self.db.fetch(
+            "SELECT id, buyer_id, city, state FROM buyer_markets "
+            "WHERE buyer_id = ANY($1::TEXT[]) ORDER BY state, city",
+            buyer_ids,
+        )
+        grouped: dict[str, list[dict]] = {}
+        for row in rows:
+            grouped.setdefault(row["buyer_id"], []).append(dict(row))
+        return grouped
+
+    async def list_buyers(
+        self,
+        page: int = 1,
+        per_page: int = 50,
+        organization_id: Optional[str] = None,
+    ) -> tuple[list[dict], int]:
+        """Paginated active buyers, each with their markets."""
+        per_page = min(max(1, per_page), 100)
+        offset = (page - 1) * per_page
+
+        where_clauses = ["deleted_at IS NULL"]
+        params: list = []
+        param_idx = 1
+        if organization_id:
+            where_clauses.append(f"(${param_idx}::TEXT IS NULL OR organization_id IS NULL OR organization_id = ${param_idx})")
+            params.append(organization_id)
+            param_idx += 1
+
+        where_sql = " AND ".join(where_clauses)
+        total = await self.db.fetchval(f"SELECT COUNT(*) FROM buyers WHERE {where_sql}", *params)
+
+        params.extend([per_page, offset])
+        rows = await self.db.fetch(
+            f"SELECT * FROM buyers WHERE {where_sql} "
+            f"ORDER BY created_at DESC LIMIT ${param_idx} OFFSET ${param_idx + 1}",
+            *params,
+        )
+
+        buyers = [dict(row) for row in rows]
+        markets = await self._get_markets_for_buyers([b["id"] for b in buyers])
+        for buyer in buyers:
+            buyer["markets"] = markets.get(buyer["id"], [])
+        return buyers, total or 0
+
+    async def update_buyer(
+        self,
+        buyer_id: str,
+        fields: dict,
+        organization_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """
+        Update a buyer's contact fields and optionally replace their markets
+        (when `markets` is present in fields). Org-scoped.
+        """
+        buyer = await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+        if buyer is None:
+            return None
+
+        now = datetime.now(timezone.utc).isoformat()
+        set_clauses = []
+        params: list = []
+        param_idx = 1
+
+        for key in ("full_name", "phone", "email"):
+            if key in fields:
+                set_clauses.append(f"{key} = ${param_idx}")
+                params.append(fields[key])
+                param_idx += 1
+
+        set_clauses.append(f"updated_at = ${param_idx}")
+        params.append(now)
+        param_idx += 1
+
+        params.append(buyer_id)
+        id_idx = param_idx
+        param_idx += 1
+
+        org_clause = ""
+        if organization_id:
+            org_clause = f" AND (organization_id IS NULL OR organization_id = ${param_idx})"
+            params.append(organization_id)
+
+        status = await self.db.execute(
+            f"""
+            UPDATE buyers
+            SET {', '.join(set_clauses)}
+            WHERE id = ${id_idx} AND deleted_at IS NULL{org_clause}
+            """,
+            *params,
+        )
+        if int(status.split()[-1]) == 0:
+            return None
+
+        if "markets" in fields:
+            async with self.db.transaction():
+                await self.db.execute(
+                    "DELETE FROM buyer_markets WHERE buyer_id = $1", buyer_id
+                )
+                for market in fields["markets"]:
+                    await self.db.execute(
+                        """
+                        INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
+                        VALUES ($1, $2, $3, $4, $5)
+                        """,
+                        str(uuid.uuid4()), buyer_id, market.get("city"), market["state"], now,
+                    )
+
+        return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+
+    async def soft_delete_buyer(
+        self, buyer_id: str, organization_id: Optional[str] = None
+    ) -> bool:
+        """Soft-delete a buyer by stamping deleted_at (never hard-delete)."""
+        now = datetime.now(timezone.utc).isoformat()
+        org_clause = ""
+        params = [now, buyer_id]
+        if organization_id:
+            org_clause = " AND (organization_id IS NULL OR organization_id = $3)"
+            params.append(organization_id)
+        status = await self.db.execute(
+            f"""
+            UPDATE buyers
+            SET deleted_at = $1, updated_at = $1
+            WHERE id = $2 AND deleted_at IS NULL{org_clause}
+            """,
+            *params,
+        )
+        return int(status.split()[-1]) > 0
+
+    # ==========================================================================
+    # MARKET MATCHING
+    # ==========================================================================
+
+    async def match_buyers_for_lead(
+        self, address: Optional[str], organization_id: Optional[str] = None
+    ) -> list[dict]:
+        """
+        Return every active buyer whose markets contain the lead's market.
+
+        Matching rules:
+        - parse (city, state) from the address; unparseable -> no match
+        - state must equal the buyer market's state
+        - a city-specific market matches the exact city (case-insensitive);
+          a whole-state market (city NULL) matches every city in that state
+        - buyers with organization_id NULL (shared pool) match every org;
+          org-scoped buyers match only their own org's leads
+        """
+        city, state = parse_address_market(address)
+        if not state:
+            return []
+
+        rows = await self.db.fetch(
+            """
+            SELECT DISTINCT b.id, b.full_name, b.phone, b.email,
+                   b.organization_id, b.created_at, b.updated_at, b.source
+            FROM buyers b
+            JOIN buyer_markets bm ON bm.buyer_id = b.id
+            WHERE b.deleted_at IS NULL
+              AND bm.state = $1
+              AND (bm.city IS NULL OR LOWER(bm.city) = LOWER($2::TEXT))
+              AND ($3::TEXT IS NULL OR b.organization_id IS NULL OR b.organization_id = $3)
+            ORDER BY b.created_at ASC
+            """,
+            state, city, organization_id,
+        )
+        return [dict(row) for row in rows]
+
+    # ==========================================================================
+    # BLAST QUEUE (task-queue pattern: table + 202 + background task)
+    # ==========================================================================
+
+    async def enqueue_blast(
+        self,
+        lead_id: str,
+        organization_id: Optional[str] = None,
+        force: bool = False,
+    ) -> Optional[dict]:
+        """
+        Queue a buyer blast for a lead and dispatch it to the background worker.
+
+        Idempotency gate (unless `force=True`): when the lead already has a
+        pending or in_progress blast, return that row unchanged — the Documenso
+        webhook can fire repeatedly for one completion and must never double-
+        blast. `force=True` (admin-triggered resend) skips the gate and creates
+        a fresh blast.
+
+        Returns the blast row dict, or None when the lead does not exist.
+        """
+        if not force:
+            existing = await self.db.fetchrow(
+                """
+                SELECT id, lead_id, organization_id, status, recipient_count,
+                       created_at
+                FROM blast_queue
+                WHERE lead_id = $1 AND status IN ('pending', 'in_progress')
+                """,
+                lead_id,
+            )
+            if existing:
+                # Echo the existing blast (same shape as the fresh-insert
+                # return) so the 202 response contract stays uniform.
+                return {
+                    "blast_id": existing["id"],
+                    "lead_id": existing["lead_id"],
+                    "organization_id": existing["organization_id"],
+                    "status": existing["status"],
+                    "recipient_count": existing["recipient_count"],
+                    "created_at": existing["created_at"],
+                }
+
+        lead = await self.db.fetchrow(
+            "SELECT id, address, organization_id FROM leads "
+            "WHERE id = $1 AND deleted_at IS NULL",
+            lead_id,
+        )
+        if lead is None:
+            return None
+
+        buyers = await self.match_buyers_for_lead(
+            lead["address"], organization_id=organization_id
+        )
+
+        blast_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        blast_org = lead["organization_id"]
+
+        async with self.db.transaction():
+            await self.db.execute(
+                """
+                INSERT INTO blast_queue (
+                    id, lead_id, organization_id, status,
+                    recipient_count, sent_count, created_at
+                ) VALUES ($1, $2, $3, 'pending', $4, 0, $5)
+                """,
+                blast_id, lead_id, blast_org, len(buyers), now,
+            )
+            for buyer in buyers:
+                await self.db.execute(
+                    """
+                    INSERT INTO blast_recipients (id, blast_id, buyer_id, email, status)
+                    VALUES ($1, $2, $3, $4, 'queued')
+                    """,
+                    str(uuid.uuid4()), blast_id, buyer["id"], buyer["email"],
+                )
+
+        self.dispatch_task(blast_id)
+
+        return {
+            "blast_id": blast_id,
+            "lead_id": lead_id,
+            "organization_id": blast_org,
+            "status": "pending",
+            "recipient_count": len(buyers),
+            "created_at": now,
+        }
+
+    async def get_blast(
+        self, blast_id: str, organization_id: Optional[str] = None
+    ) -> Optional[dict]:
+        """Fetch one blast with its recipients (org-scoped)."""
+        org_clause = " AND ($2::TEXT IS NULL OR organization_id = $2)" if organization_id else ""
+        params: list = [blast_id]
+        if organization_id:
+            params.append(organization_id)
+        row = await self.db.fetchrow(
+            f"SELECT * FROM blast_queue WHERE id = $1{org_clause}",
+            *params,
+        )
+        if row is None:
+            return None
+        result = dict(row)
+        recipients = await self.db.fetch(
+            "SELECT id, buyer_id, email, status, error, sent_at "
+            "FROM blast_recipients WHERE blast_id = $1 ORDER BY sent_at NULLS LAST, id",
+            blast_id,
+        )
+        result["recipients"] = [dict(r) for r in recipients]
+        return result
+
+    async def list_blasts(
+        self,
+        page: int = 1,
+        per_page: int = 50,
+        organization_id: Optional[str] = None,
+    ) -> tuple[list[dict], int]:
+        """Paginated blast history, newest first, with the lead address joined."""
+        per_page = min(max(1, per_page), 100)
+        offset = (page - 1) * per_page
+
+        where_clauses = ["1 = 1"]
+        params: list = []
+        param_idx = 1
+        if organization_id:
+            where_clauses.append(f"bq.organization_id = ${param_idx}")
+            params.append(organization_id)
+            param_idx += 1
+
+        where_sql = " AND ".join(where_clauses)
+        total = await self.db.fetchval(
+            f"SELECT COUNT(*) FROM blast_queue bq WHERE {where_sql}", *params
+        )
+
+        params.extend([per_page, offset])
+        rows = await self.db.fetch(
+            f"""
+            SELECT bq.id, bq.lead_id, bq.organization_id, bq.status,
+                   bq.recipient_count, bq.sent_count, bq.error,
+                   bq.created_at, bq.started_at, bq.completed_at,
+                   l.address AS lead_address
+            FROM blast_queue bq
+            LEFT JOIN leads l ON l.id = bq.lead_id
+            WHERE {where_sql}
+            ORDER BY bq.created_at DESC
+            LIMIT ${param_idx} OFFSET ${param_idx + 1}
+            """,
+            *params,
+        )
+        return [dict(row) for row in rows], total or 0

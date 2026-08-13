@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import csv
 import io
+import logging
 import uuid
 import json
 from datetime import datetime, timezone
@@ -25,6 +26,8 @@ from agents.service import AgentService
 from core.models import DEFAULT_ORG_ID
 from leads.schemas import BulkLeadItem, WebhookIngestRequest
 from twilio_integration.service import TwilioService
+
+logger = logging.getLogger(__name__)
 
 # Pipeline stage ordering for one-way ratchet logic
 # Lower index = earlier stage
@@ -220,6 +223,23 @@ class LeadService:
                 INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
                 VALUES ($1, $2, $3, $4, $5, $6)
             """, str(uuid.uuid4()), lead_id, current_stage, kanban_stage, operator_id, now)
+
+            # Automated buyer blast: the moment a lead transitions INTO Under
+            # Contract, every buyer whose markets contain this lead's market
+            # gets emailed by the background worker. Fires only on actual
+            # transitions (no-op re-sets to the same stage skip). Best-effort
+            # and idempotent — a blast failure never fails the stage update.
+            if kanban_stage == "Under Contract":
+                try:
+                    from buyers.service import BuyerService
+                    await BuyerService(self.db).enqueue_blast(
+                        lead_id, organization_id=organization_id
+                    )
+                except Exception:
+                    logger.exception(
+                        "Buyer blast enqueue failed for lead %s (stage -> Under Contract)",
+                        lead_id,
+                    )
 
         return await self.get_lead_by_id(lead_id, organization_id=organization_id)
 

@@ -1,20 +1,14 @@
-# backend/twilio/tasks.py
+# backend/twilio_integration/tasks.py
 
 import asyncio
+import os
 import uuid
 from datetime import datetime, timezone
 
-from celery import Celery
-import os
 import asyncpg
+from core.tasks import celery_app
 from .spintax import resolve_spintax
 from .service import TwilioService
-
-# Setup Celery to use Redis (you will add a Redis instance in Render)
-celery_app = Celery(
-    "communications",
-    broker=os.getenv("REDIS_URL", "redis://localhost:6379/0")
-)
 
 twilio_svc = TwilioService()
 
