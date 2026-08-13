@@ -129,6 +129,21 @@ async def _process(blast_id: str, database_url: str) -> None:
                     recipient["id"], str(e)[:500],
                 )
 
+        if sent_count > 0:
+            # Pipeline automation: the contract was actually emailed to the
+            # buyers in the lead's market, so advance the lead from 'Under
+            # Contract' to 'Sent to Buyers'. Lazy import — buyers.service
+            # imports process_buyer_blast from this module, so a top-level
+            # import would be circular. Best-effort: a stage-update failure
+            # never fails the blast status write (mirrors the enqueue side).
+            try:
+                from buyers.service import BuyerService
+                await BuyerService(conn).advance_lead_after_blast(
+                    blast["lead_id"], now
+                )
+            except Exception as e:
+                print(f"Buyer blast {blast_id}: failed to advance lead stage: {str(e)}")
+
         final_status = "completed" if sent_count > 0 else "failed"
         await conn.execute(
             """

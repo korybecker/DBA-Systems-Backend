@@ -414,11 +414,13 @@ class AnalyticsService:
 
         # 'Offer Generated' was removed (migration 010) — offers move straight
         # to 'Offer Submitted' when sent, so the funnel skips it entirely.
-        # 'Dead' was removed (migration 018) — trash replaces it, so the
-        # funnel ends at 'Under Contract'.
+        # 'Dead' was removed (migration 018) — trash replaces it. 'Sent to
+        # Buyers' (migration 019) is the buyer-blaster automation stage: a
+        # lead advances here after its Under Contract deal is emailed to the
+        # buyers in the lead's market, so the funnel ends there.
         stage_order = [
             "Prospect", "Agent Listing", "Ingested",
-            "Offer Submitted", "Under Contract",
+            "Offer Submitted", "Under Contract", "Sent to Buyers",
         ]
         lead_funnel = []
         for stage in stage_order:
@@ -437,6 +439,7 @@ class AnalyticsService:
             ("Prospect", "Ingested"),
             ("Ingested", "Offer Submitted"),
             ("Offer Submitted", "Under Contract"),
+            ("Under Contract", "Sent to Buyers"),
         ]
         for from_stage, to_stage in funnel_pairs:
             conv_org = ""

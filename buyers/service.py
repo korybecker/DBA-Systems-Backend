@@ -446,6 +446,42 @@ class BuyerService:
             "created_at": now,
         }
 
+    async def advance_lead_after_blast(self, lead_id: str, changed_at: str) -> bool:
+        """
+        Advance a lead from 'Under Contract' to 'Sent to Buyers'.
+
+        Called by the background blast task (buyers/tasks.py) after at least
+        one blast email was actually sent — the automation's counterpart to
+        the enqueue side. The pipeline stage means "contract sent to buyers",
+        so a blast that sent nothing (no matching buyers, or every send
+        failed) leaves the lead 'Under Contract'.
+
+        Guarded on `kanban_stage = 'Under Contract'` so a concurrent operator
+        stage change between enqueue and task run is never stomped, and an
+        already-advanced lead (admin force-resend) is a no-op. Returns True
+        only when the transition actually happened; the history row records
+        the system-driven move (operator_id NULL).
+        """
+        status = await self.db.execute(
+            """
+            UPDATE leads
+            SET kanban_stage = 'Sent to Buyers', updated_at = $2
+            WHERE id = $1 AND deleted_at IS NULL AND kanban_stage = 'Under Contract'
+            """,
+            lead_id, changed_at,
+        )
+        if int(status.split()[-1]) == 0:
+            return False
+
+        await self.db.execute(
+            """
+            INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+            VALUES ($1, $2, 'Under Contract', 'Sent to Buyers', NULL, $3)
+            """,
+            str(uuid.uuid4()), lead_id, changed_at,
+        )
+        return True
+
     async def get_blast(
         self, blast_id: str, organization_id: Optional[str] = None
     ) -> Optional[dict]:

@@ -20,10 +20,13 @@ import json
 # Valid kanban stages per REQUIREMENTS.md FR-009
 # ('Offer Generated' was removed — an offer cannot be generated without
 # being submitted, so leads move straight to 'Offer Submitted'. 'Dead' was
-# removed — trash (soft delete) replaces it.)
+# removed — trash (soft delete) replaces it. 'Sent to Buyers' was added
+# (migration 019): the buyer-blaster automation advances a lead here after
+# its Under Contract deal is emailed to the buyers in the lead's market.)
 VALID_KANBAN_STAGES = frozenset([
     "Prospect", "Agent Listing", "Ingested",
-    "Offer Submitted", "Drip Follow-up", "Under Contract"
+    "Offer Submitted", "Drip Follow-up", "Under Contract",
+    "Sent to Buyers"
 ])
 
 

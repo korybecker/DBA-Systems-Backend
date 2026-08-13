@@ -33,13 +33,16 @@ logger = logging.getLogger(__name__)
 # Lower index = earlier stage
 # ('Offer Generated' was removed — offers go straight to 'Offer Submitted'
 # when sent; see migration 010. 'Dead' was removed — trash (soft delete)
-# replaces it; see migration 018.)
+# replaces it; see migration 018. 'Sent to Buyers' was added — the buyer-
+# blaster automation advances a lead here after its Under Contract deal is
+# emailed to the buyers in the lead's market; see migration 019.)
 STAGE_ORDER = [
     "Prospect",
     "Agent Listing",
     "Ingested",
     "Offer Submitted",
     "Under Contract",
+    "Sent to Buyers",
 ]
 
 
