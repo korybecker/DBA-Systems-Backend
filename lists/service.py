@@ -11,6 +11,9 @@ Rules (per Phase 5A design):
 - Claims are atomic: the UPDATE only succeeds while the list is unclaimed,
   so two callers can never claim the same list concurrently.
 - Unclaiming is allowed for the claim owner; admins may force-release any list.
+- Deleting a list (ADMIN only) soft-deletes the list plus every member
+  prospect/agent, releasing the claim in the same transaction. Seeded system
+  lists are protected from deletion.
 """
 
 from __future__ import annotations
@@ -30,9 +33,28 @@ CLAIM_LIMIT_MESSAGE = (
     "Please unclaim or finish a list before claiming a new one."
 )
 
+# Seeded system lists are shared infrastructure and must never be deleted
+# (mirrors migration 006's SYSTEM_LIST_IDS, including both forms of the
+# dual-ID drift register — slug and UUID).
+SYSTEM_LIST_IDS = frozenset({
+    "prospect-no-answer-list",
+    "prospect-no-answer-text-list",
+    "prospect-callbacks-list",
+    "agent-no-answer-list",
+    "agent-callbacks-list",
+    "agent-nurture-list",
+    "agent-active-deals-list",
+    "00000000-0000-0000-0000-000000000001",
+    "00000000-0000-0000-0000-000000000002",
+})
+
 
 class ListNotFoundError(Exception):
     """Raised when the target campaign list does not exist."""
+
+
+class SystemListProtectedError(Exception):
+    """Raised when deletion is attempted on a seeded system list."""
 
 
 class AlreadyClaimedError(Exception):
@@ -70,7 +92,7 @@ class ListClaimService:
                    op.username AS claimed_by_username
             FROM campaign_lists cl
             LEFT JOIN operators op ON op.id = cl.claimed_by_user_id
-            WHERE cl.id = $1
+            WHERE cl.id = $1 AND cl.deleted_at IS NULL
             """,
             list_id,
         )
@@ -118,9 +140,10 @@ class ListClaimService:
                     if list_type != "AGENT" and not user.get("prospect_dialer_access", True):
                         raise ScopeForbiddenError("prospect")
 
-                    # Max-2 active claims gate.
+                    # Max-2 active claims gate. Soft-deleted lists no longer
+                    # consume a claim slot.
                     active_claims = await conn.fetchval(
-                        "SELECT COUNT(*) FROM campaign_lists WHERE claimed_by_user_id = $1",
+                        "SELECT COUNT(*) FROM campaign_lists WHERE claimed_by_user_id = $1 AND deleted_at IS NULL",
                         user["operator_id"],
                     )
                     if (active_claims or 0) >= MAX_ACTIVE_CLAIMS and lst["claimed_by_user_id"] != user["operator_id"]:
@@ -223,3 +246,71 @@ class ListClaimService:
             """,
             operator_id,
         )
+
+    async def delete_list(self, list_id: str, user: dict) -> dict:
+        """
+        Soft-delete a campaign list together with every member it contains.
+
+        Transactional cascade (one unit of work — a crash never leaves the
+        list gone with its prospects/agents live, or vice versa):
+        1. Trash all leads assigned to the list (they surface on the Trash
+           page's Leads/Prospects sections).
+        2. Trash all agents assigned to the list (Trash page's Agents section).
+        3. Clear the list's claim and soft-delete the list itself.
+
+        Seeded system lists are protected: raising SystemListProtectedError
+        keeps shared dialer infrastructure intact.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                lst = await self._get_list(conn, list_id)
+                if not lst:
+                    raise ListNotFoundError(list_id)
+                self._check_tenant_scope(lst, user)
+                if lst["id"] in SYSTEM_LIST_IDS:
+                    raise SystemListProtectedError(lst["id"])
+
+                # Members are soft-deleted so the Trash pages can restore
+                # them; updated_at is stamped alongside for parity with the
+                # per-row soft-delete flows.
+                prospects = await conn.execute(
+                    """
+                    UPDATE leads
+                    SET deleted_at = $1, updated_at = $1
+                    WHERE list_id = $2 AND deleted_at IS NULL
+                    """,
+                    now, list_id,
+                )
+                agents = await conn.execute(
+                    """
+                    UPDATE agents
+                    SET deleted_at = $1, updated_at = $1
+                    WHERE list_id = $2 AND deleted_at IS NULL
+                    """,
+                    now, list_id,
+                )
+
+                # Release the claim (callers must never keep a deleted list
+                # locked) and hide the list from every read path.
+                await conn.execute(
+                    """
+                    UPDATE campaign_lists
+                    SET deleted_at = $1, claimed_by_user_id = NULL, claimed_at = NULL
+                    WHERE id = $2 AND deleted_at IS NULL
+                    """,
+                    now, list_id,
+                )
+
+        return {
+            "list_id": lst["id"],
+            "list_name": lst["name"],
+            "trashed_prospects": int(prospects.split()[-1]),
+            "trashed_agents": int(agents.split()[-1]),
+            "message": (
+                f"Deleted list \"{lst['name']}\" and moved "
+                f"{int(prospects.split()[-1])} prospect(s) and "
+                f"{int(agents.split()[-1])} agent(s) to trash."
+            ),
+        }

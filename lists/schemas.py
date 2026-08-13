@@ -19,3 +19,12 @@ class ClaimStateResponse(BaseModel):
     claimed_by_name: Optional[str] = None
     claimed_at: Optional[str] = None
     message: str
+
+
+class DeleteListResponse(BaseModel):
+    """Result of deleting a campaign list and trashing its members."""
+    list_id: str
+    list_name: str
+    trashed_prospects: int
+    trashed_agents: int
+    message: str

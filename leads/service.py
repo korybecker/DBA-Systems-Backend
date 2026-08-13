@@ -144,7 +144,7 @@ class LeadService:
         # non-admins may only filter operators inside their scoped ID list.
         if assigned_operator_id:
             where_clauses.append(
-                f"list_id IN (SELECT id FROM campaign_lists WHERE claimed_by_user_id = ${param_idx})"
+                f"list_id IN (SELECT id FROM campaign_lists WHERE claimed_by_user_id = ${param_idx} AND deleted_at IS NULL)"
             )
             params.append(assigned_operator_id)
             param_idx += 1
@@ -600,7 +600,7 @@ class LeadService:
     ) -> str:
         """Find an AGENT campaign list by name, creating it when missing."""
         list_id = await self.db.fetchval(
-            "SELECT id FROM campaign_lists WHERE name = $1 AND list_type = 'AGENT'",
+            "SELECT id FROM campaign_lists WHERE name = $1 AND list_type = 'AGENT' AND deleted_at IS NULL",
             list_name
         )
 

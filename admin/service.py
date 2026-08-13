@@ -128,6 +128,7 @@ class AdminService:
             SELECT cl.id, cl.name, cl.list_type, cl.claimed_by_user_id
             FROM campaign_lists cl
             WHERE cl.claimed_by_user_id IS NOT NULL
+              AND cl.deleted_at IS NULL
             """
         )
         claims_by_user: dict[str, list[dict]] = {}
@@ -353,6 +354,7 @@ class AdminService:
                     """
                     SELECT id, name, list_type FROM campaign_lists
                     WHERE claimed_by_user_id = $1
+                      AND deleted_at IS NULL
                     """,
                     employee_id,
                 )

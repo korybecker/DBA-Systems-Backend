@@ -188,6 +188,7 @@ class AnalyticsService:
             FROM campaign_lists cl
             JOIN leads l ON l.list_id = cl.id AND l.deleted_at IS NULL
             WHERE cl.claimed_by_user_id = ANY($1)
+              AND cl.deleted_at IS NULL
               AND cl.claimed_at >= $2 AND cl.claimed_at < $3
             GROUP BY cl.claimed_by_user_id
             """,

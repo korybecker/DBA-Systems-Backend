@@ -140,6 +140,7 @@ class AgentService:
         status: Optional[str] = None,
         list_id: Optional[str] = None,
         search: Optional[str] = None,
+        market: Optional[str] = None,
         page: int = 1,
         per_page: int = 50,
         organization_id: Optional[str] = None,
@@ -163,6 +164,43 @@ class AgentService:
             conditions.append(f"a.full_name ILIKE ${param_idx}")
             params.append(f"%{search}%")
             param_idx += 1
+
+        if market:
+            # Market filter: "City, STATE" (e.g. "Nashville, TN") matched
+            # against the city/state parsed from the agent's latest
+            # non-deleted listing address — the same "street, City, STATE
+            # ZIP" shape the buyer-blaster market matcher consumes. The
+            # 'latest listing' scope keeps the filter consistent with the
+            # property_address the grid already displays.
+            city, sep, state = market.rpartition(",")
+            city = city.strip()
+            state = state.strip().upper()
+            if not sep or not city or len(state) != 2 or not state.isalpha():
+                # Malformed filter: match nothing rather than silently
+                # returning every row (defensive normalization at boundaries).
+                conditions.append("1 = 0")
+            else:
+                conditions.append(f"""
+                    EXISTS (
+                        SELECT 1
+                        FROM (
+                            SELECT l.address
+                            FROM leads l
+                            WHERE l.agent_id = a.id AND l.deleted_at IS NULL
+                            ORDER BY l.created_at DESC
+                            LIMIT 1
+                        ) latest
+                        WHERE latest.address IS NOT NULL
+                          AND array_length(string_to_array(latest.address, ','), 1) >= 3
+                          AND lower(btrim(split_part(latest.address, ',',
+                              array_length(string_to_array(latest.address, ','), 1) - 1))) = lower(${param_idx})
+                          AND upper(split_part(btrim(split_part(latest.address, ',',
+                              array_length(string_to_array(latest.address, ','), 1))), ' ', 1)) = ${param_idx + 1}
+                    )
+                """)
+                params.append(city)
+                params.append(state)
+                param_idx += 2
 
         # P1-5: tenant scope
         if organization_id:

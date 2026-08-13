@@ -100,12 +100,13 @@ async def list_agents(
     status: Optional[str] = None,
     list_id: Optional[str] = None,
     search: Optional[str] = None,
+    market: Optional[str] = None,
     page: int = 1,
     per_page: int = 50,
     current_user: dict = Depends(require_agent_access)
 ):
     """
-    List agents with optional status filter, search, and pagination.
+    List agents with optional status filter, search, market filter, and pagination.
 
     Per SYSTEM_DESIGN.md Section 3.6 GET /api/agents.
     Default sort: last_contacted_at DESC (NULLs last).
@@ -116,6 +117,7 @@ async def list_agents(
         status=status,
         list_id=list_id,
         search=search,
+        market=market,
         page=page,
         per_page=per_page,
         organization_id=current_user.get("organization_id"),

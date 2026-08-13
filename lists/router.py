@@ -9,9 +9,9 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
-from core.deps import get_db, get_current_user
+from core.deps import get_db, get_current_user, require_admin
 from core.errors import problem as create_problem_detail
-from lists.schemas import ClaimStateResponse
+from lists.schemas import ClaimStateResponse, DeleteListResponse
 from lists.service import (
     ListClaimService,
     ListNotFoundError,
@@ -19,6 +19,7 @@ from lists.service import (
     ClaimLimitReachedError,
     ScopeForbiddenError,
     NotClaimOwnerError,
+    SystemListProtectedError,
     CLAIM_LIMIT_MESSAGE,
 )
 
@@ -151,3 +152,56 @@ async def unclaim_list(
         )
 
     return ClaimStateResponse(**result, message="List released.")
+
+
+@router.delete(
+    "/{list_id}",
+    response_model=DeleteListResponse,
+    summary="Delete a campaign list and trash every member prospect/agent (ADMIN only)",
+    responses={
+        401: {"description": "Authentication Failed"},
+        403: {"description": "ADMIN role required, or the list is a protected system list"},
+        404: {"description": "List not found"},
+    },
+)
+async def delete_list(
+    list_id: str,
+    request: Request,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    DELETE /api/lists/{list_id}
+
+    Soft-deletes the campaign list and every prospect/agent assigned to it.
+    Members land on their corresponding Trash page sections (Leads/Prospects
+    for leads, Agents for agents) where they can be restored. Seeded system
+    lists are never deletable.
+    """
+    service = ListClaimService(get_db(request))
+
+    try:
+        result = await service.delete_list(list_id, current_user)
+    except ListNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail="Campaign list not found.",
+                instance=f"/api/lists/{list_id}",
+            ),
+        )
+    except SystemListProtectedError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail="System lists are shared infrastructure and cannot be deleted.",
+                instance=f"/api/lists/{list_id}",
+            ),
+        )
+
+    return DeleteListResponse(**result)

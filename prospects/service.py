@@ -34,7 +34,8 @@ class ProspectService:
         """
         # P1-5: tenant scope. Lists with organization_id IS NULL are the
         # seeded system lists — shared infrastructure visible to every org.
-        conditions = []
+        # Soft-deleted lists (migration 024) never appear in sidebars.
+        conditions = ["cl.deleted_at IS NULL"]
         params = []
         if list_type:
             params.append(list_type)
