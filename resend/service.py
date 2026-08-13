@@ -39,29 +39,39 @@ class ResendService:
         subject: str,
         html_body: str,
         reply_to: Optional[str] = None,
+        attachments: Optional[list[dict]] = None,
     ) -> Dict[str, Any]:
         """
-        Send a plain HTML email (no attachments) via Resend.
+        Send an HTML email via Resend, optionally with file attachments.
 
         Used by the buyer-blaster background task to notify every buyer whose
         markets match an Under Contract lead. Mirrors send_draft_pdf's
         mock/log-only mode and error sanitization (ASVS V7.4.1): upstream
         response bodies go to server logs, clients only ever see a generic
         message.
+
+        `attachments` is a list of dicts with keys 'filename' (str) and
+        'content' (str — base64-encoded file bytes), matching the Resend API
+        attachments shape.
         """
         if not self.api_key:
+            attach_desc = (
+                f" + {len(attachments)} attachment(s)" if attachments else ""
+            )
             logger.info(
-                f"📧 [MOCK RESEND] HTML email '{subject}' sent to {to_email}"
+                f"📧 [MOCK RESEND] HTML email '{subject}'{attach_desc} sent to {to_email}"
             )
             return {"id": f"resend_mock_{to_email}", "status": "SENT", "mock": True}
 
-        payload = {
+        payload: dict[str, object] = {
             "from": f"Driven By Assets Acquisitions <{self.from_email}>",
             "to": [to_email],
             "subject": subject,
             "html": html_body,
             "reply_to": reply_to or self.from_email,
         }
+        if attachments:
+            payload["attachments"] = attachments
 
         async with httpx.AsyncClient(timeout=30.0) as client:
             try:
