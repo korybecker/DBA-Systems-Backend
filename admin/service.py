@@ -224,6 +224,23 @@ class AdminService:
             manager_id,
         )
 
+        # In-app notification (best-effort): the org learns a new team member
+        # joined. Optional tier — each operator controls it for themselves.
+        try:
+            from notifications.service import NotificationService
+
+            await NotificationService(self.db).emit(
+                event_type="team.employee_created",
+                organization_id=organization_id,
+                title="New team member",
+                body=f"{first_name.strip()} {last_name.strip()} joined as {role}.",
+                entity_type="operator",
+                entity_id=operator_id,
+                link="/admin/team",
+            )
+        except Exception:
+            pass
+
         return {
             "id": operator_id,
             "first_name": first_name.strip(),
@@ -339,6 +356,28 @@ class AdminService:
                     """,
                     employee_id,
                 )
+
+        # In-app notification (best-effort): the affected operator learns
+        # their reporting line changed. Optional tier, per-user control.
+        if manager_id_set and new_manager_id != emp.get("manager_id"):
+            try:
+                from notifications.service import NotificationService
+
+                await NotificationService(self.db).emit(
+                    event_type="team.manager_changed",
+                    organization_id=organization_id,
+                    title="Your reporting line changed",
+                    body=(
+                        f"Your manager was updated to "
+                        f"{new_manager_name or 'no manager (unassigned)'}."
+                    ),
+                    entity_type="operator",
+                    entity_id=employee_id,
+                    recipient_operator_ids=[employee_id],
+                    link="/settings",
+                )
+            except Exception:
+                pass
 
         return {
             "id": emp["id"],

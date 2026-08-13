@@ -54,6 +54,7 @@ async def get_todays_events_for_org(database_url: str, organization_id: str) -> 
             e.status,
             e.lead_id,
             e.agent_id,
+            e.operator_id,
             l.address AS lead_address,
             l.owner_name AS lead_owner,
             l.owner_phone AS lead_phone,
@@ -132,6 +133,43 @@ async def main() -> None:
             continue
 
         events = await get_todays_events_for_org(database_url, org_id)
+
+        # In-app notifications (best-effort): each operator with a follow-up
+        # or meeting scheduled today gets a followup.due feed row. Per-event
+        # dedupe keys keep repeated cron runs from double-notifying. Emit
+        # failures are logged and swallowed — the email briefing below still
+        # dispatches regardless.
+        conn = await asyncpg.connect(database_url, statement_cache_size=0)
+        try:
+            from notifications.service import NotificationService
+
+            notifier = NotificationService(conn)
+            for event in events:
+                operator_id = event.get("operator_id")
+                if not operator_id or event.get("status") == "Canceled":
+                    continue
+                if event.get("lead_id"):
+                    subject = event.get("lead_address") or event.get("lead_owner") or "a lead"
+                else:
+                    subject = event.get("agent_name") or "an agent"
+                try:
+                    await notifier.emit(
+                        event_type="followup.due",
+                        organization_id=org_id,
+                        title="Follow-up due today",
+                        body=(
+                            f"A scheduled follow-up with {subject} is due at "
+                            f"{str(event.get('event_time') or '')[:16].replace('T', ' ')}."
+                        ),
+                        entity_type="event",
+                        entity_id=event["id"],
+                        recipient_operator_ids=[operator_id],
+                        link="/calendar",
+                    )
+                except Exception as exc:
+                    print(f"⚠️ followup.due emit failed for event {event['id']}: {exc}")
+        finally:
+            await conn.close()
 
         if events:
             rows_html = ""

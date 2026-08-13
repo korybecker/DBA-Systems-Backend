@@ -786,6 +786,81 @@ class OfferService:
             _json.dumps({"storage_key": key}), now_iso,
         )
         
+    async def _emit_notification(
+        self,
+        *,
+        event_type: str,
+        organization_id: Optional[str],
+        title: str,
+        body: str,
+        entity_type: Optional[str] = None,
+        entity_id: Optional[str] = None,
+        link: Optional[str] = None,
+    ) -> None:
+        """
+        Best-effort in-app notification emit for webhook-driven events.
+        NotificationService.emit never raises, so a notification failure can
+        never break the webhook ACK (mirrors the archive / buyer-blast
+        best-effort pattern above).
+        """
+        try:
+            from notifications.service import NotificationService
+
+            await NotificationService(self.db).emit(
+                event_type=event_type,
+                organization_id=organization_id,
+                title=title,
+                body=body,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                link=link,
+            )
+        except Exception:
+            logger.exception(
+                "Notification emit failed for %s (best-effort)", event_type
+            )
+
+    async def _emit_document_status_notification(
+        self,
+        *,
+        event_type: str,
+        title: str,
+        body_template: str,
+        documenso_document_id: str,
+    ) -> None:
+        """
+        Resolve a document's org / lead / address and emit a best-effort
+        notification tied to that document (declined / expired / viewed).
+        No matching document row -> no notification. Idempotent via the
+        per-recipient dedupe key in notifications.service.
+        """
+        try:
+            row = await self.db.fetchrow(
+                """
+                SELECT d.lead_id, d.organization_id, l.address
+                FROM documents d
+                LEFT JOIN leads l ON l.id = d.lead_id
+                WHERE d.documenso_document_id = $1 AND d.deleted_at IS NULL
+                LIMIT 1
+                """,
+                documenso_document_id,
+            )
+            if not row:
+                return
+            await self._emit_notification(
+                event_type=event_type,
+                organization_id=row["organization_id"],
+                title=title,
+                body=body_template.format(address=row["address"] or "the property"),
+                entity_type="document",
+                entity_id=documenso_document_id,
+                link="/documents",
+            )
+        except Exception:
+            logger.exception(
+                "Document notification emit failed for %s (best-effort)", event_type
+            )
+
     async def handle_webhook(
         self, body: dict, background_tasks: Optional[BackgroundTasks] = None
     ) -> None:
@@ -837,6 +912,13 @@ class OfferService:
                             )
                         except Exception:
                             pass
+                    # In-app notification (best-effort): a seller declined.
+                    await self._emit_document_status_notification(
+                        event_type="contract.declined",
+                        title="Contract declined",
+                        body_template="A seller declined the purchase agreement for {address}.",
+                        documenso_document_id=str(_doc_id_guess),
+                    )
                 elif "expired" in event_lower or status_lower == "expired":
                     await self.db.execute(
                         "UPDATE documents SET status='expired', updated_at=$2 WHERE documenso_document_id=$1 AND deleted_at IS NULL",
@@ -851,8 +933,15 @@ class OfferService:
                             )
                         except Exception:
                             pass
+                    # In-app notification (best-effort): envelope expired.
+                    await self._emit_document_status_notification(
+                        event_type="contract.expired",
+                        title="Contract expired",
+                        body_template="The signature envelope for {address} expired without completion.",
+                        documenso_document_id=str(_doc_id_guess),
+                    )
                 elif "viewed" in event_lower or "opened" in event_lower or status_lower in ("viewed", "opened"):
-                    await self.db.execute(
+                    viewed_result = await self.db.execute(
                         "UPDATE documents SET status='viewed', viewed_at=COALESCE(viewed_at,$2), updated_at=$2 WHERE documenso_document_id=$1 AND deleted_at IS NULL AND status='sent'",
                         str(_doc_id_guess), datetime.now(timezone.utc).isoformat(),
                     )
@@ -865,6 +954,16 @@ class OfferService:
                             )
                         except Exception:
                             pass
+                    # In-app notification only on the actual sent->viewed
+                    # transition (webhook retries find status != 'sent' and
+                    # skip, mirroring the ratchet semantics elsewhere).
+                    if int(str(viewed_result).split()[-1]) > 0:
+                        await self._emit_document_status_notification(
+                            event_type="document.viewed",
+                            title="Envelope viewed",
+                            body_template="The signature envelope for {address} was opened by the recipient.",
+                            documenso_document_id=str(_doc_id_guess),
+                        )
             except Exception:
                 pass
 
@@ -877,7 +976,7 @@ class OfferService:
 
                 # Capture the current stage before transition for the audit trail
                 lead_row = await self.db.fetchrow(
-                    "SELECT id, kanban_stage, organization_id FROM leads WHERE documenso_document_id = $1",
+                    "SELECT id, kanban_stage, organization_id, address FROM leads WHERE documenso_document_id = $1",
                     doc_id
                 )
 
@@ -915,6 +1014,23 @@ class OfferService:
                             "Buyer blast enqueue failed for lead %s (Documenso completion)",
                             lead_row["id"],
                         )
+
+                    # In-app notification: every active operator in the lead's
+                    # org learns a contract was signed. Best-effort and
+                    # idempotent (per-recipient dedupe key on lead id), and
+                    # gated on the actual stage transition like the blast.
+                    await self._emit_notification(
+                        event_type="contract.signed",
+                        organization_id=lead_row["organization_id"],
+                        title="Contract signed",
+                        body=(
+                            f"The purchase agreement for "
+                            f"{lead_row.get('address') or 'the property'} was signed."
+                        ),
+                        entity_type="lead",
+                        entity_id=lead_row["id"],
+                        link=f"/leads/{lead_row['id']}",
+                    )
 
                 # Gatekeeper storage half: copy the signed PDF from Documenso
                 # into R2 under organizations/{org}/leads/{lead}/contracts/...

@@ -181,6 +181,30 @@ class ListClaimService:
                     list_id,
                 )
 
+        # In-app notification (best-effort): when an admin force-releases
+        # someone else's claim, the previous owner must learn their working
+        # list is gone — otherwise they only find out when the dialer shows
+        # nothing. Optional tier; per-recipient dedupe keeps retries silent.
+        if is_admin and lst["claimed_by_user_id"] and lst["claimed_by_user_id"] != user["operator_id"]:
+            try:
+                from notifications.service import NotificationService
+
+                await NotificationService(self.db).emit(
+                    event_type="list.claim_released",
+                    organization_id=user.get("organization_id") or lst.get("organization_id"),
+                    title="Your list claim was released",
+                    body=(
+                        f"{self._display_name(user)} released your claim on "
+                        f"\"{lst['name']}\"."
+                    ),
+                    entity_type="list",
+                    entity_id=list_id,
+                    recipient_operator_ids=[lst["claimed_by_user_id"]],
+                    link="/dashboard",
+                )
+            except Exception:
+                pass
+
         return {
             "list_id": lst["id"],
             "list_name": lst["name"],

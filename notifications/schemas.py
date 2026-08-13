@@ -1,0 +1,163 @@
+"""
+backend/notifications/schemas.py
+
+Pydantic schemas for the in-app notification system plus the event-type
+registry. The registry is the single source of truth for:
+- tier assignment (mandatory = admin-controlled org-wide; optional = per-user)
+- the display label/description rendered by the Settings -> Notifications panel
+
+Vocabulary rule: every event_type emitted anywhere in the codebase (documenso
+webhook, buyer blast task, Twilio call fallback, list claims, admin team, lead
+ingest, daily briefing) must exist here, or NotificationService.emit() logs
+and skips it. Do not invent ad-hoc strings at emit sites.
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from pydantic import BaseModel, Field
+
+# Tier vocabulary — mirrors the two-tier model in the notification
+# preferences UI (Settings -> Notifications) and migration 020.
+TIER_MANDATORY = "mandatory"
+TIER_OPTIONAL = "optional"
+
+# Event registry: event_type -> {tier, label, description}.
+# MANDATORY events are controlled organization-wide by admins only;
+# OPTIONAL events are controlled per-operator.
+NOTIFICATION_CATALOG: dict[str, dict[str, str]] = {
+    "contract.signed": {
+        "tier": TIER_MANDATORY,
+        "label": "Contract signed",
+        "description": "A seller signed the purchase agreement (lead goes Under Contract).",
+    },
+    "contract.declined": {
+        "tier": TIER_MANDATORY,
+        "label": "Contract declined",
+        "description": "A seller declined or rejected the purchase agreement.",
+    },
+    "contract.expired": {
+        "tier": TIER_MANDATORY,
+        "label": "Contract expired",
+        "description": "A signature envelope expired without being completed.",
+    },
+    "call.missed": {
+        "tier": TIER_MANDATORY,
+        "label": "Missed call",
+        "description": "An inbound call was missed or went to voicemail.",
+    },
+    "blast.zero_recipients": {
+        "tier": TIER_MANDATORY,
+        "label": "Blast: no matching buyers",
+        "description": "A signed contract matched no buyers in its market.",
+    },
+    "blast.failed": {
+        "tier": TIER_MANDATORY,
+        "label": "Buyer blast failed",
+        "description": "The buyer blast emails could not be delivered.",
+    },
+    "blast.completed": {
+        "tier": TIER_OPTIONAL,
+        "label": "Buyer blast sent",
+        "description": "A signed contract was emailed to the buyer list.",
+    },
+    "document.viewed": {
+        "tier": TIER_OPTIONAL,
+        "label": "Envelope viewed",
+        "description": "A party opened the signature envelope.",
+    },
+    "lead.ingested": {
+        "tier": TIER_OPTIONAL,
+        "label": "New inbound lead",
+        "description": "A new lead arrived from an external source (bookmarklet / webhook).",
+    },
+    "followup.due": {
+        "tier": TIER_OPTIONAL,
+        "label": "Follow-up due",
+        "description": "A scheduled follow-up or meeting is due today.",
+    },
+    "team.call_started": {
+        "tier": TIER_OPTIONAL,
+        "label": "Teammate on a live call",
+        "description": "A team member is on a live call (managers and admins).",
+    },
+    "list.claim_released": {
+        "tier": TIER_OPTIONAL,
+        "label": "List claim released",
+        "description": "An administrator released your claimed list.",
+    },
+    "team.employee_created": {
+        "tier": TIER_OPTIONAL,
+        "label": "New team member",
+        "description": "A new employee account was created in your organization.",
+    },
+    "team.manager_changed": {
+        "tier": TIER_OPTIONAL,
+        "label": "Reporting line changed",
+        "description": "Your manager assignment was updated.",
+    },
+}
+
+MANDATORY_NOTIFICATION_TYPES: list[str] = [
+    event_type for event_type, entry in NOTIFICATION_CATALOG.items()
+    if entry["tier"] == TIER_MANDATORY
+]
+
+OPTIONAL_NOTIFICATION_TYPES: list[str] = [
+    event_type for event_type, entry in NOTIFICATION_CATALOG.items()
+    if entry["tier"] == TIER_OPTIONAL
+]
+
+
+class NotificationItem(BaseModel):
+    """One feed row returned to the bell dropdown / notifications list."""
+
+    id: str
+    event_type: str = Field(description="Registered slug from NOTIFICATION_CATALOG")
+    title: str
+    body: str
+    entity_type: Optional[str] = None
+    entity_id: Optional[str] = None
+    link: Optional[str] = None
+    read_at: Optional[str] = None
+    created_at: str
+
+
+class NotificationListResponse(BaseModel):
+    """Pagination envelope shared by every list endpoint (root AGENTS.md)."""
+
+    items: list[NotificationItem]
+    total: int
+    page: int
+    per_page: int
+    pages: int
+
+
+class UnreadCountResponse(BaseModel):
+    """Unread badge count for the bell icon."""
+
+    unread_count: int
+
+
+class PreferenceItem(BaseModel):
+    """One toggle row for the Settings -> Notifications panel."""
+
+    event_type: str
+    tier: str = Field(description="'mandatory' (admin org-wide) or 'optional' (per-user)")
+    label: str
+    description: str
+    enabled: bool
+
+
+class PreferencesResponse(BaseModel):
+    """Full catalog merged with the effective enabled state."""
+
+    items: list[PreferenceItem]
+
+
+class PreferenceUpdateRequest(BaseModel):
+    """Toggle one event type (per-user for optional, admin for mandatory)."""
+
+    event_type: str
+    enabled: bool

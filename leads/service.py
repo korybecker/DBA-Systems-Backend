@@ -754,9 +754,35 @@ class LeadService:
         # API-key-authenticated scrapes attribute rows to the operator's
         # organization; the legacy no-identity path (P1-5) falls back to the
         # default organization.
-        return await self.create_lead(
+        lead_id = await self.create_lead(
             lead_data, organization_id=organization_id or DEFAULT_ORG_ID
         )
+
+        # In-app notification (best-effort): every active operator in the org
+        # learns a new inbound lead arrived from an external source (the
+        # bookmarklet / ingest webhook). Optional tier — each operator
+        # controls it for themselves; per-recipient dedupe key (lead id)
+        # keeps webhook retries silent. Batch imports do NOT emit here
+        # (bulk_import is a separate path), avoiding notification spam.
+        try:
+            from notifications.service import NotificationService
+
+            await NotificationService(self.db).emit(
+                event_type="lead.ingested",
+                organization_id=organization_id or DEFAULT_ORG_ID,
+                title=f"New {lead_source or 'inbound'} lead",
+                body=(
+                    f"{data.address or 'A new property'} was added from "
+                    f"{lead_source or 'an external source'}."
+                ),
+                entity_type="lead",
+                entity_id=lead_id,
+                link=f"/leads/{lead_id}",
+            )
+        except Exception:
+            pass
+
+        return lead_id
 
     # ==========================================================================
     # CSV export

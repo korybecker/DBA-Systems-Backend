@@ -24,7 +24,7 @@ from twilio.rest import Client
 from twilio.jwt.access_token import AccessToken
 from twilio.jwt.access_token.grants import VoiceGrant
 
-from core.deps import ROLE_ADMIN
+from core.deps import ROLE_ADMIN, ROLE_MANAGER
 from db.seed import DEFAULT_ORG_ID
 
 
@@ -521,7 +521,7 @@ class CallService:
         operator_row = None
         if operator_id:
             operator_row = await db.fetchrow(
-                "SELECT id, organization_id FROM operators WHERE (id = $1 OR LOWER(username) = LOWER($1)) AND deleted_at IS NULL",
+                "SELECT id, organization_id, first_name, last_name, username FROM operators WHERE (id = $1 OR LOWER(username) = LOWER($1)) AND deleted_at IS NULL",
                 str(operator_id),
             )
 
@@ -538,6 +538,35 @@ class CallService:
                 call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None,
                 "agent" if agent_id else "prospect", datetime.now(timezone.utc).isoformat(),
             )
+
+            # In-app notification (best-effort): managers/admins learn a team
+            # member is on a live call, so the Live Call Monitor never depends
+            # on the caller being on the dashboard. The caller is excluded,
+            # and the per-recipient dedupe key (call id) keeps retries silent.
+            caller_display = (
+                f"{operator_row.get('first_name') or ''} "
+                f"{operator_row.get('last_name') or ''}".strip()
+                or operator_row.get("username") or "A team member"
+            )
+            try:
+                from notifications.service import NotificationService
+
+                await NotificationService(db).emit(
+                    event_type="team.call_started",
+                    organization_id=operator_row["organization_id"],
+                    title=f"{caller_display} is on a live call",
+                    body=(
+                        f"{caller_display} started a live "
+                        f"{'agent' if agent_id else 'prospect'} call."
+                    ),
+                    entity_type="call",
+                    entity_id=call_id,
+                    link="/dashboard",
+                    recipient_roles=[ROLE_MANAGER, ROLE_ADMIN],
+                    exclude_operator_ids=[operator_row["id"]],
+                )
+            except Exception:
+                pass
 
         # 3. Dial the outbound customer into the conference via Twilio REST API.
         # record=True + the recording callback are only passed while the org has
@@ -762,9 +791,11 @@ class CallService:
 
         if from_number:
             # Check Agent
-            agent = await db.fetchrow("SELECT id FROM agents WHERE phone = $1 AND deleted_at IS NULL", from_number)
+            agent = await db.fetchrow("SELECT id, full_name FROM agents WHERE phone = $1 AND deleted_at IS NULL", from_number)
             if agent:
                 agent_id = agent["id"]
+                display_name = agent.get("full_name") or "an agent"
+                display_detail = "agent"
                 now = datetime.now(timezone.utc).isoformat()
                 await db.execute(
                     "UPDATE agents SET list_id = 'agent-callbacks-list', last_contacted_at = $2, updated_at = $2 WHERE id = $1",
@@ -772,9 +803,11 @@ class CallService:
                 )
             else:
                 # Check Lead
-                lead = await db.fetchrow("SELECT id FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL", from_number)
+                lead = await db.fetchrow("SELECT id, owner_name, address FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL", from_number)
                 if lead:
                     lead_id = lead["id"]
+                    display_name = lead.get("owner_name") or "a prospect"
+                    display_detail = lead.get("address") or None
                     await db.execute(
                         "UPDATE leads SET list_id = 'prospect-callbacks-list', updated_at = $2 WHERE id = $1",
                         lead_id, datetime.now(timezone.utc).isoformat()
@@ -787,6 +820,11 @@ class CallService:
                         INSERT INTO leads (id, address, owner_phone, kanban_stage, list_id, assigned_caller_id, created_at, updated_at)
                         VALUES ($1, $2, $3, 'Prospect', 'prospect-callbacks-list', $4, $5, $5)
                     """, lead_id, f"Inbound Call ({from_number})", from_number, to_number, now)
+                    display_name = from_number
+                    display_detail = "unknown caller"
+        else:
+            display_name = None
+            display_detail = None
 
             # Prefer UPDATE of the row created on ring; INSERT if missing
             if call_sid:
@@ -830,6 +868,32 @@ class CallService:
             )
             if org_row:
                 organization_id = org_row["organization_id"]
+
+        # In-app notification (best-effort): every active operator in the
+        # caller's org learns a call was missed or went to voicemail. Keyed
+        # on the call itself (dedupe per call_sid), so repeat callers notify
+        # again on every missed attempt. Emit failures never break the TwiML
+        # response.
+        if display_name is not None:
+            try:
+                from notifications.service import NotificationService
+
+                await NotificationService(db).emit(
+                    event_type="call.missed",
+                    organization_id=organization_id,
+                    title=f"Missed call from {display_name}",
+                    body=(
+                        f"Inbound call from {display_name} "
+                        f"({display_detail or 'unknown caller'}) was "
+                        f"{'busy' if disposition == 'busy' else 'missed'}"
+                        f" and routed to the callbacks list."
+                    ),
+                    entity_type="call",
+                    entity_id=call_sid or str(uuid.uuid4()),
+                    link=f"/leads/{lead_id}" if lead_id else None,
+                )
+            except Exception:
+                pass
 
         if await self._recordings_enabled(organization_id):
             return VOICEMAIL_TWIML

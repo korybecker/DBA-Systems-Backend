@@ -252,6 +252,43 @@ async def _process(blast_id: str, database_url: str) -> None:
             blast_id, final_status, sent_count, datetime.now(timezone.utc).isoformat(),
         )
         print(f"Buyer blast {blast_id}: {final_status} ({sent_count}/{len(recipients)} sent)")
+
+        # In-app notifications (best-effort — NotificationService.emit never
+        # raises, so a notification failure can never fail the task):
+        # - completed: optional tier, buyers were actually emailed.
+        # - failed with queued recipients: mandatory tier, the sends failed.
+        # - failed with zero recipients: already alerted at enqueue time
+        #   (blast.zero_recipients), so no duplicate here.
+        address = lead_row.get("address") or "the property"
+        try:
+            from notifications.service import NotificationService
+
+            notifier = NotificationService(conn)
+            if final_status == "completed":
+                await notifier.emit(
+                    event_type="blast.completed",
+                    organization_id=lead_row.get("organization_id"),
+                    title=f"Buyer blast sent ({sent_count} buyers)",
+                    body=f"The contract for {address} was emailed to {sent_count} buyer(s).",
+                    entity_type="lead",
+                    entity_id=blast["lead_id"],
+                    link="/admin/buyers",
+                )
+            elif len(recipients) > 0:
+                await notifier.emit(
+                    event_type="blast.failed",
+                    organization_id=lead_row.get("organization_id"),
+                    title="Buyer blast failed",
+                    body=f"The buyer blast emails for {address} could not be delivered.",
+                    entity_type="lead",
+                    entity_id=blast["lead_id"],
+                    link="/admin/buyers",
+                )
+        except Exception:
+            logger.exception(
+                "Blast outcome notification emit failed for blast %s (best-effort)",
+                blast_id,
+            )
     finally:
         await conn.close()
 

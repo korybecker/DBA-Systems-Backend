@@ -437,6 +437,32 @@ class BuyerService:
         if bg is not None:
             bg.add_task(process_buyer_blast, blast_id)
 
+        # In-app notification (best-effort): a contract went Under Contract
+        # with zero buyers subscribed to its market — the silent-failure case
+        # the team must see. Emitted whenever the recipient snapshot is empty;
+        # the per-recipient dedupe key (lead id) keeps retries silent.
+        if not buyers:
+            try:
+                from notifications.service import NotificationService
+
+                await NotificationService(self.db).emit(
+                    event_type="blast.zero_recipients",
+                    organization_id=blast_org,
+                    title="No buyers matched this market",
+                    body=(
+                        f"No active buyers subscribe to the market for "
+                        f"{lead['address'] or 'the signed property'}."
+                    ),
+                    entity_type="lead",
+                    entity_id=lead_id,
+                    link="/admin/buyers",
+                )
+            except Exception:
+                logger.exception(
+                    "Zero-recipient notification emit failed for lead %s (best-effort)",
+                    lead_id,
+                )
+
         return {
             "blast_id": blast_id,
             "lead_id": lead_id,

@@ -33,6 +33,7 @@ from billing.router import router as billing_router
 from apikeys.router import router as apikeys_router
 from documents.router import router as documents_router
 from buyers.router import router as buyers_router
+from notifications.router import router as notifications_router
 
 
 # Global database pool for the app
@@ -219,6 +220,7 @@ app.include_router(billing_router)
 app.include_router(apikeys_router)
 app.include_router(documents_router)
 app.include_router(buyers_router)
+app.include_router(notifications_router)
 
 @app.get("/")
 async def root():
