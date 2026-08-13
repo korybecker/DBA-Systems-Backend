@@ -32,14 +32,14 @@ logger = logging.getLogger(__name__)
 # Pipeline stage ordering for one-way ratchet logic
 # Lower index = earlier stage
 # ('Offer Generated' was removed — offers go straight to 'Offer Submitted'
-# when sent; see migration 010.)
+# when sent; see migration 010. 'Dead' was removed — trash (soft delete)
+# replaces it; see migration 018.)
 STAGE_ORDER = [
     "Prospect",
     "Agent Listing",
     "Ingested",
     "Offer Submitted",
     "Under Contract",
-    "Dead",
 ]
 
 
@@ -200,17 +200,13 @@ class LeadService:
             contract_signed_at = now
 
         if new_idx < current_idx:
-            if current_stage == "Under Contract" or current_stage == "Dead":
+            if current_stage == "Under Contract":
                 contract_signed_at = None
 
-            if kanban_stage in ("Dead", "Prospect", "Ingested"):
+            if kanban_stage in ("Prospect", "Ingested"):
                 if new_idx < _get_stage_index("Offer Submitted"):
                     offer_submitted_at = None
                     contract_signed_at = None
-
-        if kanban_stage == "Dead":
-            offer_submitted_at = None
-            contract_signed_at = None
 
         # P1-5: tenant scope on the mutation itself (defense in depth beyond
         # the get_lead_by_id gate above).

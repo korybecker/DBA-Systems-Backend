@@ -361,7 +361,7 @@ async def disposition_cleanup(
     current_user: dict = Depends(get_current_user),
 ):
     """
-    Called after dispositioning. If disposition is Dead or No Answer,
+    Called after dispositioning. If disposition is No Answer,
     purges audio from Twilio storage to keep costs at zero.
     Protected: this is a destructive purge, so a valid operator JWT is
     required (P0-4).

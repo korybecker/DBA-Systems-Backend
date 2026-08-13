@@ -414,9 +414,11 @@ class AnalyticsService:
 
         # 'Offer Generated' was removed (migration 010) — offers move straight
         # to 'Offer Submitted' when sent, so the funnel skips it entirely.
+        # 'Dead' was removed (migration 018) — trash replaces it, so the
+        # funnel ends at 'Under Contract'.
         stage_order = [
             "Prospect", "Agent Listing", "Ingested",
-            "Offer Submitted", "Under Contract", "Dead",
+            "Offer Submitted", "Under Contract",
         ]
         lead_funnel = []
         for stage in stage_order:

@@ -1166,7 +1166,7 @@ class CallService:
 
     async def apply_disposition(self, call_sid: str, disposition: str) -> dict:
         """
-        Tag a call with its disposition. For Dead / No Answer, purge the
+        Tag a call with its disposition. For No Answer, purge the
         audio from Twilio storage to keep costs at zero.
         """
         row = await self.db.fetchrow("SELECT recording_sid FROM call_logs WHERE call_sid = $1", call_sid)
@@ -1174,7 +1174,7 @@ class CallService:
         # Update disposition tag
         await self.db.execute("UPDATE call_logs SET disposition = $1 WHERE call_sid = $2", disposition, call_sid)
 
-        if disposition in ("Dead", "No Answer") and row and row["recording_sid"]:
+        if disposition == "No Answer" and row and row["recording_sid"]:
             # Delete audio file from Twilio
             self.twilio.delete_recording(row["recording_sid"])
             # Clear URL from database record
