@@ -31,6 +31,7 @@ class OfferActivity(BaseModel):
     offers_sent: int                       # official Documenso envelopes dispatched
     offers_submitted: int
     contracts_signed: int
+    verbal_offers_given: int               # pipeline-neutral verbal offers recorded
 
 
 class SchedulingActivity(BaseModel):

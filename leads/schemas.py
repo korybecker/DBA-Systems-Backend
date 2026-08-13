@@ -112,6 +112,8 @@ class LeadResponse(BaseModel):
     loi_pdf_path: Optional[str] = None
     offer_submitted_at: Optional[str] = None
     contract_signed_at: Optional[str] = None
+    verbal_offer_given_at: Optional[str] = None  # ISO 8601 UTC; NULL = no verbal offer yet
+    verbal_offer_given_by: Optional[str] = None  # operator username (JWT sub)
     next_follow_up_at: Optional[str] = None  # ISO 8601 UTC
     created_at: str
     updated_at: str

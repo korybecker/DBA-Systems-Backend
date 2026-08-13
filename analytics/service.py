@@ -270,7 +270,8 @@ class AnalyticsService:
                 COUNT(*) FILTER (WHERE draft_sent_at >= $1 AND draft_sent_at < $2) AS drafts_sent,
                 COUNT(*) FILTER (WHERE offer_sent_at >= $1 AND offer_sent_at < $2) AS offers_sent,
                 COUNT(*) FILTER (WHERE offer_submitted_at >= $1 AND offer_submitted_at < $2) AS offers_submitted,
-                COUNT(*) FILTER (WHERE contract_signed_at >= $1 AND contract_signed_at < $2) AS contracts_signed
+                COUNT(*) FILTER (WHERE contract_signed_at >= $1 AND contract_signed_at < $2) AS contracts_signed,
+                COUNT(*) FILTER (WHERE verbal_offer_given_at >= $1 AND verbal_offer_given_at < $2) AS verbal_offers_given
             FROM leads
             WHERE deleted_at IS NULL{offers_org}
             """,
@@ -359,6 +360,7 @@ class AnalyticsService:
                 "offers_sent": offers["offers_sent"] or 0,
                 "offers_submitted": offers["offers_submitted"] or 0,
                 "contracts_signed": offers["contracts_signed"] or 0,
+                "verbal_offers_given": offers["verbal_offers_given"] or 0,
             },
             "scheduling": {
                 "followups_scheduled": scheduling["followups_scheduled"] or 0,

@@ -872,3 +872,43 @@ class LeadService:
             "kanban_stage": "Offer Submitted",
             "offer_submitted_at": offer_submitted_at,
         }
+
+    # ==========================================================================
+    # Verbal offers
+    # ==========================================================================
+
+    async def record_verbal_offer(
+        self,
+        lead_id: str,
+        operator_id: Optional[str] = None,
+        organization_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """
+        Record the first verbal offer for a lead, returning the updated lead.
+
+        A verbal offer captures seller intent during a call WITHOUT moving the
+        pipeline: no kanban stage change, no lead_stage_history entry, no
+        buyer-blast trigger — only the verbal_offer_given_at/by columns.
+
+        Idempotent by construction: the conditional UPDATE only fires while
+        verbal_offer_given_at is still NULL, so concurrent presses (lead
+        details + power dialer, or double-clicks) can never produce two
+        records — one call wins, the rest observe the already-set timestamp
+        and the router returns the lead as-is (200, not an error).
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        org_clause = " AND organization_id = $5" if organization_id else ""
+        params = [now, operator_id, now, lead_id, organization_id] if organization_id else [now, operator_id, now, lead_id]
+        status = await self.db.execute(f"""
+            UPDATE leads
+            SET verbal_offer_given_at = $1,
+                verbal_offer_given_by = $2,
+                updated_at = $3
+            WHERE id = $4 AND deleted_at IS NULL
+              AND verbal_offer_given_at IS NULL{org_clause}
+        """, *params)
+
+        # 0 rows updated: either the offer was already recorded (idempotent
+        # success — return the current lead) or the lead is missing/out of
+        # scope (get_lead_by_id returns None -> router 404).
+        return await self.get_lead_by_id(lead_id, organization_id=organization_id)

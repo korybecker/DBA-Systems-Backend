@@ -16,6 +16,7 @@ Based on SYSTEM_DESIGN.md contracts:
 - PATCH /api/leads/{id}/stage (Protected)
 - PATCH /api/leads/{id} (Protected)
 - PATCH /api/leads/{id}/submit (Protected)
+- POST /api/leads/{id}/verbal-offer (Protected, idempotent)
 - GET /api/leads/export (Protected)
 
 Updated for Off-Market & Campaign List architecture.
@@ -730,6 +731,57 @@ async def submit_lead(
     )
 
     return LeadSubmitResponse(**result)
+
+
+@router.post(
+    "/leads/{lead_id}/verbal-offer",
+    response_model=LeadResponse,
+    summary="Record a verbal offer for a lead",
+    description=(
+        "Idempotent: each lead can receive at most one verbal offer — a "
+        "second call returns the lead with the original timestamp instead of "
+        "creating another record. The lead's kanban stage is never changed; "
+        "verbal offers do not move the pipeline."
+    ),
+)
+async def record_verbal_offer(
+    request: Request,
+    lead_id: str,
+    current_user: dict = Depends(require_prospect_access),
+):
+    """
+    POST /api/leads/{id}/verbal-offer
+
+    Protected endpoint requiring JWT authentication.
+
+    Per SYSTEM_DESIGN.md offer lifecycle: records that a verbal offer was
+    made to the seller during a call. Pipeline-neutral by design — no stage
+    transition, no funnel audit entry, no buyer-blast trigger.
+    - Response 200 OK with the updated lead (offers the existing record on
+      repeat calls — idempotent)
+    - Response 404 Not Found if the lead doesn't exist
+    """
+    service = LeadService(get_db(request))
+
+    lead = await service.record_verbal_offer(
+        lead_id,
+        operator_id=current_user.get("sub"),
+        organization_id=current_user.get("organization_id"),
+    )
+
+    if lead is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "type": "https://dba-system.example.com/errors/not-found",
+                "title": "Resource Not Found",
+                "status": 404,
+                "detail": f"Lead with id '{lead_id}' does not exist.",
+                "instance": f"/api/leads/{lead_id}/verbal-offer",
+            },
+        )
+
+    return LeadResponse(**lead)
 
 
 @router.post(
