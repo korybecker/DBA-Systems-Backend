@@ -160,7 +160,7 @@ async def main() -> None:
                 rows_html += (
                     f"<tr>"
                     f"<td style='padding:8px;'><strong>{event_type}</strong></td>"
-                    f"<td style='padding:8px;'>{time_str} UTC</td>"
+                    f"<td style='padding:8px;'>{time_str}</td>"
                     f"<td style='padding:8px;'>{contact_name}<br><small>{contact_phone}</small></td>"
                     f"<td style='padding:8px;'>{detail}</td>"
                     f"<td style='padding:8px;'>{notes}</td>"
