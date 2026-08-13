@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import math
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from fastapi.responses import Response
 
 from buyers.schemas import (
@@ -172,28 +172,30 @@ async def create_buyer(
     summary="Trigger a buyer blast for a lead (admin)",
     description=(
         "Queues a buyer blast for a lead and returns 202 Accepted — the emails "
-        "are sent by the Celery background task. Default idempotency: a lead "
-        "with a pending/in_progress blast gets the existing blast back. "
-        "force=true bypasses the gate for genuine resends."
+        "are sent by the in-app BackgroundTask after the response. Default "
+        "idempotency: a lead with a pending/in_progress blast gets the existing "
+        "blast back. force=true bypasses the gate for genuine resends."
     ),
 )
 async def trigger_blast(
     request: Request,
     lead_id: str,
     data: BlastTriggerRequest,
+    background_tasks: BackgroundTasks,
     current_user: dict = Depends(require_admin),
 ):
     """
     POST /api/buyers/blasts/{lead_id}
 
     Admin-only manual blast trigger (task-queue pattern). Returns 202 Accepted
-    with the blast row; the background worker sends the emails.
+    with the blast row; the background task sends the emails.
     """
     service = BuyerService(get_db(request))
     blast = await service.enqueue_blast(
         lead_id,
         organization_id=current_user.get("organization_id"),
         force=data.force,
+        background_tasks=background_tasks,
     )
     if blast is None:
         raise HTTPException(

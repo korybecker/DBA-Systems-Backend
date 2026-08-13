@@ -29,7 +29,7 @@ import math
 import os
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status, Request, Query
 from fastapi.responses import Response, StreamingResponse
 
 from apikeys.service import ApiKeysService
@@ -581,6 +581,7 @@ async def update_lead_stage(
     request: Request,
     lead_id: str,
     data: LeadStageUpdateRequest,
+    background_tasks: BackgroundTasks,
     current_user: dict = Depends(require_prospect_access),
 ):
     """
@@ -622,6 +623,7 @@ async def update_lead_stage(
         lead_id, stage,
         operator_id=current_user.get("sub"),
         organization_id=current_user.get("organization_id"),
+        background_tasks=background_tasks,
     )
 
     if lead is None:

@@ -7,7 +7,7 @@ results in Responses. All SQL, Twilio API calls, and TwiML construction
 live in twilio_integration/service.py (CallService / TwilioService).
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, Query, status
 
 from auth.service import AuthService
 from core.deps import ROLE_ADMIN, get_db, get_current_user, get_scoped_operator_ids, require_prospect_access
@@ -51,13 +51,17 @@ async def get_voice_token(current_user: dict = Depends(get_current_user)):
         )
 
 @router.post("/sms/batch")
-async def queue_sms_batch(req: SMSBatchRequest, current_user: dict = Depends(require_prospect_access)):
+async def queue_sms_batch(
+    req: SMSBatchRequest,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(require_prospect_access),
+):
     """
-    Queues a bulk SMS payload to Celery without blocking the HTTP response.
+    Queues a bulk SMS payload as a FastAPI BackgroundTask without blocking
+    the HTTP response (the in-app task queue — was previously Celery).
     Domain scope: SMS batches target leads, so prospect access is required.
     """
-    # Dispatch to Celery background worker
-    process_sms_batch.delay(req.leads, req.template)
+    background_tasks.add_task(process_sms_batch, req.leads, req.template)
     return {"status": "queued", "count": len(req.leads)}
 
 @router.post("/webhooks/sms")

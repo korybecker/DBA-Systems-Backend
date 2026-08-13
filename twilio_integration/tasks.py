@@ -6,7 +6,6 @@ import uuid
 from datetime import datetime, timezone
 
 import asyncpg
-from core.tasks import celery_app
 from .spintax import resolve_spintax
 from .service import TwilioService
 
@@ -32,10 +31,13 @@ async def _log_message(lead_id: str | None, message_sid: str | None, status: str
         await conn.close()
 
 
-@celery_app.task(name="process_sms_batch")
 def process_sms_batch(lead_data_list: list[dict], template: str):
     """
     lead_data_list expects: [{"lead_id": "...", "phone": "...", "first_name": "..."}]
+
+    Runs as a FastAPI BackgroundTask after the response is sent (the in-app
+    task queue; was previously a Celery task). Sync body — BackgroundTasks
+    executes sync callables in a threadpool.
     """
     for lead in lead_data_list:
         # 1. Inject variables (e.g., {{ first_name }})

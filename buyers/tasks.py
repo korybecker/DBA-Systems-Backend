@@ -1,27 +1,28 @@
 """
 backend/buyers/tasks.py
 
-Celery background task for the buyer blaster.
+In-app background task for the buyer blaster (FastAPI BackgroundTasks —
+was previously a Celery task; no broker infrastructure required).
 
 process_buyer_blast(blast_id):
 - claims the blast row (pending -> in_progress, atomic conditional UPDATE so
-  concurrent workers never double-send)
+  concurrent runs never double-send)
 - loads the snapshot recipients, sends each a blast email via ResendService
 - records per-recipient outcomes (sent/failed) and the final blast status
 
-Runs under the shared celery_app (core/tasks.py) like process_sms_batch; DB
-connections are opened per task with statement_cache_size=0 (PgBouncer).
+The task is async: BackgroundTasks executes async callables in the request
+event loop after the response is sent. DB connections are opened per task
+with statement_cache_size=0 (PgBouncer).
 """
 
 from __future__ import annotations
 
-import asyncio
 import html
+import os
 from datetime import datetime, timezone
 
 import asyncpg
 
-from core.tasks import celery_app
 from resend.service import ResendService
 
 
@@ -142,18 +143,16 @@ async def _process(blast_id: str, database_url: str) -> None:
         await conn.close()
 
 
-@celery_app.task(name="process_buyer_blast")
-def process_buyer_blast(blast_id: str):
+async def process_buyer_blast(blast_id: str):
     """
     Send the buyer blast emails for a queued blast.
 
-    Self-contained (opens its own DB connection) so it can run under any
-    worker process; mirrors the process_sms_batch asyncio.run pattern.
+    Runs as a FastAPI BackgroundTask after the response is sent. Async so
+    BackgroundTasks executes it in the request event loop (no asyncio.run
+    wrapper needed). Self-contained: opens its own DB connection.
     """
-    import os
-
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         print(f"Buyer blast {blast_id}: DATABASE_URL not set — cannot process.")
         return
-    asyncio.run(_process(blast_id, database_url))
+    await _process(blast_id, database_url)

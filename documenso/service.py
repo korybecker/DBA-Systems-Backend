@@ -11,6 +11,7 @@ from typing import Dict, Any, Optional, Tuple
 
 import asyncpg
 import httpx
+from fastapi import BackgroundTasks
 
 from core.models import DEFAULT_ORG_ID
 from core.storage import R2Storage, get_storage
@@ -785,12 +786,17 @@ class OfferService:
             _json.dumps({"storage_key": key}), now_iso,
         )
         
-    async def handle_webhook(self, body: dict) -> None:
+    async def handle_webhook(
+        self, body: dict, background_tasks: Optional[BackgroundTasks] = None
+    ) -> None:
         """
         Process a Documenso webhook payload (such as document completion)
         and update the lead's kanban stage to 'Under Contract'.
         Also mirrors status into the documents audit trail when a matching
         envelope row exists (idempotent for pre-library documents).
+
+        `background_tasks` (FastAPI BackgroundTasks from the webhook route)
+        carries the buyer-blast task registered by enqueue_blast.
         """
         # Extract event type and data payload structure from Documenso webhook
         event_type = body.get("event") or body.get("type", "")
@@ -902,6 +908,7 @@ class OfferService:
                         await BuyerService(self.db).enqueue_blast(
                             lead_row["id"],
                             organization_id=lead_row["organization_id"],
+                            background_tasks=background_tasks,
                         )
                     except Exception:
                         logger.exception(

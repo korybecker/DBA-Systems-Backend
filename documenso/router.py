@@ -11,7 +11,7 @@ import hmac
 import logging
 import os
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 
 from core.deps import get_db, get_current_user
 from core.errors import problem as create_problem_detail
@@ -103,7 +103,7 @@ async def send_offer(
 
 
 @router.post("/webhook")
-async def documenso_webhook(request: Request):
+async def documenso_webhook(request: Request, background_tasks: BackgroundTasks):
     """
     Receives webhook events from Documenso (such as document completion)
     and updates the lead's kanban stage to 'Under Contract'.
@@ -118,7 +118,7 @@ async def documenso_webhook(request: Request):
         return {"status": "ignored", "reason": "invalid json"}
 
     service = OfferService(get_db(request))
-    await service.handle_webhook(body)
+    await service.handle_webhook(body, background_tasks=background_tasks)
 
     # Immediately acknowledge receipt with 200 OK to prevent timeout retries
     return {"status": "success"}

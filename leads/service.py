@@ -165,7 +165,21 @@ class LeadService:
 
         return [dict(row) for row in rows], total or 0
 
-    async def update_lead_stage(self, lead_id: str, kanban_stage: str, operator_id: Optional[str] = None, organization_id: Optional[str] = None) -> Optional[dict]:
+    async def update_lead_stage(
+        self,
+        lead_id: str,
+        kanban_stage: str,
+        operator_id: Optional[str] = None,
+        organization_id: Optional[str] = None,
+        background_tasks=None,
+    ) -> Optional[dict]:
+        """
+        Transition a lead's kanban stage with one-way ratchet timestamp rules.
+
+        `background_tasks` (FastAPI BackgroundTasks from the calling route)
+        carries the buyer-blast task registered when a lead transitions INTO
+        'Under Contract'; None for direct calls (tests) skips registration.
+        """
         now = datetime.now(timezone.utc).isoformat()
         current_lead = await self.get_lead_by_id(lead_id, organization_id=organization_id)
 
@@ -226,14 +240,16 @@ class LeadService:
 
             # Automated buyer blast: the moment a lead transitions INTO Under
             # Contract, every buyer whose markets contain this lead's market
-            # gets emailed by the background worker. Fires only on actual
+            # gets emailed by the background task. Fires only on actual
             # transitions (no-op re-sets to the same stage skip). Best-effort
             # and idempotent — a blast failure never fails the stage update.
             if kanban_stage == "Under Contract":
                 try:
                     from buyers.service import BuyerService
                     await BuyerService(self.db).enqueue_blast(
-                        lead_id, organization_id=organization_id
+                        lead_id,
+                        organization_id=organization_id,
+                        background_tasks=background_tasks,
                     )
                 except Exception:
                     logger.exception(

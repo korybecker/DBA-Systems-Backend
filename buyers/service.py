@@ -10,7 +10,8 @@ Owns:
   return every active buyer whose markets contain that lead
 - the blast_queue / blast_recipients task-queue pattern: enqueue_blast is the
   idempotency gate (one pending/in_progress blast per lead unless force=true),
-  writes the queue + recipient snapshot rows, then dispatches the Celery task.
+  writes the queue + recipient snapshot rows, then registers the in-app
+  background task (FastAPI BackgroundTasks — was previously Celery).
 
 Address parsing mirrors leads/service.py resolve_scraped_agent_id: split on
 commas, second-to-last token = city, last token = "STATE ZIP" -> state.
@@ -21,27 +22,18 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Callable, Optional
+from typing import Optional
 
 import asyncpg
+from fastapi import BackgroundTasks
+
+from buyers.tasks import process_buyer_blast
 
 logger = logging.getLogger(__name__)
 
 
 class BuyerEmailTakenError(Exception):
     """Raised when creating/restoring a buyer whose email is already active."""
-
-
-def _default_dispatch(blast_id: str) -> None:
-    """
-    Dispatch a blast to the Celery background worker.
-
-    Lazy import inside the function so importing the service never pulls in
-    the Celery machinery (keeps unit tests and direct-service callers light).
-    """
-    from buyers.tasks import process_buyer_blast
-
-    process_buyer_blast.delay(blast_id)
 
 
 def parse_address_market(address: Optional[str]) -> tuple[Optional[str], Optional[str]]:
@@ -69,10 +61,10 @@ class BuyerService:
     def __init__(
         self,
         db: asyncpg.Connection,
-        dispatch_task: Optional[Callable[[str], None]] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
     ):
         self.db = db
-        self.dispatch_task = dispatch_task or _default_dispatch
+        self.background_tasks = background_tasks
 
     # ==========================================================================
     # BUYER CRUD
@@ -355,15 +347,22 @@ class BuyerService:
         lead_id: str,
         organization_id: Optional[str] = None,
         force: bool = False,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> Optional[dict]:
         """
-        Queue a buyer blast for a lead and dispatch it to the background worker.
+        Queue a buyer blast for a lead and register the background task.
 
         Idempotency gate (unless `force=True`): when the lead already has a
         pending or in_progress blast, return that row unchanged — the Documenso
         webhook can fire repeatedly for one completion and must never double-
         blast. `force=True` (admin-triggered resend) skips the gate and creates
         a fresh blast.
+
+        The blast's email sends run as a FastAPI BackgroundTask (the in-app
+        task queue — was previously Celery): `background_tasks` comes from the
+        request (router dependency) or from the service instance; when neither
+        is available (tests, direct calls) the queue rows are still written and
+        the caller can dispatch manually.
 
         Returns the blast row dict, or None when the lead does not exist.
         """
@@ -424,7 +423,13 @@ class BuyerService:
                     str(uuid.uuid4()), blast_id, buyer["id"], buyer["email"],
                 )
 
-        self.dispatch_task(blast_id)
+        # Register the in-app background task: run the blast after the
+        # response is sent. Prefer the per-call handle (router dependency),
+        # falling back to the service-level one (threaded from the calling
+        # router through documenso/leads service layers).
+        bg = background_tasks or self.background_tasks
+        if bg is not None:
+            bg.add_task(process_buyer_blast, blast_id)
 
         return {
             "blast_id": blast_id,
