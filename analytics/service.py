@@ -9,6 +9,10 @@ Timestamp columns are stored as ISO-8601 TEXT throughout the schema, so
 range filters use string bounds ('YYYY-MM-DDTHH:MM:SSZ') which compare
 correctly lexicographically. Median computations cast to timestamptz
 inside the query.
+
+Legacy rows occasionally hold '' instead of NULL in timestamp columns;
+NULLIF(x, '') guards every cast so one dirty row cannot 500 the whole
+endpoint (invalid input syntax for type timestamp with time zone: "").
 """
 
 from __future__ import annotations
@@ -541,7 +545,7 @@ class AnalyticsService:
             SELECT COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY hours), NULL)
             FROM (
                 SELECT EXTRACT(EPOCH FROM (
-                    MIN(c.created_at::timestamptz) - l.created_at::timestamptz
+                    MIN(NULLIF(c.created_at, '')::timestamptz) - NULLIF(l.created_at, '')::timestamptz
                 )) / 3600.0 AS hours
                 FROM leads l
                 JOIN call_logs c ON c.lead_id = l.id
@@ -563,7 +567,7 @@ class AnalyticsService:
             SELECT COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY days), NULL)
             FROM (
                 SELECT EXTRACT(EPOCH FROM (
-                    offer_submitted_at::timestamptz - created_at::timestamptz
+                    NULLIF(offer_submitted_at, '')::timestamptz - NULLIF(created_at, '')::timestamptz
                 )) / 86400.0 AS days
                 FROM leads
                 WHERE deleted_at IS NULL AND offer_submitted_at IS NOT NULL
@@ -577,7 +581,7 @@ class AnalyticsService:
             SELECT COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY days), NULL)
             FROM (
                 SELECT EXTRACT(EPOCH FROM (
-                    contract_signed_at::timestamptz - offer_submitted_at::timestamptz
+                    NULLIF(contract_signed_at, '')::timestamptz - NULLIF(offer_submitted_at, '')::timestamptz
                 )) / 86400.0 AS days
                 FROM leads
                 WHERE deleted_at IS NULL
@@ -626,7 +630,7 @@ class AnalyticsService:
                 COUNT(DISTINCT l.id) FILTER (WHERE l.offer_submitted_at IS NOT NULL) AS offers,
                 COUNT(DISTINCT l.id) FILTER (WHERE l.contract_signed_at IS NOT NULL) AS contracts,
                 AVG(EXTRACT(EPOCH FROM (
-                    l.offer_submitted_at::timestamptz - l.created_at::timestamptz
+                    NULLIF(l.offer_submitted_at, '')::timestamptz - NULLIF(l.created_at, '')::timestamptz
                 )) / 86400.0) FILTER (WHERE l.offer_submitted_at IS NOT NULL) AS avg_days_to_offer,
                 COUNT(c.id) FILTER (WHERE c.direction = 'outbound') AS dials,
                 COUNT(c.id) FILTER (
