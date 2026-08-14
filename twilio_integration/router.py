@@ -12,7 +12,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from auth.service import AuthService
 from core.deps import ROLE_ADMIN, get_db, get_current_user, get_scoped_operator_ids, require_prospect_access
 from core.errors import problem as create_problem_detail
-from .schemas import SMSBatchRequest, DispositionCleanupRequest, VALID_DISPOSITIONS
+from .schemas import MockCallRequest, SMSBatchRequest, DispositionCleanupRequest
 from .security import verify_twilio_signature
 from .service import CallService, get_twilio_service, get_voice_token_ttl_seconds
 from .tasks import process_sms_batch
@@ -39,8 +39,12 @@ async def get_voice_token(current_user: dict = Depends(get_current_user)):
         )
 
         ttl = get_voice_token_ttl_seconds()
-        token = get_twilio_service().generate_voice_token(identity=identity, ttl=ttl)
-        return {"token": token, "expires_in": ttl}
+        twilio = get_twilio_service()
+        token = twilio.generate_voice_token(identity=identity, ttl=ttl)
+        resp = {"token": token, "expires_in": ttl}
+        if not twilio.is_configured():
+            resp["mock"] = True
+        return resp
     except Exception as e:
         # P2-1: the exception detail stays in server logs; clients receive a
         # generic message (ASVS V7.4.1 — no internal detail leakage).
@@ -354,6 +358,23 @@ async def get_call_logs(
     )
 
 
+@router.post("/mock-call")
+async def initiate_mock_call(
+    req: MockCallRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Simulated outbound call for dev / zero-cost environments.
+    Creates a real call_log row (mock call_sid) so the full disposition
+    and call-history flow works when Twilio is not available.
+    Protected: a valid operator JWT is required (P0-4).
+    """
+    service = CallService(get_db(request))
+    return await service.initiate_mock_call(
+        lead_id=req.lead_id, agent_id=req.agent_id
+    )
+
 @router.post("/disposition-cleanup")
 async def disposition_cleanup(
     req: DispositionCleanupRequest,
@@ -404,6 +425,9 @@ async def get_recording_audio(
 
     # Forward Range header if browser is seeking through the audio
     range_header = request.headers.get("range") if "range" in request.headers else None
+
+    if not get_twilio_service().is_configured():
+        raise HTTPException(status_code=404, detail="Recording not available (Twilio not configured).")
 
     status_code, content = await get_twilio_service().fetch_recording_audio(
         recording_sid, range_header=range_header
