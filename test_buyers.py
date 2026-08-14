@@ -1,0 +1,1203 @@
+"""
+backend/test_buyers.py
+
+Tests for the automated buyer-blaster module (migration 017 + buyers slice):
+
+  Service (buyers/service.py):
+  1. parse_address_market extracts (city, state) from free-text addresses
+  2. create_buyer inserts buyer + markets; duplicate email raises
+     BuyerEmailTakenError; re-signup restores a soft-deleted row
+  3. match_buyers_for_lead: exact city, whole-state (city NULL), both,
+     no match, unparseable address -> []
+  4. enqueue_blast: queue + recipient rows, background task registered
+     (FastAPI BackgroundTasks), 202-shaped response; idempotency gate
+     returns the existing blast; force bypasses; missing lead -> None
+  5. list_buyers pagination + markets attached; per_page clamp
+  6. update_buyer fields + market replacement; soft_delete_buyer
+
+  Schemas (buyers/schemas.py):
+  7. state normalization (tn -> TN), blank city -> None, email lowercased,
+     markets min_length=1, BlastTriggerRequest force default False
+
+  Router (buyers/router.py):
+  8. signup: 201; duplicate email -> 409 RFC 7807 (no enumeration)
+  9. trigger_blast: 202 + blast response; missing lead -> 404 RFC 7807
+  10. create/update/delete admin handlers; delete -> 204
+
+  Integration hooks (no regressions):
+  11. LeadService.update_lead_stage -> Under Contract enqueues a blast;
+      other stages do not
+  12. Documenso completion webhook enqueues exactly one blast across
+      redelivery; a blast failure never fails the webhook ACK
+
+Sync wrappers over asyncio.run so the suite runs under plain pytest.
+
+Run: pytest backend/test_buyers.py
+"""
+import asyncio
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+os.environ.setdefault("TWILIO_ACCOUNT_SID", "ACdummy")
+os.environ.setdefault("TWILIO_AUTH_TOKEN", "dummy")
+os.environ.setdefault("TWILIO_API_KEY", "dummy")
+os.environ.setdefault("TWILIO_API_SECRET", "dummy")
+os.environ.setdefault("TWILIO_TWIML_APP_SID", "dummy")
+
+import types
+
+# documenso.service imports loi.generator which imports weasyprint; WeasyPrint's
+# native libs are absent on Windows dev boxes. Stub before the module graph
+# loads (same approach as test_contract_archive.py).
+if "weasyprint" not in sys.modules:
+    _weasyprint_stub = types.ModuleType("weasyprint")
+
+    class _StubHTML:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def write_pdf(self):
+            return b"%PDF-1.4 fake"
+
+    _weasyprint_stub.HTML = _StubHTML
+    sys.modules["weasyprint"] = _weasyprint_stub
+
+import pytest
+from pydantic import ValidationError
+from fastapi import HTTPException
+from fastapi import BackgroundTasks
+from types import SimpleNamespace
+
+from buyers.schemas import (
+    BlastTriggerRequest,
+    BuyerMarketInput,
+    BuyerSignupRequest,
+    BuyerUpdateRequest,
+)
+from buyers.service import BuyerEmailTakenError, BuyerService, parse_address_market
+from buyers.tasks import process_buyer_blast
+from buyers.router import (
+    create_buyer as router_create_buyer,
+    delete_buyer as router_delete_buyer,
+    list_buyers as router_list_buyers,
+    signup_buyer,
+    trigger_blast,
+    update_buyer as router_update_buyer,
+)
+from leads.service import LeadService
+from documenso.service import OfferService
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# In-memory asyncpg stand-in with real buyer/blast/lead state
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _now() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
+
+
+class FakeDB:
+    def __init__(self):
+        self.buyers = {}            # id -> row
+        self.buyer_markets = {}     # id -> row
+        self.leads = {}             # id -> row
+        self.blast_queue = {}       # id -> row
+        self.blast_recipients = {}  # id -> row
+        self.lead_stage_history = []
+
+    # ── fixtures ────────────────────────────────────────────────────────────
+
+    def add_buyer(self, buyer_id, *, email, org_id="org-1", full_name="Jane Buyer",
+                  phone="555-0100", source="manual", deleted_at=None):
+        self.buyers[buyer_id] = {
+            "id": buyer_id, "organization_id": org_id, "full_name": full_name,
+            "phone": phone, "email": email, "source": source,
+            "created_at": _now(), "updated_at": _now(), "deleted_at": deleted_at,
+        }
+
+    def add_market(self, market_id, *, buyer_id, state, city=None):
+        self.buyer_markets[market_id] = {
+            "id": market_id, "buyer_id": buyer_id, "city": city, "state": state,
+            "created_at": _now(),
+        }
+
+    def add_lead(self, lead_id, *, org_id="org-1", address="123 Main St, Nashville, TN 37201",
+                 kanban_stage="Offer Submitted", documenso_document_id=None):
+        self.leads[lead_id] = {
+            "id": lead_id, "organization_id": org_id, "address": address,
+            "kanban_stage": kanban_stage, "offer_type": "Cash",
+            "documenso_document_id": documenso_document_id,
+            "offer_submitted_at": None, "contract_signed_at": None,
+            "created_at": _now(), "updated_at": _now(), "deleted_at": None,
+        }
+
+    def add_blast(self, blast_id, *, lead_id, org_id="org-1", status="pending"):
+        self.blast_queue[blast_id] = {
+            "id": blast_id, "lead_id": lead_id, "organization_id": org_id,
+            "status": status, "recipient_count": 0, "sent_count": 0,
+            "error": None, "created_at": _now(), "started_at": None,
+            "completed_at": None,
+        }
+
+    # ── query emulation ─────────────────────────────────────────────────────
+
+    def _normalize(self, query: str) -> str:
+        return " ".join(query.split())
+
+    async def fetchrow(self, query, *params):
+        q = self._normalize(query)
+        # get_buyer_by_id (org-scoped optional)
+        if "SELECT * FROM buyers WHERE id = $1" in q and "deleted_at IS NULL" in q:
+            row = self.buyers.get(params[0])
+            if not row or row.get("deleted_at") is not None:
+                return None
+            if len(params) > 1 and row.get("organization_id") not in (None, params[1]):
+                return None
+            return dict(row)
+        # create_buyer email identity lookup (includes soft-deleted rows)
+        if "SELECT * FROM buyers WHERE LOWER(email) = LOWER($1)" in q:
+            for row in self.buyers.values():
+                if (row["email"] or "").lower() == (params[0] or "").lower():
+                    return dict(row)
+            return None
+        # get_lead_by_id (leads service + enqueue_blast lead load)
+        if "FROM leads WHERE id = $1 AND deleted_at IS NULL" in q:
+            row = self.leads.get(params[0])
+            if not row or row.get("deleted_at") is not None:
+                return None
+            if len(params) > 1 and row.get("organization_id") != params[1]:
+                return None
+            return dict(row)
+        # enqueue_blast idempotency gate
+        if "FROM blast_queue WHERE lead_id = $1" in q and "status IN" in q:
+            for row in self.blast_queue.values():
+                if row["lead_id"] == params[0] and row["status"] in ("pending", "in_progress"):
+                    return dict(row)
+            return None
+        # get_blast (org-scoped optional)
+        if "SELECT * FROM blast_queue WHERE id = $1" in q:
+            row = self.blast_queue.get(params[0])
+            if not row:
+                return None
+            if len(params) > 1 and row.get("organization_id") != params[1]:
+                return None
+            return dict(row)
+        raise AssertionError(f"Unexpected fetchrow: {q}")
+
+    async def fetch(self, query, *params):
+        q = self._normalize(query)
+        # _get_markets_for_buyers
+        if "FROM buyer_markets WHERE buyer_id = ANY" in q:
+            wanted = set(params[0])
+            return [
+                {"id": m["id"], "buyer_id": m["buyer_id"], "city": m["city"], "state": m["state"]}
+                for m in self.buyer_markets.values()
+                if m["buyer_id"] in wanted
+            ]
+        # match_buyers_for_lead
+        if "SELECT DISTINCT b.id" in q:
+            state, city, org_id = params[0], params[1], params[2]
+            result = []
+            for buyer in self.buyers.values():
+                if buyer.get("deleted_at") is not None:
+                    continue
+                if org_id is not None and buyer.get("organization_id") not in (None, org_id):
+                    continue
+                matched = any(
+                    m["state"] == state
+                    and (m["city"] is None or (city is not None and m["city"].lower() == city.lower()))
+                    for m in self.buyer_markets.values()
+                    if m["buyer_id"] == buyer["id"]
+                )
+                if matched:
+                    result.append(dict(buyer))
+            return result
+        # get_blast recipients
+        if "FROM blast_recipients WHERE blast_id = $1" in q:
+            return [
+                {"id": r["id"], "buyer_id": r["buyer_id"], "email": r["email"],
+                 "status": r["status"], "error": r.get("error"), "sent_at": r.get("sent_at")}
+                for r in self.blast_recipients.values()
+                if r["blast_id"] == params[0]
+            ]
+        # list_buyers page fetch
+        if "SELECT * FROM buyers WHERE" in q and "ORDER BY created_at DESC" in q:
+            org_id = params[0] if params else None
+            rows = [
+                dict(b) for b in self.buyers.values()
+                if b.get("deleted_at") is None
+                and (org_id is None or b.get("organization_id") in (None, org_id))
+            ]
+            rows.sort(key=lambda r: r["created_at"], reverse=True)
+            # params: (org?, per_page, offset) — LIMIT $n OFFSET $n+1
+            offset = params[-1]
+            per_page = params[-2]
+            return rows[offset:offset + per_page]
+        # list_blasts (history join)
+        if "FROM blast_queue bq LEFT JOIN leads l" in q:
+            org_id = params[0] if len(params) == 3 else None
+            rows = [
+                row for row in self.blast_queue.values()
+                if org_id is None or row.get("organization_id") == org_id
+            ]
+            rows.sort(key=lambda r: r["created_at"], reverse=True)
+            offset = params[-1]
+            per_page = params[-2]
+            return [
+                {
+                    "id": r["id"], "lead_id": r["lead_id"],
+                    "organization_id": r["organization_id"], "status": r["status"],
+                    "recipient_count": r["recipient_count"], "sent_count": r["sent_count"],
+                    "error": r.get("error"), "created_at": r["created_at"],
+                    "started_at": r.get("started_at"), "completed_at": r.get("completed_at"),
+                    "lead_address": (self.leads.get(r["lead_id"]) or {}).get("address"),
+                }
+                for r in rows[offset:offset + per_page]
+            ]
+        raise AssertionError(f"Unexpected fetch: {q}")
+
+    async def fetchval(self, query, *params):
+        q = self._normalize(query)
+        if "SELECT COUNT(*) FROM buyers" in q:
+            org_id = params[0] if params else None
+            return sum(
+                1 for b in self.buyers.values()
+                if b.get("deleted_at") is None
+                and (org_id is None or b.get("organization_id") in (None, org_id))
+            )
+        if "SELECT COUNT(*) FROM blast_queue bq" in q:
+            org_id = params[0] if params else None
+            return sum(
+                1 for r in self.blast_queue.values()
+                if org_id is None or r.get("organization_id") == org_id
+            )
+        raise AssertionError(f"Unexpected fetchval: {q}")
+
+    async def execute(self, query, *params):
+        q = self._normalize(query)
+        if q.startswith("INSERT INTO buyers"):
+            self.buyers[params[0]] = {
+                "id": params[0], "organization_id": params[1],
+                "full_name": params[2], "phone": params[3], "email": params[4],
+                "source": params[5], "created_at": params[6], "updated_at": params[6],
+                "deleted_at": None,
+            }
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO buyer_markets"):
+            self.buyer_markets[params[0]] = {
+                "id": params[0], "buyer_id": params[1], "city": params[2],
+                "state": params[3], "created_at": params[4],
+            }
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO blast_queue"):
+            # SQL inlines 'pending' and sent_count 0: params are
+            # (id, lead_id, organization_id, recipient_count, created_at)
+            self.blast_queue[params[0]] = {
+                "id": params[0], "lead_id": params[1], "organization_id": params[2],
+                "status": "pending", "recipient_count": params[3], "sent_count": 0,
+                "error": None, "created_at": params[4], "started_at": None,
+                "completed_at": None,
+            }
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO blast_recipients"):
+            # SQL inlines 'queued': params are (id, blast_id, buyer_id, email)
+            self.blast_recipients[params[0]] = {
+                "id": params[0], "blast_id": params[1], "buyer_id": params[2],
+                "email": params[3], "status": "queued", "error": None, "sent_at": None,
+            }
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO lead_stage_history"):
+            if len(params) == 3:
+                # buyer-blast automation advance: from_stage 'Under Contract',
+                # to_stage 'Sent to Buyers' and operator_id NULL are inlined —
+                # params (id, lead_id, changed_at)
+                self.lead_stage_history.append({
+                    "id": params[0], "lead_id": params[1], "from_stage": "Under Contract",
+                    "to_stage": "Sent to Buyers", "operator_id": None, "changed_at": params[2],
+                })
+            elif len(params) == 4:
+                # documenso webhook variant: to_stage 'Under Contract' and
+                # operator_id NULL are inlined — params (id, lead_id, from_stage, changed_at)
+                self.lead_stage_history.append({
+                    "id": params[0], "lead_id": params[1], "from_stage": params[2],
+                    "to_stage": "Under Contract", "operator_id": None, "changed_at": params[3],
+                })
+            else:
+                # leads service variant: all six params
+                self.lead_stage_history.append({
+                    "id": params[0], "lead_id": params[1], "from_stage": params[2],
+                    "to_stage": params[3], "operator_id": params[4], "changed_at": params[5],
+                })
+            return "INSERT 0 1"
+        if q.startswith("UPDATE buyers SET full_name") and "deleted_at = NULL" in q:
+            # restore-on-resubscription: params (full_name, phone, email, source, now, buyer_id)
+            row = self.buyers.get(params[5])
+            if not row:
+                return "UPDATE 0"
+            row.update({
+                "full_name": params[0], "phone": params[1], "email": params[2],
+                "source": params[3], "updated_at": params[4], "deleted_at": None,
+            })
+            return "UPDATE 1"
+        if q.startswith("UPDATE buyers SET deleted_at"):
+            # soft delete: params (now, buyer_id[, org])
+            row = self.buyers.get(params[1])
+            if not row or row.get("deleted_at") is not None:
+                return "UPDATE 0"
+            if len(params) > 2 and row.get("organization_id") not in (None, params[2]):
+                return "UPDATE 0"
+            row["deleted_at"] = params[0]
+            row["updated_at"] = params[0]
+            return "UPDATE 1"
+        if q.startswith("UPDATE buyers SET"):
+            # update_buyer: params ordered exactly like the SET clauses
+            # (set_values..., now, buyer_id[, org])
+            has_org = "organization_id =" in q
+            buyer_id = params[-2] if has_org else params[-1]
+            row = self.buyers.get(buyer_id)
+            if not row or row.get("deleted_at") is not None:
+                return "UPDATE 0"
+            if has_org and row.get("organization_id") not in (None, params[-1]):
+                return "UPDATE 0"
+            set_part = q.split("SET", 1)[1].split("WHERE", 1)[0]
+            for i, clause in enumerate(set_part.split(",")):
+                col = clause.strip().split("=")[0].strip()
+                row[col] = params[i]
+            return "UPDATE 1"
+        if q.startswith("DELETE FROM buyer_markets"):
+            self.buyer_markets = {
+                mid: m for mid, m in self.buyer_markets.items()
+                if m["buyer_id"] != params[0]
+            }
+            return "DELETE 1"
+        if q.startswith("UPDATE leads SET kanban_stage"):
+            # Three shapes:
+            #  - leads service: params (stage, offer_at, contract_at, now, lead_id[, org])
+            #  - documenso webhook: params (now, documenso_document_id) with the
+            #    stage inlined as 'Under Contract' and a WHERE on the envelope id
+            #  - buyer-blast automation advance: params (lead_id, changed_at)
+            #    with the stage inlined as 'Sent to Buyers' and a WHERE guard
+            #    on the current stage ('Under Contract')
+            if "documenso_document_id" in q:
+                matched = [
+                    lead for lead in self.leads.values()
+                    if lead.get("documenso_document_id") == params[1]
+                ]
+                for lead in matched:
+                    lead["kanban_stage"] = "Under Contract"
+                    lead["contract_signed_at"] = params[0]
+                    lead["updated_at"] = params[0]
+                return f"UPDATE {len(matched)}"
+            if "kanban_stage = 'Under Contract'" in q:
+                row = self.leads.get(params[0])
+                if (not row or row.get("deleted_at") is not None
+                        or row.get("kanban_stage") != "Under Contract"):
+                    return "UPDATE 0"
+                row["kanban_stage"] = "Sent to Buyers"
+                row["updated_at"] = params[1]
+                return "UPDATE 1"
+            row = self.leads.get(params[4])
+            if not row or row.get("deleted_at") is not None:
+                return "UPDATE 0"
+            row["kanban_stage"] = params[0]
+            if params[1]:
+                row["offer_submitted_at"] = params[1]
+            if params[2]:
+                row["contract_signed_at"] = params[2]
+            row["updated_at"] = params[3]
+            return "UPDATE 1"
+        raise AssertionError(f"Unexpected execute: {q}")
+
+    # ── transaction context manager (no-op on the in-memory store) ──────────
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    def acquire(self):
+        """asyncpg pool.acquire() stand-in: yields self as the connection."""
+        return self
+
+    def transaction(self):
+        return self
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1. Address market parsing
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_parse_address_market_full_address():
+    assert parse_address_market("123 Main St, Nashville, TN 37201") == ("Nashville", "TN")
+
+
+def test_parse_address_market_city_state_only():
+    assert parse_address_market("Nashville, TN") == ("Nashville", "TN")
+
+
+def test_parse_address_market_lowercase_and_extra_whitespace():
+    assert parse_address_market("  123 Oak Ave,  memphis ,  tn  38103 ") == ("Memphis", "TN")
+
+
+def test_parse_address_market_unparseable():
+    assert parse_address_market("no commas here") == (None, None)
+    assert parse_address_market(None) == (None, None)
+    assert parse_address_market("") == (None, None)
+    assert parse_address_market("123 Main St, Unknown") == (None, None)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2. create_buyer: insert, duplicate email, restore-on-resubscription
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_create_buyer_inserts_with_markets():
+    async def run():
+        db = FakeDB()
+        service = BuyerService(db)
+
+        buyer = await service.create_buyer(
+            "John Buyer", "555-0101", "john@example.com",
+            [{"city": "Nashville", "state": "TN"}, {"city": None, "state": "TX"}],
+            source="manual", organization_id="org-1",
+        )
+
+        assert buyer["full_name"] == "John Buyer"
+        assert buyer["source"] == "manual"
+        assert len(buyer["markets"]) == 2
+        assert {m["state"] for m in buyer["markets"]} == {"TN", "TX"}
+
+    asyncio.run(run())
+
+
+def test_create_buyer_duplicate_email_raises():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="dup@example.com")
+        service = BuyerService(db)
+
+        with pytest.raises(BuyerEmailTakenError):
+            await service.create_buyer(
+                "Other", "555-0102", "dup@example.com",
+                [{"city": "Nashville", "state": "TN"}],
+            )
+
+    asyncio.run(run())
+
+
+def test_create_buyer_resubscription_restores_soft_deleted_row():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="back@example.com", deleted_at=_now())
+        service = BuyerService(db)
+
+        buyer = await service.create_buyer(
+            "Back Again", "555-0103", "back@example.com",
+            [{"city": "Knoxville", "state": "TN"}],
+            source="public_form", organization_id="org-1",
+        )
+
+        assert buyer["id"] == "b-1"  # restored, not duplicated
+        assert buyer["deleted_at"] is None
+        assert buyer["full_name"] == "Back Again"
+        assert buyer["source"] == "public_form"
+        assert [m["city"] for m in buyer["markets"]] == ["Knoxville"]
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 3. match_buyers_for_lead
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _seed_markets(db):
+    db.add_buyer("b-nashville", email="nash@example.com")
+    db.add_market("m-1", buyer_id="b-nashville", state="TN", city="Nashville")
+    db.add_buyer("b-tn-wide", email="tn@example.com")
+    db.add_market("m-2", buyer_id="b-tn-wide", state="TN")  # whole state
+    db.add_buyer("b-memphis", email="mem@example.com")
+    db.add_market("m-3", buyer_id="b-memphis", state="TN", city="Memphis")
+    db.add_buyer("b-texas", email="tx@example.com")
+    db.add_market("m-4", buyer_id="b-texas", state="TX")
+    db.add_buyer("b-other-org", email="other@example.com", org_id="org-2")
+    db.add_market("m-5", buyer_id="b-other-org", state="TN", city="Nashville")
+
+
+def test_match_buyers_nashville_lead_gets_city_and_state_wide():
+    async def run():
+        db = FakeDB()
+        _seed_markets(db)
+        service = BuyerService(db)
+
+        buyers = await service.match_buyers_for_lead(
+            "123 Main St, Nashville, TN 37201", organization_id="org-1"
+        )
+
+        emails = {b["email"] for b in buyers}
+        assert emails == {"nash@example.com", "tn@example.com"}
+        assert "mem@example.com" not in emails
+        assert "other@example.com" not in emails  # org-scoped out
+
+    asyncio.run(run())
+
+
+def test_match_buyers_case_insensitive_city_and_state():
+    async def run():
+        db = FakeDB()
+        _seed_markets(db)
+        service = BuyerService(db)
+
+        buyers = await service.match_buyers_for_lead(
+            "456 Oak Ave, NASHVILLE, tn 37203", organization_id="org-1"
+        )
+
+        assert {b["email"] for b in buyers} == {"nash@example.com", "tn@example.com"}
+
+    asyncio.run(run())
+
+
+def test_match_buyers_no_match_returns_empty():
+    async def run():
+        db = FakeDB()
+        _seed_markets(db)
+        service = BuyerService(db)
+
+        assert await service.match_buyers_for_lead("9 Elm St, Boston, MA 02108", "org-1") == []
+        assert await service.match_buyers_for_lead("unparseable", "org-1") == []
+        assert await service.match_buyers_for_lead(None, "org-1") == []
+
+    asyncio.run(run())
+
+
+def test_match_buyers_shared_pool_matches_every_org():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-shared", email="shared@example.com", org_id=None)
+        db.add_market("m-1", buyer_id="b-shared", state="TN", city="Nashville")
+        db.add_buyer("b-org1", email="org1@example.com", org_id="org-1")
+        db.add_market("m-2", buyer_id="b-org1", state="TN", city="Nashville")
+        service = BuyerService(db)
+
+        buyers = await service.match_buyers_for_lead("1 St, Nashville, TN 37201", "org-1")
+
+        assert {b["email"] for b in buyers} == {"shared@example.com", "org1@example.com"}
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. enqueue_blast: task-queue pattern (queue + 202 shape + background task)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_enqueue_blast_creates_queue_recipients_and_registers_task():
+    async def run():
+        db = FakeDB()
+        _seed_markets(db)
+        db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201")
+        bg = BackgroundTasks()
+        service = BuyerService(db, background_tasks=bg)
+
+        result = await service.enqueue_blast("lead-1", organization_id="org-1")
+
+        assert result["status"] == "pending"
+        assert result["recipient_count"] == 2
+        # One in-app background task registered (runs after the response)
+        assert len(bg.tasks) == 1
+        assert bg.tasks[0].func is process_buyer_blast
+        assert bg.tasks[0].args == (result["blast_id"],)
+        blast = db.blast_queue[result["blast_id"]]
+        assert blast["organization_id"] == "org-1"
+        assert blast["status"] == "pending"
+        recipients = [r for r in db.blast_recipients.values()]
+        assert len(recipients) == 2
+        assert {r["email"] for r in recipients} == {"nash@example.com", "tn@example.com"}
+
+    asyncio.run(run())
+
+
+def test_enqueue_blast_without_background_tasks_skips_registration():
+    async def run():
+        db = FakeDB()
+        _seed_markets(db)
+        db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201")
+        service = BuyerService(db)  # no BackgroundTasks (tests / direct calls)
+
+        result = await service.enqueue_blast("lead-1", organization_id="org-1")
+
+        assert result["status"] == "pending"
+        assert result["recipient_count"] == 2
+        # Queue rows exist but no task is registered — caller dispatches manually.
+        assert db.blast_queue[result["blast_id"]]["lead_id"] == "lead-1"
+
+    asyncio.run(run())
+
+
+def test_enqueue_blast_idempotency_gate_returns_existing():
+    async def run():
+        db = FakeDB()
+        _seed_markets(db)
+        db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201")
+        db.add_blast("blast-1", lead_id="lead-1", status="in_progress")
+        bg = BackgroundTasks()
+        service = BuyerService(db, background_tasks=bg)
+
+        result = await service.enqueue_blast("lead-1", organization_id="org-1")
+
+        assert result["blast_id"] == "blast-1"
+        assert bg.tasks == []  # no new task registered
+
+    asyncio.run(run())
+
+
+def test_enqueue_blast_force_bypasses_gate():
+    async def run():
+        db = FakeDB()
+        _seed_markets(db)
+        db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201")
+        db.add_blast("blast-1", lead_id="lead-1", status="in_progress")
+        bg = BackgroundTasks()
+        service = BuyerService(db, background_tasks=bg)
+
+        result = await service.enqueue_blast("lead-1", organization_id="org-1", force=True)
+
+        assert result["blast_id"] != "blast-1"
+        assert len(bg.tasks) == 1
+        assert bg.tasks[0].args == (result["blast_id"],)
+        assert len([r for r in db.blast_recipients.values()]) == 2
+
+    asyncio.run(run())
+
+
+def test_enqueue_blast_missing_lead_returns_none():
+    async def run():
+        db = FakeDB()
+        _seed_markets(db)
+        service = BuyerService(db)
+
+        assert await service.enqueue_blast("nope", organization_id="org-1") is None
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. list_buyers pagination + markets
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_list_buyers_pagination_and_clamp():
+    async def run():
+        db = FakeDB()
+        for i in range(15):
+            db.add_buyer(f"b-{i}", email=f"buyer{i}@example.com")
+        service = BuyerService(db)
+
+        buyers, total = await service.list_buyers(page=1, per_page=10, organization_id="org-1")
+        assert total == 15
+        assert len(buyers) == 10
+        buyers2, _ = await service.list_buyers(page=2, per_page=10, organization_id="org-1")
+        assert len(buyers2) == 5
+
+        # per_page clamp to 100
+        buyers3, _ = await service.list_buyers(page=1, per_page=500, organization_id="org-1")
+        assert len(buyers3) == 15
+
+    asyncio.run(run())
+
+
+def test_list_buyers_attaches_markets():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="a@example.com")
+        db.add_market("m-1", buyer_id="b-1", state="TN", city="Nashville")
+        service = BuyerService(db)
+
+        buyers, _ = await service.list_buyers(organization_id="org-1")
+
+        assert buyers[0]["markets"] == [
+            {"id": "m-1", "buyer_id": "b-1", "city": "Nashville", "state": "TN"}
+        ]
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 6. update_buyer / soft_delete_buyer
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_update_buyer_fields_and_markets():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="a@example.com")
+        db.add_market("m-1", buyer_id="b-1", state="TN", city="Nashville")
+        service = BuyerService(db)
+
+        buyer = await service.update_buyer(
+            "b-1",
+            {"full_name": "Renamed", "markets": [{"city": None, "state": "TX"}]},
+            organization_id="org-1",
+        )
+
+        assert buyer["full_name"] == "Renamed"
+        assert [m["state"] for m in buyer["markets"]] == ["TX"]
+        assert db.buyer_markets == {} or all(
+            m["buyer_id"] != "b-1" or m["state"] == "TX" for m in db.buyer_markets.values()
+        )
+
+    asyncio.run(run())
+
+
+def test_update_buyer_missing_returns_none():
+    async def run():
+        service = BuyerService(FakeDB())
+        assert await service.update_buyer("nope", {"full_name": "X"}, organization_id="org-1") is None
+
+    asyncio.run(run())
+
+
+def test_soft_delete_buyer():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="a@example.com")
+        service = BuyerService(db)
+
+        assert await service.soft_delete_buyer("b-1", organization_id="org-1") is True
+        assert db.buyers["b-1"]["deleted_at"] is not None
+        # second delete is a no-op
+        assert await service.soft_delete_buyer("b-1", organization_id="org-1") is False
+        assert await service.soft_delete_buyer("nope", organization_id="org-1") is False
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 7. Schema normalization
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_market_input_normalization():
+    m = BuyerMarketInput(city=" nashville ", state=" tn ")
+    assert m.city == "Nashville"
+    assert m.state == "TN"
+
+    m2 = BuyerMarketInput(city="   ", state="Tn")
+    assert m2.city is None  # blank city = entire state
+    assert m2.state == "TN"
+
+    m3 = BuyerMarketInput(state="TX")
+    assert m3.city is None
+
+    with pytest.raises(ValidationError):
+        BuyerMarketInput(state="Tennessee")
+
+
+def test_signup_request_normalization_and_validation():
+    req = BuyerSignupRequest(
+        full_name="Jane", phone="555-0100", email="  JANE@Example.COM  ",
+        markets=[{"city": "Nashville", "state": "tn"}],
+    )
+    assert req.email == "jane@example.com"
+    assert req.markets[0].state == "TN"
+
+    with pytest.raises(ValidationError):
+        BuyerSignupRequest(full_name="Jane", phone="555-0100", email="j@e.com", markets=[])
+
+
+def test_blast_trigger_request_force_default():
+    req = BlastTriggerRequest()
+    assert req.force is False
+    req2 = BlastTriggerRequest(force=True)
+    assert req2.force is True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8-10. Router handlers (RFC 7807 shapes)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _request(db):
+    return SimpleNamespace(
+        url=SimpleNamespace(path="/api/buyers/signup"),
+        app=SimpleNamespace(state=SimpleNamespace(db=db)),
+    )
+
+
+def _admin_user(org="org-1"):
+    return {"role": "admin", "organization_id": org, "sub": "admin"}
+
+
+def test_signup_buyer_201():
+    async def run():
+        db = FakeDB()
+        result = await signup_buyer(_request(db), BuyerSignupRequest(
+            full_name="Web Buyer", phone="555-0200", email="web@example.com",
+            markets=[{"state": "TN"}],
+        ), _limited=None)
+
+        assert result.full_name == "Web Buyer"
+        assert result.source == "public_form"
+        assert result.organization_id is None  # shared pool
+        assert result.markets[0].state == "TN"
+        assert result.markets[0].city is None
+
+    asyncio.run(run())
+
+
+def test_signup_buyer_duplicate_409_rfc7807():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="web@example.com")
+        try:
+            await signup_buyer(_request(db), BuyerSignupRequest(
+                full_name="Web Buyer", phone="555-0200", email="web@example.com",
+                markets=[{"state": "TN"}],
+            ), _limited=None)
+            raise AssertionError("expected HTTPException")
+        except HTTPException as e:
+            assert e.status_code == 409
+            assert e.detail["type"] == "https://dba-system.example.com/errors/duplicate-resource"
+            assert e.detail["status"] == 409
+            assert e.detail["detail"] == "A buyer with this email already exists."
+            assert "instance" in e.detail
+
+    asyncio.run(run())
+
+
+def test_trigger_blast_202_shape():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="a@example.com")
+        db.add_market("m-1", buyer_id="b-1", state="TN", city="Nashville")
+        db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201")
+        bg = BackgroundTasks()
+        result = await trigger_blast(
+            _request(db), "lead-1", BlastTriggerRequest(force=False),
+            background_tasks=bg,
+            current_user=_admin_user(),
+        )
+
+        assert result.blast_id
+        assert result.lead_id == "lead-1"
+        assert result.status == "pending"
+        assert result.recipient_count == 1
+        # The 202 response carries the blast; the emails run as a background task.
+        assert len(bg.tasks) == 1
+        assert bg.tasks[0].args == (result.blast_id,)
+
+    asyncio.run(run())
+
+
+def test_trigger_blast_missing_lead_404_rfc7807():
+    async def run():
+        db = FakeDB()
+        try:
+            await trigger_blast(
+                _request(db), "nope", BlastTriggerRequest(),
+                background_tasks=BackgroundTasks(),
+                current_user=_admin_user(),
+            )
+            raise AssertionError("expected HTTPException")
+        except HTTPException as e:
+            assert e.status_code == 404
+            assert e.detail["type"] == "https://dba-system.example.com/errors/not-found"
+            assert "does not exist" in e.detail["detail"]
+
+    asyncio.run(run())
+
+
+def test_admin_create_update_delete_handlers():
+    async def run():
+        db = FakeDB()
+
+        created = await router_create_buyer(
+            _request(db), BuyerSignupRequest(
+                full_name="Manual", phone="555-0300", email="manual@example.com",
+                markets=[{"city": "Memphis", "state": "TN"}],
+            ),
+            current_user=_admin_user(),
+        )
+        assert created.source == "manual"
+        assert created.organization_id == "org-1"
+
+        updated = await router_update_buyer(
+            _request(db), created.id,
+            BuyerUpdateRequest(full_name="Manual Renamed"),
+            current_user=_admin_user(),
+        )
+        assert updated.full_name == "Manual Renamed"
+
+        response = await router_delete_buyer(_request(db), created.id, current_user=_admin_user())
+        assert response.status_code == 204
+
+        # delete of a missing buyer -> 404 RFC 7807
+        try:
+            await router_delete_buyer(_request(db), created.id, current_user=_admin_user())
+            raise AssertionError("expected HTTPException")
+        except HTTPException as e:
+            assert e.status_code == 404
+            assert e.detail["type"] == "https://dba-system.example.com/errors/not-found"
+
+    asyncio.run(run())
+
+
+def test_list_buyers_envelope():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="a@example.com")
+        result = await router_list_buyers(
+            _request(db), page=1, per_page=10, current_user=_admin_user(),
+        )
+        assert result.total == 1
+        assert result.page == 1
+        assert result.pages == 1
+        assert result.items[0].email == "a@example.com"
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 11. Leads hook: stage -> Under Contract enqueues a blast (no regression)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_update_lead_stage_to_under_contract_enqueues_blast():
+    async def run():
+        db = FakeDB()
+        _seed_markets(db)
+        db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201",
+                    kanban_stage="Offer Submitted")
+        bg = BackgroundTasks()
+        service = LeadService(db)
+        lead = await service.update_lead_stage(
+            "lead-1", "Under Contract",
+            operator_id="alice", organization_id="org-1",
+            background_tasks=bg,
+        )
+
+        assert lead["kanban_stage"] == "Under Contract"
+        assert len(bg.tasks) == 1
+        blast_id = bg.tasks[0].args[0]
+        assert db.blast_queue[blast_id]["lead_id"] == "lead-1"
+        assert len([r for r in db.blast_recipients.values() if r["blast_id"] == blast_id]) == 2
+
+    asyncio.run(run())
+
+
+def test_update_lead_stage_other_stages_do_not_enqueue():
+    async def run():
+        db = FakeDB()
+        _seed_markets(db)
+        db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201",
+                    kanban_stage="Ingested")
+        bg = BackgroundTasks()
+        service = LeadService(db)
+        await service.update_lead_stage(
+            "lead-1", "Offer Submitted",
+            operator_id="alice", organization_id="org-1",
+            background_tasks=bg,
+        )
+
+        assert bg.tasks == []
+        assert db.blast_queue == {}
+
+
+def test_update_lead_stage_noop_to_same_stage_does_not_enqueue():
+    async def run():
+        db = FakeDB()
+        _seed_markets(db)
+        db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201",
+                    kanban_stage="Under Contract")
+        bg = BackgroundTasks()
+        service = LeadService(db)
+        await service.update_lead_stage(
+            "lead-1", "Under Contract",
+            operator_id="alice", organization_id="org-1",
+            background_tasks=bg,
+        )
+
+        assert bg.tasks == []
+        assert db.blast_queue == {}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 12. Documenso webhook hook: enqueue once, never fail the ACK
+# ─────────────────────────────────────────────────────────────────────────────
+
+class DocumensoFakeDB(FakeDB):
+    """FakeDB + the documenso webhook document-mirror queries."""
+
+    def __init__(self):
+        super().__init__()
+        self.documents = {}
+        self.document_events = []
+
+    def add_document(self, doc_id, *, documenso_document_id, lead_id, org_id="org-1"):
+        self.documents[doc_id] = {
+            "id": doc_id, "organization_id": org_id, "lead_id": lead_id,
+            "documenso_document_id": documenso_document_id,
+            "pdf_storage_key": None, "status": "sent", "deleted_at": None,
+        }
+
+    async def fetchrow(self, query, *params):
+        q = self._normalize(query)
+        if "FROM leads WHERE documenso_document_id" in q:
+            for lead in self.leads.values():
+                if lead.get("documenso_document_id") == params[0]:
+                    return dict(lead)
+            return None
+        if "FROM documents WHERE documenso_document_id" in q:
+            for doc in self.documents.values():
+                if doc.get("documenso_document_id") == params[0] and doc.get("deleted_at") is None:
+                    return dict(doc)
+            return None
+        return await super().fetchrow(query, *params)
+
+    async def fetch(self, query, *params):
+        q = self._normalize(query)
+        if "SELECT id FROM documents WHERE documenso_document_id" in q:
+            return [
+                {"id": doc_id}
+                for doc_id, doc in self.documents.items()
+                if doc.get("documenso_document_id") == params[0] and doc.get("deleted_at") is None
+            ]
+        if "SELECT * FROM documents WHERE documenso_document_id" in q:
+            return [
+                dict(doc) for doc in self.documents.values()
+                if doc.get("documenso_document_id") == params[0] and doc.get("deleted_at") is None
+            ]
+        return await super().fetch(query, *params)
+
+    async def execute(self, query, *params):
+        q = self._normalize(query)
+        if q.startswith("UPDATE documents SET status"):
+            matched = [
+                doc_id for doc_id, doc in self.documents.items()
+                if doc.get("documenso_document_id") == params[0]
+            ]
+            for doc_id in matched:
+                self.documents[doc_id]["status"] = "completed"
+            return f"UPDATE {len(matched)}"
+        if q.startswith("UPDATE documents SET pdf_storage_key"):
+            return "UPDATE 1"
+        if q.startswith("INSERT INTO document_events"):
+            self.document_events.append({"id": params[0]})
+            return "INSERT 0 1"
+        return await super().execute(query, *params)
+
+
+class FakeDocumenso:
+    async def download_completed_pdf(self, document_id):
+        return b"%PDF-1.4 signed"
+
+
+class FakeStorage:
+    async def put_object(self, key, body, content_type="application/pdf"):
+        self.put_keys.append(key)
+
+    def __init__(self):
+        self.put_keys = []
+
+
+def _webhook(doc_id):
+    return {"event": "document.completed", "data": {"id": doc_id, "status": "COMPLETED"}}
+
+
+def test_documenso_webhook_enqueues_blast_once_across_redelivery():
+    async def run():
+        db = DocumensoFakeDB()
+        _seed_markets(db)
+        db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201",
+                    kanban_stage="Offer Submitted", documenso_document_id="doc-1")
+        db.add_document("d-1", documenso_document_id="doc-1", lead_id="lead-1")
+        bg = BackgroundTasks()
+        service = OfferService(db, documenso_svc=FakeDocumenso(), storage=FakeStorage())
+        await service.handle_webhook(_webhook("doc-1"), background_tasks=bg)
+        # Documenso redelivers the same completion — must not double-blast
+        await service.handle_webhook(_webhook("doc-1"), background_tasks=bg)
+
+        assert db.leads["lead-1"]["kanban_stage"] == "Under Contract"
+        assert len(bg.tasks) == 1
+        blast_id = bg.tasks[0].args[0]
+        assert db.blast_queue[blast_id]["lead_id"] == "lead-1"
+        assert len([r for r in db.blast_recipients.values() if r["blast_id"] == blast_id]) == 2
+
+    asyncio.run(run())
+
+
+def test_documenso_webhook_blast_failure_does_not_break_ack():
+    async def run():
+        db = DocumensoFakeDB()
+        db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201",
+                    kanban_stage="Offer Submitted", documenso_document_id="doc-1")
+        db.add_document("d-1", documenso_document_id="doc-1", lead_id="lead-1")
+
+        # A BackgroundTasks whose add_task blows up simulates a broken task
+        # registration — the hook must swallow it (webhook ACK contract:
+        # blast failures never fail the ACK).
+        class ExplodingBackgroundTasks(BackgroundTasks):
+            def add_task(self, func, *args, **kwargs):
+                raise RuntimeError("worker unavailable")
+
+        service = OfferService(db, documenso_svc=FakeDocumenso(), storage=FakeStorage())
+        await service.handle_webhook(
+            _webhook("doc-1"), background_tasks=ExplodingBackgroundTasks()
+        )
+
+        assert db.leads["lead-1"]["kanban_stage"] == "Under Contract"
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 13. Automation stage advance: Under Contract -> Sent to Buyers (migration 019)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_advance_lead_after_blast_moves_under_contract_to_sent_to_buyers():
+    async def run():
+        db = FakeDB()
+        db.add_lead("lead-1", org_id="org-1", kanban_stage="Under Contract")
+        service = BuyerService(db)
+
+        advanced = await service.advance_lead_after_blast("lead-1", _now())
+
+        assert advanced is True
+        assert db.leads["lead-1"]["kanban_stage"] == "Sent to Buyers"
+        assert len(db.lead_stage_history) == 1
+        h = db.lead_stage_history[0]
+        assert h["lead_id"] == "lead-1"
+        assert h["from_stage"] == "Under Contract"
+        assert h["to_stage"] == "Sent to Buyers"
+        assert h["operator_id"] is None  # system-driven, no operator
+
+    asyncio.run(run())
+
+
+def test_advance_lead_after_blast_noop_when_not_under_contract():
+    async def run():
+        db = FakeDB()
+        # Already advanced — the admin force-resend of a completed blast must
+        # not re-record the transition.
+        db.add_lead("lead-1", org_id="org-1", kanban_stage="Sent to Buyers")
+        # Never reached the contract stage.
+        db.add_lead("lead-2", org_id="org-1", kanban_stage="Offer Submitted")
+        service = BuyerService(db)
+
+        assert await service.advance_lead_after_blast("lead-1", _now()) is False
+        assert await service.advance_lead_after_blast("lead-2", _now()) is False
+        assert db.lead_stage_history == []
+        assert db.leads["lead-1"]["kanban_stage"] == "Sent to Buyers"
+        assert db.leads["lead-2"]["kanban_stage"] == "Offer Submitted"
+
+    asyncio.run(run())
+
+
+def test_advance_lead_after_blast_noop_when_lead_deleted():
+    async def run():
+        db = FakeDB()
+        db.add_lead("lead-1", org_id="org-1", kanban_stage="Under Contract")
+        db.leads["lead-1"]["deleted_at"] = _now()
+        service = BuyerService(db)
+
+        assert await service.advance_lead_after_blast("lead-1", _now()) is False
+        assert db.lead_stage_history == []
+
+    asyncio.run(run())

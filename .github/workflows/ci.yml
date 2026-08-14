@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - name: Run pytest
+        # Dummy crypto values — the test suite only needs well-formed
+        # SECRET_KEY+ALGORITHM for JWT signing; it never connects to a
+        # real database (in-memory MockDB), and paid API keys are blanked
+        # by each test file so no real network call is possible.
+        env:
+          SECRET_KEY: ci-test-secret-key-not-for-production-0123456789abcdef
+          ALGORITHM: HS256
+        run: python -m pytest -q
