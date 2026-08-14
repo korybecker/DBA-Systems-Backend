@@ -184,7 +184,7 @@ app.add_middleware(
         "https://www.zillow.com",
         "https://zillow.com",
     ],
-    allow_origin_regex=r"https://.*\.zillow\.com",
+    allow_origin_regex=r"https://(.*\.zillow\.com|.*\.vercel\.app)",
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-Ingest-Secret"],
