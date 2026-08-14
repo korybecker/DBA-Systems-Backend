@@ -21,7 +21,7 @@ import asyncpg
 
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(os.getenv("DOTENV_FILE", ".env"))
 
 # JWT Configuration
 # In production, this should be loaded from environment variables

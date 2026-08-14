@@ -18,6 +18,7 @@ Run (from backend/): python -m scripts.backfill_contract_archives
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from datetime import datetime, timezone
 
@@ -25,7 +26,7 @@ sys.path.insert(0, ".")
 
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(os.getenv("DOTENV_FILE", ".env"))
 
 from db.connection import get_db_context
 from documenso.service import OfferService
