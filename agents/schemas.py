@@ -94,6 +94,10 @@ class AgentResponse(BaseModel):
     # Latest listing's source_url (Zillow) — surfaced so the agent power
     # dialer can link the "Listed Property" banner to the source listing.
     property_source_url: Optional[str] = None
+    # Timestamp of the agent's most recent inbound call (derived from
+    # call_logs via a LATERAL join in AgentService.get_agents). Powers the
+    # "Last Callback" column on the Callbacks list.
+    last_inbound_call_at: Optional[str] = None
 
 
 class AgentListResponse(BaseModel):

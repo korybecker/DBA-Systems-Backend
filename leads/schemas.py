@@ -115,6 +115,10 @@ class LeadResponse(BaseModel):
     verbal_offer_given_at: Optional[str] = None  # ISO 8601 UTC; NULL = no verbal offer yet
     verbal_offer_given_by: Optional[str] = None  # operator username (JWT sub)
     next_follow_up_at: Optional[str] = None  # ISO 8601 UTC
+    # Timestamp of the lead's most recent inbound call (derived from
+    # call_logs via a LATERAL join in LeadService.get_leads). Powers the
+    # "Last Callback" column on the Callbacks list.
+    last_inbound_call_at: Optional[str] = None  # ISO 8601 UTC
     created_at: str
     updated_at: str
 

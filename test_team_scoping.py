@@ -263,6 +263,14 @@ class MockDB:
         # leads paginated fetch with claimed-list filter
         if "FROM leads" in q and "claimed_by_user_id" in q and "ORDER BY created_at DESC" in q:
             rows = self._filtered_leads(q, params)
+            # Emulate the LATERAL join: latest inbound call_logs.created_at
+            # per lead (powers the "Last Callback" column).
+            for row in rows:
+                inbound = [
+                    c["created_at"] for c in self.call_logs
+                    if c.get("lead_id") == row["id"] and c.get("direction") == "inbound"
+                ]
+                row["last_inbound_call_at"] = max(inbound) if inbound else None
             per_page, offset = params[-2], params[-1]
             rows.sort(key=lambda l: l["created_at"], reverse=True)
             return rows[offset:offset + per_page]
@@ -424,10 +432,23 @@ def _http_scenario():
     db.add_lead("lead-1", list_id="list-a")
     db.add_lead("lead-2", list_id="list-b")
 
+    # Missed inbound callbacks on lead-1 (no operator — inbound webhooks do
+    # not attribute calls). The latest one must surface as
+    # last_inbound_call_at in the list payload.
+    db.add_call_log("cb-1", "lead-1", None, duration=0, direction="inbound", created_at=_ts(3))
+    db.add_call_log("cb-2", "lead-1", None, duration=0, direction="inbound", created_at=_ts(1))
+
     # Employee may query their own assignment only.
     r = client.get("/api/leads?operator_id=emp-1", headers=emp1_h)
     assert r.status_code == 200, r.text
     assert {l["id"] for l in r.json()["items"]} == {"lead-1"}
+    by_id = {l["id"]: l for l in r.json()["items"]}
+    assert by_id["lead-1"]["last_inbound_call_at"] == _ts(1)  # latest inbound wins
+    # Lead without inbound calls carries null (no callback recorded yet).
+    r = client.get("/api/leads?operator_id=emp-2", headers=admin_h)
+    assert r.status_code == 200, r.text
+    by_id = {l["id"]: l for l in r.json()["items"]}
+    assert by_id["lead-2"]["last_inbound_call_at"] is None
     # Out-of-scope operator -> 403 RFC 7807.
     r = client.get("/api/leads?operator_id=emp-2", headers=emp1_h)
     assert r.status_code == 403, r.text
