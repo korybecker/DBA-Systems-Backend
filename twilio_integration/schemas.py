@@ -30,3 +30,8 @@ VALID_DISPOSITIONS = frozenset([
 class DispositionCleanupRequest(BaseModel):
     call_sid: str
     disposition: str
+class MockCallRequest(BaseModel):
+    """Simulated call bootstrap (dev only) - optional lead/agent attribution."""
+    lead_id: str | None = None
+    agent_id: str | None = None
+

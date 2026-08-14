@@ -39,6 +39,9 @@ def process_sms_batch(lead_data_list: list[dict], template: str):
     task queue; was previously a Celery task). Sync body — BackgroundTasks
     executes sync callables in a threadpool.
     """
+    if not twilio_svc.is_configured():
+        print("[MOCK TWILIO] SMS batch skipped - Twilio not configured.")
+        return
     for lead in lead_data_list:
         # 1. Inject variables (e.g., {{ first_name }})
         personalized_text = template.replace("{{ first_name }}", lead.get("first_name", "there"))

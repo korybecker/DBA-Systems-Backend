@@ -20,12 +20,14 @@ from xml.sax.saxutils import escape as _xml_escape
 
 import asyncpg
 import httpx
+import jwt
 from twilio.rest import Client
 from twilio.jwt.access_token import AccessToken
 from twilio.jwt.access_token.grants import VoiceGrant
 
 from core.deps import ROLE_ADMIN, ROLE_MANAGER
 from db.seed import DEFAULT_ORG_ID
+from auth.service import SECRET_KEY, ALGORITHM
 
 
 def _xml_attr(value: object) -> str:
@@ -138,21 +140,47 @@ class TwilioService:
         Generates a token for the Preact frontend JS SDK to make/receive
         browser calls. `ttl` overrides the TWILIO_TOKEN_TTL default (used by
         the token endpoint to echo `expires_in` to the client).
+
+        When Twilio credentials are unset (local dev), returns a mock JWT
+        signed with the app's own SECRET_KEY instead of raising — the
+        frontend voice context switches into its simulated-call mode.
         """
+        if not self.is_configured():
+            return self._generate_mock_token(
+                identity, ttl if ttl is not None else get_voice_token_ttl_seconds()
+            )
+
         token = AccessToken(
-            self.account_sid, 
-            self.api_key, 
-            self.api_secret, 
+            self.account_sid,
+            self.api_key,
+            self.api_secret,
             identity=identity,
             ttl=ttl if ttl is not None else get_voice_token_ttl_seconds(),
         )
-        
+
         voice_grant = VoiceGrant(
             outgoing_application_sid=self.twiml_app_sid,
             incoming_allow=True
         )
         token.add_grant(voice_grant)
         return token.to_jwt()
+
+    def _generate_mock_token(self, identity: str, ttl: int) -> str:
+        """
+        Mock voice token for dev environments without Twilio credentials.
+        Signed with the app's own SECRET_KEY/ALGORITHM so it is a valid
+        JWT; the token endpoint's JSON `mock` flag (not the payload) is
+        what switches the frontend into simulated-call mode.
+        """
+        now = datetime.now(timezone.utc)
+        payload = {
+            "sub": identity,
+            "mock": True,
+            "iat": now,
+            "exp": now + timedelta(seconds=ttl),
+            "jti": str(uuid.uuid4()),
+        }
+        return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
     def send_sms_sync(self, to_number: str, body: str) -> str:
         """Fires a single SMS through the Messaging Service pool."""
@@ -1227,6 +1255,28 @@ class CallService:
         </Conference>
     </Dial>
 </Response>"""
+
+    async def initiate_mock_call(
+        self, lead_id: str | None = None, agent_id: str | None = None
+    ) -> dict:
+        """
+        Simulated outbound call bootstrap for dev environments (no Twilio).
+        Creates a real call_log row so the full disposition/history flow
+        works end-to-end without a live call: the frontend mock-call mode
+        POSTs here, tags dispositions against the returned call_sid, and
+        the lead/agent detail pages render the row like any real call.
+        """
+        call_id = str(uuid.uuid4())
+        call_sid = f"mock_{call_id}"
+        now = datetime.now(timezone.utc).isoformat()
+        await self.db.execute(
+            """
+            INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, duration, created_at)
+            VALUES ($1, $2, $3, $4, 'outbound', 0, $5)
+            """,
+            call_id, call_sid, lead_id, agent_id, now,
+        )
+        return {"call_sid": call_sid, "id": call_id, "created_at": now}
 
     async def apply_disposition(self, call_sid: str, disposition: str) -> dict:
         """
