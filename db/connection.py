@@ -8,7 +8,7 @@ from typing import AsyncGenerator
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(os.getenv("DOTENV_FILE", ".env"))
 
 # Load Supabase connection string from .env
 DATABASE_URL = os.getenv("DATABASE_URL")

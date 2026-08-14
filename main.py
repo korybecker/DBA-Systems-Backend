@@ -6,6 +6,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import asyncpg
 import os
+import sys
+
+# Windows dev shells run the cp1252 locale, where the emoji log markers used
+# across services (login success/failure, seed banners) crash with
+# UnicodeEncodeError the moment stdout is redirected to a file (dev launcher,
+# CI). Reconfigure to UTF-8 with lossy replacement - the same pattern the
+# test suite applies - so the app survives any output sink. Production
+# (Render, UTF-8 locale) is unaffected.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 
 from pathlib import Path
 

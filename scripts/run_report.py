@@ -56,7 +56,7 @@ async def _main(report_type: str) -> int:
 
 
 def main() -> None:
-    load_dotenv()
+    load_dotenv(os.getenv("DOTENV_FILE", ".env"))
 
     parser = argparse.ArgumentParser(description="Dispatch an email report to all subscribers.")
     parser.add_argument(
