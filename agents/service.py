@@ -221,7 +221,8 @@ class AgentService:
             SELECT a.*,
                    l.address AS property_address,
                    l.listed_price AS property_price,
-                   l.source_url AS property_source_url
+                   l.source_url AS property_source_url,
+                   lc.created_at AS last_inbound_call_at
             FROM agents a
             LEFT JOIN LATERAL (
                 SELECT address, listed_price, source_url
@@ -230,6 +231,15 @@ class AgentService:
                 ORDER BY created_at DESC
                 LIMIT 1
             ) l ON TRUE
+            LEFT JOIN LATERAL (
+                -- Latest inbound call: powers the "Last Callback" column on
+                -- the Callbacks list (missed inbound calls move agents there).
+                SELECT created_at
+                FROM call_logs
+                WHERE agent_id = a.id AND direction = 'inbound'
+                ORDER BY created_at DESC
+                LIMIT 1
+            ) lc ON TRUE
             WHERE {where_clause}
             ORDER BY a.last_contacted_at DESC NULLS LAST
             LIMIT ${param_idx} OFFSET ${param_idx + 1}

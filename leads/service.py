@@ -110,22 +110,25 @@ class LeadService:
         per_page = min(max(1, per_page), 100)
         offset = (page - 1) * per_page
 
-        where_clauses = ["deleted_at IS NULL"]
+        # All filters are qualified on `leads.` because the paginated SELECT
+        # joins call_logs below (shared column names like agent_id/list_id
+        # would otherwise be ambiguous).
+        where_clauses = ["leads.deleted_at IS NULL"]
         params = []
         param_idx = 1
 
         if stage:
-            where_clauses.append(f"kanban_stage = ${param_idx}")
+            where_clauses.append(f"leads.kanban_stage = ${param_idx}")
             params.append(stage)
             param_idx += 1
 
         if list_id:
-            where_clauses.append(f"list_id = ${param_idx}")
+            where_clauses.append(f"leads.list_id = ${param_idx}")
             params.append(list_id)
             param_idx += 1
 
         if agent_id:
-            where_clauses.append(f"agent_id = ${param_idx}")
+            where_clauses.append(f"leads.agent_id = ${param_idx}")
             params.append(agent_id)
             param_idx += 1
 
@@ -133,8 +136,8 @@ class LeadService:
         # to type: property address, owner name/phone/email.
         if search:
             where_clauses.append(
-                f"(address ILIKE ${param_idx} OR owner_name ILIKE ${param_idx} "
-                f"OR owner_phone ILIKE ${param_idx} OR owner_email ILIKE ${param_idx})"
+                f"(leads.address ILIKE ${param_idx} OR leads.owner_name ILIKE ${param_idx} "
+                f"OR leads.owner_phone ILIKE ${param_idx} OR leads.owner_email ILIKE ${param_idx})"
             )
             params.append(f"%{search}%")
             param_idx += 1
@@ -144,25 +147,40 @@ class LeadService:
         # non-admins may only filter operators inside their scoped ID list.
         if assigned_operator_id:
             where_clauses.append(
-                f"list_id IN (SELECT id FROM campaign_lists WHERE claimed_by_user_id = ${param_idx} AND deleted_at IS NULL)"
+                f"leads.list_id IN (SELECT id FROM campaign_lists WHERE claimed_by_user_id = ${param_idx} AND deleted_at IS NULL)"
             )
             params.append(assigned_operator_id)
             param_idx += 1
 
         # P1-5: tenant scope
         if organization_id:
-            where_clauses.append(f"organization_id = ${param_idx}")
+            where_clauses.append(f"leads.organization_id = ${param_idx}")
             params.append(organization_id)
             param_idx += 1
 
         where_sql = " AND ".join(where_clauses)
-        base_query = f"FROM leads WHERE {where_sql}"
 
-        total = await self.db.fetchval(f"SELECT COUNT(*) {base_query}", *params)
+        total = await self.db.fetchval(
+            f"SELECT COUNT(*) FROM leads WHERE {where_sql}", *params
+        )
 
         params.extend([per_page, offset])
         rows = await self.db.fetch(
-            f"SELECT * {base_query} ORDER BY created_at DESC LIMIT ${param_idx} OFFSET ${param_idx + 1}",
+            f"""
+            SELECT leads.*, lc.created_at AS last_inbound_call_at
+            FROM leads
+            LEFT JOIN LATERAL (
+                -- Latest inbound call: powers the "Last Callback" column on
+                -- the Callbacks list (missed inbound calls move leads there).
+                SELECT created_at
+                FROM call_logs
+                WHERE lead_id = leads.id AND direction = 'inbound'
+                ORDER BY created_at DESC
+                LIMIT 1
+            ) lc ON TRUE
+            WHERE {where_sql}
+            ORDER BY created_at DESC LIMIT ${param_idx} OFFSET ${param_idx + 1}
+            """,
             *params
         )
 
