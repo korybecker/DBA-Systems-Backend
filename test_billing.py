@@ -1,0 +1,680 @@
+"""
+Tests for the Billing & Infrastructure Expenses module
+(backend/billing/{router,service,schemas}.py).
+
+Three layers:
+
+  1. Pure cost math — run rate excludes one_time/ended expenses; MTD
+     prorates recurring costs by days active in the month and counts
+     one_time in full in its month (approved plan decisions).
+  2. Schemas — dollars<->cents validator round-trips (Decimal, no float
+     artifacts), cadence/date validation, exclude_unset PATCH semantics.
+  3. Service + HTTP — CRUD with org scoping, Twilio sync idempotency and
+     failure modes (stale-flag reads, 502/503 on the explicit endpoint),
+     admin gating, and RFC 7807 error shapes via a TestClient app.
+
+Twilio runs in mock mode for the whole file: TWILIO_* env vars are removed
+after load_dotenv() so no test can make a real network call.
+
+Run: pytest backend/test_billing.py
+"""
+import asyncio
+import os
+import re
+import sys
+import uuid
+from datetime import date, datetime, timedelta, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from dotenv import load_dotenv
+load_dotenv()
+
+# Force Twilio mock mode: billing must never touch the network in tests.
+# Empty strings, not pops: db.connection runs load_dotenv() at import time
+# (override=False), which would silently restore popped vars from .env.
+for _var in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_API_KEY",
+             "TWILIO_API_SECRET", "TWILIO_TWIML_APP_SID"):
+    os.environ[_var] = ""
+
+import bcrypt
+import httpx
+import pytest
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+from auth.router import router as auth_router
+from billing.router import router as billing_router
+from billing.schemas import ExpenseCreateRequest, ExpenseResponse, ExpenseUpdateRequest
+from billing.service import (
+    BillingService,
+    TwilioNotConfiguredError,
+    TwilioSyncError,
+    monthly_equivalent_cents,
+    mtd_static_cents,
+    run_rate_cents,
+)
+from core.ratelimit import reset_rate_limits
+
+
+def _hash(password: str) -> str:
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# In-memory asyncpg stand-in: operators (auth), expense_items, snapshots
+# ─────────────────────────────────────────────────────────────────────────────
+
+class MockDB:
+    def __init__(self):
+        self.operators = {}       # id -> row
+        self.organizations = {}   # id -> row
+        self.expenses = {}        # id -> row
+        self.snapshots = {}       # (category, usage_date) -> row
+
+    # ── seed helpers ────────────────────────────────────────────────────────
+    def add_org(self, org_id, name, approved=1):
+        self.organizations[org_id] = {
+            "id": org_id, "name": name, "is_approved": approved,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    def add_operator(self, op_id, username, password, role="admin", org_id=None):
+        self.operators[op_id] = {
+            "id": op_id, "username": username, "password_hash": _hash(password),
+            "created_at": datetime.now(timezone.utc).isoformat(), "deleted_at": None,
+            "email": None, "first_name": "Test", "last_name": "User",
+            "role": role, "organization_id": org_id, "is_active": 1,
+            "prospect_dialer_access": 1, "agent_dialer_access": 1,
+        }
+
+    def add_expense(self, expense_id, name, vendor, amount_cents, cadence,
+                    start_date, end_date=None, org_id="org-1", deleted_at=None):
+        now = datetime.now(timezone.utc).isoformat()
+        self.expenses[expense_id] = {
+            "id": expense_id, "organization_id": org_id, "name": name,
+            "vendor": vendor, "amount_cents": amount_cents, "cadence": cadence,
+            "start_date": start_date, "end_date": end_date, "notes": None,
+            "created_at": now, "updated_at": now, "deleted_at": deleted_at,
+        }
+
+    def add_snapshot(self, category, usage_date, price_cents, quantity="1.0",
+                     unit="minutes", synced_at=None):
+        self.snapshots[(category, usage_date)] = {
+            "id": str(uuid.uuid4()), "category": category, "usage_date": usage_date,
+            "usage_quantity": quantity, "usage_unit": unit, "usage_count": 1,
+            "price_cents": price_cents, "description": category.title(),
+            "synced_at": synced_at or datetime.now(timezone.utc).isoformat(),
+        }
+
+    # ── query emulation ─────────────────────────────────────────────────────
+    def _op_with_org(self, op):
+        row = dict(op)
+        org = self.organizations.get(op.get("organization_id")) or {}
+        row["organization_name"] = org.get("name")
+        row["organization_is_approved"] = org.get("is_approved")
+        return row
+
+    def _expense_visible(self, row, org_id):
+        if row["deleted_at"] is not None:
+            return False
+        return org_id is None or row.get("organization_id") == org_id
+
+    async def fetchrow(self, query, *params):
+        q = " ".join(query.split())
+        # auth.login operator+org lookup
+        if "FROM operators o LEFT JOIN organizations org" in q:
+            for op in self.operators.values():
+                if op["deleted_at"] is not None:
+                    continue
+                ident = (params[0] or "").lower()
+                if (op["username"] or "").lower() == ident or (op.get("email") or "").lower() == ident:
+                    return self._op_with_org(op)
+            return None
+        # core.deps.get_current_user operator load
+        if "FROM operators WHERE LOWER(username)" in q:
+            for op in self.operators.values():
+                if op["deleted_at"] is None and (op["username"] or "").lower() == (params[0] or "").lower():
+                    return dict(op)
+            return None
+        if "FROM expense_items WHERE id = $1" in q:
+            row = self.expenses.get(params[0])
+            return dict(row) if row else None
+        if "MAX(synced_at)" in q and "twilio_usage_snapshots" in q:
+            rows = list(self.snapshots.values())
+            return {
+                "synced_at": max((r["synced_at"] for r in rows), default=None),
+                "last_usage_date": max((r["usage_date"] for r in rows), default=None),
+            }
+        raise AssertionError(f"Unexpected fetchrow: {q}")
+
+    async def fetchval(self, query, *params):
+        q = " ".join(query.split())
+        if "COUNT(*) FROM expense_items" in q:
+            org_id = params[0] if "organization_id" in q else None
+            return sum(1 for r in self.expenses.values() if self._expense_visible(r, org_id))
+        if "SUM(price_cents)" in q:
+            return sum(
+                r["price_cents"] for r in self.snapshots.values()
+                if params[0] <= r["usage_date"] <= params[1]
+            )
+        raise AssertionError(f"Unexpected fetchval: {q}")
+
+    async def fetch(self, query, *params):
+        q = " ".join(query.split())
+        if "FROM expense_items WHERE deleted_at IS NULL" in q:
+            org_id = params[0] if "organization_id" in q else None
+            rows = [dict(r) for r in self.expenses.values() if self._expense_visible(r, org_id)]
+            if "ORDER BY start_date ASC" in q:
+                rows.sort(key=lambda r: (r["start_date"], r["created_at"]))
+                per_page, offset = params[-2], params[-1]
+                return rows[offset:offset + per_page]
+            return rows
+        if "FROM twilio_usage_snapshots WHERE usage_date >=" in q:
+            rows = [
+                dict(r) for r in self.snapshots.values()
+                if params[0] <= r["usage_date"] <= params[1]
+            ]
+            rows.sort(key=lambda r: (r["usage_date"], r["category"]), reverse=True)
+            return rows
+        raise AssertionError(f"Unexpected fetch: {q}")
+
+    async def execute(self, query, *params):
+        q = " ".join(query.split())
+        if q.startswith("INSERT INTO expense_items"):
+            # (id, org, name, vendor, amount_cents, cadence, start, end, notes, now)
+            self.expenses[params[0]] = {
+                "id": params[0], "organization_id": params[1], "name": params[2],
+                "vendor": params[3], "amount_cents": params[4], "cadence": params[5],
+                "start_date": params[6], "end_date": params[7], "notes": params[8],
+                "created_at": params[9], "updated_at": params[9], "deleted_at": None,
+            }
+            return "INSERT 0 1"
+        if q.startswith("UPDATE expense_items SET"):
+            # Generic SET parser: "field = $n" pairs between SET and WHERE;
+            # covers both partial updates and the soft-delete statement.
+            set_part = re.search(r"SET (.+) WHERE", q).group(1)
+            fields = [a.split(" = ")[0].strip() for a in set_part.split(", ")]
+            expense_id = params[len(fields)]
+            row = self.expenses.get(expense_id)
+            if not row or row["deleted_at"] is not None:
+                return "UPDATE 0"
+            if "AND organization_id" in q and row.get("organization_id") != params[-1]:
+                return "UPDATE 0"
+            for idx, field in enumerate(fields):
+                row[field] = params[idx]
+            return "UPDATE 1"
+        if q.startswith("INSERT INTO twilio_usage_snapshots"):
+            # (id, category, usage_date, quantity, unit, count, cents, desc, synced_at)
+            key = (params[1], params[2])
+            if key in self.snapshots:
+                # ON CONFLICT (category, usage_date) DO UPDATE
+                row = self.snapshots[key]
+                row.update({
+                    "usage_quantity": params[3], "usage_unit": params[4],
+                    "usage_count": params[5], "price_cents": params[6],
+                    "description": params[7], "synced_at": params[8],
+                })
+            else:
+                self.snapshots[key] = {
+                    "id": params[0], "category": params[1], "usage_date": params[2],
+                    "usage_quantity": params[3], "usage_unit": params[4],
+                    "usage_count": params[5], "price_cents": params[6],
+                    "description": params[7], "synced_at": params[8],
+                }
+            return "INSERT 0 1"
+        raise AssertionError(f"Unexpected execute: {q}")
+
+
+class FakeTwilio:
+    """TwilioService stand-in: records by category, or a forced failure."""
+
+    def __init__(self, records_by_category=None, configured=True, error=None):
+        self.records_by_category = records_by_category or {}
+        self._configured = configured
+        self.error = error
+        self.calls = []
+
+    def is_configured(self):
+        return self._configured
+
+    async def fetch_usage_records(self, category, start_date, end_date):
+        self.calls.append((category, start_date, end_date))
+        if self.error:
+            raise self.error
+        return self.records_by_category.get(category, [])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# App harness (mirrors main.py's RFC 7807 validation rewrite)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def make_client(db: MockDB) -> TestClient:
+    app = FastAPI()
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(request: Request, exc: RequestValidationError):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "type": "https://dba-system.example.com/errors/validation",
+                "title": "Input Validation Failed",
+                "status": 422,
+                "detail": "Request body contains invalid fields.",
+                "instance": str(request.url.path),
+                "errors": [
+                    {"field": ".".join(str(loc) for loc in e["loc"]), "message": e["msg"]}
+                    for e in exc.errors()
+                ],
+            },
+        )
+
+    app.include_router(auth_router)
+    app.include_router(billing_router)
+    app.state.db = db
+    return TestClient(app)
+
+
+def _authed_client(role="admin"):
+    """Fresh DB + client with one operator of the given role, logged in."""
+    reset_rate_limits()
+    db = MockDB()
+    db.add_org("org-1", "Driven By Assets", approved=1)
+    db.add_operator("op-1", "admin", "Admin123!", role=role, org_id="org-1")
+    client = make_client(db)
+    r = client.post("/api/auth/login", json={"username": "admin", "password": "Admin123!"})
+    assert r.status_code == 200, r.text
+    headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
+    return db, client, headers
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1. Pure cost math
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_monthly_equivalent():
+    assert monthly_equivalent_cents("monthly", 1200) == 1200
+    assert monthly_equivalent_cents("yearly", 1046) == 87  # 1046/12 = 87.16 -> 87
+    assert monthly_equivalent_cents("one_time", 5000) is None
+
+
+def test_run_rate_excludes_one_time_and_ended_includes_future():
+    today = date(2026, 8, 10)
+    expenses = [
+        {"cadence": "monthly", "amount_cents": 1200, "start_date": "2026-08-09", "end_date": None},
+        {"cadence": "yearly", "amount_cents": 1046, "start_date": "2026-08-04", "end_date": None},
+        {"cadence": "one_time", "amount_cents": 9999, "start_date": "2026-08-01", "end_date": None},
+        {"cadence": "monthly", "amount_cents": 700, "start_date": "2026-07-01", "end_date": "2026-08-05"},
+        {"cadence": "monthly", "amount_cents": 840, "start_date": "2026-08-20", "end_date": None},
+    ]
+    # 1200 + 87 + 840 (future start still projects); one_time and ended excluded.
+    assert run_rate_cents(expenses, today) == 2127
+
+
+def test_mtd_static_proration():
+    today = date(2026, 8, 10)  # August has 31 days
+    expenses = [
+        # Active 9th+10th: 1200 * 2/31 = 77.42 -> 77
+        {"cadence": "monthly", "amount_cents": 1200, "start_date": "2026-08-09", "end_date": None},
+        # Active 4th-10th: 87 * 7/31 = 19.65 -> 20
+        {"cadence": "yearly", "amount_cents": 1046, "start_date": "2026-08-04", "end_date": None},
+        # One-time in-month: full amount
+        {"cadence": "one_time", "amount_cents": 500, "start_date": "2026-08-03", "end_date": None},
+        # One-time last month: excluded
+        {"cadence": "one_time", "amount_cents": 700, "start_date": "2026-07-15", "end_date": None},
+        # Future start: nothing accrued yet
+        {"cadence": "monthly", "amount_cents": 200, "start_date": "2026-09-01", "end_date": None},
+        # Ended mid-month: 1st-5th -> 900 * 5/31 = 145.16 -> 145
+        {"cadence": "monthly", "amount_cents": 900, "start_date": "2026-07-01", "end_date": "2026-08-05"},
+    ]
+    assert mtd_static_cents(expenses, today) == 77 + 20 + 500 + 145
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2. Schemas
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_create_request_converts_dollars_to_cents():
+    req = ExpenseCreateRequest(
+        name="CloudFlare Domain", vendor="Cloudflare", amount=10.46,
+        cadence="yearly", start_date="2026-08-04",
+    )
+    assert req.amount == 1046  # 10.46 * 100 would be 1045.99... as a float
+    req2 = ExpenseCreateRequest(
+        name="Workspace", vendor="Google", amount="8.40",
+        cadence="monthly", start_date="2026-08-20",
+    )
+    assert req2.amount == 840
+
+
+def test_create_request_rejects_bad_cadence_and_dates():
+    with pytest.raises(ValidationError):
+        ExpenseCreateRequest(name="X", vendor="V", amount=1, cadence="weekly", start_date="2026-08-01")
+    with pytest.raises(ValidationError):
+        ExpenseCreateRequest(name="X", vendor="V", amount=1, cadence="monthly", start_date="08/01/2026")
+    with pytest.raises(ValidationError):
+        ExpenseCreateRequest(name="X", vendor="V", amount=1, cadence="monthly", start_date="2026-02-30")
+
+
+def test_create_request_non_numeric_amount_is_422_not_500():
+    with pytest.raises(ValidationError):
+        ExpenseCreateRequest(name="X", vendor="V", amount="abc", cadence="monthly", start_date="2026-08-01")
+
+
+def test_response_converts_cents_to_dollars():
+    resp = ExpenseResponse(
+        id="x", name="CloudFlare Domain", vendor="Cloudflare", amount=1046,
+        cadence="yearly", start_date="2026-08-04", end_date=None, notes=None,
+        monthly_equivalent=87, created_at="2026-08-04T00:00:00+00:00",
+        updated_at="2026-08-04T00:00:00+00:00",
+    )
+    assert resp.amount == 10.46
+    assert resp.monthly_equivalent == 0.87
+
+
+def test_update_request_exclude_unset_semantics():
+    assert ExpenseUpdateRequest(amount=5).model_dump(exclude_unset=True) == {"amount": 500}
+    # Explicit null clears end_date; omitted fields stay untouched.
+    assert ExpenseUpdateRequest(end_date=None).model_dump(exclude_unset=True) == {"end_date": None}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 3. Service: CRUD + org scoping
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_service_crud_and_org_scoping():
+    async def run():
+        db = MockDB()
+        service = BillingService(db, twilio=FakeTwilio())
+
+        created = await service.create_expense("org-1", {
+            "name": "Droplet", "vendor": "DigitalOcean", "amount": 1200,
+            "cadence": "monthly", "start_date": "2026-08-09",
+            "end_date": None, "notes": None,
+        })
+        assert created["amount"] == 1200
+        assert created["monthly_equivalent"] == 1200
+
+        items, total = await service.list_expenses("org-1")
+        assert total == 1 and items[0]["name"] == "Droplet"
+
+        # Other org sees nothing and cannot touch the row.
+        items, total = await service.list_expenses("org-2")
+        assert total == 0
+        assert await service.update_expense(created["id"], "org-2", {"amount": 1}) is None
+        assert await service.delete_expense(created["id"], "org-2") is False
+
+        updated = await service.update_expense(created["id"], "org-1", {"amount": 2400})
+        assert updated["amount"] == 2400
+
+        assert await service.delete_expense(created["id"], "org-1") is True
+        items, total = await service.list_expenses("org-1")
+        assert total == 0  # soft-deleted rows are filtered out
+
+    asyncio.run(run())
+
+
+def test_service_update_missing_returns_none():
+    async def run():
+        service = BillingService(MockDB(), twilio=FakeTwilio())
+        assert await service.update_expense("nope", "org-1", {"amount": 1}) is None
+        assert await service.delete_expense("nope", "org-1") is False
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. Service: Twilio sync + freshness
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _usage_record(category, day, cents, quantity="10.0"):
+    return {
+        "category": category, "usage_date": day, "usage_quantity": quantity,
+        "usage_unit": "minutes", "usage_count": 3, "price_cents": cents,
+        "description": category.title(),
+    }
+
+
+def test_sync_upserts_and_is_idempotent():
+    async def run():
+        db = MockDB()
+        twilio = FakeTwilio(records_by_category={
+            "calls": [_usage_record("calls", "2026-08-09", 150), _usage_record("calls", "2026-08-10", 200)],
+            "phonenumbers": [_usage_record("phonenumbers", "2026-08-10", 15, "4")],
+        })
+        service = BillingService(db, twilio=twilio)
+
+        result = await service.sync_twilio_usage()
+        assert result["records_upserted"] == 3
+        assert len(db.snapshots) == 3
+        assert len(twilio.calls) == 4  # one call per tracked category
+
+        # Re-sync with a corrected price: same keys, updated value.
+        twilio.records_by_category["calls"][1]["price_cents"] = 250
+        await service.sync_twilio_usage()
+        assert len(db.snapshots) == 3
+        assert db.snapshots[("calls", "2026-08-10")]["price_cents"] == 250
+
+    asyncio.run(run())
+
+
+def test_sync_unconfigured_raises():
+    async def run():
+        service = BillingService(MockDB(), twilio=FakeTwilio(configured=False))
+        with pytest.raises(TwilioNotConfiguredError):
+            await service.sync_twilio_usage()
+
+    asyncio.run(run())
+
+
+def test_sync_http_error_raises_sync_error():
+    async def run():
+        service = BillingService(MockDB(), twilio=FakeTwilio(error=httpx.ConnectError("boom")))
+        with pytest.raises(TwilioSyncError):
+            await service.sync_twilio_usage()
+
+    asyncio.run(run())
+
+
+def test_fresh_snapshots_skip_sync():
+    async def run():
+        db = MockDB()
+        yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
+        db.add_snapshot("calls", yesterday, 100)
+        twilio = FakeTwilio()
+        service = BillingService(db, twilio=twilio)
+
+        meta = await service._ensure_fresh_snapshots()
+        assert meta == {"configured": True, "stale": False, "synced_at": db.snapshots[("calls", yesterday)]["synced_at"]}
+        assert twilio.calls == []  # no Twilio round-trip
+
+    asyncio.run(run())
+
+
+def test_stale_snapshots_trigger_sync_and_failure_sets_stale_flag():
+    async def run():
+        db = MockDB()
+        old_day = (datetime.now(timezone.utc) - timedelta(days=5)).date().isoformat()
+        db.add_snapshot("calls", old_day, 100)
+
+        # Stale coverage (5 days old) -> auto-sync pulls fresh records.
+        twilio = FakeTwilio(records_by_category={"calls": [_usage_record("calls", old_day, 100)]})
+        service = BillingService(db, twilio=twilio)
+        meta = await service._ensure_fresh_snapshots()
+        assert meta["stale"] is False
+        assert len(twilio.calls) == 4
+
+        # Failing Twilio -> stale flag, existing data preserved, no raise.
+        db2 = MockDB()
+        db2.add_snapshot("calls", old_day, 100)
+        service2 = BillingService(db2, twilio=FakeTwilio(error=httpx.ConnectError("boom")))
+        meta2 = await service2._ensure_fresh_snapshots()
+        assert meta2["stale"] is True
+        assert meta2["synced_at"] is not None
+
+    asyncio.run(run())
+
+
+def test_summary_combines_static_and_twilio():
+    async def run():
+        db = MockDB()
+        today = datetime.now(timezone.utc).date()
+        month_day = today.strftime("%Y-%m")
+        db.add_expense("e1", "Droplet", "DigitalOcean", 1200, "monthly",
+                       f"{month_day}-01", org_id=None)
+        db.add_expense("e2", "Setup Fee", "Acme", 5000, "one_time",
+                       today.isoformat(), org_id=None)
+        yesterday = (today - timedelta(days=1)).isoformat()
+        db.add_snapshot("calls", yesterday, 300)
+        db.add_snapshot("phonenumbers", yesterday, 15)
+
+        service = BillingService(db, twilio=FakeTwilio())
+        summary = await service.get_summary(None)
+
+        assert summary["monthly_run_rate"] == 1200  # one_time excluded
+        assert summary["mtd_twilio"] == 315
+        assert summary["mtd_static"] > 0  # prorated; exact value covered by pure-math tests
+        assert summary["mtd_total"] == summary["mtd_static"] + 315
+        assert summary["active_expense_count"] == 1
+        assert summary["twilio_configured"] is True
+        assert summary["twilio_stale"] is False
+
+    asyncio.run(run())
+
+
+def test_get_twilio_usage_aggregates_by_category():
+    async def run():
+        db = MockDB()
+        today = datetime.now(timezone.utc).date()
+        yesterday = (today - timedelta(days=1)).isoformat()
+        db.add_snapshot("calls", yesterday, 100, quantity="10.5")
+        db.add_snapshot("calls", today.isoformat(), 50, quantity="4.5")
+        db.add_snapshot("recordings", yesterday, 25, quantity="10.5")
+
+        service = BillingService(db, twilio=FakeTwilio())
+        data = await service.get_twilio_usage(30)
+
+        totals = {t["category"]: t for t in data["totals_by_category"]}
+        assert totals["calls"]["amount"] == 150
+        assert totals["calls"]["usage_quantity"] == "15.0"  # Decimal sum, no sci-notation
+        assert totals["recordings"]["amount"] == 25
+        assert len(data["daily"]) == 3
+        assert data["daily"][0]["date"] >= data["daily"][-1]["date"]  # newest first
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. HTTP: auth gating, contracts, RFC 7807 shapes
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_summary_requires_auth_and_admin():
+    db, client, _ = _authed_client(role="employee")
+
+    r = client.get("/api/billing/summary")
+    assert r.status_code == 401
+    assert r.json()["detail"]["type"].endswith("/auth-failed")
+
+    r = client.get("/api/billing/summary", headers={"Authorization": f"Bearer {client.post('/api/auth/login', json={'username': 'admin', 'password': 'Admin123!'}).json()['access_token']}"})
+    assert r.status_code == 403
+    body = r.json()["detail"]
+    assert body["type"] == "https://dba-system.example.com/errors/forbidden"
+    assert body["status"] == 403
+
+
+def test_summary_contract_in_dollars():
+    db, client, headers = _authed_client()
+    db.add_expense("e1", "Droplet", "DigitalOcean", 1200, "monthly", "2026-08-01")
+    db.add_expense("e2", "Domain", "Cloudflare", 1046, "yearly", "2026-08-04")
+
+    r = client.get("/api/billing/summary", headers=headers)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["monthly_run_rate"] == 12.0 + 0.87
+    assert body["twilio_configured"] is False  # mock mode (env vars popped)
+    assert body["mtd_twilio"] == 0.0
+    assert body["mtd_total"] == body["mtd_static"] + body["mtd_twilio"]
+
+
+def test_expense_crud_over_http():
+    db, client, headers = _authed_client()
+
+    # Create: dollars on the wire, cents at rest.
+    r = client.post("/api/billing/expenses", headers=headers, json={
+        "name": "CloudFlare Domain", "vendor": "Cloudflare", "amount": 10.46,
+        "cadence": "yearly", "start_date": "2026-08-04",
+    })
+    assert r.status_code == 201, r.text
+    created = r.json()
+    assert created["amount"] == 10.46
+    assert created["monthly_equivalent"] == 0.87
+    row = db.expenses[created["id"]]
+    assert row["amount_cents"] == 1046
+    assert row["organization_id"] == "org-1"
+
+    # List: pagination envelope.
+    r = client.get("/api/billing/expenses?per_page=1", headers=headers)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["total"] == 1 and body["per_page"] == 1 and body["pages"] == 1
+    assert len(body["items"]) == 1
+
+    # Update.
+    r = client.patch(f"/api/billing/expenses/{created['id']}", headers=headers,
+                     json={"amount": 12.00})
+    assert r.status_code == 200
+    assert r.json()["amount"] == 12.0
+    assert db.expenses[created["id"]]["amount_cents"] == 1200
+
+    # Delete: 204, then soft-deleted rows 404 on further writes.
+    r = client.delete(f"/api/billing/expenses/{created['id']}", headers=headers)
+    assert r.status_code == 204
+    assert db.expenses[created["id"]]["deleted_at"] is not None
+    r = client.delete(f"/api/billing/expenses/{created['id']}", headers=headers)
+    assert r.status_code == 404
+    assert r.json()["detail"]["type"].endswith("/not-found")
+
+
+def test_create_validation_error_is_rfc7807():
+    _, client, headers = _authed_client()
+    r = client.post("/api/billing/expenses", headers=headers, json={
+        "name": "X", "vendor": "V", "amount": 1, "cadence": "daily",
+        "start_date": "2026-08-01",
+    })
+    assert r.status_code == 422
+    body = r.json()
+    assert body["type"] == "https://dba-system.example.com/errors/validation"
+    assert body["status"] == 422
+    assert any("cadence" in e["field"] for e in body["errors"])
+
+
+def test_update_missing_expense_404_rfc7807():
+    _, client, headers = _authed_client()
+    r = client.patch("/api/billing/expenses/nope", headers=headers, json={"amount": 1})
+    assert r.status_code == 404
+    body = r.json()["detail"]
+    assert body["type"] == "https://dba-system.example.com/errors/not-found"
+    assert body["status"] == 404
+
+
+def test_sync_endpoint_unconfigured_503_rfc7807():
+    _, client, headers = _authed_client()
+    r = client.post("/api/billing/twilio-usage/sync", headers=headers)
+    assert r.status_code == 503
+    body = r.json()["detail"]
+    assert body["type"] == "https://dba-system.example.com/errors/billing-twilio-not-configured"
+    assert body["status"] == 503
+
+
+def test_twilio_usage_endpoint_mock_mode():
+    _, client, headers = _authed_client()
+    r = client.get("/api/billing/twilio-usage?days=30", headers=headers)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["configured"] is False
+    assert body["stale"] is False
+    assert body["totals_by_category"] == []
+    assert body["daily"] == []

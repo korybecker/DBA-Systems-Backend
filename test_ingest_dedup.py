@@ -1,0 +1,225 @@
+"""
+Regression tests for Zillow agent conflict resolution in POST /api/webhook/ingest.
+
+Guarantees the same scraped agent is never duplicated in the agents table:
+every scraped listing links to ONE agent record, so all of an agent's
+listings appear together in agent details and the agent power dialer.
+
+Exercises the real ingest_lead route handler with a mocked asyncpg connection:
+  1. First scrape of an agent -> creates agent, links lead
+  2. Second scrape (same deterministic email) -> links to existing agent
+  3. Legacy zpid-suffixed email, same phone -> phone match links to existing
+  4. No usable phone -> scraped-name match links to existing
+  5. Re-scrape of a trashed agent -> restores + links (no UNIQUE email crash)
+
+Run: pytest backend/test_ingest_dedup.py   (or: python test_ingest_dedup.py)
+"""
+import asyncio
+import os
+import sys
+from types import SimpleNamespace
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from dotenv import load_dotenv
+load_dotenv()
+os.environ.setdefault("TWILIO_ACCOUNT_SID", "ACdummy")
+os.environ.setdefault("TWILIO_AUTH_TOKEN", "dummy")
+
+from leads.router import ingest_lead
+from leads.schemas import WebhookIngestRequest
+
+
+def digits10(phone):
+    d = "".join(c for c in (phone or "") if c.isdigit())
+    return d[-10:] if len(d) >= 10 else None
+
+
+class MockDB:
+    """Minimal asyncpg stand-in backed by in-memory tables."""
+
+    def __init__(self):
+        self.agents = {}          # id -> row dict
+        self.leads = {}           # id -> row dict
+        self.campaign_lists = {}  # id -> row dict
+        self.inserted_agent_ids = []
+
+    async def fetchrow(self, query, *params):
+        if "FROM agents WHERE email = $1" in query:
+            email = params[0]
+            include_deleted = "deleted_at IS NULL" not in query
+            for row in self.agents.values():
+                if row["email"] == email and (include_deleted or row["deleted_at"] is None):
+                    return row
+            return None
+        if "regexp_replace(phone" in query:
+            key = params[0]
+            for row in sorted(self.agents.values(), key=lambda r: r["created_at"]):
+                if row["deleted_at"] is None and digits10(row["phone"]) == key:
+                    return row
+            return None
+        if "lower(btrim(full_name)) = $1" in query:
+            name = params[0]
+            for row in sorted(self.agents.values(), key=lambda r: r["created_at"]):
+                if (row["deleted_at"] is None
+                        and row["email"].endswith("@scraped.com")
+                        and row["full_name"].strip().lower() == name):
+                    return row
+            return None
+        if "FROM agents WHERE id = $1" in query:
+            row = self.agents.get(params[0])
+            if row and row["deleted_at"] is None:
+                return row
+            return None
+        raise AssertionError(f"Unexpected fetchrow: {query}")
+
+    async def fetchval(self, query, *params):
+        if "FROM campaign_lists WHERE name = $1" in query:
+            for row in self.campaign_lists.values():
+                if row["name"] == params[0]:
+                    return row["id"]
+            return None
+        raise AssertionError(f"Unexpected fetchval: {query}")
+
+    async def execute(self, query, *params):
+        if query.strip().startswith("INSERT INTO agents"):
+            row = {
+                "id": params[0], "full_name": params[1], "phone": params[2],
+                "email": params[3], "state_licensed": params[4],
+                "license_number": params[5], "connection_status": params[6],
+                "last_contacted_at": params[7], "created_at": params[8],
+                "updated_at": params[9], "list_id": params[10],
+                "deleted_at": None,
+            }
+            # Emulate UNIQUE(email) across ALL rows incl. soft-deleted
+            for existing in self.agents.values():
+                if existing["email"] == row["email"]:
+                    raise Exception("duplicate key value violates unique constraint (email)")
+            self.agents[row["id"]] = row
+            self.inserted_agent_ids.append(row["id"])
+            return "INSERT 0 1"
+        if query.strip().startswith("INSERT INTO campaign_lists"):
+            self.campaign_lists[params[0]] = {"id": params[0], "name": params[1], "created_at": params[2]}
+            return "INSERT 0 1"
+        if query.strip().startswith("INSERT INTO leads"):
+            self.leads[params[0]] = {"id": params[0], "agent_id": params[8]}
+            return "INSERT 0 1"
+        if "UPDATE agents SET deleted_at = NULL" in query:
+            self.agents[params[1]]["deleted_at"] = None
+            return "UPDATE 1"
+        raise AssertionError(f"Unexpected execute: {query}")
+
+
+def make_request(db):
+    return SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(db=db)),
+        url=SimpleNamespace(path="/api/webhook/ingest"),
+    )
+
+
+def payload(address, name, email, phone):
+    return WebhookIngestRequest(
+        source_url="https://www.zillow.com/homedetails/x",
+        address=address,
+        listed_price=250000.0,
+        kanban_stage="Agent Listing",
+        agent_name=name,
+        agent_email=email,
+        agent_phone=phone,
+    )
+
+
+def make_agent_row(agent_id, name, email, phone, deleted_at=None, created_at="2020-01-01"):
+    return {
+        "id": agent_id, "full_name": name, "phone": phone, "email": email,
+        "state_licensed": 0, "license_number": None, "connection_status": "Cold",
+        "last_contacted_at": None, "created_at": created_at, "updated_at": created_at,
+        "list_id": None, "deleted_at": deleted_at,
+    }
+
+
+async def _first_scrape_creates_agent_and_links_lead():
+    db = MockDB()
+    r = await ingest_lead(make_request(db), payload(
+        "123 Main St, Saint Louis, MO 63111", "Jane Agent",
+        "jane.agent.3145551234@scraped.com", "314-555-1234"))
+    assert len(db.inserted_agent_ids) == 1
+    assert db.leads[r.lead_id]["agent_id"] == db.inserted_agent_ids[0]
+
+
+async def _second_scrape_links_to_existing_agent_no_duplicate():
+    db = MockDB()
+    r1 = await ingest_lead(make_request(db), payload(
+        "123 Main St, Saint Louis, MO 63111", "Jane Agent",
+        "jane.agent.3145551234@scraped.com", "314-555-1234"))
+    r2 = await ingest_lead(make_request(db), payload(
+        "456 Oak Ave, Saint Louis, MO 63111", "Jane Agent",
+        "jane.agent.3145551234@scraped.com", "(314) 555-1234"))
+    assert len(db.inserted_agent_ids) == 1, "duplicate agent created"
+    agent_id = db.inserted_agent_ids[0]
+    assert db.leads[r1.lead_id]["agent_id"] == agent_id
+    assert db.leads[r2.lead_id]["agent_id"] == agent_id, "second listing not linked to same agent"
+
+
+async def _legacy_zpid_email_matched_by_phone():
+    db = MockDB()
+    db.agents["legacy-jane"] = make_agent_row(
+        "legacy-jane", "Jane Agent", "jane.agent.111@scraped.com", "+1 314 555 1234")
+    r = await ingest_lead(make_request(db), payload(
+        "789 Pine Rd, Saint Louis, MO 63111", "Jane Agent",
+        "jane.agent.3145551234@scraped.com", "314.555.1234"))
+    assert len(db.inserted_agent_ids) == 0, "duplicate agent created"
+    assert db.leads[r.lead_id]["agent_id"] == "legacy-jane"
+
+
+async def _no_phone_scrape_matched_by_scraped_name():
+    db = MockDB()
+    db.agents["np-jane"] = make_agent_row(
+        "np-jane", "  Jane Agent ", "jane.agent.99999@scraped.com", "N/A")
+    r = await ingest_lead(make_request(db), payload(
+        "321 Elm St, Saint Louis, MO 63111", "Jane Agent",
+        "jane.agent@scraped.com", "N/A"))
+    assert len(db.inserted_agent_ids) == 0, "duplicate agent created"
+    assert db.leads[r.lead_id]["agent_id"] == "np-jane"
+
+
+async def _trashed_agent_rescrape_restores_and_links():
+    db = MockDB()
+    db.agents["trashed-jane"] = make_agent_row(
+        "trashed-jane", "Jane Agent", "jane.agent.3145551234@scraped.com",
+        "314-555-1234", deleted_at="2026-01-01T00:00:00")
+    r = await ingest_lead(make_request(db), payload(
+        "999 New St, Saint Louis, MO 63111", "Jane Agent",
+        "jane.agent.3145551234@scraped.com", "314-555-1234"))
+    assert len(db.inserted_agent_ids) == 0, "duplicate agent created (UNIQUE email crash path)"
+    assert db.leads[r.lead_id]["agent_id"] == "trashed-jane"
+    assert db.agents["trashed-jane"]["deleted_at"] is None, "agent not restored from trash"
+
+
+# Sync wrappers so the tests run under plain pytest (no pytest-asyncio dependency)
+def test_first_scrape_creates_agent_and_links_lead():
+    asyncio.run(_first_scrape_creates_agent_and_links_lead())
+
+
+def test_second_scrape_links_to_existing_agent_no_duplicate():
+    asyncio.run(_second_scrape_links_to_existing_agent_no_duplicate())
+
+
+def test_legacy_zpid_email_matched_by_phone():
+    asyncio.run(_legacy_zpid_email_matched_by_phone())
+
+
+def test_no_phone_scrape_matched_by_scraped_name():
+    asyncio.run(_no_phone_scrape_matched_by_scraped_name())
+
+
+def test_trashed_agent_rescrape_restores_and_links():
+    asyncio.run(_trashed_agent_rescrape_restores_and_links())
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for t in tests:
+        t()
+        print(f"PASS: {t.__name__}")
+    print("\nALL CONFLICT-RESOLUTION SCENARIOS PASSED")

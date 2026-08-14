@@ -1,0 +1,411 @@
+"""
+Backend tests for the org-level call-recording toggle.
+
+Covers the recording-only switch end to end:
+
+  1. Admin settings HTTP surface (GET/PATCH /api/admin/settings):
+     - admin reads the org's current toggle
+     - admin flips it off and on
+     - non-admin -> 403 RFC 7807
+     - org-less (platform) admins read/write the default org's row
+  2. CallService recording gating:
+     - _recordings_enabled: default-on for missing rows, org-scoped otherwise
+     - outbound conference participant: record + recordingStatusCallback only
+       while enabled; all other dialing params (from_/to/AMD callback) intact
+     - inbound <Dial>: record="record-from-answer" + callback only while
+       enabled; the call still bridges with the attributes omitted
+     - voicemail: <Record> verb only while enabled
+
+Run: pytest backend/test_call_recordings.py
+"""
+import asyncio
+import os
+import sys
+import uuid
+from datetime import datetime, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+from dotenv import load_dotenv
+load_dotenv()
+
+import bcrypt
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from auth.router import router as auth_router
+from admin.router import router as admin_router
+from core.ratelimit import reset_rate_limits
+from db.seed import DEFAULT_ORG_ID
+from twilio_integration.service import CallService
+
+
+def _hash(password: str) -> str:
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+
+class MockTransaction:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class MockConnection:
+    def __init__(self, db):
+        self.db = db
+
+    def transaction(self):
+        return MockTransaction()
+
+    async def fetchrow(self, query, *params):
+        return await self.db.fetchrow(query, *params)
+
+    async def fetchval(self, query, *params):
+        return await self.db.fetchval(query, *params)
+
+    async def fetch(self, query, *params):
+        return await self.db.fetch(query, *params)
+
+    async def execute(self, query, *params):
+        return await self.db.execute(query, *params)
+
+
+class MockAcquire:
+    def __init__(self, db):
+        self.db = db
+
+    async def __aenter__(self):
+        return MockConnection(self.db)
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class MockDB:
+    """
+    In-memory asyncpg stand-in scoped to the settings/toggle queries.
+    Every operator/org row stores call_recordings_enabled-style state so the
+    admin settings endpoints and CallService reads agree on one source.
+    """
+
+    def __init__(self):
+        self.organizations = {}   # id -> row (call_recordings_enabled, ...)
+        self.operators = {}       # id -> row
+
+    def acquire(self):
+        return MockAcquire(self)
+
+    # ── seed helpers ────────────────────────────────────────────────────────
+    def add_org(self, org_id, name="Org", approved=1, record_calls=1):
+        self.organizations[org_id] = {
+            "id": org_id, "name": name, "is_approved": approved,
+            "call_recordings_enabled": record_calls,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    def add_operator(self, op_id, username, role="employee", org_id="org-1"):
+        self.operators[op_id] = {
+            "id": op_id, "username": username,
+            "password_hash": _hash("Password123!"),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "deleted_at": None, "email": f"{username}@example.com",
+            "first_name": "Test", "last_name": "User", "role": role,
+            "organization_id": org_id, "is_active": 1,
+            "prospect_dialer_access": 1, "agent_dialer_access": 1,
+        }
+
+    # ── query emulation ─────────────────────────────────────────────────────
+    def _op_with_org(self, op):
+        row = dict(op)
+        org = self.organizations.get(op.get("organization_id")) if op.get("organization_id") else None
+        row["organization_name"] = org.get("name") if org else None
+        row["organization_is_approved"] = org.get("is_approved") if org else 1
+        return row
+
+    async def fetchrow(self, query, *params):
+        q = " ".join(query.split())
+        # Login / profile load (auth service)
+        if "FROM operators o LEFT JOIN organizations org" in q:
+            ident = (params[0] or "").lower()
+            for op in self.operators.values():
+                if op["deleted_at"] is not None:
+                    continue
+                if op["username"].lower() == ident or (op.get("email") or "").lower() == ident:
+                    return self._op_with_org(op)
+            return None
+        # get_current_user (core deps): live operator reload
+        if "FROM operators WHERE LOWER(username)" in q:
+            for op in self.operators.values():
+                if op["deleted_at"] is None and op["username"].lower() == (params[0] or "").lower():
+                    return dict(op)
+            return None
+        # Outbound sticky-caller resolution by phone (no metadata IDs passed)
+        if "SELECT id, assigned_caller_id FROM leads WHERE owner_phone" in q:
+            return None
+        if "SELECT id, assigned_caller_id FROM agents WHERE phone" in q:
+            return None
+        # Outbound operator row (org attribution for the recording toggle +
+        # the live-call display name; column list widened by the notification
+        # emit in prepare_outbound_call)
+        if "FROM operators WHERE (id = $1 OR LOWER(username)" in q:
+            for op in self.operators.values():
+                if op["deleted_at"] is None and (
+                    op["id"] == str(params[0]) or op["username"].lower() == str(params[0]).lower()
+                ):
+                    return dict(op)
+            return None
+        # Org telephony setting (admin service + CallService._recordings_enabled)
+        if "SELECT call_recordings_enabled FROM organizations WHERE id = $1" in q:
+            org = self.organizations.get(str(params[0]))
+            return {"call_recordings_enabled": org["call_recordings_enabled"]} if org else None
+        raise AssertionError(f"Unexpected fetchrow: {q}")
+
+    async def fetchval(self, query, *params):
+        q = " ".join(query.split())
+        raise AssertionError(f"Unexpected fetchval: {q}")
+
+    async def fetch(self, query, *params):
+        q = " ".join(query.split())
+        raise AssertionError(f"Unexpected fetch: {q}")
+
+    async def execute(self, query, *params):
+        q = " ".join(query.split())
+        if "INSERT INTO organizations" in q and "ON CONFLICT (id) DO UPDATE" in q:
+            org_id = str(params[0])
+            enabled = int(params[3])
+            if org_id in self.organizations:
+                self.organizations[org_id]["call_recordings_enabled"] = enabled
+            else:
+                self.add_org(org_id, record_calls=enabled)
+            return "INSERT 0 1"
+        if "INSERT INTO active_call_sessions" in q:
+            return "INSERT 0 1"
+        raise AssertionError(f"Unexpected execute: {q}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Fake Twilio REST client for the outbound participant-create path
+# ─────────────────────────────────────────────────────────────────────────────
+
+class FakeTwilioClient:
+    def __init__(self):
+        self.participant_calls = []
+
+    def conferences(self, name):
+        return FakeConferences(self, name)
+
+
+class FakeConferences:
+    def __init__(self, client, name):
+        self._client = client
+        self._name = name
+
+    @property
+    def participants(self):
+        return FakeParticipants(self._client, self._name)
+
+
+class FakeParticipants:
+    def __init__(self, client, conference):
+        self._client = client
+        self._conference = conference
+
+    def create(self, **kwargs):
+        self._client.participant_calls.append({"conference": self._conference, **kwargs})
+        return object()
+
+
+class FakeTwilioService:
+    def __init__(self):
+        self.caller_ids = ["+15005550001"]
+        self._index = 0
+        self.client = FakeTwilioClient()
+
+    def is_configured(self):
+        return True
+
+    def get_active_caller_ids(self):
+        return list(self.caller_ids)
+
+    def get_next_caller_id(self):
+        num = self.caller_ids[self._index % len(self.caller_ids)]
+        self._index += 1
+        return num
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Admin settings HTTP surface
+# ─────────────────────────────────────────────────────────────────────────────
+
+def make_client(db: MockDB) -> TestClient:
+    app = FastAPI()
+    app.include_router(auth_router)
+    app.include_router(admin_router)
+    app.state.db = db
+    return TestClient(app)
+
+
+def _login_headers(client: TestClient, username: str) -> dict:
+    r = client.post("/api/auth/login", json={"username": username, "password": "Password123!"})
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
+def _settings_http_scenario():
+    reset_rate_limits()
+    db = MockDB()
+    client = make_client(db)
+    db.add_org("org-1", "Org One", approved=1, record_calls=1)
+    db.add_operator("adm-1", "adm1", role="admin", org_id="org-1")
+    db.add_operator("emp-1", "emp1", role="employee", org_id="org-1")
+
+    admin_h = _login_headers(client, "adm1")
+    emp_h = _login_headers(client, "emp1")
+
+    # Admin reads the org's default (enabled).
+    r = client.get("/api/admin/settings", headers=admin_h)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"call_recordings_enabled": True}
+
+    # Admin flips recording off, then back on.
+    r = client.patch("/api/admin/settings", json={"call_recordings_enabled": False}, headers=admin_h)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"call_recordings_enabled": False}
+    assert db.organizations["org-1"]["call_recordings_enabled"] == 0
+
+    r = client.get("/api/admin/settings", headers=admin_h)
+    assert r.json() == {"call_recordings_enabled": False}
+
+    r = client.patch("/api/admin/settings", json={"call_recordings_enabled": True}, headers=admin_h)
+    assert r.status_code == 200, r.text
+    assert db.organizations["org-1"]["call_recordings_enabled"] == 1
+
+    # Non-admin -> 403 RFC 7807.
+    r = client.get("/api/admin/settings", headers=emp_h)
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"]["type"].endswith("/forbidden")
+
+    r = client.patch("/api/admin/settings", json={"call_recordings_enabled": False}, headers=emp_h)
+    assert r.status_code == 403, r.text
+
+    # Org-less (platform) admin reads/writes the default org's row.
+    db.add_operator("plat-adm", "platadm", role="admin", org_id=None)
+    plat_h = _login_headers(client, "platadm")
+    r = client.get("/api/admin/settings", headers=plat_h)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"call_recordings_enabled": True}
+
+    r = client.patch("/api/admin/settings", json={"call_recordings_enabled": False}, headers=plat_h)
+    assert r.status_code == 200, r.text
+    assert db.organizations[DEFAULT_ORG_ID]["call_recordings_enabled"] == 0
+    return True
+
+
+def test_settings_http_surface():
+    _settings_http_scenario()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CallService recording gating (service level)
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def _run_service_scenario():
+    # Missing org row -> enabled (pre-toggle default).
+    db = MockDB()
+    svc = CallService(db, twilio=FakeTwilioService())
+    assert await svc._recordings_enabled(None) is True
+    assert await svc._recordings_enabled("missing-org") is True
+
+    # Org-scoped: disabled flag honored for that org only.
+    db.add_org("org-1", record_calls=0)
+    db.add_org("org-2", record_calls=1)
+    assert await svc._recordings_enabled("org-1") is False
+    assert await svc._recordings_enabled("org-2") is True
+
+    # ── Outbound: participant create gated on the operator's org ────────────
+    db.add_operator("op-1", "op1", role="admin", org_id="org-1")  # org-1 disabled
+    db.add_operator("op-2", "op2", role="admin", org_id="org-2")  # org-2 enabled
+    db.add_org(DEFAULT_ORG_ID, record_calls=1)
+
+    # Recording disabled (org-1): no record kwargs, everything else intact.
+    svc = CallService(db, twilio=FakeTwilioService())
+    twiml = await svc.prepare_outbound_call(
+        lead_id=None, agent_id=None, to_number="+15005550111",
+        operator_id="op-1", call_sid=None,
+    )
+    assert "<Response>" in twiml  # the call still bridges
+    assert svc.twilio.client.participant_calls, "participant must be dialed"
+    dial = svc.twilio.client.participant_calls[0]
+    assert "record" not in dial
+    assert "recording_status_callback" not in dial
+    assert dial["to"] == "+15005550111"
+    assert dial["machine_detection"] == "DetectMessageEnd"
+    assert dial["amd_status_callback"]  # AMD unchanged
+
+    # Recording enabled (org-2): record + callback present.
+    svc = CallService(db, twilio=FakeTwilioService())
+    await svc.prepare_outbound_call(
+        lead_id=None, agent_id=None, to_number="+15005550111",
+        operator_id="op-2", call_sid=None,
+    )
+    dial = svc.twilio.client.participant_calls[0]
+    assert dial["record"] is True
+    assert dial["recording_status_callback"].endswith("/api/twilio/webhooks/recording")
+
+    # Untracked/legacy caller (no operator_id): default org decides -> enabled.
+    svc = CallService(db, twilio=FakeTwilioService())
+    await svc.prepare_outbound_call(
+        lead_id=None, agent_id=None, to_number="+15005550111",
+        operator_id=None, call_sid=None,
+    )
+    dial = svc.twilio.client.participant_calls[0]
+    assert dial["record"] is True
+
+    # ── Inbound: <Dial> record attribute gated on the caller's org ──────────
+    # Unknown caller (no org) while the default org has recording off.
+    db.organizations[DEFAULT_ORG_ID]["call_recordings_enabled"] = 0
+    svc = CallService(db, twilio=FakeTwilioService())
+    twiml = await svc.handle_inbound_voice(from_number=None, to_number=None, call_sid=None)
+    assert "record=" not in twiml
+    assert 'action="/api/twilio/webhooks/voice/fallback"' in twiml  # fallback intact
+
+    db.organizations[DEFAULT_ORG_ID]["call_recordings_enabled"] = 1
+    svc = CallService(db, twilio=FakeTwilioService())
+    twiml = await svc.handle_inbound_voice(from_number=None, to_number=None, call_sid=None)
+    assert 'record="record-from-answer"' in twiml
+    assert "recordingStatusCallback=" in twiml
+
+    # ── Voicemail: <Record> verb gated the same way ─────────────────────────
+    db.organizations[DEFAULT_ORG_ID]["call_recordings_enabled"] = 0
+    svc = CallService(db, twilio=FakeTwilioService())
+    twiml = await svc.handle_voice_fallback(
+        from_number=None, to_number=None, call_sid=None, dial_status="no-answer"
+    )
+    assert "<Record" not in twiml
+    assert "<Say>" in twiml  # the greeting itself is still played
+
+    db.organizations[DEFAULT_ORG_ID]["call_recordings_enabled"] = 1
+    svc = CallService(db, twilio=FakeTwilioService())
+    twiml = await svc.handle_voice_fallback(
+        from_number=None, to_number=None, call_sid=None, dial_status="no-answer"
+    )
+    assert "<Record" in twiml
+    return True
+
+
+def test_call_recording_gating():
+    asyncio.run(_run_service_scenario())
+
+
+if __name__ == "__main__":
+    _settings_http_scenario()
+    asyncio.run(_run_service_scenario())
+    print("ALL CALL-RECORDING SCENARIOS PASSED")
