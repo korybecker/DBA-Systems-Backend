@@ -27,7 +27,7 @@ load_dotenv()
 # In production, this should be loaded from environment variables
 SECRET_KEY = os.getenv("SECRET_KEY")
 ALGORITHM = os.getenv("ALGORITHM")
-ACCESS_TOKEN_EXPIRE_HOURS = int(os.getenv("ACCESS_TOKEN_EXPIRE_HOURS"))
+ACCESS_TOKEN_EXPIRE_HOURS = int(os.getenv("ACCESS_TOKEN_EXPIRE_HOURS", "24"))
 
 # P3-3: constant-time login for unknown usernames. When the account does not
 # exist we still run a bcrypt comparison against this dummy hash, so response
