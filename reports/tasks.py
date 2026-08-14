@@ -91,10 +91,13 @@ async def _build_daily_briefing(
         FROM events e
         LEFT JOIN leads l ON e.lead_id = l.id
         LEFT JOIN agents a ON e.agent_id = a.id
-        LEFT JOIN operators op ON e.operator_id = op.id
         WHERE e.event_time LIKE $1
           AND e.deleted_at IS NULL
-          AND (op.organization_id = $2 OR $2 IS NULL)
+          -- Scoped directly on events.organization_id (the canonical column —
+          -- events/service.py filters it the same way). The legacy
+          -- e.operator_id is the operator username, not operators.id, so an
+          -- operator join could never match and silently emptied the briefing.
+          AND (e.organization_id = $2 OR $2 IS NULL)
         ORDER BY e.event_time ASC
         """,
         *params,
