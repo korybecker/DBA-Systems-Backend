@@ -1,0 +1,481 @@
+# backend/test_offer_preview.py
+
+"""
+Tests for the offer preview path (POST /api/documenso/preview-offer):
+
+  1. Official-mode preview streams an inline application/pdf and performs
+     ZERO side effects: no documents rows, no document_events, no lead
+     mutations (owner_email, kanban stage, draft_sent_at, offer_sent_at),
+     no lead creation on the agents-dialer fallback, no Resend email, and
+     no Documenso dispatch.
+  2. Draft-mode preview renders the token-free variant (is_draft=True,
+     agent signature forced off) and streams a Draft_Preview_* filename.
+  3. The render variant flags are byte-faithful to the send paths: official
+     honors require_agent_signature, novation forces it off, draft forces it
+     off regardless of UI state.
+  4. The synchronous WeasyPrint PDF pass runs in a worker thread via
+     asyncio.to_thread (never blocks the async event loop).
+  5. HTTP contract: 401 unauthenticated, 404 unknown/cross-org lead (RFC
+     7807 shape), 422 for incomplete creative terms.
+
+The MockDB.execute() raises on ANY write — if the preview path ever writes,
+the suite fails loudly instead of silently passing.
+
+Sync wrappers over asyncio.run so the suite runs under plain pytest (no
+pytest-asyncio dependency), matching the backend test convention.
+
+Run: pytest backend/test_offer_preview.py
+"""
+import asyncio
+import copy
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+import types
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+# documenso.service imports loi.generator which imports weasyprint, and
+# WeasyPrint's native libs (libpango) are absent on Windows dev boxes. The
+# preview render pass is stubbed here; service-level tests inject a
+# FakeGenerator spy anyway.
+if "weasyprint" not in sys.modules:
+    _weasyprint_stub = types.ModuleType("weasyprint")
+
+    class _StubHTML:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def write_pdf(self):
+            return PDF_BYTES
+
+    _weasyprint_stub.HTML = _StubHTML
+    sys.modules["weasyprint"] = _weasyprint_stub
+
+from auth.service import AuthService
+import documenso.router as documenso_router_module
+from documenso.router import router as documenso_router
+from documenso.schemas import PreviewOfferRequest
+from documenso.service import OfferService
+
+PDF_BYTES = b"%PDF-1.4 preview contract bytes"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# In-memory asyncpg stand-in (pool API: fetch/fetchrow/fetchval/execute)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _now() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
+
+
+class MockDB:
+    """Read-only stand-in: any execute() is a preview-path violation."""
+
+    def __init__(self):
+        self.operators = {}
+        self.leads = {}
+        self.agents = {}
+        self.documents = {}
+        self.document_events = []
+        self.lead_stage_history = []
+
+    def add_operator(self, op_id, username, role="admin", org_id="org-1"):
+        self.operators[op_id] = {
+            "id": op_id, "username": username, "role": role,
+            "organization_id": org_id, "is_active": 1,
+            "first_name": "Test", "last_name": "User", "email": f"{username}@example.com",
+            "prospect_dialer_access": 1, "agent_dialer_access": 1, "deleted_at": None,
+        }
+
+    def add_lead(self, lead_id, *, org_id="org-1", owner_name="John Smith",
+                 owner_email="seller@example.com", address="123 Main St, Nashville, TN 37201",
+                 agent_id=None, kanban_stage="Ingested", draft_sent_at=None,
+                 offer_sent_at=None, documenso_document_id=None):
+        self.leads[lead_id] = {
+            "id": lead_id, "organization_id": org_id, "owner_name": owner_name,
+            "owner_email": owner_email, "address": address, "agent_id": agent_id,
+            "kanban_stage": kanban_stage, "draft_sent_at": draft_sent_at,
+            "offer_sent_at": offer_sent_at, "documenso_document_id": documenso_document_id,
+            "offer_submitted_at": None, "created_at": _now(), "updated_at": _now(),
+            "deleted_at": None,
+        }
+
+    def add_agent(self, agent_id, *, org_id="org-1", full_name="Jane Agent",
+                  email="agent@brokerage.com", phone="(555) 010-0100",
+                  office_address="456 Commercial Ave, Nashville, TN 37203"):
+        self.agents[agent_id] = {
+            "id": agent_id, "organization_id": org_id, "full_name": full_name,
+            "email": email, "phone": phone, "office_address": office_address,
+            "deleted_at": None,
+        }
+
+    def snapshot(self) -> dict:
+        """Deep copy of every mutable store for zero-mutation assertions."""
+        return {
+            "leads": copy.deepcopy(self.leads),
+            "agents": copy.deepcopy(self.agents),
+            "documents": copy.deepcopy(self.documents),
+            "document_events": copy.deepcopy(self.document_events),
+            "lead_stage_history": copy.deepcopy(self.lead_stage_history),
+        }
+
+    # ── query emulation (reads only — execute() must never fire) ────────────
+
+    async def fetchrow(self, query, *params):
+        q = " ".join(query.split())
+        # core.deps.get_current_user operator load
+        if "FROM operators WHERE LOWER(username)" in q:
+            for op in self.operators.values():
+                if op["deleted_at"] is None and (op["username"] or "").lower() == (params[0] or "").lower():
+                    return dict(op)
+            return None
+        # lead by id (org-scoped in the preview resolver)
+        if "SELECT * FROM leads WHERE id = $1" in q:
+            lead = self.leads.get(params[0])
+            if not lead or lead.get("deleted_at") is not None:
+                return None
+            if "AND organization_id" in q and lead.get("organization_id") != params[1]:
+                return None
+            return dict(lead)
+        # agent by id (org-scoped in the preview resolver)
+        if "SELECT * FROM agents WHERE id = $1" in q:
+            agent = self.agents.get(params[0])
+            if not agent or agent.get("deleted_at") is not None:
+                return None
+            if "AND organization_id" in q and agent.get("organization_id") != params[1]:
+                return None
+            return dict(agent)
+        # existing-lead match by owner email/name (agents fallback)
+        if "SELECT * FROM leads WHERE (owner_email = $1 OR owner_name = $2)" in q:
+            email, name = params[0], params[1]
+            org = params[2] if len(params) > 2 else None
+            for lead in self.leads.values():
+                if lead.get("deleted_at") is not None:
+                    continue
+                if org is not None and lead.get("organization_id") != org:
+                    continue
+                if (email and lead.get("owner_email") == email) or (name and lead.get("owner_name") == name):
+                    return dict(lead)
+            return None
+        raise AssertionError(f"Unexpected fetchrow: {q}")
+
+    async def fetch(self, query, *params):
+        raise AssertionError(f"Unexpected fetch: {' '.join(query.split())}")
+
+    async def fetchval(self, query, *params):
+        raise AssertionError(f"Unexpected fetchval: {' '.join(query.split())}")
+
+    async def execute(self, query, *params):
+        raise AssertionError(
+            "PREVIEW performed a WRITE — the preview path must be read-only: "
+            + " ".join(query.split())
+        )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Fakes
+# ─────────────────────────────────────────────────────────────────────────────
+
+class FakeGenerator:
+    """Records the render call; returns stub HTML + PDF bytes."""
+
+    def __init__(self):
+        self.calls = []
+
+    def generate_cash_loi(self, **kwargs) -> str:
+        self.calls.append(kwargs)
+        return "<html><body>preview render</body></html>"
+
+    def generate_pdf_bytes(self, html_content: str) -> bytes:
+        return PDF_BYTES
+
+
+class RaisingDocumensoService:
+    """Any call to the signature provider is a preview violation."""
+
+    async def send_contract_for_signature(self, **kwargs):
+        raise AssertionError("preview must never dispatch a Documenso envelope")
+
+    async def download_completed_pdf(self, document_id: str) -> bytes:
+        raise AssertionError("preview must never download a Documenso PDF")
+
+
+def _auth_header(username: str) -> dict:
+    return {"Authorization": f"Bearer {AuthService.create_access_token(subject=username)}"}
+
+
+def _make_env():
+    """Mount the documenso router on an app with a seeded MockDB."""
+    db = MockDB()
+    db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+    db.add_operator("op-2", "bob", role="admin", org_id="org-2")
+    db.add_lead("lead-1", org_id="org-1")
+    db.add_agent("agent-1", org_id="org-1")
+    app = FastAPI()
+    app.include_router(documenso_router)
+    app.state.db = db
+    return app, db
+
+
+def _preview_body(**overrides) -> dict:
+    body = {
+        "prospect_or_lead_id": "lead-1",
+        "dialer_source": "prospects",
+        "purchase_price": 150000.0,
+        "earnest_money": 1000.0,
+        "closing_days": 30,
+        "seller_name": "John Smith",
+        "seller_email": "seller@example.com",
+        "preview_mode": "official",
+    }
+    body.update(overrides)
+    return body
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# HTTP contract tests (real router + real generator render, stubbed WeasyPrint)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_preview_requires_auth():
+    app, _ = _make_env()
+    res = TestClient(app).post("/api/documenso/preview-offer", json=_preview_body())
+    assert res.status_code == 401
+
+
+def test_preview_official_serves_pdf_and_writes_nothing():
+    app, db = _make_env()
+    before = db.snapshot()
+    res = TestClient(app).post(
+        "/api/documenso/preview-offer",
+        json=_preview_body(),
+        headers=_auth_header("alice"),
+    )
+    assert res.status_code == 200
+    assert res.headers["content-type"].startswith("application/pdf")
+    assert res.headers["content-disposition"].startswith("inline")
+    assert "Preview_Purchase_Agreement_" in res.headers["content-disposition"]
+    # PDF magic bytes — exact byte equality is not asserted because the suite
+    # shares a module-wide weasyprint stub whose payload another test file may
+    # have installed first (service-level tests cover render-mode fidelity).
+    assert res.content and res.content.startswith(b"%PDF")
+    # zero side effects: every store is bit-identical
+    assert db.snapshot() == before
+    assert db.documents == {}
+    assert db.document_events == []
+
+
+def test_preview_draft_variant_uses_draft_filename_and_writes_nothing():
+    app, db = _make_env()
+    before = db.snapshot()
+    res = TestClient(app).post(
+        "/api/documenso/preview-offer",
+        json=_preview_body(preview_mode="draft"),
+        headers=_auth_header("alice"),
+    )
+    assert res.status_code == 200
+    assert "Draft_Preview_Purchase_Agreement_" in res.headers["content-disposition"]
+    assert res.content and res.content.startswith(b"%PDF")
+    assert db.snapshot() == before
+    assert db.leads["lead-1"]["draft_sent_at"] is None
+
+
+def test_preview_never_upserts_seller_email():
+    app, db = _make_env()
+    db.leads["lead-1"]["owner_email"] = None
+    res = TestClient(app).post(
+        "/api/documenso/preview-offer",
+        json=_preview_body(seller_email="fresh-email@example.com"),
+        headers=_auth_header("alice"),
+    )
+    assert res.status_code == 200
+    # the lead row is untouched — the send path would have upserted it
+    assert db.leads["lead-1"]["owner_email"] is None
+
+
+def test_preview_404_for_unknown_lead():
+    app, _ = _make_env()
+    res = TestClient(app).post(
+        "/api/documenso/preview-offer",
+        json=_preview_body(prospect_or_lead_id="lead-zzz"),
+        headers=_auth_header("alice"),
+    )
+    assert res.status_code == 404
+    body = res.json()["detail"]
+    assert body["type"].endswith("/errors/not-found")
+
+
+def test_preview_404_for_cross_org_lead():
+    app, _ = _make_env()
+    # bob (org-2) previews lead-1 (org-1) — identical RFC 7807 404
+    res = TestClient(app).post(
+        "/api/documenso/preview-offer",
+        json=_preview_body(),
+        headers=_auth_header("bob"),
+    )
+    assert res.status_code == 404
+    body = res.json()["detail"]
+    assert body["type"].endswith("/errors/not-found")
+
+
+def test_preview_422_for_incomplete_creative_terms():
+    app, _ = _make_env()
+    res = TestClient(app).post(
+        "/api/documenso/preview-offer",
+        json=_preview_body(creative_deal=True, dialer_source="agents", prospect_or_lead_id="agent-1"),
+        headers=_auth_header("alice"),
+    )
+    assert res.status_code == 422
+    data = res.json()
+    detail = data.get("detail") if isinstance(data.get("detail"), list) else []
+    errors = data.get("errors") or detail
+    assert any("down_payment" in str(e) for e in errors)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Render-mode fidelity tests (service-level with the generator spy)
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def _render_call_for(body: dict, *, lead_id: str = "lead-1", agents_fallback: bool = False):
+    """Run preview_offer with a spy generator and return its captured kwargs."""
+    db = MockDB()
+    db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+    db.add_lead(lead_id, org_id="org-1")
+    if agents_fallback:
+        db.add_agent("agent-1", org_id="org-1")
+    generator = FakeGenerator()
+    documenso = RaisingDocumensoService()
+    service = OfferService(db, documenso_svc=documenso, generator=generator)
+    req = PreviewOfferRequest(**body)
+    result = await service.preview_offer(req, organization_id="org-1")
+    return generator.calls[0], result, db
+
+
+def test_preview_official_honors_agent_signature_flag():
+    async def _run():
+        body = _preview_body(require_agent_signature=True)
+        kwargs, result, db = await _render_call_for(body)
+        before = db.snapshot()
+        assert kwargs["is_draft"] is False
+        assert kwargs["require_agent_signature"] is True
+        assert result["filename"].startswith("Preview_")
+        # no writes possible — MockDB.execute raises; double-check with a snapshot
+        assert db.snapshot() == before
+    asyncio.run(_run())
+
+
+def test_preview_novation_forces_agent_signature_off():
+    async def _run():
+        body = _preview_body(
+            require_agent_signature=True,
+            novation_deal=True,
+            seller_net=155000.0,
+            dialer_source="agents",
+        )
+        kwargs, _, _ = await _render_call_for(body)
+        # mirror of send_offer: novation structurally cannot carry r3
+        assert kwargs["require_agent_signature"] is False
+        assert kwargs["novation_deal"] is True
+    asyncio.run(_run())
+
+
+def test_preview_draft_forces_agent_signature_off():
+    async def _run():
+        body = _preview_body(preview_mode="draft", require_agent_signature=True)
+        kwargs, result, _ = await _render_call_for(body)
+        # mirror of send_draft_offer: the draft never carries an r3
+        assert kwargs["is_draft"] is True
+        assert kwargs["require_agent_signature"] is False
+        assert result["filename"].startswith("Draft_Preview_")
+    asyncio.run(_run())
+
+
+def test_preview_agents_fallback_renders_from_agent_without_creating_lead():
+    async def _run():
+        db = MockDB()
+        db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+        db.add_agent("agent-1", org_id="org-1")
+        generator = FakeGenerator()
+        service = OfferService(db, documenso_svc=RaisingDocumensoService(), generator=generator)
+        req = PreviewOfferRequest(
+            prospect_or_lead_id="agent-1",
+            dialer_source="agents",
+            purchase_price=150000.0,
+            preview_mode="official",
+        )
+        await service.preview_offer(req, organization_id="org-1")
+        # the send path would have created an 'Ingested' lead — preview must not
+        assert db.leads == {}
+        assert generator.calls[0]["contract_type"] == "agent"
+    asyncio.run(_run())
+
+
+def test_preview_never_calls_documenso():
+    async def _run():
+        body = _preview_body()
+        await _render_call_for(body)
+        # RaisingDocumensoService raises on any call — reaching here proves
+        # the preview path never touched the signature provider.
+    asyncio.run(_run())
+
+
+def test_preview_weasyprint_runs_in_worker_thread():
+    """The synchronous WeasyPrint pass must be offloaded via asyncio.to_thread."""
+    calls = []
+    original_to_thread = asyncio.to_thread
+
+    async def _run():
+        async def wrapped(func, *args, **kwargs):
+            calls.append(func.__name__)
+            return await original_to_thread(func, *args, **kwargs)
+
+        asyncio.to_thread = wrapped
+        try:
+            body = _preview_body()
+            db = MockDB()
+            db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+            db.add_lead("lead-1", org_id="org-1")
+            service = OfferService(db, generator=FakeGenerator())
+            req = PreviewOfferRequest(**body)
+            result = await service.preview_offer(req, organization_id="org-1")
+            assert result["pdf_bytes"] == PDF_BYTES
+        finally:
+            asyncio.to_thread = original_to_thread
+
+    asyncio.run(_run())
+    assert calls == ["generate_pdf_bytes"]
+
+
+def test_preview_zero_db_mutations_deep_snapshot():
+    async def _run():
+        db = MockDB()
+        db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+        db.add_lead("lead-1", org_id="org-1")
+        db.add_agent("agent-1", org_id="org-1")
+        service = OfferService(db, documenso_svc=RaisingDocumensoService(), generator=FakeGenerator())
+        req = PreviewOfferRequest(
+            prospect_or_lead_id="lead-1",
+            dialer_source="prospects",
+            purchase_price=150000.0,
+            seller_email="fresh-email@example.com",
+            preview_mode="official",
+        )
+        before = db.snapshot()
+        await service.preview_offer(req, organization_id="org-1")
+        assert db.snapshot() == before
+    asyncio.run(_run())

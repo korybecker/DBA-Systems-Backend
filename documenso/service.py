@@ -1,5 +1,6 @@
 # backend/documenso/service.py
 
+import asyncio
 import os
 import json as _json
 import logging
@@ -18,7 +19,7 @@ from core.storage import R2Storage, get_storage
 from documents.schemas import TEMPLATE_KEY_TO_DEAL_TYPE
 from loi.generator import LOIGenerator
 from resend.service import ResendService
-from .schemas import DraftOfferRequest, SendOfferRequest
+from .schemas import DraftOfferRequest, PreviewOfferRequest, SendOfferRequest
 
 logger = logging.getLogger("documenso")
 
@@ -318,9 +319,10 @@ class OfferService:
         db: asyncpg.Connection,
         documenso_svc: Optional[DocumensoService] = None,
         storage: Optional[R2Storage] = None,
+        generator: Optional[LOIGenerator] = None,
     ):
         self.db = db
-        self.generator = LOIGenerator()
+        self.generator = generator or LOIGenerator()
         self.resend_svc = ResendService()
         self.documenso_svc = documenso_svc or DocumensoService()
         # Gatekeeper storage half: R2 client owned here, injected for tests.
@@ -430,6 +432,208 @@ class OfferService:
 
         return lead_id, lead_data, contract_type
 
+    async def resolve_preview_context(
+        self,
+        prospect_or_lead_id: str,
+        dialer_source: Optional[str],
+        seller_email: Optional[str],
+        organization_id: Optional[str] = None,
+    ) -> Tuple[str, dict, str]:
+        """
+        Read-only sibling of resolve_lead_and_parties for the preview path.
+
+        Identical lookups and identical lead_data context construction — so the
+        preview renders byte-faithfully to what send_draft_offer / send_offer
+        would dispatch — but with every mutation stripped:
+
+          - `seller_email` is NEVER upserted onto the lead
+          - an agent id with no matching lead does NOT create an 'Ingested'
+            lead; the preview renders from the agent record alone
+
+        Returns the same (lead_id, lead_data, contract_type) contract; on the
+        agents-dialer fallback the lead_id may reference a lead that does not
+        exist yet — preview only needs it as the render context id.
+        """
+        db = self.db
+        entity_id = prospect_or_lead_id
+        contract_type = "agent" if dialer_source == "agents" else "dts"
+        lead_id = entity_id
+        agent = None
+
+        # P1-5 tenant-scope fragments (parameterized; empty when unscoped)
+        lead_scope = " AND organization_id = $2" if organization_id else ""
+        lead_params = [entity_id, organization_id] if organization_id else [entity_id]
+
+        # 1. AGENTS DIALER FLOW (read-only: no email upsert, no lead creation)
+        if dialer_source == "agents":
+            lead = await db.fetchrow(f"SELECT * FROM leads WHERE id = $1{lead_scope}", *lead_params)
+            if lead:
+                lead_id = str(lead['id'])
+                lead_data = dict(lead)
+                agent = await db.fetchrow("SELECT * FROM agents WHERE id = $1", lead['agent_id'])
+                # In-memory mirror of the send path's post-upsert context —
+                # nothing is persisted (P3: manual input still wins at render).
+                if seller_email and not lead_data.get('owner_email'):
+                    lead_data['owner_email'] = seller_email
+            else:
+                # Fallback if entity_id was an agent ID directly — render from
+                # the agent record alone; no 'Ingested' lead is created.
+                agent_scope = " AND organization_id = $2" if organization_id else ""
+                agent_params = [entity_id, organization_id] if organization_id else [entity_id]
+                agent = await db.fetchrow(f"SELECT * FROM agents WHERE id = $1{agent_scope}", *agent_params)
+                if not agent:
+                    raise OfferError(status_code=404, detail="Agent or lead record not found")
+
+                if organization_id:
+                    existing_lead = await db.fetchrow(
+                        "SELECT * FROM leads WHERE (owner_email = $1 OR owner_name = $2) AND organization_id = $3",
+                        seller_email, agent['full_name'], organization_id
+                    )
+                else:
+                    existing_lead = await db.fetchrow(
+                        "SELECT * FROM leads WHERE owner_email = $1 OR owner_name = $2",
+                        seller_email, agent['full_name']
+                    )
+                if existing_lead:
+                    lead_id = str(existing_lead['id'])
+                    lead_data = dict(existing_lead)
+                else:
+                    # Mirror the would-be lead's render context without INSERT:
+                    # address falls back to the office address and the seller
+                    # name to the agent's full name, exactly as the send path
+                    # would have seeded the new lead.
+                    lead_data = dict(agent)
+                    lead_data['address'] = agent.get('office_address') or 'On-Market Listing'
+                    lead_data['owner_name'] = agent['full_name']
+
+        # 2. PROSPECTS DIALER FLOW (DTS) — read-only
+        else:
+            lead = await db.fetchrow(f"SELECT * FROM leads WHERE id = $1{lead_scope}", *lead_params)
+            if not lead:
+                raise OfferError(status_code=404, detail="Lead record not found")
+            lead_data = dict(lead)
+            # In-memory mirror of the send path's post-upsert context.
+            if seller_email and not lead_data.get('owner_email'):
+                lead_data['owner_email'] = seller_email
+
+        # Agent-record fallbacks for the template context (manual input outranks
+        # these at the generator layer, P3).
+        if agent:
+            lead_data.setdefault('agent_name', agent.get('full_name'))
+            lead_data.setdefault('agent_email', agent.get('email'))
+
+        return lead_id, lead_data, contract_type
+
+    async def _render_offer_pdf(
+        self,
+        *,
+        lead_id: str,
+        lead_data: dict,
+        contract_type: str,
+        req: Any,
+        is_draft: bool,
+        effective_agent_signature: bool,
+    ) -> bytes:
+        """
+        Shared render block for all three offer paths (draft send, official
+        send, preview). One Jinja invocation + one WeasyPrint pass means the
+        preview is byte-faithful to what dispatch would produce.
+
+        WeasyPrint is synchronous CPU work (hundreds of ms on long contracts);
+        it runs in a worker thread via asyncio.to_thread so the async event
+        loop is never blocked (AGENTS.md: never write synchronous blocking
+        code). `req` is any of DraftOfferRequest / SendOfferRequest /
+        PreviewOfferRequest — all three expose the same terms fields.
+
+        The draft-leak invariant (P4) lives here too: a draft render must be
+        structurally incapable of emitting Documenso placeholder tokens, on
+        both the send path and the preview.
+        """
+        html_content = self.generator.generate_cash_loi(
+            lead_id=lead_id,
+            address=lead_data.get('address', 'Property Address'),
+            purchase_price=req.purchase_price,
+            earnest_money_deposit=req.earnest_money,
+            closing_date=f"{req.closing_days} Days from Execution",
+            due_diligence_days=14 if contract_type == "agent" else 30,
+            lead_data=lead_data,
+            contract_type=contract_type,
+            seller_name=req.seller_name,
+            agent_name=req.agent_name,
+            require_agent_signature=effective_agent_signature,
+            is_draft=is_draft,
+            creative_deal=req.creative_deal,
+            down_payment=req.down_payment,
+            amortization_period=req.amortization_period,
+            interest_rate=req.interest_rate,
+            balloon=req.balloon,
+            novation_deal=req.novation_deal,
+            seller_net=req.seller_net,
+            flip_days=req.flip_days,
+        )
+
+        # Defensive assertion: a draft render must contain zero placeholder
+        # tokens before WeasyPrint ever sees it (P4).
+        if is_draft:
+            leaked = TOKEN_GRAMMAR_RE.search(html_content)
+            if leaked:
+                raise OfferError(
+                    status_code=500,
+                    detail=f"Draft render leaked signature placeholder token: {leaked.group(0)}"
+                )
+
+        # Convert HTML directly to PDF bytes in RAM (no disk storage), in a
+        # worker thread so the async event loop stays responsive.
+        return await asyncio.to_thread(self.generator.generate_pdf_bytes, html_content)
+
+    async def preview_offer(self, req: PreviewOfferRequest, organization_id: Optional[str] = None) -> dict:
+        """
+        Pure preview path: render the exact contract PDF the draft or official
+        dispatch would produce and return the bytes — with ZERO side effects.
+
+        - never calls Resend or Documenso
+        - never writes documents / document_events / lead_stage_history
+        - never mutates the lead (no owner_email upsert, no kanban stage, no
+          draft_sent_at / offer_sent_at / documenso_document_id stamps)
+        - never creates leads on the agents-dialer fallback
+        - never writes files (the WeasyPrint render stays fully in RAM and runs
+          in a worker thread via asyncio.to_thread)
+
+        preview_mode='draft' renders the token-free draft variant (is_draft=True,
+        agent signature forced off — mirror of send_draft_offer); preview_mode=
+        'official' renders the token-bearing envelope variant (effective agent
+        signature = require_agent_signature AND NOT novation — mirror of
+        send_offer).
+
+        Returns {"pdf_bytes": bytes, "filename": str}.
+        """
+        lead_id, lead_data, contract_type = await self.resolve_preview_context(
+            req.prospect_or_lead_id, req.dialer_source, req.seller_email,
+            organization_id=organization_id,
+        )
+
+        is_draft = req.preview_mode == "draft"
+        # Mirror of send_offer: the agent acknowledgement (r3) renders iff
+        # requested AND the contract structurally supports it.
+        effective_agent_signature = (not is_draft) and req.require_agent_signature and not req.novation_deal
+
+        pdf_bytes = await self._render_offer_pdf(
+            lead_id=lead_id,
+            lead_data=lead_data,
+            contract_type=contract_type,
+            req=req,
+            is_draft=is_draft,
+            effective_agent_signature=effective_agent_signature,
+        )
+
+        now = datetime.now(timezone.utc)
+        address = lead_data.get('address') or 'the subject property'
+        address_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", address).strip("_")[:60] or "Property"
+        prefix = "Draft_Preview" if is_draft else "Preview"
+        filename = f"{prefix}_Purchase_Agreement_{address_slug}_{now.strftime('%Y%m%d')}.pdf"
+
+        return {"pdf_bytes": pdf_bytes, "filename": filename}
+
     async def send_draft_offer(self, req: DraftOfferRequest, organization_id: Optional[str] = None) -> dict:
         """
         Review-and-Trigger draft path: compile the Jinja HTML, render a flat PDF
@@ -444,40 +648,15 @@ class OfferService:
 
         # Draft render: token-free by construction (P4). require_agent_signature is
         # forced False regardless of any UI state — the draft never carries an r3.
-        html_content = self.generator.generate_cash_loi(
+        # The shared helper owns the render + WeasyPrint pass (worker thread).
+        pdf_bytes = await self._render_offer_pdf(
             lead_id=lead_id,
-            address=lead_data.get('address', 'Property Address'),
-            purchase_price=req.purchase_price,
-            earnest_money_deposit=req.earnest_money,
-            closing_date=f"{req.closing_days} Days from Execution",
-            due_diligence_days=14 if contract_type == "agent" else 30,
             lead_data=lead_data,
             contract_type=contract_type,
-            seller_name=req.seller_name,
-            agent_name=req.agent_name,
-            require_agent_signature=False,
+            req=req,
             is_draft=True,
-            creative_deal=req.creative_deal,
-            down_payment=req.down_payment,
-            amortization_period=req.amortization_period,
-            interest_rate=req.interest_rate,
-            balloon=req.balloon,
-            novation_deal=req.novation_deal,
-            seller_net=req.seller_net,
-            flip_days=req.flip_days,
+            effective_agent_signature=False,
         )
-
-        # Defensive assertion: a draft render must contain zero placeholder tokens
-        # before WeasyPrint ever sees it.
-        leaked = TOKEN_GRAMMAR_RE.search(html_content)
-        if leaked:
-            raise OfferError(
-                status_code=500,
-                detail=f"Draft render leaked signature placeholder token: {leaked.group(0)}"
-            )
-
-        # Convert HTML directly to PDF bytes in RAM (no disk storage)
-        pdf_bytes = self.generator.generate_pdf_bytes(html_content)
 
         # Dispatch the raw PDF as a Resend email attachment to the agent only.
         now = datetime.now(timezone.utc)
@@ -593,31 +772,14 @@ class OfferService:
         # r3 tokens that the template cannot emit.
         effective_agent_signature = req.require_agent_signature and not req.novation_deal
 
-        html_content = self.generator.generate_cash_loi(
+        pdf_bytes = await self._render_offer_pdf(
             lead_id=lead_id,
-            address=lead_data.get('address', 'Property Address'),
-            purchase_price=req.purchase_price,
-            earnest_money_deposit=req.earnest_money,
-            closing_date=f"{req.closing_days} Days from Execution",
-            due_diligence_days=14 if contract_type == "agent" else 30,
             lead_data=lead_data,
             contract_type=contract_type,
-            seller_name=req.seller_name,
-            agent_name=req.agent_name,
-            require_agent_signature=effective_agent_signature,
+            req=req,
             is_draft=False,
-            creative_deal=req.creative_deal,
-            down_payment=req.down_payment,
-            amortization_period=req.amortization_period,
-            interest_rate=req.interest_rate,
-            balloon=req.balloon,
-            novation_deal=req.novation_deal,
-            seller_net=req.seller_net,
-            flip_days=req.flip_days,
+            effective_agent_signature=effective_agent_signature,
         )
-
-        # Convert HTML directly to PDF bytes in RAM
-        pdf_bytes = self.generator.generate_pdf_bytes(html_content)
 
         # Locate the placeholder tokens in the rendered PDF so Documenso fields
         # are placed exactly over them (the tokens are hidden in the document but

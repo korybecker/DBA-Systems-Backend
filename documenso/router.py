@@ -11,11 +11,12 @@ import hmac
 import logging
 import os
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 
 from core.deps import get_db, get_current_user
 from core.errors import problem as create_problem_detail
-from .schemas import DraftOfferRequest, SendOfferRequest
+from core.errors import problem as create_problem_detail
+from .schemas import DraftOfferRequest, PreviewOfferRequest, SendOfferRequest
 from .service import OfferService, OfferError
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,40 @@ def _verify_webhook_secret(request: Request) -> None:
         )
 
 
+
+def _raise_offer_error(e: OfferError, instance: str) -> None:
+    """
+    Map OfferError onto an RFC 7807 Problem Details HTTPException.
+
+    Slugs reuse the registered registry (not-found / validation / internal)
+    plus the domain 'provider-failed' for upstream email/signature-provider
+    failures, mirroring billing's domain-slug precedent. The frontend's
+    problem-detail extractors consume this shape.
+    """
+    slug = {
+        404: "not-found",
+        422: "validation",
+        500: "internal",
+        502: "provider-failed",
+    }.get(e.status_code, "internal")
+    title = {
+        404: "Resource Not Found",
+        422: "Input Validation Failed",
+        500: "Internal Server Error",
+        502: "Upstream Provider Failed",
+    }.get(e.status_code, "Request Failed")
+    raise HTTPException(
+        status_code=e.status_code,
+        detail=create_problem_detail(
+            status_code=e.status_code,
+            error_type=f"https://dba-system.example.com/errors/{slug}",
+            title=title,
+            detail=e.detail,
+            instance=instance,
+        ),
+    )
+
+
 @router.post("/draft-offer")
 async def draft_offer(
     req: DraftOfferRequest,
@@ -74,7 +109,7 @@ async def draft_offer(
             req, organization_id=current_user.get("organization_id")
         )
     except OfferError as e:
-        raise HTTPException(status_code=e.status_code, detail=e.detail)
+        _raise_offer_error(e, request.url.path)
 
 
 @router.post("/send-offer")
@@ -99,7 +134,37 @@ async def send_offer(
             operator_id=current_user.get("sub"),
         )
     except OfferError as e:
-        raise HTTPException(status_code=e.status_code, detail=e.detail)
+        _raise_offer_error(e, request.url.path)
+
+
+@router.post("/preview-offer")
+async def preview_offer(
+    req: PreviewOfferRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Pure preview path: render the contract PDF in RAM and stream it inline —
+    zero DB writes, zero emails, zero Documenso calls, zero disk writes.
+
+    `preview_mode=draft` renders the token-free draft variant the listing
+    agent would receive; `preview_mode=official` renders the token-bearing
+    e-signature contract the parties would sign. The browser's native PDF
+    viewer renders the response (CSP exemption added in main.py).
+    Protected: JWT required; resolution is org-scoped and read-only.
+    """
+    service = OfferService(get_db(request))
+    try:
+        result = await service.preview_offer(
+            req, organization_id=current_user.get("organization_id")
+        )
+    except OfferError as e:
+        _raise_offer_error(e, request.url.path)
+    return Response(
+        content=result["pdf_bytes"],
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{result["filename"]}"'},
+    )
 
 
 @router.post("/webhook")
