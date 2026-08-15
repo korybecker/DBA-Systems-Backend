@@ -152,13 +152,13 @@ async def add_security_headers(request: Request, call_next):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
 
-    # CSP for a JSON API. Skipped on the LOI download route and the signed-
-    # contract PDF route: inline PDF previews render in the browser's PDF
-    # viewer, which a restrictive CSP can break.
+    # CSP for a JSON API. Skipped on the LOI download route, the signed-
+    # contract PDF route, and the offer preview route: inline PDF previews
+    # render in the browser's PDF viewer, which a restrictive CSP can break.
     path = request.url.path
     if not path.startswith("/api/loi/") and not (
         path.startswith("/api/documents/") and path.endswith("/pdf")
-    ):
+    ) and path != "/api/documenso/preview-offer":
         response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
 
     if request.url.path == "/api/webhook/ingest":

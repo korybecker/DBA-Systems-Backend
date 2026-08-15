@@ -15,7 +15,7 @@ net-payout flip deal — Seller Net Proceeds, Flip Days.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -104,3 +104,34 @@ class SendOfferRequest(CreativeTermsMixin, NovationTermsMixin):
             if not self.agent_email or not self.agent_email.strip():
                 raise ValueError("agent_email is required when require_agent_signature is true")
         return self
+
+
+class PreviewOfferRequest(CreativeTermsMixin, NovationTermsMixin):
+    """
+    Preview path payload — pure in-RAM render with ZERO side effects.
+
+    Mirrors the party/terms surface of the draft and official send models so
+    the preview is byte-faithful to what dispatch would produce, but every
+    field is optional: nothing is emailed, nothing is dispatched, and the
+    lead/agent records are only read (never upserted, never created).
+
+    `preview_mode` selects which render variant to produce:
+      - "draft"    -> the token-free draft PDF the listing agent would receive
+                     (is_draft=True, agent signature forced off)
+      - "official" -> the token-bearing e-signature contract the parties
+                     would sign (require_agent_signature honored, forced off
+                     for novation deals)
+    """
+    prospect_or_lead_id: str
+    dialer_source: Optional[str] = "prospects"  # "prospects" vs "agents"
+    purchase_price: float
+    earnest_money: float = 1000.0
+    closing_days: int = 30
+    # Isolated party fields — optional in preview: blanks fall back to the
+    # lead/agent record at render time (P3 precedence in the generator).
+    seller_name: Optional[str] = None
+    seller_email: Optional[str] = None
+    agent_name: Optional[str] = None
+    agent_email: Optional[str] = None
+    require_agent_signature: bool = False
+    preview_mode: Literal["draft", "official"] = "official"
