@@ -28,6 +28,7 @@ Run: pytest backend/test_offer_preview.py
 """
 import asyncio
 import copy
+import json
 import os
 import sys
 
@@ -94,6 +95,11 @@ class MockDB:
         self.documents = {}
         self.document_events = []
         self.lead_stage_history = []
+        # template_key -> (org_id, defaults dict); org_id None = global row.
+        self.contract_templates = {}
+
+    def add_contract_template(self, template_key, defaults=None, org_id="org-1"):
+        self.contract_templates[template_key] = (org_id, defaults or {})
 
     def add_operator(self, op_id, username, role="admin", org_id="org-1"):
         self.operators[op_id] = {
@@ -172,6 +178,17 @@ class MockDB:
                     continue
                 if (email and lead.get("owner_email") == email) or (name and lead.get("owner_name") == name):
                     return dict(lead)
+            return None
+        # contract-template default lookup (org row preferred, then global)
+        if "SELECT defaults_json FROM contract_templates" in q:
+            template_key = params[0]
+            org_id = params[1] if len(params) > 1 else None
+            entry = self.contract_templates.get(template_key)
+            if entry is None:
+                return None
+            row_org, defaults = entry
+            if row_org == org_id:
+                return {"defaults_json": json.dumps(defaults)}
             return None
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
@@ -431,6 +448,47 @@ def test_preview_never_calls_documenso():
         await _render_call_for(body)
         # RaisingDocumensoService raises on any call — reaching here proves
         # the preview path never touched the signature provider.
+    asyncio.run(_run())
+
+
+def test_preview_uses_org_contract_default_emd_when_omitted():
+    async def _run():
+        db = MockDB()
+        db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+        db.add_lead("lead-1", org_id="org-1")
+        db.add_contract_template("agent_purchase_agreement", {"earnest_money": 2500}, org_id="org-1")
+        generator = FakeGenerator()
+        service = OfferService(db, documenso_svc=RaisingDocumensoService(), generator=generator)
+        req = PreviewOfferRequest(
+            prospect_or_lead_id="lead-1",
+            dialer_source="agents",
+            purchase_price=150000.0,
+            preview_mode="official",
+        )
+        await service.preview_offer(req, organization_id="org-1")
+        # the org default ($2500) must reach the renderer, not the 1000.0 floor
+        assert generator.calls[0]["earnest_money_deposit"] == 2500.0
+    asyncio.run(_run())
+
+
+def test_preview_explicit_emd_overrides_org_default():
+    async def _run():
+        db = MockDB()
+        db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+        db.add_lead("lead-1", org_id="org-1")
+        db.add_contract_template("agent_purchase_agreement", {"earnest_money": 2500}, org_id="org-1")
+        generator = FakeGenerator()
+        service = OfferService(db, documenso_svc=RaisingDocumensoService(), generator=generator)
+        req = PreviewOfferRequest(
+            prospect_or_lead_id="lead-1",
+            dialer_source="agents",
+            purchase_price=150000.0,
+            earnest_money=1750.0,
+            preview_mode="official",
+        )
+        await service.preview_offer(req, organization_id="org-1")
+        # an explicit request value always wins over the org default
+        assert generator.calls[0]["earnest_money_deposit"] == 1750.0
     asyncio.run(_run())
 
 

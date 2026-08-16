@@ -524,6 +524,63 @@ class OfferService:
 
         return lead_id, lead_data, contract_type
 
+    @staticmethod
+    def _resolve_template_key(req: Any, contract_type: str) -> str:
+        """
+        Map a request + contract type to the contract_templates.template_key
+        for the contract actually being rendered. Mirrors the template
+        selection in LOIGenerator.generate_cash_loi exactly: creative and
+        novation deals only apply to agent-dialer offers.
+        """
+        creative = bool(getattr(req, "creative_deal", False)) and contract_type == "agent"
+        novation = bool(getattr(req, "novation_deal", False)) and contract_type == "agent"
+        if creative:
+            return "creative_agent_agreement"
+        if novation:
+            return "novation_agreement"
+        return "agent_purchase_agreement" if contract_type == "agent" else "dts_purchase_agreement"
+
+    async def _resolve_earnest_money(
+        self,
+        req: Any,
+        contract_type: str,
+        organization_id: Optional[str],
+    ) -> float:
+        """
+        Resolve the effective earnest-money deposit (EMD) for the render.
+
+        Precedence: an explicit request value wins; otherwise the org-scoped
+        contract default (contract_templates.defaults_json) for the selected
+        template key; otherwise the global default; otherwise 1000.0.
+
+        This is what connects the settings page (PATCH /api/contract-templates)
+        to the offer render — previously the org default was written but never
+        read, so every offer silently rendered the schema's 1000.0 floor.
+        """
+        if req.earnest_money is not None:
+            return float(req.earnest_money)
+
+        template_key = self._resolve_template_key(req, contract_type)
+        row = await self.db.fetchrow(
+            """
+            SELECT defaults_json FROM contract_templates
+            WHERE template_key = $1 AND deleted_at IS NULL AND is_active = 1
+              AND (organization_id IS NULL OR organization_id = $2)
+            ORDER BY organization_id NULLS LAST, version DESC
+            LIMIT 1
+            """,
+            template_key, organization_id,
+        )
+        if row and row.get("defaults_json"):
+            try:
+                defaults = _json.loads(row["defaults_json"])
+                emd = defaults.get("earnest_money")
+                if emd is not None:
+                    return float(emd)
+            except (ValueError, TypeError):
+                pass
+        return 1000.0
+
     async def _render_offer_pdf(
         self,
         *,
@@ -533,6 +590,7 @@ class OfferService:
         req: Any,
         is_draft: bool,
         effective_agent_signature: bool,
+        earnest_money: float,
     ) -> bytes:
         """
         Shared render block for all three offer paths (draft send, official
@@ -545,6 +603,9 @@ class OfferService:
         code). `req` is any of DraftOfferRequest / SendOfferRequest /
         PreviewOfferRequest — all three expose the same terms fields.
 
+        `earnest_money` is the already-resolved effective EMD (explicit value
+        or org default), so the render and the audit payload_json agree.
+
         The draft-leak invariant (P4) lives here too: a draft render must be
         structurally incapable of emitting Documenso placeholder tokens, on
         both the send path and the preview.
@@ -553,7 +614,7 @@ class OfferService:
             lead_id=lead_id,
             address=lead_data.get('address', 'Property Address'),
             purchase_price=req.purchase_price,
-            earnest_money_deposit=req.earnest_money,
+            earnest_money_deposit=earnest_money,
             closing_date=f"{req.closing_days} Days from Execution",
             due_diligence_days=14 if contract_type == "agent" else 30,
             lead_data=lead_data,
@@ -617,6 +678,8 @@ class OfferService:
         # requested AND the contract structurally supports it.
         effective_agent_signature = (not is_draft) and req.require_agent_signature and not req.novation_deal
 
+        earnest_money = await self._resolve_earnest_money(req, contract_type, organization_id)
+
         pdf_bytes = await self._render_offer_pdf(
             lead_id=lead_id,
             lead_data=lead_data,
@@ -624,6 +687,7 @@ class OfferService:
             req=req,
             is_draft=is_draft,
             effective_agent_signature=effective_agent_signature,
+            earnest_money=earnest_money,
         )
 
         now = datetime.now(timezone.utc)
@@ -649,6 +713,7 @@ class OfferService:
         # Draft render: token-free by construction (P4). require_agent_signature is
         # forced False regardless of any UI state — the draft never carries an r3.
         # The shared helper owns the render + WeasyPrint pass (worker thread).
+        earnest_money = await self._resolve_earnest_money(req, contract_type, organization_id)
         pdf_bytes = await self._render_offer_pdf(
             lead_id=lead_id,
             lead_data=lead_data,
@@ -656,6 +721,7 @@ class OfferService:
             req=req,
             is_draft=True,
             effective_agent_signature=False,
+            earnest_money=earnest_money,
         )
 
         # Dispatch the raw PDF as a Resend email attachment to the agent only.
@@ -708,7 +774,7 @@ class OfferService:
             doc_id = str(uuid.uuid4())
             payload_json = _json.dumps({
                 "purchase_price": req.purchase_price,
-                "earnest_money": req.earnest_money,
+                "earnest_money": earnest_money,
                 "closing_days": req.closing_days,
                 "creative_deal": req.creative_deal,
                 "novation_deal": req.novation_deal,
@@ -772,6 +838,8 @@ class OfferService:
         # r3 tokens that the template cannot emit.
         effective_agent_signature = req.require_agent_signature and not req.novation_deal
 
+        earnest_money = await self._resolve_earnest_money(req, contract_type, organization_id)
+
         pdf_bytes = await self._render_offer_pdf(
             lead_id=lead_id,
             lead_data=lead_data,
@@ -779,6 +847,7 @@ class OfferService:
             req=req,
             is_draft=False,
             effective_agent_signature=effective_agent_signature,
+            earnest_money=earnest_money,
         )
 
         # Locate the placeholder tokens in the rendered PDF so Documenso fields
@@ -833,7 +902,7 @@ class OfferService:
             title = f"Offer — {lead_data.get('address') or lead_id} (${req.purchase_price:,.0f})"
             payload_json = _json.dumps({
                 "purchase_price": req.purchase_price,
-                "earnest_money": req.earnest_money,
+                "earnest_money": earnest_money,
                 "closing_days": req.closing_days,
                 "require_agent_signature": effective_agent_signature,
                 "creative_deal": req.creative_deal,

@@ -70,7 +70,9 @@ class DraftOfferRequest(CreativeTermsMixin, NovationTermsMixin):
     prospect_or_lead_id: str
     dialer_source: Optional[str] = "prospects"  # "prospects" vs "agents"
     purchase_price: float
-    earnest_money: float = 1000.0
+    # None means "unset" — the service falls back to the org-scoped contract
+    # default (contract_templates.defaults_json) before the 1000.0 floor.
+    earnest_money: Optional[float] = Field(default=None, ge=0, description="Earnest money deposit in dollars; omitted → org contract default")
     closing_days: int = 30
     # Isolated party fields (manual operator input is authoritative, P3)
     seller_name: Optional[str] = None
@@ -85,7 +87,9 @@ class SendOfferRequest(CreativeTermsMixin, NovationTermsMixin):
     prospect_or_lead_id: str
     dialer_source: Optional[str] = "prospects"  # parity with the draft model (D1)
     purchase_price: float
-    earnest_money: float = 1000.0
+    # None means "unset" — the service falls back to the org-scoped contract
+    # default (contract_templates.defaults_json) before the 1000.0 floor.
+    earnest_money: Optional[float] = Field(default=None, ge=0, description="Earnest money deposit in dollars; omitted → org contract default")
     closing_days: int = 30
     # Isolated party fields
     seller_name: str
@@ -125,7 +129,9 @@ class PreviewOfferRequest(CreativeTermsMixin, NovationTermsMixin):
     prospect_or_lead_id: str
     dialer_source: Optional[str] = "prospects"  # "prospects" vs "agents"
     purchase_price: float
-    earnest_money: float = 1000.0
+    # None means "unset" — the service falls back to the org-scoped contract
+    # default (contract_templates.defaults_json) before the 1000.0 floor.
+    earnest_money: Optional[float] = Field(default=None, ge=0, description="Earnest money deposit in dollars; omitted → org contract default")
     closing_days: int = 30
     # Isolated party fields — optional in preview: blanks fall back to the
     # lead/agent record at render time (P3 precedence in the generator).
