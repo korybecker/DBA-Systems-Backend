@@ -17,6 +17,16 @@ import asyncpg
 from twilio_integration.service import TwilioService
 
 
+# Source-to-pipeline-list mapping for manually-added agents. An explicit
+# list_id always wins (webhook scrapes pass their market list); when no
+# list_id is supplied, agents with these sources land in the matching
+# system list so they appear on the Agents page and are power-dialable.
+SOURCE_TO_SYSTEM_LIST = {
+    "Facebook": "agent-facebook-list",
+    "Referral": "agent-referral-list",
+}
+
+
 class AgentService:
     """Service class for agent database operations."""
     
@@ -27,6 +37,7 @@ class AgentService:
     async def create_agent(self, data: dict, organization_id: Optional[str] = None) -> str:
         agent_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
+        list_id = data.get("list_id") or SOURCE_TO_SYSTEM_LIST.get(data.get("source"))
 
         try:
             await self.db.execute("""
@@ -46,9 +57,9 @@ class AgentService:
                 None,
                 now,
                 now,
-                data.get("list_id"),  # $11
-                data.get("source"),   # $12
-                organization_id       # $13 (P1-5 tenant scope)
+                list_id,             # $11
+                data.get("source"),  # $12
+                organization_id      # $13 (P1-5 tenant scope)
             )
             return agent_id
         except asyncpg.IntegrityError as e:
