@@ -1257,7 +1257,10 @@ class CallService:
 </Response>"""
 
     async def initiate_mock_call(
-        self, lead_id: str | None = None, agent_id: str | None = None
+        self,
+        lead_id: str | None = None,
+        agent_id: str | None = None,
+        operator_id: str | None = None,
     ) -> dict:
         """
         Simulated outbound call bootstrap for dev environments (no Twilio).
@@ -1265,16 +1268,21 @@ class CallService:
         works end-to-end without a live call: the frontend mock-call mode
         POSTs here, tags dispositions against the returned call_sid, and
         the lead/agent detail pages render the row like any real call.
+
+        operator_id (the calling operator's username) is stored like the real
+        Twilio bridge stores it, so the analytics leaderboard credits the
+        operator for dev calls too — without it every mock call is invisible
+        to the operator leaderboard.
         """
         call_id = str(uuid.uuid4())
         call_sid = f"mock_{call_id}"
         now = datetime.now(timezone.utc).isoformat()
         await self.db.execute(
             """
-            INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, duration, created_at)
-            VALUES ($1, $2, $3, $4, 'outbound', 0, $5)
+            INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, operator_id, duration, created_at)
+            VALUES ($1, $2, $3, $4, 'outbound', $5, 0, $6)
             """,
-            call_id, call_sid, lead_id, agent_id, now,
+            call_id, call_sid, lead_id, agent_id, operator_id, now,
         )
         return {"call_sid": call_sid, "id": call_id, "created_at": now}
 
@@ -1296,6 +1304,62 @@ class CallService:
             return {"status": "purged"}
 
         return {"status": "retained"}
+
+    async def attribute_inbound_call(
+        self,
+        call_sid: str,
+        operator_id: str,
+        organization_id: str | None,
+    ) -> dict | None:
+        """
+        Attribute an answered inbound call to the operator who accepted it.
+
+        Inbound calls are inserted without an operator (the webhook cannot
+        know who will answer), so the accepting operator's browser tags the
+        call right after accept via POST /api/twilio/calls/attribute. Without
+        this, answered inbound calls are invisible to the operator leaderboard
+        (call_logs.operator_id is NULL forever).
+
+        Idempotent: an already-attributed call is left untouched (the first
+        acceptor wins — Twilio rings all idle clients, only one accepts).
+
+        Returns:
+          - None: call_sid unknown (router maps to 404)
+          - {"status": "attributed", "operator_id": ...}
+          - {"status": "already_attributed", "operator_id": ...}
+          - {"status": "not_inbound", "operator_id": ...} (router maps to 400)
+          - {"status": "org_mismatch", "operator_id": ...} (router maps to 403)
+        """
+        row = await self.db.fetchrow(
+            "SELECT id, direction, operator_id, lead_id, agent_id FROM call_logs WHERE call_sid = $1",
+            call_sid,
+        )
+        if not row:
+            return None
+        if row["direction"] != "inbound":
+            return {"status": "not_inbound", "operator_id": row.get("operator_id")}
+        if row["operator_id"]:
+            return {"status": "already_attributed", "operator_id": row["operator_id"]}
+
+        # Tenant guard: the accepting operator must belong to the caller's
+        # organization when the call resolves to a lead/agent. Unknown
+        # callers (no lead/agent link) ring the default identity and are
+        # attributable by anyone the system allowed to answer.
+        if organization_id and (row["lead_id"] or row["agent_id"]):
+            table = "leads" if row["lead_id"] else "agents"
+            entity_id = row["lead_id"] or row["agent_id"]
+            org_row = await self.db.fetchrow(
+                f"SELECT organization_id FROM {table} WHERE id = $1",
+                entity_id,
+            )
+            if org_row and org_row["organization_id"] and org_row["organization_id"] != organization_id:
+                return {"status": "org_mismatch", "operator_id": None}
+
+        await self.db.execute(
+            "UPDATE call_logs SET operator_id = $1 WHERE call_sid = $2",
+            operator_id, call_sid,
+        )
+        return {"status": "attributed", "operator_id": operator_id}
 
     async def handle_amd(
         self,
