@@ -18,6 +18,9 @@ overdue via event_time < NOW().
 
 from __future__ import annotations
 
+import json
+import re
+from datetime import date
 from typing import Optional
 
 from pydantic import BaseModel, field_validator, model_validator
@@ -30,6 +33,16 @@ VALID_EVENT_STATUSES = frozenset([
     "Canceled",
 ])
 
+# ISO 8601 weekday numbers: 1=Monday .. 7=Sunday (matches date.isoweekday()
+# on the backend and Date.getDay()-derived mapping in lib/recurrence.ts).
+VALID_RECURRENCE_WEEKDAYS = frozenset(range(1, 8))
+
+# 24-hour "HH:MM" wall-clock times, per selected weekday.
+_RECURRENCE_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+# Inclusive end dates are plain YYYY-MM-DD.
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
 
 class CreateEventRequest(BaseModel):
     """
@@ -38,11 +51,22 @@ class CreateEventRequest(BaseModel):
     Polymorphic constraint: exactly one of lead_id or agent_id must be provided.
     - If both are provided (mutant), reject with 422.
     - If neither is provided (orphan), reject with 422.
+
+    Optional recurring-series fields (all-or-none):
+    - recurrence_weekdays: ISO weekday numbers (1=Mon..7=Sun) the follow-up
+      repeats on every week
+    - recurrence_times: per-weekday "HH:MM" times (keys must match weekdays)
+    - recurrence_until: optional inclusive end date; omitted/None = indefinite
+    The pattern starts on the calendar date of event_time (its time component
+    is ignored — per-weekday times fully define the schedule).
     """
     lead_id: Optional[str] = None
     agent_id: Optional[str] = None
     event_time: str
     notes: str
+    recurrence_weekdays: Optional[list[int]] = None
+    recurrence_times: Optional[dict[str, str]] = None
+    recurrence_until: Optional[str] = None
 
     @model_validator(mode='after')
     def validate_polymorphic_owner(self) -> 'CreateEventRequest':
@@ -60,6 +84,71 @@ class CreateEventRequest(BaseModel):
                 "Polymorphic event must have exactly one owner: "
                 "either lead_id or agent_id."
             )
+
+        return self
+
+    @model_validator(mode='after')
+    def validate_recurrence(self) -> 'CreateEventRequest':
+        """All-or-none recurrence fields, valid weekday/time/date values."""
+        has_weekdays = self.recurrence_weekdays is not None
+        has_times = self.recurrence_times is not None
+        has_until = self.recurrence_until is not None
+
+        if not has_weekdays and not has_times and not has_until:
+            return self
+
+        if not has_weekdays or not has_times:
+            raise ValueError(
+                "Recurring follow-ups require both recurrence_weekdays and "
+                "recurrence_times (all-or-none)."
+            )
+
+        if self.recurrence_until is not None and not _DATE_RE.match(self.recurrence_until):
+            raise ValueError(
+                "recurrence_until must be a YYYY-MM-DD date, "
+                f"got '{self.recurrence_until}'."
+            )
+
+        if not self.recurrence_weekdays:
+            raise ValueError("Select at least one weekday for the recurring follow-up.")
+
+        if len(set(self.recurrence_weekdays)) != len(self.recurrence_weekdays):
+            raise ValueError("recurrence_weekdays must not contain duplicates.")
+
+        for wd in self.recurrence_weekdays:
+            if wd not in VALID_RECURRENCE_WEEKDAYS:
+                raise ValueError(
+                    f"Invalid weekday '{wd}'. Must be an ISO weekday 1 (Monday) "
+                    "through 7 (Sunday)."
+                )
+
+        weekday_keys = {str(wd) for wd in self.recurrence_weekdays}
+        if set(self.recurrence_times.keys()) != weekday_keys:
+            raise ValueError(
+                "recurrence_times keys must exactly match recurrence_weekdays "
+                "(one time per selected weekday)."
+            )
+
+        for wd, t in self.recurrence_times.items():
+            if not _RECURRENCE_TIME_RE.match(t):
+                raise ValueError(f"Invalid time '{t}' for weekday '{wd}'. Use 24-hour HH:MM.")
+
+        # The pattern's start date comes from event_time; an explicit end date
+        # must not precede it (the service would generate zero occurrences).
+        start_day = self.event_time[:10]
+        if self.recurrence_until is not None:
+            try:
+                start_date = date.fromisoformat(start_day)
+                until_date = date.fromisoformat(self.recurrence_until)
+            except ValueError:
+                raise ValueError(
+                    f"event_time must start with a valid YYYY-MM-DD date, got '{self.event_time}'."
+                )
+            if until_date < start_date:
+                raise ValueError(
+                    "recurrence_until must not be earlier than the start date "
+                    f"'{start_day}'."
+                )
 
         return self
 
@@ -84,7 +173,7 @@ class UpdateEventRequest(BaseModel):
         return v
 
 class EventResponse(BaseModel):
-    """Response schema for a created event."""
+    """Response schema for a created event (or a single instance of a series)."""
     id: str
     lead_id: Optional[str] = None
     agent_id: Optional[str] = None
@@ -92,3 +181,47 @@ class EventResponse(BaseModel):
     notes: str
     status: str
     created_at: str
+    # Recurring-series fields: set on every instance of a series, None on
+    # plain one-off events. recurrence_weekdays/times come back as parsed
+    # JSON (list / dict) for direct UI consumption.
+    recurrence_id: Optional[str] = None
+    recurrence_start: Optional[str] = None
+    recurrence_weekdays: Optional[list[int]] = None
+    recurrence_times: Optional[dict[str, str]] = None
+    recurrence_until: Optional[str] = None
+    recurrence_canceled_at: Optional[str] = None
+
+    @field_validator("recurrence_weekdays", mode="before")
+    @classmethod
+    def parse_recurrence_weekdays(cls, v):
+        """Parse the JSON-serialized TEXT column (migration 025) on the wire."""
+        if isinstance(v, str) and v:
+            try:
+                return json.loads(v)
+            except (ValueError, TypeError):
+                return None
+        return v
+
+    @field_validator("recurrence_times", mode="before")
+    @classmethod
+    def parse_recurrence_times(cls, v):
+        """Parse the JSON-serialized TEXT column (migration 025) on the wire."""
+        if isinstance(v, str) and v:
+            try:
+                return json.loads(v)
+            except (ValueError, TypeError):
+                return None
+        return v
+
+
+class RecurringEventCreateResponse(BaseModel):
+    """Response schema for creating a recurring follow-up series.
+
+    POST /api/events with recurrence fields materializes every instance up
+    front and returns the series handle — the client needs the recurrence_id
+    to cancel the whole series and next_occurrence to sync lead-level
+    next_follow_up_at without guessing the pattern.
+    """
+    recurrence_id: str
+    event_count: int
+    next_occurrence: str

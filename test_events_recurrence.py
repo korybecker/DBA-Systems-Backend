@@ -1,0 +1,511 @@
+"""
+Unit tests for recurring follow-up series (migration 025 + events/service.py).
+
+Covers:
+
+  1. compute_recurrence_instances — the pure pattern-expansion function
+     (per-weekday times, start date mid-cycle, until cap, cutoff cap).
+  2. CreateEventRequest recurrence validation — all-or-none fields, ISO
+     weekday range, no duplicates, times keys exactly matching weekdays,
+     HH:MM format, and end date not before the start date.
+  3. create_event with recurrence fields materializes every instance as a
+     real events row carrying the denormalized series rule, and returns the
+     series summary (recurrence_id / event_count / next_occurrence).
+  4. expand_recurrences — lazy rolling-window extension: series whose furthest
+     instance has fallen behind the cutoff get new instances, deduped against
+     existing rows so moved/canceled instances are never re-created.
+  5. cancel_recurring_series — marks every remaining instance canceled-series
+     (stops future expansion) and flips only still-Pending rows to Canceled.
+  6. Restoring a single instance of a canceled series revives the series
+     (clears the cancel marker so expansion resumes).
+
+Run: pytest backend/test_events_recurrence.py
+"""
+import asyncio
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import pytest
+from pydantic import ValidationError
+
+from events.schemas import CreateEventRequest, UpdateEventRequest
+from events.service import EventService, compute_recurrence_instances
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# In-memory events-table stand-in supporting exactly the SQL shapes the
+# recurrence flows issue (multi-column INSERT, group-by expansion query,
+# per-series event_time lookup, series template lookup, cancel/revive UPDATEs)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class FakeEventsDB:
+    def __init__(self, rows=None):
+        self.rows = list(rows) if rows else []
+        self.queries: list[tuple[str, tuple]] = []
+
+    async def execute(self, query, *params):
+        self.queries.append((query, params))
+        if query.strip().startswith("INSERT INTO events"):
+            if len(params) == 16:
+                self.rows.append({
+                    "id": params[0], "lead_id": params[1], "agent_id": params[2],
+                    "event_time": params[3], "outcome_notes": params[4],
+                    "status": params[5], "operator_id": params[6],
+                    "created_at": params[7], "updated_at": params[8],
+                    "organization_id": params[9], "recurrence_id": params[10],
+                    "recurrence_start": params[11], "recurrence_weekdays": params[12],
+                    "recurrence_times": params[13], "recurrence_until": params[14],
+                    "recurrence_canceled_at": params[15],
+                })
+            return "INSERT 0 1"
+        if "SET recurrence_canceled_at = NULL" in query:
+            rid = params[1]
+            for r in self.rows:
+                if r["recurrence_id"] == rid and r["recurrence_canceled_at"]:
+                    r["recurrence_canceled_at"] = None
+            return "UPDATE 0"
+        if "SET status = 'Canceled'" in query:
+            rid = params[1]
+            n = 0
+            for r in self.rows:
+                if r["recurrence_id"] == rid and not r.get("deleted_at") and r["status"] == "Pending":
+                    r["status"] = "Canceled"
+                    n += 1
+            return f"UPDATE {n}"
+        if "SET recurrence_canceled_at = $1" in query:
+            rid = params[1]
+            for r in self.rows:
+                if r["recurrence_id"] == rid and not r.get("deleted_at"):
+                    r["recurrence_canceled_at"] = params[0]
+            return "UPDATE 0"
+        if query.strip().startswith("UPDATE events") and "WHERE id = $3" in query:
+            eid = params[2]
+            for r in self.rows:
+                if r["id"] == eid:
+                    r["status"] = params[0]
+                    r["updated_at"] = params[1]
+            return "UPDATE 1"
+        raise NotImplementedError(f"Unexpected execute: {query}")
+
+    async def fetch(self, query, *params):
+        self.queries.append((query, params))
+        if "GROUP BY recurrence_id" in query:
+            cutoff = params[0]
+            groups: dict[str, dict] = {}
+            for r in self.rows:
+                if not r.get("recurrence_id") or r.get("recurrence_canceled_at") or r.get("deleted_at"):
+                    continue
+                g = groups.setdefault(r["recurrence_id"], {
+                    "recurrence_id": r["recurrence_id"],
+                    "start_date": r["recurrence_start"],
+                    "weekdays": r["recurrence_weekdays"],
+                    "times": r["recurrence_times"],
+                    "until_date": r["recurrence_until"],
+                    "max_event_time": r["event_time"],
+                })
+                g["max_event_time"] = max(g["max_event_time"], r["event_time"])
+            return [g for g in groups.values() if g["max_event_time"] < cutoff]
+        if query.strip().startswith("SELECT event_time FROM events WHERE recurrence_id"):
+            rid = params[0]
+            return [{"event_time": r["event_time"]} for r in self.rows if r["recurrence_id"] == rid]
+        raise NotImplementedError(f"Unexpected fetch: {query}")
+
+    async def fetchrow(self, query, *params):
+        self.queries.append((query, params))
+        if "RETURNING" in query:
+            # An UPDATE ... RETURNING executes the update and returns the row.
+            eid = params[2]
+            for r in self.rows:
+                if r["id"] == eid:
+                    r["status"] = params[0]
+                    r["updated_at"] = params[1]
+                    row = dict(r)
+                    row["notes"] = r["outcome_notes"]
+                    return row
+            return None
+        if "SELECT recurrence_id FROM events WHERE id" in query:
+            for r in self.rows:
+                if r["id"] == params[0] and not r.get("deleted_at"):
+                    return {"recurrence_id": r["recurrence_id"]}
+            return None
+        if "FROM events WHERE id = $1" in query:
+            # Plain event SELECT (create_event echo) — not needed by assertions.
+            return None
+        if "ORDER BY event_time ASC LIMIT 1" in query:
+            cands = [r for r in self.rows if r["recurrence_id"] == params[0] and not r.get("deleted_at")]
+            if not cands:
+                return None
+            t = min(cands, key=lambda r: r["event_time"])
+            return {
+                "lead_id": t["lead_id"], "agent_id": t["agent_id"],
+                "notes": t["outcome_notes"], "operator_id": t["operator_id"],
+                "organization_id": t["organization_id"],
+            }
+        raise NotImplementedError(f"Unexpected fetchrow: {query}")
+
+    async def fetchval(self, query, *params):
+        raise NotImplementedError("fetchval is not used by recurrence flows")
+
+
+def make_series_row(rec_id, event_time, status="Pending", start="2026-08-01",
+                    weekdays="[1,3]", times='{"1":"09:00","3":"14:00"}', until=None):
+    return {
+        "id": f"evt-{len(rec_id)}{event_time}", "lead_id": "lead-1", "agent_id": None,
+        "event_time": event_time, "outcome_notes": "Weekly check-in", "status": status,
+        "operator_id": "admin", "organization_id": "org-1",
+        "created_at": "2026-08-01T00:00:00+00:00", "updated_at": "2026-08-01T00:00:00+00:00",
+        "recurrence_id": rec_id, "recurrence_start": start, "recurrence_weekdays": weekdays,
+        "recurrence_times": times, "recurrence_until": until, "recurrence_canceled_at": None,
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1. Pure pattern-expansion function
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_compute_instances_basic_pattern_and_times():
+    instances = compute_recurrence_instances(
+        "2026-08-03",  # Monday
+        [1, 3, 5],
+        {"1": "09:00", "3": "14:00", "5": "10:00"},
+        None,
+        "2026-08-17",
+    )
+    assert instances == [
+        "2026-08-03T09:00:00",
+        "2026-08-05T14:00:00",
+        "2026-08-07T10:00:00",
+        "2026-08-10T09:00:00",
+        "2026-08-12T14:00:00",
+        "2026-08-14T10:00:00",
+        "2026-08-17T09:00:00",
+    ]
+
+
+def test_compute_instances_start_mid_cycle():
+    # Start date is a Tuesday; pattern Mon/Wed — first instance is Wednesday.
+    instances = compute_recurrence_instances(
+        "2026-08-04", [1, 3], {"1": "09:00", "3": "14:00"}, None, "2026-08-10"
+    )
+    assert instances[0] == "2026-08-05T14:00:00"
+    assert instances[1] == "2026-08-10T09:00:00"
+
+
+def test_compute_instances_until_caps_window():
+    instances = compute_recurrence_instances(
+        "2026-08-03", [1, 3], {"1": "09:00", "3": "14:00"}, "2026-08-09", "2026-08-31"
+    )
+    assert instances == ["2026-08-03T09:00:00", "2026-08-05T14:00:00"]
+
+
+def test_compute_instances_until_before_start_returns_empty():
+    instances = compute_recurrence_instances(
+        "2026-08-10", [1], {"1": "09:00"}, "2026-08-03", "2026-09-01"
+    )
+    assert instances == []
+
+
+def test_compute_instances_cutoff_caps_window():
+    instances = compute_recurrence_instances(
+        "2026-08-03", [1], {"1": "09:00"}, None, "2026-08-04"
+    )
+    assert instances == ["2026-08-03T09:00:00"]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2. Request validation
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_recurrence_fields_must_be_all_or_none():
+    with pytest.raises(ValidationError):
+        CreateEventRequest(
+            lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="n",
+            recurrence_weekdays=[1, 3],
+        )
+
+
+def test_recurrence_rejects_weekday_out_of_range():
+    with pytest.raises(ValidationError):
+        CreateEventRequest(
+            lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="n",
+            recurrence_weekdays=[0, 3],
+            recurrence_times={"0": "09:00", "3": "14:00"},
+        )
+    with pytest.raises(ValidationError):
+        CreateEventRequest(
+            lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="n",
+            recurrence_weekdays=[8],
+            recurrence_times={"8": "09:00"},
+        )
+
+
+def test_recurrence_rejects_duplicate_weekdays():
+    with pytest.raises(ValidationError):
+        CreateEventRequest(
+            lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="n",
+            recurrence_weekdays=[3, 3],
+            recurrence_times={"3": "09:00"},
+        )
+
+
+def test_recurrence_rejects_empty_weekday_selection():
+    with pytest.raises(ValidationError):
+        CreateEventRequest(
+            lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="n",
+            recurrence_weekdays=[],
+            recurrence_times={},
+        )
+
+
+def test_recurrence_times_keys_must_match_weekdays():
+    with pytest.raises(ValidationError):
+        CreateEventRequest(
+            lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="n",
+            recurrence_weekdays=[1, 3],
+            recurrence_times={"1": "09:00"},  # missing Wednesday
+        )
+
+
+def test_recurrence_rejects_bad_time_format():
+    with pytest.raises(ValidationError):
+        CreateEventRequest(
+            lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="n",
+            recurrence_weekdays=[1],
+            recurrence_times={"1": "9am"},
+        )
+
+
+def test_recurrence_until_must_not_precede_start():
+    with pytest.raises(ValidationError):
+        CreateEventRequest(
+            lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="n",
+            recurrence_weekdays=[1],
+            recurrence_times={"1": "09:00"},
+            recurrence_until="2026-08-18",
+        )
+
+
+def test_recurrence_valid_request_passes():
+    req = CreateEventRequest(
+        lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="n",
+        recurrence_weekdays=[1, 3, 5],
+        recurrence_times={"1": "09:00", "3": "14:00", "5": "10:00"},
+        recurrence_until="2026-11-30",
+    )
+    assert req.recurrence_weekdays == [1, 3, 5]
+
+
+def test_plain_event_without_recurrence_passes():
+    req = CreateEventRequest(lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="n")
+    assert req.recurrence_weekdays is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 3. Creating a series materializes instances
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_create_recurring_series_materializes_instances():
+    async def run():
+        db = FakeEventsDB()
+        service = EventService(db)
+        data = CreateEventRequest(
+            lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="Weekly check-in",
+            recurrence_weekdays=[1, 3, 5],
+            recurrence_times={"1": "09:00", "3": "14:00", "5": "10:00"},
+        )
+        result = await service.create_event(data, operator_id="admin", organization_id="org-1")
+
+        assert result["event_count"] == len(db.rows) > 0
+        assert result["recurrence_id"]
+        # next_occurrence is the first materialized instance (start date is
+        # Wednesday 2026-08-19, so the first instance is that Wednesday 14:00).
+        assert result["next_occurrence"] == db.rows[0]["event_time"]
+
+        for row in db.rows:
+            assert row["recurrence_id"] == result["recurrence_id"]
+            assert row["recurrence_weekdays"] == json.dumps([1, 3, 5])
+            assert row["recurrence_times"] == json.dumps({"1": "09:00", "3": "14:00", "5": "10:00"})
+            assert row["status"] == "Pending"
+            assert row["organization_id"] == "org-1"
+            assert row["outcome_notes"] == "Weekly check-in"
+
+        times = [r["event_time"] for r in db.rows]
+        assert "2026-08-19T14:00:00" in times  # Wednesday at Wednesday's time
+        assert "2026-08-24T09:00:00" in times  # following Monday
+        # ascending order, one instance per pattern date
+        assert times == sorted(times)
+        assert len(set(times)) == len(times)
+
+    asyncio.run(run())
+
+
+def test_create_recurring_series_respects_until():
+    async def run():
+        db = FakeEventsDB()
+        service = EventService(db)
+        data = CreateEventRequest(
+            lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="n",
+            recurrence_weekdays=[1],
+            recurrence_times={"1": "09:00"},
+            recurrence_until="2026-08-31",
+        )
+        result = await service.create_event(data, organization_id="org-1")
+        # Mondays from 2026-08-19 through 2026-08-31: 24th + 31st.
+        assert result["event_count"] == 2
+        assert [r["event_time"] for r in db.rows] == [
+            "2026-08-24T09:00:00",
+            "2026-08-31T09:00:00",
+        ]
+
+    asyncio.run(run())
+
+
+def test_create_plain_event_has_no_recurrence_columns():
+    async def run():
+        db = FakeEventsDB()
+        service = EventService(db)
+        await service.create_event(
+            CreateEventRequest(lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="n"),
+            organization_id="org-1",
+        )
+        # Plain path inserts 10 columns (no recurrence), then SELECTs back.
+        insert_query, params = db.queries[0]
+        assert "INSERT INTO events" in insert_query
+        assert len(params) == 10
+        select_query, _ = db.queries[1]
+        assert "recurrence_id" in select_query
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. Lazy rolling-window expansion
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_expand_recurrences_generates_future_instances_only():
+    async def run():
+        # Series started 2026-08-01 (Mon/Wed 09:00/14:00), with instances only
+        # through 2026-08-03 — far behind the rolling cutoff.
+        db = FakeEventsDB(rows=[
+            make_series_row("rec-1", "2026-08-03T09:00:00", start="2026-08-01"),
+        ])
+        service = EventService(db)
+        added = await service.expand_recurrences(organization_id="org-1")
+
+        assert added == len(db.rows) - 1
+        times = [r["event_time"] for r in db.rows]
+        # Existing instance is preserved untouched.
+        assert "2026-08-03T09:00:00" in times
+        # Next pattern date after the existing instance.
+        assert "2026-08-05T14:00:00" in times
+        assert "2026-08-10T09:00:00" in times
+        # All rows still carry the series rule.
+        for r in db.rows:
+            assert r["recurrence_id"] == "rec-1"
+
+    asyncio.run(run())
+
+
+def test_expand_recurrences_dedupes_existing_instances():
+    async def run():
+        # Existing instances at the pattern's canonical times; expansion must
+        # not duplicate them even though the window starts before them.
+        db = FakeEventsDB(rows=[
+            make_series_row("rec-1", "2026-08-05T14:00:00", start="2026-08-01"),
+            make_series_row("rec-1", "2026-08-10T09:00:00", start="2026-08-01"),
+        ])
+        service = EventService(db)
+        added = await service.expand_recurrences(organization_id="org-1")
+
+        times = [r["event_time"] for r in db.rows]
+        assert times.count("2026-08-05T14:00:00") == 1
+        assert times.count("2026-08-10T09:00:00") == 1
+        assert added == len(db.rows) - 2
+
+    asyncio.run(run())
+
+
+def test_expand_recurrences_skips_canceled_and_ended_series():
+    async def run():
+        # Series A: canceled — must never expand again.
+        # Series B: ended (until already passed the start) — nothing to add.
+        db = FakeEventsDB(rows=[
+            make_series_row("rec-canceled", "2026-08-03T09:00:00", start="2026-08-01"),
+            make_series_row("rec-ended", "2026-08-03T09:00:00", start="2026-08-01",
+                            until="2026-08-02"),
+        ])
+        db.rows[0]["recurrence_canceled_at"] = "2026-08-02T00:00:00+00:00"
+        service = EventService(db)
+        added = await service.expand_recurrences(organization_id="org-1")
+        assert added == 0
+        assert len(db.rows) == 2
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. Canceling a whole series
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_cancel_recurring_series_flips_pending_and_stops_expansion():
+    async def run():
+        db = FakeEventsDB(rows=[
+            make_series_row("rec-1", "2026-08-03T09:00:00", status="Completed"),
+            make_series_row("rec-1", "2026-08-05T14:00:00", status="Pending"),
+            make_series_row("rec-1", "2026-08-10T09:00:00", status="Pending"),
+        ])
+        service = EventService(db)
+        canceled = await service.cancel_recurring_series("rec-1", organization_id="org-1")
+
+        assert canceled == 2
+        for r in db.rows:
+            assert r["recurrence_canceled_at"] is not None
+        statuses = {r["event_time"]: r["status"] for r in db.rows}
+        assert statuses["2026-08-03T09:00:00"] == "Completed"  # history kept
+        assert statuses["2026-08-05T14:00:00"] == "Canceled"
+        assert statuses["2026-08-10T09:00:00"] == "Canceled"
+
+        # Expansion must no longer touch the canceled series.
+        added = await service.expand_recurrences(organization_id="org-1")
+        assert added == 0
+        assert len(db.rows) == 3
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 6. Restoring one instance revives a canceled series
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_restore_to_pending_revives_canceled_series():
+    async def run():
+        db = FakeEventsDB(rows=[
+            make_series_row("rec-1", "2026-08-03T09:00:00", status="Canceled"),
+            make_series_row("rec-1", "2026-08-05T14:00:00", status="Canceled"),
+        ])
+        db.rows[0]["id"] = "evt-target"
+        for r in db.rows:
+            r["recurrence_canceled_at"] = "2026-08-02T00:00:00+00:00"
+            r["updated_at"] = "2026-08-02T00:00:00+00:00"
+
+        service = EventService(db)
+        updated = await service.update_event(
+            "evt-target", UpdateEventRequest(status="Pending"), organization_id="org-1"
+        )
+        assert updated["status"] == "Pending"
+        # The cancel marker is cleared on every remaining instance.
+        for r in db.rows:
+            assert r["recurrence_canceled_at"] is None
+
+        # Expansion resumes for the revived series.
+        added = await service.expand_recurrences(organization_id="org-1")
+        assert added == len(db.rows) - 2
+
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
