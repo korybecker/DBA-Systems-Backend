@@ -10,8 +10,9 @@ CalendarResponse: top-level response with year, month, days, total_count, day_co
 
 from __future__ import annotations
 
+import json
 from typing import Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class CalendarDayItem(BaseModel):
@@ -41,6 +42,27 @@ class CalendarDayItem(BaseModel):
     agent_name: Optional[str] = Field(None, description="Agent full name (from agent)")
     agent_phone: Optional[str] = Field(None, description="Agent phone (from agent)")
     agent_email: Optional[str] = Field(None, description="Agent email (from agent)")
+
+    # Recurring-series fields (None on plain one-off events). The weekly
+    # pattern is denormalized onto every instance so the day modal can badge
+    # instances and offer whole-series cancel without extra lookups.
+    recurrence_id: Optional[str] = Field(None, description="Series UUID grouping recurring instances")
+    recurrence_start: Optional[str] = Field(None, description="YYYY-MM-DD the weekly pattern begins")
+    recurrence_weekdays: Optional[list[int]] = Field(None, description="ISO weekdays (1=Mon..7=Sun)")
+    recurrence_times: Optional[dict[str, str]] = Field(None, description="ISO weekday -> HH:MM times")
+    recurrence_until: Optional[str] = Field(None, description="Inclusive end date, or null for indefinite")
+    recurrence_canceled_at: Optional[str] = Field(None, description="Set when the whole series is canceled")
+
+    @field_validator("recurrence_weekdays", "recurrence_times", mode="before")
+    @classmethod
+    def parse_json_text_columns(cls, v):
+        """Parse the JSON-serialized TEXT columns (migration 025) on the wire."""
+        if isinstance(v, str) and v:
+            try:
+                return json.loads(v)
+            except (ValueError, TypeError):
+                return None
+        return v
 
 
 class CalendarResponse(BaseModel):

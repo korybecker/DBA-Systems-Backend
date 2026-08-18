@@ -189,12 +189,16 @@ def test_calendar_month_includes_canceled_not_trashed():
 
         result = await service.get_month(2026, 8)
 
-        query, params = db.queries[0]
+        # The first query is the lazy recurring-series expansion (no series
+        # exist in this fake, so it returns []); the calendar month query is
+        # the second one issued by CalendarService.get_month.
+        calendar_query, params = db.queries[1]
+        assert "GROUP BY recurrence_id" in db.queries[0][0]  # expansion runs first
         # Canceled events must be returned so the frontend can strikethrough them.
-        assert "status != 'Canceled'" not in query
+        assert "status != 'Canceled'" not in calendar_query
         # Trashed events remain excluded regardless of age; month bounds intact.
-        assert "e.deleted_at IS NULL" in query
-        assert "e.event_time >= $1" in query and "e.event_time < $2" in query
+        assert "e.deleted_at IS NULL" in calendar_query
+        assert "e.event_time >= $1" in calendar_query and "e.event_time < $2" in calendar_query
         assert params == ("2026-08-01", "2026-09-01")
         assert result["total_count"] == 0
 

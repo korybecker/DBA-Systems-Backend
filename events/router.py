@@ -28,7 +28,12 @@ from typing import Optional
 
 from core.deps import get_db, get_current_user
 from core.models import BulkActionRequest
-from events.schemas import CreateEventRequest, EventResponse, UpdateEventRequest
+from events.schemas import (
+    CreateEventRequest,
+    EventResponse,
+    RecurringEventCreateResponse,
+    UpdateEventRequest,
+)
 from events.service import EventService
 
 
@@ -37,13 +42,16 @@ router = APIRouter(prefix="/api", tags=["events"])
 
 @router.post(
     "/events",
-    response_model=EventResponse,
+    response_model=None,
     status_code=status.HTTP_201_CREATED,
     summary="Create a new event",
     description=(
         "Creates a polymorphic event owned by exactly one resource. "
         "Provide either lead_id (for a lead follow-up) or agent_id (for an agent meeting), "
-        "but never both and never neither."
+        "but never both and never neither. "
+        "With recurrence_weekdays + recurrence_times the request creates a weekly "
+        "recurring follow-up series and returns a RecurringEventCreateResponse "
+        "(recurrence_id, event_count, next_occurrence) instead of a single event."
     ),
 )
 async def create_event(
@@ -69,7 +77,33 @@ async def create_event(
         organization_id=current_user.get("organization_id"),
     )
 
-    return EventResponse(**event)
+    if "event_count" in event and "recurrence_id" in event:
+        return RecurringEventCreateResponse(**event).model_dump()
+
+    return EventResponse(**event).model_dump()
+
+
+@router.post(
+    "/events/recurrence/{recurrence_id}/cancel",
+    summary="Cancel a recurring follow-up series",
+    description=(
+        "Cancels every remaining instance of a recurring follow-up series: "
+        "stops future instance generation and flips all still-Pending "
+        "instances to Canceled. Completed history keeps its status."
+    ),
+)
+async def cancel_recurring_series(
+    request: Request,
+    recurrence_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """POST /api/events/recurrence/{recurrence_id}/cancel"""
+    service = EventService(get_db(request))
+    count = await service.cancel_recurring_series(
+        recurrence_id,
+        organization_id=current_user.get("organization_id"),
+    )
+    return {"recurrence_id": recurrence_id, "canceled_count": count}
 
 @router.get(
     "/events",
