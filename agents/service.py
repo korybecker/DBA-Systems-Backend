@@ -14,16 +14,20 @@ from typing import Optional
 
 import asyncpg
 
+from core.models import DEFAULT_ORG_ID
 from twilio_integration.service import TwilioService
 
 
-# Source-to-pipeline-list mapping for manually-added agents. An explicit
+# Source-to-pipeline-list mapping for agent creation. An explicit
 # list_id always wins (webhook scrapes pass their market list); when no
 # list_id is supplied, agents with these sources land in the matching
 # system list so they appear on the Agents page and are power-dialable.
+# 'Website' is written by the public self-signup endpoint (main website
+# form) — every self-registered agent lands in agent-website-list.
 SOURCE_TO_SYSTEM_LIST = {
     "Facebook": "agent-facebook-list",
     "Referral": "agent-referral-list",
+    "Website": "agent-website-list",
 }
 
 
@@ -43,9 +47,10 @@ class AgentService:
             await self.db.execute("""
                 INSERT INTO agents (
                     id, full_name, phone, email, state_licensed,
-                    license_number, connection_status, last_contacted_at,
+                    license_number, licensed_city, licensed_state,
+                    connection_status, last_contacted_at,
                     created_at, updated_at, list_id, source, organization_id
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
             """,
                 agent_id,
                 data["full_name"],
@@ -53,20 +58,83 @@ class AgentService:
                 data["email"],
                 1 if data.get("state_licensed") else 0,
                 data.get("license_number"),
+                data.get("licensed_city"),
+                data.get("licensed_state"),
                 data.get("connection_status", "Cold"),
                 None,
                 now,
                 now,
-                list_id,             # $11
-                data.get("source"),  # $12
-                organization_id      # $13 (P1-5 tenant scope)
+                list_id,             # $13
+                data.get("source"),  # $14
+                organization_id      # $15 (P1-5 tenant scope)
             )
             return agent_id
         except asyncpg.IntegrityError as e:
             if "duplicate key value violates unique constraint" in str(e) and "email" in str(e):
                 raise ValueError(f"An agent with email '{data['email']}' already exists.")
             raise
-    
+
+    async def signup_agent(self, data: dict) -> str:
+        """
+        Create an agent from the public main-website form (source='Website').
+
+        Mirrors BuyerService.create_buyer's email identity rules:
+        - active agent with this email -> raise ValueError (router -> 409,
+          generic message, no enumeration)
+        - soft-deleted agent with this email -> restore the row and refresh
+          the contact + license fields (re-subscription)
+        - no match -> fresh insert via create_agent, which lands the agent
+          in agent-website-list through SOURCE_TO_SYSTEM_LIST
+
+        Website self-registrations carry no operator context, so the row is
+        attributed to the default organization (the same no-identity legacy
+        path the ingest webhook uses) — otherwise the org-scoped Agents page
+        and power dialer could never see them.
+        """
+        email = (data.get("email") or "").lower().strip()
+        existing = await self.get_agent_by_email(email, include_deleted=True)
+
+        if existing:
+            if existing.get("deleted_at") is None:
+                raise ValueError(f"An agent with email '{email}' already exists.")
+
+            now = datetime.now(timezone.utc).isoformat()
+            await self.db.execute(
+                """
+                UPDATE agents
+                SET full_name = $1, phone = $2, license_number = $3,
+                    licensed_city = $4, licensed_state = $5,
+                    state_licensed = $6, source = 'Website',
+                    list_id = 'agent-website-list',
+                    deleted_at = NULL, updated_at = $7
+                WHERE id = $8
+                """,
+                data["full_name"],
+                data["phone"],
+                data.get("license_number"),
+                data.get("licensed_city"),
+                data.get("licensed_state"),
+                1 if data.get("license_number") else 0,
+                now,
+                existing["id"],
+            )
+            return existing["id"]
+
+        return await self.create_agent(
+            {
+                "full_name": data["full_name"],
+                "phone": data["phone"],
+                "email": email,
+                "license_number": data.get("license_number"),
+                "licensed_city": data.get("licensed_city"),
+                "licensed_state": data.get("licensed_state"),
+                "state_licensed": bool(data.get("license_number")),
+                "connection_status": "Cold",
+                "source": "Website",
+            },
+            organization_id=DEFAULT_ORG_ID,
+        )
+
     async def get_agent_by_id(self, agent_id: str, organization_id: Optional[str] = None) -> Optional[dict]:
         # P1-5: when an organization scope is supplied, rows outside it are
         # invisible (treated as non-existent -> router 404).
