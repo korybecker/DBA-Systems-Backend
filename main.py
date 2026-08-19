@@ -177,8 +177,9 @@ app.add_middleware(
         "http://localhost:5173",
         "http://localhost:3000",
         "https://app.drivenbyassets.com",
-        # Main website (www.drivenbyassets.com) — hosts the public buyer
-        # self-signup form that POSTs to /api/buyers/signup (P2-3).
+        # Main website (www.drivenbyassets.com) — hosts the public buyer and
+        # agent self-signup forms that POST to /api/buyers/signup and
+        # /api/agents/signup (P2-3).
         "https://www.drivenbyassets.com",
         "https://drivenbyassets.com",
         "https://www.zillow.com",

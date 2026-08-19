@@ -21,9 +21,12 @@ from fastapi import APIRouter, Depends, Request, HTTPException, status, Query
 from fastapi.responses import Response
 
 from core.deps import require_agent_access
+from core.errors import problem as create_problem_detail
 from core.models import BulkActionRequest
+from core.ratelimit import rate_limit
 from agents.schemas import (
     AgentCreateRequest,
+    AgentSignupRequest,
     AgentUpdateRequest,
     AgentResponse,
     AgentListResponse,
@@ -32,6 +35,61 @@ from agents.service import AgentService
 
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
+
+
+@router.post(
+    "/signup",
+    response_model=AgentResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Public agent self-registration (main website form)",
+    responses={
+        409: {
+            "description": "Duplicate email conflict",
+            "content": {
+                "application/problem+json": {
+                    "example": {
+                        "type": "https://dba-system.example.com/errors/duplicate-resource",
+                        "title": "Duplicate Resource",
+                        "status": 409,
+                        "detail": "An agent with this email already exists.",
+                        "instance": "/api/agents/signup",
+                    }
+                }
+            }
+        }
+    },
+)
+async def signup_agent(
+    request: Request,
+    data: AgentSignupRequest,
+    # Enrollment spam throttle — same policy as buyer/org signup.
+    _limited: None = Depends(rate_limit("agent-signup", 5, 60)),
+):
+    """
+    POST /api/agents/signup
+
+    Public endpoint (no auth) used by the drivenbyassets.com agent form.
+    Responds 201 with the created agent (assigned to the seeded
+    'agent-website-list' pipeline), or 409 (RFC 7807) when the email is
+    already registered (single generic message — no enumeration).
+    """
+    service = AgentService(request.app.state.db)
+    try:
+        agent_id = await service.signup_agent(data.model_dump())
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=create_problem_detail(
+                status_code=409,
+                error_type="https://dba-system.example.com/errors/duplicate-resource",
+                title="Duplicate Resource",
+                detail="An agent with this email already exists.",
+                instance=request.url.path,
+            ),
+        )
+
+    agent = await service.get_agent_by_id(agent_id)
+    return AgentResponse(**agent)
 
 
 @router.post(

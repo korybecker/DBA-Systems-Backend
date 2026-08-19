@@ -9,10 +9,74 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Optional, Literal
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 ConnectionStatus = Literal["Cold", "Nurture", "Active Deals"]
+
+
+class AgentSignupRequest(BaseModel):
+    """
+    Public self-registration payload (main website form, no auth).
+
+    Mirrors BuyerSignupRequest: emails lowercased for case-insensitive dedup,
+    licensed_state normalized to a 2-letter uppercase abbreviation, and
+    licensed_city title-cased. The form's license fields are stored on the
+    agent (migration 026) and the agent lands in the seeded
+    'agent-website-list' pipeline so it is power-dialable.
+    """
+
+    full_name: str = Field(..., min_length=1, max_length=200, description="Agent full name")
+    email: str = Field(..., max_length=254, description="Agent email address")
+    phone: str = Field(..., min_length=7, max_length=30, description="Agent phone number")
+    licensed_city: Optional[str] = Field(
+        None, max_length=100, description="City where the agent is licensed"
+    )
+    licensed_state: Optional[str] = Field(
+        None, min_length=2, max_length=2, description="2-letter US state abbreviation"
+    )
+    license_number: Optional[str] = Field(
+        None, max_length=50, description="Real estate license number"
+    )
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email(cls, v: Optional[str]) -> Optional[str]:
+        """Lowercase emails so dedup is case-insensitive (matches operators.email)."""
+        if v is None:
+            return None
+        return str(v).strip().lower()
+
+    @field_validator("full_name", "phone", mode="before")
+    @classmethod
+    def strip_whitespace(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return str(v).strip()
+
+    @field_validator("licensed_state", mode="before")
+    @classmethod
+    def normalize_state(cls, v: Optional[str]) -> Optional[str]:
+        """Strip whitespace and uppercase so 'tn' / 'TN' / ' Tn ' all become 'TN'."""
+        if v is None:
+            return None
+        return str(v).strip().upper() or None
+
+    @field_validator("licensed_city", mode="before")
+    @classmethod
+    def normalize_city(cls, v: Optional[str]) -> Optional[str]:
+        """Trim whitespace; blank strings collapse to None (title-cased on write)."""
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned.title() if cleaned else None
+
+    @field_validator("license_number", mode="before")
+    @classmethod
+    def strip_license_number(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return str(v).strip() or None
 
 
 class AgentCreateRequest(BaseModel):
@@ -82,6 +146,8 @@ class AgentResponse(BaseModel):
     email: str
     state_licensed: bool
     license_number: Optional[str]
+    licensed_city: Optional[str] = None
+    licensed_state: Optional[str] = None
     connection_status: str
     last_contacted_at: Optional[str]
     created_at: str
