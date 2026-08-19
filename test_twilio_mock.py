@@ -109,6 +109,12 @@ class MockDB:
                 if op["deleted_at"] is None and op["username"].lower() == (params[0] or "").lower():
                     return dict(op)
             return None
+        # inbound-call attribution lookup (attribute_inbound_call)
+        if "FROM call_logs WHERE call_sid" in q:
+            return dict(self.call_logs[params[0]]) if params[0] in self.call_logs else None
+        # org-guard lookup for the attribution tenant check (no org on test rows)
+        if "SELECT organization_id FROM" in q:
+            return None
         raise NotImplementedError(f"MockDB.fetchrow: {q[:100]}")
 
     async def fetch(self, query, *params):
@@ -120,17 +126,22 @@ class MockDB:
     async def execute(self, query, *params):
         q = " ".join(query.split())
         if q.startswith("INSERT INTO call_logs"):
-            # params: id, call_sid, lead_id, agent_id, duration, created_at
+            # params: id, call_sid, lead_id, agent_id, operator_id, created_at
             self.call_logs[params[1]] = {
                 "id": params[0],
                 "call_sid": params[1],
                 "lead_id": params[2],
                 "agent_id": params[3],
                 "direction": "outbound",
+                "operator_id": params[4],
                 "duration": 0,
-                "created_at": params[4],
+                "created_at": params[5],
             }
-        return "INSERT 0 1"
+        elif q.startswith("UPDATE call_logs SET operator_id"):
+            row = self.call_logs.get(params[1])
+            if row:
+                row["operator_id"] = params[0]
+        return "UPDATE 0"
 
 
 @pytest.fixture
@@ -193,6 +204,15 @@ def test_mock_call_endpoint_creates_call_log(client, db, auth_headers):
     assert row["created_at"]
 
 
+def test_mock_call_attributes_calling_operator(client, db, auth_headers):
+    """The mock row must credit the authenticated operator (JWT sub), or the
+    analytics leaderboard never sees dev calls."""
+    resp = client.post("/api/twilio/mock-call", json={"lead_id": "lead-1"}, headers=auth_headers)
+    assert resp.status_code == 200
+    row = db.call_logs[resp.json()["call_sid"]]
+    assert row["operator_id"] == "admin"
+
+
 def test_mock_call_endpoint_defaults_empty_attribution(client, db, auth_headers):
     resp = client.post("/api/twilio/mock-call", json={}, headers=auth_headers)
     assert resp.status_code == 200
@@ -200,10 +220,70 @@ def test_mock_call_endpoint_defaults_empty_attribution(client, db, auth_headers)
     row = db.call_logs[body["call_sid"]]
     assert row["lead_id"] is None
     assert row["agent_id"] is None
+    assert row["operator_id"] == "admin"
 
 
 def test_mock_call_endpoint_requires_auth(client):
     resp = client.post("/api/twilio/mock-call", json={"lead_id": "lead-1"})
+    assert resp.status_code == 401
+
+
+# ── 3b. inbound-call attribution endpoint ────────────────────────────────────
+def _seed_inbound_call(db, call_sid="CA-inbound-1", operator_id=None):
+    db.call_logs[call_sid] = {
+        "id": "log-inbound-1",
+        "call_sid": call_sid,
+        "lead_id": "lead-9",
+        "agent_id": None,
+        "direction": "inbound",
+        "operator_id": operator_id,
+        "duration": 574,
+        "created_at": _now(),
+    }
+
+
+def test_attribute_inbound_call_credits_operator(client, db, auth_headers):
+    _seed_inbound_call(db)
+    resp = client.post("/api/twilio/calls/attribute", json={"call_sid": "CA-inbound-1"}, headers=auth_headers)
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "attributed", "operator_id": "admin"}
+    assert db.call_logs["CA-inbound-1"]["operator_id"] == "admin"
+
+
+def test_attribute_inbound_call_is_idempotent(client, db, auth_headers):
+    _seed_inbound_call(db, operator_id="already-there")
+    resp = client.post("/api/twilio/calls/attribute", json={"call_sid": "CA-inbound-1"}, headers=auth_headers)
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "already_attributed", "operator_id": "already-there"}
+    assert db.call_logs["CA-inbound-1"]["operator_id"] == "already-there"
+
+
+def test_attribute_outbound_call_rejected(client, db, auth_headers):
+    db.call_logs["CA-outbound-1"] = {
+        "id": "log-outbound-1",
+        "call_sid": "CA-outbound-1",
+        "lead_id": "lead-1",
+        "agent_id": None,
+        "direction": "outbound",
+        "operator_id": None,
+        "duration": 651,
+        "created_at": _now(),
+    }
+    resp = client.post("/api/twilio/calls/attribute", json={"call_sid": "CA-outbound-1"}, headers=auth_headers)
+    assert resp.status_code == 400
+    body = resp.json()["detail"]
+    assert body["type"] == "https://dba-system.example.com/errors/invalid-call-direction"
+    assert db.call_logs["CA-outbound-1"]["operator_id"] is None
+
+
+def test_attribute_unknown_call_404(client, db, auth_headers):
+    resp = client.post("/api/twilio/calls/attribute", json={"call_sid": "CA-nope"}, headers=auth_headers)
+    assert resp.status_code == 404
+    assert resp.json()["detail"]["type"] == "https://dba-system.example.com/errors/not-found"
+
+
+def test_attribute_endpoint_requires_auth(client):
+    resp = client.post("/api/twilio/calls/attribute", json={"call_sid": "CA-inbound-1"})
     assert resp.status_code == 401
 
 

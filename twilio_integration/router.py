@@ -11,8 +11,8 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 
 from auth.service import AuthService
 from core.deps import ROLE_ADMIN, get_db, get_current_user, get_scoped_operator_ids, require_prospect_access
-from core.errors import problem as create_problem_detail
-from .schemas import MockCallRequest, SMSBatchRequest, DispositionCleanupRequest
+from core.errors import problem as create_problem_detail, not_found
+from .schemas import MockCallRequest, SMSBatchRequest, DispositionCleanupRequest, AttributeCallRequest
 from .security import verify_twilio_signature
 from .service import CallService, get_twilio_service, get_voice_token_ttl_seconds
 from .tasks import process_sms_batch
@@ -372,8 +372,62 @@ async def initiate_mock_call(
     """
     service = CallService(get_db(request))
     return await service.initiate_mock_call(
-        lead_id=req.lead_id, agent_id=req.agent_id
+        lead_id=req.lead_id,
+        agent_id=req.agent_id,
+        # The mock row must credit the calling operator (JWT sub = username)
+        # just like the real Twilio bridge does, or dev calls never appear
+        # on the analytics operator leaderboard.
+        operator_id=current_user.get("username"),
     )
+
+
+@router.post("/calls/attribute")
+async def attribute_inbound_call(
+    req: AttributeCallRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Attribute an answered inbound call to the operator who accepted it.
+
+    Inbound call_logs rows are created without an operator (the webhook
+    cannot know who answers), so the accepting operator's browser calls this
+    right after accept. Idempotent: the first acceptor wins; already-
+    attributed calls are returned as-is.
+    Protected: a valid operator JWT is required (P0-4).
+    """
+    service = CallService(get_db(request))
+    result = await service.attribute_inbound_call(
+        call_sid=req.call_sid,
+        operator_id=current_user.get("username"),
+        organization_id=current_user.get("organization_id"),
+    )
+    if result is None:
+        raise not_found("Call log entry not found.", instance=request.url.path)
+    if result["status"] == "not_inbound":
+        raise HTTPException(
+            status_code=400,
+            detail=create_problem_detail(
+                status_code=400,
+                error_type="https://dba-system.example.com/errors/invalid-call-direction",
+                title="Invalid Call Direction",
+                detail="Only inbound calls can be attributed to the answering operator.",
+                instance=request.url.path,
+            ),
+        )
+    if result["status"] == "org_mismatch":
+        raise HTTPException(
+            status_code=403,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/call-org-mismatch",
+                title="Organization Mismatch",
+                detail="This inbound call belongs to another organization.",
+                instance=request.url.path,
+            ),
+        )
+    return result
+
 
 @router.post("/disposition-cleanup")
 async def disposition_cleanup(

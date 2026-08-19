@@ -2,7 +2,10 @@
 backend/events/service.py
 
 Event service for database operations.
-Handles CRUD for polymorphic events (lead follow-ups, agent meetings).
+Handles CRUD for polymorphic events (lead follow-ups, agent meetings) plus
+recurring follow-up series: weekly instances materialized as real rows,
+lazily extended on read (rolling window), cancelable per-instance or for the
+whole series.
 
 Maps the API field `notes` to the DB column `outcome_notes`
 to match the SYSTEM_DESIGN.md schema.
@@ -12,22 +15,82 @@ Lifecycle rules (DIAGRAMS.md 6c):
   manual user deletion (trash), keeping historical timelines intact.
 - Finished/called-off events are marked via the `status` column
   ('Completed'/'Canceled'), never via soft-delete.
+
+Recurrence model (migration 025): every instance is a real events row whose
+denormalized recurrence_* columns link it to its series. Creating a series
+materializes all pattern dates from the start date through the rolling
+horizon; `expand_recurrences()` (called on reads) extends the window forward
+as time passes. Per-instance status transitions keep working on single rows,
+and canceling the series stamps recurrence_canceled_at on every row (which
+stops expansion) while flipping still-Pending instances to Canceled.
 """
 
 from __future__ import annotations
 
+import json
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import asyncpg
 
 from events.schemas import CreateEventRequest, UpdateEventRequest
+
+# Rolling horizon: a new series materializes instances through today+90 days,
+# and every read lazily extends any series whose furthest instance has fallen
+# behind the same cutoff. Bounded materialization keeps the calendar, agenda,
+# analytics, and briefing queries fast while follow-ups keep recurring until
+# the series is canceled (or its optional end date passes).
+RECURRENCE_HORIZON_DAYS = 90
+
+# Shared event column list so recurrence fields appear on every SELECT/RETURNING
+# without drifting between call sites. `notes` maps outcome_notes.
+_EVENT_COLS = """
+    id, lead_id, agent_id, event_time, outcome_notes AS notes,
+    status, created_at, updated_at,
+    recurrence_id, recurrence_start, recurrence_weekdays,
+    recurrence_times, recurrence_until, recurrence_canceled_at
+"""
+
+
+def compute_recurrence_instances(
+    start_date: str,
+    weekdays: list[int],
+    times: dict[str, str],
+    until: str | None,
+    cutoff: str,
+) -> list[str]:
+    """Return ISO-8601 event_time strings for every pattern date in the
+    inclusive window [start_date, min(until, cutoff)] (YYYY-MM-DD inputs).
+
+    Pure function, no DB access: each matching weekday gets its own "HH:MM"
+    time from the per-day map. The start date's own time is irrelevant — the
+    per-weekday times fully define the schedule.
+    """
+    out: list[str] = []
+    cursor = date.fromisoformat(start_date)
+    end = date.fromisoformat(cutoff)
+    if until:
+        until_date = date.fromisoformat(until)
+        end = until_date if until_date < end else end
+
+    while cursor <= end:
+        t = times.get(str(cursor.isoweekday()))
+        if t:
+            out.append(f"{cursor.isoformat()}T{t}:00")
+        cursor += timedelta(days=1)
+    return out
+
 
 class EventService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
 
     async def create_event(self, data: CreateEventRequest, operator_id: str | None = None, organization_id: str | None = None) -> dict | None:
+        if data.recurrence_weekdays is not None or data.recurrence_times is not None:
+            # Recurring series: materialize every instance now (the request
+            # validator guarantees all-or-none recurrence fields).
+            return await self._create_recurring_series(data, operator_id, organization_id)
+
         event_id = str(uuid.uuid4())
         now_utc = datetime.now(timezone.utc).isoformat()
 
@@ -42,15 +105,98 @@ class EventService:
         )
 
         row = await self.db.fetchrow(
-            """
-            SELECT id, lead_id, agent_id, event_time,
-                   outcome_notes AS notes,
-                   status, created_at, updated_at
+            f"""
+            SELECT {_EVENT_COLS}
             FROM events WHERE id = $1
             """,
             event_id
         )
         return dict(row) if row else None
+
+    async def _create_recurring_series(
+        self, data: CreateEventRequest, operator_id: str | None, organization_id: str | None
+    ) -> dict:
+        """Create a recurring follow-up series and its initial instances."""
+        start_date = data.event_time[:10]
+        cutoff = (date.today() + timedelta(days=RECURRENCE_HORIZON_DAYS)).isoformat()
+        instances = compute_recurrence_instances(
+            start_date,
+            data.recurrence_weekdays,
+            data.recurrence_times,
+            data.recurrence_until,
+            cutoff,
+        )
+
+        if not instances:
+            raise ValueError(
+                "Recurring follow-up pattern produced no occurrences in its window. "
+                "Pick a start date before the end date."
+            )
+
+        recurrence_id = str(uuid.uuid4())
+        now_utc = datetime.now(timezone.utc).isoformat()
+        weekdays_json = json.dumps(data.recurrence_weekdays)
+        times_json = json.dumps(data.recurrence_times)
+
+        rows = []
+        for event_time in instances:
+            rows.append({
+                "id": str(uuid.uuid4()),
+                "lead_id": data.lead_id,
+                "agent_id": data.agent_id,
+                "event_time": event_time,
+                "notes": data.notes,
+                "operator_id": operator_id,
+                "organization_id": organization_id,
+                "created_at": now_utc,
+                "updated_at": now_utc,
+                "recurrence_id": recurrence_id,
+                "recurrence_start": start_date,
+                "recurrence_weekdays": weekdays_json,
+                "recurrence_times": times_json,
+                "recurrence_until": data.recurrence_until,
+                "recurrence_canceled_at": None,
+            })
+
+        await self._insert_events(rows)
+
+        return {
+            "recurrence_id": recurrence_id,
+            "event_count": len(rows),
+            "next_occurrence": instances[0],
+        }
+
+    async def _insert_events(self, rows: list[dict]) -> None:
+        """Insert many event rows atomically (transaction when the db is a pool)."""
+        sql = """
+            INSERT INTO events (id, lead_id, agent_id, event_time, outcome_notes,
+                                status, operator_id, created_at, updated_at,
+                                organization_id, recurrence_id, recurrence_start,
+                                recurrence_weekdays, recurrence_times,
+                                recurrence_until, recurrence_canceled_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+        """
+
+        async def run(conn) -> None:
+            for r in rows:
+                await conn.execute(
+                    sql,
+                    r["id"], r["lead_id"], r["agent_id"], r["event_time"],
+                    r["notes"], "Pending", r["operator_id"], r["created_at"],
+                    r["updated_at"], r["organization_id"], r["recurrence_id"],
+                    r["recurrence_start"], r["recurrence_weekdays"],
+                    r["recurrence_times"], r["recurrence_until"],
+                    r["recurrence_canceled_at"],
+                )
+
+        if hasattr(self.db, "acquire"):
+            # Pool: one transaction so a partial series can never be left behind.
+            async with self.db.acquire() as conn:
+                async with conn.transaction():
+                    await run(conn)
+        else:
+            # Plain connection (tests): still insert as issued.
+            await run(self.db)
 
     async def get_events(
         self,
@@ -60,6 +206,10 @@ class EventService:
         organization_id: str | None = None,
     ) -> list[dict]:
         """Fetch pending events optionally filtered by agent_id, lead_id, or date (YYYY-MM-DD)."""
+        # Lazy rolling-window expansion keeps recurring series materialized
+        # far enough ahead that list views show their upcoming instances.
+        await self.expand_recurrences(organization_id)
+
         conditions = ["deleted_at IS NULL"]
         params = []
         idx = 1
@@ -89,9 +239,7 @@ class EventService:
         where_clause = " AND ".join(conditions)
         
         query = f"""
-            SELECT id, lead_id, agent_id, event_time,
-                   outcome_notes AS notes,
-                   status, created_at, updated_at
+            SELECT {_EVENT_COLS}
             FROM events 
             WHERE {where_clause}
             ORDER BY event_time ASC
@@ -123,10 +271,8 @@ class EventService:
             return None
             
         row = await self.db.fetchrow(
-            """
-            SELECT id, lead_id, agent_id, event_time,
-                   outcome_notes AS notes,
-                   status, created_at, updated_at
+            f"""
+            SELECT {_EVENT_COLS}
             FROM events WHERE id = $1
             """,
             event_id
@@ -182,10 +328,8 @@ class EventService:
                 organization_id
             )
             rows = await self.db.fetch(
-                """
-                SELECT id, lead_id, agent_id, event_time,
-                       outcome_notes AS notes,
-                       status, created_at, updated_at
+                f"""
+                SELECT {_EVENT_COLS}
                 FROM events WHERE deleted_at IS NOT NULL AND organization_id = $3
                 ORDER BY deleted_at DESC LIMIT $1 OFFSET $2
                 """,
@@ -194,10 +338,8 @@ class EventService:
         else:
             total = await self.db.fetchval("SELECT COUNT(*) FROM events WHERE deleted_at IS NOT NULL")
             rows = await self.db.fetch(
-                """
-                SELECT id, lead_id, agent_id, event_time,
-                       outcome_notes AS notes,
-                       status, created_at, updated_at
+                f"""
+                SELECT {_EVENT_COLS}
                 FROM events WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT $1 OFFSET $2
                 """,
                 per_page, offset
@@ -207,10 +349,8 @@ class EventService:
     async def _fetch_event(self, event_id: str) -> dict | None:
         """Shared SELECT for the event response shape (notes maps outcome_notes)."""
         row = await self.db.fetchrow(
-            """
-            SELECT id, lead_id, agent_id, event_time,
-                   outcome_notes AS notes,
-                   status, created_at, updated_at
+            f"""
+            SELECT {_EVENT_COLS}
             FROM events WHERE id = $1
             """,
             event_id
@@ -219,6 +359,19 @@ class EventService:
 
     async def update_event(self, event_id: str, data: UpdateEventRequest, organization_id: str | None = None) -> dict | None:
         now_utc = datetime.now(timezone.utc).isoformat()
+
+        # Reviving a single Canceled instance of a canceled series (Restore in
+        # the day modal) also revives the whole series: clear the cancel marker
+        # so lazy expansion resumes generating future instances. Only applies
+        # to a real PATCH (not the no-op path).
+        recurrence_id_to_revive: str | None = None
+        if data.status == "Pending":
+            series_row = await self.db.fetchrow(
+                "SELECT recurrence_id FROM events WHERE id = $1 AND deleted_at IS NULL",
+                event_id
+            )
+            if series_row and series_row["recurrence_id"]:
+                recurrence_id_to_revive = series_row["recurrence_id"]
 
         updates = []
         values = []
@@ -267,8 +420,159 @@ class EventService:
             UPDATE events
             SET {', '.join(updates)}
             WHERE id = ${id_idx} AND deleted_at IS NULL{org_clause}
-            RETURNING id, lead_id, agent_id, event_time, outcome_notes AS notes, status, created_at, updated_at
+            RETURNING {_EVENT_COLS}
         """
         
         row = await self.db.fetchrow(query, *values)
+        if row and recurrence_id_to_revive:
+            # Resurrect the series: without this, a restored instance would show
+            # as Pending while the series stayed permanently dead.
+            org_clause = " AND organization_id = $3" if organization_id else ""
+            params = [now_utc, recurrence_id_to_revive, organization_id] if organization_id else [now_utc, recurrence_id_to_revive]
+            await self.db.execute(
+                f"""UPDATE events
+                    SET recurrence_canceled_at = NULL, updated_at = $1
+                    WHERE recurrence_id = $2 AND recurrence_canceled_at IS NOT NULL
+                    {org_clause}""",
+                *params
+            )
         return dict(row) if row else None
+
+    # ── Recurring series: lazy expansion + whole-series cancel ──────────────
+
+    async def expand_recurrences(self, organization_id: str | None = None) -> int:
+        """Extend recurring series whose furthest instance has fallen behind the
+        rolling cutoff (called on reads). Returns the number of new instances
+        inserted.
+
+        Dedupes against already-existing instances so rescheduled/canceled
+        rows are never re-created; the group query only finds series with
+        MAX(event_time) < cutoff, so series created this window are skipped
+        until the cutoff rolls forward.
+        """
+        cutoff = (date.today() + timedelta(days=RECURRENCE_HORIZON_DAYS)).isoformat()
+        org_clause = " AND organization_id = $2" if organization_id else ""
+        params = [cutoff, organization_id] if organization_id else [cutoff]
+
+        groups = await self.db.fetch(
+            f"""
+            SELECT recurrence_id,
+                   MIN(recurrence_start) AS start_date,
+                   MIN(recurrence_weekdays) AS weekdays,
+                   MIN(recurrence_times) AS times,
+                   MIN(recurrence_until) AS until_date
+            FROM events
+            WHERE recurrence_id IS NOT NULL
+              AND recurrence_canceled_at IS NULL
+              AND deleted_at IS NULL
+              {org_clause}
+            GROUP BY recurrence_id
+            HAVING MAX(event_time) < $1
+            """,
+            *params
+        )
+
+        total = 0
+        for group in groups:
+            recurrence_id = group["recurrence_id"]
+            start_date = group["start_date"]
+            until = group["until_date"]
+
+            try:
+                weekdays = json.loads(group["weekdays"]) if group["weekdays"] else []
+                times = json.loads(group["times"]) if group["times"] else {}
+            except (ValueError, TypeError):
+                # Defensive: a corrupt rule on an old row must not crash reads.
+                continue
+
+            if not weekdays or not times:
+                continue
+
+            # Dedupe against instances that already exist (rescheduled or
+            # previously generated rows are never re-created with old times).
+            new_times = await self._filter_new_instances(
+                compute_recurrence_instances(start_date, weekdays, times, until, cutoff),
+                recurrence_id,
+            )
+            total += len(new_times)
+            if new_times:
+                template = await self.db.fetchrow(
+                    """SELECT lead_id, agent_id, outcome_notes AS notes, operator_id, organization_id
+                       FROM events
+                       WHERE recurrence_id = $1 AND deleted_at IS NULL
+                       ORDER BY event_time ASC LIMIT 1""",
+                    recurrence_id,
+                )
+                if not template:
+                    continue
+                rows = []
+                for event_time in new_times:
+                    rows.append({
+                        "id": str(uuid.uuid4()),
+                        "lead_id": template["lead_id"],
+                        "agent_id": template["agent_id"],
+                        "event_time": event_time,
+                        "notes": template["notes"],
+                        "operator_id": template["operator_id"],
+                        "organization_id": template["organization_id"],
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                        "recurrence_id": recurrence_id,
+                        "recurrence_start": start_date,
+                        "recurrence_weekdays": json.dumps(weekdays),
+                        "recurrence_times": json.dumps(times),
+                        "recurrence_until": until,
+                        "recurrence_canceled_at": None,
+                    })
+                await self._insert_events(rows)
+
+        return total
+
+    async def _filter_new_instances(self, candidate_times: list[str], recurrence_id: str) -> list[str]:
+        """Drop candidate instances that already exist in the series, so a
+        rescheduled (moved) or previously-generated occurrence is never
+        re-created with its original time."""
+        if not candidate_times:
+            return candidate_times
+        existing_rows = await self.db.fetch(
+            "SELECT event_time FROM events WHERE recurrence_id = $1",
+            recurrence_id,
+        )
+        existing = {row["event_time"] for row in existing_rows}
+        return [ts for ts in candidate_times if ts not in existing]
+
+    async def cancel_recurring_series(self, recurrence_id: str, organization_id: str | None = None) -> int:
+        """Cancel a whole recurring follow-up series.
+
+        Stamps recurrence_canceled_at on every remaining instance (which stops
+        lazy expansion for good) and flips still-Pending instances to
+        Canceled. Completed history keeps its status. Returns the number of
+        Pending instances canceled.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        org_clause = " AND organization_id = $2" if organization_id else ""
+        params = [now, recurrence_id, organization_id] if organization_id else [now, recurrence_id]
+
+        async def run(conn) -> str:
+            await conn.execute(
+                f"""UPDATE events
+                    SET recurrence_canceled_at = $1, updated_at = $1
+                    WHERE recurrence_id = $2 AND deleted_at IS NULL{org_clause}""",
+                *params
+            )
+            status = await conn.execute(
+                f"""UPDATE events
+                    SET status = 'Canceled', updated_at = $1
+                    WHERE recurrence_id = $2 AND deleted_at IS NULL AND status = 'Pending'{org_clause}""",
+                *params
+            )
+            return status
+
+        if hasattr(self.db, "acquire"):
+            async with self.db.acquire() as conn:
+                async with conn.transaction():
+                    status = await run(conn)
+        else:
+            status = await run(self.db)
+
+        return int(status.split()[-1])

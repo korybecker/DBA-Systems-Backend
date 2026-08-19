@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncpg
 
+from events.service import EventService
+
 
 class CalendarService:
     """Service class for calendar queries."""
@@ -31,6 +33,10 @@ class CalendarService:
         year, month, days (date -> list of CalendarDayItem-shaped dicts),
         total_count, day_counts.
         """
+        # Lazy rolling-window expansion: recurring series stay materialized
+        # through the horizon so the month grid always shows upcoming instances.
+        await EventService(self.db).expand_recurrences(organization_id)
+
         start_date = f"{year:04d}-{month:02d}-01"
         next_month = month % 12 + 1
         next_year = year + (month // 12)
@@ -47,7 +53,9 @@ class CalendarService:
                 l.address, l.kanban_stage, l.owner_name, l.owner_phone,
                 l.owner_email, l.listed_price, l.lead_source,
                 e.outcome_notes AS lead_notes,
-                a.full_name AS agent_name, a.phone AS agent_phone, a.email AS agent_email
+                a.full_name AS agent_name, a.phone AS agent_phone, a.email AS agent_email,
+                e.recurrence_id, e.recurrence_start, e.recurrence_weekdays,
+                e.recurrence_times, e.recurrence_until, e.recurrence_canceled_at
             FROM events e
             LEFT JOIN leads l ON e.lead_id = l.id
             LEFT JOIN agents a ON e.agent_id = a.id
@@ -81,6 +89,11 @@ class CalendarService:
                 "lead_source": row["lead_source"], "lead_notes": row["lead_notes"],
                 "agent_name": row["agent_name"], "agent_phone": row["agent_phone"],
                 "agent_email": row["agent_email"],
+                "recurrence_id": row["recurrence_id"], "recurrence_start": row["recurrence_start"],
+                "recurrence_weekdays": row["recurrence_weekdays"],
+                "recurrence_times": row["recurrence_times"],
+                "recurrence_until": row["recurrence_until"],
+                "recurrence_canceled_at": row["recurrence_canceled_at"],
             }
 
             if date_key not in days:

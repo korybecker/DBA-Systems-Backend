@@ -72,12 +72,15 @@ async def init_database() -> None:
             ('agent-callbacks-list', 'Agent: Callbacks'),
             ('agent-nurture-list', 'Agent: Nurture'),
             ('agent-active-deals-list', 'Agent: Active Deals'),
-            # Source-based agent pipelines: manually-added agents with
-            # source='Facebook' / 'Referral' are auto-assigned here (see
-            # agents/service.py SOURCE_TO_SYSTEM_LIST), so they are power-
-            # dialable from the Agents page like Nurture / Active Deals.
+            # Source-based agent pipelines: agents created with these sources
+            # are auto-assigned here (see agents/service.py
+            # SOURCE_TO_SYSTEM_LIST), so they are power-dialable from the
+            # Agents page like Nurture / Active Deals. 'Website' holds every
+            # agent that self-registered through the public main-website form
+            # (POST /api/agents/signup).
             ('agent-facebook-list', 'Facebook'),
             ('agent-referral-list', 'Referral'),
+            ('agent-website-list', 'Website'),
         ]
         for list_id, list_name in system_lists:
             await conn.execute("""

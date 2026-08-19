@@ -19,7 +19,7 @@ class CallActivity(BaseModel):
     agent_dials: int
     total_dials: int
     conversations: int
-    contact_rate: float                    # conversations / total_dials (0-1)
+    contact_rate: float                    # conversations / (total_dials + inbound_calls) (0-1)
     avg_conversation_seconds: float
     inbound_calls: int
     missed_inbound: int
@@ -106,7 +106,7 @@ class SourceRow(BaseModel):
     leads: int
     dials: int
     conversations: int
-    contact_rate: float
+    contact_rate: float                    # conversations / (dials + inbound_calls) (0-1)
     offers: int
     contracts: int
     offer_rate: float                      # offers / leads
@@ -119,7 +119,7 @@ class AgentSourceRow(BaseModel):
     agents: int
     dials: int
     conversations: int
-    contact_rate: float
+    contact_rate: float                    # conversations / (dials + inbound_calls) (0-1)
     nurtured: int
     active_deals: int
     conversion_rate: float                 # active_deals / agents
@@ -139,7 +139,7 @@ class OperatorRow(BaseModel):
     operator_id: str
     dials: int
     conversations: int
-    contact_rate: float
+    contact_rate: float                    # conversations / (dials + inbound_calls) (0-1)
     avg_conversation_seconds: float
     followups_scheduled: int
     offers_submitted: int

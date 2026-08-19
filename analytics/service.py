@@ -236,6 +236,12 @@ class AnalyticsService:
               )"""
             calls_params.append(organization_id)
 
+        # A conversation is any call that reached a human, regardless of
+        # direction: an answered inbound call (the caller dialed us and the
+        # operator picked up) is just as much a conversation as an answered
+        # outbound dial. Excluding inbound calls undercounted Conversations
+        # and skewed the average length (e.g. one outbound + one inbound
+        # conversation reported as a single conversation).
         calls = await self.db.fetchrow(
             f"""
             SELECT
@@ -243,12 +249,12 @@ class AnalyticsService:
                 COUNT(*) FILTER (WHERE direction = 'outbound' AND agent_id IS NOT NULL) AS agent_dials,
                 COUNT(*) FILTER (WHERE direction = 'outbound') AS total_dials,
                 COUNT(*) FILTER (
-                    WHERE direction = 'outbound'
+                    WHERE direction IN ('outbound', 'inbound')
                       AND COALESCE(duration, 0) > 30
                       AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
                 ) AS conversations,
                 COALESCE(AVG(duration) FILTER (
-                    WHERE direction = 'outbound' AND COALESCE(duration, 0) > 30
+                    WHERE direction IN ('outbound', 'inbound') AND COALESCE(duration, 0) > 30
                 ), 0) AS avg_conversation_seconds,
                 COUNT(*) FILTER (WHERE direction = 'inbound') AS inbound_calls,
                 COUNT(*) FILTER (WHERE direction = 'inbound' AND disposition IN ('missed', 'busy')) AS missed_inbound,
@@ -343,6 +349,8 @@ class AnalyticsService:
 
         total_dials = calls["total_dials"] or 0
         conversations = calls["conversations"] or 0
+        inbound_calls = calls["inbound_calls"] or 0
+        total_calls = total_dials + inbound_calls
 
         return {
             "calls": {
@@ -350,9 +358,13 @@ class AnalyticsService:
                 "agent_dials": calls["agent_dials"] or 0,
                 "total_dials": total_dials,
                 "conversations": conversations,
-                "contact_rate": (conversations / total_dials) if total_dials else 0.0,
+                # Share of ALL calls (outbound dials + inbound) that became a
+                # conversation. Inbound conversations sit in the numerator, so
+                # the denominator must include inbound calls or the rate could
+                # exceed 100%.
+                "contact_rate": (conversations / total_calls) if total_calls else 0.0,
                 "avg_conversation_seconds": float(calls["avg_conversation_seconds"] or 0),
-                "inbound_calls": calls["inbound_calls"] or 0,
+                "inbound_calls": inbound_calls,
                 "missed_inbound": calls["missed_inbound"] or 0,
                 "vm_drops": calls["vm_drops"] or 0,
             },
@@ -636,8 +648,9 @@ class AnalyticsService:
                     NULLIF(l.offer_submitted_at, '')::timestamptz - NULLIF(l.created_at, '')::timestamptz
                 )) / 86400.0) FILTER (WHERE l.offer_submitted_at IS NOT NULL) AS avg_days_to_offer,
                 COUNT(c.id) FILTER (WHERE c.direction = 'outbound') AS dials,
+                COUNT(c.id) FILTER (WHERE c.direction = 'inbound') AS inbound_calls,
                 COUNT(c.id) FILTER (
-                    WHERE c.direction = 'outbound'
+                    WHERE c.direction IN ('outbound', 'inbound')
                       AND COALESCE(c.duration, 0) > 30
                       AND COALESCE(c.disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
                 ) AS conversations
@@ -657,6 +670,8 @@ class AnalyticsService:
             leads = r["leads"] or 0
             dials = r["dials"] or 0
             conversations = r["conversations"] or 0
+            inbound_calls = r["inbound_calls"] or 0
+            total_calls = dials + inbound_calls
             offers = r["offers"] or 0
             contracts = r["contracts"] or 0
             sources.append({
@@ -664,7 +679,9 @@ class AnalyticsService:
                 "leads": leads,
                 "dials": dials,
                 "conversations": conversations,
-                "contact_rate": (conversations / dials) if dials else 0.0,
+                # Both-direction contact rate, mirroring the activity card:
+                # conversations over dials + inbound calls for this source.
+                "contact_rate": (conversations / total_calls) if total_calls else 0.0,
                 "offers": offers,
                 "contracts": contracts,
                 "offer_rate": (offers / leads) if leads else 0.0,
@@ -688,8 +705,9 @@ class AnalyticsService:
                 COUNT(DISTINCT a.id) FILTER (WHERE a.connection_status = 'Nurture') AS nurtured,
                 COUNT(DISTINCT a.id) FILTER (WHERE a.connection_status = 'Active Deals') AS active_deals,
                 COUNT(c.id) FILTER (WHERE c.direction = 'outbound') AS dials,
+                COUNT(c.id) FILTER (WHERE c.direction = 'inbound') AS inbound_calls,
                 COUNT(c.id) FILTER (
-                    WHERE c.direction = 'outbound'
+                    WHERE c.direction IN ('outbound', 'inbound')
                       AND COALESCE(c.duration, 0) > 30
                       AND COALESCE(c.disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
                 ) AS conversations
@@ -709,13 +727,15 @@ class AnalyticsService:
             agents = r["agents"] or 0
             dials = r["dials"] or 0
             conversations = r["conversations"] or 0
+            inbound_calls = r["inbound_calls"] or 0
+            total_calls = dials + inbound_calls
             active_deals = r["active_deals"] or 0
             agent_sources.append({
                 "source": r["source"],
                 "agents": agents,
                 "dials": dials,
                 "conversations": conversations,
-                "contact_rate": (conversations / dials) if dials else 0.0,
+                "contact_rate": (conversations / total_calls) if total_calls else 0.0,
                 "nurtured": r["nurtured"] or 0,
                 "active_deals": active_deals,
                 "conversion_rate": (active_deals / agents) if agents else 0.0,
@@ -743,13 +763,14 @@ class AnalyticsService:
                 SELECT
                     operator_id,
                     COUNT(*) FILTER (WHERE direction = 'outbound') AS dials,
+                    COUNT(*) FILTER (WHERE direction = 'inbound') AS inbound_calls,
                     COUNT(*) FILTER (
-                        WHERE direction = 'outbound'
+                        WHERE direction IN ('outbound', 'inbound')
                           AND COALESCE(duration, 0) > 30
                           AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
                     ) AS conversations,
                     COALESCE(AVG(duration) FILTER (
-                        WHERE direction = 'outbound' AND COALESCE(duration, 0) > 30
+                        WHERE direction IN ('outbound', 'inbound') AND COALESCE(duration, 0) > 30
                     ), 0) AS avg_conversation_seconds
                 FROM call_logs
                 WHERE operator_id IS NOT NULL AND created_at >= $1 AND created_at < $2{ops_org}
@@ -773,6 +794,7 @@ class AnalyticsService:
             SELECT
                 COALESCE(c.operator_id, f.operator_id, o.operator_id) AS operator_id,
                 COALESCE(c.dials, 0) AS dials,
+                COALESCE(c.inbound_calls, 0) AS inbound_calls,
                 COALESCE(c.conversations, 0) AS conversations,
                 COALESCE(c.avg_conversation_seconds, 0) AS avg_conversation_seconds,
                 COALESCE(f.followups_scheduled, 0) AS followups_scheduled,
@@ -790,11 +812,15 @@ class AnalyticsService:
         for r in rows:
             dials = r["dials"] or 0
             conversations = r["conversations"] or 0
+            inbound_calls = r["inbound_calls"] or 0
+            total_calls = dials + inbound_calls
             operators.append({
                 "operator_id": r["operator_id"],
                 "dials": dials,
                 "conversations": conversations,
-                "contact_rate": (conversations / dials) if dials else 0.0,
+                # Same both-direction contact-rate definition as the activity
+                # card: conversations over dials + inbound calls (0-1).
+                "contact_rate": (conversations / total_calls) if total_calls else 0.0,
                 "avg_conversation_seconds": float(r["avg_conversation_seconds"] or 0),
                 "followups_scheduled": r["followups_scheduled"] or 0,
                 "offers_submitted": r["offers_submitted"] or 0,
