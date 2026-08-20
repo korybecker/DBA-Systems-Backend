@@ -360,7 +360,13 @@ class SmsService:
                 "they must reply START/YES to re-enable."
             )
 
-        final_body = _truncate_to_160(resolve_spintax(body))
+        # Variables substitute BEFORE spintax (the spintax regex would
+        # otherwise mangle {{ double-braced }} tokens). 1:1 bodies may carry
+        # template variables picked from the SmsThread template picker.
+        substituted = await self._substitute_message_variables(
+            body, contact, operator_id
+        )
+        final_body = _truncate_to_160(resolve_spintax(substituted))
         now = _now()
 
         sid = await self.twilio.send_sms_async(to=contact["phone"], body=final_body)
@@ -417,6 +423,46 @@ class SmsService:
             "message_sid": sid,
             "created_at": now,
         }
+
+    async def _substitute_message_variables(
+        self, body: str, contact: dict, operator_id: Optional[str]
+    ) -> str:
+        """Substitute {{ }} template variables in a 1:1 body (no-op when the
+        body carries none). Runs BEFORE resolve_spintax — same ordering rule
+        as the batch path."""
+        if "{{" not in body:
+            return body
+        row = contact["row"] or {}
+        variables: dict[str, str] = {
+            "agent_name": contact["name"] or "there",
+            "homeowner_name": contact["name"] or "there",
+            "property_address": row.get("address") or self._latest_property_address(contact["entity_id"])
+            or "your property",
+            "city_state": self._buyer_market_label(contact),
+            "beds": "—",
+            "baths": "—",
+            "price": "$—",
+        }
+        if operator_id:
+            op = await self.db.fetchrow(
+                "SELECT first_name, last_name FROM operators WHERE LOWER(username) = LOWER($1)",
+                operator_id,
+            )
+            if op:
+                full = f"{op.get('first_name') or ''} {op.get('last_name') or ''}".strip()
+                if full:
+                    variables["operator_name"] = full
+        return _substitute_variables(body, variables)
+
+    @staticmethod
+    def _buyer_market_label(contact: dict) -> str:
+        markets = (contact.get("row") or {}).get("markets") or []
+        if markets:
+            first = markets[0]
+            if first.get("city"):
+                return f"{first['city']}, {first['state']}"
+            return first.get("state") or "your area"
+        return "your area"
 
     @staticmethod
     async def _bump_last_contacted(conn, kind: str, entity_id: str, now: str) -> None:
