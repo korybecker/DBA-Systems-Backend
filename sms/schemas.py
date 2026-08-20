@@ -94,6 +94,27 @@ class SmsBatchRequest(BaseModel):
         ..., max_length=BATCH_MAX_RECIPIENTS,
         description="Recipients to text; deduplicated by (kind, entity_id).",
     )
+    list_ids: list[str] = Field(
+        default_factory=list, max_length=16,
+        description=(
+            "Campaign list IDs this batch originates from (the composer's "
+            "selected prospect/agent lists). The lists are stamped "
+            "last_texted_at when the batch queues so the UI can tag them "
+            "as Texted."
+        ),
+    )
+
+    @field_validator("list_ids")
+    @classmethod
+    def _dedupe_list_ids(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for lid in v:
+            lid = lid.strip()
+            if lid and lid not in seen:
+                seen.add(lid)
+                out.append(lid)
+        return out
 
     @field_validator("body")
     @classmethod

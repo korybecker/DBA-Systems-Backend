@@ -29,3 +29,4 @@ class CampaignListResponse(BaseModel):
     claimed_by_user_id: Optional[str] = None
     claimed_by_name: Optional[str] = None
     claimed_at: Optional[str] = None
+    last_texted_at: Optional[str] = None

@@ -131,18 +131,21 @@ async def send_sms_batch(
     current_user: dict = Depends(get_current_user),
 ):
     """
-    POST /api/sms/batch  {template_key | body, recipients}
+    POST /api/sms/batch  {template_key | body, recipients, list_ids?}
 
     Resolves every recipient, skips out-of-scope / DNC / missing contacts
-    (per-kind scope — a mixed batch never 403s the whole request), then
-    queues the actual sends as a BackgroundTask. Returns 202 immediately
-    with {queued_count, skipped_count, skipped}.
+    (per-kind scope — a mixed batch never 403s the whole request), dedupes
+    phone numbers batch-wide (one send per unique number), then queues the
+    actual sends as a BackgroundTask. Returns 202 immediately with
+    {queued_count, skipped_count, skipped}. `list_ids` marks the originating
+    campaign lists as Texted (last_texted_at) on the sidebars.
     """
     service = SmsService(get_db(request))
     return await service.send_batch(
         template_key=data.template_key,
         body=data.body,
         recipients=[r.model_dump() for r in data.recipients],
+        list_ids=data.list_ids,
         user=current_user,
         background_tasks=background_tasks,
     )

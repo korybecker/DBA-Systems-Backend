@@ -52,6 +52,7 @@ class MockDB:
         self.agents: dict[str, dict] = {}
         self.leads: dict[str, dict] = {}
         self.buyers: dict[str, dict] = {}
+        self.campaign_lists: dict[str, dict] = {}
         self.conversations: dict[str, dict] = {}
         self.messages: list[dict] = []
         self.reads: dict[tuple[str, str], str] = {}
@@ -102,6 +103,15 @@ class MockDB:
             "email": f"{buyer_id}@example.com", "organization_id": org,
             "do_not_contact": do_not_contact, "deleted_at": None,
             "updated_at": _now(), "markets": markets or [],
+        }
+
+    def add_campaign_list(self, list_id, name=None, org=None,
+                          last_texted_at=None):
+        self.campaign_lists[list_id] = {
+            "id": list_id, "name": name or list_id.replace("-", " ").title(),
+            "created_at": _now(), "list_type": "PROSPECT",
+            "organization_id": org, "deleted_at": None,
+            "last_texted_at": last_texted_at,
         }
 
     def add_conversation(self, conv_id, org, kind, entity_id, phone,
@@ -246,6 +256,17 @@ class MockDB:
                         and conv["entity_id"] == entity_id and not conv.get("deleted_at")):
                     return dict(conv)
             return None
+        # create_or_get_conversation phone-digit fallback (conversation already
+        # exists for this number even though the entity lookup missed).
+        if q.startswith("SELECT * FROM sms_conversations WHERE organization_id = $1 AND RIGHT(REGEXP_REPLACE(contact_phone"):
+            org, digits = params[0], params[1]
+            matches = [
+                dict(conv) for conv in self.conversations.values()
+                if conv["organization_id"] == org and not conv.get("deleted_at")
+                and _digits_key(conv.get("contact_phone")) == digits
+            ]
+            matches.sort(key=lambda c: c.get("created_at") or "")
+            return matches[0] if matches else None
         if q.startswith("SELECT * FROM sms_conversations WHERE organization_id = $1 AND entity_kind = 'unknown'"):
             org, phone = params[0], params[1]
             for conv in self.conversations.values():
@@ -540,6 +561,19 @@ class MockDB:
                 "created_at": params[5],
             })
             return "INSERT 0 1"
+        # ── campaign list "Texted" stamping (SmsService._mark_lists_texted) ──
+        if q.startswith("UPDATE campaign_lists SET last_texted_at"):
+            org = params[2] if len(params) > 2 else None
+            updated = 0
+            for list_id in params[1]:
+                row = self.campaign_lists.get(list_id)
+                if row is None or row.get("deleted_at"):
+                    continue
+                if org is not None and row.get("organization_id") and row["organization_id"] != org:
+                    continue
+                row["last_texted_at"] = params[0]
+                updated += 1
+            return f"UPDATE {updated}"
         raise AssertionError(f"MockDB.execute unhandled: {q}")
 
     async def executemany(self, query, args):

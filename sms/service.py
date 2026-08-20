@@ -702,18 +702,33 @@ class SmsService:
         recipients: list[dict],
         user: dict,
         background_tasks: Optional[BackgroundTasks],
+        list_ids: Optional[list[str]] = None,
     ) -> SmsBatchResponse:
         """
         Queue a batch text. Per-recipient resolution + scope + DNC checks run
         synchronously so the 202 response carries accurate queued/skipped
         counts; the actual sends run as a BackgroundTask (the in-app queue)
         with per-recipient try/except so one failure never aborts the rest.
+
+        Phone dedup is batch-wide: a digit-normalized number is texted only
+        once per batch even when it appears on multiple recipients (e.g. a
+        multi-property owner holding several lead rows). Entities whose
+        numbers were covered — including entities deduped away — are still
+        delisted from the No Answer lists (they were contacted). `list_ids`
+        are stamped last_texted_at (the UI "Texted" tag).
         """
         if len(recipients) > BATCH_MAX_RECIPIENTS:
             raise ValueError(f"Batch text supports at most {BATCH_MAX_RECIPIENTS} recipients.")
 
         queued: list[dict] = []
         skipped: list[dict] = []
+        # Batch-wide, digit-normalized phone set: two leads sharing a number
+        # must never both generate a send to it in one blast.
+        seen_phones: set[str] = set()
+        # Every recipient whose phone(s) are covered by the blast — including
+        # recipients whose numbers were deduped against another recipient's —
+        # so No Answer delisting treats them as contacted.
+        covered: list[tuple[str, dict]] = []
 
         for rec in recipients:
             kind = rec["kind"]
@@ -740,6 +755,15 @@ class SmsService:
                 skipped.append({"entity_id": entity_id, "kind": kind, "reason": "no_phone"})
                 continue
             for entry in phone_entries:
+                phone_key = _digits(entry["phone"])
+                if phone_key is not None:
+                    if phone_key in seen_phones:
+                        # Already queued for another recipient in this batch
+                        # (multi-property owner, owner_phone vs a
+                        # potential_contacts entry elsewhere) — never text the
+                        # same number twice in one blast. First recipient wins.
+                        continue
+                    seen_phones.add(phone_key)
                 per_contact = dict(contact)
                 per_contact["name"] = entry.get("name") or contact["name"]
                 queued.append({
@@ -751,16 +775,22 @@ class SmsService:
                         per_contact, template_key=template_key or "", user=user
                     ),
                 })
+            # Every phone on this recipient is covered by the blast (queued or
+            # deduped against an earlier recipient) — it was contacted.
+            covered.append((kind, contact))
 
         if queued:
-            # The batch is queued, so every recipient has been blasted — clear
-            # them off the No Answer lists before returning the 202. The
-            # conditional `AND list_id = $3` never clobbers a newer assignment
-            # (e.g. the AMD webhook moved the same entity mid-batch), and the
-            # skipped recipients (dnc / scope / no_phone / not_found) were
-            # never texted, so they stay in their list.
-            for item in queued:
-                await self._delist_from_no_answer(item["kind"], item["contact"])
+            # The batch is queued, so every covered recipient has been blasted
+            # — clear them off the No Answer lists before returning the 202.
+            # The conditional `AND list_id = $3` never clobbers a newer
+            # assignment (e.g. the AMD webhook moved the same entity
+            # mid-batch), and the skipped recipients (dnc / scope / no_phone /
+            # not_found) were never texted, so they stay in their list.
+            for kind, contact in covered:
+                await self._delist_from_no_answer(kind, contact)
+            await self._mark_lists_texted(
+                list_ids or [], user.get("organization_id")
+            )
 
         if queued and background_tasks is not None:
             background_tasks.add_task(
@@ -777,6 +807,42 @@ class SmsService:
             skipped_count=len(skipped),
             skipped=skipped,
         )
+
+    async def _mark_lists_texted(
+        self, list_ids: list[str], organization_id: Optional[str]
+    ) -> None:
+        """Stamp campaign_lists.last_texted_at for the lists a batch text
+        originated from (the UI "Texted" tag).
+
+        Scoped to the caller's org: only lists owned by that org OR the
+        seeded system lists (organization_id IS NULL) are stamped, so one
+        tenant can never mark another tenant's list as texted.
+        """
+        if not list_ids:
+            return
+        now = _now()
+        if organization_id:
+            await self.db.execute(
+                """
+                UPDATE campaign_lists
+                SET last_texted_at = $1
+                WHERE id = ANY($2::TEXT[])
+                  AND deleted_at IS NULL
+                  AND (organization_id = $3 OR organization_id IS NULL)
+                """,
+                now, list_ids, organization_id,
+            )
+        else:
+            # No org context (system paths): any existing non-deleted list.
+            await self.db.execute(
+                """
+                UPDATE campaign_lists
+                SET last_texted_at = $1
+                WHERE id = ANY($2::TEXT[])
+                  AND deleted_at IS NULL
+                """,
+                now, list_ids,
+            )
 
     async def _delist_from_no_answer(self, kind: str, contact: dict) -> None:
         """Clear a recipient off the system No Answer list for their kind.

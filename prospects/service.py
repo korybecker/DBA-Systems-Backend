@@ -24,10 +24,12 @@ class ProspectService:
         organization_id: Optional[str] = None,
     ) -> list[dict]:
         # Claim state is joined in so sidebars can render Unclaimed / Claimed
-        # badges without a second round-trip.
+        # badges without a second round-trip; last_texted_at drives the
+        # "Texted" tag (stamped by SmsService._mark_lists_texted on batch).
         base_select = """
                 SELECT cl.id, cl.name, cl.created_at, cl.list_type,
                        cl.claimed_by_user_id, cl.claimed_at,
+                       cl.last_texted_at,
                        NULLIF(TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')), '') AS claimed_by_name
                 FROM campaign_lists cl
                 LEFT JOIN operators op ON op.id = cl.claimed_by_user_id

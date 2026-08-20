@@ -552,6 +552,86 @@ def test_batch_prospect_dedupes_verified_and_unverified_phones(db):
     asyncio.run(run())
 
 
+def test_batch_dedupes_same_phone_across_leads(db):
+    """Two leads sharing one number (multi-property owner) generate exactly
+    ONE queued send — the batch dedupes by phone, not by recipient."""
+    async def run():
+        # Lead 1: verified owner_phone. Lead 2: the same number stored as an
+        # unverified potential_contacts entry (cross-contamination scenario).
+        db.add_lead("lead-p1", "Owner O", "+13145550111", org="org-1")
+        db.add_lead("lead-p2", "Owner O", None, org="org-1")
+        db.leads["lead-p2"]["potential_contacts"] = json.dumps([
+            {"name": "Owner O", "phones": ["3145550111"]},
+        ])
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        result = await svc.send_batch(
+            template_key="homeowner_offer", body=None,
+            recipients=[
+                {"kind": "prospect", "entity_id": "lead-p1"},
+                {"kind": "prospect", "entity_id": "lead-p2"},
+            ],
+            user=user, background_tasks=None,
+        )
+        assert result.queued_count == 1
+        assert result.skipped_count == 0
+
+    asyncio.run(run())
+
+
+def test_batch_dedup_covered_entity_still_delisted_from_no_answer(db):
+    """An entity whose number was deduped against another recipient's was
+    still contacted (the number WAS texted), so it is delisted from the No
+    Answer list like any blasted member."""
+    async def run():
+        db.leads["lead-1"]["list_id"] = "prospect-no-answer-list"
+        db.add_lead("lead-2", "Owner O", "+13145550111", org="org-1",
+                    list_id="prospect-no-answer-list")
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        result = await svc.send_batch(
+            template_key="homeowner_offer", body=None,
+            recipients=[
+                {"kind": "prospect", "entity_id": "lead-1"},
+                {"kind": "prospect", "entity_id": "lead-2"},
+            ],
+            user=user, background_tasks=None,
+        )
+        assert result.queued_count == 1
+        # Both members were contacted (the number was texted once) — both are
+        # cleared off the No Answer list so the owner is never re-blasted.
+        assert db.leads["lead-1"]["list_id"] is None
+        assert db.leads["lead-2"]["list_id"] is None
+
+    asyncio.run(run())
+
+
+def test_batch_stamps_last_texted_at_on_originating_lists(db):
+    """A batch text queued from a campaign list stamps last_texted_at on that
+    list (the sidebar "Texted" tag), scoped to the caller's org."""
+    async def run():
+        db.add_campaign_list("custom-campaign-list", org="org-1")
+        db.add_campaign_list("other-org-list", org="org-2")
+        db.add_campaign_list("prospect-no-answer-list", org=None)
+        db.leads["lead-1"]["list_id"] = "custom-campaign-list"
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        result = await svc.send_batch(
+            template_key="homeowner_offer", body=None,
+            recipients=[{"kind": "prospect", "entity_id": "lead-1"}],
+            list_ids=["custom-campaign-list", "other-org-list",
+                      "prospect-no-answer-list", "does-not-exist"],
+            user=user, background_tasks=None,
+        )
+        assert result.queued_count == 1
+        # Owned + system lists stamped; another tenant's list never touched.
+        assert db.campaign_lists["custom-campaign-list"]["last_texted_at"] is not None
+        assert db.campaign_lists["prospect-no-answer-list"]["last_texted_at"] is not None
+        assert db.campaign_lists["other-org-list"]["last_texted_at"] is None
+
+    asyncio.run(run())
+
+
 def test_batch_skipped_dnc_stays_in_no_answer_list(db):
     async def run():
         db.leads["lead-1"]["list_id"] = "prospect-no-answer-list"
