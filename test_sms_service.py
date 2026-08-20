@@ -268,7 +268,12 @@ def test_send_message_contact_without_phone_raises(db):
 # 3. 160-char cap + per-message spintax
 # ═════════════════════════════════════════════════════════════════════════════
 
-def test_send_message_body_truncated_to_160(db):
+def test_send_message_body_not_truncated(db):
+    """Long bodies deliver in full — truncation was intentionally removed
+    (commit 'fix: remove sms truncation to allow full delivery of opt out
+    text') so consent auto-replies and campaign texts are never cut mid-way.
+    The 160-char cap lives in the frontend composer (SMS_COMPOSER_MAX); the
+    backend accepts up to SMS_BODY_MAX=1600."""
     async def run():
         svc = SmsService(db)
         long_body = "x" * 500
@@ -276,8 +281,8 @@ def test_send_message_body_truncated_to_160(db):
             kind="prospect", entity_id="lead-1", body=long_body,
             operator_id="alice", organization_id="org-1",
         )
-        assert len(result["body"]) == 160
-        assert result["body"].endswith("…")
+        assert len(result["body"]) == 500
+        assert result["body"] == long_body
 
     asyncio.run(run())
 
@@ -310,7 +315,7 @@ def test_spintax_batch_produces_varying_copies(db):
             contact = await svc.resolve_contact("prospect", lead_id, "org-1")
             substituted = _substitute_variables(
                 template,
-                svc._variables_for(contact, template_key="homeowner_offer", user={}),
+                await svc._variables_for(contact, template_key="homeowner_offer", user={}),
             )
             final = resolve_spintax(substituted)
             bodies.append(final)
@@ -430,6 +435,131 @@ def test_batch_queues_and_background_task_delivers(db):
         assert msg["operator_id"] == "alice"
         assert "{{" not in msg["body"]
         assert len(db.message_logs) == 1
+
+    asyncio.run(run())
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 4b. Batch — No Answer list delisting (the sms-blast signification)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def test_batch_delists_prospect_from_no_answer_list(db):
+    """A prospect batch-texted from the No Answer list is delisted from it
+    (list_id NULL), so the list cannot be re-blasted — they stay visible in
+    All Prospects."""
+    async def run():
+        db.leads["lead-1"]["list_id"] = "prospect-no-answer-list"
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        result = await svc.send_batch(
+            template_key="homeowner_offer", body=None,
+            recipients=[{"kind": "prospect", "entity_id": "lead-1"}],
+            user=user, background_tasks=None,
+        )
+        assert result.queued_count == 1
+        assert db.leads["lead-1"]["list_id"] is None
+
+    asyncio.run(run())
+
+
+def test_batch_delists_agent_from_no_answer_list(db):
+    async def run():
+        db.agents["agent-1"]["list_id"] = "agent-no-answer-list"
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        result = await svc.send_batch(
+            template_key="agent_missed_call", body=None,
+            recipients=[{"kind": "agent", "entity_id": "agent-1"}],
+            user=user, background_tasks=None,
+        )
+        assert result.queued_count == 1
+        assert db.agents["agent-1"]["list_id"] is None
+
+    asyncio.run(run())
+
+
+def test_batch_keeps_campaign_list_members_untouched(db):
+    async def run():
+        db.leads["lead-1"]["list_id"] = "custom-campaign-list"
+        db.add_lead("lead-2", "Jane Doe", "+13145550444", org="org-1",
+                    list_id="prospect-no-answer-list")
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        result = await svc.send_batch(
+            template_key="homeowner_offer", body=None,
+            recipients=[
+                {"kind": "prospect", "entity_id": "lead-1"},
+                {"kind": "prospect", "entity_id": "lead-2"},
+            ],
+            user=user, background_tasks=None,
+        )
+        assert result.queued_count == 2
+        # Campaign member untouched; No Answer member delisted.
+        assert db.leads["lead-1"]["list_id"] == "custom-campaign-list"
+        assert db.leads["lead-2"]["list_id"] is None
+
+    asyncio.run(run())
+
+
+def test_batch_skipped_dnc_stays_in_no_answer_list(db):
+    async def run():
+        db.leads["lead-1"]["list_id"] = "prospect-no-answer-list"
+        db.leads["lead-1"]["do_not_contact"] = 1
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        result = await svc.send_batch(
+            template_key="homeowner_offer", body=None,
+            recipients=[{"kind": "prospect", "entity_id": "lead-1"}],
+            user=user, background_tasks=None,
+        )
+        assert result.queued_count == 0
+        assert result.skipped[0]["reason"] == "dnc"
+        # Not texted → still on the No Answer list.
+        assert db.leads["lead-1"]["list_id"] == "prospect-no-answer-list"
+
+    asyncio.run(run())
+
+
+def test_delist_never_clobbers_newer_assignment(db):
+    """The delist guard is a conditional UPDATE: a row that moved off the
+    No Answer list between resolution and the guard keeps its new list."""
+    async def run():
+        db.leads["lead-1"]["list_id"] = "prospect-callbacks-list"
+        svc = SmsService(db)
+        contact = {
+            "entity_id": "lead-1",
+            "org_id": "org-1",
+            "row": {"list_id": "prospect-no-answer-list"},
+        }
+        await svc._delist_from_no_answer("prospect", contact)
+        assert db.leads["lead-1"]["list_id"] == "prospect-callbacks-list"
+
+    asyncio.run(run())
+
+
+def test_batch_agent_missed_call_resolves_property_address(db):
+    """agent_missed_call variables resolve the agent's latest listing address
+    (regression: the address lookup used to be an unawaited coroutine, which
+    would inject a <coroutine ...> repr into the texted body)."""
+    async def run():
+        db.add_lead("lead-listing", "Owner", "+13145550777", org="org-1",
+                    agent_id="agent-1", address="900 Oak Ave, Nashville, TN")
+        db.agents["agent-1"]["list_id"] = "agent-no-answer-list"
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        from fastapi import BackgroundTasks
+        bg = BackgroundTasks()
+        result = await svc.send_batch(
+            template_key="agent_missed_call", body=None,
+            recipients=[{"kind": "agent", "entity_id": "agent-1"}],
+            user=user, background_tasks=bg,
+        )
+        assert result.queued_count == 1
+        assert db.agents["agent-1"]["list_id"] is None  # blasted → delisted
+        await bg()
+        msg = db.messages[0]
+        assert "coroutine" not in msg["body"]
+        assert "900 Oak Ave" in msg["body"]
 
     asyncio.run(run())
 

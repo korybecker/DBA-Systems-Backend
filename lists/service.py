@@ -34,10 +34,10 @@ CLAIM_LIMIT_MESSAGE = (
 )
 
 # Seeded system lists are shared infrastructure and must never be deleted
-# (mirrors migration 006's SYSTEM_LIST_IDS).
+# (mirrors migration 006's SYSTEM_LIST_IDS). The retired prospect
+# 'prospect-no-answer-text-list' was removed by migration 029.
 SYSTEM_LIST_IDS = frozenset({
     "prospect-no-answer-list",
-    "prospect-no-answer-text-list",
     "prospect-callbacks-list",
     "agent-no-answer-list",
     "agent-callbacks-list",
