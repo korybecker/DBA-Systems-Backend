@@ -119,13 +119,9 @@ def _substitute_variables(template: str, variables: dict[str, str]) -> str:
     return re.sub(r"\{\{\s*([^{}]+?)\s*\}\}", _replace, template)
 
 
-def _truncate_to_160(body: str) -> str:
-    """Normalize a message body: strip, then cap at 160 chars with an ellipsis."""
-    body = body.strip()
-    if len(body) > SMS_BODY_MAX:
-        body = body[: SMS_BODY_MAX - 1].rstrip() + "…"
-    return body
-
+def _normalize_body(body: str) -> str:
+    """Normalize message body: strip whitespace without destructive truncation."""
+    return body.strip()
 
 def _digits(phone: Optional[str]) -> Optional[str]:
     """Last-10-digits normalization key, or None for unparseable input."""
@@ -379,7 +375,7 @@ class SmsService:
         substituted = await self._substitute_message_variables(
             body, contact, operator_id
         )
-        final_body = _truncate_to_160(resolve_spintax(substituted))
+        final_body = _normalize_body(resolve_spintax(substituted))
         now = _now()
 
         sid = await self.twilio.send_sms_async(to=contact["phone"], body=final_body)

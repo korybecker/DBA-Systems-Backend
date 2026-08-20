@@ -30,7 +30,7 @@ VALID_ENTITY_KINDS = frozenset({"agent", "prospect", "buyer"})
 BATCH_MAX_RECIPIENTS = 1000
 
 # SMS body length ceiling (pre-encoding, per backend/prompts/sms-templates.txt).
-SMS_BODY_MAX = 160
+SMS_BODY_MAX = 1600
 
 # Consent keywords — EXACT match on the trimmed, uppercased body.
 OPT_OUT_KEYWORDS = frozenset({"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT"})
