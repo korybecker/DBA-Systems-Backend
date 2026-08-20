@@ -66,7 +66,6 @@ async def init_database() -> None:
         # Seed system campaign lists using readable slug IDs
         system_lists = [
             ('prospect-no-answer-list', 'System: No Answer'),
-            ('prospect-no-answer-text-list', 'No Answer (Text)'),
             ('prospect-callbacks-list', 'System: Callbacks'),
             ('agent-no-answer-list', 'Agent: No Answer'),
             ('agent-callbacks-list', 'Agent: Callbacks'),

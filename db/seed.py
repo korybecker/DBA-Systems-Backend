@@ -109,15 +109,6 @@ async def seed_operators(db: asyncpg.Connection) -> None:
         now
     )
 
-    await db.execute(
-        """
-        INSERT INTO campaign_lists (id, name, created_at)
-        VALUES ('prospect-no-answer-text-list', 'No Answer (Text)', $1)
-        ON CONFLICT (id) DO NOTHING
-        """,
-        now
-    )
-
 async def seed_operators_if_empty(db: asyncpg.Connection) -> None:
     # Used fetchval to get a single scalar value instead of fetchone
     count = await db.fetchval("SELECT COUNT(*) FROM operators WHERE deleted_at IS NULL")

@@ -75,6 +75,17 @@ KIND_LABELS = {
     "unknown": "Unknown",
 }
 
+# The system No-Answer lists that a batch text clears the recipient from.
+# Once an agent/prospect has been sms-blasted they must not sit in a No
+# Answer list (the list is the "not contacted yet" pipeline queue), so the
+# batch flow delists them — they stay visible in All Agents / All Prospects
+# via list_id = NULL. Mirrors the frontend AGENT_BATCH_TEXT_LIST and the
+# prospects No Answer sidebar button.
+NO_ANSWER_LIST_IDS = {
+    "agent": "agent-no-answer-list",
+    "prospect": "prospect-no-answer-list",
+}
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -446,7 +457,8 @@ class SmsService:
         variables: dict[str, str] = {
             "agent_name": contact["name"] or "there",
             "homeowner_name": contact["name"] or "there",
-            "property_address": row.get("address") or self._latest_property_address(contact["entity_id"])
+            "property_address": row.get("address")
+            or (await self._latest_property_address(contact["entity_id"]))
             or "your property",
             "city_state": self._buyer_market_label(contact),
             "beds": "—",
@@ -521,7 +533,7 @@ class SmsService:
             return False  # buyer sends require the admin role
         return False
 
-    def _variables_for(
+    async def _variables_for(
         self,
         contact: dict,
         *,
@@ -534,7 +546,9 @@ class SmsService:
             return {
                 "agent_name": contact["name"] or "there",
                 "operator_name": self._operator_display_name(user),
-                "property_address": self._latest_property_address(contact["entity_id"])
+                "property_address": (
+                    await self._latest_property_address(contact["entity_id"])
+                )
                 or "your listing",
             }
         if template_key == "homeowner_offer":
@@ -622,10 +636,20 @@ class SmsService:
                 "kind": kind,
                 "entity_id": entity_id,
                 "contact": contact,
-                "variables": self._variables_for(
+                "variables": await self._variables_for(
                     contact, template_key=template_key or "", user=user
                 ),
             })
+
+        if queued:
+            # The batch is queued, so every recipient has been blasted — clear
+            # them off the No Answer lists before returning the 202. The
+            # conditional `AND list_id = $3` never clobbers a newer assignment
+            # (e.g. the AMD webhook moved the same entity mid-batch), and the
+            # skipped recipients (dnc / scope / no_phone / not_found) were
+            # never texted, so they stay in their list.
+            for item in queued:
+                await self._delist_from_no_answer(item["kind"], item["contact"])
 
         if queued and background_tasks is not None:
             background_tasks.add_task(
@@ -641,6 +665,32 @@ class SmsService:
             queued_count=len(queued),
             skipped_count=len(skipped),
             skipped=skipped,
+        )
+
+    async def _delist_from_no_answer(self, kind: str, contact: dict) -> None:
+        """Clear a recipient off the system No Answer list for their kind.
+
+        Called after a batch text is queued for the recipient. Only touches
+        rows whose list_id still equals the No Answer list (conditional
+        UPDATE), so a concurrent reassignment (AMD no-answer, dialer
+        disposition, status change) is never clobbered. Delisting sets
+        list_id = NULL: the contact stays in All Agents / All Prospects, just
+        not in the "not contacted yet" pipeline queue.
+        """
+        no_answer_list = NO_ANSWER_LIST_IDS.get(kind)
+        row = contact.get("row") or {}
+        if not no_answer_list or row.get("list_id") != no_answer_list:
+            return
+        table = "leads" if kind == "prospect" else "agents"
+        org = contact.get("org_id")
+        org_clause = " AND organization_id = $4" if org else ""
+        params: list = [_now(), contact["entity_id"], no_answer_list]
+        if org:
+            params.append(org)
+        await self.db.execute(
+            f"UPDATE {table} SET list_id = NULL, updated_at = $1"
+            f" WHERE id = $2 AND list_id = $3 AND deleted_at IS NULL{org_clause}",
+            *params,
         )
 
     async def _run_batch_task(

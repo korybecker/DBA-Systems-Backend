@@ -72,17 +72,19 @@ class MockDB:
         }
 
     def add_agent(self, agent_id, full_name, phone, org=None, do_not_contact=0,
-                  last_contacted_at=None):
+                  last_contacted_at=None, list_id=None):
         self.agents[agent_id] = {
             "id": agent_id, "full_name": full_name, "phone": phone,
             "email": f"{agent_id}@example.com", "organization_id": org,
             "do_not_contact": do_not_contact, "deleted_at": None,
             "last_contacted_at": last_contacted_at,
             "updated_at": _now(), "connection_status": "Cold",
+            "list_id": list_id,
         }
 
     def add_lead(self, lead_id, owner_name, owner_phone, address=None,
-                 org=None, do_not_contact=0, agent_id=None, created_at=None):
+                 org=None, do_not_contact=0, agent_id=None, created_at=None,
+                 list_id=None):
         self.leads[lead_id] = {
             "id": lead_id, "owner_name": owner_name, "owner_phone": owner_phone,
             "address": address or "123 Main St, Nashville, TN 37201",
@@ -90,6 +92,7 @@ class MockDB:
             "agent_id": agent_id, "deleted_at": None,
             "last_contacted_at": None, "updated_at": _now(),
             "created_at": created_at or _now(),
+            "list_id": list_id,
         }
 
     def add_buyer(self, buyer_id, full_name, phone, org=None, do_not_contact=0,
@@ -187,6 +190,11 @@ class MockDB:
                 if r.get("deleted_at") is None and _digits_key(r.get("phone")) == key
             ]
             return matches[0] if matches else None
+        if q.startswith("SELECT address FROM leads WHERE agent_id = $1"):
+            for lead in self.leads.values():
+                if lead.get("agent_id") == params[0] and not lead.get("deleted_at"):
+                    return {"address": lead["address"]}
+            return None
         # ── dialer resolution (prepare_outbound_call) ───────────────────
         if q.startswith("SELECT assigned_caller_id FROM leads WHERE id = $1"):
             row = self.leads.get(str(params[0]))
@@ -494,6 +502,21 @@ class MockDB:
             self.reads[(params[0], params[1])] = params[2]
             return "INSERT 0 1"
         # ── entity DNC / contact mutations ───────────────────────────────
+        # Batch-text delisting: conditional UPDATE clears list_id only while
+        # the row still sits on the No Answer list (never clobbers a newer
+        # assignment) and only when org-scope matches when supplied.
+        if q.startswith("UPDATE leads SET list_id = NULL") or q.startswith("UPDATE agents SET list_id = NULL"):
+            rows = self.leads if q.startswith("UPDATE leads") else self.agents
+            row = rows.get(str(params[1]))
+            if row is None or row.get("deleted_at"):
+                return "UPDATE 0"
+            if row.get("list_id") != params[2]:
+                return "UPDATE 0"
+            if len(params) > 3 and row.get("organization_id") and row["organization_id"] != params[3]:
+                return "UPDATE 0"
+            row["list_id"] = None
+            row["updated_at"] = params[0]
+            return "UPDATE 1"
         for table, attr in (("agents", "agents"), ("leads", "leads"), ("buyers", "buyers")):
             if q.startswith(f"UPDATE {table} SET"):
                 row = getattr(self, attr).get(str(params[-1]))
