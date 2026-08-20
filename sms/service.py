@@ -95,9 +95,9 @@ def _template_body() -> dict[str, str]:
     except Exception:
         logger.exception("Failed to load sms_campaigns.json — using fallback templates")
     return {
-        "agent_missed_call": "{Hi|Hello|Hey} {{agent_name}}, {this is|it's} {{operator_name}} with Driven By Assets {following up on|reaching out about} our missed call {regarding|about} {{property_address}}. Are you the primary listing agent? Reply STOP to opt out.",
-        "homeowner_offer": "{Hi|Hello} {{homeowner_name}}, Driven By Assets {here|checking in} regarding your cash offer inquiry for {{property_address}}. {Are you available for|Do you have time for} a brief 5-minute call today? Reply STOP to unsubscribe.",
-        "buyer_deal": "Driven By Assets: {We have|We've got} a new off-market property {available|listed} in {{city_state}} matching your buy box ({{beds}}/{{baths}}, {{price}}). {View details here|More info}: https://drivenbyassets.com. Reply STOP to opt out.",
+        "agent_missed_call": "{Hi|Hello|Hey} {{agent_name}}, {this is|it's} Diego with Driven By Assets {following up on|reaching out about} our missed call {regarding|about} {{property_address}}. Are you the primary listing agent? Reply STOP to unsubscribe from Driven By Assets.",
+        "homeowner_offer": "{Hi|Hello} {{homeowner_name}}, Diego {here|checking in} regarding your cash offer inquiry for {{property_address}}. {Are you available for|Do you have time for} a brief 5-minute call today? Reply STOP to unsubscribe from Driven By Assets.",
+        "buyer_deal": "{We have|We've got} a new off-market property {available|under contract} in {{city_state}} matching your buy box ({{beds}}/{{baths}}, {{price}}). {View details here|More info}: https://drivenbyassets.com. Reply STOP to unsubscribe from Driven By Assets.",
     }
 
 
