@@ -11,7 +11,8 @@ Endpoints (all Depends(get_current_user) except the Twilio-originated
 webhooks, which live in twilio_integration/router.py):
 - POST   /api/sms                     1:1 send (per-kind scope gate)
 - POST   /api/sms/batch               202 batch text (mixed-kind scope skips)
-- GET    /api/sms/conversations       paginated rail (unread / kind filters)
+- GET    /api/sms/conversations       paginated rail (unread / kind filters,
+                                     plus entity_kind+entity_id thread lookup)
 - GET    /api/sms/conversations/{id}/messages   paginated thread
 - POST   /api/sms/conversations/{id}/read       204 mark read
 - GET    /api/sms/unread-counts       {total, by_kind} for nav dot + rail
@@ -179,24 +180,42 @@ async def list_conversations(
     per_page: int = Query(50, ge=1, le=100),
     only_unread: bool = Query(False),
     kind: str | None = Query(None),
+    entity_kind: str | None = Query(None),
+    entity_id: str | None = Query(None),
     current_user: dict = Depends(get_current_user),
 ):
     """
     GET /api/sms/conversations?page=&per_page=&only_unread=&kind=
+        &entity_kind=&entity_id=
 
     Paginated, newest last_message_at first. `kind` filters to a single
-    entity kind (agent|prospect|buyer|unknown).
+    entity kind (agent|prospect|buyer|unknown). The rail lists ONLY
+    conversations with an inbound reply; pass BOTH entity_kind AND entity_id
+    to resolve one specific thread (the /messages deep-link lookup), which
+    bypasses the reply-only rule so an outbound-only thread can open.
     """
     page = max(1, page)
     per_page = min(max(1, per_page), 100)
-    if kind and kind not in VALID_ENTITY_KINDS and kind != "unknown":
+    if bool(entity_kind) != bool(entity_id):
         raise HTTPException(
             status_code=422,
             detail=create_problem_detail(
                 status_code=422,
                 error_type="https://dba-system.example.com/errors/validation",
                 title="Input Validation Failed",
-                detail=f"Invalid kind filter '{kind}'.",
+                detail="entity_kind and entity_id must be provided together.",
+                instance=request.url.path,
+            ),
+        )
+    target_kind = entity_kind or kind
+    if target_kind and target_kind not in VALID_ENTITY_KINDS and target_kind != "unknown":
+        raise HTTPException(
+            status_code=422,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Input Validation Failed",
+                detail=f"Invalid kind filter '{target_kind}'.",
                 instance=request.url.path,
             ),
         )
@@ -208,6 +227,8 @@ async def list_conversations(
         per_page=per_page,
         only_unread=only_unread,
         kind_filter=kind,
+        entity_kind=entity_kind,
+        entity_id=entity_id,
     )
     return SmsListResponse(
         items=[SmsConversationItem(**i) for i in items],

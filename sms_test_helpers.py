@@ -339,7 +339,8 @@ class MockDB:
         query carries only the where-clause params."""
         has_limit = "LIMIT" in q
         where_params = list(params)
-        per_page = offset = 50, 0
+        per_page = 50
+        offset = 0
         if has_limit:
             if len(where_params) >= 3:
                 per_page = where_params[-2]
@@ -355,14 +356,33 @@ class MockDB:
             operator_id = None
 
         org = kind = op = None
+        entity_kind = entity_id = None
         start = 0
+        # Deep-link entity lookup: c.entity_kind + c.entity_id (bypasses the
+        # reply-only rail filter; see sms/service.py list_sms_conversations).
+        # Detected BEFORE the kind-filter clause — both share the same
+        # `c.entity_kind = $n` SQL, so the presence of `c.entity_id =` is the
+        # only way to tell them apart.
+        has_entity_lookup = "c.entity_id =" in q
         if "c.organization_id =" in q and start < len(where_params):
             org = where_params[start]; start += 1
-        if "c.entity_kind =" in q and start < len(where_params):
+        if not has_entity_lookup and "c.entity_kind =" in q and start < len(where_params):
             kind = where_params[start]; start += 1
-        has_only_unread = "r.last_read_message_at" in q and "m.direction = 'inbound'" in q
+        # The actual only_unread filter is the one WHERE clause that starts
+        # with `WHERE m.direction = 'inbound'` — the always-present unread
+        # COUNT subquery in the SELECT begins `WHERE m.conversation_id = c.id
+        # AND m.direction = ...`, which must NOT be mistaken for it.
+        has_only_unread = "WHERE m.direction = 'inbound'" in q
         if has_only_unread and start < len(where_params):
-            op = where_params[start]
+            op = where_params[start]; start += 1
+        if has_entity_lookup:
+            if start < len(where_params):
+                entity_kind = where_params[start]; start += 1
+            if start < len(where_params):
+                entity_id = where_params[start]; start += 1
+        # Reply-only rail filter (alias mi — distinct from the only_unread
+        # subquery's alias m).
+        has_inbound_filter = "mi.direction = 'inbound'" in q
 
         rows = []
         for conv in self.conversations.values():
@@ -371,6 +391,14 @@ class MockDB:
             if org and conv["organization_id"] != org:
                 continue
             if kind and conv["entity_kind"] != kind:
+                continue
+            if has_entity_lookup and (
+                conv["entity_kind"] != entity_kind or conv["entity_id"] != entity_id
+            ):
+                continue
+            if has_inbound_filter and not any(
+                m["direction"] == "inbound" for m in self._messages_for(conv["id"])
+            ):
                 continue
             if has_only_unread and self._unread_count(conv["id"], op or operator_id or "") == 0:
                 continue

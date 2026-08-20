@@ -13,6 +13,9 @@ Tests for the SMS Messaging Service (backend/sms/):
      queued/skipped counts); DNC entities skipped with reason=dnc.
   5. Conversation reads: paginated rail (unread counts, kind filter), thread
      messages oldest-first, mark-read, unread-count aggregation.
+  6. Reply-only rail: conversations surface only after an inbound reply
+     (unanswered outreach stays out of the feed); the entity_kind+entity_id
+     lookup still resolves outbound-only threads (deep links).
 
 Runs against the in-memory fake DB (repo convention). Mock Twilio mode: all
 TWILIO_* env vars are blanked so no test can hit a real carrier.
@@ -503,3 +506,70 @@ def test_router_batch_validation_requires_one_source(client):
     # One and only one of template_key/body is required (schema XOR rule).
     assert resp.status_code == 422
     assert resp.json()["type"] == "https://dba-system.example.com/errors/validation"
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 6. Reply-only rail + deep-link thread lookup
+# ═════════════════════════════════════════════════════════════════════════════
+
+def test_rail_excludes_outbound_only_conversations(db):
+    """The Messages rail surfaces only conversations with an inbound reply —
+    unanswered outreach (batch texts) must never flood the feed."""
+    async def run():
+        db.add_conversation("conv-replied", "org-1", "prospect", "lead-1",
+                            "+13145550111", name="John Smith")
+        db.add_message("conv-replied", "outbound", "Hi John, checking in.",
+                       created_at="2026-08-20T10:00:00")
+        db.add_message("conv-replied", "inbound", "Yes, still interested.",
+                       created_at="2026-08-20T10:05:00")
+        db.add_conversation("conv-outbound-only", "org-1", "agent", "agent-1",
+                            "+13145550222", name="Jane Broker")
+        db.add_message("conv-outbound-only", "outbound", "Hi Jane, missed-call follow-up.",
+                       created_at="2026-08-20T09:00:00")
+
+        svc = SmsService(db)
+        items, total = await svc.list_sms_conversations("alice", "org-1")
+        assert total == 1
+        assert items[0]["id"] == "conv-replied"
+        assert items[0]["last_message_direction"] == "inbound"
+
+        # An explicit entity lookup still resolves the outbound-only thread
+        # (the /messages?contact= deep-link contract).
+        items2, total2 = await svc.list_sms_conversations(
+            "alice", "org-1", entity_kind="agent", entity_id="agent-1"
+        )
+        assert total2 == 1
+        assert items2[0]["id"] == "conv-outbound-only"
+
+    asyncio.run(run())
+
+
+def test_router_rail_reply_only_and_entity_lookup(client, db):
+    db.add_conversation("conv-replied", "org-1", "prospect", "lead-1",
+                        "+13145550111", name="John Smith")
+    db.add_message("conv-replied", "outbound", "Hi John!")
+    db.add_message("conv-replied", "inbound", "Still interested.")
+    db.add_conversation("conv-outbound-only", "org-1", "agent", "agent-1",
+                        "+13145550222", name="Jane Broker")
+    db.add_message("conv-outbound-only", "outbound", "Hi Jane!")
+    headers = _login(client, "alice")
+
+    resp = client.get("/api/sms/conversations", headers=headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["total"] == 1
+    assert body["items"][0]["id"] == "conv-replied"
+
+    # Entity lookup bypasses the reply-only rule (deep-link resolution).
+    resp2 = client.get(
+        "/api/sms/conversations?entity_kind=agent&entity_id=agent-1",
+        headers=headers,
+    )
+    assert resp2.status_code == 200
+    assert resp2.json()["total"] == 1
+    assert resp2.json()["items"][0]["id"] == "conv-outbound-only"
+
+    # entity_kind / entity_id must be paired — half-supplied is invalid.
+    resp3 = client.get("/api/sms/conversations?entity_kind=agent", headers=headers)
+    assert resp3.status_code == 422
+    assert resp3.json()["detail"]["type"] == "https://dba-system.example.com/errors/validation"

@@ -854,9 +854,18 @@ class SmsService:
         per_page: int = 50,
         only_unread: bool = False,
         kind_filter: Optional[str] = None,
+        entity_kind: Optional[str] = None,
+        entity_id: Optional[str] = None,
     ) -> tuple[list[dict], int]:
         """Paginated conversations, newest last_message_at first, each with
-        the operator's unread count and the latest message preview."""
+        the operator's unread count and the latest message preview.
+
+        The rail lists ONLY conversations with at least one inbound message —
+        unanswered outreach (thousands of batch texts) must never flood the
+        feed. Pass BOTH entity_kind AND entity_id to bypass that rule for an
+        explicit thread lookup: the frontend's /messages?contact= deep links
+        resolve outbound-only threads this way (the product rule governs the
+        feed, not an explicit navigation to one thread)."""
         per_page = min(max(1, per_page), 100)
         page = max(1, page)
         offset = (page - 1) * per_page
@@ -884,6 +893,21 @@ class SmsService:
             """)
             params.append(operator_id)
             param_idx += 1
+        if entity_kind and entity_id:
+            # Explicit thread lookup (deep link): bypass the reply-only rule.
+            where.append(f"c.entity_kind = ${param_idx}")
+            params.append(entity_kind)
+            param_idx += 1
+            where.append(f"c.entity_id = ${param_idx}")
+            params.append(entity_id)
+            param_idx += 1
+        else:
+            # Reply-only rail: a conversation surfaces only once the contact
+            # has replied — unanswered outreach stays out of the feed.
+            where.append(
+                "EXISTS (SELECT 1 FROM sms_messages mi WHERE mi.conversation_id = c.id"
+                " AND mi.direction = 'inbound')"
+            )
 
         where_sql = " AND ".join(where)
         total = await self.db.fetchval(
