@@ -34,8 +34,7 @@ CLAIM_LIMIT_MESSAGE = (
 )
 
 # Seeded system lists are shared infrastructure and must never be deleted
-# (mirrors migration 006's SYSTEM_LIST_IDS, including both forms of the
-# dual-ID drift register — slug and UUID).
+# (mirrors migration 006's SYSTEM_LIST_IDS).
 SYSTEM_LIST_IDS = frozenset({
     "prospect-no-answer-list",
     "prospect-no-answer-text-list",
@@ -47,8 +46,6 @@ SYSTEM_LIST_IDS = frozenset({
     "agent-facebook-list",
     "agent-referral-list",
     "agent-website-list",
-    "00000000-0000-0000-0000-000000000001",
-    "00000000-0000-0000-0000-000000000002",
 })
 
 
