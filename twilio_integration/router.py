@@ -7,15 +7,14 @@ results in Responses. All SQL, Twilio API calls, and TwiML construction
 live in twilio_integration/service.py (CallService / TwilioService).
 """
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, Query, status
 
 from auth.service import AuthService
-from core.deps import ROLE_ADMIN, get_db, get_current_user, get_scoped_operator_ids, require_prospect_access
+from core.deps import ROLE_ADMIN, get_db, get_current_user, get_scoped_operator_ids
 from core.errors import problem as create_problem_detail, not_found
-from .schemas import MockCallRequest, SMSBatchRequest, DispositionCleanupRequest, AttributeCallRequest
+from .schemas import MockCallRequest, DispositionCleanupRequest, AttributeCallRequest
 from .security import verify_twilio_signature
 from .service import CallService, get_twilio_service, get_voice_token_ttl_seconds
-from .tasks import process_sms_batch
 
 router = APIRouter(prefix="/api/twilio", tags=["twilio"])
 
@@ -54,42 +53,65 @@ async def get_voice_token(current_user: dict = Depends(get_current_user)):
             detail="Failed to generate Twilio token."
         )
 
-@router.post("/sms/batch")
-async def queue_sms_batch(
-    req: SMSBatchRequest,
-    background_tasks: BackgroundTasks,
-    current_user: dict = Depends(require_prospect_access),
-):
-    """
-    Queues a bulk SMS payload as a FastAPI BackgroundTask without blocking
-    the HTTP response (the in-app task queue — was previously Celery).
-    Domain scope: SMS batches target leads, so prospect access is required.
-    """
-    background_tasks.add_task(process_sms_batch, req.leads, req.template)
-    return {"status": "queued", "count": len(req.leads)}
-
 @router.post("/webhooks/sms")
 async def inbound_sms_webhook(
     request: Request,
     _verified: None = Depends(verify_twilio_signature),
 ):
     """
-    Twilio posts here when a lead texts back.
-    Automatically handles Opt-Outs (Rule 4).
+    Twilio posts here when an SMS arrives on a Messaging Service number.
+
+    The route REGISTERED in the Twilio Messaging Service Request URL
+    (https://dba-systems-backend.onrender.com/api/twilio/webhooks/sms) must
+    stay — this handler delegates to SmsService.handle_inbound_sms which owns
+    the consent-keyword logic (STOP/STOPALL/UNSUBSCRIBE/CANCEL/END/QUIT,
+    START/YES/UNSTOP, HELP), inbound storage, and sms.received notifications.
+    PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
+
+    P2-7: never log From/Body (PII) — MessageSid only.
+    """
+    form_data = await request.form()
+    # P2-7: no payload logging (PII) — MessageSid is a pseudonymous reference.
+    print(f"💬 Inbound SMS webhook received (MessageSid: {form_data.get('MessageSid')})")
+
+    from sms.service import SmsService
+
+    service = SmsService(get_db(request))
+    await service.handle_inbound_sms(
+        from_number=form_data.get("From"),
+        body=form_data.get("Body"),
+        message_sid=form_data.get("MessageSid"),
+    )
+
+    # Empty TwiML ACK so Twilio knows we received it.
+    return Response(content="<Response></Response>", media_type="application/xml")
+
+
+@router.post("/webhooks/sms-status")
+async def sms_status_webhook(
+    request: Request,
+    _verified: None = Depends(verify_twilio_signature),
+):
+    """
+    Twilio posts here with delivery updates for sent messages (the Messaging
+    Service Status Callback URL, plus the per-message StatusCallback sent by
+    send_sms_async). MessageStatus maps queued/sent -> sent, delivered ->
+    delivered, failed/undelivered -> failed; failed sends emit sms.failed to
+    the sending operator.
     PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()
-    from_number = form_data.get("From")
-    body = form_data.get("Body", "").strip().upper()
+    # P2-7: no payload logging (PII) — MessageSid only.
+    print(f"📩 SMS status callback received (MessageSid: {form_data.get('MessageSid')})")
 
-    opt_out_keywords = {"STOP", "UNSUBSCRIBE", "CANCEL", "END", "QUIT"}
+    from sms.service import SmsService
 
-    if body in opt_out_keywords:
-        # Update the database to permanently flag this lead
-        service = CallService(get_db(request))
-        await service.opt_out_by_phone(from_number)
+    service = SmsService(get_db(request))
+    await service.update_message_status(
+        message_sid=form_data.get("MessageSid"),
+        status=form_data.get("MessageStatus", ""),
+    )
 
-    # Return empty TwiML response so Twilio knows we received it
     return Response(content="<Response></Response>", media_type="application/xml")
 
 @router.post("/voice/outbound")

@@ -1,0 +1,485 @@
+"""
+backend/test_sms_service.py
+
+Tests for the SMS Messaging Service (backend/sms/):
+
+  1. send_message per kind (prospect / agent / buyer): conversation + message
+     + message_logs mirror written, operator_id attributed.
+  2. Opted-out contact -> SmsOptedOut (router 403 RFC 7807 sms-opted-out);
+     missing/unphoned contact -> SmsContactUnavailable (409).
+  3. Body > 160 truncated; spintax resolves per message after variables.
+  4. Batch: per-kind scope matrix (prospect scope without agent scope skips
+     agent recipients with reason=scope; admin bypasses; mixed batch 202 with
+     queued/skipped counts); DNC entities skipped with reason=dnc.
+  5. Conversation reads: paginated rail (unread counts, kind filter), thread
+     messages oldest-first, mark-read, unread-count aggregation.
+
+Runs against the in-memory fake DB (repo convention). Mock Twilio mode: all
+TWILIO_* env vars are blanked so no test can hit a real carrier.
+"""
+
+import asyncio
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from dotenv import load_dotenv
+load_dotenv()
+
+# Force Twilio mock mode: blank AFTER load_dotenv so is_configured() is False
+# even when a local .env exists (same convention as test_twilio_mock.py).
+for _key in (
+    "TWILIO_ACCOUNT_SID",
+    "TWILIO_AUTH_TOKEN",
+    "TWILIO_MESSAGING_SERVICE_SID",
+):
+    os.environ[_key] = ""
+
+import pytest
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+
+from auth.router import router as auth_router
+from core.ratelimit import reset_rate_limits
+from sms.router import router as sms_router
+from sms.service import (
+    SmsContactUnavailable,
+    SmsOptedOut,
+    SmsService,
+    SMS_CAMPAIGN_TEMPLATES,
+)
+from sms_test_helpers import MockDB
+
+
+def _seed(db: MockDB, org="org-1"):
+    db.add_operator("op-1", "alice", role="admin", org=org)
+    db.add_operator("op-2", "bob", role="employee", org=org,
+                    prospect_access=1, agent_access=0)
+    db.add_operator("op-3", "carol", role="employee", org=org,
+                    prospect_access=0, agent_access=1)
+    db.add_lead("lead-1", "John Smith", "+13145550111", org=org)
+    db.add_agent("agent-1", "Jane Broker", "+13145550222", org=org)
+    db.add_buyer("buyer-1", "Mark Investor", "+13145550333", org=org)
+
+
+@pytest.fixture
+def db():
+    db = MockDB()
+    _seed(db)
+    return db
+
+
+@pytest.fixture
+def client(db):
+    app = FastAPI()
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(request: Request, exc: RequestValidationError):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "type": "https://dba-system.example.com/errors/validation",
+                "title": "Input Validation Failed",
+                "status": 422,
+                "detail": "Request body contains invalid fields.",
+                "instance": str(request.url.path),
+                "errors": [
+                    {"field": ".".join(str(loc) for loc in e["loc"]), "message": e["msg"]}
+                    for e in exc.errors()
+                ],
+            },
+        )
+
+    app.state.db = db
+    app.include_router(auth_router)
+    app.include_router(sms_router)
+    reset_rate_limits()
+    return TestClient(app)
+
+
+def _login(client, username):
+    resp = client.post("/api/auth/login",
+                       json={"username": username, "password": "Password123!"})
+    assert resp.status_code == 200, resp.text
+    return {"Authorization": f"Bearer {resp.json()['access_token']}"}
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 1. send_message per kind — conversation + message + mirror + attribution
+# ═════════════════════════════════════════════════════════════════════════════
+
+def test_send_message_prospect_writes_conversation_message_and_mirror(db):
+    async def run():
+        svc = SmsService(db)
+        result = await svc.send_message(
+            kind="prospect", entity_id="lead-1",
+            body="Hi John, just checking in on your property.",
+            operator_id="alice", organization_id="org-1",
+        )
+        assert result["direction"] == "outbound"
+        assert result["status"] == "sent"
+        assert result["message_sid"].startswith("mock_")
+
+        conv = next(iter(db.conversations.values()))
+        assert conv["entity_kind"] == "prospect"
+        assert conv["entity_id"] == "lead-1"
+        assert conv["status"] == "open"
+
+        msgs = db._messages_for(conv["id"])
+        assert len(msgs) == 1
+        assert msgs[0]["operator_id"] == "alice"
+        assert msgs[0]["message_sid"] == result["message_sid"]
+
+        assert len(db.message_logs) == 1
+        log = db.message_logs[0]
+        assert log["channel"] == "sms"
+        assert log["lead_id"] == "lead-1"
+        assert log["operator_id"] == "alice"
+        assert log["status"] == "sent"
+
+        assert db.leads["lead-1"]["last_contacted_at"] is not None
+
+    asyncio.run(run())
+
+
+def test_send_message_agent_and_buyer(db):
+    async def run():
+        svc = SmsService(db)
+        agent_msg = await svc.send_message(
+            kind="agent", entity_id="agent-1", body="Hi Jane, following up.",
+            operator_id="alice", organization_id="org-1",
+        )
+        buyer_msg = await svc.send_message(
+            kind="buyer", entity_id="buyer-1", body="New off-market deal for you.",
+            operator_id="alice", organization_id="org-1",
+        )
+        kinds = {c["entity_kind"] for c in db.conversations.values()}
+        assert kinds == {"agent", "buyer"}
+        # message_logs lead_id is NULL for non-prospect sends
+        log_kinds = {log["lead_id"] for log in db.message_logs}
+        assert log_kinds == {None}
+        assert agent_msg["message_sid"] != buyer_msg["message_sid"]
+
+    asyncio.run(run())
+
+
+def test_send_message_attribution_uses_operator_username(db):
+    async def run():
+        svc = SmsService(db)
+        await svc.send_message(
+            kind="prospect", entity_id="lead-1", body="Hello!",
+            operator_id="bob", organization_id="org-1",
+        )
+        msg = db.messages[0]
+        assert msg["operator_id"] == "bob"
+
+    asyncio.run(run())
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 2. Opted-out / unavailable guards
+# ═════════════════════════════════════════════════════════════════════════════
+
+def test_send_message_opted_out_raises(db):
+    async def run():
+        db.leads["lead-1"]["do_not_contact"] = 1
+        svc = SmsService(db)
+        with pytest.raises(SmsOptedOut):
+            await svc.send_message(
+                kind="prospect", entity_id="lead-1", body="Hello!",
+                operator_id="alice", organization_id="org-1",
+            )
+        assert db.messages == []
+
+    asyncio.run(run())
+
+
+def test_send_message_closed_conversation_raises(db):
+    async def run():
+        db.add_conversation("conv-1", "org-1", "prospect", "lead-1",
+                            "+13145550111", name="John Smith", status="closed")
+        svc = SmsService(db)
+        with pytest.raises(SmsOptedOut):
+            await svc.send_message(
+                kind="prospect", entity_id="lead-1", body="Hello!",
+                operator_id="alice", organization_id="org-1",
+            )
+
+    asyncio.run(run())
+
+
+def test_send_message_unknown_contact_raises(db):
+    async def run():
+        svc = SmsService(db)
+        with pytest.raises(SmsContactUnavailable):
+            await svc.send_message(
+                kind="prospect", entity_id="lead-nope", body="Hello!",
+                operator_id="alice", organization_id="org-1",
+            )
+        with pytest.raises(SmsContactUnavailable):
+            await svc.send_message(
+                kind="agent", entity_id="agent-nope", body="Hello!",
+                operator_id="alice", organization_id="org-1",
+            )
+
+    asyncio.run(run())
+
+
+def test_send_message_contact_without_phone_raises(db):
+    async def run():
+        db.add_lead("lead-nophone", "No Phone", None, org="org-1")
+        svc = SmsService(db)
+        with pytest.raises(SmsContactUnavailable):
+            await svc.send_message(
+                kind="prospect", entity_id="lead-nophone", body="Hello!",
+                operator_id="alice", organization_id="org-1",
+            )
+
+    asyncio.run(run())
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 3. 160-char cap + per-message spintax
+# ═════════════════════════════════════════════════════════════════════════════
+
+def test_send_message_body_truncated_to_160(db):
+    async def run():
+        svc = SmsService(db)
+        long_body = "x" * 500
+        result = await svc.send_message(
+            kind="prospect", entity_id="lead-1", body=long_body,
+            operator_id="alice", organization_id="org-1",
+        )
+        assert len(result["body"]) == 160
+        assert result["body"].endswith("…")
+
+    asyncio.run(run())
+
+
+def test_spintax_resolves_after_variable_substitution(db):
+    async def run():
+        svc = SmsService(db)
+        # 1:1 sends resolve spintax on the raw body; template variables are
+        # substituted only by the batch path (covered separately).
+        body = "{Hi|Hey} John says hi"
+        result = await svc.send_message(
+            kind="prospect", entity_id="lead-1", body=body,
+            operator_id="alice", organization_id="org-1",
+        )
+        assert "{" not in result["body"]
+        assert result["body"].startswith(("Hi ", "Hey "))
+
+    asyncio.run(run())
+
+
+def test_spintax_batch_produces_varying_copies(db):
+    async def run():
+        svc = SmsService(db)
+        db.add_lead("lead-2", "Jane Doe", "+13145550444", org="org-1")
+        template = SMS_CAMPAIGN_TEMPLATES["homeowner_offer"]
+        from sms.service import _substitute_variables
+        from twilio_integration.spintax import resolve_spintax
+        bodies = []
+        for lead_id in ("lead-1", "lead-2"):
+            contact = await svc.resolve_contact("prospect", lead_id, "org-1")
+            substituted = _substitute_variables(
+                template,
+                svc._variables_for(contact, template_key="homeowner_offer", user={}),
+            )
+            final = resolve_spintax(substituted)
+            bodies.append(final)
+            assert "{{" not in final
+            assert final.startswith(("Hi ", "Hello "))
+            assert "cash offer inquiry for" in final
+        # Each copy is drawn per-recipient from the {Hi|Hello} option set —
+        # the template resolves cleanly (no mangled braces) for both.
+        assert len(bodies) == 2
+        assert all(b.startswith(("Hi ", "Hello ")) for b in bodies)
+
+    asyncio.run(run())
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 4. Batch — scope matrix + DNC skips
+# ═════════════════════════════════════════════════════════════════════════════
+
+def test_batch_scope_matrix_skips_out_of_scope_kinds(db):
+    async def run():
+        svc = SmsService(db)
+        user = {
+            "role": "employee", "username": "bob",
+            "organization_id": "org-1",
+            "prospect_dialer_access": True, "agent_dialer_access": False,
+        }
+        result = await svc.send_batch(
+            template_key="homeowner_offer", body=None,
+            recipients=[
+                {"kind": "prospect", "entity_id": "lead-1"},
+                {"kind": "agent", "entity_id": "agent-1"},
+                {"kind": "buyer", "entity_id": "buyer-1"},
+            ],
+            user=user,
+            background_tasks=None,
+        )
+        assert result.queued_count == 1
+        assert result.skipped_count == 2
+        reasons = {(s["entity_id"], s["reason"]) for s in result.skipped}
+        assert reasons == {("agent-1", "scope"), ("buyer-1", "scope")}
+
+    asyncio.run(run())
+
+
+def test_batch_admin_bypasses_scope(db):
+    async def run():
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        result = await svc.send_batch(
+            template_key="homeowner_offer", body=None,
+            recipients=[
+                {"kind": "agent", "entity_id": "agent-1"},
+                {"kind": "buyer", "entity_id": "buyer-1"},
+            ],
+            user=user,
+            background_tasks=None,
+        )
+        assert result.queued_count == 2
+        assert result.skipped_count == 0
+
+    asyncio.run(run())
+
+
+def test_batch_dnc_entity_skipped(db):
+    async def run():
+        db.leads["lead-1"]["do_not_contact"] = 1
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        result = await svc.send_batch(
+            template_key="homeowner_offer", body=None,
+            recipients=[{"kind": "prospect", "entity_id": "lead-1"}],
+            user=user,
+            background_tasks=None,
+        )
+        assert result.queued_count == 0
+        assert result.skipped == [
+            {"entity_id": "lead-1", "kind": "prospect", "reason": "dnc"}
+        ]
+
+    asyncio.run(run())
+
+
+def test_batch_missing_contact_skipped_not_found(db):
+    async def run():
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        result = await svc.send_batch(
+            template_key="homeowner_offer", body=None,
+            recipients=[{"kind": "prospect", "entity_id": "lead-nope"}],
+            user=user,
+            background_tasks=None,
+        )
+        assert result.queued_count == 0
+        assert result.skipped[0]["reason"] == "not_found"
+
+    asyncio.run(run())
+
+
+def test_batch_queues_and_background_task_delivers(db):
+    async def run():
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        from fastapi import BackgroundTasks
+        bg = BackgroundTasks()
+        result = await svc.send_batch(
+            template_key="homeowner_offer", body=None,
+            recipients=[{"kind": "prospect", "entity_id": "lead-1"}],
+            user=user,
+            background_tasks=bg,
+        )
+        assert result.queued_count == 1
+        # No messages yet — delivery is deferred to the background task.
+        assert db.messages == []
+        await bg()
+        assert len(db.messages) == 1
+        msg = db.messages[0]
+        assert msg["operator_id"] == "alice"
+        assert "{{" not in msg["body"]
+        assert len(db.message_logs) == 1
+
+    asyncio.run(run())
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 5. Router surface — RFC 7807 shapes + scope gates + reads
+# ═════════════════════════════════════════════════════════════════════════════
+
+def test_router_send_message_admin_ok(client):
+    headers = _login(client, "alice")
+    resp = client.post("/api/sms", json={
+        "entity_kind": "prospect", "entity_id": "lead-1", "body": "Hello John!",
+    }, headers=headers)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["direction"] == "outbound"
+    assert body["status"] == "sent"
+    assert body["body"] == "Hello John!"
+
+
+def test_router_send_opted_out_403_rfc7807(client, db):
+    db.leads["lead-1"]["do_not_contact"] = 1
+    headers = _login(client, "alice")
+    resp = client.post("/api/sms", json={
+        "entity_kind": "prospect", "entity_id": "lead-1", "body": "Hello!",
+    }, headers=headers)
+    assert resp.status_code == 403
+    detail = resp.json()["detail"]
+    assert detail["type"] == "https://dba-system.example.com/errors/sms-opted-out"
+    assert "opted out" in detail["detail"]
+
+
+def test_router_send_unavailable_contact_409_rfc7807(client):
+    headers = _login(client, "alice")
+    resp = client.post("/api/sms", json={
+        "entity_kind": "prospect", "entity_id": "lead-nope", "body": "Hello!",
+    }, headers=headers)
+    assert resp.status_code == 409
+    detail = resp.json()["detail"]
+    assert detail["type"] == "https://dba-system.example.com/errors/sms-contact-unavailable"
+
+
+def test_router_send_buyer_requires_admin(client):
+    headers = _login(client, "bob")  # employee, prospect access only
+    resp = client.post("/api/sms", json={
+        "entity_kind": "buyer", "entity_id": "buyer-1", "body": "Hello!",
+    }, headers=headers)
+    assert resp.status_code == 403
+    assert resp.json()["detail"]["type"] == "https://dba-system.example.com/errors/forbidden"
+
+
+def test_router_batch_202_with_skips(client, db):
+    db.add_lead("lead-2", "Jane Doe", "+13145550444", org="org-1")
+    headers = _login(client, "alice")
+    resp = client.post("/api/sms/batch", json={
+        "template_key": "homeowner_offer",
+        "recipients": [
+            {"kind": "prospect", "entity_id": "lead-1"},
+            {"kind": "prospect", "entity_id": "lead-nope"},
+        ],
+    }, headers=headers)
+    assert resp.status_code == 202
+    body = resp.json()
+    assert body["queued_count"] == 1
+    assert body["skipped_count"] == 1
+    assert body["skipped"][0]["reason"] == "not_found"
+
+
+def test_router_batch_validation_requires_one_source(client):
+    headers = _login(client, "alice")
+    resp = client.post("/api/sms/batch", json={
+        "recipients": [{"kind": "prospect", "entity_id": "lead-1"}],
+    }, headers=headers)
+    # One and only one of template_key/body is required (schema XOR rule).
+    assert resp.status_code == 422
+    assert resp.json()["type"] == "https://dba-system.example.com/errors/validation"

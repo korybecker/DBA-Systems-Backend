@@ -13,6 +13,7 @@ window filters used by the analytics/dashboard queries.
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -182,14 +183,40 @@ class TwilioService:
         }
         return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
-    def send_sms_sync(self, to_number: str, body: str) -> str:
-        """Fires a single SMS through the Messaging Service pool."""
-        message = self.client.messages.create(
-            messaging_service_sid=self.messaging_service_sid,
-            to=to_number,
-            body=body
+    async def send_sms_async(self, to: str, body: str) -> str:
+        """
+        Send one SMS through the Messaging Service pool via async httpx
+        (never blocking — the backend is async end-to-end). Per-message
+        StatusCallback points at the registered sms-status webhook URL as a
+        backup to the Messaging Service's Status Callback setting.
+
+        Mock mode when credentials are absent (dev / tests): logs a
+        [MOCK TWILIO] line with the number redacted (PII) and returns a fake
+        sid so the conversation rows are written at zero cost.
+        """
+        if not self.is_configured():
+            # P2-7: phone numbers are PII — the log line never carries the To.
+            print("[MOCK TWILIO] SMS to <redacted>")
+            return f"mock_{uuid.uuid4()}"
+
+        base_url = os.getenv("BACKEND_URL", "https://dba-systems-backend.onrender.com").rstrip("/")
+        status_callback = f"{base_url}/api/twilio/webhooks/sms-status"
+        url = (
+            f"https://api.twilio.com/2010-04-01/Accounts/"
+            f"{self.account_sid}/Messages.json"
         )
-        return message.sid
+        data = {
+            "MessagingServiceSid": self.messaging_service_sid,
+            "To": to,
+            "Body": body,
+            "StatusCallback": status_callback,
+        }
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                url, data=data, auth=(self.account_sid, self.auth_token)
+            )
+            resp.raise_for_status()
+        return resp.json()["sid"]
 
     def delete_recording(self, recording_sid: str) -> bool:
         """Deletes a recording file from Twilio storage to prevent unnecessary storage costs."""
@@ -351,6 +378,15 @@ SCOPE_REJECT_TWIML = (
     "<Response><Say>Your account is not permitted to dial this record.</Say><Hangup/></Response>"
 )
 
+# Returned when the resolved dial target has opted out (SMS do_not_contact):
+# the same fail-closed backstop as SCOPE_REJECT_TWIML, so a contact that
+# replied STOP cannot be called until they reply START/YES to re-enable.
+DNC_BLOCKED_TWIML = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    "<Response><Say>This number has opted out and cannot be called. "
+    "Reply START to re-enable messaging and calls.</Say><Hangup/></Response>"
+)
+
 
 class CallService:
     """
@@ -389,6 +425,37 @@ class CallService:
         )
         # P2-7: phone numbers are PII — log the event without the number.
         print("Opt-out processed for inbound SMS sender")
+
+    async def _dnc_by_phone(self, to_number: str | None):
+        """
+        Resolve a dial target by phone (leads -> agents -> buyers) and return
+        its do_not_contact flag row, using digit-normalized matching so
+        '(314) 555-1234' and '+13145551234' resolve the same record. None when
+        the number is unparseable or matches nothing — callers fall through.
+        """
+        if not to_number:
+            return None
+        digits = re.sub(r"\D", "", str(to_number))
+        if len(digits) < 10:
+            return None
+        phone_key = digits[-10:]
+        for table, column in (
+            ("leads", "owner_phone"),
+            ("agents", "phone"),
+            ("buyers", "phone"),
+        ):
+            row = await self.db.fetchrow(
+                f"""
+                SELECT do_not_contact FROM {table}
+                WHERE right(regexp_replace({column}, '\\D', '', 'g'), 10) = $1
+                  AND deleted_at IS NULL
+                LIMIT 1
+                """,
+                phone_key,
+            )
+            if row:
+                return row
+        return None
 
     async def prepare_outbound_call(
         self,
@@ -443,6 +510,27 @@ class CallService:
                     else:
                         caller_id = self.twilio.get_next_caller_id()
                         await db.execute("UPDATE agents SET assigned_caller_id = $1 WHERE id = $2", caller_id, agent_row["id"])
+
+        # 3b. DNC fail-closed backstop (SMS opt-out also blocks CALLING): when
+        # the resolved entity (by id, or by phone when no id was passed) has
+        # do_not_contact=1, return the DNC-blocked TwiML instead of bridging —
+        # the same pattern as SCOPE_REJECT_TWIML. do_not_contact=0 or unknown
+        # rows fall through to the normal bridge. PII rule: log CallSid only.
+        if lead_id:
+            dnc_row = await db.fetchrow(
+                "SELECT do_not_contact FROM leads WHERE id = $1 AND deleted_at IS NULL",
+                str(lead_id),
+            )
+        elif agent_id:
+            dnc_row = await db.fetchrow(
+                "SELECT do_not_contact FROM agents WHERE id = $1 AND deleted_at IS NULL",
+                str(agent_id),
+            )
+        else:
+            dnc_row = await self._dnc_by_phone(to_number)
+        if dnc_row and dnc_row.get("do_not_contact"):
+            print(f"[BLOCKED] DNC (CallSid: {call_sid})")
+            return DNC_BLOCKED_TWIML
 
         # Domain-scope backstop at dial time: list claiming and the dialer
         # queue fetches are scope-gated upstream, but a crafted WebRTC request

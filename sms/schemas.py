@@ -1,0 +1,195 @@
+"""
+backend/sms/schemas.py
+
+Pydantic v2 schemas and shared constants for the SMS Messaging Service.
+
+Request/response models for the 1:1 send, the batch text endpoint, and the
+conversation/message reads. Enum-like vocabulary mirrors the DB CHECK
+constraints in migration 027 and the frontend SmsEntityKind / SmsConversation
+types in frontend/src/lib/types.ts — change every copy together.
+
+The consent keyword sets are the app-side source of truth for Twilio Opt-Out
+Management: a contact that replies one of OPT_OUT_KEYWORDS is closed and
+cannot be texted OR called again until they opt back in.
+"""
+
+from __future__ import annotations
+
+from typing import Literal, TypedDict
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+# ── Shared vocabulary ────────────────────────────────────────────────────────
+
+# Conversation entity kinds exposed to the API. 'unknown' is webhook-internal
+# only (an inbound SMS from a number that resolves to no CRM row).
+VALID_ENTITY_KINDS = frozenset({"agent", "prospect", "buyer"})
+
+# Batch recipient ceiling — mirrors the product cap (spec: <= 1000).
+BATCH_MAX_RECIPIENTS = 1000
+
+# SMS body length ceiling (pre-encoding, per backend/prompts/sms-templates.txt).
+SMS_BODY_MAX = 160
+
+# Consent keywords — EXACT match on the trimmed, uppercased body.
+OPT_OUT_KEYWORDS = frozenset({"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT"})
+OPT_IN_KEYWORDS = frozenset({"START", "YES", "UNSTOP"})
+HELP_KEYWORDS = frozenset({"HELP"})
+
+# Registered campaign templates (spintax sources in templates/sms_campaigns.json).
+VALID_TEMPLATE_KEYS = frozenset({"agent_missed_call", "homeowner_offer", "buyer_deal"})
+
+# Skip reasons for the batch result payload.
+VALID_SKIP_REASONS = frozenset({"no_phone", "dnc", "scope", "not_found"})
+
+# Conversation/message status vocabularies (mirror migration 027 CHECKs).
+VALID_CONVERSATION_STATUSES = frozenset({"open", "closed"})
+VALID_MESSAGE_STATUSES = frozenset({"sent", "delivered", "failed"})
+VALID_MESSAGE_DIRECTIONS = frozenset({"inbound", "outbound"})
+
+
+# ── Request models ───────────────────────────────────────────────────────────
+
+class SmsSendRequest(BaseModel):
+    """One 1:1 SMS to a resolved agent, prospect, or buyer."""
+
+    entity_kind: Literal["agent", "prospect", "buyer"] = Field(
+        ..., description="Which entity table the recipient belongs to."
+    )
+    entity_id: str = Field(..., description="agents.id / leads.id / buyers.id of the recipient.")
+    body: str = Field(
+        ..., min_length=1, max_length=SMS_BODY_MAX,
+        description="Message body (1..=160 after strip).",
+    )
+
+    @field_validator("body")
+    @classmethod
+    def _strip_body(cls, v: str) -> str:
+        body = v.strip()
+        if not body:
+            raise ValueError("body must not be blank")
+        return body
+
+
+class SmsBatchRecipient(BaseModel):
+    """One recipient of a batch text."""
+
+    kind: Literal["agent", "prospect", "buyer"] = Field(
+        ..., description="Which entity table the recipient belongs to."
+    )
+    entity_id: str = Field(..., description="agents.id / leads.id / buyers.id of the recipient.")
+
+
+class SmsBatchRequest(BaseModel):
+    """Batch text: one campaign template key XOR one literal body."""
+
+    template_key: Literal["agent_missed_call", "homeowner_offer", "buyer_deal"] | None = Field(
+        default=None, description="Registered campaign template key."
+    )
+    body: str | None = Field(
+        default=None, description="Literal body override (one of template_key/body required)."
+    )
+    recipients: list[SmsBatchRecipient] = Field(
+        ..., max_length=BATCH_MAX_RECIPIENTS,
+        description="Recipients to text; deduplicated by (kind, entity_id).",
+    )
+
+    @field_validator("body")
+    @classmethod
+    def _strip_body(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        body = v.strip()
+        return body or None
+
+    @model_validator(mode="after")
+    def _exactly_one_source(self) -> "SmsBatchRequest":
+        """One and only one of template_key / body is required."""
+        if bool(self.template_key) == bool(self.body):
+            raise ValueError("Exactly one of template_key or body must be provided.")
+        return self
+
+    @field_validator("recipients")
+    @classmethod
+    def _dedupe_recipients(cls, v: list[SmsBatchRecipient]) -> list[SmsBatchRecipient]:
+        seen: set[tuple[str, str]] = set()
+        out: list[SmsBatchRecipient] = []
+        for r in v:
+            key = (r.kind, r.entity_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(r)
+        return out
+
+
+# ── Response models ──────────────────────────────────────────────────────────
+
+class SmsMessageItem(BaseModel):
+    """One message row in a conversation thread."""
+
+    id: str
+    conversation_id: str
+    direction: Literal["inbound", "outbound"]
+    body: str
+    status: Literal["sent", "delivered", "failed"]
+    created_at: str
+
+
+class SmsConversationItem(BaseModel):
+    """One conversation row for the Messages rail."""
+
+    id: str
+    entity_kind: Literal["agent", "prospect", "buyer", "unknown"]
+    entity_id: str | None
+    contact_name: str | None
+    contact_phone: str
+    status: Literal["open", "closed"]
+    unread_count: int
+    last_message_at: str
+    last_message_body: str | None
+    last_message_direction: Literal["inbound", "outbound"] | None
+    opted_out_at: str | None
+
+
+class SmsListResponse(BaseModel):
+    """Pagination envelope shared by every list endpoint (root AGENTS.md)."""
+
+    items: list[SmsConversationItem]
+    total: int
+    page: int
+    per_page: int
+    pages: int
+
+
+class SmsMessagesResponse(BaseModel):
+    """Pagination envelope for a single thread's messages."""
+
+    items: list[SmsMessageItem]
+    total: int
+    page: int
+    per_page: int
+    pages: int
+
+
+class SmsBatchSkippedItem(TypedDict):
+    """One skipped recipient of a batch text, with the skip reason."""
+
+    entity_id: str
+    kind: str
+    reason: str  # no_phone | dnc | scope | not_found
+
+
+class SmsBatchResponse(BaseModel):
+    """202 Accepted result of POST /api/sms/batch."""
+
+    queued_count: int
+    skipped_count: int
+    skipped: list[SmsBatchSkippedItem] = Field(default_factory=list)
+
+
+class SmsUnreadCounts(BaseModel):
+    """Aggregate unread counts for the nav dot and the rail."""
+
+    total: int
+    by_kind: dict[str, int]

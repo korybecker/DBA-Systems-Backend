@@ -48,6 +48,7 @@ from documents.router import router as documents_router
 from buyers.router import router as buyers_router
 from notifications.router import router as notifications_router
 from reports.router import router as reports_router
+from sms.router import router as sms_router
 
 
 # Global database pool for the app
@@ -237,6 +238,7 @@ app.include_router(documents_router)
 app.include_router(buyers_router)
 app.include_router(notifications_router)
 app.include_router(reports_router)
+app.include_router(sms_router)
 
 @app.get("/")
 async def root():
