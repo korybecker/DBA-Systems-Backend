@@ -163,13 +163,63 @@ class SmsService:
     # CONTACT RESOLUTION (cross-domain via domain service classes)
     # ══════════════════════════════════════════════════════════════════════
 
+    @staticmethod
+    def _prospect_phone_entries(row: dict) -> list[dict]:
+        """
+        Every phone number on a prospect: the verified owner_phone first,
+        then each phone in the potential_contacts JSON (unverified
+        bulk-import contacts from DealMachine / Propwire CSVs, which the
+        bulk-import adapter stores there instead of owner_phone).
+
+        Returns [{phone, name}] where name is the contact who owns that
+        phone (falling back to owner_name). Dedupes by digits so a number
+        in both sources is texted only once.
+        """
+        entries: list[dict] = []
+        seen: set[str] = set()
+        owner_name = (row.get("owner_name") or "").strip()
+        owner_phone = (row.get("owner_phone") or "").strip()
+        if owner_phone:
+            key = re.sub(r"\D", "", owner_phone)
+            if key:
+                seen.add(key)
+            entries.append({"phone": owner_phone, "name": owner_name})
+        raw = row.get("potential_contacts")
+        if not raw:
+            return entries
+        try:
+            contacts = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            return entries
+        if not isinstance(contacts, list):
+            return entries
+        for contact in contacts:
+            if not isinstance(contact, dict):
+                continue
+            cname = (contact.get("name") or owner_name).strip()
+            for phone in contact.get("phones") or []:
+                phone = str(phone).strip()
+                if not phone:
+                    continue
+                key = re.sub(r"\D", "", phone)
+                if key:
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                entries.append({"phone": phone, "name": cname})
+        return entries
+
     async def resolve_contact(
         self, kind: str, entity_id: str, organization_id: Optional[str]
     ) -> Optional[dict]:
         """
-        Resolve a recipient to {kind, entity_id, name, phone, org_id,
+        Resolve a recipient to {kind, entity_id, name, phone, phones, org_id,
         do_not_contact, row} via the domain service classes (never raw SQL
         from this module). None when the row is missing or has no phone.
+
+        Prospects additionally carry "phones": every number to text
+        (owner_phone + potential_contacts) so a batch blasts each phone
+        on the record, not just the verified owner_phone.
         """
         if kind == "agent":
             row = await AgentService(self.db).get_agent_by_id(entity_id, organization_id=organization_id)
@@ -186,13 +236,18 @@ class SmsService:
             }
         if kind == "prospect":
             row = await LeadService(self.db).get_lead_by_id(entity_id, organization_id=organization_id)
-            if not row or not row.get("owner_phone"):
+            if not row:
                 return None
+            phone_entries = self._prospect_phone_entries(row)
+            if not phone_entries:
+                return None
+            primary = phone_entries[0]
             return {
                 "kind": "prospect",
                 "entity_id": entity_id,
-                "name": row.get("owner_name") or "the homeowner",
-                "phone": row.get("owner_phone"),
+                "name": primary["name"] or row.get("owner_name") or "the homeowner",
+                "phone": primary["phone"],
+                "phones": phone_entries,
                 "org_id": row.get("organization_id"),
                 "do_not_contact": bool(row.get("do_not_contact")),
                 "row": row,
@@ -388,15 +443,25 @@ class SmsService:
         operator_id: str,
         organization_id: Optional[str],
         template_key: Optional[str] = None,
+        phone: Optional[str] = None,
     ) -> dict:
         """
         Full outbound pipeline for ONE recipient: resolve, DNC-guard,
         normalize (spintax resolves here, AFTER the caller substituted
         variables), send via Twilio, and persist conversation + message +
         message_logs mirror in one transaction.
+
+        `phone` overrides the target number (batch blasts queue one entry
+        per number on a prospect — owner_phone + potential_contacts).
         """
         contact = await self.resolve_contact(kind, entity_id, organization_id)
         if contact is None:
+            raise SmsContactUnavailable(
+                "The contact has no phone number or no longer exists."
+            )
+
+        target_phone = (phone or contact.get("phone") or "").strip()
+        if not target_phone:
             raise SmsContactUnavailable(
                 "The contact has no phone number or no longer exists."
             )
@@ -425,7 +490,7 @@ class SmsService:
         final_body = _normalize_body(resolve_spintax(substituted))
         now = _now()
 
-        sid = await self.twilio.send_sms_async(to=contact["phone"], body=final_body)
+        sid = await self.twilio.send_sms_async(to=target_phone, body=final_body)
 
         conv_id = conversation["id"] if conversation else None
         async with self.db.acquire() as conn:
@@ -436,7 +501,7 @@ class SmsService:
                         organization_id=contact["org_id"],
                         entity_kind=kind,
                         entity_id=entity_id,
-                        contact_phone=contact["phone"],
+                        contact_phone=target_phone,
                         contact_name=contact["name"],
                         last_message_at=now,
                     )
@@ -665,17 +730,27 @@ class SmsService:
             if contact["do_not_contact"]:
                 skipped.append({"entity_id": entity_id, "kind": kind, "reason": "dnc"})
                 continue
-            if not contact["phone"]:
+            # Every phone on the entity: prospects carry "phones"
+            # (owner_phone + potential_contacts); agents/buyers fall back to
+            # their single "phone".
+            phone_entries = contact.get("phones")
+            if not phone_entries and contact.get("phone"):
+                phone_entries = [{"phone": contact["phone"], "name": contact["name"]}]
+            if not phone_entries:
                 skipped.append({"entity_id": entity_id, "kind": kind, "reason": "no_phone"})
                 continue
-            queued.append({
-                "kind": kind,
-                "entity_id": entity_id,
-                "contact": contact,
-                "variables": await self._variables_for(
-                    contact, template_key=template_key or "", user=user
-                ),
-            })
+            for entry in phone_entries:
+                per_contact = dict(contact)
+                per_contact["name"] = entry.get("name") or contact["name"]
+                queued.append({
+                    "kind": kind,
+                    "entity_id": entity_id,
+                    "contact": per_contact,
+                    "phone": entry["phone"],
+                    "variables": await self._variables_for(
+                        per_contact, template_key=template_key or "", user=user
+                    ),
+                })
 
         if queued:
             # The batch is queued, so every recipient has been blasted — clear
@@ -755,6 +830,7 @@ class SmsService:
                     operator_id=operator_id,
                     organization_id=organization_id,
                     template_key=template_key,
+                    phone=item.get("phone"),
                 )
             except SmsOptedOut:
                 # Contact opted out between queueing and delivery — skip.

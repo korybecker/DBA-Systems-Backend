@@ -22,6 +22,7 @@ TWILIO_* env vars are blanked so no test can hit a real carrier.
 """
 
 import asyncio
+import json
 import os
 import sys
 
@@ -497,6 +498,56 @@ def test_batch_keeps_campaign_list_members_untouched(db):
         # Campaign member untouched; No Answer member delisted.
         assert db.leads["lead-1"]["list_id"] == "custom-campaign-list"
         assert db.leads["lead-2"]["list_id"] is None
+
+    asyncio.run(run())
+
+
+def test_batch_prospect_texts_all_potential_contacts_phones(db):
+    """A CSV-imported prospect (owner_phone NULL, numbers stored in
+    potential_contacts by the bulk-import adapter) queues one send per
+    number — the unverified imported phones are blastable."""
+    async def run():
+        db.add_lead("lead-import", "MICHAEL BARNES", None, org="org-1",
+                    list_id="custom-campaign-list")
+        db.leads["lead-import"]["potential_contacts"] = json.dumps([
+            {"name": "MICHAEL BARNES", "phones": ["6155680035", "6156866017"]},
+            {"name": "ROBERT SMITH", "phones": ["6159133173"]},
+        ])
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        result = await svc.send_batch(
+            template_key="homeowner_offer", body=None,
+            recipients=[{"kind": "prospect", "entity_id": "lead-import"}],
+            user=user, background_tasks=None,
+        )
+        # 3 phones → 3 queued sends (all numbers on the record).
+        assert result.queued_count == 3
+        assert result.skipped_count == 0
+        # Campaign-list members are NOT delisted (only No Answer lists are).
+        assert db.leads["lead-import"]["list_id"] == "custom-campaign-list"
+
+    asyncio.run(run())
+
+
+def test_batch_prospect_dedupes_verified_and_unverified_phones(db):
+    """A number in both owner_phone (verified) and potential_contacts
+    (unverified) is texted only once."""
+    async def run():
+        db.add_lead("lead-mixed", "JOHN DOE", "6155550100", org="org-1")
+        db.leads["lead-mixed"]["potential_contacts"] = json.dumps([
+            {"name": "JOHN DOE", "phones": ["615-555-0100", "6155550199"]},
+        ])
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        result = await svc.send_batch(
+            template_key="homeowner_offer", body=None,
+            recipients=[{"kind": "prospect", "entity_id": "lead-mixed"}],
+            user=user, background_tasks=None,
+        )
+        # owner_phone + one extra potential_contacts number (the duplicate
+        # digit-for-digit match is dropped).
+        assert result.queued_count == 2
+        assert result.skipped_count == 0
 
     asyncio.run(run())
 
