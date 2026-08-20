@@ -354,11 +354,17 @@ class SmsService:
         conversation = await self._get_conversation_by_entity(
             contact["org_id"], kind, entity_id
         )
+        # Opt-in keyword bodies ("START"/"YES"/"UNSTOP") are the UI's
+        # re-consent nudge to a closed thread — they may pass even when the
+        # contact is DNC/closed; the conversation only reopens when the
+        # contact replies the keyword (webhook path).
+        is_opt_in_nudge = body.strip().upper() in OPT_IN_KEYWORDS
         if contact["do_not_contact"] or (conversation and conversation.get("status") == "closed"):
-            raise SmsOptedOut(
-                "This contact opted out — texting and calling are blocked; "
-                "they must reply START/YES to re-enable."
-            )
+            if not is_opt_in_nudge:
+                raise SmsOptedOut(
+                    "This contact opted out — texting and calling are blocked; "
+                    "they must reply START/YES to re-enable."
+                )
 
         # Variables substitute BEFORE spintax (the spintax regex would
         # otherwise mangle {{ double-braced }} tokens). 1:1 bodies may carry

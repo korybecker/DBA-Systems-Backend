@@ -211,6 +211,25 @@ def test_send_message_closed_conversation_raises(db):
     asyncio.run(run())
 
 
+def test_send_message_opt_in_nudge_passes_closed_conversation(db):
+    """The UI's 'Send START re-consent' quick action must reach the contact
+    even when the thread is closed — the conversation only reopens when the
+    contact replies START (webhook path)."""
+    async def run():
+        db.leads["lead-1"]["do_not_contact"] = 1
+        db.add_conversation("conv-1", "org-1", "prospect", "lead-1",
+                            "+13145550111", name="John Smith", status="closed")
+        svc = SmsService(db)
+        result = await svc.send_message(
+            kind="prospect", entity_id="lead-1", body="START",
+            operator_id="alice", organization_id="org-1",
+        )
+        assert result["direction"] == "outbound"
+        assert db.conversations["conv-1"]["status"] == "closed"  # still closed
+
+    asyncio.run(run())
+
+
 def test_send_message_unknown_contact_raises(db):
     async def run():
         svc = SmsService(db)
