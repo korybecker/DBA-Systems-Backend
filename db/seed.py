@@ -97,11 +97,13 @@ async def seed_operators(db: asyncpg.Connection) -> None:
             operator_id, username, password_hash, now, SEED_ROLES[username]
         )
 
-    # Changed INSERT OR IGNORE to ON CONFLICT DO NOTHING
+    # System campaign lists are seeded inline in connection.py; these are
+    # redundant but kept for consistency with the "seeds run from both"
+    # convention. ON CONFLICT DO NOTHING makes re-runs no-ops.
     await db.execute(
         """
         INSERT INTO campaign_lists (id, name, created_at)
-        VALUES ('00000000-0000-0000-0000-000000000001', 'System: No Answer', $1)
+        VALUES ('prospect-no-answer-list', 'System: No Answer', $1)
         ON CONFLICT (id) DO NOTHING
         """,
         now
@@ -110,7 +112,7 @@ async def seed_operators(db: asyncpg.Connection) -> None:
     await db.execute(
         """
         INSERT INTO campaign_lists (id, name, created_at)
-        VALUES ('00000000-0000-0000-0000-000000000002', 'No Answer (Text)', $1)
+        VALUES ('prospect-no-answer-text-list', 'No Answer (Text)', $1)
         ON CONFLICT (id) DO NOTHING
         """,
         now
