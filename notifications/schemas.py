@@ -97,6 +97,21 @@ NOTIFICATION_CATALOG: dict[str, dict[str, str]] = {
         "label": "Reporting line changed",
         "description": "Your manager assignment was updated.",
     },
+    "sms.received": {
+        "tier": TIER_MANDATORY,
+        "label": "New text message",
+        "description": "An inbound SMS arrived from an agent, prospect, or buyer.",
+    },
+    "sms.failed": {
+        "tier": TIER_OPTIONAL,
+        "label": "Text failed to deliver",
+        "description": "An outbound SMS could not be delivered.",
+    },
+    "sms.opt_out": {
+        "tier": TIER_MANDATORY,
+        "label": "Contact opted out",
+        "description": "A contact replied STOP and is blocked from texting and calls until they reply START.",
+    },
 }
 
 MANDATORY_NOTIFICATION_TYPES: list[str] = [

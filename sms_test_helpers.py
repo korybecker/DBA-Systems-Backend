@@ -1,0 +1,507 @@
+"""
+backend/sms_test_helpers.py
+
+Shared in-memory asyncpg stand-in for the SMS service / webhook / DNC tests.
+
+Models the rows the SmsService touches: agents, leads, buyers, operators,
+sms_conversations, sms_messages, sms_conversation_reads, and message_logs.
+Query emulation matches on normalized SQL fragments (the same convention as
+test_notifications.py / test_billing.py), so the tests run without Postgres
+while still exercising the service's real SQL strings.
+
+Not collected by pytest (no test_ prefix); imported by the test files.
+"""
+
+import re
+import uuid
+from datetime import datetime, timezone
+
+import bcrypt
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _hash(password: str) -> str:
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+
+def _norm(q: str) -> str:
+    return " ".join(q.split())
+
+
+def _digits_key(phone: str) -> str | None:
+    digits = re.sub(r"\D", "", phone or "")
+    return digits[-10:] if len(digits) >= 10 else None
+
+
+class _Txn:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class MockDB:
+    """In-memory asyncpg stand-in with acquire()/transaction() support."""
+
+    def __init__(self):
+        self.operators: dict[str, dict] = {}
+        self.agents: dict[str, dict] = {}
+        self.leads: dict[str, dict] = {}
+        self.buyers: dict[str, dict] = {}
+        self.conversations: dict[str, dict] = {}
+        self.messages: list[dict] = []
+        self.reads: dict[tuple[str, str], str] = {}
+        self.message_logs: list[dict] = []
+
+    # ── seed helpers ────────────────────────────────────────────────────────
+
+    def add_operator(self, op_id, username, role="admin", org=None,
+                     prospect_access=1, agent_access=1, password="Password123!"):
+        self.operators[op_id] = {
+            "id": op_id, "username": username, "role": role,
+            "organization_id": org, "is_active": 1, "deleted_at": None,
+            "first_name": "Test", "last_name": "User",
+            "email": f"{username}@example.com", "password_hash": _hash(password),
+            "created_at": _now(), "manager_id": None,
+            "prospect_dialer_access": prospect_access,
+            "agent_dialer_access": agent_access,
+        }
+
+    def add_agent(self, agent_id, full_name, phone, org=None, do_not_contact=0,
+                  last_contacted_at=None):
+        self.agents[agent_id] = {
+            "id": agent_id, "full_name": full_name, "phone": phone,
+            "email": f"{agent_id}@example.com", "organization_id": org,
+            "do_not_contact": do_not_contact, "deleted_at": None,
+            "last_contacted_at": last_contacted_at,
+            "updated_at": _now(), "connection_status": "Cold",
+        }
+
+    def add_lead(self, lead_id, owner_name, owner_phone, address=None,
+                 org=None, do_not_contact=0, agent_id=None, created_at=None):
+        self.leads[lead_id] = {
+            "id": lead_id, "owner_name": owner_name, "owner_phone": owner_phone,
+            "address": address or "123 Main St, Nashville, TN 37201",
+            "organization_id": org, "do_not_contact": do_not_contact,
+            "agent_id": agent_id, "deleted_at": None,
+            "last_contacted_at": None, "updated_at": _now(),
+            "created_at": created_at or _now(),
+        }
+
+    def add_buyer(self, buyer_id, full_name, phone, org=None, do_not_contact=0,
+                  markets=None):
+        self.buyers[buyer_id] = {
+            "id": buyer_id, "full_name": full_name, "phone": phone,
+            "email": f"{buyer_id}@example.com", "organization_id": org,
+            "do_not_contact": do_not_contact, "deleted_at": None,
+            "updated_at": _now(), "markets": markets or [],
+        }
+
+    def add_conversation(self, conv_id, org, kind, entity_id, phone,
+                         name=None, status="open"):
+        now = _now()
+        self.conversations[conv_id] = {
+            "id": conv_id, "organization_id": org, "entity_kind": kind,
+            "entity_id": entity_id, "contact_phone": phone,
+            "contact_name": name, "status": status, "opted_out_at": None,
+            "opted_in_at": None, "last_message_at": now, "created_at": now,
+            "deleted_at": None,
+        }
+        return conv_id
+
+    def add_message(self, conv_id, direction, body, status="sent",
+                    message_sid=None, operator_id=None, created_at=None):
+        mid = str(uuid.uuid4())
+        self.messages.append({
+            "id": mid, "conversation_id": conv_id, "direction": direction,
+            "body": body, "status": status, "message_sid": message_sid,
+            "operator_id": operator_id, "created_at": created_at or _now(),
+        })
+        return mid
+
+    # ── helpers for tests ───────────────────────────────────────────────────
+
+    def _messages_for(self, conv_id: str) -> list[dict]:
+        return [dict(m) for m in self.messages if m["conversation_id"] == conv_id]
+
+    def _unread_count(self, conv_id: str, operator_id: str) -> int:
+        cursor = self.reads.get((conv_id, operator_id))
+        return sum(
+            1 for m in self.messages
+            if m["conversation_id"] == conv_id and m["direction"] == "inbound"
+            and (cursor is None or m["created_at"] > cursor)
+        )
+
+    # ── query emulation ─────────────────────────────────────────────────────
+
+    async def fetchrow(self, query, *params):
+        q = _norm(query)
+        # ── entity lookups ─────────────────────────────────────────────
+        if q.startswith("SELECT * FROM agents WHERE id = $1"):
+            row = self.agents.get(str(params[0]))
+            if row is None or row.get("deleted_at"):
+                return None
+            if len(params) > 1 and row.get("organization_id") != params[1]:
+                return None
+            return dict(row)
+        if q.startswith("SELECT * FROM leads WHERE id = $1"):
+            row = self.leads.get(str(params[0]))
+            if row is None or row.get("deleted_at"):
+                return None
+            if len(params) > 1 and row.get("organization_id") != params[1]:
+                return None
+            return dict(row)
+        if q.startswith("SELECT * FROM buyers WHERE id = $1"):
+            row = self.buyers.get(str(params[0]))
+            if row is None or row.get("deleted_at"):
+                return None
+            if len(params) > 1:
+                org = params[1]
+                if org and row.get("organization_id") and row["organization_id"] != org:
+                    return None
+            return dict(row)
+        # phone-keyed entity lookups (digit normalized)
+        if "regexp_replace(owner_phone" in q:
+            key = _digits_key(params[0] or "")
+            matches = [
+                dict(r) for r in self.leads.values()
+                if r.get("deleted_at") is None and _digits_key(r.get("owner_phone")) == key
+            ]
+            return matches[0] if matches else None
+        if "regexp_replace(phone" in q and "FROM agents" in q:
+            key = _digits_key(params[0] or "")
+            matches = [
+                dict(r) for r in self.agents.values()
+                if r.get("deleted_at") is None and _digits_key(r.get("phone")) == key
+            ]
+            matches.sort(key=lambda r: r.get("created_at") or "")
+            return matches[0] if matches else None
+        if "regexp_replace(phone" in q and "FROM buyers" in q:
+            key = _digits_key(params[0] or "")
+            matches = [
+                dict(r) for r in self.buyers.values()
+                if r.get("deleted_at") is None and _digits_key(r.get("phone")) == key
+            ]
+            return matches[0] if matches else None
+        # ── dialer resolution (prepare_outbound_call) ───────────────────
+        if q.startswith("SELECT assigned_caller_id FROM leads WHERE id = $1"):
+            row = self.leads.get(str(params[0]))
+            return {"assigned_caller_id": (row or {}).get("assigned_caller_id")} if row and not row.get("deleted_at") else None
+        if q.startswith("SELECT assigned_caller_id FROM agents WHERE id = $1"):
+            row = self.agents.get(str(params[0]))
+            return {"assigned_caller_id": (row or {}).get("assigned_caller_id")} if row and not row.get("deleted_at") else None
+        if q.startswith("SELECT id, assigned_caller_id FROM leads WHERE owner_phone = $1"):
+            row = self.leads.get(params[0] if params[0] in self.leads else "")
+            if not row:
+                matches = [r for r in self.leads.values()
+                           if r.get("deleted_at") is None and r.get("owner_phone") == params[0]]
+                row = matches[0] if matches else None
+            return {"id": row["id"], "assigned_caller_id": row.get("assigned_caller_id")} if row else None
+        if q.startswith("SELECT id, assigned_caller_id FROM agents WHERE phone = $1"):
+            row = self.agents.get(params[0] if params[0] in self.agents else "")
+            if not row:
+                matches = [r for r in self.agents.values()
+                           if r.get("deleted_at") is None and r.get("phone") == params[0]]
+                row = matches[0] if matches else None
+            return {"id": row["id"], "assigned_caller_id": row.get("assigned_caller_id")} if row else None
+        if q.startswith("SELECT do_not_contact FROM leads WHERE id = $1"):
+            row = self.leads.get(str(params[0]))
+            return {"do_not_contact": row["do_not_contact"]} if row and not row.get("deleted_at") else None
+        if q.startswith("SELECT do_not_contact FROM agents WHERE id = $1"):
+            row = self.agents.get(str(params[0]))
+            return {"do_not_contact": row["do_not_contact"]} if row and not row.get("deleted_at") else None
+        if q.startswith("SELECT do_not_contact FROM") and "regexp_replace" in q:
+            # _dnc_by_phone: leads -> agents -> buyers digit-normalized lookup.
+            key = _digits_key(params[0] or "")
+            if "owner_phone" in q:
+                for row in self.leads.values():
+                    if row.get("deleted_at") is None and _digits_key(row.get("owner_phone")) == key:
+                        return {"do_not_contact": row["do_not_contact"]}
+            elif "FROM agents" in q:
+                for row in self.agents.values():
+                    if row.get("deleted_at") is None and _digits_key(row.get("phone")) == key:
+                        return {"do_not_contact": row["do_not_contact"]}
+            elif "FROM buyers" in q:
+                for row in self.buyers.values():
+                    if row.get("deleted_at") is None and _digits_key(row.get("phone")) == key:
+                        return {"do_not_contact": row["do_not_contact"]}
+            return None
+        # ── conversations ────────────────────────────────────────────────
+        if q.startswith("SELECT * FROM sms_conversations WHERE organization_id = $1 AND entity_kind = $2"):
+            org, kind, entity_id = params[0], params[1], params[2]
+            for conv in self.conversations.values():
+                if (conv["organization_id"] == org and conv["entity_kind"] == kind
+                        and conv["entity_id"] == entity_id and not conv.get("deleted_at")):
+                    return dict(conv)
+            return None
+        if q.startswith("SELECT * FROM sms_conversations WHERE organization_id = $1 AND entity_kind = 'unknown'"):
+            org, phone = params[0], params[1]
+            for conv in self.conversations.values():
+                if (conv["organization_id"] == org and conv["entity_kind"] == "unknown"
+                        and conv["contact_phone"] == phone and not conv.get("deleted_at")):
+                    return dict(conv)
+            return None
+        if q.startswith("SELECT * FROM sms_conversations WHERE id = $1"):
+            return dict(self.conversations[str(params[0])]) if str(params[0]) in self.conversations else None
+        if q.startswith("SELECT id FROM sms_conversations WHERE id = $1"):
+            conv = self.conversations.get(str(params[0]))
+            if conv is None or conv.get("deleted_at"):
+                return None
+            if len(params) > 1 and conv["organization_id"] != params[1]:
+                return None
+            return {"id": conv["id"]}
+        # ── messages ─────────────────────────────────────────────────────
+        if q.startswith("SELECT * FROM sms_messages WHERE message_sid = $1"):
+            return next(
+                (dict(m) for m in self.messages if m["message_sid"] == params[0]),
+                None,
+            )
+        if q.startswith("SELECT MAX(created_at) AS newest FROM sms_messages"):
+            conv_id = params[0]
+            if conv_id not in self.conversations:
+                return None
+            newest = max((m["created_at"] for m in self._messages_for(conv_id)), default=None)
+            return {"newest": newest}
+        if "SELECT call_recordings_enabled FROM organizations WHERE id = $1" in q:
+            return None  # missing org row -> enabled by default
+        if "FROM operators WHERE LOWER(username)" in q:
+            for op in self.operators.values():
+                if (op.get("username") or "").lower() == (params[0] or "").lower() and not op.get("deleted_at"):
+                    return dict(op)
+            return None
+        if "FROM operators o LEFT JOIN organizations org" in q:
+            for op in self.operators.values():
+                if op.get("deleted_at"):
+                    continue
+                ident = (params[0] or "").lower()
+                if (op.get("username") or "").lower() == ident or (op.get("email") or "").lower() == ident:
+                    row = dict(op)
+                    row["organization_name"] = None
+                    # Approved by default so login proceeds (test fixture).
+                    row["organization_is_approved"] = 1
+                    return row
+            return None
+        raise AssertionError(f"MockDB.fetchrow unhandled: {q}")
+
+    async def fetch(self, query, *params):
+        q = _norm(query)
+        # unread-count aggregation
+        if "FROM sms_messages m" in q and "GROUP BY c.entity_kind" in q:
+            operator_id = params[0]
+            org = params[1] if len(params) > 1 else None
+            counts: dict[str, int] = {}
+            for m in self.messages:
+                conv = self.conversations.get(m["conversation_id"])
+                if not conv or conv.get("deleted_at"):
+                    continue
+                if m["direction"] != "inbound":
+                    continue
+                if org and conv["organization_id"] != org:
+                    continue
+                cursor = self.reads.get((conv["id"], operator_id))
+                if cursor is not None and m["created_at"] <= cursor:
+                    continue
+                counts[conv["entity_kind"]] = counts.get(conv["entity_kind"], 0) + 1
+            return [{"entity_kind": k, "cnt": v} for k, v in counts.items()]
+        # conversation page (list_sms_conversations)
+        if "FROM sms_conversations c" in q:
+            return self._list_conversations(q, params)
+        # message page (get_sms_messages)
+        if q.startswith("SELECT id, conversation_id, direction, body, status, created_at FROM sms_messages"):
+            conv_id, per_page, offset = params[0], params[1], params[2]
+            rows = sorted(
+                (dict(m) for m in self._messages_for(conv_id)),
+                key=lambda m: m["created_at"], reverse=True,
+            )
+            return rows[offset:offset + per_page]
+        # buyer_markets join (BuyerService._get_markets_for_buyers) — the mock
+        # keeps markets inline on the buyer row.
+        if "FROM buyer_markets" in q and "ANY($1::TEXT[])" in q:
+            ids = set(params[0])
+            out = []
+            for bid in ids:
+                buyer = self.buyers.get(bid)
+                for i, m in enumerate((buyer or {}).get("markets") or []):
+                    out.append({
+                        "id": f"{bid}-m{i}", "buyer_id": bid,
+                        "city": m.get("city"), "state": m["state"],
+                    })
+            return out
+        raise AssertionError(f"MockDB.fetch unhandled: {q}")
+
+    def _list_conversations(self, q: str, params: list) -> list[dict]:
+        """Reconstruct the filter composition from which clauses are present.
+        The paginated query appends (operator_id, per_page, offset); the COUNT
+        query carries only the where-clause params."""
+        has_limit = "LIMIT" in q
+        where_params = list(params)
+        per_page = offset = 50, 0
+        if has_limit:
+            if len(where_params) >= 3:
+                per_page = where_params[-2]
+                offset = where_params[-1]
+                operator_id = where_params[-3]
+                where_params = where_params[:-3]
+            elif len(where_params) == 2:
+                per_page, offset = where_params
+                operator_id = None
+            else:
+                operator_id = None
+        else:
+            operator_id = None
+
+        org = kind = op = None
+        start = 0
+        if "c.organization_id =" in q and start < len(where_params):
+            org = where_params[start]; start += 1
+        if "c.entity_kind =" in q and start < len(where_params):
+            kind = where_params[start]; start += 1
+        has_only_unread = "r.last_read_message_at" in q and "m.direction = 'inbound'" in q
+        if has_only_unread and start < len(where_params):
+            op = where_params[start]
+
+        rows = []
+        for conv in self.conversations.values():
+            if conv.get("deleted_at"):
+                continue
+            if org and conv["organization_id"] != org:
+                continue
+            if kind and conv["entity_kind"] != kind:
+                continue
+            if has_only_unread and self._unread_count(conv["id"], op or operator_id or "") == 0:
+                continue
+            last = sorted(self._messages_for(conv["id"]), key=lambda m: m["created_at"])
+            last_msg = last[-1] if last else None
+            rows.append({
+                "id": conv["id"],
+                "organization_id": conv["organization_id"],
+                "entity_kind": conv["entity_kind"],
+                "entity_id": conv["entity_id"],
+                "contact_phone": conv["contact_phone"],
+                "contact_name": conv["contact_name"],
+                "status": conv["status"],
+                "opted_out_at": conv["opted_out_at"],
+                "last_message_at": conv["last_message_at"],
+                "created_at": conv["created_at"],
+                "last_message_body": last_msg["body"] if last_msg else None,
+                "last_message_direction": last_msg["direction"] if last_msg else None,
+                "unread_count": self._unread_count(conv["id"], operator_id or ""),
+            })
+        rows.sort(key=lambda r: r["last_message_at"], reverse=True)
+        return rows[offset:offset + per_page]
+
+    async def fetchval(self, query, *params):
+        q = _norm(query)
+        if q.startswith("SELECT COUNT(*) FROM sms_conversations c"):
+            return len(self._list_conversations(q, list(params)))
+        if q.startswith("SELECT COUNT(*) FROM sms_messages WHERE conversation_id = $1"):
+            return len(self._messages_for(params[0]))
+        raise AssertionError(f"MockDB.fetchval unhandled: {q}")
+
+    async def execute(self, query, *params):
+        q = _norm(query)
+        # ── conversations ────────────────────────────────────────────────
+        if q.startswith("INSERT INTO sms_conversations"):
+            conv = {
+                "id": params[0], "organization_id": params[1],
+                "entity_kind": params[2], "entity_id": params[3],
+                "contact_phone": params[4], "contact_name": params[5],
+                "status": "open", "opted_out_at": None, "opted_in_at": None,
+                "last_message_at": params[6], "created_at": params[6],
+                "deleted_at": None,
+            }
+            for existing in self.conversations.values():
+                if (existing["organization_id"] == conv["organization_id"]
+                        and existing["entity_kind"] == conv["entity_kind"]
+                        and existing["entity_id"] == conv["entity_id"]
+                        and existing.get("contact_phone") == conv["contact_phone"]
+                        and not existing.get("deleted_at")):
+                    return "INSERT 0"
+            self.conversations[conv["id"]] = conv
+            return "INSERT 0 1"
+        if q.startswith("UPDATE sms_conversations SET"):
+            if "status = 'closed'" in q or "status = 'open'" in q:
+                conv = self.conversations.get(str(params[-1]))
+                if conv is None:
+                    return "UPDATE 0"
+                if "status = 'closed'" in q:
+                    conv["status"] = "closed"; conv["opted_out_at"] = params[0]
+                else:
+                    conv["status"] = "open"; conv["opted_in_at"] = params[0]
+                conv["last_message_at"] = params[0]
+                return "UPDATE 1"
+            conv = self.conversations.get(str(params[-1]))
+            if conv is None:
+                return "UPDATE 0"
+            conv["last_message_at"] = params[0]
+            return "UPDATE 1"
+        # ── messages ─────────────────────────────────────────────────────
+        if q.startswith("INSERT INTO sms_messages"):
+            direction = "inbound" if " 'inbound'" in q else "outbound"
+            if "ON CONFLICT (message_sid)" in q:
+                sid = params[3]
+                if any(m["message_sid"] == sid for m in self.messages):
+                    return "INSERT 0"
+            message = {
+                "id": params[0], "conversation_id": params[1],
+                "direction": direction, "body": params[2], "status": "sent",
+                "message_sid": params[3] if len(params) > 3 else None,
+                "operator_id": params[4] if len(params) > 4 and direction == "outbound" else None,
+                "created_at": params[-1],
+            }
+            self.messages.append(message)
+            return "INSERT 0 1"
+        if q.startswith("UPDATE sms_messages SET status"):
+            for m in self.messages:
+                if m["message_sid"] == params[1]:
+                    m["status"] = params[0]
+                    return "UPDATE 1"
+            return "UPDATE 0"
+        # ── reads ────────────────────────────────────────────────────────
+        if q.startswith("INSERT INTO sms_conversation_reads"):
+            self.reads[(params[0], params[1])] = params[2]
+            return "INSERT 0 1"
+        # ── entity DNC / contact mutations ───────────────────────────────
+        for table, attr in (("agents", "agents"), ("leads", "leads"), ("buyers", "buyers")):
+            if q.startswith(f"UPDATE {table} SET"):
+                row = getattr(self, attr).get(str(params[-1]))
+                if row is None or row.get("deleted_at"):
+                    return "UPDATE 0"
+                if "do_not_contact = 1" in q:
+                    row["do_not_contact"] = 1
+                elif "do_not_contact = 0" in q:
+                    row["do_not_contact"] = 0
+                row["updated_at"] = params[0]
+                if "last_contacted_at" in q:
+                    row["last_contacted_at"] = params[0]
+                return "UPDATE 1"
+        # ── message_logs mirror ──────────────────────────────────────────
+        if q.startswith("INSERT INTO message_logs"):
+            # (id, lead_id, template_key, message_sid, operator_id, created_at)
+            self.message_logs.append({
+                "id": params[0], "lead_id": params[1], "channel": "sms",
+                "template_key": params[2], "message_sid": params[3],
+                "status": "sent", "operator_id": params[4],
+                "created_at": params[5],
+            })
+            return "INSERT 0 1"
+        raise AssertionError(f"MockDB.execute unhandled: {q}")
+
+    async def executemany(self, query, args):
+        raise AssertionError("MockDB.executemany unhandled")
+
+    def acquire(self):
+        return self
+
+    def transaction(self):
+        return _Txn()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False

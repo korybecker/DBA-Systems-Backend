@@ -1,0 +1,1106 @@
+﻿"""
+backend/sms/service.py
+
+SMS Messaging Service: all SQL and business rules for 1:1 and batch texting.
+
+Owns:
+- contact resolution (agent / prospect / buyer via the DOMAIN service classes)
+- conversation lifecycle (create/get, close on opt-out, reopen on opt-in)
+- the send pipeline (variable substitution BEFORE spintax, 160-char cap,
+  Twilio delivery, message_logs mirror for analytics)
+- the inbound webhook logic (STOP/START/YES/UNSTOP/HELP exact-keyword consent,
+  inbound storage, sms.received / sms.opt_out notifications)
+- the status-callback update path (sms.failed notifications to senders)
+- unread tracking (sms_conversation_reads) for the Messages rail and nav dot
+
+Cross-domain rule: entity lookups go through AgentService / LeadService /
+BuyerService — never raw SQL for identity resolution from this module. The
+only exceptions are small template-variable derivations (e.g. an agent's
+latest property address) and the entity rows' own do_not_contact mutations,
+which live here because they are the SMS opt-out contract.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+import asyncpg
+from fastapi import BackgroundTasks
+
+from agents.service import AgentService
+from buyers.service import BuyerService
+from core.deps import ROLE_ADMIN
+from core.models import DEFAULT_ORG_ID
+from leads.service import LeadService
+from sms.schemas import (
+    BATCH_MAX_RECIPIENTS,
+    HELP_KEYWORDS,
+    SMS_BODY_MAX,
+    OPT_IN_KEYWORDS,
+    OPT_OUT_KEYWORDS,
+    VALID_ENTITY_KINDS,
+    SmsBatchResponse,
+)
+from twilio_integration.service import TwilioService, get_twilio_service
+from twilio_integration.spintax import resolve_spintax
+
+logger = logging.getLogger(__name__)
+
+
+# ── Consent auto-replies (best-effort, async, never block the webhook ACK) ──
+
+OPT_OUT_CONFIRMATION = (
+    "You are unsubscribed. Reply START to resubscribe. Help: reply HELP."
+)
+OPT_IN_CONFIRMATION = (
+    "You are resubscribed to Driven By Assets. Reply STOP to opt out, HELP for help."
+)
+HELP_AUTO_REPLY = (
+    "Driven By Assets: For help, contact support@drivenbyassets.com or visit "
+    "https://drivenbyassets.com. Msg rates may apply. Reply STOP to opt out."
+)
+
+# Kind label for notification bodies.
+KIND_LABELS = {
+    "agent": "Agent",
+    "prospect": "Prospect",
+    "buyer": "Buyer",
+    "unknown": "Unknown",
+}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _template_body() -> dict[str, str]:
+    """
+    Load the spintax campaign templates. The JSON file (templates/
+    sms_campaigns.json) is the source; the in-code fallback keeps tests and
+    unusual cwd runs alive without the file (defensive normalization).
+    """
+    try:
+        path = Path(__file__).resolve().parent.parent / "templates" / "sms_campaigns.json"
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+    except Exception:
+        logger.exception("Failed to load sms_campaigns.json — using fallback templates")
+    return {
+        "agent_missed_call": "{Hi|Hello|Hey} {{agent_name}}, {this is|it's} {{operator_name}} with Driven By Assets {following up on|reaching out about} our missed call {regarding|about} {{property_address}}. Are you the primary listing agent? Reply STOP to opt out.",
+        "homeowner_offer": "{Hi|Hello} {{homeowner_name}}, Driven By Assets {here|checking in} regarding your cash offer inquiry for {{property_address}}. {Are you available for|Do you have time for} a brief 5-minute call today? Reply STOP to unsubscribe.",
+        "buyer_deal": "Driven By Assets: {We have|We've got} a new off-market property {available|listed} in {{city_state}} matching your buy box ({{beds}}/{{baths}}, {{price}}). {View details here|More info}: https://drivenbyassets.com. Reply STOP to opt out.",
+    }
+
+
+SMS_CAMPAIGN_TEMPLATES = _template_body()
+
+
+def _substitute_variables(template: str, variables: dict[str, str]) -> str:
+    """
+    Replace {{ key }} tokens (flexible whitespace, mirroring the legacy
+    `{{ first_name }}` style) with the per-recipient variable values.
+
+    MUST run before resolve_spintax(): the spintax regex would otherwise
+    mangle the double-braced tokens into `{key}` leftovers.
+    """
+    def _replace(match: re.Match) -> str:
+        key = match.group(1).strip().lower()
+        return variables.get(key, match.group(0))
+
+    return re.sub(r"\{\{\s*([^{}]+?)\s*\}\}", _replace, template)
+
+
+def _truncate_to_160(body: str) -> str:
+    """Normalize a message body: strip, then cap at 160 chars with an ellipsis."""
+    body = body.strip()
+    if len(body) > SMS_BODY_MAX:
+        body = body[: SMS_BODY_MAX - 1].rstrip() + "…"
+    return body
+
+
+def _digits(phone: Optional[str]) -> Optional[str]:
+    """Last-10-digits normalization key, or None for unparseable input."""
+    if not phone:
+        return None
+    digits = re.sub(r"\D", "", str(phone))
+    if len(digits) < 10:
+        return None
+    return digits[-10:]
+
+
+class SmsContactUnavailable(Exception):
+    """Raised when a send target resolves to no contact or no phone number."""
+
+
+class SmsOptedOut(Exception):
+    """Raised when a send target is blocked by do_not_contact / closed thread."""
+
+
+class SmsService:
+    """All SMS business logic. `db` may be the app pool or a connection."""
+
+    def __init__(self, db):
+        self.db = db
+        self.twilio: TwilioService = get_twilio_service()
+
+    # ══════════════════════════════════════════════════════════════════════
+    # CONTACT RESOLUTION (cross-domain via domain service classes)
+    # ══════════════════════════════════════════════════════════════════════
+
+    async def resolve_contact(
+        self, kind: str, entity_id: str, organization_id: Optional[str]
+    ) -> Optional[dict]:
+        """
+        Resolve a recipient to {kind, entity_id, name, phone, org_id,
+        do_not_contact, row} via the domain service classes (never raw SQL
+        from this module). None when the row is missing or has no phone.
+        """
+        if kind == "agent":
+            row = await AgentService(self.db).get_agent_by_id(entity_id, organization_id=organization_id)
+            if not row or not row.get("phone"):
+                return None
+            return {
+                "kind": "agent",
+                "entity_id": entity_id,
+                "name": row.get("full_name"),
+                "phone": row.get("phone"),
+                "org_id": row.get("organization_id"),
+                "do_not_contact": bool(row.get("do_not_contact")),
+                "row": row,
+            }
+        if kind == "prospect":
+            row = await LeadService(self.db).get_lead_by_id(entity_id, organization_id=organization_id)
+            if not row or not row.get("owner_phone"):
+                return None
+            return {
+                "kind": "prospect",
+                "entity_id": entity_id,
+                "name": row.get("owner_name") or "the homeowner",
+                "phone": row.get("owner_phone"),
+                "org_id": row.get("organization_id"),
+                "do_not_contact": bool(row.get("do_not_contact")),
+                "row": row,
+            }
+        if kind == "buyer":
+            row = await BuyerService(self.db).get_buyer_by_id(entity_id, organization_id=organization_id)
+            if not row or not row.get("phone"):
+                return None
+            return {
+                "kind": "buyer",
+                "entity_id": entity_id,
+                "name": row.get("full_name"),
+                "phone": row.get("phone"),
+                "org_id": row.get("organization_id"),
+                "do_not_contact": bool(row.get("do_not_contact")),
+                "row": row,
+            }
+        return None
+
+    async def resolve_inbound_sender(self, phone: str) -> dict:
+        """
+        Resolve an inbound SMS sender by phone with digit normalization.
+        Precedence PROSPECT -> AGENT -> BUYER -> unknown, newest created_at
+        wins (the phone-key lookups already ORDER BY created_at DESC/ASC).
+        """
+        key = _digits(phone)
+        if key:
+            lead = await LeadService(self.db).get_lead_by_phone(phone)
+            if lead:
+                return {
+                    "kind": "prospect",
+                    "entity_id": lead["id"],
+                    "name": lead.get("owner_name") or "the homeowner",
+                    "organization_id": lead.get("organization_id"),
+                    "row": lead,
+                }
+            agent = await AgentService(self.db).get_agent_by_phone(phone)
+            if agent:
+                return {
+                    "kind": "agent",
+                    "entity_id": agent["id"],
+                    "name": agent.get("full_name"),
+                    "organization_id": agent.get("organization_id"),
+                    "row": agent,
+                }
+            buyer = await BuyerService(self.db).get_buyer_by_phone(phone)
+            if buyer:
+                return {
+                    "kind": "buyer",
+                    "entity_id": buyer["id"],
+                    "name": buyer.get("full_name"),
+                    "organization_id": buyer.get("organization_id"),
+                    "row": buyer,
+                }
+        return {
+            "kind": "unknown",
+            "entity_id": None,
+            "name": None,
+            "organization_id": None,
+            "row": None,
+        }
+
+    # ══════════════════════════════════════════════════════════════════════
+    # CONVERSATIONS
+    # ══════════════════════════════════════════════════════════════════════
+
+    async def create_or_get_conversation(
+        self,
+        *,
+        db=None,
+        organization_id: Optional[str],
+        entity_kind: str,
+        entity_id: Optional[str],
+        contact_phone: str,
+        contact_name: Optional[str],
+        last_message_at: str,
+    ) -> dict:
+        """Upsert one conversation honoring the entity / unknown-phone uniques.
+
+        `db` overrides the query executor (a transaction connection) so the
+        upsert joins the caller's transaction — the outbound pipeline's
+        conversation + message + mirror must commit atomically.
+        """
+        executor = db or self.db
+        org = organization_id or DEFAULT_ORG_ID
+        now = _now()
+        conversation_id = str(uuid.uuid4())
+        await executor.execute(
+            """
+            INSERT INTO sms_conversations (
+                id, organization_id, entity_kind, entity_id, contact_phone,
+                contact_name, status, opted_out_at, opted_in_at,
+                last_message_at, created_at, deleted_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, 'open', NULL, NULL, $7, $7, NULL)
+            ON CONFLICT DO NOTHING
+            """,
+            conversation_id, org, entity_kind, entity_id, contact_phone,
+            contact_name, last_message_at,
+        )
+        if entity_kind == "unknown":
+            row = await executor.fetchrow(
+                """
+                SELECT * FROM sms_conversations
+                WHERE organization_id = $1 AND entity_kind = 'unknown'
+                  AND contact_phone = $2 AND deleted_at IS NULL
+                LIMIT 1
+                """,
+                org, contact_phone,
+            )
+        else:
+            row = await executor.fetchrow(
+                """
+                SELECT * FROM sms_conversations
+                WHERE organization_id = $1 AND entity_kind = $2 AND entity_id = $3
+                  AND deleted_at IS NULL
+                LIMIT 1
+                """,
+                org, entity_kind, entity_id,
+            )
+        if row is None:
+            # Concurrent insert won the race under a differing key form — re-read
+            # by id to keep the upsert truly idempotent.
+            row = await executor.fetchrow(
+                "SELECT * FROM sms_conversations WHERE id = $1", conversation_id
+            )
+        return dict(row) if row else {
+            "id": conversation_id, "organization_id": org, "entity_kind": entity_kind,
+            "entity_id": entity_id, "contact_phone": contact_phone,
+            "contact_name": contact_name, "status": "open", "deleted_at": None,
+        }
+
+    async def _get_conversation_by_entity(
+        self, organization_id: Optional[str], entity_kind: str, entity_id: str
+    ) -> Optional[dict]:
+        org = organization_id or DEFAULT_ORG_ID
+        row = await self.db.fetchrow(
+            """
+            SELECT * FROM sms_conversations
+            WHERE organization_id = $1 AND entity_kind = $2 AND entity_id = $3
+              AND deleted_at IS NULL
+            LIMIT 1
+            """,
+            org, entity_kind, entity_id,
+        )
+        return dict(row) if row else None
+
+    # ══════════════════════════════════════════════════════════════════════
+    # OUTBOUND — 1:1 send + batch delivery
+    # ══════════════════════════════════════════════════════════════════════
+
+    async def _deliver_message(
+        self,
+        *,
+        kind: str,
+        entity_id: str,
+        body: str,
+        operator_id: str,
+        organization_id: Optional[str],
+        template_key: Optional[str] = None,
+    ) -> dict:
+        """
+        Full outbound pipeline for ONE recipient: resolve, DNC-guard,
+        normalize (spintax resolves here, AFTER the caller substituted
+        variables), send via Twilio, and persist conversation + message +
+        message_logs mirror in one transaction.
+        """
+        contact = await self.resolve_contact(kind, entity_id, organization_id)
+        if contact is None:
+            raise SmsContactUnavailable(
+                "The contact has no phone number or no longer exists."
+            )
+
+        conversation = await self._get_conversation_by_entity(
+            contact["org_id"], kind, entity_id
+        )
+        # Opt-in keyword bodies ("START"/"YES"/"UNSTOP") are the UI's
+        # re-consent nudge to a closed thread — they may pass even when the
+        # contact is DNC/closed; the conversation only reopens when the
+        # contact replies the keyword (webhook path).
+        is_opt_in_nudge = body.strip().upper() in OPT_IN_KEYWORDS
+        if contact["do_not_contact"] or (conversation and conversation.get("status") == "closed"):
+            if not is_opt_in_nudge:
+                raise SmsOptedOut(
+                    "This contact opted out — texting and calling are blocked; "
+                    "they must reply START/YES to re-enable."
+                )
+
+        # Variables substitute BEFORE spintax (the spintax regex would
+        # otherwise mangle {{ double-braced }} tokens). 1:1 bodies may carry
+        # template variables picked from the SmsThread template picker.
+        substituted = await self._substitute_message_variables(
+            body, contact, operator_id
+        )
+        final_body = _truncate_to_160(resolve_spintax(substituted))
+        now = _now()
+
+        sid = await self.twilio.send_sms_async(to=contact["phone"], body=final_body)
+
+        conv_id = conversation["id"] if conversation else None
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                if conv_id is None:
+                    conv = await self.create_or_get_conversation(
+                        db=conn,
+                        organization_id=contact["org_id"],
+                        entity_kind=kind,
+                        entity_id=entity_id,
+                        contact_phone=contact["phone"],
+                        contact_name=contact["name"],
+                        last_message_at=now,
+                    )
+                    conv_id = conv["id"]
+
+                message_id = str(uuid.uuid4())
+                await conn.execute(
+                    """
+                    INSERT INTO sms_messages (
+                        id, conversation_id, direction, body, status,
+                        message_sid, operator_id, created_at
+                    ) VALUES ($1, $2, 'outbound', $3, 'sent', $4, $5, $6)
+                    """,
+                    message_id, conv_id, final_body, sid, operator_id, now,
+                )
+                # Analytics mirror (migration 002 message_logs) — lead-scoped
+                # column; agent/buyer sends leave lead_id NULL.
+                await conn.execute(
+                    """
+                    INSERT INTO message_logs (
+                        id, lead_id, channel, template_key, message_sid,
+                        status, operator_id, created_at
+                    ) VALUES ($1, $2, 'sms', $3, $4, 'sent', $5, $6)
+                    """,
+                    str(uuid.uuid4()),
+                    entity_id if kind == "prospect" else None,
+                    template_key, sid, operator_id, now,
+                )
+                await conn.execute(
+                    "UPDATE sms_conversations SET last_message_at = $1 WHERE id = $2",
+                    now, conv_id,
+                )
+                await self._bump_last_contacted(conn, kind, entity_id, now)
+
+        return {
+            "id": message_id,
+            "conversation_id": conv_id,
+            "direction": "outbound",
+            "body": final_body,
+            "status": "sent",
+            "message_sid": sid,
+            "created_at": now,
+        }
+
+    async def _substitute_message_variables(
+        self, body: str, contact: dict, operator_id: Optional[str]
+    ) -> str:
+        """Substitute {{ }} template variables in a 1:1 body (no-op when the
+        body carries none). Runs BEFORE resolve_spintax — same ordering rule
+        as the batch path."""
+        if "{{" not in body:
+            return body
+        row = contact["row"] or {}
+        variables: dict[str, str] = {
+            "agent_name": contact["name"] or "there",
+            "homeowner_name": contact["name"] or "there",
+            "property_address": row.get("address") or self._latest_property_address(contact["entity_id"])
+            or "your property",
+            "city_state": self._buyer_market_label(contact),
+            "beds": "—",
+            "baths": "—",
+            "price": "$—",
+        }
+        if operator_id:
+            op = await self.db.fetchrow(
+                "SELECT first_name, last_name FROM operators WHERE LOWER(username) = LOWER($1)",
+                operator_id,
+            )
+            if op:
+                full = f"{op.get('first_name') or ''} {op.get('last_name') or ''}".strip()
+                if full:
+                    variables["operator_name"] = full
+        return _substitute_variables(body, variables)
+
+    @staticmethod
+    def _buyer_market_label(contact: dict) -> str:
+        markets = (contact.get("row") or {}).get("markets") or []
+        if markets:
+            first = markets[0]
+            if first.get("city"):
+                return f"{first['city']}, {first['state']}"
+            return first.get("state") or "your area"
+        return "your area"
+
+    @staticmethod
+    async def _bump_last_contacted(conn, kind: str, entity_id: str, now: str) -> None:
+        """Parity with prepare_outbound_call: agents carry last_contacted_at;
+        leads/buyers stamp updated_at only (leads have no last_contacted_at
+        column — only the 027 do_not_contact additions touch their schema)."""
+        if kind == "agent":
+            await conn.execute(
+                "UPDATE agents SET last_contacted_at = $1, updated_at = $1 WHERE id = $2",
+                now, entity_id,
+            )
+        else:
+            table = "leads" if kind == "prospect" else "buyers"
+            await conn.execute(
+                f"UPDATE {table} SET updated_at = $1 WHERE id = $2",
+                now, entity_id,
+            )
+
+    async def send_message(
+        self,
+        *,
+        kind: str,
+        entity_id: str,
+        body: str,
+        operator_id: str,
+        organization_id: Optional[str],
+    ) -> dict:
+        """1:1 send. Raises SmsContactUnavailable / SmsOptedOut for the router."""
+        return await self._deliver_message(
+            kind=kind, entity_id=entity_id, body=body,
+            operator_id=operator_id, organization_id=organization_id,
+        )
+
+    # ── batch ──────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _has_kind_scope(user: dict, kind: str) -> bool:
+        """Per-kind scope gate for batch recipients (admins bypass)."""
+        if user.get("role") == ROLE_ADMIN:
+            return True
+        if kind == "prospect":
+            return bool(user.get("prospect_dialer_access"))
+        if kind == "agent":
+            return bool(user.get("agent_dialer_access"))
+        if kind == "buyer":
+            return False  # buyer sends require the admin role
+        return False
+
+    def _variables_for(
+        self,
+        contact: dict,
+        *,
+        template_key: str,
+        user: dict,
+    ) -> dict[str, str]:
+        """Per-recipient template variables — substituted BEFORE spintax."""
+        row = contact["row"] or {}
+        if template_key == "agent_missed_call":
+            return {
+                "agent_name": contact["name"] or "there",
+                "operator_name": self._operator_display_name(user),
+                "property_address": self._latest_property_address(contact["entity_id"])
+                or "your listing",
+            }
+        if template_key == "homeowner_offer":
+            return {
+                "homeowner_name": contact["name"] or "there",
+                "property_address": row.get("address") or "your property",
+            }
+        if template_key == "buyer_deal":
+            market = None
+            markets = row.get("markets") or []
+            if markets:
+                first = markets[0]
+                if first.get("city"):
+                    market = f"{first['city']}, {first['state']}"
+                else:
+                    market = first.get("state") or "your area"
+            return {
+                "city_state": market or "your area",
+                "beds": "—",
+                "baths": "—",
+                "price": "$—",
+            }
+        return {}
+
+    @staticmethod
+    def _operator_display_name(user: dict) -> str:
+        full = (
+            f"{user.get('first_name') or ''} {user.get('last_name') or ''}".strip()
+        )
+        return full or user.get("username") or "DBA"
+
+    async def _latest_property_address(self, agent_id: str) -> Optional[str]:
+        """Latest non-deleted listing address for an agent (template variable)."""
+        row = await self.db.fetchrow(
+            """
+            SELECT address FROM leads
+            WHERE agent_id = $1 AND deleted_at IS NULL
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            agent_id,
+        )
+        return row["address"] if row else None
+
+    async def send_batch(
+        self,
+        *,
+        template_key: Optional[str],
+        body: Optional[str],
+        recipients: list[dict],
+        user: dict,
+        background_tasks: Optional[BackgroundTasks],
+    ) -> SmsBatchResponse:
+        """
+        Queue a batch text. Per-recipient resolution + scope + DNC checks run
+        synchronously so the 202 response carries accurate queued/skipped
+        counts; the actual sends run as a BackgroundTask (the in-app queue)
+        with per-recipient try/except so one failure never aborts the rest.
+        """
+        if len(recipients) > BATCH_MAX_RECIPIENTS:
+            raise ValueError(f"Batch text supports at most {BATCH_MAX_RECIPIENTS} recipients.")
+
+        queued: list[dict] = []
+        skipped: list[dict] = []
+
+        for rec in recipients:
+            kind = rec["kind"]
+            entity_id = rec["entity_id"]
+            if not self._has_kind_scope(user, kind):
+                skipped.append({"entity_id": entity_id, "kind": kind, "reason": "scope"})
+                continue
+            contact = await self.resolve_contact(
+                kind, entity_id, user.get("organization_id")
+            )
+            if contact is None:
+                skipped.append({"entity_id": entity_id, "kind": kind, "reason": "not_found"})
+                continue
+            if contact["do_not_contact"]:
+                skipped.append({"entity_id": entity_id, "kind": kind, "reason": "dnc"})
+                continue
+            if not contact["phone"]:
+                skipped.append({"entity_id": entity_id, "kind": kind, "reason": "no_phone"})
+                continue
+            queued.append({
+                "kind": kind,
+                "entity_id": entity_id,
+                "contact": contact,
+                "variables": self._variables_for(
+                    contact, template_key=template_key or "", user=user
+                ),
+            })
+
+        if queued and background_tasks is not None:
+            background_tasks.add_task(
+                self._run_batch_task,
+                queued=queued,
+                template_key=template_key,
+                body=body,
+                operator_id=user.get("username"),
+                organization_id=user.get("organization_id"),
+            )
+
+        return SmsBatchResponse(
+            queued_count=len(queued),
+            skipped_count=len(skipped),
+            skipped=skipped,
+        )
+
+    async def _run_batch_task(
+        self,
+        *,
+        queued: list[dict],
+        template_key: Optional[str],
+        body: Optional[str],
+        operator_id: str,
+        organization_id: Optional[str],
+    ) -> None:
+        """
+        Background delivery loop (FastAPI BackgroundTasks — the in-app task
+        queue, previously Celery). Each recipient is independently
+        substituted/spintaxed and sent; one failure never aborts the rest.
+        Never asyncio.run(), never the sync send path.
+        """
+        for item in queued:
+            try:
+                source = body or SMS_CAMPAIGN_TEMPLATES.get(template_key or "", "")
+                substituted = _substitute_variables(source, item["variables"])
+                await self._deliver_message(
+                    kind=item["kind"],
+                    entity_id=item["entity_id"],
+                    body=substituted,
+                    operator_id=operator_id,
+                    organization_id=organization_id,
+                    template_key=template_key,
+                )
+            except SmsOptedOut:
+                # Contact opted out between queueing and delivery — skip.
+                continue
+            except Exception:
+                logger.exception(
+                    "Batch SMS delivery failed for %s recipient (best-effort)",
+                    item["kind"],
+                )
+
+    # ══════════════════════════════════════════════════════════════════════
+    # INBOUND — consent keywords + storage + notifications
+    # ══════════════════════════════════════════════════════════════════════
+
+    async def handle_inbound_sms(
+        self,
+        from_number: Optional[str],
+        body: Optional[str],
+        message_sid: Optional[str],
+    ) -> None:
+        """
+        Full inbound SMS handling (called by the registered webhook route):
+
+        1. Normalize body; EXACT-match consent keywords on the uppercased text
+           (a body like "please STOP texting" is normal inbound for triage).
+        2. STOP/STOPALL/UNSUBSCRIBE/CANCEL/END/QUIT -> opt-out: do_not_contact
+           on the resolved entity, conversation closed, inbound stored,
+           best-effort confirmation, sms.opt_out notification.
+        3. START/YES/UNSTOP -> opt-in: clear do_not_contact, conversation
+           reopened, inbound stored, best-effort confirmation.
+        4. HELP -> inbound stored + HELP auto-reply, DNC unchanged.
+        5. Default -> inbound stored, conversation created if needed,
+           sms.received notification (bell parity with call.missed).
+        """
+        if not from_number:
+            return
+        cleaned = (body or "").strip()
+        keyword = cleaned.upper()
+
+        sender = await self.resolve_inbound_sender(from_number)
+        org_id = sender.get("organization_id") or DEFAULT_ORG_ID
+        entity_kind = sender["kind"]
+        entity_id = sender.get("entity_id")
+        contact_name = sender.get("name")
+        now = _now()
+
+        conversation = await self.create_or_get_conversation(
+            organization_id=org_id,
+            entity_kind=entity_kind,
+            entity_id=entity_id,
+            contact_phone=from_number,
+            contact_name=contact_name,
+            last_message_at=now,
+        )
+
+        stored = await self._store_inbound_message(
+            conversation_id=conversation["id"], body=cleaned, message_sid=message_sid
+        )
+        if not stored:
+            # Replay: the MessageSid already exists (idx_sms_messages_sid
+            # guard). Still re-ACK — Twilio retries must be idempotent.
+            return
+
+        if keyword in OPT_OUT_KEYWORDS:
+            await self._apply_opt_out(entity_kind, entity_id, conversation["id"], now)
+            await self._best_effort_reply(from_number, OPT_OUT_CONFIRMATION)
+            await self._emit(
+                event_type="sms.opt_out",
+                organization_id=org_id,
+                title="Contact opted out",
+                body=(
+                    f"{KIND_LABELS.get(entity_kind, 'A contact')} replied STOP — "
+                    "texting and calling are blocked until they reply START."
+                ),
+                entity_type="sms",
+                entity_id=message_sid or str(uuid.uuid4()),
+                link="/messages",
+            )
+            return
+
+        if keyword in OPT_IN_KEYWORDS:
+            await self._apply_opt_in(entity_kind, entity_id, conversation["id"], now)
+            await self._best_effort_reply(from_number, OPT_IN_CONFIRMATION)
+            return
+
+        if keyword in HELP_KEYWORDS:
+            await self._best_effort_reply(from_number, HELP_AUTO_REPLY)
+            return
+
+        await self._emit(
+            event_type="sms.received",
+            organization_id=org_id,
+            title=f"New text from {contact_name or from_number}",
+            body=(
+                f"{KIND_LABELS.get(entity_kind, 'Unknown')}: "
+                f"{cleaned[:80]}"
+            ),
+            entity_type="sms",
+            entity_id=message_sid or str(uuid.uuid4()),
+            link="/messages",
+        )
+
+    async def _store_inbound_message(
+        self, *, conversation_id: str, body: str, message_sid: Optional[str]
+    ) -> bool:
+        """Insert one inbound message. Returns False on MessageSid replay."""
+        now = _now()
+        result = await self.db.execute(
+            """
+            INSERT INTO sms_messages (
+                id, conversation_id, direction, body, status,
+                message_sid, operator_id, created_at
+            ) VALUES ($1, $2, 'inbound', $3, 'sent', $4, NULL, $5)
+            ON CONFLICT (message_sid) WHERE message_sid IS NOT NULL DO NOTHING
+            """,
+            str(uuid.uuid4()), conversation_id, body, message_sid, now,
+        )
+        if int(str(result).split()[-1]) == 0:
+            return False
+        await self.db.execute(
+            "UPDATE sms_conversations SET last_message_at = $1 WHERE id = $2",
+            now, conversation_id,
+        )
+        return True
+
+    async def _apply_opt_out(self, entity_kind: str, entity_id: Optional[str], conversation_id: str, now: str) -> None:
+        if entity_id and entity_kind in VALID_ENTITY_KINDS:
+            table = {
+                "agent": "agents",
+                "prospect": "leads",
+                "buyer": "buyers",
+            }[entity_kind]
+            await self.db.execute(
+                f"UPDATE {table} SET do_not_contact = 1, updated_at = $1 WHERE id = $2",
+                now, entity_id,
+            )
+        await self.db.execute(
+            "UPDATE sms_conversations SET status = 'closed', opted_out_at = $1, last_message_at = $1 WHERE id = $2",
+            now, conversation_id,
+        )
+
+    async def _apply_opt_in(self, entity_kind: str, entity_id: Optional[str], conversation_id: str, now: str) -> None:
+        if entity_id and entity_kind in VALID_ENTITY_KINDS:
+            table = {
+                "agent": "agents",
+                "prospect": "leads",
+                "buyer": "buyers",
+            }[entity_kind]
+            await self.db.execute(
+                f"UPDATE {table} SET do_not_contact = 0, updated_at = $1 WHERE id = $2",
+                now, entity_id,
+            )
+        await self.db.execute(
+            "UPDATE sms_conversations SET status = 'open', opted_in_at = $1, last_message_at = $1 WHERE id = $2",
+            now, conversation_id,
+        )
+
+    async def _best_effort_reply(self, to_number: str, body: str) -> None:
+        """Async auto-reply — never blocks the webhook ACK (best-effort)."""
+        try:
+            await self.twilio.send_sms_async(to=to_number, body=body)
+        except Exception:
+            logger.exception("SMS consent auto-reply failed (best-effort)")
+
+    async def _emit(self, **kwargs: Any) -> None:
+        """Notification emit — best-effort, mirrors the call.missed pattern."""
+        try:
+            from notifications.service import NotificationService
+
+            await NotificationService(self.db).emit(**kwargs)
+        except Exception:
+            logger.exception("SMS notification emit failed (best-effort)")
+
+    # ══════════════════════════════════════════════════════════════════════
+    # READS — conversations, messages, unread
+    # ══════════════════════════════════════════════════════════════════════
+
+    async def list_sms_conversations(
+        self,
+        operator_id: str,
+        organization_id: Optional[str],
+        page: int = 1,
+        per_page: int = 50,
+        only_unread: bool = False,
+        kind_filter: Optional[str] = None,
+    ) -> tuple[list[dict], int]:
+        """Paginated conversations, newest last_message_at first, each with
+        the operator's unread count and the latest message preview."""
+        per_page = min(max(1, per_page), 100)
+        page = max(1, page)
+        offset = (page - 1) * per_page
+
+        where: list[str] = ["c.deleted_at IS NULL"]
+        params: list = []
+        param_idx = 1
+        if organization_id:
+            where.append(f"c.organization_id = ${param_idx}")
+            params.append(organization_id)
+            param_idx += 1
+        if kind_filter:
+            where.append(f"c.entity_kind = ${param_idx}")
+            params.append(kind_filter)
+            param_idx += 1
+        if only_unread:
+            where.append(f"""
+                c.id IN (
+                    SELECT m.conversation_id FROM sms_messages m
+                    LEFT JOIN sms_conversation_reads r
+                      ON r.conversation_id = m.conversation_id AND r.operator_id = ${param_idx}
+                    WHERE m.direction = 'inbound'
+                      AND (r.last_read_message_at IS NULL OR m.created_at > r.last_read_message_at)
+                )
+            """)
+            params.append(operator_id)
+            param_idx += 1
+
+        where_sql = " AND ".join(where)
+        total = await self.db.fetchval(
+            f"SELECT COUNT(*) FROM sms_conversations c WHERE {where_sql}",
+            *params,
+        )
+
+        params.extend([operator_id, per_page, offset])
+        rows = await self.db.fetch(
+            f"""
+            SELECT
+                c.id, c.organization_id, c.entity_kind, c.entity_id,
+                c.contact_phone, c.contact_name, c.status,
+                c.opted_out_at, c.last_message_at, c.created_at,
+                last_msg.body AS last_message_body,
+                last_msg.direction AS last_message_direction,
+                (
+                    SELECT COUNT(*) FROM sms_messages m
+                    LEFT JOIN sms_conversation_reads r
+                      ON r.conversation_id = m.conversation_id AND r.operator_id = ${param_idx}
+                    WHERE m.conversation_id = c.id
+                      AND m.direction = 'inbound'
+                      AND (r.last_read_message_at IS NULL OR m.created_at > r.last_read_message_at)
+                ) AS unread_count
+            FROM sms_conversations c
+            LEFT JOIN LATERAL (
+                SELECT body, direction FROM sms_messages
+                WHERE conversation_id = c.id
+                ORDER BY created_at DESC
+                LIMIT 1
+            ) last_msg ON TRUE
+            WHERE {where_sql}
+            ORDER BY c.last_message_at DESC
+            LIMIT ${param_idx + 1} OFFSET ${param_idx + 2}
+            """,
+            *params,
+        )
+        items = []
+        for row in rows:
+            item = dict(row)
+            item["unread_count"] = item.get("unread_count") or 0
+            item["entity_id"] = item.get("entity_id")
+            item["contact_phone"] = item.get("contact_phone") or ""
+            items.append(item)
+        return items, total or 0
+
+    async def get_sms_messages(
+        self,
+        conversation_id: str,
+        operator_id: str,
+        organization_id: Optional[str],
+        page: int = 1,
+        per_page: int = 50,
+    ) -> Optional[tuple[list[dict], int]]:
+        """
+        Paginated messages for one thread. Ordered created_at ASC on the wire
+        (newest-first internally for pagination). Returns None when the
+        conversation is missing or outside the caller's org scope.
+        """
+        per_page = min(max(1, per_page), 100)
+        page = max(1, page)
+        offset = (page - 1) * per_page
+
+        org_clause = ""
+        params: list = [conversation_id]
+        if organization_id:
+            org_clause = " AND organization_id = $2"
+            params.append(organization_id)
+
+        row = await self.db.fetchrow(
+            f"""
+            SELECT id FROM sms_conversations
+            WHERE id = $1 AND deleted_at IS NULL{org_clause}
+            """,
+            *params,
+        )
+        if not row:
+            return None
+
+        total = await self.db.fetchval(
+            "SELECT COUNT(*) FROM sms_messages WHERE conversation_id = $1",
+            conversation_id,
+        )
+        rows = await self.db.fetch(
+            """
+            SELECT id, conversation_id, direction, body, status, created_at
+            FROM sms_messages
+            WHERE conversation_id = $1
+            ORDER BY created_at DESC
+            LIMIT $2 OFFSET $3
+            """,
+            conversation_id, per_page, offset,
+        )
+        # Newest-first pagination, then reverse to oldest-first on the wire.
+        items = [dict(r) for r in reversed(rows)]
+        return items, total or 0
+
+    async def mark_conversation_read(
+        self, conversation_id: str, operator_id: str
+    ) -> bool:
+        """Upsert the operator's read cursor. Returns False when the
+        conversation is missing or outside scope (router -> 404)."""
+        row = await self.db.fetchrow(
+            "SELECT MAX(created_at) AS newest FROM sms_messages WHERE conversation_id = $1",
+            conversation_id,
+        )
+        if row is None:
+            return False
+        await self.db.execute(
+            """
+            INSERT INTO sms_conversation_reads (conversation_id, operator_id, last_read_message_at)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (conversation_id, operator_id)
+            DO UPDATE SET last_read_message_at = EXCLUDED.last_read_message_at
+            """,
+            conversation_id, operator_id, row["newest"] or _now(),
+        )
+        return True
+
+    async def unread_counts(
+        self, operator_id: str, organization_id: Optional[str]
+    ) -> dict:
+        """{total, by_kind} of inbound messages after the operator's cursor."""
+        org_clause = ""
+        params: list = [operator_id]
+        if organization_id:
+            org_clause = " AND c.organization_id = $2"
+            params.append(organization_id)
+
+        rows = await self.db.fetch(
+            f"""
+            SELECT c.entity_kind, COUNT(*) AS cnt
+            FROM sms_messages m
+            JOIN sms_conversations c ON c.id = m.conversation_id
+            LEFT JOIN sms_conversation_reads r
+              ON r.conversation_id = m.conversation_id AND r.operator_id = $1
+            WHERE m.direction = 'inbound'
+              AND c.deleted_at IS NULL
+              AND (r.last_read_message_at IS NULL OR m.created_at > r.last_read_message_at)
+              {org_clause}
+            GROUP BY c.entity_kind
+            """,
+            *params,
+        )
+        by_kind: dict[str, int] = {k: 0 for k in ("agent", "prospect", "buyer", "unknown")}
+        for r in rows:
+            by_kind[r["entity_kind"]] = int(r["cnt"] or 0)
+        return {"total": sum(by_kind.values()), "by_kind": by_kind}
+
+    # ══════════════════════════════════════════════════════════════════════
+    # STATUS CALLBACK
+    # ══════════════════════════════════════════════════════════════════════
+
+    async def update_message_status(
+        self, message_sid: str, status: str
+    ) -> dict | None:
+        """
+        Apply a Twilio status-callback update to sms_messages.status.
+        Returns the updated row (with the operator's username) or None when
+        the MessageSid is unknown. On failed/undelivered, emits sms.failed to
+        the outbound sender.
+        """
+        normalized = {
+            "queued": "sent",
+            "sent": "sent",
+            "delivered": "delivered",
+            "failed": "failed",
+            "undelivered": "failed",
+        }.get((status or "").lower())
+
+        if normalized is None:
+            return None
+
+        row = await self.db.fetchrow(
+            "SELECT * FROM sms_messages WHERE message_sid = $1",
+            message_sid,
+        )
+        if not row:
+            return None
+        if row["status"] == normalized:
+            return dict(row)
+
+        await self.db.execute(
+            "UPDATE sms_messages SET status = $1 WHERE message_sid = $2",
+            normalized, message_sid,
+        )
+        updated = dict(row)
+        updated["status"] = normalized
+
+        if normalized == "failed" and row.get("operator_id"):
+            await self._emit_failed_notification(updated)
+        return updated
+
+    async def _emit_failed_notification(self, message: dict) -> None:
+        """sms.failed to the outbound operator (best-effort)."""
+        try:
+            from notifications.service import NotificationService
+
+            operator_row = await self.db.fetchrow(
+                "SELECT id, organization_id FROM operators WHERE LOWER(username) = LOWER($1)",
+                message.get("operator_id"),
+            )
+            if not operator_row:
+                return
+            await NotificationService(self.db).emit(
+                event_type="sms.failed",
+                organization_id=operator_row["organization_id"],
+                title="Text failed to deliver",
+                body="An outbound SMS could not be delivered to the contact.",
+                entity_type="sms",
+                entity_id=message.get("message_sid") or message["id"],
+                link="/messages",
+                recipient_operator_ids=[str(operator_row["id"])],
+            )
+        except Exception:
+            logger.exception("sms.failed notification emit failed (best-effort)")

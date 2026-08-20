@@ -20,6 +20,7 @@ commas, second-to-last token = city, last token = "STATE ZIP" -> state.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -168,6 +169,32 @@ class BuyerService:
         result = dict(row)
         result["markets"] = (await self._get_markets_for_buyers([buyer_id])).get(buyer_id, [])
         return result
+
+    async def get_buyer_by_phone(self, phone: str) -> Optional[dict]:
+        """
+        Look up a buyer by phone number using digit-only normalization
+        (last 10 digits) on both sides — the same pattern as
+        AgentService.get_agent_by_phone, so '(314) 555-1234', '314-555-1234'
+        and '+1 314 555 1234' all match the same record.
+
+        Returns None when the input carries fewer than 10 digits
+        (e.g. 'N/A' placeholders from external forms) or no row matches.
+        """
+        digits = re.sub(r"\D", "", phone or "")
+        if len(digits) < 10:
+            return None
+        phone_key = digits[-10:]
+        row = await self.db.fetchrow(
+            """
+            SELECT * FROM buyers
+            WHERE right(regexp_replace(phone, '\\D', '', 'g'), 10) = $1
+              AND deleted_at IS NULL
+            ORDER BY created_at ASC
+            LIMIT 1
+            """,
+            phone_key,
+        )
+        return dict(row) if row else None
 
     async def _get_markets_for_buyers(self, buyer_ids: list[str]) -> dict[str, list[dict]]:
         """Load markets for many buyer ids in one query, keyed by buyer_id."""
