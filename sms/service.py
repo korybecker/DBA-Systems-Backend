@@ -213,14 +213,42 @@ class SmsService:
         return None
 
     async def resolve_inbound_sender(self, phone: str) -> dict:
-        """
-        Resolve an inbound SMS sender by phone with digit normalization.
-        Precedence PROSPECT -> AGENT -> BUYER -> unknown, newest created_at
-        wins (the phone-key lookups already ORDER BY created_at DESC/ASC).
-        """
+        """Resolve inbound sender matching active threads or 10-digit phone records."""
         key = _digits(phone)
         if key:
-            lead = await LeadService(self.db).get_lead_by_phone(phone)
+            # 1. Match against existing conversation first
+            existing = await self.db.fetchrow(
+                """
+                SELECT organization_id, entity_kind, entity_id, contact_name
+                FROM sms_conversations
+                WHERE entity_kind != 'unknown'
+                  AND RIGHT(REGEXP_REPLACE(contact_phone, '\\D', '', 'g'), 10) = $1
+                  AND deleted_at IS NULL
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+                key,
+            )
+            if existing and existing.get("entity_id"):
+                return {
+                    "kind": existing["entity_kind"],
+                    "entity_id": existing["entity_id"],
+                    "name": existing["contact_name"],
+                    "organization_id": existing["organization_id"],
+                    "row": None,
+                }
+
+            # 2. Match against leads by 10 digits
+            lead = await self.db.fetchrow(
+                """
+                SELECT id, owner_name, organization_id FROM leads
+                WHERE RIGHT(REGEXP_REPLACE(owner_phone, '\\D', '', 'g'), 10) = $1
+                  AND deleted_at IS NULL
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                key,
+            )
             if lead:
                 return {
                     "kind": "prospect",
@@ -229,6 +257,7 @@ class SmsService:
                     "organization_id": lead.get("organization_id"),
                     "row": lead,
                 }
+
             agent = await AgentService(self.db).get_agent_by_phone(phone)
             if agent:
                 return {
@@ -238,6 +267,7 @@ class SmsService:
                     "organization_id": agent.get("organization_id"),
                     "row": agent,
                 }
+
             buyer = await BuyerService(self.db).get_buyer_by_phone(phone)
             if buyer:
                 return {
@@ -247,6 +277,7 @@ class SmsService:
                     "organization_id": buyer.get("organization_id"),
                     "row": buyer,
                 }
+
         return {
             "kind": "unknown",
             "entity_id": None,
@@ -254,7 +285,7 @@ class SmsService:
             "organization_id": None,
             "row": None,
         }
-
+    
     # ══════════════════════════════════════════════════════════════════════
     # CONVERSATIONS
     # ══════════════════════════════════════════════════════════════════════
@@ -270,15 +301,47 @@ class SmsService:
         contact_name: Optional[str],
         last_message_at: str,
     ) -> dict:
-        """Upsert one conversation honoring the entity / unknown-phone uniques.
-
-        `db` overrides the query executor (a transaction connection) so the
-        upsert joins the caller's transaction — the outbound pipeline's
-        conversation + message + mirror must commit atomically.
-        """
+        """Fetch existing conversation by entity or phone digits; create only if none exists."""
         executor = db or self.db
         org = organization_id or DEFAULT_ORG_ID
-        now = _now()
+        digits = _digits(contact_phone)
+
+        # 1. Look up existing conversation first
+        row = None
+        if entity_kind != "unknown" and entity_id:
+            row = await executor.fetchrow(
+                """
+                SELECT * FROM sms_conversations
+                WHERE organization_id = $1 AND entity_kind = $2 AND entity_id = $3
+                  AND deleted_at IS NULL
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+                org, entity_kind, entity_id,
+            )
+
+        if not row and digits:
+            row = await executor.fetchrow(
+                """
+                SELECT * FROM sms_conversations
+                WHERE organization_id = $1
+                  AND RIGHT(REGEXP_REPLACE(contact_phone, '\\D', '', 'g'), 10) = $2
+                  AND deleted_at IS NULL
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+                org, digits,
+            )
+
+        if row:
+            # Update last_message_at and return existing thread
+            await executor.execute(
+                "UPDATE sms_conversations SET last_message_at = $1 WHERE id = $2",
+                last_message_at, row["id"],
+            )
+            return dict(row)
+
+        # 2. Insert only when no conversation exists
         conversation_id = str(uuid.uuid4())
         await executor.execute(
             """
@@ -287,38 +350,11 @@ class SmsService:
                 contact_name, status, opted_out_at, opted_in_at,
                 last_message_at, created_at, deleted_at
             ) VALUES ($1, $2, $3, $4, $5, $6, 'open', NULL, NULL, $7, $7, NULL)
-            ON CONFLICT DO NOTHING
             """,
             conversation_id, org, entity_kind, entity_id, contact_phone,
             contact_name, last_message_at,
         )
-        if entity_kind == "unknown":
-            row = await executor.fetchrow(
-                """
-                SELECT * FROM sms_conversations
-                WHERE organization_id = $1 AND entity_kind = 'unknown'
-                  AND contact_phone = $2 AND deleted_at IS NULL
-                LIMIT 1
-                """,
-                org, contact_phone,
-            )
-        else:
-            row = await executor.fetchrow(
-                """
-                SELECT * FROM sms_conversations
-                WHERE organization_id = $1 AND entity_kind = $2 AND entity_id = $3
-                  AND deleted_at IS NULL
-                LIMIT 1
-                """,
-                org, entity_kind, entity_id,
-            )
-        if row is None:
-            # Concurrent insert won the race under a differing key form — re-read
-            # by id to keep the upsert truly idempotent.
-            row = await executor.fetchrow(
-                "SELECT * FROM sms_conversations WHERE id = $1", conversation_id
-            )
-        return dict(row) if row else {
+        return {
             "id": conversation_id, "organization_id": org, "entity_kind": entity_kind,
             "entity_id": entity_id, "contact_phone": contact_phone,
             "contact_name": contact_name, "status": "open", "deleted_at": None,
