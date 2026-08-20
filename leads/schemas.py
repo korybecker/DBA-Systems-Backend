@@ -309,27 +309,97 @@ class BulkImportRequest(BaseModel):
 
     @model_validator(mode='before')
     @classmethod
-    def adapter_dealmachine_expansion(cls, data: Any) -> Any:
-        print("====== [VALIDATOR START] RAW DATA TYPE ======")
-        print(f"Data type: {type(data)}")
+    def adapter_csv_expansion(cls, data: Any) -> Any:
         if not isinstance(data, dict):
-            print("WARNING: Data is not a dict!")
             return data
-        
+
         raw_leads = data.get('leads', [])
-        print(f"Found {len(raw_leads)} rows in 'leads' array.")
-        print(f"Sample row 0 (Before processing): {raw_leads[0] if raw_leads else 'Empty'}")
         expanded_leads = []
-        
+
         # All valid fields defined in BulkLeadItem
         VALID_KEYS = {
-            "source_url", "address", "listed_price", "arv_override", 
+            "source_url", "address", "listed_price", "arv_override",
             "owner_name", "owner_phone", "lead_source", "agent_id", "list_id",
             "beds", "baths", "sqft", "year_built", "dom", "price_cuts", "raw_description"
         }
-        
-        for row in raw_leads:
-            # 1. Map Address
+
+        # Propwire export columns that map 1:1 onto canonical fields.
+        # Values arrive as CSV strings; Pydantic coerces the numeric fields.
+        PROPWIRE_RENAMES = {
+            "Living Square Feet": "sqft",
+            "Year Built": "year_built",
+            "Bedrooms": "beds",
+            "Bathrooms": "baths",
+            "Property URL": "source_url",
+        }
+
+        for raw_row in raw_leads:
+            row = dict(raw_row)
+
+            # ── Propwire format detection & normalization ──
+            is_propwire = any(
+                key in row for key in ("Owner 1 First Name", "Living Square Feet", "Property URL")
+            )
+
+            if is_propwire:
+                # 1:1 column renames (only when the canonical field is empty
+                # and the Propwire cell itself is non-empty — blank export
+                # cells must not clobber the canonical None with '').
+                for pw_key, canonical in PROPWIRE_RENAMES.items():
+                    if pw_key in row and not row.get(canonical):
+                        pw_value = str(row[pw_key] or '').strip()
+                        if pw_value:
+                            row[canonical] = pw_value
+
+                # Estimated Value → listed_price (dollars float; cents validator runs later)
+                if not row.get("listed_price"):
+                    estimated = str(row.get("Estimated Value", "") or "").strip()
+                    if estimated:
+                        try:
+                            value = float(estimated)
+                            if value > 0:
+                                row["listed_price"] = value
+                        except (TypeError, ValueError):
+                            pass
+
+                # Compose full address: "Address, City, State Zip"
+                if not row.get("address"):
+                    addr = str(row.get("Address", "") or "").strip()
+                    city = str(row.get("City", "") or "").strip()
+                    state = str(row.get("State", "") or "").strip()
+                    zip_code = str(row.get("Zip", "") or "").strip()
+                    if addr:
+                        city_state = f"{city}, {state}".strip(", ") if (city or state) else ""
+                        if city_state and zip_code:
+                            row["address"] = f"{addr}, {city_state} {zip_code}"
+                        elif city_state:
+                            row["address"] = f"{addr}, {city_state}"
+                        elif zip_code:
+                            row["address"] = f"{addr}, {zip_code}"
+                        else:
+                            row["address"] = addr
+
+                # Collect owners (up to 4) and non-DNC phones (up to 3).
+                # Propwire flags blocked numbers with "dnc" (Do Not Call) or
+                # "tcpa" (TCPA-restricted) — both mean "do not import".
+                pw_owners = []
+                for i in range(1, 5):
+                    first = str(row.get(f"Owner {i} First Name", "") or "").strip()
+                    last = str(row.get(f"Owner {i} Last Name", "") or "").strip()
+                    name = f"{first} {last}".strip()
+                    if name:
+                        pw_owners.append(name)
+
+                pw_phones = []
+                for i in range(1, 4):
+                    dnc = str(row.get(f"Do Not {i} Call", "") or "").strip().lower()
+                    if dnc in ("dnc", "tcpa"):
+                        continue
+                    phone = str(row.get(f"Phone {i}", "") or "").strip()
+                    if phone:
+                        pw_phones.append(phone)
+
+            # ── DealMachine address resolution ──
             address = row.get('address')
             if not address:
                 address = row.get('associated_property_address_full')
@@ -340,7 +410,7 @@ class BulkImportRequest(BaseModel):
                     if addr1:
                         address = f"{addr1}, {city}, {state}".strip(", ")
 
-            # 2. Map Owner Name
+            # ── DealMachine owner name resolution ──
             owner_name = row.get('owner_name')
             if not owner_name:
                 first = row.get('first_name', '')
@@ -348,31 +418,46 @@ class BulkImportRequest(BaseModel):
                 if first or last:
                     owner_name = f"{first} {last}".strip()
 
-            # 3. Expand Multiple Phones
-            phones = []
+            # ── DealMachine phone collection ──
+            dm_phones = []
             for p_key in ['phone_1', 'phone_2', 'phone_3']:
                 val = row.get(p_key)
                 if val and str(val).strip():
-                    phones.append(str(val).strip())
-            
-            # 4. Strip extra garbage columns to prevent 422 Extra Input errors
-            clean_row = {k: v for k, v in row.items() if k in VALID_KEYS}
-            clean_row['address'] = address
-            clean_row['owner_name'] = owner_name
+                    dm_phones.append(str(val).strip())
 
-            if phones:
-                # Clone the clean row for each phone number
+            # ── Strip extra garbage columns to prevent 422 Extra Input errors ──
+            clean_row = {k: v for k, v in row.items() if k in VALID_KEYS}
+            clean_row['address'] = address or ''
+
+            # ── Expand owners × phones into separate rows ──
+            if is_propwire:
+                owners = pw_owners
+                phones = pw_phones
+            else:
+                owners = [owner_name] if owner_name else []
+                phones = dm_phones
+
+            if owners and phones:
+                for owner in owners:
+                    for phone in phones:
+                        cloned_row = dict(clean_row)
+                        cloned_row['owner_name'] = owner
+                        cloned_row['owner_phone'] = phone
+                        expanded_leads.append(cloned_row)
+            elif owners:
+                for owner in owners:
+                    cloned_row = dict(clean_row)
+                    cloned_row['owner_name'] = owner
+                    expanded_leads.append(cloned_row)
+            elif phones:
                 for phone in phones:
                     cloned_row = dict(clean_row)
                     cloned_row['owner_phone'] = phone
                     expanded_leads.append(cloned_row)
             else:
-                # No DealMachine phones, pass clean row through
+                if not is_propwire:
+                    clean_row['owner_name'] = owner_name
                 expanded_leads.append(clean_row)
-
-        print("====== [VALIDATOR END] FINAL CLEANED ROW ======")
-        print(f"Sample expanded row 0: {expanded_leads[0] if expanded_leads else 'Empty'}")
-        print("===============================================")
 
         data['leads'] = expanded_leads
         return data
