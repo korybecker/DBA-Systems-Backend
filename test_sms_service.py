@@ -140,7 +140,8 @@ def test_send_message_prospect_writes_conversation_message_and_mirror(db):
         assert log["operator_id"] == "alice"
         assert log["status"] == "sent"
 
-        assert db.leads["lead-1"]["last_contacted_at"] is not None
+        # leads have no last_contacted_at column (real schema) — updated_at bumps.
+        assert db.leads["lead-1"]["updated_at"] is not None
 
     asyncio.run(run())
 

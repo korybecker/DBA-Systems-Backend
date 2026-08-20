@@ -1,4 +1,4 @@
-"""
+﻿"""
 backend/sms/service.py
 
 SMS Messaging Service: all SQL and business rules for 1:1 and batch texting.
@@ -255,6 +255,7 @@ class SmsService:
     async def create_or_get_conversation(
         self,
         *,
+        db=None,
         organization_id: Optional[str],
         entity_kind: str,
         entity_id: Optional[str],
@@ -262,11 +263,17 @@ class SmsService:
         contact_name: Optional[str],
         last_message_at: str,
     ) -> dict:
-        """Upsert one conversation honoring the entity / unknown-phone uniques."""
+        """Upsert one conversation honoring the entity / unknown-phone uniques.
+
+        `db` overrides the query executor (a transaction connection) so the
+        upsert joins the caller's transaction — the outbound pipeline's
+        conversation + message + mirror must commit atomically.
+        """
+        executor = db or self.db
         org = organization_id or DEFAULT_ORG_ID
         now = _now()
         conversation_id = str(uuid.uuid4())
-        await self.db.execute(
+        await executor.execute(
             """
             INSERT INTO sms_conversations (
                 id, organization_id, entity_kind, entity_id, contact_phone,
@@ -279,7 +286,7 @@ class SmsService:
             contact_name, last_message_at,
         )
         if entity_kind == "unknown":
-            row = await self.db.fetchrow(
+            row = await executor.fetchrow(
                 """
                 SELECT * FROM sms_conversations
                 WHERE organization_id = $1 AND entity_kind = 'unknown'
@@ -289,7 +296,7 @@ class SmsService:
                 org, contact_phone,
             )
         else:
-            row = await self.db.fetchrow(
+            row = await executor.fetchrow(
                 """
                 SELECT * FROM sms_conversations
                 WHERE organization_id = $1 AND entity_kind = $2 AND entity_id = $3
@@ -301,7 +308,7 @@ class SmsService:
         if row is None:
             # Concurrent insert won the race under a differing key form — re-read
             # by id to keep the upsert truly idempotent.
-            row = await self.db.fetchrow(
+            row = await executor.fetchrow(
                 "SELECT * FROM sms_conversations WHERE id = $1", conversation_id
             )
         return dict(row) if row else {
@@ -382,6 +389,7 @@ class SmsService:
             async with conn.transaction():
                 if conv_id is None:
                     conv = await self.create_or_get_conversation(
+                        db=conn,
                         organization_id=contact["org_id"],
                         entity_kind=kind,
                         entity_id=entity_id,
@@ -472,21 +480,18 @@ class SmsService:
 
     @staticmethod
     async def _bump_last_contacted(conn, kind: str, entity_id: str, now: str) -> None:
-        """Parity with prepare_outbound_call: stamp last_contacted_at on
-        lead/agent rows (buyers have no last_contacted_at — just updated_at)."""
-        if kind == "prospect":
-            await conn.execute(
-                "UPDATE leads SET last_contacted_at = $1, updated_at = $1 WHERE id = $2",
-                now, entity_id,
-            )
-        elif kind == "agent":
+        """Parity with prepare_outbound_call: agents carry last_contacted_at;
+        leads/buyers stamp updated_at only (leads have no last_contacted_at
+        column — only the 027 do_not_contact additions touch their schema)."""
+        if kind == "agent":
             await conn.execute(
                 "UPDATE agents SET last_contacted_at = $1, updated_at = $1 WHERE id = $2",
                 now, entity_id,
             )
-        elif kind == "buyer":
+        else:
+            table = "leads" if kind == "prospect" else "buyers"
             await conn.execute(
-                "UPDATE buyers SET updated_at = $1 WHERE id = $2",
+                f"UPDATE {table} SET updated_at = $1 WHERE id = $2",
                 now, entity_id,
             )
 
