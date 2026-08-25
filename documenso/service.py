@@ -540,26 +540,21 @@ class OfferService:
             return "novation_agreement"
         return "agent_purchase_agreement" if contract_type == "agent" else "dts_purchase_agreement"
 
-    async def _resolve_earnest_money(
+    async def _fetch_contract_defaults(
         self,
         req: Any,
         contract_type: str,
         organization_id: Optional[str],
-    ) -> float:
+    ) -> dict:
         """
-        Resolve the effective earnest-money deposit (EMD) for the render.
-
-        Precedence: an explicit request value wins; otherwise the org-scoped
-        contract default (contract_templates.defaults_json) for the selected
-        template key; otherwise the global default; otherwise 1000.0.
+        Fetch the active defaults_json for the selected contract template,
+        preferring the org-scoped overlay and falling back to the global seed
+        row. Returns {} when no active row exists or the JSON is unparsable.
 
         This is what connects the settings page (PATCH /api/contract-templates)
-        to the offer render — previously the org default was written but never
-        read, so every offer silently rendered the schema's 1000.0 floor.
+        to the offer render — previously only earnest_money was read, so the
+        closing and due-diligence org defaults were written but never applied.
         """
-        if req.earnest_money is not None:
-            return float(req.earnest_money)
-
         template_key = self._resolve_template_key(req, contract_type)
         row = await self.db.fetchrow(
             """
@@ -574,12 +569,45 @@ class OfferService:
         if row and row.get("defaults_json"):
             try:
                 defaults = _json.loads(row["defaults_json"])
-                emd = defaults.get("earnest_money")
-                if emd is not None:
-                    return float(emd)
+                if isinstance(defaults, dict):
+                    return defaults
             except (ValueError, TypeError):
                 pass
-        return 1000.0
+        return {}
+
+    async def _resolve_contract_economics(
+        self,
+        req: Any,
+        contract_type: str,
+        organization_id: Optional[str],
+    ) -> Tuple[float, int, int]:
+        """
+        Resolve the effective (earnest_money, closing_days, due_diligence_days)
+        for the render in a single defaults fetch.
+
+        Precedence for each field: an explicit request value wins; otherwise
+        the org-scoped contract default (contract_templates.defaults_json) for
+        the selected template key; otherwise the global fallback (EMD 1000.0,
+        close 30, DD 14 for agent / 30 for dts).
+        """
+        defaults = await self._fetch_contract_defaults(req, contract_type, organization_id)
+
+        earnest_money = req.earnest_money
+        if earnest_money is None:
+            emd = defaults.get("earnest_money")
+            earnest_money = float(emd) if emd is not None else 1000.0
+
+        closing_days = getattr(req, "closing_days", None)
+        if closing_days is None:
+            cd = defaults.get("closing_days")
+            closing_days = int(cd) if cd is not None else 30
+
+        due_diligence_days = getattr(req, "due_diligence_days", None)
+        if due_diligence_days is None:
+            dd = defaults.get("due_diligence_days")
+            due_diligence_days = int(dd) if dd is not None else (14 if contract_type == "agent" else 30)
+
+        return float(earnest_money), int(closing_days), int(due_diligence_days)
 
     async def _render_offer_pdf(
         self,
@@ -591,6 +619,8 @@ class OfferService:
         is_draft: bool,
         effective_agent_signature: bool,
         earnest_money: float,
+        closing_days: int,
+        due_diligence_days: int,
     ) -> bytes:
         """
         Shared render block for all three offer paths (draft send, official
@@ -615,8 +645,8 @@ class OfferService:
             address=lead_data.get('address', 'Property Address'),
             purchase_price=req.purchase_price,
             earnest_money_deposit=earnest_money,
-            closing_date=f"{req.closing_days} Days from Execution",
-            due_diligence_days=14 if contract_type == "agent" else 30,
+            closing_date=f"{closing_days} Days from Execution",
+            due_diligence_days=due_diligence_days,
             lead_data=lead_data,
             contract_type=contract_type,
             seller_name=req.seller_name,
@@ -678,7 +708,9 @@ class OfferService:
         # requested AND the contract structurally supports it.
         effective_agent_signature = (not is_draft) and req.require_agent_signature and not req.novation_deal
 
-        earnest_money = await self._resolve_earnest_money(req, contract_type, organization_id)
+        earnest_money, closing_days, due_diligence_days = await self._resolve_contract_economics(
+            req, contract_type, organization_id
+        )
 
         pdf_bytes = await self._render_offer_pdf(
             lead_id=lead_id,
@@ -688,6 +720,8 @@ class OfferService:
             is_draft=is_draft,
             effective_agent_signature=effective_agent_signature,
             earnest_money=earnest_money,
+            closing_days=closing_days,
+            due_diligence_days=due_diligence_days,
         )
 
         now = datetime.now(timezone.utc)
@@ -713,7 +747,9 @@ class OfferService:
         # Draft render: token-free by construction (P4). require_agent_signature is
         # forced False regardless of any UI state — the draft never carries an r3.
         # The shared helper owns the render + WeasyPrint pass (worker thread).
-        earnest_money = await self._resolve_earnest_money(req, contract_type, organization_id)
+        earnest_money, closing_days, due_diligence_days = await self._resolve_contract_economics(
+            req, contract_type, organization_id
+        )
         pdf_bytes = await self._render_offer_pdf(
             lead_id=lead_id,
             lead_data=lead_data,
@@ -722,6 +758,8 @@ class OfferService:
             is_draft=True,
             effective_agent_signature=False,
             earnest_money=earnest_money,
+            closing_days=closing_days,
+            due_diligence_days=due_diligence_days,
         )
 
         # Dispatch the raw PDF as a Resend email attachment to the agent only.
@@ -775,7 +813,8 @@ class OfferService:
             payload_json = _json.dumps({
                 "purchase_price": req.purchase_price,
                 "earnest_money": earnest_money,
-                "closing_days": req.closing_days,
+                "closing_days": closing_days,
+                "due_diligence_days": due_diligence_days,
                 "creative_deal": req.creative_deal,
                 "novation_deal": req.novation_deal,
             })
@@ -838,7 +877,9 @@ class OfferService:
         # r3 tokens that the template cannot emit.
         effective_agent_signature = req.require_agent_signature and not req.novation_deal
 
-        earnest_money = await self._resolve_earnest_money(req, contract_type, organization_id)
+        earnest_money, closing_days, due_diligence_days = await self._resolve_contract_economics(
+            req, contract_type, organization_id
+        )
 
         pdf_bytes = await self._render_offer_pdf(
             lead_id=lead_id,
@@ -848,6 +889,8 @@ class OfferService:
             is_draft=False,
             effective_agent_signature=effective_agent_signature,
             earnest_money=earnest_money,
+            closing_days=closing_days,
+            due_diligence_days=due_diligence_days,
         )
 
         # Locate the placeholder tokens in the rendered PDF so Documenso fields
@@ -903,7 +946,8 @@ class OfferService:
             payload_json = _json.dumps({
                 "purchase_price": req.purchase_price,
                 "earnest_money": earnest_money,
-                "closing_days": req.closing_days,
+                "closing_days": closing_days,
+                "due_diligence_days": due_diligence_days,
                 "require_agent_signature": effective_agent_signature,
                 "creative_deal": req.creative_deal,
                 "novation_deal": req.novation_deal,

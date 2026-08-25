@@ -492,6 +492,34 @@ def test_preview_explicit_emd_overrides_org_default():
     asyncio.run(_run())
 
 
+def test_preview_uses_org_contract_defaults_for_closing_and_dd():
+    async def _run():
+        db = MockDB()
+        db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+        db.add_lead("lead-1", org_id="org-1")
+        db.add_contract_template(
+            "agent_purchase_agreement",
+            {"earnest_money": 2500, "closing_days": 21, "due_diligence_days": 5},
+            org_id="org-1",
+        )
+        generator = FakeGenerator()
+        service = OfferService(db, documenso_svc=RaisingDocumensoService(), generator=generator)
+        req = PreviewOfferRequest(
+            prospect_or_lead_id="lead-1",
+            dialer_source="agents",
+            purchase_price=150000.0,
+            preview_mode="official",
+        )
+        await service.preview_offer(req, organization_id="org-1")
+        kwargs = generator.calls[0]
+        # closing window + due-diligence days must resolve from the same org
+        # default row, not the schema's static 30 / 14 fallbacks.
+        assert kwargs["earnest_money_deposit"] == 2500.0
+        assert kwargs["closing_date"] == "21 Days from Execution"
+        assert kwargs["due_diligence_days"] == 5
+    asyncio.run(_run())
+
+
 def test_preview_weasyprint_runs_in_worker_thread():
     """The synchronous WeasyPrint pass must be offloaded via asyncio.to_thread."""
     calls = []

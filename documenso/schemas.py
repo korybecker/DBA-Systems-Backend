@@ -73,7 +73,8 @@ class DraftOfferRequest(CreativeTermsMixin, NovationTermsMixin):
     # None means "unset" — the service falls back to the org-scoped contract
     # default (contract_templates.defaults_json) before the 1000.0 floor.
     earnest_money: Optional[float] = Field(default=None, ge=0, description="Earnest money deposit in dollars; omitted → org contract default")
-    closing_days: int = 30
+    closing_days: Optional[int] = Field(default=None, ge=1, le=365, description="Closing window in days; omitted → org contract default (30)")
+    due_diligence_days: Optional[int] = Field(default=None, ge=1, le=90, description="Due-diligence window in days; omitted → org contract default (14 agent / 30 dts)")
     # Isolated party fields (manual operator input is authoritative, P3)
     seller_name: Optional[str] = None
     seller_email: Optional[str] = None   # upserted onto the lead when present
@@ -90,7 +91,8 @@ class SendOfferRequest(CreativeTermsMixin, NovationTermsMixin):
     # None means "unset" — the service falls back to the org-scoped contract
     # default (contract_templates.defaults_json) before the 1000.0 floor.
     earnest_money: Optional[float] = Field(default=None, ge=0, description="Earnest money deposit in dollars; omitted → org contract default")
-    closing_days: int = 30
+    closing_days: Optional[int] = Field(default=None, ge=1, le=365, description="Closing window in days; omitted → org contract default (30)")
+    due_diligence_days: Optional[int] = Field(default=None, ge=1, le=90, description="Due-diligence window in days; omitted → org contract default (14 agent / 30 dts)")
     # Isolated party fields
     seller_name: str
     seller_email: str
@@ -132,7 +134,8 @@ class PreviewOfferRequest(CreativeTermsMixin, NovationTermsMixin):
     # None means "unset" — the service falls back to the org-scoped contract
     # default (contract_templates.defaults_json) before the 1000.0 floor.
     earnest_money: Optional[float] = Field(default=None, ge=0, description="Earnest money deposit in dollars; omitted → org contract default")
-    closing_days: int = 30
+    closing_days: Optional[int] = Field(default=None, ge=1, le=365, description="Closing window in days; omitted → org contract default (30)")
+    due_diligence_days: Optional[int] = Field(default=None, ge=1, le=90, description="Due-diligence window in days; omitted → org contract default (14 agent / 30 dts)")
     # Isolated party fields — optional in preview: blanks fall back to the
     # lead/agent record at render time (P3 precedence in the generator).
     seller_name: Optional[str] = None
