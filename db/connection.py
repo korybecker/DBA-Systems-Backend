@@ -63,30 +63,40 @@ async def init_database() -> None:
             )
         """)
 
+        # campaign_lists.list_type is filtered by prospects/service.py and
+        # coalesced by admin/service.py but was never declared in DDL. Add it
+        # to the baseline so a fresh DB can seed typed lists (migration 031
+        # then only backfills existing rows).
+        await conn.execute("ALTER TABLE campaign_lists ADD COLUMN IF NOT EXISTS list_type TEXT;")
+
         # Seed system campaign lists using readable slug IDs
         system_lists = [
-            ('prospect-no-answer-list', 'System: No Answer'),
-            ('prospect-callbacks-list', 'System: Callbacks'),
-            ('agent-no-answer-list', 'Agent: No Answer'),
-            ('agent-callbacks-list', 'Agent: Callbacks'),
-            ('agent-nurture-list', 'Agent: Nurture'),
-            ('agent-active-deals-list', 'Agent: Active Deals'),
+            ('prospect-no-answer-list', 'System: No Answer', 'PROSPECT'),
+            ('prospect-callbacks-list', 'System: Callbacks', 'PROSPECT'),
+            ('agent-no-answer-list', 'Agent: No Answer', 'AGENT'),
+            ('agent-callbacks-list', 'Agent: Callbacks', 'AGENT'),
+            ('agent-nurture-list', 'Agent: Nurture', 'AGENT'),
+            ('agent-active-deals-list', 'Agent: Active Deals', 'AGENT'),
             # Source-based agent pipelines: agents created with these sources
             # are auto-assigned here (see agents/service.py
             # SOURCE_TO_SYSTEM_LIST), so they are power-dialable from the
             # Agents page like Nurture / Active Deals. 'Website' holds every
             # agent that self-registered through the public main-website form
             # (POST /api/agents/signup).
-            ('agent-facebook-list', 'Facebook'),
-            ('agent-referral-list', 'Referral'),
-            ('agent-website-list', 'Website'),
+            ('agent-facebook-list', 'Facebook', 'AGENT'),
+            ('agent-referral-list', 'Referral', 'AGENT'),
+            ('agent-website-list', 'Website', 'AGENT'),
+            # Prospect Facebook inbound-lead queues (A-series): the speed-to-lead
+            # default drop point and the dialable no-answer redial list.
+            ('prospect-facebook-list', 'Facebook Inbound Leads', 'PROSPECT'),
+            ('prospect-facebook-no-answer-list', 'Facebook: No Answer', 'PROSPECT'),
         ]
-        for list_id, list_name in system_lists:
+        for list_id, list_name, list_type in system_lists:
             await conn.execute("""
-                INSERT INTO campaign_lists (id, name, created_at)
-                VALUES ($1, $2, NOW())
+                INSERT INTO campaign_lists (id, name, list_type, created_at)
+                VALUES ($1, $2, $3, NOW())
                 ON CONFLICT (id) DO NOTHING
-            """, list_id, list_name)
+            """, list_id, list_name, list_type)
 
         # Create agents table
         await conn.execute("""

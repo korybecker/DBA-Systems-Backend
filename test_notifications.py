@@ -24,6 +24,7 @@ from fastapi import HTTPException
 
 # Isolated import: tests run from the backend root (pytest.ini sets rootdir).
 from notifications.schemas import (
+    MANDATORY_NOTIFICATION_TYPES,
     NOTIFICATION_CATALOG,
     TIER_MANDATORY,
     TIER_OPTIONAL,
@@ -392,6 +393,143 @@ def test_emit_best_effort_never_raises_on_missing_operators_table():
             title="Contract signed", body="Deal!",
         )
         assert count == 0
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1b. FACEBOOK LEAD NOTIFICATION (A2) — mandatory tier, admin-controlled
+# ─────────────────────────────────────────────────────────────────────────────
+
+FACEBOOK_EVENT = "lead.facebook_ingested"
+
+
+def test_facebook_ingested_is_registered_mandatory():
+    entry = NOTIFICATION_CATALOG.get(FACEBOOK_EVENT)
+    assert entry is not None
+    assert entry["tier"] == TIER_MANDATORY
+    assert entry["label"] == "New Facebook lead"
+    assert FACEBOOK_EVENT in MANDATORY_NOTIFICATION_TYPES
+    # The per-operator catch-all must stay optional (regression guard).
+    assert NOTIFICATION_CATALOG["lead.ingested"]["tier"] == TIER_OPTIONAL
+    assert "lead.ingested" not in MANDATORY_NOTIFICATION_TYPES
+
+
+def test_emit_facebook_mandatory_respects_org_wide_switch_off():
+    async def run():
+        db = FakeDB()
+        db.add_operator("op-1")
+        db.add_pref(event_type=FACEBOOK_EVENT, enabled=False, operator_id=None)
+
+        count = await NotificationService(db).emit(
+            event_type=FACEBOOK_EVENT, organization_id="org-1",
+            title="New Facebook lead", body="123 Main St came in from a Facebook ad form (form-1).",
+            entity_type="lead", entity_id="lead-1", link="/leads/lead-1",
+        )
+        assert count == 0
+        assert db.notifications == []
+
+    asyncio.run(run())
+
+
+def test_emit_facebook_mandatory_ignores_per_user_switches():
+    async def run():
+        db = FakeDB()
+        db.add_operator("op-1")
+        db.add_pref(event_type=FACEBOOK_EVENT, enabled=False, operator_id="op-1")
+
+        count = await NotificationService(db).emit(
+            event_type=FACEBOOK_EVENT, organization_id="org-1",
+            title="New Facebook lead", body="123 Main St came in from a Facebook ad form (form-1).",
+            entity_type="lead", entity_id="lead-1",
+        )
+        # Mandatory tier is org-wide only — a user-level row cannot silence it.
+        assert count == 1
+        assert db.notifications[0]["recipient_operator_id"] == "op-1"
+
+    asyncio.run(run())
+
+
+def test_emit_facebook_dedupe_blocks_replayed_webhook():
+    async def run():
+        db = FakeDB()
+        db.add_operator("op-1")
+        svc = NotificationService(db)
+
+        for _ in range(2):
+            await svc.emit(
+                event_type=FACEBOOK_EVENT, organization_id="org-1",
+                title="New Facebook lead",
+                body="123 Main St came in from a Facebook ad form (form-1).",
+                entity_type="lead", entity_id="lead-1", link="/leads/lead-1",
+            )
+        # Meta retries aggressively; the per-recipient entity key suppresses
+        # the duplicate so exactly one feed row exists.
+        assert len(db.notifications) == 1
+        assert db.notifications[0]["entity_id"] == "lead-1"
+
+    asyncio.run(run())
+
+
+def test_facebook_update_preference_rejected_per_user():
+    async def run():
+        db = FakeDB()
+        db.add_operator("op-1")
+        with pytest.raises(NotificationPreferenceError):
+            await NotificationService(db).update_preference(
+                "op-1", "org-1", FACEBOOK_EVENT, False
+            )
+
+    asyncio.run(run())
+
+
+def test_facebook_update_org_preference_upserts_org_row():
+    async def run():
+        db = FakeDB()
+        svc = NotificationService(db)
+        result = await svc.update_org_preference("org-1", FACEBOOK_EVENT, False)
+        assert result["tier"] == TIER_MANDATORY
+        assert result["enabled"] is False
+        assert db.prefs[(None, FACEBOOK_EVENT)] == 0
+        # Toggle back on via the upsert path.
+        await svc.update_org_preference("org-1", FACEBOOK_EVENT, True)
+        assert db.prefs[(None, FACEBOOK_EVENT)] == 1
+
+    asyncio.run(run())
+
+
+def test_router_facebook_preference_patch_422_rfc7807():
+    async def run():
+        db = FakeDB()
+        db.add_operator("op-1", role="employee")
+        try:
+            await update_preference(
+                SimpleNamespace(event_type=FACEBOOK_EVENT, enabled=False),
+                _request(db), _user("op-1"),
+            )
+            raise AssertionError("expected HTTPException")
+        except HTTPException as e:
+            assert e.status_code == 422
+            assert e.detail["type"] == "https://dba-system.example.com/errors/validation"
+            assert "organization-wide" in e.detail["detail"]
+            assert "instance" in e.detail
+
+    asyncio.run(run())
+
+
+def test_router_facebook_org_preference_patch_accepted():
+    async def run():
+        db = FakeDB()
+        db.add_operator("op-1", role="admin")
+        item = await update_org_preference(
+            SimpleNamespace(event_type=FACEBOOK_EVENT, enabled=False),
+            _request(db), _user("op-1", role="admin"),
+        )
+        assert item.event_type == FACEBOOK_EVENT
+        assert item.tier == TIER_MANDATORY
+        assert item.label == "New Facebook lead"
+        assert item.enabled is False
+        assert db.prefs[(None, FACEBOOK_EVENT)] == 0
 
     asyncio.run(run())
 

@@ -99,6 +99,8 @@ class MockDB:
     def __init__(self):
         self.organizations = {}   # id -> row (call_recordings_enabled, ...)
         self.operators = {}       # id -> row
+        self.leads = {}           # id -> row (AMD list routing)
+        self.agents = {}          # id -> row (AMD list routing)
 
     def acquire(self):
         return MockAcquire(self)
@@ -110,6 +112,12 @@ class MockDB:
             "call_recordings_enabled": record_calls,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
+
+    def add_lead(self, lead_id, list_id=None):
+        self.leads[lead_id] = {"id": lead_id, "list_id": list_id, "deleted_at": None}
+
+    def add_agent(self, agent_id, list_id=None):
+        self.agents[agent_id] = {"id": agent_id, "list_id": list_id, "deleted_at": None}
 
     def add_operator(self, op_id, username, role="employee", org_id="org-1"):
         self.operators[op_id] = {
@@ -193,6 +201,32 @@ class MockDB:
             return "INSERT 0 1"
         if "INSERT INTO active_call_sessions" in q:
             return "INSERT 0 1"
+        # ── AMD list routing (A4 §6) ─────────────────────────────────────
+        # Emulate the atomic read-free CASE: Facebook queues fold into the
+        # dialable Facebook no-answer list, everything else -> generic list.
+        if q.startswith("UPDATE leads SET list_id = CASE"):
+            lead = self.leads.get(str(params[0]))
+            if lead is None or lead.get("deleted_at"):
+                return "UPDATE 0"
+            facebook_list, facebook_no_answer, generic_no_answer = (
+                params[2], params[3], params[4],
+            )
+            if lead.get("list_id") in (facebook_list, facebook_no_answer):
+                lead["list_id"] = facebook_no_answer
+            else:
+                lead["list_id"] = generic_no_answer
+            lead["updated_at"] = params[1]
+            return "UPDATE 1"
+        if q.startswith("UPDATE agents SET list_id = 'agent-no-answer-list'"):
+            agent = self.agents.get(str(params[0]))
+            if agent is None or agent.get("deleted_at"):
+                return "UPDATE 0"
+            agent["list_id"] = "agent-no-answer-list"
+            agent["last_contacted_at"] = params[1]
+            agent["updated_at"] = params[1]
+            return "UPDATE 1"
+        if q.startswith("UPDATE call_logs SET disposition = 'No Answer (VM Drop)'"):
+            return "UPDATE 1"
         raise AssertionError(f"Unexpected execute: {q}")
 
 
@@ -206,6 +240,16 @@ class FakeTwilioClient:
 
     def conferences(self, name):
         return FakeConferences(self, name)
+
+    def calls(self, call_sid):
+        return FakeCallResource()
+
+
+class FakeCallResource:
+    """Stand-in for the Twilio Call REST resource (AMD voicemail redirect)."""
+
+    def update(self, **kwargs):
+        return object()
 
 
 class FakeConferences:
@@ -410,7 +454,52 @@ def test_call_recording_gating():
     asyncio.run(_run_service_scenario())
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# AMD (answering-machine) No-Answer list routing — A4 §6
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def _run_amd_routing_scenario():
+    db = MockDB()
+    db.add_org(DEFAULT_ORG_ID, record_calls=1)
+    svc = CallService(db, twilio=FakeTwilioService())
+
+    # 1. Inbound Facebook lead hits voicemail -> DIALABLE Facebook no-answer list.
+    db.add_lead("lead-fb", list_id="prospect-facebook-list")
+    await svc.handle_amd("machine_end_silence", "CA1", "lead-fb", None)
+    assert db.leads["lead-fb"]["list_id"] == "prospect-facebook-no-answer-list"
+
+    # 2. Already on the Facebook redial queue -> idempotent (stays put).
+    await svc.handle_amd("machine_end_silence", "CA2", "lead-fb", None)
+    assert db.leads["lead-fb"]["list_id"] == "prospect-facebook-no-answer-list"
+
+    # 3. Any other prospect list -> generic No Answer list (unchanged).
+    db.add_lead("lead-plain", list_id="prospect-callbacks-list")
+    await svc.handle_amd("machine_end_silence", "CA3", "lead-plain", None)
+    assert db.leads["lead-plain"]["list_id"] == "prospect-no-answer-list"
+
+    # A lead with no list at all also routes to the generic list.
+    db.add_lead("lead-none", list_id=None)
+    await svc.handle_amd("machine_end_silence", "CA4", "lead-none", None)
+    assert db.leads["lead-none"]["list_id"] == "prospect-no-answer-list"
+
+    # 4. Agent branch: routing target unchanged (agent no-answer list).
+    db.add_agent("agent-1", list_id="agent-nurture-list")
+    await svc.handle_amd("machine_end_silence", "CA5", None, "agent-1")
+    assert db.agents["agent-1"]["list_id"] == "agent-no-answer-list"
+
+    # 5. Human answer is a no-op — list routing untouched.
+    db.add_lead("lead-human", list_id="prospect-facebook-list")
+    await svc.handle_amd("human", "CA6", "lead-human", None)
+    assert db.leads["lead-human"]["list_id"] == "prospect-facebook-list"
+    return True
+
+
+def test_amd_routing():
+    asyncio.run(_run_amd_routing_scenario())
+
+
 if __name__ == "__main__":
     _settings_http_scenario()
     asyncio.run(_run_service_scenario())
+    asyncio.run(_run_amd_routing_scenario())
     print("ALL CALL-RECORDING SCENARIOS PASSED")

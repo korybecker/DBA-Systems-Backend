@@ -212,6 +212,24 @@ async def _system_list_is_protected():
     assert db.lists["prospect-no-answer-list"]["claimed_by_user_id"] == "caller-1"
 
 
+async def _facebook_lists_are_protected():
+    db = MockDB()
+    db.add_list("prospect-facebook-list", claimed_by="caller-1")
+    db.add_list("prospect-facebook-no-answer-list", claimed_by="caller-1")
+    db.add_operator("caller-1", "John", "Doe")
+    db.add_lead("lead-fb", "prospect-facebook-list")
+    service = ListClaimService(db)
+
+    for list_id in ("prospect-facebook-list", "prospect-facebook-no-answer-list"):
+        with pytest.raises(SystemListProtectedError):
+            await service.delete_list(list_id, admin())
+
+    # Members must survive the failed deletion untouched.
+    assert db.leads["lead-fb"]["deleted_at"] is None
+    assert db.lists["prospect-facebook-list"]["deleted_at"] is None
+    assert db.lists["prospect-facebook-no-answer-list"]["deleted_at"] is None
+
+
 async def _missing_list_raises_not_found():
     db = MockDB()
     service = ListClaimService(db)
@@ -255,6 +273,10 @@ def test_delete_releases_claim():
 
 def test_system_list_is_protected():
     asyncio.run(_system_list_is_protected())
+
+
+def test_facebook_lists_are_protected():
+    asyncio.run(_facebook_lists_are_protected())
 
 
 def test_missing_list_raises_not_found():

@@ -72,6 +72,14 @@ NOTIFICATION_CATALOG: dict[str, dict[str, str]] = {
         "label": "New inbound lead",
         "description": "A new lead arrived from an external source (bookmarklet / webhook).",
     },
+    # Mandatory tier: Meta ad conversions are high-intent speed-to-lead
+    # events, so admins control the org-wide switch (recipient_operator_id
+    # IS NULL). Distinct from the per-operator lead.ingested catch-all.
+    "lead.facebook_ingested": {
+        "tier": TIER_MANDATORY,
+        "label": "New Facebook lead",
+        "description": "A new lead arrived from a Meta/Facebook ad form (organization-wide, admin-controlled).",
+    },
     "followup.due": {
         "tier": TIER_OPTIONAL,
         "label": "Follow-up due",

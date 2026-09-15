@@ -31,6 +31,16 @@ from db.seed import DEFAULT_ORG_ID
 from auth.service import SECRET_KEY, ALGORITHM
 
 
+# System no-answer queue slugs — a vocabulary copy that must stay in sync with
+# db/seed.py, facebook_leads/schemas.py, and frontend api/client.ts. A dialed
+# Facebook lead that hits voicemail keeps a DIALABLE redial queue (A-series
+# decision 1, Option B), so AMD routes it there; every other prospect keeps
+# the generic (batch-text-only) No Answer list.
+FACEBOOK_LIST_ID = "prospect-facebook-list"
+FACEBOOK_NO_ANSWER_LIST_ID = "prospect-facebook-no-answer-list"
+PROSPECT_NO_ANSWER_LIST_ID = "prospect-no-answer-list"
+
+
 def _xml_attr(value: object) -> str:
     """
     Escape a value interpolated into TwiML (P2-5). xml.sax.saxutils.escape
@@ -1466,13 +1476,31 @@ class CallService:
 
             # 1. Update contact list in DB to 'No Answer'
             if lead_id:
+                # Single atomic, read-free CASE: a Facebook-retained lead
+                # (inbound queue or already on the Facebook redial queue) lands
+                # on the dialable Facebook no-answer list; any other prospect
+                # list keeps the generic No Answer list. Idempotent when the
+                # lead is already on the Facebook no-answer list.
                 await self.db.execute(
-                    "UPDATE leads SET list_id = 'prospect-no-answer-list', updated_at = $2 WHERE id = $1",
-                    lead_id, datetime.now(timezone.utc).isoformat()
+                    """
+                    UPDATE leads
+                    SET list_id = CASE
+                            WHEN list_id = $3 THEN $4
+                            WHEN list_id = $4 THEN $4
+                            ELSE $5
+                        END,
+                        updated_at = $2
+                    WHERE id = $1
+                    """,
+                    lead_id,
+                    datetime.now(timezone.utc).isoformat(),
+                    FACEBOOK_LIST_ID,
+                    FACEBOOK_NO_ANSWER_LIST_ID,
+                    PROSPECT_NO_ANSWER_LIST_ID,
                 )
             elif agent_id:
                 now = datetime.now(timezone.utc).isoformat()
-                await db.execute(
+                await self.db.execute(
                     "UPDATE agents SET list_id = 'agent-no-answer-list', last_contacted_at = $2, updated_at = $2 WHERE id = $1",
                     agent_id, now
                 )

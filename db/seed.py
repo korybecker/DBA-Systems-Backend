@@ -100,14 +100,19 @@ async def seed_operators(db: asyncpg.Connection) -> None:
     # System campaign lists are seeded inline in connection.py; these are
     # redundant but kept for consistency with the "seeds run from both"
     # convention. ON CONFLICT DO NOTHING makes re-runs no-ops.
-    await db.execute(
-        """
-        INSERT INTO campaign_lists (id, name, created_at)
-        VALUES ('prospect-no-answer-list', 'System: No Answer', $1)
-        ON CONFLICT (id) DO NOTHING
-        """,
-        now
-    )
+    for list_id, list_name in (
+        ('prospect-no-answer-list', 'System: No Answer'),
+        ('prospect-facebook-list', 'Facebook Inbound Leads'),
+        ('prospect-facebook-no-answer-list', 'Facebook: No Answer'),
+    ):
+        await db.execute(
+            """
+            INSERT INTO campaign_lists (id, name, list_type, created_at)
+            VALUES ($1, $2, 'PROSPECT', $3)
+            ON CONFLICT (id) DO NOTHING
+            """,
+            list_id, list_name, now,
+        )
 
 async def seed_operators_if_empty(db: asyncpg.Connection) -> None:
     # Used fetchval to get a single scalar value instead of fetchone

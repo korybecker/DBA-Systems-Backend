@@ -177,8 +177,10 @@ class MockDB:
                 if org and row.get("organization_id") and row["organization_id"] != org:
                     return None
             return dict(row)
-        # phone-keyed entity lookups (digit normalized)
-        if "regexp_replace(owner_phone" in q:
+        # phone-keyed entity lookups (digit normalized). Case-insensitive:
+        # get_lead_by_phone uses lowercase `regexp_replace`, while
+        # resolve_inbound_sender's lead lookup uses uppercase `REGEXP_REPLACE`.
+        if "regexp_replace(owner_phone" in q.lower():
             key = _digits_key(params[0] or "")
             matches = [
                 dict(r) for r in self.leads.values()
@@ -313,6 +315,13 @@ class MockDB:
                     # Approved by default so login proceeds (test fixture).
                     row["organization_is_approved"] = 1
                     return row
+            return None
+        # resolve_inbound_sender step 1: match an existing non-unknown thread by
+        # 10-digit phone. Returning None here lets resolution fall through to the
+        # leads / agents / buyers lookups (and finally 'unknown') the tests seed;
+        # create_or_get_conversation still rejoins the thread via its own
+        # entity/phone lookups, so no thread state is lost.
+        if "FROM sms_conversations" in q and "entity_kind != 'unknown'" in q:
             return None
         raise AssertionError(f"MockDB.fetchrow unhandled: {q}")
 
