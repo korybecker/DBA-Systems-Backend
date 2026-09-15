@@ -668,6 +668,82 @@ def test_delist_never_clobbers_newer_assignment(db):
     asyncio.run(run())
 
 
+def test_batch_text_delists_facebook_no_answer_list(db):
+    """A4 §7 (Option B): the dialable Facebook redial queue is a No-Answer
+    list too — a batch text must clear its members so they can't be texted
+    and then dialed again as un-contacted no-answers."""
+    async def run():
+        db.leads["lead-1"]["list_id"] = "prospect-facebook-no-answer-list"
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        result = await svc.send_batch(
+            template_key="homeowner_offer", body=None,
+            recipients=[{"kind": "prospect", "entity_id": "lead-1"}],
+            user=user, background_tasks=None,
+        )
+        assert result.queued_count == 1
+        assert db.leads["lead-1"]["list_id"] is None
+
+    asyncio.run(run())
+
+
+def test_batch_skipped_dnc_stays_in_facebook_no_answer_list(db):
+    """Parity with the generic No-Answer DNC case: a prospect that is never
+    texted (do_not_contact) stays on the Facebook redial queue."""
+    async def run():
+        db.leads["lead-1"]["list_id"] = "prospect-facebook-no-answer-list"
+        db.leads["lead-1"]["do_not_contact"] = 1
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        result = await svc.send_batch(
+            template_key="homeowner_offer", body=None,
+            recipients=[{"kind": "prospect", "entity_id": "lead-1"}],
+            user=user, background_tasks=None,
+        )
+        assert result.queued_count == 0
+        assert result.skipped[0]["reason"] == "dnc"
+        assert db.leads["lead-1"]["list_id"] == "prospect-facebook-no-answer-list"
+
+    asyncio.run(run())
+
+
+def test_delist_from_no_answer_is_idempotent_per_kind(db):
+    """_delist_from_no_answer accepts either No-Answer list and leaves rows
+    on any other list untouched (the set guard replaced the single-id
+    equality check)."""
+    async def run():
+        svc = SmsService(db)
+
+        # On the Facebook redial queue -> delisted.
+        db.leads["lead-1"]["list_id"] = "prospect-facebook-no-answer-list"
+        await svc._delist_from_no_answer(
+            "prospect",
+            {"entity_id": "lead-1", "org_id": "org-1",
+             "row": {"list_id": "prospect-facebook-no-answer-list"}},
+        )
+        assert db.leads["lead-1"]["list_id"] is None
+
+        # On the generic No-Answer list -> delisted too.
+        db.leads["lead-1"]["list_id"] = "prospect-no-answer-list"
+        await svc._delist_from_no_answer(
+            "prospect",
+            {"entity_id": "lead-1", "org_id": "org-1",
+             "row": {"list_id": "prospect-no-answer-list"}},
+        )
+        assert db.leads["lead-1"]["list_id"] is None
+
+        # On an unrelated list -> untouched.
+        db.leads["lead-1"]["list_id"] = "prospect-callbacks-list"
+        await svc._delist_from_no_answer(
+            "prospect",
+            {"entity_id": "lead-1", "org_id": "org-1",
+             "row": {"list_id": "prospect-callbacks-list"}},
+        )
+        assert db.leads["lead-1"]["list_id"] == "prospect-callbacks-list"
+
+    asyncio.run(run())
+
+
 def test_batch_agent_missed_call_resolves_property_address(db):
     """agent_missed_call variables resolve the agent's latest listing address
     (regression: the address lookup used to be an unawaited coroutine, which

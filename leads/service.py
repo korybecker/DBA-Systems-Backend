@@ -107,7 +107,7 @@ class LeadService:
         )
         return dict(row) if row else None
 
-    async def get_lead_by_phone(self, phone: str) -> Optional[dict]:
+    async def get_lead_by_phone(self, phone: str, organization_id: Optional[str] = None) -> Optional[dict]:
         """
         Look up a lead by owner_phone using digit-only normalization (last 10
         digits) on both sides — the same pattern as
@@ -116,20 +116,27 @@ class LeadService:
 
         Returns None when the input carries fewer than 10 digits
         (e.g. 'N/A' placeholders from the bookmarklet) or no row matches.
+
+        Tenant scope: when organization_id is supplied the lookup is
+        restricted to that organization, so a public/webhook path can never
+        merge a same-phone lead out of another tenant's book. Callers with a
+        known tenant (the Facebook leadgen ingest) must always pass it.
         """
         digits = re.sub(r"\D", "", phone or "")
         if len(digits) < 10:
             return None
         phone_key = digits[-10:]
+        org_clause = " AND organization_id = $2" if organization_id else ""
+        params = [phone_key, organization_id] if organization_id else [phone_key]
         row = await self.db.fetchrow(
-            """
+            f"""
             SELECT * FROM leads
             WHERE right(regexp_replace(owner_phone, '\\D', '', 'g'), 10) = $1
-              AND deleted_at IS NULL
+              AND deleted_at IS NULL{org_clause}
             ORDER BY created_at DESC
             LIMIT 1
             """,
-            phone_key
+            *params
         )
         return dict(row) if row else None
 

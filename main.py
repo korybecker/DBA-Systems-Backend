@@ -49,6 +49,7 @@ from buyers.router import router as buyers_router
 from notifications.router import router as notifications_router
 from reports.router import router as reports_router
 from sms.router import router as sms_router
+from facebook_leads.router import router as facebook_leads_router
 
 
 # Global database pool for the app
@@ -93,6 +94,16 @@ def validate_required_config() -> None:
         print("[WARNING] RESEND_API_KEY not set — draft-offer emails are log-only (mock mode).")
     if not (os.getenv("R2_ACCESS_KEY_ID") and os.getenv("R2_SECRET_ACCESS_KEY") and os.getenv("R2_BUCKET")):
         print("[WARNING] R2 credentials not set — signed contracts are archived to the in-memory mock store only; GET /api/documents/{id}/pdf will not serve real files.")
+
+    # Meta/Facebook Lead Ads (A-series). Signature verification is skipped when
+    # FACEBOOK_APP_SECRET is unset; the handshake fails closed (500) when
+    # FACEBOOK_VERIFY_TOKEN is unset. Both are production-only.
+    if not os.getenv("FACEBOOK_APP_SECRET"):
+        print("[WARNING] FACEBOOK_APP_SECRET not set — Facebook lead webhooks are accepted without signature verification (mock/dev mode).")
+    if not os.getenv("FACEBOOK_VERIFY_TOKEN"):
+        print("[WARNING] FACEBOOK_VERIFY_TOKEN not set — the Facebook webhook verification handshake fails closed (500).")
+    if not os.getenv("FACEBOOK_ACCESS_TOKEN"):
+        print("[WARNING] FACEBOOK_ACCESS_TOKEN not set — Facebook lead retrieval runs in MOCK mode; no leads are fetched from the Graph API.")
 
 
 @asynccontextmanager
@@ -239,6 +250,7 @@ app.include_router(buyers_router)
 app.include_router(notifications_router)
 app.include_router(reports_router)
 app.include_router(sms_router)
+app.include_router(facebook_leads_router)
 
 @app.get("/")
 async def root():

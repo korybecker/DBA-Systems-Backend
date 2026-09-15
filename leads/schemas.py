@@ -103,6 +103,7 @@ class LeadResponse(BaseModel):
     dom: Optional[int] = None
     price_cuts: Optional[list[float]] = None  # dollars
     raw_description: Optional[str] = None
+    notes: Optional[str] = None  # free-form operator notes (append-only by convention)
     kanban_stage: str
     estimated_repairs: Optional[float] = None  # dollars
     hvac_condition: Optional[str] = None
@@ -192,6 +193,7 @@ class LeadUpdateRequest(BaseModel):
     - next_follow_up_at: nullable ISO 8601 UTC string
     - address, listed_price, beds, baths, sqft: property details editable
       from the lead detail page
+    - notes: free-form operator notes (max 4000 chars)
     """
     arv_override: Optional[float] = Field(None, description="ARV override in dollars")
     owner_name: Optional[str] = Field(None, description="Seller/owner name")
@@ -205,6 +207,7 @@ class LeadUpdateRequest(BaseModel):
     beds: Optional[int] = Field(None, ge=0, description="Number of bedrooms")
     baths: Optional[float] = Field(None, ge=0, description="Number of bathrooms")
     sqft: Optional[int] = Field(None, ge=0, description="Square footage")
+    notes: Optional[str] = Field(None, max_length=4000, description="Free-form operator notes (append-only by convention)")
 
     @field_validator('arv_override', mode='before')
     @classmethod

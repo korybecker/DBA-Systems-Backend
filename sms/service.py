@@ -81,9 +81,14 @@ KIND_LABELS = {
 # batch flow delists them — they stay visible in All Agents / All Prospects
 # via list_id = NULL. Mirrors the frontend AGENT_BATCH_TEXT_LIST and the
 # prospects No Answer sidebar button.
+#
+# Per-kind SET, not a single id: a prospect can also sit on the dialable
+# Facebook redial queue (A-series decision 1, Option B) and a batch text
+# must clear that one too — otherwise the lead could be texted and then
+# dialed again as an un-contacted no-answer.
 NO_ANSWER_LIST_IDS = {
-    "agent": "agent-no-answer-list",
-    "prospect": "prospect-no-answer-list",
+    "agent": {"agent-no-answer-list"},
+    "prospect": {"prospect-no-answer-list", "prospect-facebook-no-answer-list"},
 }
 
 
@@ -854,14 +859,18 @@ class SmsService:
         list_id = NULL: the contact stays in All Agents / All Prospects, just
         not in the "not contacted yet" pipeline queue.
         """
-        no_answer_list = NO_ANSWER_LIST_IDS.get(kind)
+        # The row may sit on either No-Answer list (generic or the dialable
+        # Facebook redial queue); guard on whichever it actually holds so a
+        # concurrent reassignment is never clobbered.
+        no_answer_lists = NO_ANSWER_LIST_IDS.get(kind)
         row = contact.get("row") or {}
-        if not no_answer_list or row.get("list_id") != no_answer_list:
+        current_list = row.get("list_id")
+        if not no_answer_lists or current_list not in no_answer_lists:
             return
         table = "leads" if kind == "prospect" else "agents"
         org = contact.get("org_id")
         org_clause = " AND organization_id = $4" if org else ""
-        params: list = [_now(), contact["entity_id"], no_answer_list]
+        params: list = [_now(), contact["entity_id"], current_list]
         if org:
             params.append(org)
         await self.db.execute(

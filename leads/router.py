@@ -506,7 +506,7 @@ async def update_lead(
 
     Per SYSTEM_DESIGN.md Section 3.4:
     - Request: { arv_override, owner_name, owner_phone, lead_source, agent_id,
-      next_follow_up_at, address, listed_price, beds, baths, sqft } — only
+      next_follow_up_at, address, listed_price, beds, baths, sqft, notes } — only
       explicitly-sent keys are applied (null clears, absence leaves untouched)
     - Response 200 OK with updated lead
     - Response 404 Not Found if lead doesn't exist
@@ -537,7 +537,7 @@ async def update_lead(
     for key in (
         "arv_override", "owner_name", "owner_phone", "lead_source",
         "agent_id", "list_id", "next_follow_up_at",
-        "address", "listed_price", "beds", "baths", "sqft",
+        "address", "listed_price", "beds", "baths", "sqft", "notes",
     ):
         if key in explicit_fields:
             fields_to_update[key] = explicit_fields[key]
