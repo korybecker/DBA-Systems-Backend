@@ -547,3 +547,32 @@ async def amd_webhook(
     )
 
     return Response(content="<Response></Response>", media_type="application/xml")
+
+
+@router.post("/webhooks/call-status")
+async def call_status_webhook(
+    request: Request,
+    _verified: None = Depends(verify_twilio_signature),
+):
+    """
+    Twilio call-status callback for the dialed customer leg.
+
+    When the auto-TTS voicemail drop is enabled the customer participant is
+    created with end_conference_on_exit=false so the drop cannot tear the
+    conference (and the playing <Say>) down mid-message. This callback ends
+    the conference once the customer leg completes (human hangup, or the
+    drop's <Hangup/>), releasing the operator. See handle_customer_call_status.
+    PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
+    """
+    form_data = await request.form()
+    # P2-7: no payload logging (PII) — CallSid only.
+    print(f"📴 Call-status callback received (CallSid: {form_data.get('CallSid')})")
+
+    service = CallService(get_db(request))
+    await service.handle_customer_call_status(
+        call_id=request.query_params.get("call_id"),
+        call_sid=form_data.get("CallSid"),
+        call_status=form_data.get("CallStatus"),
+    )
+
+    return Response(content="<Response></Response>", media_type="application/xml")

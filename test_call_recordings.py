@@ -20,10 +20,17 @@ Covers the recording-only switch and the auto-TTS voicemail drop end to end:
   3. CallService voicemail-drop gating:
      - _voicemail_drop_settings: default-on + default script for missing rows
      - outbound dial: AMD (machine_detection + amd_status_callback) only while
-       the org's auto-TTS drop is enabled
+       the org's auto-TTS drop is enabled; the customer participant is dialed
+       with end_conference_on_exit=false + a completed status callback while
+       the drop is armed (so the drop cannot tear the conference/<Say> down)
+       and end_conference_on_exit=true with no status callback when disabled
      - handle_amd: auto on -> list move + configured script + VM-drop
-       disposition; auto off -> live call left untouched so the operator can
-       leave the voicemail; the stored script is XML-escaped into the TwiML
+       disposition written against the BROWSER leg (resolved via the active
+       session, with a fallback to the callback CallSid); auto off -> live call
+       left untouched so the operator can leave the voicemail; the stored
+       script is XML-escaped into the TwiML
+     - handle_customer_call_status: only 'completed' acts — capture the
+       customer leg and end the conference to release the operator
   4. AMD (answering-machine) No-Answer list routing — A4 §6
 
 Run: pytest backend/test_call_recordings.py
@@ -112,6 +119,7 @@ class MockDB:
         self.operators = {}       # id -> row
         self.leads = {}           # id -> row (AMD list routing)
         self.agents = {}          # id -> row (AMD list routing)
+        self.active_call_sessions = {}  # id -> row (browser/customer leg mapping)
         self.disposition_updates = []  # call_sids flipped to 'No Answer (VM Drop)'
 
     def acquire(self):
@@ -127,6 +135,17 @@ class MockDB:
             "auto_tts_voicemail_enabled": auto_tts_voicemail,
             "voicemail_tts_message": voicemail_message,
             "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    def add_active_call_session(self, call_id, agent_call_sid="CA-browser",
+                                customer_call_sid=None, conference_sid="CF-1",
+                                started_at=None):
+        self.active_call_sessions[call_id] = {
+            "id": call_id, "agent_call_sid": agent_call_sid,
+            "customer_call_sid": customer_call_sid,
+            "conference_sid": conference_sid,
+            "started_at": started_at or datetime.now(timezone.utc).isoformat(),
+            "status": "active", "deleted_at": None,
         }
 
     def add_lead(self, lead_id, list_id=None, organization_id=None):
@@ -221,6 +240,23 @@ class MockDB:
         if "SELECT organization_id FROM agents WHERE id = $1" in q:
             agent = self.agents.get(str(params[0]))
             return {"organization_id": agent.get("organization_id")} if agent else None
+        # handle_amd disposition target: resolve the browser leg from the
+        # customer leg stored on the live session.
+        if "SELECT agent_call_sid FROM active_call_sessions WHERE customer_call_sid = $1" in q:
+            matches = [
+                s for s in self.active_call_sessions.values()
+                if s.get("customer_call_sid") == str(params[0]) and s.get("deleted_at") is None
+            ]
+            if not matches:
+                return None
+            matches.sort(key=lambda s: s.get("started_at") or "", reverse=True)
+            return {"agent_call_sid": matches[0]["agent_call_sid"]}
+        # handle_customer_call_status session lookup
+        if "SELECT * FROM active_call_sessions WHERE id = $1" in q:
+            session = self.active_call_sessions.get(str(params[0]))
+            if not session or session.get("deleted_at") is not None:
+                return None
+            return dict(session)
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetchval(self, query, *params):
@@ -257,6 +293,21 @@ class MockDB:
             return "INSERT 0 1"
         if "INSERT INTO active_call_sessions" in q:
             return "INSERT 0 1"
+        if q.startswith("UPDATE active_call_sessions SET customer_call_sid"):
+            session = self.active_call_sessions.get(str(params[1]))
+            if session and session.get("customer_call_sid") is None:
+                session["customer_call_sid"] = params[0]
+            return "UPDATE 1"
+        if q.startswith("UPDATE active_call_sessions SET conference_sid"):
+            session = self.active_call_sessions.get(str(params[1]))
+            if session:
+                session["conference_sid"] = params[0]
+            return "UPDATE 1"
+        if q.startswith("UPDATE active_call_sessions SET status = 'ended'"):
+            session = self.active_call_sessions.get(str(params[1]))
+            if session:
+                session["status"] = "ended"
+            return "UPDATE 1"
         # ── AMD list routing (A4 §6) ─────────────────────────────────────
         # Emulate the atomic read-free CASE: Facebook queues fold into the
         # dialable Facebook no-answer list, everything else -> generic list.
@@ -295,6 +346,7 @@ class FakeTwilioClient:
     def __init__(self):
         self.participant_calls = []
         self.call_updates = []  # calls(call_sid).update(**kwargs) recorders
+        self.conference_updates = []  # conferences(sid).update(**kwargs) recorders
 
     def conferences(self, name):
         return FakeConferences(self, name)
@@ -323,6 +375,10 @@ class FakeConferences:
     @property
     def participants(self):
         return FakeParticipants(self._client, self._name)
+
+    def update(self, **kwargs):
+        self._client.conference_updates.append({"conference_sid": self._name, **kwargs})
+        return object()
 
 
 class FakeParticipants:
@@ -491,6 +547,11 @@ async def _run_service_scenario():
     assert dial["to"] == "+15005550111"
     assert dial["machine_detection"] == "DetectMessageEnd"
     assert dial["amd_status_callback"]  # AMD unchanged
+    # Auto-TTS armed: the customer leg must be free to leave the conference for
+    # the drop without ending it, and its completion releases the operator.
+    assert dial["end_conference_on_exit"] is False
+    assert "/api/twilio/webhooks/call-status?call_id=" in dial["status_callback"]
+    assert dial["status_callback_event"] == ["completed"]
 
     # Recording enabled (org-2): record + callback present.
     svc = CallService(db, twilio=FakeTwilioService())
@@ -534,6 +595,10 @@ async def _run_service_scenario():
     dial = svc.twilio.client.participant_calls[0]
     assert "machine_detection" not in dial
     assert "amd_status_callback" not in dial
+    # Drop disabled: a customer leaving still ends the call (original
+    # behavior), and there is no status callback to release the operator.
+    assert dial["end_conference_on_exit"] is True
+    assert "status_callback" not in dial
 
     # ── Inbound: <Dial> record attribute gated on the caller's org ──────────
     # Unknown caller (no org) while the default org has recording off.
@@ -627,9 +692,15 @@ async def _run_amd_voicemail_toggle_scenario():
     db.add_org(DEFAULT_ORG_ID, record_calls=1, voicemail_message=custom)
     svc = CallService(db, twilio=FakeTwilioService())
     db.add_lead("lead-on", list_id="prospect-callbacks-list")
+    # Live session maps the customer leg (AMD callback) to the browser leg
+    # (the row call_logs actually stores) — the drop disposition must land on
+    # the browser leg.
+    db.add_active_call_session(
+        "call-on", agent_call_sid="CA-browser-on", customer_call_sid="CA-on",
+    )
     await svc.handle_amd("machine_end_beep", "CA-on", "lead-on", None)
     assert db.leads["lead-on"]["list_id"] == "prospect-no-answer-list"
-    assert db.disposition_updates == ["CA-on"]
+    assert db.disposition_updates == ["CA-browser-on"]
     assert svc.twilio.client.call_updates, "expected a live-call TTS redirect"
     on_twiml = svc.twilio.client.call_updates[-1]["twiml"]
     assert custom in on_twiml
@@ -655,6 +726,9 @@ async def _run_amd_voicemail_toggle_scenario():
     assert db3.agents["agent-x"]["list_id"] == "agent-no-answer-list"
     esc_twiml = svc3.twilio.client.call_updates[-1]["twiml"]
     assert "&lt;us&gt; &amp; ask for A &gt; B" in esc_twiml
+    # No session mapping (legacy/untracked) -> falls back to the callback's own
+    # CallSid rather than dropping the disposition entirely.
+    assert db3.disposition_updates == ["CA-esc"]
     return True
 
 
@@ -662,9 +736,51 @@ def test_amd_voicemail_toggle():
     asyncio.run(_run_amd_voicemail_toggle_scenario())
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Customer-leg status callback — releases the operator after the drop
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def _run_customer_call_status_scenario():
+    db = MockDB()
+    db.add_org(DEFAULT_ORG_ID, record_calls=1)
+    db.add_active_call_session(
+        "call-1", agent_call_sid="CA-browser", conference_sid="CF-1",
+    )
+    svc = CallService(db, twilio=FakeTwilioService())
+
+    # Non-completed events are ignored (no conference teardown, no capture).
+    await svc.handle_customer_call_status("call-1", "CA-cust", "in-progress")
+    assert svc.twilio.client.conference_updates == []
+    assert db.active_call_sessions["call-1"]["customer_call_sid"] is None
+
+    # Completed (human hangup or the drop's <Hangup/>): capture the customer
+    # leg and end the conference to release the operator. Safe here because the
+    # customer call is already done.
+    await svc.handle_customer_call_status("call-1", "CA-cust", "completed")
+    assert db.active_call_sessions["call-1"]["customer_call_sid"] == "CA-cust"
+    assert svc.twilio.client.conference_updates == [
+        {"conference_sid": "CF-1", "status": "completed"}
+    ]
+
+    # Idempotent: a missing session and a session with no conference yet are
+    # both no-ops.
+    await svc.handle_customer_call_status("call-missing", "CA-x", "completed")
+    db.add_active_call_session("call-2", agent_call_sid="CA-b2", conference_sid=None)
+    await svc.handle_customer_call_status("call-2", "CA-x", "completed")
+    assert svc.twilio.client.conference_updates == [
+        {"conference_sid": "CF-1", "status": "completed"}
+    ]
+    return True
+
+
+def test_customer_call_status():
+    asyncio.run(_run_customer_call_status_scenario())
+
+
 if __name__ == "__main__":
     _settings_http_scenario()
     asyncio.run(_run_service_scenario())
     asyncio.run(_run_amd_routing_scenario())
     asyncio.run(_run_amd_voicemail_toggle_scenario())
+    asyncio.run(_run_customer_call_status_scenario())
     print("ALL CALL-RECORDING / VOICEMAIL-DROP SCENARIOS PASSED")
