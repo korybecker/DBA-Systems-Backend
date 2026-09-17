@@ -18,6 +18,7 @@ import asyncpg
 from auth.service import AuthService
 from lists.service import ListClaimService
 from db.seed import DEFAULT_ORG_ID
+from core.models import DEFAULT_VOICEMAIL_TTS_MESSAGE
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # Mirrors the operators_role_check CHECK constraint (migration 013).
@@ -413,34 +414,79 @@ class AdminService:
 
     async def get_org_settings(self, organization_id: Optional[str]) -> dict:
         """
-        Return the organization's telephony settings (recording toggle).
-        A missing org row defaults to enabled — the pre-toggle behavior.
+        Return the organization's telephony settings (recording + voicemail
+        drop). A missing org row defaults to the pre-toggle behavior: recording
+        enabled, auto-TTS voicemail enabled with the default script.
         """
         row = await self.db.fetchrow(
-            "SELECT call_recordings_enabled FROM organizations WHERE id = $1",
+            """
+            SELECT call_recordings_enabled, auto_tts_voicemail_enabled,
+                   voicemail_tts_message
+            FROM organizations WHERE id = $1
+            """,
             self._settings_org(organization_id),
         )
+        if not row:
+            return {
+                "call_recordings_enabled": True,
+                "auto_tts_voicemail_enabled": True,
+                "voicemail_tts_message": DEFAULT_VOICEMAIL_TTS_MESSAGE,
+            }
+        # Defensive normalization at the boundary: a blank/missing stored
+        # script falls back to the default rather than sending empty TTS.
+        message = (row["voicemail_tts_message"] or "").strip() or DEFAULT_VOICEMAIL_TTS_MESSAGE
         return {
-            "call_recordings_enabled": bool(row["call_recordings_enabled"]) if row else True,
+            "call_recordings_enabled": bool(row["call_recordings_enabled"]),
+            "auto_tts_voicemail_enabled": bool(row["auto_tts_voicemail_enabled"]),
+            "voicemail_tts_message": message,
         }
 
     async def update_org_settings(
-        self, organization_id: Optional[str], call_recordings_enabled: bool
+        self,
+        organization_id: Optional[str],
+        call_recordings_enabled: Optional[bool] = None,
+        auto_tts_voicemail_enabled: Optional[bool] = None,
+        voicemail_tts_message: Optional[str] = None,
     ) -> dict:
         """
-        Persist the organization's call-recording toggle.
-        Upsert keeps the write idempotent for any org row (the default org
-        always exists via migration 003's backfill; a fallback row is created
-        only in the impossible case it does not).
+        Persist the organization's telephony settings.
+
+        PATCH semantics: an omitted (None) field is left unchanged, so the
+        recording and voicemail controls persist independently. Upsert keeps
+        the write idempotent for any org row (the default org always exists
+        via migration 003's backfill; a fallback row is created only in the
+        impossible case it does not). Returns the full, re-read settings so
+        callers always see the effective values (including defaults).
         """
         org_id = self._settings_org(organization_id)
         now = datetime.now(timezone.utc).isoformat()
+
+        def _bit(value: Optional[bool]) -> Optional[int]:
+            return None if value is None else (1 if value else 0)
+
+        # A whitespace-only script is treated as "no change" rather than
+        # persisting a blank TTS message the caller did not intend.
+        message = voicemail_tts_message.strip() if voicemail_tts_message is not None else None
+        if message == "":
+            message = None
+
         await self.db.execute(
             """
-            INSERT INTO organizations (id, name, is_approved, created_at, call_recordings_enabled)
-            VALUES ($1, $2, 0, $3, $4)
-            ON CONFLICT (id) DO UPDATE SET call_recordings_enabled = EXCLUDED.call_recordings_enabled
+            INSERT INTO organizations (
+                id, name, is_approved, created_at,
+                call_recordings_enabled, auto_tts_voicemail_enabled,
+                voicemail_tts_message
+            )
+            VALUES ($1, $2, 0, $3, COALESCE($4, 1), COALESCE($5, 1), COALESCE($6, $7))
+            ON CONFLICT (id) DO UPDATE SET
+                call_recordings_enabled = COALESCE($4, organizations.call_recordings_enabled),
+                auto_tts_voicemail_enabled = COALESCE($5, organizations.auto_tts_voicemail_enabled),
+                voicemail_tts_message = COALESCE($6, organizations.voicemail_tts_message)
             """,
-            org_id, org_id, now, 1 if call_recordings_enabled else 0,
+            org_id, org_id, now,
+            _bit(call_recordings_enabled),
+            _bit(auto_tts_voicemail_enabled),
+            message,
+            DEFAULT_VOICEMAIL_TTS_MESSAGE,
         )
-        return {"call_recordings_enabled": call_recordings_enabled}
+        return await self.get_org_settings(organization_id)

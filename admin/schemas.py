@@ -10,6 +10,7 @@ from typing import Optional
 
 from pydantic import BaseModel, Field, field_validator
 
+from core.models import MAX_VOICEMAIL_TTS_MESSAGE_LENGTH
 from core.validation import (
     MAX_PASSWORD_LENGTH,
     MIN_PASSWORD_LENGTH,
@@ -91,11 +92,39 @@ class OrgSettingsResponse(BaseModel):
         description="Whether Twilio records calls for this organization "
                     "(recording-only switch; calling is unaffected).",
     )
+    auto_tts_voicemail_enabled: bool = Field(
+        ...,
+        description="When true, AMD-detected machines get an automatic TTS "
+                    "voicemail drop; when false the operator stays on the "
+                    "line and leaves the voicemail manually.",
+    )
+    voicemail_tts_message: str = Field(
+        ...,
+        description="Script the automatic voicemail drop speaks.",
+    )
 
 
 class OrgSettingsUpdateRequest(BaseModel):
-    """Request body for PATCH /api/admin/settings."""
-    call_recordings_enabled: bool = Field(
-        ...,
+    """
+    Request body for PATCH /api/admin/settings.
+
+    Every field is optional so a single settings control can be persisted
+    without restating the others (omitted = unchanged). An empty body is a
+    read-only no-op and returns the current settings.
+    """
+    call_recordings_enabled: Optional[bool] = Field(
+        default=None,
         description="Enable (true) or disable (false) Twilio call recording.",
+    )
+    auto_tts_voicemail_enabled: Optional[bool] = Field(
+        default=None,
+        description="Enable (true) or disable (false) the automatic TTS "
+                    "voicemail drop.",
+    )
+    voicemail_tts_message: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_VOICEMAIL_TTS_MESSAGE_LENGTH,
+        description="Script the automatic voicemail drop speaks "
+                    "(1–1000 characters).",
     )
