@@ -742,13 +742,30 @@ class CallService:
                     from_=caller_id,
                     to=to_number,
                     early_media=True,
-                    end_conference_on_exit=True,
+                    # With the auto-TTS drop armed, the customer must be able to
+                    # leave the conference to play the voicemail without ending
+                    # it: end_conference_on_exit=True tears the room (and the
+                    # still-playing <Say>) down the instant AMD fires — the
+                    # "hangs up at the beep with no voicemail" bug. The customer
+                    # leg's completed status callback releases the operator
+                    # instead. With the drop disabled, a customer leaving should
+                    # still end the call, so keep the original behavior.
+                    end_conference_on_exit=not auto_tts_voicemail,
                 )
                 if auto_tts_voicemail:
                     # DetectMessageEnd waits for the beep (rather than guessing
                     # at the start of a greeting) before the AMD callback runs.
                     participant_params["machine_detection"] = "DetectMessageEnd"
                     participant_params["amd_status_callback"] = f"{base_url}{amd_callback}"
+                    # Fires when the customer leg completes — a human hangup or
+                    # the voicemail drop's <Hangup/> after the <Say> — which is
+                    # the safe point to end the conference and release the
+                    # operator.
+                    participant_params["status_callback"] = (
+                        f"{base_url}/api/twilio/webhooks/call-status?call_id={call_id}"
+                    )
+                    participant_params["status_callback_method"] = "POST"
+                    participant_params["status_callback_event"] = ["completed"]
                 # The customer leg is the FIRST participant to join the
                 # conference (the REST dial runs before the browser leg's
                 # TwiML is returned). Twilio only honors the
@@ -1264,6 +1281,46 @@ class CallService:
         elif event == "conference-end":
             await self.close_active_call(call_id)
 
+    async def handle_customer_call_status(
+        self,
+        call_id: str | None,
+        call_sid: str | None,
+        call_status: str | None,
+    ) -> None:
+        """
+        Twilio status callback for the dialed customer leg.
+
+        Only 'completed' matters: the customer hung up, or — with the auto-TTS
+        voicemail drop armed — the drop's <Hangup/> fired after the message.
+        That is the safe point to end the conference and release the operator,
+        because the customer call is already done, so ending the conference
+        cannot cut the voicemail <Say> short. This is why the participant is
+        dialed with end_conference_on_exit=false while the drop is enabled.
+
+        Idempotent: a non-completed event, a missing session, or a session
+        without a conference yet is a no-op.
+        """
+        if not call_id or (call_status or "").lower() != "completed":
+            return
+        row = await self.db.fetchrow(
+            "SELECT * FROM active_call_sessions WHERE id = $1 AND deleted_at IS NULL",
+            str(call_id),
+        )
+        if not row:
+            return
+        session = dict(row)
+        # Capture the PSTN leg even when it never joined the conference (a
+        # machine that was dropped before its early media bridged).
+        if call_sid and not session.get("customer_call_sid"):
+            await self.set_customer_call_sid(str(call_id), call_sid)
+        conference_sid = session.get("conference_sid")
+        if not conference_sid:
+            return
+        try:
+            self.twilio.client.conferences(conference_sid).update(status="completed")
+        except Exception as e:
+            print(f"[WARNING] Failed to end conference {conference_sid}: {e}")
+
     async def _sweep_stale_active_calls(self) -> None:
         """
         Self-heal ghost sessions: close any 'active' row whose started_at is
@@ -1591,11 +1648,27 @@ class CallService:
             # Execute live call update to trigger immediate WebRTC disconnect
             self.twilio.client.calls(call_sid).update(twiml=tts_twiml)
 
-            # Update call log disposition
+            # Update call log disposition. call_logs.call_sid holds the BROWSER
+            # leg, but the AMD callback carries the CUSTOMER leg's CallSid, so
+            # resolve the browser leg via the active session — otherwise the
+            # update matches zero rows and VM drops are never recorded.
             if call_sid:
+                session_row = await self.db.fetchrow(
+                    """
+                    SELECT agent_call_sid FROM active_call_sessions
+                    WHERE customer_call_sid = $1 AND deleted_at IS NULL
+                    ORDER BY started_at DESC LIMIT 1
+                    """,
+                    call_sid,
+                )
+                target_sid = (
+                    session_row["agent_call_sid"]
+                    if session_row and session_row.get("agent_call_sid")
+                    else call_sid
+                )
                 await self.db.execute(
                     "UPDATE call_logs SET disposition = 'No Answer (VM Drop)' WHERE call_sid = $1",
-                    call_sid
+                    target_sid,
                 )
 
         except Exception as e:
