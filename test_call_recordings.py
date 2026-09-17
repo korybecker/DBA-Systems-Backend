@@ -1,20 +1,30 @@
 """
-Backend tests for the org-level call-recording toggle.
+Backend tests for the org-level call-recording and voicemail-drop toggles.
 
-Covers the recording-only switch end to end:
+Covers the recording-only switch and the auto-TTS voicemail drop end to end:
 
   1. Admin settings HTTP surface (GET/PATCH /api/admin/settings):
-     - admin reads the org's current toggle
-     - admin flips it off and on
+     - admin reads the org's current recording + voicemail settings
+     - admin flips recording off and on
+     - admin disables auto-TTS and stores a custom script (partial PATCH)
+     - empty / oversized scripts -> 422
      - non-admin -> 403 RFC 7807
      - org-less (platform) admins read/write the default org's row
   2. CallService recording gating:
      - _recordings_enabled: default-on for missing rows, org-scoped otherwise
      - outbound conference participant: record + recordingStatusCallback only
-       while enabled; all other dialing params (from_/to/AMD callback) intact
+       while enabled
      - inbound <Dial>: record="record-from-answer" + callback only while
        enabled; the call still bridges with the attributes omitted
      - voicemail: <Record> verb only while enabled
+  3. CallService voicemail-drop gating:
+     - _voicemail_drop_settings: default-on + default script for missing rows
+     - outbound dial: AMD (machine_detection + amd_status_callback) only while
+       the org's auto-TTS drop is enabled
+     - handle_amd: auto on -> list move + configured script + VM-drop
+       disposition; auto off -> live call left untouched so the operator can
+       leave the voicemail; the stored script is XML-escaped into the TwiML
+  4. AMD (answering-machine) No-Answer list routing — A4 §6
 
 Run: pytest backend/test_call_recordings.py
 """
@@ -42,6 +52,7 @@ from fastapi.testclient import TestClient
 from auth.router import router as auth_router
 from admin.router import router as admin_router
 from core.ratelimit import reset_rate_limits
+from core.models import DEFAULT_VOICEMAIL_TTS_MESSAGE
 from db.seed import DEFAULT_ORG_ID
 from twilio_integration.service import CallService
 
@@ -101,23 +112,34 @@ class MockDB:
         self.operators = {}       # id -> row
         self.leads = {}           # id -> row (AMD list routing)
         self.agents = {}          # id -> row (AMD list routing)
+        self.disposition_updates = []  # call_sids flipped to 'No Answer (VM Drop)'
 
     def acquire(self):
         return MockAcquire(self)
 
     # ── seed helpers ────────────────────────────────────────────────────────
-    def add_org(self, org_id, name="Org", approved=1, record_calls=1):
+    def add_org(self, org_id, name="Org", approved=1, record_calls=1,
+                auto_tts_voicemail=1,
+                voicemail_message=DEFAULT_VOICEMAIL_TTS_MESSAGE):
         self.organizations[org_id] = {
             "id": org_id, "name": name, "is_approved": approved,
             "call_recordings_enabled": record_calls,
+            "auto_tts_voicemail_enabled": auto_tts_voicemail,
+            "voicemail_tts_message": voicemail_message,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    def add_lead(self, lead_id, list_id=None):
-        self.leads[lead_id] = {"id": lead_id, "list_id": list_id, "deleted_at": None}
+    def add_lead(self, lead_id, list_id=None, organization_id=None):
+        self.leads[lead_id] = {
+            "id": lead_id, "list_id": list_id,
+            "organization_id": organization_id, "deleted_at": None,
+        }
 
-    def add_agent(self, agent_id, list_id=None):
-        self.agents[agent_id] = {"id": agent_id, "list_id": list_id, "deleted_at": None}
+    def add_agent(self, agent_id, list_id=None, organization_id=None):
+        self.agents[agent_id] = {
+            "id": agent_id, "list_id": list_id,
+            "organization_id": organization_id, "deleted_at": None,
+        }
 
     def add_operator(self, op_id, username, role="employee", org_id="org-1"):
         self.operators[op_id] = {
@@ -179,6 +201,26 @@ class MockDB:
         if "SELECT call_recordings_enabled FROM organizations WHERE id = $1" in q:
             org = self.organizations.get(str(params[0]))
             return {"call_recordings_enabled": org["call_recordings_enabled"]} if org else None
+        # Org voicemail-drop setting (admin get + CallService._voicemail_drop_settings)
+        if "SELECT auto_tts_voicemail_enabled, voicemail_tts_message FROM organizations WHERE id = $1" in q:
+            org = self.organizations.get(str(params[0]))
+            if not org:
+                return None
+            return {
+                "auto_tts_voicemail_enabled": org["auto_tts_voicemail_enabled"],
+                "voicemail_tts_message": org["voicemail_tts_message"],
+            }
+        # Admin full settings read (all three columns)
+        if "SELECT call_recordings_enabled, auto_tts_voicemail_enabled, voicemail_tts_message FROM organizations WHERE id = $1" in q:
+            org = self.organizations.get(str(params[0]))
+            return dict(org) if org else None
+        # handle_amd org resolution for the voicemail-drop toggle
+        if "SELECT organization_id FROM leads WHERE id = $1" in q:
+            lead = self.leads.get(str(params[0]))
+            return {"organization_id": lead.get("organization_id")} if lead else None
+        if "SELECT organization_id FROM agents WHERE id = $1" in q:
+            agent = self.agents.get(str(params[0]))
+            return {"organization_id": agent.get("organization_id")} if agent else None
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetchval(self, query, *params):
@@ -192,12 +234,26 @@ class MockDB:
     async def execute(self, query, *params):
         q = " ".join(query.split())
         if "INSERT INTO organizations" in q and "ON CONFLICT (id) DO UPDATE" in q:
+            # params: id, name, created_at, record_bit, auto_bit, message,
+            # default_message (None = leave unchanged via COALESCE).
             org_id = str(params[0])
-            enabled = int(params[3])
-            if org_id in self.organizations:
-                self.organizations[org_id]["call_recordings_enabled"] = enabled
+            record, auto, message = params[3], params[4], params[5]
+            default_message = params[6]
+            org = self.organizations.get(org_id)
+            if org is None:
+                self.add_org(
+                    org_id,
+                    record_calls=1 if record is None else record,
+                    auto_tts_voicemail=1 if auto is None else auto,
+                    voicemail_message=message or default_message,
+                )
             else:
-                self.add_org(org_id, record_calls=enabled)
+                if record is not None:
+                    org["call_recordings_enabled"] = record
+                if auto is not None:
+                    org["auto_tts_voicemail_enabled"] = auto
+                if message is not None:
+                    org["voicemail_tts_message"] = message
             return "INSERT 0 1"
         if "INSERT INTO active_call_sessions" in q:
             return "INSERT 0 1"
@@ -226,6 +282,7 @@ class MockDB:
             agent["updated_at"] = params[1]
             return "UPDATE 1"
         if q.startswith("UPDATE call_logs SET disposition = 'No Answer (VM Drop)'"):
+            self.disposition_updates.append(str(params[0]))
             return "UPDATE 1"
         raise AssertionError(f"Unexpected execute: {q}")
 
@@ -237,18 +294,24 @@ class MockDB:
 class FakeTwilioClient:
     def __init__(self):
         self.participant_calls = []
+        self.call_updates = []  # calls(call_sid).update(**kwargs) recorders
 
     def conferences(self, name):
         return FakeConferences(self, name)
 
     def calls(self, call_sid):
-        return FakeCallResource()
+        return FakeCallResource(self.call_updates)
 
 
 class FakeCallResource:
-    """Stand-in for the Twilio Call REST resource (AMD voicemail redirect)."""
+    """Stand-in for the Twilio Call REST resource (AMD voicemail redirect).
+    Records every update() kwargs so tests can assert the dropped TwiML."""
+
+    def __init__(self, sink):
+        self._sink = sink
 
     def update(self, **kwargs):
+        self._sink.append(kwargs)
         return object()
 
 
@@ -319,23 +382,53 @@ def _settings_http_scenario():
     admin_h = _login_headers(client, "adm1")
     emp_h = _login_headers(client, "emp1")
 
-    # Admin reads the org's default (enabled).
+    # Admin reads the org's defaults (recording + auto-TTS voicemail on).
+    expected = {
+        "call_recordings_enabled": True,
+        "auto_tts_voicemail_enabled": True,
+        "voicemail_tts_message": DEFAULT_VOICEMAIL_TTS_MESSAGE,
+    }
     r = client.get("/api/admin/settings", headers=admin_h)
     assert r.status_code == 200, r.text
-    assert r.json() == {"call_recordings_enabled": True}
+    assert r.json() == expected
 
-    # Admin flips recording off, then back on.
+    # Admin flips recording off, then back on — voicemail fields survive.
     r = client.patch("/api/admin/settings", json={"call_recordings_enabled": False}, headers=admin_h)
     assert r.status_code == 200, r.text
-    assert r.json() == {"call_recordings_enabled": False}
+    assert r.json() == {**expected, "call_recordings_enabled": False}
     assert db.organizations["org-1"]["call_recordings_enabled"] == 0
 
     r = client.get("/api/admin/settings", headers=admin_h)
-    assert r.json() == {"call_recordings_enabled": False}
+    assert r.json() == {**expected, "call_recordings_enabled": False}
 
     r = client.patch("/api/admin/settings", json={"call_recordings_enabled": True}, headers=admin_h)
     assert r.status_code == 200, r.text
     assert db.organizations["org-1"]["call_recordings_enabled"] == 1
+
+    # Admin disables the auto-TTS drop and sets a custom script — the omitted
+    # recording field is untouched (PATCH partial semantics).
+    custom = "Hi, this is Driven By Assets. Please call us back. Thanks!"
+    r = client.patch(
+        "/api/admin/settings",
+        json={"auto_tts_voicemail_enabled": False, "voicemail_tts_message": custom},
+        headers=admin_h,
+    )
+    assert r.status_code == 200, r.text
+    assert r.json() == {
+        "call_recordings_enabled": True,
+        "auto_tts_voicemail_enabled": False,
+        "voicemail_tts_message": custom,
+    }
+    assert db.organizations["org-1"]["auto_tts_voicemail_enabled"] == 0
+    assert db.organizations["org-1"]["voicemail_tts_message"] == custom
+
+    # Empty / oversized scripts are rejected by schema validation.
+    r = client.patch("/api/admin/settings", json={"voicemail_tts_message": ""}, headers=admin_h)
+    assert r.status_code == 422, r.text
+    r = client.patch(
+        "/api/admin/settings", json={"voicemail_tts_message": "x" * 1001}, headers=admin_h
+    )
+    assert r.status_code == 422, r.text
 
     # Non-admin -> 403 RFC 7807.
     r = client.get("/api/admin/settings", headers=emp_h)
@@ -350,7 +443,7 @@ def _settings_http_scenario():
     plat_h = _login_headers(client, "platadm")
     r = client.get("/api/admin/settings", headers=plat_h)
     assert r.status_code == 200, r.text
-    assert r.json() == {"call_recordings_enabled": True}
+    assert r.json() == expected
 
     r = client.patch("/api/admin/settings", json={"call_recordings_enabled": False}, headers=plat_h)
     assert r.status_code == 200, r.text
@@ -417,6 +510,30 @@ async def _run_service_scenario():
     )
     dial = svc.twilio.client.participant_calls[0]
     assert dial["record"] is True
+
+    # ── Voicemail drop toggle gates AMD on the outbound dial ────────────────
+    # Missing org row -> pre-toggle default: auto-TTS on, default script.
+    svc = CallService(db, twilio=FakeTwilioService())
+    enabled, msg = await svc._voicemail_drop_settings(None)
+    assert enabled is True
+    assert msg == DEFAULT_VOICEMAIL_TTS_MESSAGE
+
+    # Auto-TTS off for the org -> AMD is not armed, so the operator stays on
+    # the line and leaves the voicemail themselves.
+    db.add_org("org-vm-off", record_calls=1, auto_tts_voicemail=0)
+    enabled, msg = await svc._voicemail_drop_settings("org-vm-off")
+    assert enabled is False
+    assert msg == DEFAULT_VOICEMAIL_TTS_MESSAGE
+
+    db.add_operator("op-vm-off", "opvmoff", role="admin", org_id="org-vm-off")
+    svc = CallService(db, twilio=FakeTwilioService())
+    await svc.prepare_outbound_call(
+        lead_id=None, agent_id=None, to_number="+15005550111",
+        operator_id="op-vm-off", call_sid=None,
+    )
+    dial = svc.twilio.client.participant_calls[0]
+    assert "machine_detection" not in dial
+    assert "amd_status_callback" not in dial
 
     # ── Inbound: <Dial> record attribute gated on the caller's org ──────────
     # Unknown caller (no org) while the default org has recording off.
@@ -498,8 +615,56 @@ def test_amd_routing():
     asyncio.run(_run_amd_routing_scenario())
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Voicemail-drop toggle — auto-TTS on/off + configurable script
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def _run_amd_voicemail_toggle_scenario():
+    # Auto-TTS ON (default): machine result -> list move + configured script
+    # dropped into the live call + VM-drop disposition.
+    db = MockDB()
+    custom = "Custom drop script for the default org."
+    db.add_org(DEFAULT_ORG_ID, record_calls=1, voicemail_message=custom)
+    svc = CallService(db, twilio=FakeTwilioService())
+    db.add_lead("lead-on", list_id="prospect-callbacks-list")
+    await svc.handle_amd("machine_end_beep", "CA-on", "lead-on", None)
+    assert db.leads["lead-on"]["list_id"] == "prospect-no-answer-list"
+    assert db.disposition_updates == ["CA-on"]
+    assert svc.twilio.client.call_updates, "expected a live-call TTS redirect"
+    on_twiml = svc.twilio.client.call_updates[-1]["twiml"]
+    assert custom in on_twiml
+    assert "<Hangup/>" in on_twiml
+
+    # Auto-TTS OFF: the live call is left untouched — no redirect, no list
+    # move, no disposition — so the operator can leave the voicemail.
+    db2 = MockDB()
+    db2.add_org(DEFAULT_ORG_ID, record_calls=1, auto_tts_voicemail=0)
+    svc2 = CallService(db2, twilio=FakeTwilioService())
+    db2.add_lead("lead-off", list_id="prospect-callbacks-list")
+    await svc2.handle_amd("machine_end_beep", "CA-off", "lead-off", None)
+    assert db2.leads["lead-off"]["list_id"] == "prospect-callbacks-list"
+    assert svc2.twilio.client.call_updates == []
+    assert db2.disposition_updates == []
+
+    # The stored script is XML-escaped before it reaches the TwiML text node.
+    db3 = MockDB()
+    db3.add_org(DEFAULT_ORG_ID, record_calls=1, voicemail_message="Call <us> & ask for A > B")
+    svc3 = CallService(db3, twilio=FakeTwilioService())
+    db3.add_agent("agent-x", list_id="agent-nurture-list")
+    await svc3.handle_amd("machine_end_silence", "CA-esc", None, "agent-x")
+    assert db3.agents["agent-x"]["list_id"] == "agent-no-answer-list"
+    esc_twiml = svc3.twilio.client.call_updates[-1]["twiml"]
+    assert "&lt;us&gt; &amp; ask for A &gt; B" in esc_twiml
+    return True
+
+
+def test_amd_voicemail_toggle():
+    asyncio.run(_run_amd_voicemail_toggle_scenario())
+
+
 if __name__ == "__main__":
     _settings_http_scenario()
     asyncio.run(_run_service_scenario())
     asyncio.run(_run_amd_routing_scenario())
-    print("ALL CALL-RECORDING SCENARIOS PASSED")
+    asyncio.run(_run_amd_voicemail_toggle_scenario())
+    print("ALL CALL-RECORDING / VOICEMAIL-DROP SCENARIOS PASSED")

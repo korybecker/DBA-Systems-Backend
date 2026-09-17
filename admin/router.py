@@ -206,7 +206,7 @@ async def get_settings(
     GET /api/admin/settings
 
     Returns the admin's organization settings that gate telephony behavior
-    (currently the Twilio call-recording toggle).
+    (the Twilio call-recording toggle and the auto-TTS voicemail drop).
     """
     service = AdminService(get_db(request))
     settings = await service.get_org_settings(current_user.get("organization_id"))
@@ -231,12 +231,16 @@ async def update_settings(
     """
     PATCH /api/admin/settings
 
-    Toggles Twilio call recording for the admin's organization. Recording-only
-    switch: calls keep working with recording disabled.
+    Updates the admin's organization telephony settings. Every field is
+    optional (omitted = unchanged): recording stays a recording-only switch,
+    and the auto-TTS voicemail toggle decides whether AMD-detected machines
+    get an automatic scripted drop or the operator leaves the voicemail.
     """
     service = AdminService(get_db(request))
     settings = await service.update_org_settings(
         current_user.get("organization_id"),
         call_recordings_enabled=data.call_recordings_enabled,
+        auto_tts_voicemail_enabled=data.auto_tts_voicemail_enabled,
+        voicemail_tts_message=data.voicemail_tts_message,
     )
     return OrgSettingsResponse(**settings)

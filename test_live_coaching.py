@@ -39,6 +39,7 @@ from fastapi.testclient import TestClient
 from auth.router import router as auth_router
 import dialer.service as dialer_service_module
 from dialer.router import router as dialer_router
+from core.models import DEFAULT_VOICEMAIL_TTS_MESSAGE
 from twilio_integration.service import CallService
 
 _TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
@@ -222,6 +223,17 @@ class MockDB:
             # Missing org (or missing column) counts as enabled — the
             # pre-toggle default (migration 016 DEFAULT 1).
             return {"call_recordings_enabled": org.get("call_recordings_enabled", 1)} if org else None
+        if "SELECT auto_tts_voicemail_enabled, voicemail_tts_message FROM organizations WHERE id = $1" in q:
+            org = self.organizations.get(str(params[0]))
+            if not org:
+                return None
+            # Missing columns count as the pre-toggle defaults (migration 032).
+            return {
+                "auto_tts_voicemail_enabled": org.get("auto_tts_voicemail_enabled", 1),
+                "voicemail_tts_message": org.get(
+                    "voicemail_tts_message", DEFAULT_VOICEMAIL_TTS_MESSAGE
+                ),
+            }
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetchval(self, query, *params):

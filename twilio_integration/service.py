@@ -27,6 +27,7 @@ from twilio.jwt.access_token import AccessToken
 from twilio.jwt.access_token.grants import VoiceGrant
 
 from core.deps import ROLE_ADMIN, ROLE_MANAGER
+from core.models import DEFAULT_VOICEMAIL_TTS_MESSAGE
 from db.seed import DEFAULT_ORG_ID
 from auth.service import SECRET_KEY, ALGORITHM
 
@@ -427,6 +428,31 @@ class CallService:
         )
         return bool(row["call_recordings_enabled"]) if row else True
 
+    async def _voicemail_drop_settings(
+        self, organization_id: str | None
+    ) -> tuple[bool, str]:
+        """
+        (auto_tts_enabled, tts_message) for the calling organization's
+        voicemail drop.
+
+        A NULL/unknown org resolves to the default org's row; a missing org
+        row (or blank script) falls back to the pre-toggle defaults —
+        auto-TTS on with DEFAULT_VOICEMAIL_TTS_MESSAGE (migration 032 DEFAULTs
+        preserve the previously hard-coded behavior).
+        """
+        row = await self.db.fetchrow(
+            """
+            SELECT auto_tts_voicemail_enabled, voicemail_tts_message
+            FROM organizations WHERE id = $1
+            """,
+            organization_id or DEFAULT_ORG_ID,
+        )
+        if not row:
+            return True, DEFAULT_VOICEMAIL_TTS_MESSAGE
+        enabled = bool(row["auto_tts_voicemail_enabled"])
+        message = (row["voicemail_tts_message"] or "").strip() or DEFAULT_VOICEMAIL_TTS_MESSAGE
+        return enabled, message
+
     async def opt_out_by_phone(self, from_number: str) -> None:
         """Permanently flag a lead as do-not-contact (Rule 4)."""
         await self.db.execute(
@@ -703,15 +729,26 @@ class CallService:
         )
         if to_number and self.twilio.is_configured():
             try:
+                # AMD + the voicemail drop are only armed while the org has the
+                # auto-TTS voicemail drop enabled. With it off the customer leg
+                # is dialed exactly like a normal call (no machine detection),
+                # so the operator stays on the line after the beep and leaves
+                # the voicemail themselves.
+                auto_tts_voicemail, _vm_message = await self._voicemail_drop_settings(
+                    operator_row["organization_id"] if operator_row else None
+                )
                 # Resolve absolute URL for Twilio REST API callbacks
                 participant_params = dict(
                     from_=caller_id,
                     to=to_number,
                     early_media=True,
                     end_conference_on_exit=True,
-                    machine_detection="DetectMessageEnd",  # Kimi's Fix: Wait for the beep, don't guess at start
-                    amd_status_callback=f"{base_url}{amd_callback}",
                 )
+                if auto_tts_voicemail:
+                    # DetectMessageEnd waits for the beep (rather than guessing
+                    # at the start of a greeting) before the AMD callback runs.
+                    participant_params["machine_detection"] = "DetectMessageEnd"
+                    participant_params["amd_status_callback"] = f"{base_url}{amd_callback}"
                 # The customer leg is the FIRST participant to join the
                 # conference (the REST dial runs before the browser leg's
                 # TwiML is returned). Twilio only honors the
@@ -1467,63 +1504,99 @@ class CallService:
         agent_id: str | None,
     ) -> None:
         """
-        Answering Machine Detection: on a machine result, move the contact to
-        the No Answer list and redirect the live call to a TTS voicemail drop.
+        Answering Machine Detection callback.
+
+        When the organization has the auto-TTS voicemail drop enabled, a
+        machine result moves the contact to the No Answer list and redirects
+        the live call to a scripted TTS drop, then hangs up. With it disabled,
+        AMD is not armed at dial time; a stale callback is left alone so the
+        operator stays bridged and leaves the voicemail themselves.
         """
-        # If an answering machine was detected (REMOVED 'machine_start' to prevent false positives on fast human answers)
-        if answered_by in ("machine_end_beep", "machine_end_silence", "machine_end_other"):
-            print(f"📠 Answering machine detected on CallSid {call_sid} ({answered_by}). Executing VM drop...")
+        # 'machine_start' is deliberately excluded: it fires during the
+        # greeting and produces false positives on fast human answers. Only
+        # the end-of-greeting results (which DetectMessageEnd emits) count.
+        if answered_by not in ("machine_end_beep", "machine_end_silence", "machine_end_other"):
+            return
 
-            # 1. Update contact list in DB to 'No Answer'
-            if lead_id:
-                # Single atomic, read-free CASE: a Facebook-retained lead
-                # (inbound queue or already on the Facebook redial queue) lands
-                # on the dialable Facebook no-answer list; any other prospect
-                # list keeps the generic No Answer list. Idempotent when the
-                # lead is already on the Facebook no-answer list.
-                await self.db.execute(
-                    """
-                    UPDATE leads
-                    SET list_id = CASE
-                            WHEN list_id = $3 THEN $4
-                            WHEN list_id = $4 THEN $4
-                            ELSE $5
-                        END,
-                        updated_at = $2
-                    WHERE id = $1
-                    """,
-                    lead_id,
-                    datetime.now(timezone.utc).isoformat(),
-                    FACEBOOK_LIST_ID,
-                    FACEBOOK_NO_ANSWER_LIST_ID,
-                    PROSPECT_NO_ANSWER_LIST_ID,
-                )
-            elif agent_id:
-                now = datetime.now(timezone.utc).isoformat()
-                await self.db.execute(
-                    "UPDATE agents SET list_id = 'agent-no-answer-list', last_contacted_at = $2, updated_at = $2 WHERE id = $1",
-                    agent_id, now
-                )
+        # Resolve the owning org for its voicemail-drop settings. The callback
+        # carries only entity ids, so the org comes from the lead/agent row
+        # (NULL org -> default org, matching the dial-time resolution).
+        organization_id = None
+        if lead_id:
+            scope_row = await self.db.fetchrow(
+                "SELECT organization_id FROM leads WHERE id = $1", lead_id
+            )
+            organization_id = scope_row["organization_id"] if scope_row else None
+        elif agent_id:
+            scope_row = await self.db.fetchrow(
+                "SELECT organization_id FROM agents WHERE id = $1", agent_id
+            )
+            organization_id = scope_row["organization_id"] if scope_row else None
 
-            # 2. Redirect live call via Twilio REST API to speak TTS message and hang up
-            try:
-                tts_twiml = """<?xml version="1.0" encoding="UTF-8"?>
+        auto_tts_voicemail, vm_message = await self._voicemail_drop_settings(organization_id)
+        if not auto_tts_voicemail:
+            # Auto-TTS off: keep the live call bridged so the operator can
+            # leave the voicemail by hand. The list move and disposition are
+            # skipped too — the operator's manual disposition is the source of
+            # truth for a voicemail they recorded themselves.
+            print(
+                f"📠 Answering machine detected on CallSid {call_sid} "
+                f"({answered_by}). Auto-TTS off; operator leaves the voicemail."
+            )
+            return
+
+        print(f"📠 Answering machine detected on CallSid {call_sid} ({answered_by}). Executing VM drop...")
+
+        # 1. Update contact list in DB to 'No Answer'
+        if lead_id:
+            # Single atomic, read-free CASE: a Facebook-retained lead
+            # (inbound queue or already on the Facebook redial queue) lands
+            # on the dialable Facebook no-answer list; any other prospect
+            # list keeps the generic No Answer list. Idempotent when the
+            # lead is already on the Facebook no-answer list.
+            await self.db.execute(
+                """
+                UPDATE leads
+                SET list_id = CASE
+                        WHEN list_id = $3 THEN $4
+                        WHEN list_id = $4 THEN $4
+                        ELSE $5
+                    END,
+                    updated_at = $2
+                WHERE id = $1
+                """,
+                lead_id,
+                datetime.now(timezone.utc).isoformat(),
+                FACEBOOK_LIST_ID,
+                FACEBOOK_NO_ANSWER_LIST_ID,
+                PROSPECT_NO_ANSWER_LIST_ID,
+            )
+        elif agent_id:
+            now = datetime.now(timezone.utc).isoformat()
+            await self.db.execute(
+                "UPDATE agents SET list_id = 'agent-no-answer-list', last_contacted_at = $2, updated_at = $2 WHERE id = $1",
+                agent_id, now
+            )
+
+        # 2. Redirect live call via Twilio REST API to speak the configured
+        # TTS message and hang up. The script is org-configurable, so escape
+        # it before it flows into the TwiML text node (P2-5).
+        try:
+            tts_twiml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Say voice="Polly.Matthew-Neural">
-        Hey there, this is Driven By Assets reaching out regarding your property. Please give us a call back at this number when you get a chance. Thanks!
-    </Say>
+    <Say voice="Polly.Matthew-Neural">{_xml_attr(vm_message)}</Say>
     <Hangup/>
 </Response>"""
 
-                # Execute live call update to trigger immediate WebRTC disconnect
-                self.twilio.client.calls(call_sid).update(twiml=tts_twiml)
+            # Execute live call update to trigger immediate WebRTC disconnect
+            self.twilio.client.calls(call_sid).update(twiml=tts_twiml)
 
-                # Update call log disposition
-                if call_sid:
-                    await self.db.execute(
-                        "UPDATE call_logs SET disposition = 'No Answer (VM Drop)' WHERE call_sid = $1",
-                        call_sid
-                    )
+            # Update call log disposition
+            if call_sid:
+                await self.db.execute(
+                    "UPDATE call_logs SET disposition = 'No Answer (VM Drop)' WHERE call_sid = $1",
+                    call_sid
+                )
 
-            except Exception as e:
-                print(f"[WARNING] Failed to execute VM drop on CallSid {call_sid}: {e}")
+        except Exception as e:
+            print(f"[WARNING] Failed to execute VM drop on CallSid {call_sid}: {e}")
