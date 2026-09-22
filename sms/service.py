@@ -6,7 +6,7 @@ SMS Messaging Service: all SQL and business rules for 1:1 and batch texting.
 Owns:
 - contact resolution (agent / prospect / buyer via the DOMAIN service classes)
 - conversation lifecycle (create/get, close on opt-out, reopen on opt-in)
-- the send pipeline (variable substitution BEFORE spintax, 160-char cap,
+- the send pipeline (variable substitution BEFORE spintax, SMS_BODY_MAX cap,
   Twilio delivery, message_logs mirror for analytics)
 - the inbound webhook logic (STOP/START/YES/UNSTOP/HELP exact-keyword consent,
   inbound storage, sms.received / sms.opt_out notifications)

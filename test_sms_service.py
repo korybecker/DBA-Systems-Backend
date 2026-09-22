@@ -7,7 +7,8 @@ Tests for the SMS Messaging Service (backend/sms/):
      + message_logs mirror written, operator_id attributed.
   2. Opted-out contact -> SmsOptedOut (router 403 RFC 7807 sms-opted-out);
      missing/unphoned contact -> SmsContactUnavailable (409).
-  3. Body > 160 truncated; spintax resolves per message after variables.
+  3. Long bodies deliver in full (no truncation); spintax resolves per message
+     after variables.
   4. Batch: per-kind scope matrix (prospect scope without agent scope skips
      agent recipients with reason=scope; admin bypasses; mixed batch 202 with
      queued/skipped counts); DNC entities skipped with reason=dnc.
@@ -266,15 +267,15 @@ def test_send_message_contact_without_phone_raises(db):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# 3. 160-char cap + per-message spintax
+# 3. Body length ceiling + per-message spintax
 # ═════════════════════════════════════════════════════════════════════════════
 
 def test_send_message_body_not_truncated(db):
     """Long bodies deliver in full — truncation was intentionally removed
     (commit 'fix: remove sms truncation to allow full delivery of opt out
     text') so consent auto-replies and campaign texts are never cut mid-way.
-    The 160-char cap lives in the frontend composer (SMS_COMPOSER_MAX); the
-    backend accepts up to SMS_BODY_MAX=1600."""
+    The composer cap lives in the frontend (SMS_BODY_MAX); the backend
+    enforces the same ceiling via Pydantic (SMS_BODY_MAX=2000)."""
     async def run():
         svc = SmsService(db)
         long_body = "x" * 500
@@ -843,6 +844,26 @@ def test_router_batch_validation_requires_one_source(client):
     # One and only one of template_key/body is required (schema XOR rule).
     assert resp.status_code == 422
     assert resp.json()["type"] == "https://dba-system.example.com/errors/validation"
+
+
+def test_router_batch_body_accepts_sms_body_max_and_rejects_over(client):
+    """The batch custom body shares the 1:1 SMS_BODY_MAX ceiling: a body at
+    the cap is queued, one character over is an RFC 7807 422."""
+    from sms.schemas import SMS_BODY_MAX
+
+    headers = _login(client, "alice")
+    at_cap = client.post("/api/sms/batch", json={
+        "body": "x" * SMS_BODY_MAX,
+        "recipients": [{"kind": "prospect", "entity_id": "lead-1"}],
+    }, headers=headers)
+    assert at_cap.status_code == 202, at_cap.text
+
+    over_cap = client.post("/api/sms/batch", json={
+        "body": "x" * (SMS_BODY_MAX + 1),
+        "recipients": [{"kind": "prospect", "entity_id": "lead-1"}],
+    }, headers=headers)
+    assert over_cap.status_code == 422
+    assert over_cap.json()["type"] == "https://dba-system.example.com/errors/validation"
 
 
 # ═════════════════════════════════════════════════════════════════════════════
