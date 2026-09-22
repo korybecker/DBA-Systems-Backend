@@ -29,8 +29,10 @@ VALID_ENTITY_KINDS = frozenset({"agent", "prospect", "buyer"})
 # Batch recipient ceiling — mirrors the product cap (spec: <= 1000).
 BATCH_MAX_RECIPIENTS = 1000
 
-# SMS body length ceiling (pre-encoding, per backend/prompts/sms-templates.txt).
-SMS_BODY_MAX = 1600
+# Outbound SMS body length ceiling (pre-encoding), shared by the 1:1 and batch
+# send bodies. Mirrors the frontend SMS_BODY_MAX (frontend/src/lib/smsLimits.ts)
+# so a composer can never submit a body the API would reject with a 422.
+SMS_BODY_MAX = 2000
 
 # Consent keywords — EXACT match on the trimmed, uppercased body.
 OPT_OUT_KEYWORDS = frozenset({"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT"})
@@ -60,7 +62,7 @@ class SmsSendRequest(BaseModel):
     entity_id: str = Field(..., description="agents.id / leads.id / buyers.id of the recipient.")
     body: str = Field(
         ..., min_length=1, max_length=SMS_BODY_MAX,
-        description="Message body (1..=160 after strip).",
+        description=f"Message body (1..={SMS_BODY_MAX} characters after strip).",
     )
 
     @field_validator("body")
@@ -88,7 +90,11 @@ class SmsBatchRequest(BaseModel):
         default=None, description="Registered campaign template key."
     )
     body: str | None = Field(
-        default=None, description="Literal body override (one of template_key/body required)."
+        default=None, max_length=SMS_BODY_MAX,
+        description=(
+            f"Literal body override (one of template_key/body required); "
+            f"at most {SMS_BODY_MAX} characters."
+        ),
     )
     recipients: list[SmsBatchRecipient] = Field(
         ..., max_length=BATCH_MAX_RECIPIENTS,
