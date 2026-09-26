@@ -24,7 +24,7 @@ from typing import Optional
 import asyncpg
 
 from agents.service import AgentService
-from core.models import DEFAULT_ORG_ID
+from core.models import ADDRESS_FALLBACK, DEFAULT_ORG_ID
 from leads.schemas import BulkLeadItem, WebhookIngestRequest
 from twilio_integration.service import TwilioService
 
@@ -835,6 +835,212 @@ class LeadService:
             pass
 
         return lead_id
+
+    # ==========================================================================
+    # Public website cash-offer signup (two-step Meta funnel completion)
+    # ==========================================================================
+
+    async def signup_lead(
+        self,
+        *,
+        full_name: str,
+        phone: str,
+        address: str,
+        email: Optional[str] = None,
+        notes: Optional[str] = None,
+        organization_id: Optional[str] = None,
+    ) -> dict:
+        """
+        Handle the public website cash-offer form (POST /api/leads/signup).
+
+        Two-step Meta funnel: the Instant Form (housing special ad category)
+        cannot ask for a street address, so it creates the lead with the
+        `[Address Pending - Meta Lead]` sentinel and captures name + phone; the
+        seller then lands on the website and submits the property address here.
+        This method matches that submission back onto the existing lead by
+        normalized phone — the same last-10-digit key the Facebook ingest uses —
+        and fills only what the Instant Form could not collect.
+
+        Merge rules (never clobber operator/verified data):
+        - address: replaced only when the stored value is empty or the sentinel;
+          a real address is kept and a "differs" line is appended instead.
+        - owner_email / owner_name: filled only when empty.
+        - notes: append-only audit line; exact replays are no-ops (idempotent).
+        - list_id / kanban_stage / lead_source: never changed by a completion.
+
+        When no phone match exists the submission is a brand-new inbound seller
+        (or raced ahead of the Meta webhook): a fresh 'Ingested' lead is created
+        so the property details are never lost. The Facebook ingest's own
+        phone-dedup then merges the delayed Instant Form onto it, so the two
+        orderings converge on one lead.
+
+        Returns {"lead_id", "matched", "address", "kanban_stage"}.
+        """
+        full_name = (full_name or "").strip()
+        phone = (phone or "").strip()
+        address = (address or "").strip()
+        email = (email or "").strip().lower() or None
+        notes = (notes or "").strip() or None
+        org_id = organization_id or DEFAULT_ORG_ID
+
+        match = await self.get_lead_by_phone(phone, organization_id=org_id)
+        if match is not None:
+            return await self._merge_website_completion(
+                match, full_name=full_name, address=address, email=email, notes=notes
+            )
+
+        return await self._create_website_lead(
+            full_name=full_name,
+            phone=phone,
+            address=address,
+            email=email,
+            notes=notes,
+            org_id=org_id,
+        )
+
+    async def _merge_website_completion(
+        self,
+        match: dict,
+        *,
+        full_name: str,
+        address: str,
+        email: Optional[str],
+        notes: Optional[str],
+    ) -> dict:
+        """Fill a matched lead's missing property fields and audit the completion."""
+        lead_id = str(match["id"])
+        now = datetime.now(timezone.utc).isoformat()
+        submission_date = datetime.now(timezone.utc).date().isoformat()
+
+        existing_address = (match.get("address") or "").strip()
+        address_is_placeholder = existing_address in ("", ADDRESS_FALLBACK)
+        new_address = address if address_is_placeholder else existing_address
+        new_email = match.get("owner_email") or email
+        new_name = match.get("owner_name") or full_name
+
+        existing_notes = match.get("notes") or ""
+        line = f"Website cash-offer form submitted on {submission_date}: {address}"
+        if notes:
+            line += f"\nWebsite form message: {notes}"
+        if not address_is_placeholder and existing_address != address:
+            line += f"\nWebsite-submitted address differs from record: {address}"
+
+        # Idempotency: a retried/duplicate submission appends nothing and does
+        # not re-notify (the notification dedupe key also guards the emit).
+        if line in existing_notes:
+            return {
+                "lead_id": lead_id,
+                "matched": True,
+                "address": new_address or ADDRESS_FALLBACK,
+                "kanban_stage": match.get("kanban_stage"),
+            }
+
+        merged_notes = f"{existing_notes}\n{line}" if existing_notes else line
+
+        await self.db.execute(
+            """
+            UPDATE leads
+            SET address = $1,
+                owner_email = $2,
+                owner_name = $3,
+                notes = $4,
+                updated_at = $5
+            WHERE id = $6 AND deleted_at IS NULL
+            """,
+            new_address or ADDRESS_FALLBACK,
+            new_email,
+            new_name,
+            merged_notes,
+            now,
+            lead_id,
+        )
+
+        # Mandatory-tier alert: the Facebook lead is now actionable (address in
+        # hand). Best-effort; the emit never raises.
+        try:
+            from notifications.service import NotificationService
+
+            await NotificationService(self.db).emit(
+                event_type="lead.property_completed",
+                organization_id=match.get("organization_id") or DEFAULT_ORG_ID,
+                title="Property info completed",
+                body=f"{new_address or address} completed the property details form on the website.",
+                entity_type="lead",
+                entity_id=lead_id,
+                link=f"/leads/{lead_id}",
+            )
+        except Exception:
+            logger.exception(
+                "Property-completed notification emit failed for lead %s", lead_id
+            )
+
+        return {
+            "lead_id": lead_id,
+            "matched": True,
+            "address": new_address or ADDRESS_FALLBACK,
+            "kanban_stage": match.get("kanban_stage"),
+        }
+
+    async def _create_website_lead(
+        self,
+        *,
+        full_name: str,
+        phone: str,
+        address: str,
+        email: Optional[str],
+        notes: Optional[str],
+        org_id: str,
+    ) -> dict:
+        """Create a new inbound seller from the website form (no phone match)."""
+        lead_id = await self.create_lead(
+            {
+                "address": address,
+                "owner_name": full_name,
+                "owner_phone": phone,
+                "lead_source": "Website",
+                "kanban_stage": "Ingested",
+            },
+            organization_id=org_id,
+        )
+
+        # create_lead does not insert owner_email/notes; stamp them separately
+        # (mirrors facebook_leads._create_new_lead's provenance update).
+        if email or notes:
+            await self.db.execute(
+                """
+                UPDATE leads
+                SET owner_email = $1, notes = $2, updated_at = $3
+                WHERE id = $4
+                """,
+                email,
+                notes,
+                datetime.now(timezone.utc).isoformat(),
+                lead_id,
+            )
+
+        # Optional-tier catch-all, mirroring the bookmarklet ingest path so a
+        # website-only seller still raises a "new inbound lead" alert.
+        try:
+            from notifications.service import NotificationService
+
+            await NotificationService(self.db).emit(
+                event_type="lead.ingested",
+                organization_id=org_id,
+                title="New Website lead",
+                body=f"{address} was added from the website cash-offer form.",
+                entity_type="lead",
+                entity_id=lead_id,
+                link=f"/leads/{lead_id}",
+            )
+        except Exception:
+            logger.exception("Website-lead notification emit failed for lead %s", lead_id)
+
+        return {
+            "lead_id": lead_id,
+            "matched": False,
+            "address": address,
+            "kanban_stage": "Ingested",
+        }
 
     # ==========================================================================
     # CSV export

@@ -34,7 +34,7 @@ from typing import Any, AsyncIterator, Callable, Optional
 
 import httpx
 
-from core.models import DEFAULT_ORG_ID
+from core.models import DEFAULT_ORG_ID, resolve_inbound_organization_id
 from facebook_leads.schemas import (
     ADDRESS_FALLBACK,
     FACEBOOK_LIST_ID,
@@ -60,14 +60,15 @@ def resolve_organization_id() -> str:
     """
     The organization that owns inbound Meta leads.
 
-    Meta cannot carry a CRM tenant id, so the owner is configured once
-    server-side. `FACEBOOK_ORGANIZATION_ID` exists for multi-page /
-    multi-tenant deployments; it defaults to the default organization that
-    every system/webhook-created row already uses. The router resolves this
-    once and threads it through the whole ingestion path so the dedupe lookup,
-    the INSERT, and the notification all agree on the tenant.
+    Thin, backward-compatible alias for
+    `core.models.resolve_inbound_organization_id` (shared with the website
+    cash-offer signup so both halves of a two-step submission resolve the same
+    tenant). Meta cannot carry a CRM tenant id, so the owner is configured once
+    server-side; `FACEBOOK_ORGANIZATION_ID` exists for multi-page / multi-tenant
+    deployments and defaults to the default organization. The router resolves
+    this once and threads it through the whole ingestion path.
     """
-    return os.getenv("FACEBOOK_ORGANIZATION_ID") or DEFAULT_ORG_ID
+    return resolve_inbound_organization_id()
 
 
 class FacebookLeadError(Exception):
