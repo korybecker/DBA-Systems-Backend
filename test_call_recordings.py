@@ -257,6 +257,17 @@ class MockDB:
             if not session or session.get("deleted_at") is not None:
                 return None
             return dict(session)
+        # handle_voice_fallback entity resolution by caller phone.
+        if "FROM agents WHERE phone = $1" in q:
+            for agent in self.agents.values():
+                if agent.get("deleted_at") is None and agent.get("phone") == str(params[0]):
+                    return dict(agent)
+            return None
+        if "FROM leads WHERE owner_phone = $1" in q:
+            for lead in self.leads.values():
+                if lead.get("deleted_at") is None and lead.get("owner_phone") == str(params[0]):
+                    return dict(lead)
+            return None
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetchval(self, query, *params):
@@ -331,6 +342,28 @@ class MockDB:
             agent["list_id"] = "agent-no-answer-list"
             agent["last_contacted_at"] = params[1]
             agent["updated_at"] = params[1]
+            return "UPDATE 1"
+        # handle_voice_fallback: unmatched inbound caller -> create the Prospect
+        # on the Callbacks Unknown queue (org-scoped, so scoped reads see it).
+        if q.startswith("INSERT INTO leads"):
+            self.leads[str(params[0])] = {
+                "id": str(params[0]),
+                "address": params[1],
+                "owner_phone": params[2],
+                "owner_name": None,
+                "list_id": params[3],
+                "assigned_caller_id": params[4],
+                "organization_id": params[5],
+                "deleted_at": None,
+            }
+            return "INSERT 0 1"
+        # handle_voice_fallback: known entity -> move to a callbacks list.
+        if q.startswith("UPDATE leads SET list_id = $2"):
+            lead = self.leads.get(str(params[0]))
+            if lead is None or lead.get("deleted_at"):
+                return "UPDATE 0"
+            lead["list_id"] = params[1]
+            lead["updated_at"] = params[2]
             return "UPDATE 1"
         if q.startswith("UPDATE call_logs SET disposition = 'No Answer (VM Drop)'"):
             self.disposition_updates.append(str(params[0]))
@@ -634,6 +667,59 @@ async def _run_service_scenario():
 
 def test_call_recording_gating():
     asyncio.run(_run_service_scenario())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Unknown-caller routing — missed inbound calls with no CRM match
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def _run_unknown_caller_routing_scenario():
+    db = MockDB()
+    db.add_org(DEFAULT_ORG_ID, record_calls=1)
+    svc = CallService(db, twilio=FakeTwilioService())
+
+    # Unmatched caller -> new org-scoped Prospect on the Callbacks Unknown queue.
+    await svc.handle_voice_fallback(
+        from_number="+15551234567",
+        to_number="+15005550001",
+        call_sid="CA-unknown",
+        dial_status="no-answer",
+    )
+    assert len(db.leads) == 1
+    created = next(iter(db.leads.values()))
+    assert created["list_id"] == "prospect-callbacks-unknown-list"
+    assert created["organization_id"] == DEFAULT_ORG_ID, (
+        "unmatched-caller leads must be org-scoped or scoped reads hide them "
+        "(the notification's /leads/{id} link 404'd)"
+    )
+    assert created["owner_phone"] == "+15551234567"
+
+    # Repeat missed call from the same number stays on Callbacks Unknown — it
+    # must not be silently promoted to the known-prospect Callbacks list.
+    await svc.handle_voice_fallback(
+        from_number="+15551234567",
+        to_number="+15005550001",
+        call_sid="CA-unknown-2",
+        dial_status="busy",
+    )
+    assert created["list_id"] == "prospect-callbacks-unknown-list"
+
+    # A caller matching an existing prospect still moves to System: Callbacks.
+    db.add_lead("lead-known", list_id=None)
+    db.leads["lead-known"]["owner_phone"] = "+15559998888"
+    db.leads["lead-known"]["owner_name"] = "Known Seller"
+    await svc.handle_voice_fallback(
+        from_number="+15559998888",
+        to_number="+15005550001",
+        call_sid="CA-known",
+        dial_status="no-answer",
+    )
+    assert db.leads["lead-known"]["list_id"] == "prospect-callbacks-list"
+    return True
+
+
+def test_unknown_caller_routing():
+    asyncio.run(_run_unknown_caller_routing_scenario())
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -41,6 +41,13 @@ FACEBOOK_LIST_ID = "prospect-facebook-list"
 FACEBOOK_NO_ANSWER_LIST_ID = "prospect-facebook-no-answer-list"
 PROSPECT_NO_ANSWER_LIST_ID = "prospect-no-answer-list"
 
+# Known-prospect callbacks vs. the queue for missed inbound calls from numbers
+# with no CRM match (not an agent, lead, or any other contact). Unknown callers
+# are kept on their own list so operators can work them without mixing them
+# into the callbacks of known prospects.
+PROSPECT_CALLBACKS_LIST_ID = "prospect-callbacks-list"
+PROSPECT_CALLBACKS_UNKNOWN_LIST_ID = "prospect-callbacks-unknown-list"
+
 
 def _xml_attr(value: object) -> str:
     """
@@ -969,6 +976,10 @@ class CallService:
         else:
             disposition = "missed"
 
+        # Human-readable destination for the notification body; narrowed to the
+        # Callbacks Unknown list while handling an unmatched caller below.
+        destination_label = "the callbacks list"
+
         if from_number:
             # Check Agent
             agent = await db.fetchrow("SELECT id, full_name FROM agents WHERE phone = $1 AND deleted_at IS NULL", from_number)
@@ -983,25 +994,53 @@ class CallService:
                 )
             else:
                 # Check Lead
-                lead = await db.fetchrow("SELECT id, owner_name, address FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL", from_number)
+                lead = await db.fetchrow(
+                    "SELECT id, owner_name, address, list_id FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL",
+                    from_number,
+                )
                 if lead:
                     lead_id = lead["id"]
                     display_name = lead.get("owner_name") or "a prospect"
                     display_detail = lead.get("address") or None
+                    # A lead the system auto-created for an unknown caller
+                    # stays on the Callbacks Unknown queue across repeat calls;
+                    # a genuine prospect/lead moves to the standard Callbacks
+                    # list.
+                    callback_list_id = (
+                        PROSPECT_CALLBACKS_UNKNOWN_LIST_ID
+                        if lead.get("list_id") == PROSPECT_CALLBACKS_UNKNOWN_LIST_ID
+                        else PROSPECT_CALLBACKS_LIST_ID
+                    )
+                    destination_label = (
+                        "the Callbacks Unknown list"
+                        if callback_list_id == PROSPECT_CALLBACKS_UNKNOWN_LIST_ID
+                        else "the callbacks list"
+                    )
                     await db.execute(
-                        "UPDATE leads SET list_id = 'prospect-callbacks-list', updated_at = $2 WHERE id = $1",
-                        lead_id, datetime.now(timezone.utc).isoformat()
+                        "UPDATE leads SET list_id = $2, updated_at = $3 WHERE id = $1",
+                        lead_id, callback_list_id, datetime.now(timezone.utc).isoformat()
                     )
                 else:
-                    # Fallback: Create new Prospect so zero calls are lost
+                    # Fallback: create a new Prospect on the Callbacks Unknown
+                    # queue so zero calls are lost. organization_id MUST be set
+                    # or tenant-scoped reads (GET /api/leads/{id}) hide the row
+                    # — the old INSERT omitted it, which is why the lead never
+                    # appeared in any callbacks list and the notification link
+                    # 404'd.
                     lead_id = str(uuid.uuid4())
                     now = datetime.now(timezone.utc).isoformat()
                     await db.execute("""
-                        INSERT INTO leads (id, address, owner_phone, kanban_stage, list_id, assigned_caller_id, created_at, updated_at)
-                        VALUES ($1, $2, $3, 'Prospect', 'prospect-callbacks-list', $4, $5, $5)
-                    """, lead_id, f"Inbound Call ({from_number})", from_number, to_number, now)
+                        INSERT INTO leads (
+                            id, address, owner_phone, kanban_stage, list_id,
+                            assigned_caller_id, organization_id, created_at, updated_at
+                        )
+                        VALUES ($1, $2, $3, 'Prospect', $4, $5, $6, $7, $7)
+                    """, lead_id, f"Inbound Call ({from_number})", from_number,
+                        PROSPECT_CALLBACKS_UNKNOWN_LIST_ID, to_number,
+                        DEFAULT_ORG_ID, now)
                     display_name = from_number
                     display_detail = "unknown caller"
+                    destination_label = "the Callbacks Unknown list"
         else:
             display_name = None
             display_detail = None
@@ -1066,7 +1105,7 @@ class CallService:
                         f"Inbound call from {display_name} "
                         f"({display_detail or 'unknown caller'}) was "
                         f"{'busy' if disposition == 'busy' else 'missed'}"
-                        f" and routed to the callbacks list."
+                        f" and routed to {destination_label}."
                     ),
                     entity_type="call",
                     entity_id=call_sid or str(uuid.uuid4()),
