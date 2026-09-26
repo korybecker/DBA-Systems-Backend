@@ -36,11 +36,13 @@ from fastapi.responses import Response, StreamingResponse
 from apikeys.service import ApiKeysService
 from core.deps import get_db, get_current_user, get_scoped_operator_ids, require_prospect_access
 from core.errors import problem as create_problem_detail
-from core.models import BulkActionRequest, DEFAULT_ORG_ID
+from core.models import BulkActionRequest, DEFAULT_ORG_ID, resolve_inbound_organization_id
 from core.ratelimit import rate_limit
 from leads.schemas import (
     WebhookIngestRequest,
     WebhookIngestResponse,
+    LeadSignupRequest,
+    LeadSignupResponse,
     LeadResponse,
     LeadListResponse,
     LeadStageUpdateRequest,
@@ -188,6 +190,49 @@ async def ingest_lead(
     service = LeadService(get_db(request))
     lead_id = await service.ingest_webhook_lead(data, organization_id=organization_id)
     return WebhookIngestResponse(lead_id=lead_id)
+
+
+# ==============================================================================
+# PUBLIC WEBSITE CASH-OFFER SIGNUP (two-step Meta funnel completion)
+# ==============================================================================
+
+@router.post(
+    "/leads/signup",
+    response_model=LeadSignupResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Public seller self-registration (main website cash-offer form)",
+    description=(
+        "Second half of the two-step Meta ad funnel. The Instant Form (housing "
+        "special ad category) captures name + phone but no street address; the "
+        "seller then completes the property details on the website, which posts "
+        "here. The submission is matched onto the existing lead by phone and "
+        "fills the missing property fields; no match creates a new 'Ingested' "
+        "website lead. No auth; rate-limited per IP."
+    ),
+)
+async def signup_lead(
+    request: Request,
+    data: LeadSignupRequest,
+    _limited: None = Depends(rate_limit("lead-signup", 5, 60)),
+):
+    """
+    POST /api/leads/signup
+
+    Public endpoint (no auth) used by the drivenbyassets.com cash-offer form.
+    Responds 201 with the merged-or-created lead summary. The owning
+    organization is resolved server-side to the same inbound org the Meta
+    webhook uses, so the two halves of a submission always land together.
+    """
+    service = LeadService(get_db(request))
+    result = await service.signup_lead(
+        full_name=data.full_name,
+        phone=data.phone,
+        email=data.email,
+        address=data.address,
+        notes=data.notes,
+        organization_id=resolve_inbound_organization_id(),
+    )
+    return LeadSignupResponse(**result)
 
 
 # ==============================================================================

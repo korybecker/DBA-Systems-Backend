@@ -22,6 +22,8 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
+from core.models import ADDRESS_FALLBACK as ADDRESS_FALLBACK
+
 # Graph API version — bump deliberately, never implicitly. A version bump is a
 # contract change for the leadgen field retrieval endpoint.
 GRAPH_API_VERSION = "v26.0"
@@ -33,11 +35,6 @@ FACEBOOK_SOURCE = "Facebook"
 # Speed-to-lead drop point (A0 locked decision 1). Mirrors the seeded system
 # list and the frontend FACEBOOK_LIST_ID constant.
 FACEBOOK_LIST_ID = "prospect-facebook-list"
-
-# leads.address is NOT NULL; Meta forms frequently omit the property address
-# (the acquisition team gathers parcel details on the first call). The fallback
-# string makes that gap explicit instead of losing the lead.
-ADDRESS_FALLBACK = "[Address Pending - Meta Lead]"
 
 
 class GraphLeadField(BaseModel):

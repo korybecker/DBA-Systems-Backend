@@ -6,12 +6,37 @@ Request models and shared constants used across multiple routers.
 
 from __future__ import annotations
 
+import os
+
 from pydantic import BaseModel
 
 # Well-known ID of the default organization created in migration 003
 # (003_multi_tenant_claims.py). System/webhook-created rows that carry no
 # operator context (e.g. bookmarklet-ingested leads) are attributed here.
 DEFAULT_ORG_ID = "org-driven-by-assets"
+
+# leads.address is NOT NULL. A Meta Instant Form in the housing special ad
+# category cannot ask for a street address, so the webhook writes this sentinel
+# until the seller completes the website cash-offer form. The website signup
+# (POST /api/leads/signup) recognizes the sentinel and is allowed to replace it
+# with the submitted address. Shared vocabulary: facebook_leads.schemas
+# re-exports this name for the A3 consumers/tests.
+ADDRESS_FALLBACK = "[Address Pending - Meta Lead]"
+
+
+def resolve_inbound_organization_id() -> str:
+    """
+    Organization that owns auto-ingested inbound leads.
+
+    Neither Meta's webhook nor the public website cash-offer form carries a
+    CRM identity, so the owner is configured once server-side.
+    `FACEBOOK_ORGANIZATION_ID` supports multi-page / multi-tenant deployments
+    and defaults to the organization every system/webhook-created row already
+    uses. The Meta ingest and the website signup MUST resolve the same
+    organization, or the two halves of one seller's submission would land in
+    different tenants and never merge.
+    """
+    return os.getenv("FACEBOOK_ORGANIZATION_ID") or DEFAULT_ORG_ID
 
 # Script the org-level auto-TTS voicemail drop speaks when
 # auto_tts_voicemail_enabled is on. This is the exact message that was

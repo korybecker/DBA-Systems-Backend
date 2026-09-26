@@ -76,6 +76,61 @@ class WebhookIngestResponse(BaseModel):
     lead_id: str
 
 
+class LeadSignupRequest(BaseModel):
+    """
+    Public seller payload from the main-website cash-offer form.
+
+    This is the second half of the two-step Meta ad funnel: the Instant Form
+    (housing special ad category) cannot ask for a street address, so it
+    captures name + phone and drops the seller onto the website, which collects
+    the property address here. `POST /api/leads/signup` matches this submission
+    back onto the existing lead by phone and fills the missing property fields.
+
+    Validation mirrors the buyer/agent signup forms: text trimmed, email
+    lowercased for case-insensitive handling. Email stays optional so a form
+    that omits it can never cost us the property address.
+    """
+
+    full_name: str = Field(..., min_length=1, max_length=200, description="Seller full name")
+    phone: str = Field(..., min_length=7, max_length=30, description="Seller phone number")
+    email: Optional[str] = Field(None, max_length=254, description="Seller email address")
+    address: str = Field(..., min_length=1, max_length=500, description="Property address")
+    notes: Optional[str] = Field(
+        None, max_length=4000, description="Free-form message from the seller"
+    )
+
+    @field_validator("full_name", "phone", "address", mode="before")
+    @classmethod
+    def strip_text(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return str(v).strip()
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email(cls, v: Optional[str]) -> Optional[str]:
+        """Lowercase emails so dedup is case-insensitive; blank collapses to None."""
+        if v is None:
+            return None
+        return str(v).strip().lower() or None
+
+
+class LeadSignupResponse(BaseModel):
+    """
+    Response for POST /api/leads/signup.
+
+    `matched` is True when the submission merged onto an existing lead (the
+    expected two-step Meta funnel), False when a brand-new inbound lead was
+    created (a seller who came straight to the website, or a submission that
+    arrived before the Meta webhook finished processing).
+    """
+
+    lead_id: str
+    matched: bool = Field(..., description="True when merged onto an existing lead; False when created")
+    address: str
+    kanban_stage: str
+
+
 class LeadResponse(BaseModel):
     """
     Response model for a single lead.

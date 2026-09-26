@@ -80,6 +80,16 @@ NOTIFICATION_CATALOG: dict[str, dict[str, str]] = {
         "label": "New Facebook lead",
         "description": "A new lead arrived from a Meta/Facebook ad form (organization-wide, admin-controlled).",
     },
+    # Second half of the two-step Meta funnel: the Instant Form captures
+    # name + phone (no address in the housing special ad category), then the
+    # seller submits the property address on the website. Mandatory for the
+    # same reason as lead.facebook_ingested — the lead only becomes actionable
+    # once the address is in hand.
+    "lead.property_completed": {
+        "tier": TIER_MANDATORY,
+        "label": "Property info completed",
+        "description": "A lead finished submitting their property details on the website (organization-wide, admin-controlled).",
+    },
     "followup.due": {
         "tier": TIER_OPTIONAL,
         "label": "Follow-up due",
