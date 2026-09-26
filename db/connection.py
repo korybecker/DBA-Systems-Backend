@@ -73,6 +73,10 @@ async def init_database() -> None:
         system_lists = [
             ('prospect-no-answer-list', 'System: No Answer', 'PROSPECT'),
             ('prospect-callbacks-list', 'System: Callbacks', 'PROSPECT'),
+            # Queue for missed inbound calls from numbers with no CRM match.
+            # Kept separate from System: Callbacks so unknown callers never
+            # mix with known prospects/leads; dialable AND batch-textable.
+            ('prospect-callbacks-unknown-list', 'Callbacks Unknown', 'PROSPECT'),
             ('agent-no-answer-list', 'Agent: No Answer', 'AGENT'),
             ('agent-callbacks-list', 'Agent: Callbacks', 'AGENT'),
             ('agent-nurture-list', 'Agent: Nurture', 'AGENT'),

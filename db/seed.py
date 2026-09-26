@@ -102,6 +102,8 @@ async def seed_operators(db: asyncpg.Connection) -> None:
     # convention. ON CONFLICT DO NOTHING makes re-runs no-ops.
     for list_id, list_name in (
         ('prospect-no-answer-list', 'System: No Answer'),
+        ('prospect-callbacks-list', 'System: Callbacks'),
+        ('prospect-callbacks-unknown-list', 'Callbacks Unknown'),
         ('prospect-facebook-list', 'Facebook Inbound Leads'),
         ('prospect-facebook-no-answer-list', 'Facebook: No Answer'),
     ):

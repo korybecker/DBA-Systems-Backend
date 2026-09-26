@@ -39,6 +39,7 @@ CLAIM_LIMIT_MESSAGE = (
 SYSTEM_LIST_IDS = frozenset({
     "prospect-no-answer-list",
     "prospect-callbacks-list",
+    "prospect-callbacks-unknown-list",
     "prospect-facebook-list",
     "prospect-facebook-no-answer-list",
     "agent-no-answer-list",
