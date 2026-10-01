@@ -167,7 +167,9 @@ async def list_agents(
     List agents with optional status filter, search, market filter, and pagination.
 
     Per SYSTEM_DESIGN.md Section 3.6 GET /api/agents.
-    Default sort: last_contacted_at DESC (NULLs last).
+    Default sort: last_contacted_at DESC (NULLs last). The No-Answer redial
+    list (agent-no-answer-list) is the exception — it sorts ascending so the
+    most recently no-answered agent rotates to the bottom of the queue.
     """
     service = AgentService(request.app.state.db)
 

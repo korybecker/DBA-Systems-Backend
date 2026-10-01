@@ -46,6 +46,17 @@ STAGE_ORDER = [
     "Sent to Buyers",
 ]
 
+# Prospect No-Answer lists are rotation queues, not recency feeds. Marking a
+# lead No Answer reassigns it onto one of these lists (bumping `updated_at`),
+# and the dialer must then surface the LEAST-recently-touched leads first so a
+# restart never opens on the leads just called. Every other prospect list keeps
+# the default newest-first order. Mirrors the agent-side rotation in
+# agents/service.py (keyed on `last_contacted_at`).
+NO_ANSWER_ROTATION_LIST_IDS = frozenset({
+    "prospect-no-answer-list",
+    "prospect-facebook-no-answer-list",
+})
+
 
 def _get_stage_index(stage: str) -> int:
     """Get the numeric index of a kanban stage for comparison."""
@@ -194,6 +205,15 @@ class LeadService:
 
         where_sql = " AND ".join(where_clauses)
 
+        # No-Answer rotation order (see NO_ANSWER_ROTATION_LIST_IDS): oldest
+        # touch first so the just-reassigned lead sinks to the bottom of the
+        # redial queue. created_at is the stable tiebreaker.
+        order_clause = (
+            "leads.updated_at ASC NULLS LAST, leads.created_at ASC"
+            if list_id in NO_ANSWER_ROTATION_LIST_IDS
+            else "created_at DESC"
+        )
+
         total = await self.db.fetchval(
             f"SELECT COUNT(*) FROM leads WHERE {where_sql}", *params
         )
@@ -213,7 +233,7 @@ class LeadService:
                 LIMIT 1
             ) lc ON TRUE
             WHERE {where_sql}
-            ORDER BY created_at DESC LIMIT ${param_idx} OFFSET ${param_idx + 1}
+            ORDER BY {order_clause} LIMIT ${param_idx} OFFSET ${param_idx + 1}
             """,
             *params
         )

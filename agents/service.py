@@ -30,6 +30,14 @@ SOURCE_TO_SYSTEM_LIST = {
     "Website": "agent-website-list",
 }
 
+# The agent No-Answer redial list is a rotation queue, not a recency feed:
+# marking an agent No Answer stamps `last_contacted_at = now`, and that call
+# must sink the agent to the BOTTOM so restarting the dialer surfaces the
+# least-recently-called agents first. Every other agent list keeps the default
+# most-recently-contacted-first order. Mirrors the prospect no-answer rotation
+# in leads/service.py (which keys off `updated_at`, the lead equivalent).
+AGENT_NO_ANSWER_LIST_ID = "agent-no-answer-list"
+
 
 class AgentService:
     """Service class for agent database operations."""
@@ -294,6 +302,15 @@ class AgentService:
             *params
         )
         
+        # Rotation order for the agent No-Answer list (AGENT_NO_ANSWER_LIST_ID):
+        # oldest contact first so a freshly no-answered agent lands at the
+        # bottom of the redial queue instead of the top.
+        order_clause = (
+            "a.last_contacted_at ASC NULLS LAST"
+            if list_id == AGENT_NO_ANSWER_LIST_ID
+            else "a.last_contacted_at DESC NULLS LAST"
+        )
+
         params.extend([per_page, offset])
         rows = await self.db.fetch(
             f"""
@@ -320,7 +337,7 @@ class AgentService:
                 LIMIT 1
             ) lc ON TRUE
             WHERE {where_clause}
-            ORDER BY a.last_contacted_at DESC NULLS LAST
+            ORDER BY {order_clause}
             LIMIT ${param_idx} OFFSET ${param_idx + 1}
             """,
             *params
