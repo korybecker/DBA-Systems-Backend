@@ -527,9 +527,13 @@ def test_summary_combines_static_and_twilio():
                        f"{month_day}-01", org_id=None)
         db.add_expense("e2", "Setup Fee", "Acme", 5000, "one_time",
                        today.isoformat(), org_id=None)
-        yesterday = (today - timedelta(days=1)).isoformat()
-        db.add_snapshot("calls", yesterday, 300)
-        db.add_snapshot("phonenumbers", yesterday, 15)
+        # Seed the snapshots inside the CURRENT month. Using "yesterday"
+        # breaks on the 1st (yesterday falls in the prior month and is
+        # correctly excluded from month-to-date). `today` is always in-month
+        # and keeps the snapshot fresh so _ensure_fresh_snapshots does not sync.
+        usage_day = today.isoformat()
+        db.add_snapshot("calls", usage_day, 300)
+        db.add_snapshot("phonenumbers", usage_day, 15)
 
         service = BillingService(db, twilio=FakeTwilio())
         summary = await service.get_summary(None)
