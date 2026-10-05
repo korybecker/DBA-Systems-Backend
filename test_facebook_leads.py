@@ -77,11 +77,17 @@ BASIC_FIELDS = [
 ]
 
 
-def graph_lead(leadgen_id, *, fields=None, form_id="form-1", ad_id="ad-1"):
+def graph_lead(
+    leadgen_id, *, fields=None, form_id="form-1", ad_id="ad-1",
+    adset_id="adset-1", adset_name="AL/GA Ad Set 1", ad_name="stress_1",
+):
     return {
         "id": leadgen_id,
         "created_time": "2026-09-15T12:00:00+0000",
         "ad_id": ad_id,
+        "ad_name": ad_name,
+        "adset_id": adset_id,
+        "adset_name": adset_name,
         "form_id": form_id,
         "field_data": fields if fields is not None else list(BASIC_FIELDS),
     }
@@ -93,6 +99,7 @@ def entry(leadgen_id, **overrides):
         "page_id": "page-1",
         "form_id": "form-1",
         "ad_id": "ad-1",
+        "adgroup_id": "adset-1",
         "created_time": 1757937600,
     }
     value.update(overrides)
@@ -158,7 +165,9 @@ class FakeDB:
             "list_id": "prospect-no-answer-list", "kanban_stage": "Prospect",
             "lead_source": "Zillow", "facebook_lead_id": None,
             "facebook_form_id": None, "facebook_ad_id": None,
-            "facebook_field_data": None, "deleted_at": None,
+            "facebook_adset_id": None, "facebook_adset_name": None,
+            "facebook_ad_name": None, "facebook_field_data": None,
+            "deleted_at": None,
             "organization_id": ORG,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -239,22 +248,31 @@ class FakeDB:
                 "organization_id": organization_id, "deleted_at": None,
                 "notes": None, "list_id": None, "facebook_lead_id": None,
                 "facebook_form_id": None, "facebook_ad_id": None,
-                "facebook_field_data": None,
+                "facebook_adset_id": None, "facebook_adset_name": None,
+                "facebook_ad_name": None, "facebook_field_data": None,
             }
             return "INSERT 0 1"
-        if "facebook_field_data = $5" in q:
-            notes, fb_id, form_id, ad_id, field_data, list_id, owner_email, now, lead_id = params
+        if "facebook_field_data = $8" in q:
+            (
+                notes, fb_id, form_id, ad_id, adset_id, adset_name, ad_name,
+                field_data, list_id, owner_email, now, lead_id,
+            ) = params
             row = self._find_lead(lead_id)
             row.update({
                 "notes": notes, "facebook_lead_id": fb_id,
                 "facebook_form_id": form_id, "facebook_ad_id": ad_id,
+                "facebook_adset_id": adset_id, "facebook_adset_name": adset_name,
+                "facebook_ad_name": ad_name,
                 "facebook_field_data": field_data, "list_id": list_id,
                 "owner_email": owner_email if owner_email else row.get("owner_email"),
                 "updated_at": now,
             })
             return "UPDATE 1"
         if "COALESCE(facebook_form_id, $3)" in q:
-            notes, fb_id, form_id, ad_id, list_id, now, lead_id = params
+            (
+                notes, fb_id, form_id, ad_id, adset_id, adset_name, ad_name,
+                list_id, now, lead_id,
+            ) = params
             row = self._find_lead(lead_id)
             row.update({
                 "notes": notes, "facebook_lead_id": fb_id,
@@ -264,6 +282,12 @@ class FakeDB:
                 row["facebook_form_id"] = form_id
             if not row.get("facebook_ad_id"):
                 row["facebook_ad_id"] = ad_id
+            if not row.get("facebook_adset_id"):
+                row["facebook_adset_id"] = adset_id
+            if not row.get("facebook_adset_name"):
+                row["facebook_adset_name"] = adset_name
+            if not row.get("facebook_ad_name"):
+                row["facebook_ad_name"] = ad_name
             return "UPDATE 1"
         raise AssertionError(f"Unexpected execute: {q}")
 
@@ -517,6 +541,9 @@ async def _new_lead_lands_in_ingested_facebook_list():
     assert lead["facebook_lead_id"] == "lg-1"
     assert lead["facebook_form_id"] == "form-1"
     assert lead["facebook_ad_id"] == "ad-1"
+    assert lead["facebook_adset_id"] == "adset-1"
+    assert lead["facebook_adset_name"] == "AL/GA Ad Set 1"
+    assert lead["facebook_ad_name"] == "stress_1"
     assert lead["owner_name"] == "Jane Seller"
     assert lead["owner_phone"] == PHONE
     assert lead["owner_email"] == "jane@example.com"

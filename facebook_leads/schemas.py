@@ -56,6 +56,9 @@ class GraphLead(BaseModel):
     id: str = Field(..., description="Meta leadgen id")
     created_time: Optional[str] = Field(None, description="Submission time (ISO 8601, Meta-supplied)")
     ad_id: Optional[str] = Field(None, description="Originating Meta ad id")
+    ad_name: Optional[str] = Field(None, description="Originating Meta ad name (human-readable ad copy label)")
+    adset_id: Optional[str] = Field(None, description="Originating Meta ad set id")
+    adset_name: Optional[str] = Field(None, description="Originating Meta ad set name")
     form_id: Optional[str] = Field(None, description="Originating Meta lead form id")
     field_data: list[GraphLeadField] = Field(
         default_factory=list, description="Form answers as name/value pairs"

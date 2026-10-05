@@ -16,6 +16,8 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Optional, Any
 import json
 
+from facebook_leads.ad_creatives import resolve_ad_creative
+
 
 # Valid kanban stages per REQUIREMENTS.md FR-009
 # ('Offer Generated' was removed — an offer cannot be generated without
@@ -151,6 +153,18 @@ class LeadResponse(BaseModel):
     lead_source: Optional[str] = None
     agent_id: Optional[str] = None
     list_id: Optional[str] = None
+    # ── Meta/Facebook ad attribution (Ad Creative feature) ──────────────────
+    # Raw provenance captured at leadgen ingest (migration 035).
+    facebook_ad_id: Optional[str] = None
+    facebook_adset_id: Optional[str] = None
+    facebook_adset_name: Optional[str] = None
+    facebook_ad_name: Optional[str] = None
+    # Server-resolved ad creative: the media type drives which element the
+    # Lead Detail page renders and the label names the copy that was clicked.
+    # Both are None for organic / non-Facebook / unattributed leads, which is
+    # what keeps the Ad card hidden.
+    ad_creative_media_type: Optional[str] = None  # "image" | "video"
+    ad_creative_label: Optional[str] = None
     beds: Optional[int] = None
     baths: Optional[float] = None
     sqft: Optional[int] = None
@@ -177,6 +191,26 @@ class LeadResponse(BaseModel):
     last_inbound_call_at: Optional[str] = None  # ISO 8601 UTC
     created_at: str
     updated_at: str
+
+    @model_validator(mode='after')
+    def resolve_ad_creative_fields(self):
+        """
+        Map Meta ad attribution onto a displayable ad-creative asset.
+
+        The mapping lives in facebook_leads.ad_creatives (product-owned) so the
+        frontend never re-implements it. A lead with no attribution — organic
+        Facebook traffic, non-Facebook sources, or a pre-migration row —
+        resolves to None and the Ad card stays hidden.
+        """
+        creative = resolve_ad_creative(
+            adset_id=self.facebook_adset_id,
+            adset_name=self.facebook_adset_name,
+            ad_name=self.facebook_ad_name,
+        )
+        if creative is not None:
+            self.ad_creative_media_type = creative.media_type
+            self.ad_creative_label = creative.label
+        return self
 
     @field_validator('listed_price', mode='before')
     @classmethod

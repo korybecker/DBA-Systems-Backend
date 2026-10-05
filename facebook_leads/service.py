@@ -189,7 +189,18 @@ class FacebookLeadService:
         url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{leadgen_id}"
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
-                response = await client.get(url, params={"access_token": token})
+                response = await client.get(
+                    url,
+                    params={
+                        "access_token": token,
+                        # Attribution for the Ad Creative feature: the ad set
+                        # identity resolves the R2 asset, ad_name labels it.
+                        "fields": (
+                            "id,created_time,ad_id,ad_name,adset_id,adset_name,"
+                            "form_id,field_data"
+                        ),
+                    },
+                )
                 response.raise_for_status()
                 data = response.json()
                 return data if isinstance(data, dict) else None
@@ -304,6 +315,11 @@ class FacebookLeadService:
         mapped = self.map_field_data(raw.get("field_data"))
         form_id = raw.get("form_id") or value.get("form_id")
         ad_id = raw.get("ad_id") or value.get("ad_id")
+        # Ad attribution for the Ad Creative feature. The webhook carries the
+        # ad set id as `adgroup_id`; the richer names come from the Graph lead.
+        adset_id = raw.get("adset_id") or value.get("adgroup_id")
+        adset_name = raw.get("adset_name")
+        ad_name = raw.get("ad_name")
         field_data_json = json.dumps(mapped.field_data)
 
         # ── Duplicate seller re-engagement (locked decision 2) ──────────────
@@ -314,12 +330,14 @@ class FacebookLeadService:
             )
             if match is not None:
                 return await self._reengage(
-                    match, leadgen_id, form_id, ad_id, org_id
+                    match, leadgen_id, form_id, ad_id, adset_id, adset_name,
+                    ad_name, org_id,
                 )
 
         # ── New lead ────────────────────────────────────────────────────────
         return await self._create_new_lead(
-            mapped, leadgen_id, form_id, ad_id, field_data_json, org_id
+            mapped, leadgen_id, form_id, ad_id, adset_id, adset_name, ad_name,
+            field_data_json, org_id,
         )
 
     async def _create_new_lead(
@@ -328,6 +346,9 @@ class FacebookLeadService:
         leadgen_id: str,
         form_id: Optional[str],
         ad_id: Optional[str],
+        adset_id: Optional[str],
+        adset_name: Optional[str],
+        ad_name: Optional[str],
         field_data_json: str,
         org_id: str,
     ) -> str:
@@ -359,11 +380,14 @@ class FacebookLeadService:
                 facebook_lead_id = $2,
                 facebook_form_id = $3,
                 facebook_ad_id = $4,
-                facebook_field_data = $5,
-                list_id = $6,
-                owner_email = COALESCE($7, owner_email),
-                updated_at = $8
-            WHERE id = $9
+                facebook_adset_id = $5,
+                facebook_adset_name = $6,
+                facebook_ad_name = $7,
+                facebook_field_data = $8,
+                list_id = $9,
+                owner_email = COALESCE($10, owner_email),
+                updated_at = $11
+            WHERE id = $12
         """
 
         async with self._transaction() as conn:
@@ -376,6 +400,9 @@ class FacebookLeadService:
                 leadgen_id,
                 form_id,
                 ad_id,
+                adset_id,
+                adset_name,
+                ad_name,
                 field_data_json,
                 FACEBOOK_LIST_ID,
                 mapped.owner_email,
@@ -398,6 +425,9 @@ class FacebookLeadService:
         leadgen_id: str,
         form_id: Optional[str],
         ad_id: Optional[str],
+        adset_id: Optional[str],
+        adset_name: Optional[str],
+        ad_name: Optional[str],
         org_id: str,
     ) -> str:
         """
@@ -422,14 +452,20 @@ class FacebookLeadService:
                 facebook_lead_id = $2,
                 facebook_form_id = COALESCE(facebook_form_id, $3),
                 facebook_ad_id = COALESCE(facebook_ad_id, $4),
-                list_id = $5,
-                updated_at = $6
-            WHERE id = $7
+                facebook_adset_id = COALESCE(facebook_adset_id, $5),
+                facebook_adset_name = COALESCE(facebook_adset_name, $6),
+                facebook_ad_name = COALESCE(facebook_ad_name, $7),
+                list_id = $8,
+                updated_at = $9
+            WHERE id = $10
             """,
             notes,
             leadgen_id,
             form_id,
             ad_id,
+            adset_id,
+            adset_name,
+            ad_name,
             FACEBOOK_LIST_ID,
             now,
             lead_id,

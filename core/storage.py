@@ -12,7 +12,10 @@ Configuration (env):
 - R2_ACCOUNT_ID        Cloudflare account id (derives the default endpoint)
 - R2_ACCESS_KEY_ID     S3-compatible R2 API token access key
 - R2_SECRET_ACCESS_KEY S3-compatible R2 API token secret
-- R2_BUCKET            Bucket name
+- R2_BUCKET            Bucket name (contracts / documents)
+- R2_BUCKET_AD         Bucket name for Meta ad-creative assets (streamed
+                       read-only to the Lead Detail page; optional — absent
+                       falls back to the R2 mock store)
 - R2_ENDPOINT_URL      Optional override (default https://{account}.r2.cloudflarestorage.com)
 
 Mock mode: when credentials/bucket are absent the storage logs key writes and
@@ -157,3 +160,21 @@ def get_storage() -> R2Storage:
     if _storage is None:
         _storage = R2Storage()
     return _storage
+
+
+_ad_storage: Optional[R2Storage] = None
+
+
+def get_ad_storage() -> R2Storage:
+    """
+    Return the R2Storage instance for the ad-creative bucket (R2_BUCKET_AD).
+
+    Read-only: the ad copy is uploaded to the bucket out of band, so the
+    backend only streams it back through an authenticated endpoint. Same
+    credentials/endpoint as the contract bucket, different bucket name;
+    absent R2_BUCKET_AD (dev/tests) resolves to the in-memory mock store.
+    """
+    global _ad_storage
+    if _ad_storage is None:
+        _ad_storage = R2Storage(bucket=os.getenv("R2_BUCKET_AD"))
+    return _ad_storage
