@@ -23,6 +23,11 @@ horizon; `expand_recurrences()` (called on reads) extends the window forward
 as time passes. Per-instance status transitions keep working on single rows,
 and canceling the series stamps recurrence_canceled_at on every row (which
 stops expansion) while flipping still-Pending instances to Canceled.
+
+Reschedule exceptions (migration 034): a single occurrence may be moved to a
+new time/date; it keeps `recurrence_occurrence_date` = its original pattern
+date so expansion dedupes by that marker instead of `event_time` and never
+re-creates the vacated slot as a duplicate.
 """
 
 from __future__ import annotations
@@ -44,11 +49,15 @@ RECURRENCE_HORIZON_DAYS = 90
 
 # Shared event column list so recurrence fields appear on every SELECT/RETURNING
 # without drifting between call sites. `notes` maps outcome_notes.
+# recurrence_occurrence_date is the canonical pattern date a row represents
+# (migration 034); it survives a per-instance reschedule so expansion can tell
+# a moved occurrence apart from a slot that was never materialized.
 _EVENT_COLS = """
     id, lead_id, agent_id, event_time, outcome_notes AS notes,
     status, created_at, updated_at,
     recurrence_id, recurrence_start, recurrence_weekdays,
-    recurrence_times, recurrence_until, recurrence_canceled_at
+    recurrence_times, recurrence_until, recurrence_canceled_at,
+    recurrence_occurrence_date
 """
 
 
@@ -156,6 +165,10 @@ class EventService:
                 "recurrence_times": times_json,
                 "recurrence_until": data.recurrence_until,
                 "recurrence_canceled_at": None,
+                # Canonical pattern date this instance was generated for. Kept
+                # when the occurrence is later rescheduled so expansion does
+                # not re-materialize the vacated slot.
+                "recurrence_occurrence_date": event_time[:10],
             })
 
         await self._insert_events(rows)
@@ -173,8 +186,9 @@ class EventService:
                                 status, operator_id, created_at, updated_at,
                                 organization_id, recurrence_id, recurrence_start,
                                 recurrence_weekdays, recurrence_times,
-                                recurrence_until, recurrence_canceled_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                                recurrence_until, recurrence_canceled_at,
+                                recurrence_occurrence_date)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
         """
 
         async def run(conn) -> None:
@@ -186,7 +200,7 @@ class EventService:
                     r["updated_at"], r["organization_id"], r["recurrence_id"],
                     r["recurrence_start"], r["recurrence_weekdays"],
                     r["recurrence_times"], r["recurrence_until"],
-                    r["recurrence_canceled_at"],
+                    r["recurrence_canceled_at"], r["recurrence_occurrence_date"],
                 )
 
         if hasattr(self.db, "acquire"):
@@ -383,6 +397,9 @@ class EventService:
             idx += 1
 
         if data.event_time is not None:
+            # Per-instance reschedule of a recurring occurrence: move the row
+            # but leave recurrence_occurrence_date alone so the original
+            # pattern slot is never re-materialized (migration 034 exception).
             updates.append(f"event_time = ${idx}")
             values.append(data.event_time)
             idx += 1
@@ -445,8 +462,8 @@ class EventService:
         rolling cutoff (called on reads). Returns the number of new instances
         inserted.
 
-        Dedupes against already-existing instances so rescheduled/canceled
-        rows are never re-created; the group query only finds series with
+        Dedupes by recurrence_occurrence_date so rescheduled/canceled rows are
+        never re-created; the group query only finds series with
         MAX(event_time) < cutoff, so series created this window are skipped
         until the cutoff rolls forward.
         """
@@ -523,23 +540,36 @@ class EventService:
                         "recurrence_times": json.dumps(times),
                         "recurrence_until": until,
                         "recurrence_canceled_at": None,
+                        "recurrence_occurrence_date": event_time[:10],
                     })
                 await self._insert_events(rows)
 
         return total
 
     async def _filter_new_instances(self, candidate_times: list[str], recurrence_id: str) -> list[str]:
-        """Drop candidate instances that already exist in the series, so a
-        rescheduled (moved) or previously-generated occurrence is never
-        re-created with its original time."""
+        """Drop candidate instances whose pattern date is already represented
+        in the series, so a rescheduled (moved) occurrence is never re-created
+        at its original slot.
+
+        Dedupe is by `recurrence_occurrence_date` (migration 034), NOT by the
+        current `event_time`: a user-moved occurrence keeps its original date
+        marker even though its timestamp changed, which is exactly what lets
+        the vacated slot stay empty while the rest of the series advances.
+        NULL markers (rows written before migration 034) fall back to the
+        event_time date so an un-backfilled series still dedupes correctly.
+        """
         if not candidate_times:
             return candidate_times
         existing_rows = await self.db.fetch(
-            "SELECT event_time FROM events WHERE recurrence_id = $1",
+            "SELECT event_time, recurrence_occurrence_date FROM events "
+            "WHERE recurrence_id = $1",
             recurrence_id,
         )
-        existing = {row["event_time"] for row in existing_rows}
-        return [ts for ts in candidate_times if ts not in existing]
+        existing_dates = {
+            (row["recurrence_occurrence_date"] or row["event_time"][:10])
+            for row in existing_rows
+        }
+        return [ts for ts in candidate_times if ts[:10] not in existing_dates]
 
     async def cancel_recurring_series(self, recurrence_id: str, organization_id: str | None = None) -> int:
         """Cancel a whole recurring follow-up series.
@@ -550,7 +580,10 @@ class EventService:
         Pending instances canceled.
         """
         now = datetime.now(timezone.utc).isoformat()
-        org_clause = " AND organization_id = $2" if organization_id else ""
+        # Tenant scope is the third placeholder ($3) — $1/$2 are the timestamp
+        # and recurrence_id. Reusing $2 here previously passed 3 args for a
+        # 2-placeholder query, so every org-scoped cancel raised InterfaceError.
+        org_clause = " AND organization_id = $3" if organization_id else ""
         params = [now, recurrence_id, organization_id] if organization_id else [now, recurrence_id]
 
         async def run(conn) -> str:
