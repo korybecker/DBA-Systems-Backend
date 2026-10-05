@@ -94,6 +94,8 @@ def validate_required_config() -> None:
         print("[WARNING] RESEND_API_KEY not set — draft-offer emails are log-only (mock mode).")
     if not (os.getenv("R2_ACCESS_KEY_ID") and os.getenv("R2_SECRET_ACCESS_KEY") and os.getenv("R2_BUCKET")):
         print("[WARNING] R2 credentials not set — signed contracts are archived to the in-memory mock store only; GET /api/documents/{id}/pdf will not serve real files.")
+    if not os.getenv("R2_BUCKET_AD"):
+        print("[WARNING] R2_BUCKET_AD not set — Meta ad-creative assets resolve to the in-memory mock store; GET /api/leads/{id}/ad-creative will 404.")
 
     # Meta/Facebook Lead Ads (A-series). Signature verification is skipped when
     # FACEBOOK_APP_SECRET is unset; the handshake fails closed (500) when

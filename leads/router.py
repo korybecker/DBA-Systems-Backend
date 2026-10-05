@@ -13,6 +13,7 @@ Based on SYSTEM_DESIGN.md contracts:
 - POST /api/leads/import (Protected, bulk CSV import)
 - GET /api/leads (Protected)
 - GET /api/leads/{id} (Protected)
+- GET /api/leads/{id}/ad-creative (Protected, Meta ad-creative stream)
 - PATCH /api/leads/{id}/stage (Protected)
 - PATCH /api/leads/{id} (Protected)
 - PATCH /api/leads/{id}/submit (Protected)
@@ -38,6 +39,9 @@ from core.deps import get_db, get_current_user, get_scoped_operator_ids, require
 from core.errors import problem as create_problem_detail
 from core.models import BulkActionRequest, DEFAULT_ORG_ID, resolve_inbound_organization_id
 from core.ratelimit import rate_limit
+from core.storage import KeyNotFoundError, get_ad_storage
+from facebook_leads.ad_creatives import resolve_ad_creative
+from facebook_leads.schemas import FACEBOOK_SOURCE
 from leads.schemas import (
     WebhookIngestRequest,
     WebhookIngestResponse,
@@ -531,6 +535,71 @@ async def get_lead(
         )
 
     return LeadResponse(**lead)
+
+
+@router.get(
+    "/leads/{lead_id}/ad-creative",
+    summary="Stream the Meta ad creative a lead clicked",
+)
+async def get_lead_ad_creative(
+    request: Request,
+    lead_id: str,
+    current_user: dict = Depends(require_prospect_access),
+):
+    """
+    GET /api/leads/{id}/ad-creative
+
+    Streams the ad-creative asset (image or video) that a Meta lead clicked,
+    resolved from the lead's stored ad-set/ad-name attribution onto a root
+    object in the R2_BUCKET_AD bucket. Authenticated and proxied on demand —
+    the bucket is never exposed directly and no presigned URL is issued
+    (mirrors the archived-contract PDF streaming contract).
+
+    Returns RFC 7807 404 for a non-Facebook lead, an unattributable lead, or a
+    missing asset, so the UI renders no media rather than a broken element.
+    """
+    service = LeadService(get_db(request))
+    lead = await service.get_lead_by_id(
+        lead_id, organization_id=current_user.get("organization_id")
+    )
+
+    def _no_creative(detail: str):
+        return HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=detail,
+                instance=f"/api/leads/{lead_id}/ad-creative",
+            ),
+        )
+
+    if lead is None or lead.get("lead_source") != FACEBOOK_SOURCE:
+        raise _no_creative(f"Lead '{lead_id}' has no Meta ad attribution.")
+
+    creative = resolve_ad_creative(
+        adset_id=lead.get("facebook_adset_id"),
+        adset_name=lead.get("facebook_adset_name"),
+        ad_name=lead.get("facebook_ad_name"),
+    )
+    if creative is None:
+        raise _no_creative(f"Lead '{lead_id}' has no Meta ad attribution.")
+
+    try:
+        body = await get_ad_storage().get_object(creative.r2_key)
+    except KeyNotFoundError:
+        raise _no_creative(f"Ad creative for lead '{lead_id}' is not available.")
+
+    return Response(
+        content=body,
+        media_type=creative.content_type,
+        headers={
+            "Content-Disposition": f'inline; filename="{creative.r2_key}"',
+            # Ad copy is static per ad set; let the browser cache it briefly.
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
 
 
 @router.patch(
