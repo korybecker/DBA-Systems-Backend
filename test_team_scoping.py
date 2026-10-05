@@ -434,16 +434,19 @@ def _http_scenario():
 
     # Missed inbound callbacks on lead-1 (no operator — inbound webhooks do
     # not attribute calls). The latest one must surface as
-    # last_inbound_call_at in the list payload.
+    # last_inbound_call_at in the list payload. Capture the "latest" timestamp
+    # once: recomputing _ts(1) at assertion time can cross a second boundary
+    # and disagree with the stored value by one second.
+    latest_inbound = _ts(1)
     db.add_call_log("cb-1", "lead-1", None, duration=0, direction="inbound", created_at=_ts(3))
-    db.add_call_log("cb-2", "lead-1", None, duration=0, direction="inbound", created_at=_ts(1))
+    db.add_call_log("cb-2", "lead-1", None, duration=0, direction="inbound", created_at=latest_inbound)
 
     # Employee may query their own assignment only.
     r = client.get("/api/leads?operator_id=emp-1", headers=emp1_h)
     assert r.status_code == 200, r.text
     assert {l["id"] for l in r.json()["items"]} == {"lead-1"}
     by_id = {l["id"]: l for l in r.json()["items"]}
-    assert by_id["lead-1"]["last_inbound_call_at"] == _ts(1)  # latest inbound wins
+    assert by_id["lead-1"]["last_inbound_call_at"] == latest_inbound  # latest inbound wins
     # Lead without inbound calls carries null (no callback recorded yet).
     r = client.get("/api/leads?operator_id=emp-2", headers=admin_h)
     assert r.status_code == 200, r.text

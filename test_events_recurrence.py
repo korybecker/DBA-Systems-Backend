@@ -49,7 +49,7 @@ class FakeEventsDB:
     async def execute(self, query, *params):
         self.queries.append((query, params))
         if query.strip().startswith("INSERT INTO events"):
-            if len(params) == 16:
+            if len(params) == 17:
                 self.rows.append({
                     "id": params[0], "lead_id": params[1], "agent_id": params[2],
                     "event_time": params[3], "outcome_notes": params[4],
@@ -59,6 +59,7 @@ class FakeEventsDB:
                     "recurrence_start": params[11], "recurrence_weekdays": params[12],
                     "recurrence_times": params[13], "recurrence_until": params[14],
                     "recurrence_canceled_at": params[15],
+                    "recurrence_occurrence_date": params[16],
                 })
             return "INSERT 0 1"
         if "SET recurrence_canceled_at = NULL" in query:
@@ -108,9 +109,15 @@ class FakeEventsDB:
                 })
                 g["max_event_time"] = max(g["max_event_time"], r["event_time"])
             return [g for g in groups.values() if g["max_event_time"] < cutoff]
-        if query.strip().startswith("SELECT event_time FROM events WHERE recurrence_id"):
+        if query.strip().startswith("SELECT event_time, recurrence_occurrence_date FROM events WHERE recurrence_id"):
             rid = params[0]
-            return [{"event_time": r["event_time"]} for r in self.rows if r["recurrence_id"] == rid]
+            return [
+                {
+                    "event_time": r["event_time"],
+                    "recurrence_occurrence_date": r.get("recurrence_occurrence_date"),
+                }
+                for r in self.rows if r["recurrence_id"] == rid
+            ]
         raise NotImplementedError(f"Unexpected fetch: {query}")
 
     async def fetchrow(self, query, *params):
@@ -151,7 +158,8 @@ class FakeEventsDB:
 
 
 def make_series_row(rec_id, event_time, status="Pending", start="2026-08-01",
-                    weekdays="[1,3]", times='{"1":"09:00","3":"14:00"}', until=None):
+                    weekdays="[1,3]", times='{"1":"09:00","3":"14:00"}', until=None,
+                    occurrence_date=None):
     return {
         "id": f"evt-{len(rec_id)}{event_time}", "lead_id": "lead-1", "agent_id": None,
         "event_time": event_time, "outcome_notes": "Weekly check-in", "status": status,
@@ -159,6 +167,7 @@ def make_series_row(rec_id, event_time, status="Pending", start="2026-08-01",
         "created_at": "2026-08-01T00:00:00+00:00", "updated_at": "2026-08-01T00:00:00+00:00",
         "recurrence_id": rec_id, "recurrence_start": start, "recurrence_weekdays": weekdays,
         "recurrence_times": times, "recurrence_until": until, "recurrence_canceled_at": None,
+        "recurrence_occurrence_date": occurrence_date if occurrence_date is not None else event_time[:10],
     }
 
 
@@ -331,6 +340,9 @@ def test_create_recurring_series_materializes_instances():
             assert row["status"] == "Pending"
             assert row["organization_id"] == "org-1"
             assert row["outcome_notes"] == "Weekly check-in"
+            # The canonical pattern date is recorded on every instance so a
+            # later per-instance reschedule can still block its original slot.
+            assert row["recurrence_occurrence_date"] == row["event_time"][:10]
 
         times = [r["event_time"] for r in db.rows]
         assert "2026-08-19T14:00:00" in times  # Wednesday at Wednesday's time
@@ -428,6 +440,33 @@ def test_expand_recurrences_dedupes_existing_instances():
     asyncio.run(run())
 
 
+def test_expand_recurrences_does_not_regenerate_rescheduled_occurrence():
+    async def run():
+        # One occurrence was rescheduled from Wed 14:00 to Wed 15:00. Its
+        # event_time moved, but recurrence_occurrence_date still marks the
+        # original pattern date (2026-08-05). Expansion must NOT recreate the
+        # vacated 14:00 slot — that was the duplicate-on-reschedule bug.
+        db = FakeEventsDB(rows=[
+            make_series_row("rec-1", "2026-08-03T09:00:00", start="2026-08-01"),
+            make_series_row(
+                "rec-1", "2026-08-05T15:00:00", start="2026-08-01",
+                occurrence_date="2026-08-05",
+            ),
+        ])
+        service = EventService(db)
+        await service.expand_recurrences(organization_id="org-1")
+
+        times = [r["event_time"] for r in db.rows]
+        # The moved occurrence survives exactly once, at its new time.
+        assert times.count("2026-08-05T15:00:00") == 1
+        # Its original canonical slot is never resurrected.
+        assert "2026-08-05T14:00:00" not in times
+        # The series still rolls forward with future canonical instances.
+        assert "2026-08-10T09:00:00" in times
+
+    asyncio.run(run())
+
+
 def test_expand_recurrences_skips_canceled_and_ended_series():
     async def run():
         # Series A: canceled — must never expand again.
@@ -459,6 +498,15 @@ def test_cancel_recurring_series_flips_pending_and_stops_expansion():
         ])
         service = EventService(db)
         canceled = await service.cancel_recurring_series("rec-1", organization_id="org-1")
+
+        # Regression: the org-scope clause must bind $3. The old code reused
+        # $2, passing 3 args for a 2-placeholder statement — real Postgres
+        # raised InterfaceError, so "Cancel All" silently failed for every
+        # org-scoped (i.e. all real) requests.
+        update_queries = [q for q, _ in db.queries if "UPDATE events" in q]
+        assert update_queries
+        for q in update_queries:
+            assert "organization_id = $3" in q, q
 
         assert canceled == 2
         for r in db.rows:
