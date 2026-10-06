@@ -32,6 +32,7 @@ from events.schemas import (
     CreateEventRequest,
     EventResponse,
     RecurringEventCreateResponse,
+    TrashedEventResponse,
     UpdateEventRequest,
 )
 from events.service import EventService
@@ -84,26 +85,26 @@ async def create_event(
 
 
 @router.post(
-    "/events/recurrence/{recurrence_id}/cancel",
-    summary="Cancel a recurring follow-up series",
+    "/events/recurrence/{recurrence_id}/stop",
+    summary="Stop a recurring follow-up series",
     description=(
-        "Cancels every remaining instance of a recurring follow-up series: "
-        "stops future instance generation and flips all still-Pending "
-        "instances to Canceled. Completed history keeps its status."
+        "Stops a recurring follow-up series and removes it from the calendar: "
+        "every remaining instance is soft-deleted (moved to trash), so no "
+        "occurrence shows on any day and no new instances are generated."
     ),
 )
-async def cancel_recurring_series(
+async def stop_recurring_series(
     request: Request,
     recurrence_id: str,
     current_user: dict = Depends(get_current_user),
 ):
-    """POST /api/events/recurrence/{recurrence_id}/cancel"""
+    """POST /api/events/recurrence/{recurrence_id}/stop"""
     service = EventService(get_db(request))
-    count = await service.cancel_recurring_series(
+    count = await service.stop_recurring_series(
         recurrence_id,
         organization_id=current_user.get("organization_id"),
     )
-    return {"recurrence_id": recurrence_id, "canceled_count": count}
+    return {"recurrence_id": recurrence_id, "removed_count": count}
 
 @router.get(
     "/events",
@@ -274,7 +275,7 @@ async def list_trashed_events(
     pages = math.ceil(total / per_page) if total > 0 else 0
 
     return {
-        "items": [EventResponse(**e).model_dump() for e in events],
+        "items": [TrashedEventResponse(**e).model_dump() for e in events],
         "total": total,
         "page": page,
         "per_page": per_page,

@@ -14,8 +14,8 @@ Covers:
   4. expand_recurrences — lazy rolling-window extension: series whose furthest
      instance has fallen behind the cutoff get new instances, deduped against
      existing rows so moved/canceled instances are never re-created.
-  5. cancel_recurring_series — marks every remaining instance canceled-series
-     (stops future expansion) and flips only still-Pending rows to Canceled.
+  5. stop_recurring_series — soft-deletes every remaining instance so the
+     series disappears from the calendar (stops future expansion).
   6. Restoring a single instance of a canceled series revives the series
      (clears the cancel marker so expansion resumes).
 
@@ -38,7 +38,7 @@ from events.service import EventService, compute_recurrence_instances
 # ─────────────────────────────────────────────────────────────────────────────
 # In-memory events-table stand-in supporting exactly the SQL shapes the
 # recurrence flows issue (multi-column INSERT, group-by expansion query,
-# per-series event_time lookup, series template lookup, cancel/revive UPDATEs)
+# per-series event_time lookup, series template lookup, stop/revive UPDATEs)
 # ─────────────────────────────────────────────────────────────────────────────
 
 class FakeEventsDB:
@@ -68,20 +68,14 @@ class FakeEventsDB:
                 if r["recurrence_id"] == rid and r["recurrence_canceled_at"]:
                     r["recurrence_canceled_at"] = None
             return "UPDATE 0"
-        if "SET status = 'Canceled'" in query:
+        if "SET deleted_at = $1, updated_at = $1" in query:
             rid = params[1]
             n = 0
             for r in self.rows:
-                if r["recurrence_id"] == rid and not r.get("deleted_at") and r["status"] == "Pending":
-                    r["status"] = "Canceled"
+                if r["recurrence_id"] == rid and not r.get("deleted_at"):
+                    r["deleted_at"] = params[0]
                     n += 1
             return f"UPDATE {n}"
-        if "SET recurrence_canceled_at = $1" in query:
-            rid = params[1]
-            for r in self.rows:
-                if r["recurrence_id"] == rid and not r.get("deleted_at"):
-                    r["recurrence_canceled_at"] = params[0]
-            return "UPDATE 0"
         if query.strip().startswith("UPDATE events") and "WHERE id = $3" in query:
             eid = params[2]
             for r in self.rows:
@@ -486,10 +480,10 @@ def test_expand_recurrences_skips_canceled_and_ended_series():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 5. Canceling a whole series
+# 5. Stopping a whole series removes it
 # ─────────────────────────────────────────────────────────────────────────────
 
-def test_cancel_recurring_series_flips_pending_and_stops_expansion():
+def test_stop_recurring_series_soft_deletes_every_instance():
     async def run():
         db = FakeEventsDB(rows=[
             make_series_row("rec-1", "2026-08-03T09:00:00", status="Completed"),
@@ -497,26 +491,24 @@ def test_cancel_recurring_series_flips_pending_and_stops_expansion():
             make_series_row("rec-1", "2026-08-10T09:00:00", status="Pending"),
         ])
         service = EventService(db)
-        canceled = await service.cancel_recurring_series("rec-1", organization_id="org-1")
+        removed = await service.stop_recurring_series("rec-1", organization_id="org-1")
 
-        # Regression: the org-scope clause must bind $3. The old code reused
-        # $2, passing 3 args for a 2-placeholder statement — real Postgres
-        # raised InterfaceError, so "Cancel All" silently failed for every
-        # org-scoped (i.e. all real) requests.
+        # Regression: the org-scope clause must bind $3. The old cancel code
+        # reused $2, passing 3 args for a 2-placeholder statement — real
+        # Postgres raised InterfaceError, so "Stop Recurring" silently failed
+        # for every org-scoped (i.e. all real) request.
         update_queries = [q for q, _ in db.queries if "UPDATE events" in q]
         assert update_queries
         for q in update_queries:
             assert "organization_id = $3" in q, q
 
-        assert canceled == 2
+        # Every instance — including Completed history — is soft-deleted so the
+        # series disappears from the calendar in every month.
+        assert removed == 3
         for r in db.rows:
-            assert r["recurrence_canceled_at"] is not None
-        statuses = {r["event_time"]: r["status"] for r in db.rows}
-        assert statuses["2026-08-03T09:00:00"] == "Completed"  # history kept
-        assert statuses["2026-08-05T14:00:00"] == "Canceled"
-        assert statuses["2026-08-10T09:00:00"] == "Canceled"
+            assert r["deleted_at"] is not None
 
-        # Expansion must no longer touch the canceled series.
+        # Expansion must no longer touch the stopped series (its rows are gone).
         added = await service.expand_recurrences(organization_id="org-1")
         assert added == 0
         assert len(db.rows) == 3
