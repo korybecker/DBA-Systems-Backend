@@ -4,8 +4,8 @@ backend/events/service.py
 Event service for database operations.
 Handles CRUD for polymorphic events (lead follow-ups, agent meetings) plus
 recurring follow-up series: weekly instances materialized as real rows,
-lazily extended on read (rolling window), cancelable per-instance or for the
-whole series.
+lazily extended on read (rolling window), cancelable per-instance or stopped
+(trashed) as a whole series.
 
 Maps the API field `notes` to the DB column `outcome_notes`
 to match the SYSTEM_DESIGN.md schema.
@@ -21,8 +21,8 @@ denormalized recurrence_* columns link it to its series. Creating a series
 materializes all pattern dates from the start date through the rolling
 horizon; `expand_recurrences()` (called on reads) extends the window forward
 as time passes. Per-instance status transitions keep working on single rows,
-and canceling the series stamps recurrence_canceled_at on every row (which
-stops expansion) while flipping still-Pending instances to Canceled.
+and stopping the series soft-deletes every remaining instance so it vanishes
+from the calendar everywhere (its rows are excluded from lazy expansion).
 
 Reschedule exceptions (migration 034): a single occurrence may be moved to a
 new time/date; it keeps `recurrence_occurrence_date` = its original pattern
@@ -455,7 +455,7 @@ class EventService:
             )
         return dict(row) if row else None
 
-    # ── Recurring series: lazy expansion + whole-series cancel ──────────────
+    # ── Recurring series: lazy expansion + whole-series stop ────────────────
 
     async def expand_recurrences(self, organization_id: str | None = None) -> int:
         """Extend recurring series whose furthest instance has fallen behind the
@@ -571,41 +571,29 @@ class EventService:
         }
         return [ts for ts in candidate_times if ts[:10] not in existing_dates]
 
-    async def cancel_recurring_series(self, recurrence_id: str, organization_id: str | None = None) -> int:
-        """Cancel a whole recurring follow-up series.
+    async def stop_recurring_series(self, recurrence_id: str, organization_id: str | None = None) -> int:
+        """Stop a recurring follow-up series and remove it from the calendar.
 
-        Stamps recurrence_canceled_at on every remaining instance (which stops
-        lazy expansion for good) and flips still-Pending instances to
-        Canceled. Completed history keeps its status. Returns the number of
-        Pending instances canceled.
+        Soft-deletes every non-deleted instance of the series (deleted_at), so
+        the occurrences disappear from the calendar in every month instead of
+        lingering as Canceled rows. Lazy expansion also stops because its group
+        query only considers non-deleted rows. Returns the number of instances
+        removed.
+
+        Instances are moved to trash (never hard-deleted), so an operator can
+        still recover the series from the Trash page if it was stopped by
+        mistake.
         """
         now = datetime.now(timezone.utc).isoformat()
         # Tenant scope is the third placeholder ($3) — $1/$2 are the timestamp
         # and recurrence_id. Reusing $2 here previously passed 3 args for a
-        # 2-placeholder query, so every org-scoped cancel raised InterfaceError.
+        # 2-placeholder query, so every org-scoped mutation raised InterfaceError.
         org_clause = " AND organization_id = $3" if organization_id else ""
         params = [now, recurrence_id, organization_id] if organization_id else [now, recurrence_id]
-
-        async def run(conn) -> str:
-            await conn.execute(
-                f"""UPDATE events
-                    SET recurrence_canceled_at = $1, updated_at = $1
-                    WHERE recurrence_id = $2 AND deleted_at IS NULL{org_clause}""",
-                *params
-            )
-            status = await conn.execute(
-                f"""UPDATE events
-                    SET status = 'Canceled', updated_at = $1
-                    WHERE recurrence_id = $2 AND deleted_at IS NULL AND status = 'Pending'{org_clause}""",
-                *params
-            )
-            return status
-
-        if hasattr(self.db, "acquire"):
-            async with self.db.acquire() as conn:
-                async with conn.transaction():
-                    status = await run(conn)
-        else:
-            status = await run(self.db)
-
+        status = await self.db.execute(
+            f"""UPDATE events
+                SET deleted_at = $1, updated_at = $1
+                WHERE recurrence_id = $2 AND deleted_at IS NULL{org_clause}""",
+            *params
+        )
         return int(status.split()[-1])
