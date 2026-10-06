@@ -304,22 +304,31 @@ class EventService:
         return int(status.split()[-1]) > 0
 
     async def bulk_permanent_delete(self, event_ids: list[str], organization_id: str | None = None) -> int:
-        """Bulk permanent deletion utilizing asyncpg array matching."""
+        """Bulk permanent deletion utilizing asyncpg array matching.
+
+        A trash id may be a recurrence_id (a collapsed series entry), so match
+        on the event id OR the recurrence_id — deleting a series entry wipes
+        every instance of that series.
+        """
         org_clause = " AND organization_id = $2" if organization_id else ""
         params = [event_ids, organization_id] if organization_id else [event_ids]
         status = await self.db.execute(
-            f"DELETE FROM events WHERE id = ANY($1) AND deleted_at IS NOT NULL{org_clause}",
+            f"DELETE FROM events WHERE (id = ANY($1) OR recurrence_id = ANY($1)) AND deleted_at IS NOT NULL{org_clause}",
             *params
         )
         return int(status.split()[-1])
 
     async def bulk_restore(self, event_ids: list[str], organization_id: str | None = None) -> int:
-        """Bulk restore utilizing asyncpg array matching."""
+        """Bulk restore utilizing asyncpg array matching.
+
+        Matching on recurrence_id as well as id means restoring a collapsed
+        series entry revives every trashed instance of that series.
+        """
         now = datetime.now(timezone.utc).isoformat()
         org_clause = " AND organization_id = $3" if organization_id else ""
         params = [now, event_ids, organization_id] if organization_id else [now, event_ids]
         status = await self.db.execute(
-            f"UPDATE events SET deleted_at = NULL, updated_at = $1 WHERE id = ANY($2){org_clause}",
+            f"UPDATE events SET deleted_at = NULL, updated_at = $1 WHERE (id = ANY($2) OR recurrence_id = ANY($2)){org_clause}",
             *params
         )
         return int(status.split()[-1])
@@ -335,29 +344,55 @@ class EventService:
         return int(status.split()[-1])
 
     async def get_trashed_events(self, page: int = 1, per_page: int = 50, organization_id: str | None = None) -> tuple[list[dict], int]:
+        """List trash entries, collapsing each recurring series into one row.
+
+        Every instance of a series shares a recurrence_id, so grouping by
+        COALESCE(recurrence_id, id) shows a stopped series once instead of once
+        per occurrence. The returned `id` is the group key (the recurrence_id
+        for a series, the event id for a plain event) and `instance_count` is
+        how many trashed occurrences it represents; bulk restore / permanent
+        delete match on that key so acting on the entry affects the whole
+        series.
+        """
         offset = (page - 1) * per_page
-        if organization_id:
-            total = await self.db.fetchval(
-                "SELECT COUNT(*) FROM events WHERE deleted_at IS NOT NULL AND organization_id = $1",
-                organization_id
-            )
-            rows = await self.db.fetch(
-                f"""
-                SELECT {_EVENT_COLS}
-                FROM events WHERE deleted_at IS NOT NULL AND organization_id = $3
-                ORDER BY deleted_at DESC LIMIT $1 OFFSET $2
-                """,
-                per_page, offset, organization_id
-            )
-        else:
-            total = await self.db.fetchval("SELECT COUNT(*) FROM events WHERE deleted_at IS NOT NULL")
-            rows = await self.db.fetch(
-                f"""
-                SELECT {_EVENT_COLS}
-                FROM events WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT $1 OFFSET $2
-                """,
-                per_page, offset
-            )
+        group_key = "COALESCE(recurrence_id, id)"
+        org_clause = " AND organization_id = $1" if organization_id else ""
+
+        total = await self.db.fetchval(
+            f"""
+            SELECT COUNT(*) FROM (
+                SELECT 1 FROM events
+                WHERE deleted_at IS NOT NULL{org_clause}
+                GROUP BY {group_key}
+            ) grouped
+            """,
+            *([organization_id] if organization_id else [])
+        )
+
+        limit_idx = 2 if organization_id else 1
+        offset_idx = 3 if organization_id else 2
+        params = [organization_id, per_page, offset] if organization_id else [per_page, offset]
+
+        rows = await self.db.fetch(
+            f"""
+            SELECT * FROM (
+                SELECT DISTINCT ON ({group_key})
+                    {group_key} AS id,
+                    lead_id, agent_id, event_time, outcome_notes AS notes, status,
+                    created_at, updated_at,
+                    recurrence_id, recurrence_start, recurrence_weekdays,
+                    recurrence_times, recurrence_until, recurrence_canceled_at,
+                    MAX(deleted_at) OVER (PARTITION BY {group_key}) AS deleted_at,
+                    COUNT(*) OVER (PARTITION BY {group_key}) AS instance_count
+                FROM events
+                WHERE deleted_at IS NOT NULL{org_clause}
+                ORDER BY {group_key}, event_time ASC
+            ) grouped
+            ORDER BY deleted_at DESC
+            LIMIT ${limit_idx} OFFSET ${offset_idx}
+            """,
+            *params
+        )
         return [dict(row) for row in rows], total or 0
 
     async def _fetch_event(self, event_id: str) -> dict | None:

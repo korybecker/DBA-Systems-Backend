@@ -225,3 +225,16 @@ class RecurringEventCreateResponse(BaseModel):
     recurrence_id: str
     event_count: int
     next_occurrence: str
+
+
+class TrashedEventResponse(EventResponse):
+    """One Trash entry.
+
+    Plain events map 1:1 to an event row. A recurring series is collapsed to a
+    single entry keyed by its recurrence_id (see EventService.get_trashed_events),
+    so `id` is that group key and `instance_count` reports how many trashed
+    occurrences the entry stands for. Restoring/permanently deleting the entry
+    acts on the whole group.
+    """
+    instance_count: int = 1
+
