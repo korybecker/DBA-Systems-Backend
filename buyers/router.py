@@ -11,6 +11,7 @@ Endpoints:
 - POST   /api/buyers/signup        PUBLIC (main-website form), rate-limited
 - GET    /api/buyers              ADMIN
 - POST   /api/buyers              ADMIN
+- POST   /api/buyers/from-lead/{lead_id}  PROSPECT (power-dialer upgrade)
 - PATCH  /api/buyers/{buyer_id}   ADMIN
 - DELETE /api/buyers/{buyer_id}   ADMIN (soft-delete)
 - POST   /api/buyers/blasts/{lead_id}   ADMIN -> 202 Accepted (task queue)
@@ -35,8 +36,8 @@ from buyers.schemas import (
     BuyerSignupRequest,
     BuyerUpdateRequest,
 )
-from buyers.service import BuyerEmailTakenError, BuyerService
-from core.deps import get_db, require_admin
+from buyers.service import BuyerEmailTakenError, BuyerLeadIncompleteError, BuyerService
+from core.deps import get_db, require_admin, require_prospect_access
 from core.errors import problem as create_problem_detail
 from core.ratelimit import rate_limit
 
@@ -162,6 +163,64 @@ async def create_buyer(
             ),
         )
 
+    return BuyerResponse(**buyer)
+
+
+@router.post(
+    "/from-lead/{lead_id}",
+    response_model=BuyerResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Upgrade a prospect lead to a buyer (power dialer)",
+    description=(
+        "Creates a buyer from a prospect lead's contact info (name/phone/email) "
+        "and derives the market from the lead address, then soft-deletes the "
+        "prospect lead. Scoped by prospect access so dialer operators can "
+        "qualify a serious buyer (not just admins)."
+    ),
+)
+async def create_buyer_from_lead(
+    request: Request,
+    lead_id: str,
+    current_user: dict = Depends(require_prospect_access),
+):
+    """
+    POST /api/buyers/from-lead/{lead_id}
+
+    Prospect-scope endpoint backing the power dialer's "Qualify to Buyer"
+    action. 404 when the lead is missing; 422 when the lead lacks a
+    name/phone/email a buyer record requires.
+    """
+    service = BuyerService(get_db(request))
+    try:
+        buyer = await service.create_buyer_from_lead(
+            lead_id, organization_id=current_user.get("organization_id")
+        )
+    except BuyerLeadIncompleteError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Input Validation Failed",
+                detail=(
+                    "This prospect is missing the "
+                    + ", ".join(exc.missing)
+                    + " required to add them as a buyer."
+                ),
+                instance=request.url.path,
+            ),
+        )
+    if buyer is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Lead with id '{lead_id}' does not exist.",
+                instance=request.url.path,
+            ),
+        )
     return BuyerResponse(**buyer)
 
 

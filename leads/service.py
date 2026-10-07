@@ -543,7 +543,13 @@ class LeadService:
             )
         return [dict(row) for row in rows], total or 0
 
-    async def bulk_import(self, list_name: str, leads: list[BulkLeadItem], organization_id: Optional[str] = None) -> Optional[dict]:
+    async def bulk_import(
+        self,
+        list_name: str,
+        leads: list[BulkLeadItem],
+        organization_id: Optional[str] = None,
+        is_buyer_list: bool = False,
+    ) -> Optional[dict]:
         from collections import defaultdict
 
         # Map validated request items onto lead column dicts.
@@ -555,6 +561,7 @@ class LeadService:
                 "listed_price": item.listed_price,
                 "owner_name": item.owner_name,
                 "owner_phone": item.owner_phone,
+                "owner_email": item.owner_email,
                 "lead_source": item.lead_source,
                 "agent_id": item.agent_id,
                 "beds": item.beds,
@@ -577,9 +584,9 @@ class LeadService:
                 async with conn.transaction():
                     
                     await conn.execute("""
-                        INSERT INTO campaign_lists (id, name, created_at, organization_id)
-                        VALUES ($1, $2, $3, $4)
-                    """, list_id, list_name, now, organization_id)
+                        INSERT INTO campaign_lists (id, name, created_at, organization_id, is_buyer_list)
+                        VALUES ($1, $2, $3, $4, $5)
+                    """, list_id, list_name, now, organization_id, 1 if is_buyer_list else 0)
 
                     address_groups: dict[str, list[dict]] = defaultdict(list)
                     for lead_data in leads_data:
@@ -606,7 +613,7 @@ class LeadService:
                         scalar_keys = (
                             "source_url", "listed_price", "lead_source",
                             "beds", "baths", "sqft", "year_built", "dom",
-                            "raw_description", "agent_id",
+                            "raw_description", "agent_id", "owner_email",
                         )
                         for key in scalar_keys:
                             for row in rows:
@@ -616,19 +623,26 @@ class LeadService:
                                     break
 
                         lead_id = str(uuid.uuid4())
-                        lead_ids.append(lead_id)
 
-                        # Note the ON CONFLICT clause added here to prevent duplicate crashes
-                        await conn.execute("""
+                        # Idempotent dedup by non-deleted address. The previous
+                        # `ON CONFLICT (address)` assumed a unique constraint
+                        # that was never created, so it raised
+                        # InvalidColumnReferenceError and failed every import.
+                        # A guarded INSERT ... SELECT reproduces the intended
+                        # DO NOTHING behavior without requiring the constraint.
+                        status = await conn.execute("""
                             INSERT INTO leads (
                                 id, source_url, address, listed_price,
                                 owner_name, owner_phone, potential_contacts, lead_source,
                                 beds, baths, sqft, year_built, dom,
                                 raw_description, kanban_stage,
                                 list_id, agent_id, created_at, updated_at,
-                                organization_id
-                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
-                            ON CONFLICT (address) DO NOTHING
+                                organization_id, owner_email
+                            )
+                            SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
+                            WHERE NOT EXISTS (
+                                SELECT 1 FROM leads WHERE address = $3 AND deleted_at IS NULL
+                            )
                         """,
                             lead_id,
                             merged.get("source_url"),
@@ -649,8 +663,11 @@ class LeadService:
                             merged.get("agent_id"),
                             now,
                             now,
-                            organization_id
+                            organization_id,
+                            merged.get("owner_email"),
                         )
+                        if int(status.split()[-1]) > 0:
+                            lead_ids.append(lead_id)
 
             return {
                 "list_id": list_id,

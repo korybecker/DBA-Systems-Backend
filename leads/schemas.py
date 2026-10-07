@@ -149,6 +149,7 @@ class LeadResponse(BaseModel):
     arv_override: Optional[float] = None  # dollars
     owner_name: Optional[str] = None
     owner_phone: Optional[str] = None
+    owner_email: Optional[str] = None
     potential_contacts: Optional[str] = None  # JSON array of {name, phones[]}
     lead_source: Optional[str] = None
     agent_id: Optional[str] = None
@@ -370,6 +371,7 @@ class BulkLeadItem(BaseModel):
     address: str = Field(..., min_length=1, description="Property address")
     owner_name: Optional[str] = Field(None, description="Seller/owner name")
     owner_phone: Optional[str] = Field(None, description="Seller/owner phone")
+    owner_email: Optional[str] = Field(None, description="Seller/owner email (Propwire buyer Email column)")
     source_url: Optional[str] = Field(None, description="Source URL")
     listed_price: Optional[float] = Field(None, gt=0, description="Listed price in dollars")
     beds: Optional[int] = Field(None, ge=0, description="Number of bedrooms")
@@ -395,8 +397,16 @@ class BulkLeadItem(BaseModel):
 class BulkImportRequest(BaseModel):
     """
     Request model for POST /api/leads/import.
+
+    `is_buyer_list` flags the created campaign list as a buyer list
+    (migration 037): its members are prospective buyers, so the power dialer
+    offers "Qualify to Buyer" instead of "Qualify to Lead".
     """
     list_name: str = Field(..., min_length=1, description="Name for the campaign list")
+    is_buyer_list: bool = Field(
+        False,
+        description="Flag the created list as a buyer list (dialer offers Qualify to Buyer)",
+    )
     leads: list[BulkLeadItem] = Field(..., min_length=1, description="Array of lead records to import")
 
     @model_validator(mode='before')
@@ -411,7 +421,7 @@ class BulkImportRequest(BaseModel):
         # All valid fields defined in BulkLeadItem
         VALID_KEYS = {
             "source_url", "address", "listed_price", "arv_override",
-            "owner_name", "owner_phone", "lead_source", "agent_id", "list_id",
+            "owner_name", "owner_phone", "owner_email", "lead_source", "agent_id", "list_id",
             "beds", "baths", "sqft", "year_built", "dom", "price_cuts", "raw_description"
         }
 
@@ -425,12 +435,39 @@ class BulkImportRequest(BaseModel):
             "Property URL": "source_url",
         }
 
+        def compose_address(addr: Any, city: Any, state: Any, zip_code: Any) -> str:
+            """Compose "Street, City, ST ZIP" (blank street -> '')."""
+            addr = str(addr or "").strip()
+            city = str(city or "").strip()
+            state = str(state or "").strip()
+            zip_code = str(zip_code or "").strip()
+            if not addr:
+                return ""
+            city_state = f"{city}, {state}".strip(", ") if (city or state) else ""
+            if city_state and zip_code:
+                return f"{addr}, {city_state} {zip_code}"
+            if city_state:
+                return f"{addr}, {city_state}"
+            if zip_code:
+                return f"{addr}, {zip_code}"
+            return addr
+
         for raw_row in raw_leads:
             row = dict(raw_row)
 
-            # ── Propwire format detection & normalization ──
+            # ── Propwire seller format detection & normalization ──
             is_propwire = any(
                 key in row for key in ("Owner 1 First Name", "Living Square Feet", "Property URL")
+            )
+
+            # ── Propwire cash-buyers format detection ──
+            # The cash-buyers export names buyers ("Buyer First/Last Name",
+            # "Mailing Address") instead of owners; kept separate so the seller
+            # branches below never run for it.
+            is_propwire_buyer = (not is_propwire) and (
+                "Buyer First Name" in row
+                or "Buyer Last Name" in row
+                or ("Mailing Address" in row and any(k.startswith("Phone ") for k in row))
             )
 
             if is_propwire:
@@ -456,20 +493,10 @@ class BulkImportRequest(BaseModel):
 
                 # Compose full address: "Address, City, State Zip"
                 if not row.get("address"):
-                    addr = str(row.get("Address", "") or "").strip()
-                    city = str(row.get("City", "") or "").strip()
-                    state = str(row.get("State", "") or "").strip()
-                    zip_code = str(row.get("Zip", "") or "").strip()
-                    if addr:
-                        city_state = f"{city}, {state}".strip(", ") if (city or state) else ""
-                        if city_state and zip_code:
-                            row["address"] = f"{addr}, {city_state} {zip_code}"
-                        elif city_state:
-                            row["address"] = f"{addr}, {city_state}"
-                        elif zip_code:
-                            row["address"] = f"{addr}, {zip_code}"
-                        else:
-                            row["address"] = addr
+                    row["address"] = compose_address(
+                        row.get("Address"), row.get("City"),
+                        row.get("State"), row.get("Zip"),
+                    )
 
                 # Collect owners (up to 4) and non-DNC phones (up to 3).
                 # Propwire flags blocked numbers with "dnc" (Do Not Call) or
@@ -482,6 +509,68 @@ class BulkImportRequest(BaseModel):
                     if name:
                         pw_owners.append(name)
 
+                pw_phones = []
+                for i in range(1, 4):
+                    dnc = str(row.get(f"Do Not {i} Call", "") or "").strip().lower()
+                    if dnc in ("dnc", "tcpa"):
+                        continue
+                    phone = str(row.get(f"Phone {i}", "") or "").strip()
+                    if phone:
+                        pw_phones.append(phone)
+
+            elif is_propwire_buyer:
+                # Profile URL → source_url (the buyer's Propwire profile).
+                if not row.get("source_url"):
+                    purl = str(row.get("Profile URL", "") or "").strip()
+                    if purl:
+                        row["source_url"] = purl
+
+                # The buyer's Mailing Address doubles as the lead address
+                # (leads.address is NOT NULL and buyers are dialed off it).
+                if not row.get("address"):
+                    row["address"] = compose_address(
+                        row.get("Mailing Address"), row.get("City"),
+                        row.get("State"), row.get("Zip"),
+                    )
+
+                # Buyer identity is the dialed owner; fall back to the
+                # secondary "Name 1" contact when the buyer cells are blank
+                # (e.g. LLC rows that only carry a contact name).
+                first = str(row.get("Buyer First Name", "") or "").strip()
+                last = str(row.get("Buyer Last Name", "") or "").strip()
+                buyer_name = f"{first} {last}".strip() or str(row.get("Name 1", "") or "").strip()
+
+                if not row.get("owner_email"):
+                    email = str(row.get("Email", "") or "").strip()
+                    if email:
+                        row["owner_email"] = email.lower()
+
+                if not row.get("lead_source"):
+                    row["lead_source"] = "Propwire Buyer"
+
+                # Preserve buy-box attributes that have no canonical column in
+                # the human-readable listing-description field.
+                summary_parts = []
+                buyer_type = str(row.get("Buyer Type", "") or "").strip()
+                if buyer_type:
+                    summary_parts.append(f"Buyer Type: {buyer_type}")
+                transactions = str(row.get("Total Transactions #", "") or "").strip()
+                if transactions:
+                    summary_parts.append(f"{transactions} transactions")
+                avg_sale = str(row.get("Avg Sale $", "") or "").strip()
+                if avg_sale:
+                    summary_parts.append(f"Avg Sale ${avg_sale}")
+                owned = str(row.get("Properties Owned", "") or "").strip()
+                if owned:
+                    summary_parts.append(f"{owned} properties owned")
+                county = str(row.get("County", "") or "").strip()
+                if county:
+                    summary_parts.append(f"County: {county}")
+                if summary_parts and not row.get("raw_description"):
+                    row["raw_description"] = " · ".join(summary_parts)
+
+                # Same DNC rule as the seller export: "dnc"/"tcpa" means skip.
+                pw_owners = [buyer_name] if buyer_name else []
                 pw_phones = []
                 for i in range(1, 4):
                     dnc = str(row.get(f"Do Not {i} Call", "") or "").strip().lower()
@@ -522,7 +611,7 @@ class BulkImportRequest(BaseModel):
             clean_row['address'] = address or ''
 
             # ── Expand owners × phones into separate rows ──
-            if is_propwire:
+            if is_propwire or is_propwire_buyer:
                 owners = pw_owners
                 phones = pw_phones
             else:
@@ -547,7 +636,7 @@ class BulkImportRequest(BaseModel):
                     cloned_row['owner_phone'] = phone
                     expanded_leads.append(cloned_row)
             else:
-                if not is_propwire:
+                if not (is_propwire or is_propwire_buyer):
                     clean_row['owner_name'] = owner_name
                 expanded_leads.append(clean_row)
 

@@ -274,6 +274,7 @@ async def bulk_import_leads(
     result = await service.bulk_import(
         data.list_name, data.leads,
         organization_id=current_user.get("organization_id"),
+        is_buyer_list=data.is_buyer_list,
     )
 
     if result is None:

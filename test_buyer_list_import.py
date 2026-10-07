@@ -1,0 +1,458 @@
+"""
+backend/test_buyer_list_import.py
+
+Tests for the buyer-list batch import + power-dialer "Qualify to Buyer" flow:
+
+  1. BulkImportRequest adapter maps the Propwire cash-buyers CSV format
+     (Buyer First/Last Name, Mailing Address, Phone 1-3, Email, Profile URL)
+     onto canonical lead fields, and drops DNC/TCPA phones.
+  2. LeadService.bulk_import works without a unique leads.address constraint
+     (the old `ON CONFLICT (address)` raised InvalidColumnReferenceError and
+     failed every upload), flags the created list as a buyer list, persists
+     owner_email, and dedups by non-deleted address.
+  3. BuyerService.create_buyer_from_lead upgrades a prospect into a buyer
+     (market derived from the address), is idempotent on an existing buyer
+     email, soft-deletes the prospect lead, and raises
+     BuyerLeadIncompleteError when the lead lacks contact fields.
+  4. Router handler returns 201 / 404 / 422 RFC 7807 shapes.
+
+Sync wrappers over asyncio.run so the suite runs under plain pytest.
+
+Run: pytest backend/test_buyer_list_import.py
+"""
+import asyncio
+import json
+import os
+import sys
+from types import SimpleNamespace
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+os.environ.setdefault("TWILIO_ACCOUNT_SID", "ACdummy")
+os.environ.setdefault("TWILIO_AUTH_TOKEN", "dummy")
+os.environ.setdefault("TWILIO_API_KEY", "dummy")
+os.environ.setdefault("TWILIO_API_SECRET", "dummy")
+os.environ.setdefault("TWILIO_TWIML_APP_SID", "dummy")
+
+import pytest
+from fastapi import HTTPException
+
+from buyers.router import create_buyer_from_lead as router_create_buyer_from_lead
+from buyers.service import BuyerLeadIncompleteError, BuyerService
+from leads.schemas import BulkImportRequest, BulkLeadItem
+from leads.service import LeadService
+from prospects.schemas import CampaignListResponse
+
+
+def _now() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# In-memory asyncpg stand-in
+# ─────────────────────────────────────────────────────────────────────────────
+
+class FakeDB:
+    def __init__(self):
+        self.campaign_lists = {}
+        self.leads = {}
+        self.buyers = {}
+        self.buyer_markets = {}
+
+    def add_lead(self, lead_id, *, org_id="org-1", address="123 Main St, Nashville, TN 37201",
+                 owner_name="Jane Buyer", owner_phone="555-0100", owner_email="jane@example.com",
+                 potential_contacts=None, deleted_at=None):
+        self.leads[lead_id] = {
+            "id": lead_id, "organization_id": org_id, "address": address,
+            "owner_name": owner_name, "owner_phone": owner_phone,
+            "owner_email": owner_email, "potential_contacts": potential_contacts,
+            "kanban_stage": "Prospect", "list_id": None, "deleted_at": deleted_at,
+            "created_at": _now(), "updated_at": _now(),
+        }
+
+    def add_buyer(self, buyer_id, *, email, org_id="org-1", full_name="Existing Buyer",
+                  phone="555-0199", source="manual", deleted_at=None):
+        self.buyers[buyer_id] = {
+            "id": buyer_id, "organization_id": org_id, "full_name": full_name,
+            "phone": phone, "email": email, "source": source,
+            "created_at": _now(), "updated_at": _now(), "deleted_at": deleted_at,
+        }
+
+    def _normalize(self, query: str) -> str:
+        return " ".join(query.split())
+
+    async def fetchrow(self, query, *params):
+        q = self._normalize(query)
+        if "SELECT * FROM leads WHERE id = $1" in q and "deleted_at IS NULL" in q:
+            row = self.leads.get(params[0])
+            if not row or row.get("deleted_at") is not None:
+                return None
+            if len(params) > 1 and row.get("organization_id") != params[1]:
+                return None
+            return dict(row)
+        if "SELECT * FROM buyers WHERE id = $1" in q and "deleted_at IS NULL" in q:
+            row = self.buyers.get(params[0])
+            if not row or row.get("deleted_at") is not None:
+                return None
+            if len(params) > 1 and row.get("organization_id") not in (None, params[1]):
+                return None
+            return dict(row)
+        if "SELECT * FROM buyers WHERE LOWER(email) = LOWER($1)" in q:
+            for row in self.buyers.values():
+                if (row["email"] or "").lower() == (params[0] or "").lower():
+                    return dict(row)
+            return None
+        raise AssertionError(f"Unexpected fetchrow: {q}")
+
+    async def fetch(self, query, *params):
+        q = self._normalize(query)
+        if "FROM buyer_markets WHERE buyer_id = ANY" in q:
+            wanted = set(params[0])
+            return [
+                {"id": m["id"], "buyer_id": m["buyer_id"], "city": m["city"], "state": m["state"]}
+                for m in self.buyer_markets.values()
+                if m["buyer_id"] in wanted
+            ]
+        raise AssertionError(f"Unexpected fetch: {q}")
+
+    async def execute(self, query, *params):
+        q = self._normalize(query)
+        if q.startswith("INSERT INTO campaign_lists"):
+            self.campaign_lists[params[0]] = {
+                "id": params[0], "name": params[1], "created_at": params[2],
+                "organization_id": params[3], "is_buyer_list": params[4],
+            }
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO leads"):
+            # params: id, source_url, address, listed_price, owner_name,
+            # owner_phone, potential_contacts, lead_source, beds, baths, sqft,
+            # year_built, dom, raw_description, kanban_stage, list_id, agent_id,
+            # created_at, updated_at, organization_id, owner_email
+            address = params[2]
+            duplicate = any(
+                r["address"] == address and r.get("deleted_at") is None
+                for r in self.leads.values()
+            )
+            if duplicate:
+                return "INSERT 0 0"
+            self.leads[params[0]] = {
+                "id": params[0], "source_url": params[1], "address": address,
+                "listed_price": params[3], "owner_name": params[4],
+                "owner_phone": params[5], "potential_contacts": params[6],
+                "lead_source": params[7], "beds": params[8], "baths": params[9],
+                "sqft": params[10], "year_built": params[11], "dom": params[12],
+                "raw_description": params[13], "kanban_stage": params[14],
+                "list_id": params[15], "agent_id": params[16],
+                "created_at": params[17], "updated_at": params[18],
+                "organization_id": params[19], "owner_email": params[20],
+                "deleted_at": None,
+            }
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO buyers"):
+            self.buyers[params[0]] = {
+                "id": params[0], "organization_id": params[1],
+                "full_name": params[2], "phone": params[3], "email": params[4],
+                "source": params[5], "created_at": params[6], "updated_at": params[6],
+                "deleted_at": None,
+            }
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO buyer_markets"):
+            self.buyer_markets[params[0]] = {
+                "id": params[0], "buyer_id": params[1], "city": params[2],
+                "state": params[3], "created_at": params[4],
+            }
+            return "INSERT 0 1"
+        if q.startswith("UPDATE leads SET deleted_at"):
+            row = self.leads.get(params[2])
+            if not row or row.get("deleted_at") is not None:
+                return "UPDATE 0"
+            if len(params) > 3 and row.get("organization_id") != params[3]:
+                return "UPDATE 0"
+            row["deleted_at"] = params[0]
+            row["updated_at"] = params[1]
+            return "UPDATE 1"
+        raise AssertionError(f"Unexpected execute: {q}")
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    def acquire(self):
+        return self
+
+    def transaction(self):
+        return self
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1. Propwire cash-buyers adapter
+# ─────────────────────────────────────────────────────────────────────────────
+
+BUYER_ROW = {
+    "Buyer First Name": "MOHAMMED",
+    "Buyer Last Name": "NASER",
+    "Buyer Type": "Flipper",
+    "Last Transaction Date": "2026-02-12",
+    "Total Transactions #": "5",
+    "Avg Sale $": "311150",
+    "Properties Owned": "4",
+    "Mailing Address": "710 W OLD HICKORY BLVD",
+    "City": "MADISON",
+    "State": "TN",
+    "Zip": "37115",
+    "County": "DAVIDSON",
+    "Name 1": "Fayzeh Mahmoud",
+    "Litigator": "",
+    "Do Not 1 Call": "",
+    "Phone 1": "6153060659",
+    "Phone 1 Type": "Mobile",
+    "Do Not 2 Call": "dnc",
+    "Phone 2": "6156123878",
+    "Phone 2 Type": "Land Line",
+    "Do Not 3 Call": "dnc",
+    "Phone 3": "6152484949",
+    "Phone 3 Type": "Land Line",
+    "Email": "Nora_MC1@hotmail.com",
+    "Age": "",
+    "Profile URL": "https://propwire.com/cash-buyers/abc123",
+}
+
+
+def test_buyer_csv_adapter_maps_canonical_fields():
+    req = BulkImportRequest(list_name="Propwire Buyers", is_buyer_list=True, leads=[dict(BUYER_ROW)])
+
+    assert req.is_buyer_list is True
+    # Only Phone 1 is non-DNC → a single dialable row.
+    assert len(req.leads) == 1
+    lead = req.leads[0]
+    assert lead.owner_name == "MOHAMMED NASER"
+    assert lead.owner_phone == "6153060659"
+    assert lead.owner_email == "nora_mc1@hotmail.com"
+    assert lead.address == "710 W OLD HICKORY BLVD, MADISON, TN 37115"
+    assert lead.lead_source == "Propwire Buyer"
+    assert lead.source_url == "https://propwire.com/cash-buyers/abc123"
+    assert lead.raw_description and "Buyer Type: Flipper" in lead.raw_description
+    assert "5 transactions" in lead.raw_description
+
+
+def test_buyer_csv_adapter_expands_multiple_non_dnc_phones():
+    row = dict(BUYER_ROW)
+    row["Do Not 2 Call"] = ""
+    row["Do Not 3 Call"] = ""
+    req = BulkImportRequest(list_name="Buyers", leads=[row])
+
+    # Two non-DNC phones → two rows that later merge into one lead with
+    # potential_contacts.
+    assert {lead.owner_phone for lead in req.leads} == {"6153060659", "6156123878", "6152484949"}
+
+
+def test_buyer_csv_adapter_falls_back_to_name_1():
+    row = dict(BUYER_ROW)
+    row["Buyer First Name"] = ""
+    row["Buyer Last Name"] = ""
+    req = BulkImportRequest(list_name="Buyers", leads=[row])
+
+    assert req.leads[0].owner_name == "Fayzeh Mahmoud"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2. bulk_import
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_bulk_import_creates_buyer_list_and_leads():
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        leads = [
+            BulkLeadItem(
+                address="710 W Old Hickory Blvd, Madison, TN 37115",
+                owner_name="MOHAMMED NASER",
+                owner_phone="6153060659",
+                owner_email="nora_mc1@hotmail.com",
+                lead_source="Propwire Buyer",
+            )
+        ]
+
+        result = await svc.bulk_import(
+            "Propwire Buyers", leads, organization_id="org-1", is_buyer_list=True
+        )
+
+        assert result["imported_count"] == 1
+        assert len(result["lead_ids"]) == 1
+        assert db.campaign_lists[result["list_id"]]["is_buyer_list"] == 1
+
+        lead = list(db.leads.values())[0]
+        assert lead["kanban_stage"] == "Prospect"
+        assert lead["owner_email"] == "nora_mc1@hotmail.com"
+        assert lead["lead_source"] == "Propwire Buyer"
+        # Identity lives in potential_contacts (bulk_import contract).
+        assert json.loads(lead["potential_contacts"]) == [
+            {"name": "MOHAMMED NASER", "phones": ["6153060659"]}
+        ]
+
+    asyncio.run(run())
+
+
+def test_bulk_import_dedups_by_non_deleted_address():
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        leads = [BulkLeadItem(address="1 Dupe St, Nashville, TN 37201", owner_email="a@x.com")]
+
+        first = await svc.bulk_import("List A", leads, organization_id="org-1")
+        assert first["imported_count"] == 1
+
+        # Same address again → skipped, not an error (the old ON CONFLICT
+        # clause crashed the whole request).
+        second = await svc.bulk_import("List B", leads, organization_id="org-1")
+        assert second["imported_count"] == 0
+        assert second["lead_ids"] == []
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 3. create_buyer_from_lead
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_create_buyer_from_lead_creates_buyer_and_trashes_lead():
+    async def run():
+        db = FakeDB()
+        db.add_lead("lead-1", owner_name="Jane Buyer", owner_phone="555-0100",
+                    owner_email="jane@example.com")
+        svc = BuyerService(db)
+
+        buyer = await svc.create_buyer_from_lead("lead-1", organization_id="org-1")
+
+        assert buyer["full_name"] == "Jane Buyer"
+        assert buyer["source"] == "dialer"
+        assert buyer["markets"][0]["state"] == "TN"
+        assert buyer["markets"][0]["city"] == "Nashville"
+        # The prospect leaves the prospect pool via soft-delete.
+        assert db.leads["lead-1"]["deleted_at"] is not None
+
+    asyncio.run(run())
+
+
+def test_create_buyer_from_lead_uses_potential_contacts_fallback():
+    async def run():
+        db = FakeDB()
+        db.add_lead(
+            "lead-2", owner_name=None, owner_phone=None, owner_email="x@y.com",
+            potential_contacts=json.dumps([{"name": "Contact A", "phones": ["555-2222"]}]),
+        )
+        svc = BuyerService(db)
+
+        buyer = await svc.create_buyer_from_lead("lead-2", organization_id="org-1")
+        assert buyer["full_name"] == "Contact A"
+        assert buyer["phone"] == "555-2222"
+
+    asyncio.run(run())
+
+
+def test_create_buyer_from_lead_is_idempotent_on_existing_email():
+    async def run():
+        db = FakeDB()
+        db.add_lead("lead-3", owner_email="dup@example.com")
+        db.add_buyer("b-1", email="dup@example.com", full_name="Already Buyer")
+        svc = BuyerService(db)
+
+        buyer = await svc.create_buyer_from_lead("lead-3", organization_id="org-1")
+
+        assert buyer["id"] == "b-1"
+        assert len(db.buyers) == 1  # no duplicate inserted
+        assert db.leads["lead-3"]["deleted_at"] is not None
+
+    asyncio.run(run())
+
+
+def test_create_buyer_from_lead_missing_fields_raises():
+    async def run():
+        db = FakeDB()
+        db.add_lead("lead-4", owner_name="No Email", owner_phone="555-0100", owner_email=None)
+        svc = BuyerService(db)
+
+        with pytest.raises(BuyerLeadIncompleteError) as exc:
+            await svc.create_buyer_from_lead("lead-4", organization_id="org-1")
+        assert "email" in exc.value.missing
+        # The lead is untouched when the upgrade cannot proceed.
+        assert db.leads["lead-4"]["deleted_at"] is None
+
+    asyncio.run(run())
+
+
+def test_create_buyer_from_lead_missing_lead_returns_none():
+    async def run():
+        svc = BuyerService(FakeDB())
+        assert await svc.create_buyer_from_lead("nope", organization_id="org-1") is None
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. Router handler (RFC 7807 shapes)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _request(db, path="/api/buyers/from-lead/lead-1"):
+    return SimpleNamespace(
+        url=SimpleNamespace(path=path),
+        app=SimpleNamespace(state=SimpleNamespace(db=db)),
+    )
+
+
+def _user(org="org-1"):
+    return {"role": "admin", "organization_id": org, "sub": "admin"}
+
+
+def test_router_create_buyer_from_lead_201():
+    async def run():
+        db = FakeDB()
+        db.add_lead("lead-1", owner_email="jane@example.com")
+        result = await router_create_buyer_from_lead(_request(db), "lead-1", _user())
+        assert result.full_name == "Jane Buyer"
+        assert result.source == "dialer"
+
+    asyncio.run(run())
+
+
+def test_router_create_buyer_from_lead_404_rfc7807():
+    async def run():
+        try:
+            await router_create_buyer_from_lead(_request(FakeDB()), "missing", _user())
+            raise AssertionError("expected HTTPException")
+        except HTTPException as e:
+            assert e.status_code == 404
+            assert e.detail["type"] == "https://dba-system.example.com/errors/not-found"
+            assert e.detail["status"] == 404
+
+    asyncio.run(run())
+
+
+def test_router_create_buyer_from_lead_422_rfc7807():
+    async def run():
+        db = FakeDB()
+        db.add_lead("lead-1", owner_email=None)
+        try:
+            await router_create_buyer_from_lead(_request(db), "lead-1", _user())
+            raise AssertionError("expected HTTPException")
+        except HTTPException as e:
+            assert e.status_code == 422
+            assert e.detail["type"] == "https://dba-system.example.com/errors/validation"
+            assert "email" in e.detail["detail"]
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. CampaignListResponse buyer flag coercion
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_campaign_list_response_coerces_buyer_flag():
+    resp = CampaignListResponse(id="l-1", name="Buyers", created_at="t", is_buyer_list=1)
+    assert resp.is_buyer_list is True
+    resp2 = CampaignListResponse(id="l-2", name="Sellers", created_at="t")
+    assert resp2.is_buyer_list is False
