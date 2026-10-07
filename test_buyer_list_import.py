@@ -12,8 +12,8 @@ Tests for the buyer-list batch import + power-dialer "Qualify to Buyer" flow:
      owner_email, and dedups by non-deleted address.
   3. BuyerService.create_buyer_from_lead upgrades a prospect into a buyer
      (market derived from the address), is idempotent on an existing buyer
-     email, soft-deletes the prospect lead, and raises
-     BuyerLeadIncompleteError when the lead lacks contact fields.
+     email, soft-deletes the prospect lead, succeeds without an email, and
+     raises BuyerLeadIncompleteError when the lead lacks a name/phone.
   4. Router handler returns 201 / 404 / 422 RFC 7807 shapes.
 
 Sync wrappers over asyncio.run so the suite runs under plain pytest.
@@ -370,17 +370,37 @@ def test_create_buyer_from_lead_is_idempotent_on_existing_email():
     asyncio.run(run())
 
 
-def test_create_buyer_from_lead_missing_fields_raises():
+def test_create_buyer_from_lead_without_email_succeeds():
     async def run():
         db = FakeDB()
+        # A buyer-list prospect frequently has only a name and phone.
         db.add_lead("lead-4", owner_name="No Email", owner_phone="555-0100", owner_email=None)
         svc = BuyerService(db)
 
+        buyer = await svc.create_buyer_from_lead("lead-4", organization_id="org-1")
+
+        assert buyer["full_name"] == "No Email"
+        assert buyer["email"] is None
+        assert buyer["source"] == "dialer"
+        # The upgrade still moves the prospect out of the prospect pool.
+        assert db.leads["lead-4"]["deleted_at"] is not None
+
+    asyncio.run(run())
+
+
+def test_create_buyer_from_lead_missing_name_and_phone_raises():
+    async def run():
+        db = FakeDB()
+        db.add_lead("lead-5", owner_name=None, owner_phone=None,
+                    owner_email="x@y.com", potential_contacts=None)
+        svc = BuyerService(db)
+
         with pytest.raises(BuyerLeadIncompleteError) as exc:
-            await svc.create_buyer_from_lead("lead-4", organization_id="org-1")
-        assert "email" in exc.value.missing
+            await svc.create_buyer_from_lead("lead-5", organization_id="org-1")
+        assert set(exc.value.missing) == {"name", "phone"}
+        assert "email" not in exc.value.missing
         # The lead is untouched when the upgrade cannot proceed.
-        assert db.leads["lead-4"]["deleted_at"] is None
+        assert db.leads["lead-5"]["deleted_at"] is None
 
     asyncio.run(run())
 
@@ -435,14 +455,15 @@ def test_router_create_buyer_from_lead_404_rfc7807():
 def test_router_create_buyer_from_lead_422_rfc7807():
     async def run():
         db = FakeDB()
-        db.add_lead("lead-1", owner_email=None)
+        db.add_lead("lead-1", owner_name=None, owner_phone=None,
+                    potential_contacts=None)
         try:
             await router_create_buyer_from_lead(_request(db), "lead-1", _user())
             raise AssertionError("expected HTTPException")
         except HTTPException as e:
             assert e.status_code == 422
             assert e.detail["type"] == "https://dba-system.example.com/errors/validation"
-            assert "email" in e.detail["detail"]
+            assert "name" in e.detail["detail"]
 
     asyncio.run(run())
 

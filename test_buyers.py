@@ -205,6 +205,9 @@ class FakeDB:
             for buyer in self.buyers.values():
                 if buyer.get("deleted_at") is not None:
                     continue
+                # Blasts are email-only: buyers without an email never match.
+                if not buyer.get("email"):
+                    continue
                 if org_id is not None and buyer.get("organization_id") not in (None, org_id):
                     continue
                 matched = any(
@@ -510,6 +513,30 @@ def test_create_buyer_resubscription_restores_soft_deleted_row():
     asyncio.run(run())
 
 
+def test_create_buyer_without_email_inserts_null():
+    async def run():
+        db = FakeDB()
+        service = BuyerService(db)
+
+        # None and empty-string emails both become NULL and never hit dedup.
+        buyer_none = await service.create_buyer(
+            "No Email", "555-0104", None,
+            [{"city": "Nashville", "state": "TN"}],
+            source="dialer", organization_id="org-1",
+        )
+        buyer_blank = await service.create_buyer(
+            "Also No Email", "555-0105", "   ",
+            [{"city": "Memphis", "state": "TN"}],
+            source="dialer", organization_id="org-1",
+        )
+
+        assert buyer_none["email"] is None
+        assert buyer_blank["email"] is None
+        assert len(db.buyers) == 2  # no false duplicate on NULL email
+
+    asyncio.run(run())
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 3. match_buyers_for_lead
 # ─────────────────────────────────────────────────────────────────────────────
@@ -585,6 +612,24 @@ def test_match_buyers_shared_pool_matches_every_org():
         buyers = await service.match_buyers_for_lead("1 St, Nashville, TN 37201", "org-1")
 
         assert {b["email"] for b in buyers} == {"shared@example.com", "org1@example.com"}
+
+    asyncio.run(run())
+
+
+def test_match_buyers_skips_buyers_without_email():
+    async def run():
+        db = FakeDB()
+        # A buyer qualified from a buyer list may have no email — blasts are
+        # email-only, so it must not be selected as a recipient.
+        db.add_buyer("b-no-email", email=None, org_id="org-1")
+        db.add_market("m-1", buyer_id="b-no-email", state="TN", city="Nashville")
+        db.add_buyer("b-has-email", email="yes@example.com", org_id="org-1")
+        db.add_market("m-2", buyer_id="b-has-email", state="TN", city="Nashville")
+        service = BuyerService(db)
+
+        buyers = await service.match_buyers_for_lead("1 St, Nashville, TN 37201", "org-1")
+
+        assert {b["email"] for b in buyers} == {"yes@example.com"}
 
     asyncio.run(run())
 
@@ -802,6 +847,18 @@ def test_signup_request_normalization_and_validation():
 
     with pytest.raises(ValidationError):
         BuyerSignupRequest(full_name="Jane", phone="555-0100", email="j@e.com", markets=[])
+
+
+def test_signup_request_email_is_optional():
+    # Email is not required; blank collapses to None.
+    req = BuyerSignupRequest(
+        full_name="Jane", phone="555-0100", markets=[{"state": "TN"}],
+    )
+    assert req.email is None
+    assert BuyerSignupRequest(
+        full_name="Jane", phone="555-0100", email="   ",
+        markets=[{"state": "TN"}],
+    ).email is None
 
 
 def test_blast_trigger_request_force_default():
