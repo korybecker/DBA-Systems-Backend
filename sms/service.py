@@ -22,6 +22,7 @@ which live here because they are the SMS opt-out contract.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -32,6 +33,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import asyncpg
+import httpx
 from fastapi import BackgroundTasks
 
 from agents.service import AgentService
@@ -41,6 +43,7 @@ from core.models import DEFAULT_ORG_ID
 from leads.service import LeadService
 from sms.schemas import (
     BATCH_MAX_RECIPIENTS,
+    BATCH_MAX_SENDS,
     HELP_KEYWORDS,
     SMS_BODY_MAX,
     OPT_IN_KEYWORDS,
@@ -90,6 +93,12 @@ NO_ANSWER_LIST_IDS = {
     "agent": {"agent-no-answer-list"},
     "prospect": {"prospect-no-answer-list", "prospect-facebook-no-answer-list"},
 }
+
+# Max concurrent Twilio sends inside one batch run. Keeps the event loop
+# responsive (no single-thread stall) while staying well under Twilio's
+# per-account Messaging throughput, which would otherwise trigger 429s and
+# the very retry storm this pipeline is built to avoid.
+BATCH_SEND_CONCURRENCY = 5
 
 
 def _now() -> str:
@@ -157,6 +166,10 @@ class SmsOptedOut(Exception):
     """Raised when a send target is blocked by do_not_contact / closed thread."""
 
 
+class SmsBatchTooLarge(Exception):
+    """Raised when a batch's total outbound sends would exceed BATCH_MAX_SENDS."""
+
+
 class SmsService:
     """All SMS business logic. `db` may be the app pool or a connection."""
 
@@ -169,16 +182,24 @@ class SmsService:
     # ══════════════════════════════════════════════════════════════════════
 
     @staticmethod
-    def _prospect_phone_entries(row: dict) -> list[dict]:
+    def _prospect_phone_entries(
+        row: dict, include_all_contacts: bool = False
+    ) -> list[dict]:
         """
-        Every phone number on a prospect: the verified owner_phone first,
-        then each phone in the potential_contacts JSON (unverified
-        bulk-import contacts from DealMachine / Propwire CSVs, which the
-        bulk-import adapter stores there instead of owner_phone).
+        Phone numbers to text on a prospect.
 
-        Returns [{phone, name}] where name is the contact who owns that
-        phone (falling back to owner_name). Dedupes by digits so a number
-        in both sources is texted only once.
+        Default (include_all_contacts=False): ONLY the verified owner_phone —
+        a plain batch text must never fan out to unverified imported numbers.
+
+        Opt-in (include_all_contacts=True): owner_phone first, then each phone
+        in the potential_contacts JSON (unverified bulk-import contacts from
+        DealMachine / Propwire CSVs, which the bulk-import adapter stores there
+        instead of owner_phone). The caller is additionally bounded by
+        BATCH_MAX_SENDS.
+
+        Returns [{phone, name}] where name is the contact who owns that phone
+        (falling back to owner_name). Dedupes by digits so a number in both
+        sources is texted only once.
         """
         entries: list[dict] = []
         seen: set[str] = set()
@@ -189,6 +210,8 @@ class SmsService:
             if key:
                 seen.add(key)
             entries.append({"phone": owner_phone, "name": owner_name})
+        if not include_all_contacts:
+            return entries
         raw = row.get("potential_contacts")
         if not raw:
             return entries
@@ -215,16 +238,20 @@ class SmsService:
         return entries
 
     async def resolve_contact(
-        self, kind: str, entity_id: str, organization_id: Optional[str]
+        self,
+        kind: str,
+        entity_id: str,
+        organization_id: Optional[str],
+        include_all_contacts: bool = False,
     ) -> Optional[dict]:
         """
         Resolve a recipient to {kind, entity_id, name, phone, phones, org_id,
         do_not_contact, row} via the domain service classes (never raw SQL
         from this module). None when the row is missing or has no phone.
 
-        Prospects additionally carry "phones": every number to text
-        (owner_phone + potential_contacts) so a batch blasts each phone
-        on the record, not just the verified owner_phone.
+        Prospects carry "phones": every number to text. By default that is
+        just owner_phone; pass include_all_contacts=True to also include the
+        potential_contacts numbers (batch fan-out opt-in).
         """
         if kind == "agent":
             row = await AgentService(self.db).get_agent_by_id(entity_id, organization_id=organization_id)
@@ -243,7 +270,9 @@ class SmsService:
             row = await LeadService(self.db).get_lead_by_id(entity_id, organization_id=organization_id)
             if not row:
                 return None
-            phone_entries = self._prospect_phone_entries(row)
+            phone_entries = self._prospect_phone_entries(
+                row, include_all_contacts=include_all_contacts
+            )
             if not phone_entries:
                 return None
             primary = phone_entries[0]
@@ -449,6 +478,8 @@ class SmsService:
         organization_id: Optional[str],
         template_key: Optional[str] = None,
         phone: Optional[str] = None,
+        include_all_contacts: bool = False,
+        client: Optional[httpx.AsyncClient] = None,
     ) -> dict:
         """
         Full outbound pipeline for ONE recipient: resolve, DNC-guard,
@@ -456,10 +487,17 @@ class SmsService:
         variables), send via Twilio, and persist conversation + message +
         message_logs mirror in one transaction.
 
-        `phone` overrides the target number (batch blasts queue one entry
-        per number on a prospect — owner_phone + potential_contacts).
+        `phone` overrides the target number (a batch fan-out queue holds one
+        entry per number). `include_all_contacts` only affects prospect
+        resolution (owner_phone vs owner_phone + potential_contacts).
+        `client`, when supplied, is a shared httpx client owned by the batch
+        task — reused across every send instead of opening a new connection
+        pool per message.
         """
-        contact = await self.resolve_contact(kind, entity_id, organization_id)
+        contact = await self.resolve_contact(
+            kind, entity_id, organization_id,
+            include_all_contacts=include_all_contacts,
+        )
         if contact is None:
             raise SmsContactUnavailable(
                 "The contact has no phone number or no longer exists."
@@ -495,7 +533,9 @@ class SmsService:
         final_body = _normalize_body(resolve_spintax(substituted))
         now = _now()
 
-        sid = await self.twilio.send_sms_async(to=target_phone, body=final_body)
+        sid = await self.twilio.send_sms_async(
+            to=target_phone, body=final_body, client=client
+        )
 
         conv_id = conversation["id"] if conversation else None
         async with self.db.acquire() as conn:
@@ -618,10 +658,18 @@ class SmsService:
         operator_id: str,
         organization_id: Optional[str],
     ) -> dict:
-        """1:1 send. Raises SmsContactUnavailable / SmsOptedOut for the router."""
+        """1:1 send. Raises SmsContactUnavailable / SmsOptedOut for the router.
+
+        A 1:1 send targets exactly ONE number, so it opts into
+        include_all_contacts=True: an imported prospect whose number lives in
+        potential_contacts (owner_phone NULL) stays directly reachable from
+        the thread composer. There is no fan-out risk here — only the primary
+        resolved phone is used (no `phone` override is passed).
+        """
         return await self._deliver_message(
             kind=kind, entity_id=entity_id, body=body,
             operator_id=operator_id, organization_id=organization_id,
+            include_all_contacts=True,
         )
 
     # ── batch ──────────────────────────────────────────────────────────────
@@ -708,12 +756,19 @@ class SmsService:
         user: dict,
         background_tasks: Optional[BackgroundTasks],
         list_ids: Optional[list[str]] = None,
+        include_all_contacts: bool = False,
     ) -> SmsBatchResponse:
         """
         Queue a batch text. Per-recipient resolution + scope + DNC checks run
         synchronously so the 202 response carries accurate queued/skipped
         counts; the actual sends run as a BackgroundTask (the in-app queue)
         with per-recipient try/except so one failure never aborts the rest.
+
+        Fan-out is OFF by default: a prospect contributes only its verified
+        owner_phone. Pass include_all_contacts=True to also text every
+        potential_contacts number. Either way the resolved total is bounded
+        by BATCH_MAX_SENDS (raises SmsBatchTooLarge) so one "batch" can never
+        explode into a runaway delivery/callback storm.
 
         Phone dedup is batch-wide: a digit-normalized number is texted only
         once per batch even when it appears on multiple recipients (e.g. a
@@ -723,7 +778,9 @@ class SmsService:
         are stamped last_texted_at (the UI "Texted" tag).
         """
         if len(recipients) > BATCH_MAX_RECIPIENTS:
-            raise ValueError(f"Batch text supports at most {BATCH_MAX_RECIPIENTS} recipients.")
+            raise SmsBatchTooLarge(
+                f"Batch text supports at most {BATCH_MAX_RECIPIENTS} recipients."
+            )
 
         queued: list[dict] = []
         skipped: list[dict] = []
@@ -742,7 +799,8 @@ class SmsService:
                 skipped.append({"entity_id": entity_id, "kind": kind, "reason": "scope"})
                 continue
             contact = await self.resolve_contact(
-                kind, entity_id, user.get("organization_id")
+                kind, entity_id, user.get("organization_id"),
+                include_all_contacts=include_all_contacts,
             )
             if contact is None:
                 skipped.append({"entity_id": entity_id, "kind": kind, "reason": "not_found"})
@@ -751,8 +809,8 @@ class SmsService:
                 skipped.append({"entity_id": entity_id, "kind": kind, "reason": "dnc"})
                 continue
             # Every phone on the entity: prospects carry "phones"
-            # (owner_phone + potential_contacts); agents/buyers fall back to
-            # their single "phone".
+            # (owner_phone, plus potential_contacts when opted in);
+            # agents/buyers fall back to their single "phone".
             phone_entries = contact.get("phones")
             if not phone_entries and contact.get("phone"):
                 phone_entries = [{"phone": contact["phone"], "name": contact["name"]}]
@@ -769,6 +827,14 @@ class SmsService:
                         # same number twice in one blast. First recipient wins.
                         continue
                     seen_phones.add(phone_key)
+                # Fail fast BEFORE mutating anything external: one batch may
+                # never fan out past the hard send ceiling.
+                if len(queued) >= BATCH_MAX_SENDS:
+                    raise SmsBatchTooLarge(
+                        f"Batch text would exceed the {BATCH_MAX_SENDS}-message "
+                        "send limit; narrow the audience or leave "
+                        "include_all_contacts off."
+                    )
                 per_contact = dict(contact)
                 per_contact["name"] = entry.get("name") or contact["name"]
                 queued.append({
@@ -805,6 +871,7 @@ class SmsService:
                 body=body,
                 operator_id=user.get("username"),
                 organization_id=user.get("organization_id"),
+                include_all_contacts=include_all_contacts,
             )
 
         return SmsBatchResponse(
@@ -887,34 +954,61 @@ class SmsService:
         body: Optional[str],
         operator_id: str,
         organization_id: Optional[str],
+        include_all_contacts: bool = False,
     ) -> None:
         """
         Background delivery loop (FastAPI BackgroundTasks — the in-app task
         queue, previously Celery). Each recipient is independently
         substituted/spintaxed and sent; one failure never aborts the rest.
         Never asyncio.run(), never the sync send path.
+
+        Execution is bounded by an asyncio.Semaphore (BATCH_SEND_CONCURRENCY)
+        so the single-worker event loop never stalls on one slow Twilio POST
+        while staying under Twilio's messaging throughput. ONE httpx.AsyncClient
+        is reused for the whole run (no per-message connection-pool churn).
+        Sends to the same entity are serialized with a per-entity lock so two
+        phones on one lead can never race the sms_conversations unique index.
         """
-        for item in queued:
-            try:
-                source = body or SMS_CAMPAIGN_TEMPLATES.get(template_key or "", "")
-                substituted = _substitute_variables(source, item["variables"])
-                await self._deliver_message(
-                    kind=item["kind"],
-                    entity_id=item["entity_id"],
-                    body=substituted,
-                    operator_id=operator_id,
-                    organization_id=organization_id,
-                    template_key=template_key,
-                    phone=item.get("phone"),
-                )
-            except SmsOptedOut:
-                # Contact opted out between queueing and delivery — skip.
-                continue
-            except Exception:
-                logger.exception(
-                    "Batch SMS delivery failed for %s recipient (best-effort)",
-                    item["kind"],
-                )
+        source = body or SMS_CAMPAIGN_TEMPLATES.get(template_key or "", "")
+        semaphore = asyncio.Semaphore(BATCH_SEND_CONCURRENCY)
+        locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+        async def _deliver_one(item: dict) -> None:
+            async with semaphore:
+                # Serialize per (kind, entity_id): a prospect with several
+                # phones shares one conversation; concurrent create-or-get
+                # would violate idx_sms_conversations_entity.
+                lock = locks.setdefault((item["kind"], item["entity_id"]), asyncio.Lock())
+                async with lock:
+                    try:
+                        substituted = _substitute_variables(source, item["variables"])
+                        await self._deliver_message(
+                            kind=item["kind"],
+                            entity_id=item["entity_id"],
+                            body=substituted,
+                            operator_id=operator_id,
+                            organization_id=organization_id,
+                            template_key=template_key,
+                            phone=item.get("phone"),
+                            include_all_contacts=include_all_contacts,
+                            client=client,
+                        )
+                    except SmsOptedOut:
+                        # Contact opted out between queueing and delivery — skip.
+                        return
+                    except Exception:
+                        logger.exception(
+                            "Batch SMS delivery failed for %s recipient (best-effort)",
+                            item["kind"],
+                        )
+
+        # Mock mode never opens a real connection; the client is a cheap,
+        # empty pool that is closed in the finally block.
+        client = httpx.AsyncClient(timeout=30.0)
+        try:
+            await asyncio.gather(*(_deliver_one(item) for item in queued))
+        finally:
+            await client.aclose()
 
     # ══════════════════════════════════════════════════════════════════════
     # INBOUND — consent keywords + storage + notifications

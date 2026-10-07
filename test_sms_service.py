@@ -51,11 +51,13 @@ from auth.router import router as auth_router
 from core.ratelimit import reset_rate_limits
 from sms.router import router as sms_router
 from sms.service import (
+    SmsBatchTooLarge,
     SmsContactUnavailable,
     SmsOptedOut,
     SmsService,
     SMS_CAMPAIGN_TEMPLATES,
 )
+from sms.schemas import BATCH_MAX_SENDS
 from sms_test_helpers import MockDB
 
 
@@ -504,9 +506,9 @@ def test_batch_keeps_campaign_list_members_untouched(db):
 
 
 def test_batch_prospect_texts_all_potential_contacts_phones(db):
-    """A CSV-imported prospect (owner_phone NULL, numbers stored in
-    potential_contacts by the bulk-import adapter) queues one send per
-    number — the unverified imported phones are blastable."""
+    """With include_all_contacts=True, a CSV-imported prospect (owner_phone
+    NULL, numbers stored in potential_contacts by the bulk-import adapter)
+    queues one send per number — the fan-out opt-in."""
     async def run():
         db.add_lead("lead-import", "MICHAEL BARNES", None, org="org-1",
                     list_id="custom-campaign-list")
@@ -519,7 +521,7 @@ def test_batch_prospect_texts_all_potential_contacts_phones(db):
         result = await svc.send_batch(
             template_key="homeowner_offer", body=None,
             recipients=[{"kind": "prospect", "entity_id": "lead-import"}],
-            user=user, background_tasks=None,
+            user=user, background_tasks=None, include_all_contacts=True,
         )
         # 3 phones → 3 queued sends (all numbers on the record).
         assert result.queued_count == 3
@@ -543,7 +545,7 @@ def test_batch_prospect_dedupes_verified_and_unverified_phones(db):
         result = await svc.send_batch(
             template_key="homeowner_offer", body=None,
             recipients=[{"kind": "prospect", "entity_id": "lead-mixed"}],
-            user=user, background_tasks=None,
+            user=user, background_tasks=None, include_all_contacts=True,
         )
         # owner_phone + one extra potential_contacts number (the duplicate
         # digit-for-digit match is dropped).
@@ -572,10 +574,52 @@ def test_batch_dedupes_same_phone_across_leads(db):
                 {"kind": "prospect", "entity_id": "lead-p1"},
                 {"kind": "prospect", "entity_id": "lead-p2"},
             ],
+            user=user, background_tasks=None, include_all_contacts=True,
+        )
+        assert result.queued_count == 1
+        assert result.skipped_count == 0
+
+    asyncio.run(run())
+
+
+def test_batch_prospect_owner_only_by_default(db):
+    """Default fan-out is OFF: a prospect with an owner_phone and extra
+    potential_contacts numbers queues exactly ONE send (owner_phone only)."""
+    async def run():
+        db.add_lead("lead-fan", "OWNER", "6155550100", org="org-1")
+        db.leads["lead-fan"]["potential_contacts"] = json.dumps([
+            {"name": "ALT", "phones": ["6155550199", "6155550188"]},
+        ])
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        result = await svc.send_batch(
+            template_key="homeowner_offer", body=None,
+            recipients=[{"kind": "prospect", "entity_id": "lead-fan"}],
             user=user, background_tasks=None,
         )
         assert result.queued_count == 1
         assert result.skipped_count == 0
+
+    asyncio.run(run())
+
+
+def test_batch_total_sends_cap_enforced(db):
+    """The fan-out opt-in still cannot blow past BATCH_MAX_SENDS: a lead with
+    more potential_contacts than the ceiling raises SmsBatchTooLarge and the
+    batch is rejected before anything is queued."""
+    async def run():
+        db.add_lead("lead-many", "BIG LIST", None, org="org-1")
+        db.leads["lead-many"]["potential_contacts"] = json.dumps([
+            {"name": "ALT", "phones": [f"615{i:07d}" for i in range(BATCH_MAX_SENDS + 10)]},
+        ])
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        with pytest.raises(SmsBatchTooLarge):
+            await svc.send_batch(
+                template_key="homeowner_offer", body=None,
+                recipients=[{"kind": "prospect", "entity_id": "lead-many"}],
+                user=user, background_tasks=None, include_all_contacts=True,
+            )
 
     asyncio.run(run())
 
@@ -864,6 +908,23 @@ def test_router_batch_body_accepts_sms_body_max_and_rejects_over(client):
     }, headers=headers)
     assert over_cap.status_code == 422
     assert over_cap.json()["type"] == "https://dba-system.example.com/errors/validation"
+
+
+def test_router_batch_total_sends_cap_422_rfc7807(client, db):
+    """A fan-out batch past BATCH_MAX_SENDS is rejected 422 with the
+    sms-batch-too-large problem slug (nothing is queued)."""
+    db.add_lead("lead-many", "BIG LIST", None, org="org-1")
+    db.leads["lead-many"]["potential_contacts"] = json.dumps([
+        {"name": "ALT", "phones": [f"615{i:07d}" for i in range(BATCH_MAX_SENDS + 10)]},
+    ])
+    headers = _login(client, "alice")
+    resp = client.post("/api/sms/batch", json={
+        "template_key": "homeowner_offer",
+        "recipients": [{"kind": "prospect", "entity_id": "lead-many"}],
+        "include_all_contacts": True,
+    }, headers=headers)
+    assert resp.status_code == 422
+    assert resp.json()["detail"]["type"] == "https://dba-system.example.com/errors/sms-batch-too-large"
 
 
 # ═════════════════════════════════════════════════════════════════════════════

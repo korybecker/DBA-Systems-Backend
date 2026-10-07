@@ -40,7 +40,7 @@ from sms.schemas import (
     SmsUnreadCounts,
     VALID_ENTITY_KINDS,
 )
-from sms.service import SmsContactUnavailable, SmsOptedOut, SmsService
+from sms.service import SmsBatchTooLarge, SmsContactUnavailable, SmsOptedOut, SmsService
 
 router = APIRouter(prefix="/api/sms", tags=["sms"])
 
@@ -131,24 +131,39 @@ async def send_sms_batch(
     current_user: dict = Depends(get_current_user),
 ):
     """
-    POST /api/sms/batch  {template_key | body, recipients, list_ids?}
+    POST /api/sms/batch  {template_key | body, recipients, list_ids?, include_all_contacts?}
 
     Resolves every recipient, skips out-of-scope / DNC / missing contacts
     (per-kind scope — a mixed batch never 403s the whole request), dedupes
     phone numbers batch-wide (one send per unique number), then queues the
     actual sends as a BackgroundTask. Returns 202 immediately with
     {queued_count, skipped_count, skipped}. `list_ids` marks the originating
-    campaign lists as Texted (last_texted_at) on the sidebars.
+    campaign lists as Texted (last_texted_at) on the sidebars. Fan-out is
+    owner_phone-only unless `include_all_contacts` is set; either way the
+    total send count is capped at BATCH_MAX_SENDS (422 when exceeded).
     """
     service = SmsService(get_db(request))
-    return await service.send_batch(
-        template_key=data.template_key,
-        body=data.body,
-        recipients=[r.model_dump() for r in data.recipients],
-        list_ids=data.list_ids,
-        user=current_user,
-        background_tasks=background_tasks,
-    )
+    try:
+        return await service.send_batch(
+            template_key=data.template_key,
+            body=data.body,
+            recipients=[r.model_dump() for r in data.recipients],
+            list_ids=data.list_ids,
+            include_all_contacts=data.include_all_contacts,
+            user=current_user,
+            background_tasks=background_tasks,
+        )
+    except SmsBatchTooLarge as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/sms-batch-too-large",
+                title="Batch Too Large",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
 
 
 @router.get(

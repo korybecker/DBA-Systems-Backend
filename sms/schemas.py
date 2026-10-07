@@ -26,8 +26,17 @@ from typing_extensions import TypedDict
 # only (an inbound SMS from a number that resolves to no CRM row).
 VALID_ENTITY_KINDS = frozenset({"agent", "prospect", "buyer"})
 
-# Batch recipient ceiling — mirrors the product cap (spec: <= 1000).
+# Batch recipient ceiling — mirrors the product cap (spec: <= 1000). This
+# bounds the number of REQUEST recipients, not the number of SMS actually
+# sent: a prospect with multiple phones can fan out to several sends.
 BATCH_MAX_RECIPIENTS = 1000
+
+# Hard ceiling on the number of outbound SMS a single batch may fan out to
+# (owner_phone + potential_contacts when include_all_contacts is set). Without
+# this, one "batch" could explode into thousands of sequential sends whose
+# Twilio delivery-status callbacks look like a runaway loop. Enforced after
+# per-recipient resolution, in SmsService.send_batch.
+BATCH_MAX_SENDS = 500
 
 # Outbound SMS body length ceiling (pre-encoding), shared by the 1:1 and batch
 # send bodies. Mirrors the frontend SMS_BODY_MAX (frontend/src/lib/smsLimits.ts)
@@ -107,6 +116,15 @@ class SmsBatchRequest(BaseModel):
             "selected prospect/agent lists). The lists are stamped "
             "last_texted_at when the batch queues so the UI can tag them "
             "as Texted."
+        ),
+    )
+    include_all_contacts: bool = Field(
+        default=False,
+        description=(
+            "Prospect fan-out opt-in. When False (default) a prospect is "
+            "texted ONLY on its verified owner_phone. When True the batch "
+            "also blasts every phone in the lead's potential_contacts "
+            "(unverified bulk-import contacts), subject to BATCH_MAX_SENDS."
         ),
     )
 
