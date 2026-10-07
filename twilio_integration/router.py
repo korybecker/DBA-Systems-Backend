@@ -7,7 +7,7 @@ results in Responses. All SQL, Twilio API calls, and TwiML construction
 live in twilio_integration/service.py (CallService / TwilioService).
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, Query, status
 
 from auth.service import AuthService
 from core.deps import ROLE_ADMIN, get_db, get_current_user, get_scoped_operator_ids
@@ -90,14 +90,20 @@ async def inbound_sms_webhook(
 @router.post("/webhooks/sms-status")
 async def sms_status_webhook(
     request: Request,
+    background_tasks: BackgroundTasks,
     _verified: None = Depends(verify_twilio_signature),
 ):
     """
     Twilio posts here with delivery updates for sent messages (the Messaging
-    Service Status Callback URL, plus the per-message StatusCallback sent by
-    send_sms_async). MessageStatus maps queued/sent -> sent, delivered ->
-    delivered, failed/undelivered -> failed; failed sends emit sms.failed to
-    the sending operator.
+    Service Status Callback URL). MessageStatus maps queued/sent -> sent,
+    delivered -> delivered, failed/undelivered -> failed; failed sends emit
+    sms.failed to the sending operator.
+
+    The HTTP response is an INSTANT bare 200: the DB update + notification
+    are deferred to a BackgroundTask so DB contention can never delay the
+    ACK past Twilio's read timeout (a slow/failed ACK is what triggers the
+    status-callback retry storm). update_message_status is idempotent, so
+    Twilio re-deliveries are harmless.
     PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
     """
     form_data = await request.form()
@@ -107,12 +113,13 @@ async def sms_status_webhook(
     from sms.service import SmsService
 
     service = SmsService(get_db(request))
-    await service.update_message_status(
+    background_tasks.add_task(
+        service.update_message_status,
         message_sid=form_data.get("MessageSid"),
         status=form_data.get("MessageStatus", ""),
     )
 
-    return Response(content="<Response></Response>", media_type="application/xml")
+    return Response(status_code=200)
 
 @router.post("/voice/outbound")
 async def outbound_voice_webhook(

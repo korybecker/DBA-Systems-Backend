@@ -201,12 +201,27 @@ class TwilioService:
         }
         return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
-    async def send_sms_async(self, to: str, body: str) -> str:
+    async def send_sms_async(
+        self,
+        to: str,
+        body: str,
+        *,
+        client: "httpx.AsyncClient | None" = None,
+    ) -> str:
         """
         Send one SMS through the Messaging Service pool via async httpx
-        (never blocking — the backend is async end-to-end). Per-message
-        StatusCallback points at the registered sms-status webhook URL as a
-        backup to the Messaging Service's Status Callback setting.
+        (never blocking — the backend is async end-to-end).
+
+        Status callbacks: when a Messaging Service SID is present the
+        delivery updates come from the single console-level Messaging Service
+        Delivery Status Callback — the per-message StatusCallback is
+        deliberately OMITTED so Twilio never posts the same transition twice
+        (the duplicate-callback storm). Only a deployment without a Messaging
+        Service falls back to a per-message StatusCallback.
+
+        `client` lets a batch run share ONE httpx.AsyncClient across every
+        send instead of opening a connection pool per message. When omitted a
+        short-lived client is created and closed here.
 
         Mock mode when credentials are absent (dev / tests): logs a
         [MOCK TWILIO] line with the number redacted (PII) and returns a fake
@@ -217,8 +232,6 @@ class TwilioService:
             print("[MOCK TWILIO] SMS to <redacted>")
             return f"mock_{uuid.uuid4()}"
 
-        base_url = os.getenv("BACKEND_URL", "https://dba-systems-backend.onrender.com").rstrip("/")
-        status_callback = f"{base_url}/api/twilio/webhooks/sms-status"
         url = (
             f"https://api.twilio.com/2010-04-01/Accounts/"
             f"{self.account_sid}/Messages.json"
@@ -227,14 +240,26 @@ class TwilioService:
             "MessagingServiceSid": self.messaging_service_sid,
             "To": to,
             "Body": body,
-            "StatusCallback": status_callback,
         }
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
+        if not self.messaging_service_sid:
+            # Bare-number deployment: no Messaging Service callback exists,
+            # so register the per-message StatusCallback as the only source.
+            base_url = os.getenv(
+                "BACKEND_URL", "https://dba-systems-backend.onrender.com"
+            ).rstrip("/")
+            data["StatusCallback"] = f"{base_url}/api/twilio/webhooks/sms-status"
+
+        owns_client = client is None
+        active_client = client or httpx.AsyncClient(timeout=30.0)
+        try:
+            resp = await active_client.post(
                 url, data=data, auth=(self.account_sid, self.auth_token)
             )
             resp.raise_for_status()
-        return resp.json()["sid"]
+            return resp.json()["sid"]
+        finally:
+            if owns_client:
+                await active_client.aclose()
 
     def delete_recording(self, recording_sid: str) -> bool:
         """Deletes a recording file from Twilio storage to prevent unnecessary storage costs."""
