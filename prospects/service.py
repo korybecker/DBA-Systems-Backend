@@ -28,6 +28,7 @@ class ProspectService:
         # "Texted" tag (stamped by SmsService._mark_lists_texted on batch).
         base_select = """
                 SELECT cl.id, cl.name, cl.created_at, cl.list_type,
+                       cl.is_buyer_list,
                        cl.claimed_by_user_id, cl.claimed_at,
                        cl.last_texted_at,
                        NULLIF(TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')), '') AS claimed_by_name

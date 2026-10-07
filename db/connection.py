@@ -69,6 +69,13 @@ async def init_database() -> None:
         # then only backfills existing rows).
         await conn.execute("ALTER TABLE campaign_lists ADD COLUMN IF NOT EXISTS list_type TEXT;")
 
+        # Buyer-list flag (migration 037). A buyer list stays list_type
+        # 'PROSPECT' (so it shows on the Prospects page and dialer) but tells
+        # the dialer to offer "Qualify to Buyer" instead of "Qualify to Lead".
+        await conn.execute(
+            "ALTER TABLE campaign_lists ADD COLUMN IF NOT EXISTS is_buyer_list INTEGER NOT NULL DEFAULT 0;"
+        )
+
         # Seed system campaign lists using readable slug IDs
         system_lists = [
             ('prospect-no-answer-list', 'System: No Answer', 'PROSPECT'),

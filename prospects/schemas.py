@@ -26,6 +26,9 @@ class CampaignListResponse(BaseModel):
     name: str
     created_at: str
     list_type: str = "PROSPECT"
+    # Buyer list (migration 037): a prospect list whose members are prospective
+    # buyers; the dialer offers "Qualify to Buyer" for these lists.
+    is_buyer_list: bool = False
     claimed_by_user_id: Optional[str] = None
     claimed_by_name: Optional[str] = None
     claimed_at: Optional[str] = None

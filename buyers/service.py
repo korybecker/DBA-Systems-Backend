@@ -19,6 +19,7 @@ commas, second-to-last token = city, last token = "STATE ZIP" -> state.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import uuid
@@ -35,6 +36,14 @@ logger = logging.getLogger(__name__)
 
 class BuyerEmailTakenError(Exception):
     """Raised when creating/restoring a buyer whose email is already active."""
+
+
+class BuyerLeadIncompleteError(Exception):
+    """Raised when a prospect lead lacks the fields a buyer requires."""
+
+    def __init__(self, missing: list[str]):
+        self.missing = missing
+        super().__init__("Missing: " + ", ".join(missing))
 
 
 def parse_address_market(address: Optional[str]) -> tuple[Optional[str], Optional[str]]:
@@ -149,6 +158,90 @@ class BuyerService:
                         )
 
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+
+    async def create_buyer_from_lead(
+        self, lead_id: str, organization_id: Optional[str] = None
+    ) -> Optional[dict]:
+        """
+        Upgrade a prospect lead into a buyer ("Qualify to Buyer").
+
+        Contact resolution mirrors the dialer's contact model: prefer the
+        promoted owner_name/owner_phone (set when a contact is verified or
+        called), then fall back to the first potential_contacts entry (bulk
+        imports store identity there). owner_email comes from the CSV Email
+        column. The lead's address yields the (city, state) market so the new
+        buyer can receive blasts for that market.
+
+        Idempotent: qualifying a lead whose email is already an active buyer
+        returns that buyer instead of raising a duplicate-email error. On
+        success the prospect lead is soft-deleted (moved to trash) — it has
+        been upgraded out of the prospect pool. Returns None when the lead
+        does not exist.
+        """
+        org_clause = " AND organization_id = $2" if organization_id else ""
+        params = [lead_id, organization_id] if organization_id else [lead_id]
+        lead = await self.db.fetchrow(
+            f"SELECT * FROM leads WHERE id = $1 AND deleted_at IS NULL{org_clause}",
+            *params,
+        )
+        if lead is None:
+            return None
+
+        full_name = (lead.get("owner_name") or "").strip()
+        phone = (lead.get("owner_phone") or "").strip()
+        email = (lead.get("owner_email") or "").strip()
+
+        potential = lead.get("potential_contacts")
+        if potential and (not full_name or not phone):
+            try:
+                contacts = json.loads(potential)
+            except (TypeError, ValueError):
+                contacts = []
+            if contacts:
+                primary = contacts[0]
+                full_name = full_name or str(primary.get("name") or "").strip()
+                if not phone and primary.get("phones"):
+                    phone = str(primary["phones"][0]).strip()
+
+        missing = []
+        if not full_name:
+            missing.append("name")
+        if not phone:
+            missing.append("phone")
+        if not email:
+            missing.append("email")
+        if missing:
+            raise BuyerLeadIncompleteError(missing)
+
+        lead_org = lead.get("organization_id") or organization_id
+        city, state = parse_address_market(lead.get("address"))
+        markets = [{"city": city, "state": state}] if state else []
+
+        try:
+            buyer = await self.create_buyer(
+                full_name, phone, email, markets,
+                source="dialer", organization_id=lead_org,
+            )
+        except BuyerEmailTakenError:
+            # Already a buyer (e.g. a retry after a partial upgrade) — treat the
+            # upgrade as idempotent and return the existing record.
+            existing = await self.db.fetchrow(
+                "SELECT * FROM buyers WHERE LOWER(email) = LOWER($1)", email
+            )
+            buyer = (
+                await self.get_buyer_by_id(existing["id"], organization_id=lead_org)
+                if existing else None
+            )
+
+        # The upgrade moves the prospect out of the prospect pool (soft-delete;
+        # the row is restorable from the trash page).
+        from leads.service import LeadService
+
+        await LeadService(self.db).soft_delete_lead(
+            lead_id, organization_id=organization_id
+        )
+
+        return buyer
 
     async def get_buyer_by_id(
         self, buyer_id: str, organization_id: Optional[str] = None
