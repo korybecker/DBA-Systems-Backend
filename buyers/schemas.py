@@ -50,7 +50,9 @@ class BuyerSignupRequest(BaseModel):
 
     full_name: str = Field(..., min_length=1, max_length=200, description="Buyer full name")
     phone: str = Field(..., min_length=7, max_length=30, description="Buyer phone number")
-    email: str = Field(..., max_length=254, description="Buyer email address")
+    email: Optional[str] = Field(
+        None, max_length=254, description="Buyer email address (optional)"
+    )
     markets: list[BuyerMarketInput] = Field(
         ..., min_length=1, description="Markets the buyer wants blasts for (min 1)"
     )
@@ -58,10 +60,14 @@ class BuyerSignupRequest(BaseModel):
     @field_validator("email", mode="before")
     @classmethod
     def normalize_email(cls, v: Optional[str]) -> Optional[str]:
-        """Lowercase emails so dedup is case-insensitive (matches operators.email)."""
+        """Lowercase emails so dedup is case-insensitive (matches operators.email).
+
+        Blank/whitespace collapses to None so buyers without an email store NULL
+        (a buyer is not required to have one)."""
         if v is None:
             return None
-        return str(v).strip().lower()
+        cleaned = str(v).strip().lower()
+        return cleaned or None
 
 
 class BuyerCreateRequest(BuyerSignupRequest):
@@ -83,7 +89,7 @@ class BuyerResponse(BaseModel):
     organization_id: Optional[str] = None
     full_name: str
     phone: str
-    email: str
+    email: Optional[str] = None
     source: str
     markets: list[BuyerMarketResponse] = Field(default_factory=list)
     created_at: str
@@ -113,7 +119,8 @@ class BuyerUpdateRequest(BaseModel):
     def normalize_email(cls, v: Optional[str]) -> Optional[str]:
         if v is None:
             return None
-        return str(v).strip().lower()
+        cleaned = str(v).strip().lower()
+        return cleaned or None
 
 
 class BlastTriggerRequest(BaseModel):

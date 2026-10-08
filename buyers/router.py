@@ -172,10 +172,12 @@ async def create_buyer(
     status_code=status.HTTP_201_CREATED,
     summary="Upgrade a prospect lead to a buyer (power dialer)",
     description=(
-        "Creates a buyer from a prospect lead's contact info (name/phone/email) "
-        "and derives the market from the lead address, then soft-deletes the "
-        "prospect lead. Scoped by prospect access so dialer operators can "
-        "qualify a serious buyer (not just admins)."
+        "Creates a buyer from a prospect lead's contact info (name/phone, plus "
+        "email when present) and derives the market from the lead address, then "
+        "soft-deletes the prospect lead. Email is optional, so a buyer-list "
+        "prospect with only a name and phone can still be qualified. Scoped by "
+        "prospect access so dialer operators can qualify a serious buyer (not "
+        "just admins)."
     ),
 )
 async def create_buyer_from_lead(
@@ -188,7 +190,7 @@ async def create_buyer_from_lead(
 
     Prospect-scope endpoint backing the power dialer's "Qualify to Buyer"
     action. 404 when the lead is missing; 422 when the lead lacks a
-    name/phone/email a buyer record requires.
+    name/phone a buyer record requires (email is optional).
     """
     service = BuyerService(get_db(request))
     try:

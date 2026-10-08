@@ -84,7 +84,7 @@ class BuyerService:
         self,
         full_name: str,
         phone: str,
-        email: str,
+        email: Optional[str],
         markets: list[dict],
         source: str = "manual",
         organization_id: Optional[str] = None,
@@ -92,20 +92,26 @@ class BuyerService:
         """
         Insert a buyer plus their markets in one transaction.
 
-        Email identity rules (mirrors the agents restore-on-rescrape pattern):
+        Email is optional (buyers qualified from a buyer list may only have a
+        name and phone): a blank/None email is stored as NULL and skipped by
+        the email-identity rules below. When an email is present it must be
+        unique among active buyers:
         - active buyer with this email -> raise BuyerEmailTakenError
         - soft-deleted buyer with this email -> restore the row, replace
           markets, and update the contact fields (re-subscription)
-        - no match -> fresh insert
+        - no match (or no email) -> fresh insert
 
         Returns the created buyer (with markets) or None on unexpected failure.
         """
         now = datetime.now(timezone.utc).isoformat()
+        email = (email or "").strip() or None
 
-        existing = await self.db.fetchrow(
-            "SELECT * FROM buyers WHERE LOWER(email) = LOWER($1)",
-            email,
-        )
+        existing = None
+        if email:
+            existing = await self.db.fetchrow(
+                "SELECT * FROM buyers WHERE LOWER(email) = LOWER($1)",
+                email,
+            )
 
         if existing and existing.get("deleted_at") is None:
             raise BuyerEmailTakenError(email)
@@ -169,8 +175,10 @@ class BuyerService:
         promoted owner_name/owner_phone (set when a contact is verified or
         called), then fall back to the first potential_contacts entry (bulk
         imports store identity there). owner_email comes from the CSV Email
-        column. The lead's address yields the (city, state) market so the new
-        buyer can receive blasts for that market.
+        column and is optional — a buyer-list prospect frequently has only a
+        name and phone, and the upgrade must still succeed. The lead's address
+        yields the (city, state) market so the new buyer can receive blasts for
+        that market.
 
         Idempotent: qualifying a lead whose email is already an active buyer
         returns that buyer instead of raising a duplicate-email error. On
@@ -189,7 +197,7 @@ class BuyerService:
 
         full_name = (lead.get("owner_name") or "").strip()
         phone = (lead.get("owner_phone") or "").strip()
-        email = (lead.get("owner_email") or "").strip()
+        email = (lead.get("owner_email") or "").strip() or None
 
         potential = lead.get("potential_contacts")
         if potential and (not full_name or not phone):
@@ -208,8 +216,6 @@ class BuyerService:
             missing.append("name")
         if not phone:
             missing.append("phone")
-        if not email:
-            missing.append("email")
         if missing:
             raise BuyerLeadIncompleteError(missing)
 
@@ -225,8 +231,12 @@ class BuyerService:
         except BuyerEmailTakenError:
             # Already a buyer (e.g. a retry after a partial upgrade) — treat the
             # upgrade as idempotent and return the existing record.
-            existing = await self.db.fetchrow(
-                "SELECT * FROM buyers WHERE LOWER(email) = LOWER($1)", email
+            existing = (
+                await self.db.fetchrow(
+                    "SELECT * FROM buyers WHERE LOWER(email) = LOWER($1)", email
+                )
+                if email
+                else None
             )
             buyer = (
                 await self.get_buyer_by_id(existing["id"], organization_id=lead_org)
@@ -441,6 +451,9 @@ class BuyerService:
           a whole-state market (city NULL) matches every city in that state
         - buyers with organization_id NULL (shared pool) match every org;
           org-scoped buyers match only their own org's leads
+        - buyers without an email are skipped: blasts are email-only, so an
+          email-less buyer (e.g. qualified from a buyer list) has no address to
+          send to until one is added on the Buyers page
         """
         city, state = parse_address_market(address)
         if not state:
@@ -453,6 +466,7 @@ class BuyerService:
             FROM buyers b
             JOIN buyer_markets bm ON bm.buyer_id = b.id
             WHERE b.deleted_at IS NULL
+              AND b.email IS NOT NULL AND b.email <> ''
               AND bm.state = $1
               AND (bm.city IS NULL OR LOWER(bm.city) = LOWER($2::TEXT))
               AND ($3::TEXT IS NULL OR b.organization_id IS NULL OR b.organization_id = $3)
