@@ -52,7 +52,9 @@ router = APIRouter(prefix="/api/buyers", tags=["buyers"])
     description=(
         "Creates a buyer with their markets from the main website signup form. "
         "No auth required; rate-limited per IP. Shared-pool buyers (NULL org) "
-        "receive blasts for every organization's leads."
+        "receive blasts for every organization's leads. `buyer_type` is "
+        "'buyer' or 'developer'; `is_nationwide` (with an empty markets list) "
+        "makes the buyer match every market."
     ),
 )
 async def signup_buyer(
@@ -76,6 +78,8 @@ async def signup_buyer(
             email=data.email,
             markets=[m.model_dump() for m in data.markets],
             source="public_form",
+            buyer_type=data.buyer_type,
+            is_nationwide=data.is_nationwide,
             organization_id=None,
         )
     except BuyerEmailTakenError:
@@ -149,6 +153,8 @@ async def create_buyer(
             email=data.email,
             markets=[m.model_dump() for m in data.markets],
             source="manual",
+            buyer_type=data.buyer_type,
+            is_nationwide=data.is_nationwide,
             organization_id=current_user.get("organization_id"),
         )
     except BuyerEmailTakenError:

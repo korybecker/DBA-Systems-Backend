@@ -87,6 +87,8 @@ class BuyerService:
         email: Optional[str],
         markets: list[dict],
         source: str = "manual",
+        buyer_type: str = "buyer",
+        is_nationwide: bool = False,
         organization_id: Optional[str] = None,
     ) -> Optional[dict]:
         """
@@ -101,10 +103,15 @@ class BuyerService:
           markets, and update the contact fields (re-subscription)
         - no match (or no email) -> fresh insert
 
+        `buyer_type` is 'buyer' or 'developer'; `is_nationwide` flags a buyer
+        who receives every blast regardless of market (markets are typically
+        empty in that case).
+
         Returns the created buyer (with markets) or None on unexpected failure.
         """
         now = datetime.now(timezone.utc).isoformat()
         email = (email or "").strip() or None
+        nationwide_flag = 1 if is_nationwide else 0
 
         existing = None
         if email:
@@ -123,10 +130,11 @@ class BuyerService:
                 """
                 UPDATE buyers
                 SET full_name = $1, phone = $2, email = $3,
-                    source = $4, updated_at = $5, deleted_at = NULL
-                WHERE id = $6
+                    source = $4, buyer_type = $5, is_nationwide = $6,
+                    updated_at = $7, deleted_at = NULL
+                WHERE id = $8
                 """,
-                full_name, phone, email, source, now, buyer_id,
+                full_name, phone, email, source, buyer_type, nationwide_flag, now, buyer_id,
             )
             await self.db.execute(
                 "DELETE FROM buyer_markets WHERE buyer_id = $1", buyer_id
@@ -148,11 +156,11 @@ class BuyerService:
                         """
                         INSERT INTO buyers (
                             id, organization_id, full_name, phone, email,
-                            source, created_at, updated_at
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+                            source, buyer_type, is_nationwide, created_at, updated_at
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
                         """,
                         buyer_id, organization_id, full_name, phone, email,
-                        source, now,
+                        source, buyer_type, nationwide_flag, now,
                     )
                     for market in markets:
                         await conn.execute(
@@ -366,10 +374,15 @@ class BuyerService:
         params: list = []
         param_idx = 1
 
-        for key in ("full_name", "phone", "email"):
+        for key in ("full_name", "phone", "email", "buyer_type", "is_nationwide"):
             if key in fields:
+                value = fields[key]
+                # is_nationwide is INTEGER 0/1 in the DB; asyncpg binds Python
+                # bool as boolean, so coerce explicitly.
+                if key == "is_nationwide":
+                    value = 1 if value else 0
                 set_clauses.append(f"{key} = ${param_idx}")
-                params.append(fields[key])
+                params.append(value)
                 param_idx += 1
 
         set_clauses.append(f"updated_at = ${param_idx}")
@@ -449,6 +462,8 @@ class BuyerService:
         - state must equal the buyer market's state
         - a city-specific market matches the exact city (case-insensitive);
           a whole-state market (city NULL) matches every city in that state
+        - a nationwide buyer (is_nationwide = 1) matches every lead regardless
+          of state/city, even with no markets
         - buyers with organization_id NULL (shared pool) match every org;
           org-scoped buyers match only their own org's leads
         - buyers without an email are skipped: blasts are email-only, so an
@@ -462,13 +477,19 @@ class BuyerService:
         rows = await self.db.fetch(
             """
             SELECT DISTINCT b.id, b.full_name, b.phone, b.email,
-                   b.organization_id, b.created_at, b.updated_at, b.source
+                   b.organization_id, b.created_at, b.updated_at, b.source,
+                   b.buyer_type, b.is_nationwide
             FROM buyers b
-            JOIN buyer_markets bm ON bm.buyer_id = b.id
+            LEFT JOIN buyer_markets bm ON bm.buyer_id = b.id
             WHERE b.deleted_at IS NULL
               AND b.email IS NOT NULL AND b.email <> ''
-              AND bm.state = $1
-              AND (bm.city IS NULL OR LOWER(bm.city) = LOWER($2::TEXT))
+              AND (
+                    b.is_nationwide = 1
+                    OR (
+                      bm.state = $1
+                      AND (bm.city IS NULL OR LOWER(bm.city) = LOWER($2::TEXT))
+                    )
+                  )
               AND ($3::TEXT IS NULL OR b.organization_id IS NULL OR b.organization_id = $3)
             ORDER BY b.created_at ASC
             """,
