@@ -569,6 +569,38 @@ class MetaAdsNotConfiguredError(Exception):
     """Raised when a sync is requested but Meta ad credentials are unset."""
 
 
+class MetaAdsAPIError(MetaAdsError):
+    """
+    A structured Meta Graph API error response (HTTP 4xx/5xx).
+
+    Carries Meta's own error envelope (code / error_subcode / message /
+    fbtrace_id) so the billing layer can log an actionable reason without the
+    token ever leaking (the access token is redacted from the message). The
+    message is logged server-side only — it is never placed in a client-facing
+    RFC 7807 detail (backend/AGENTS.md error-surface rule, ASVS V7.4.1).
+    """
+
+    def __init__(self, status_code: int, code: Any, error_subcode: Any,
+                 message: Optional[str], fbtrace_id: Any):
+        self.status_code = status_code
+        self.code = code
+        self.error_subcode = error_subcode
+        self.message = message
+        self.fbtrace_id = fbtrace_id
+        super().__init__(str(self))
+
+    def __str__(self) -> str:
+        parts = [f"HTTP {self.status_code}"]
+        if self.code is not None:
+            parts.append(f"code {self.code}")
+        if self.error_subcode is not None:
+            parts.append(f"subcode {self.error_subcode}")
+        parts.append(self.message or "unknown error")
+        if self.fbtrace_id:
+            parts.append(f"fbtrace {self.fbtrace_id}")
+        return "Meta API error: " + "; ".join(str(part) for part in parts)
+
+
 class MetaAdsService:
     """
     Read-only client for Meta Marketing API account-level ad spend.
@@ -635,8 +667,19 @@ class MetaAdsService:
         async with httpx.AsyncClient(timeout=30.0) as client:
             while url:
                 resp = await client.get(url, params=params)
-                resp.raise_for_status()
-                payload = resp.json()
+                # Surface Meta's structured error envelope instead of a bare
+                # 4xx: the billing layer logs code/message/fbtrace_id so a
+                # misconfigured token/ad account is diagnosable (the token is
+                # redacted before the message leaves this method).
+                if resp.status_code >= 400:
+                    raise self._api_error(resp)
+
+                try:
+                    payload = resp.json()
+                except ValueError as exc:
+                    raise MetaAdsError(
+                        "Meta returned a malformed (non-JSON) insights response."
+                    ) from exc
 
                 for row in payload.get("data", []):
                     normalized = self._normalize_spend_record(row)
@@ -648,6 +691,45 @@ class MetaAdsService:
                 params = None
 
         return records
+
+    def _redact(self, text: Optional[str]) -> Optional[str]:
+        """Remove the access token from any Meta-supplied text before logging."""
+        if not text:
+            return text
+        token = self.access_token
+        if token and token in text:
+            return text.replace(token, "***")
+        return text
+
+    def _api_error(self, response: "httpx.Response") -> MetaAdsAPIError:
+        """Parse a non-2xx Graph response into a structured, redacted error."""
+        code = error_subcode = fbtrace_id = None
+        message: Optional[str] = None
+
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+
+        if isinstance(body, dict):
+            error = body.get("error")
+            if isinstance(error, dict):
+                message = error.get("message")
+                code = error.get("code")
+                error_subcode = error.get("error_subcode")
+                fbtrace_id = error.get("fbtrace_id")
+
+        if not message:
+            # Fall back to the raw body (truncated) so there is always a clue.
+            message = (response.text or "")[:300] or "Unknown Meta API error"
+
+        return MetaAdsAPIError(
+            status_code=response.status_code,
+            code=code,
+            error_subcode=error_subcode,
+            message=self._redact(message),
+            fbtrace_id=fbtrace_id,
+        )
 
     @staticmethod
     def _normalize_spend_record(record: Any) -> Optional[dict]:

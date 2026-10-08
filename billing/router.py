@@ -352,7 +352,11 @@ async def sync_meta_usage(
                 status_code=502,
                 error_type=f"{ERROR_BASE}/billing-sync-failed",
                 title="Meta Sync Failed",
-                detail="Could not retrieve ad spend from Meta. Try again later.",
+                detail=(
+                    "Could not retrieve ad spend from Meta. Verify "
+                    "META_AD_ACCOUNT_ID and that FACEBOOK_ACCESS_TOKEN has the "
+                    "ads_read permission; the server logs record Meta's error code."
+                ),
                 instance="/api/billing/meta-usage/sync",
             ),
         )

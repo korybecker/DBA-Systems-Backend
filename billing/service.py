@@ -37,6 +37,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import httpx
 
 from facebook_leads.service import (
+    MetaAdsAPIError,
     MetaAdsError,
     MetaAdsNotConfiguredError,
     get_meta_ads_service,
@@ -620,7 +621,7 @@ class BillingService:
         except httpx.HTTPError as e:
             # Log the type server-side only; the upstream body never reaches
             # the client (ASVS V7.4.1) — the router raises a generic 502.
-            print(f"[WARNING] Twilio usage sync failed: {type(e).__name__}")
+            print(f"[WARNING] Twilio usage sync failed: {type(e).__name__}", flush=True)
             raise TwilioSyncError() from e
 
         return {
@@ -652,7 +653,11 @@ class BillingService:
             result = await self.sync_twilio_usage()
             return {"configured": True, "stale": False, "synced_at": result["synced_at"]}
         except (TwilioSyncError, TwilioNotConfiguredError) as e:
-            print(f"[WARNING] Twilio usage auto-sync failed; serving stale snapshots: {type(e).__name__}")
+            print(
+                f"[WARNING] Twilio usage auto-sync failed; serving stale "
+                f"snapshots: {type(e).__name__}",
+                flush=True,
+            )
             return {"configured": True, "stale": True, "synced_at": health["synced_at"]}
 
     # ── Meta ad spend ─────────────────────────────────────────────────────
@@ -724,11 +729,24 @@ class BillingService:
                     synced_at,
                 )
                 upserted += 1
+        except MetaAdsAPIError as e:
+            # Meta returned a structured error (bad token, missing ads_read,
+            # invalid/inaccessible ad account, rate limit, ...). Log the full
+            # redacted envelope + fbtrace_id so the cause is diagnosable in
+            # the server logs; the client only ever sees a generic 502
+            # (backend/AGENTS.md error-surface rule, ASVS V7.4.1).
+            print(f"[WARNING] Meta ad spend sync failed: {e}", flush=True)
+            raise MetaSyncError(str(e)) from e
         except httpx.HTTPError as e:
-            # Log the type server-side only; upstream bodies never reach the
-            # client (ASVS V7.4.1) — the router raises a generic 502.
-            print(f"[WARNING] Meta ad spend sync failed: {type(e).__name__}")
+            print(
+                f"[WARNING] Meta ad spend sync failed (transport): "
+                f"{type(e).__name__}: {e}",
+                flush=True,
+            )
             raise MetaSyncError() from e
+        except MetaAdsError as e:
+            print(f"[WARNING] Meta ad spend sync failed: {e}", flush=True)
+            raise MetaSyncError(str(e)) from e
 
         return {
             "records_upserted": upserted,
@@ -757,7 +775,11 @@ class BillingService:
             result = await self.sync_meta_spend()
             return {"configured": True, "stale": False, "synced_at": result["synced_at"]}
         except (MetaSyncError, MetaAdsNotConfiguredError, MetaAdsError) as e:
-            print(f"[WARNING] Meta ad spend auto-sync failed; serving stale snapshots: {type(e).__name__}")
+            print(
+                f"[WARNING] Meta ad spend auto-sync failed; serving stale "
+                f"snapshots: {e}",
+                flush=True,
+            )
             return {"configured": True, "stale": True, "synced_at": health["synced_at"]}
 
     @staticmethod
