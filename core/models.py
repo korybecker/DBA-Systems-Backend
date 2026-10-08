@@ -54,6 +54,11 @@ DEFAULT_VOICEMAIL_TTS_MESSAGE = (
 # keeps accidental paste-bombs out of both the DB and the TwiML.
 MAX_VOICEMAIL_TTS_MESSAGE_LENGTH = 1000
 
+# Upper bound for the per-organization Meta lead SMS alert recipients
+# (organizations.facebook_lead_sms_numbers). A sales team needs a handful of
+# phones, not an SMS fan-out; the cap keeps a paste-bomb out of the send loop.
+MAX_FACEBOOK_LEAD_SMS_NUMBERS = 20
+
 
 class BulkActionRequest(BaseModel):
     """Payload for bulk trash operations (restore / permanent delete)."""

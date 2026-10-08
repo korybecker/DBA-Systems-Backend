@@ -36,6 +36,7 @@ from typing import Any, AsyncIterator, Callable, Optional
 import httpx
 
 from core.models import DEFAULT_ORG_ID, resolve_inbound_organization_id
+from facebook_leads.alerts import format_field_data, send_facebook_lead_sms
 from facebook_leads.schemas import (
     ADDRESS_FALLBACK,
     FACEBOOK_LIST_ID,
@@ -84,6 +85,29 @@ class FacebookLeadError(Exception):
 def _normalize_name(name: str) -> str:
     """Lowercase and strip non-alphanumerics so form slugs compare stably."""
     return _NORMALIZE_RE.sub("", (name or "").lower())
+
+
+def _build_instant_form_sms(mapped: MappedLeadFields, form_id: Optional[str]) -> str:
+    """
+    Compose the first alert body: the Meta Instant Form answers as submitted.
+
+    Falls back to the mapped identity fields when the retained raw answers are
+    empty (mock/dev), so the text is never just a bare header.
+    """
+    lines = ["New Facebook Lead"]
+    answer_lines = format_field_data(mapped.field_data)
+    if answer_lines:
+        lines.extend(answer_lines)
+    else:
+        if mapped.owner_name:
+            lines.append(f"Name: {mapped.owner_name}")
+        if mapped.owner_phone:
+            lines.append(f"Phone: {mapped.owner_phone}")
+        if mapped.owner_email:
+            lines.append(f"Email: {mapped.owner_email}")
+    if form_id:
+        lines.append(f"Form: {form_id}")
+    return "\n".join(lines)
 
 
 class FacebookLeadService:
@@ -417,6 +441,15 @@ class FacebookLeadService:
             body=f"{address} came in from a Facebook ad form ({form_id}).",
             entity_id=lead_id,
             lead_id=lead_id,
+        )
+
+        # SMS alert (Settings -> Organization -> Facebook Lead SMS Alerts):
+        # text the org's configured numbers the Instant Form answers. The
+        # website cash-offer completion sends the follow-up address text.
+        await send_facebook_lead_sms(
+            self.db,
+            organization_id=org_id,
+            body=_build_instant_form_sms(mapped, form_id),
         )
         return lead_id
 

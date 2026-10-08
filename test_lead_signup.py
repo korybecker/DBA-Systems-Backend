@@ -23,6 +23,7 @@ Uses the in-memory fake DB pattern from test_facebook_leads.py.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -66,6 +67,8 @@ class FakeDB:
         self.leads: dict[str, dict] = {}
         self.notifications: list[dict] = []
         self.operators: dict[str, dict] = {}
+        # organizations.facebook_lead_sms_numbers (migration 041).
+        self.org_sms_numbers = "[]"
 
     def add_operator(self, op_id, *, org=ORG, role="admin", active=True):
         self.operators[op_id] = {
@@ -109,6 +112,8 @@ class FakeDB:
         if "FROM notification_preferences WHERE organization_id = $1" in q \
                 and "recipient_operator_id IS NULL" in q:
             return None  # missing row = mandatory event enabled
+        if "SELECT facebook_lead_sms_numbers FROM organizations WHERE id = $1" in q:
+            return {"facebook_lead_sms_numbers": self.org_sms_numbers}
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetch(self, query, *params):
@@ -345,6 +350,99 @@ async def _no_match_creates_website_lead():
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# Second SMS alert: address completion for a Meta lead
+# ═════════════════════════════════════════════════════════════════════════════
+
+
+class _FakeTwilio:
+    """Captures send_sms_async calls without touching the network."""
+
+    def __init__(self):
+        self.sent: list[tuple[str, str]] = []
+
+    async def send_sms_async(self, *, to, body, client=None):
+        self.sent.append((to, body))
+        return f"SM_{len(self.sent)}"
+
+
+def _patch_twilio(monkey_module):
+    """Install a capturing TwilioService; returns (fake, restore)."""
+    fake = _FakeTwilio()
+    original = monkey_module.TwilioService
+    monkey_module.TwilioService = lambda: fake
+    return fake, (lambda: setattr(monkey_module, "TwilioService", original))
+
+
+async def _completion_texts_address_to_configured_numbers():
+    from facebook_leads import alerts as alerts_module
+
+    db = make_db_with_operator()
+    db.add_lead("lead-1", notes="Condition: Needs work")
+    db.org_sms_numbers = json.dumps(["5555555555"])
+    service = LeadService(db)
+
+    fake, restore = _patch_twilio(alerts_module)
+    try:
+        await service.signup_lead(
+            full_name="Jane Seller", phone=PHONE,
+            address="123 Main St, Saint Louis, MO", organization_id=ORG,
+        )
+    finally:
+        restore()
+
+    assert [to for to, _ in fake.sent] == ["5555555555"]
+    body = fake.sent[0][1]
+    assert body.startswith("Facebook Lead Address Received")
+    assert "Name: Jane Seller" in body
+    assert "Address: 123 Main St, Saint Louis, MO" in body
+
+
+async def _replayed_completion_sends_no_second_text():
+    from facebook_leads import alerts as alerts_module
+
+    db = make_db_with_operator()
+    db.add_lead("lead-1")
+    db.org_sms_numbers = json.dumps(["5555555555"])
+    service = LeadService(db)
+
+    fake, restore = _patch_twilio(alerts_module)
+    try:
+        await service.signup_lead(
+            full_name="Jane Seller", phone=PHONE,
+            address="123 Main St", organization_id=ORG,
+        )
+        await service.signup_lead(
+            full_name="Jane Seller", phone=PHONE,
+            address="123 Main St", organization_id=ORG,
+        )
+    finally:
+        restore()
+
+    # The replay short-circuits before the SMS path: exactly one text.
+    assert len(fake.sent) == 1
+
+
+async def _non_facebook_match_sends_no_address_text():
+    from facebook_leads import alerts as alerts_module
+
+    db = make_db_with_operator()
+    db.add_lead("lead-1", facebook_lead_id=None, lead_source="Zillow")
+    db.org_sms_numbers = json.dumps(["5555555555"])
+    service = LeadService(db)
+
+    fake, restore = _patch_twilio(alerts_module)
+    try:
+        await service.signup_lead(
+            full_name="Jane Seller", phone=PHONE,
+            address="123 Main St", organization_id=ORG,
+        )
+    finally:
+        restore()
+
+    assert fake.sent == []
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # Router surface
 # ═════════════════════════════════════════════════════════════════════════════
 
@@ -422,6 +520,24 @@ def test_no_match_creates_website_lead():
     import asyncio
 
     asyncio.run(_no_match_creates_website_lead())
+
+
+def test_completion_texts_address_to_configured_numbers():
+    import asyncio
+
+    asyncio.run(_completion_texts_address_to_configured_numbers())
+
+
+def test_replayed_completion_sends_no_second_text():
+    import asyncio
+
+    asyncio.run(_replayed_completion_sends_no_second_text())
+
+
+def test_non_facebook_match_sends_no_address_text():
+    import asyncio
+
+    asyncio.run(_non_facebook_match_sends_no_address_text())
 
 
 def test_router_returns_201_response_model():

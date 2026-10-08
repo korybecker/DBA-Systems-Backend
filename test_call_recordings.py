@@ -36,6 +36,7 @@ Covers the recording-only switch and the auto-TTS voicemail drop end to end:
 Run: pytest backend/test_call_recordings.py
 """
 import asyncio
+import json
 import os
 import sys
 import uuid
@@ -128,12 +129,14 @@ class MockDB:
     # ── seed helpers ────────────────────────────────────────────────────────
     def add_org(self, org_id, name="Org", approved=1, record_calls=1,
                 auto_tts_voicemail=1,
-                voicemail_message=DEFAULT_VOICEMAIL_TTS_MESSAGE):
+                voicemail_message=DEFAULT_VOICEMAIL_TTS_MESSAGE,
+                sms_numbers="[]"):
         self.organizations[org_id] = {
             "id": org_id, "name": name, "is_approved": approved,
             "call_recordings_enabled": record_calls,
             "auto_tts_voicemail_enabled": auto_tts_voicemail,
             "voicemail_tts_message": voicemail_message,
+            "facebook_lead_sms_numbers": sms_numbers,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -229,8 +232,8 @@ class MockDB:
                 "auto_tts_voicemail_enabled": org["auto_tts_voicemail_enabled"],
                 "voicemail_tts_message": org["voicemail_tts_message"],
             }
-        # Admin full settings read (all three columns)
-        if "SELECT call_recordings_enabled, auto_tts_voicemail_enabled, voicemail_tts_message FROM organizations WHERE id = $1" in q:
+        # Admin full settings read (all four columns)
+        if "SELECT call_recordings_enabled, auto_tts_voicemail_enabled, voicemail_tts_message, facebook_lead_sms_numbers FROM organizations WHERE id = $1" in q:
             org = self.organizations.get(str(params[0]))
             return dict(org) if org else None
         # handle_amd org resolution for the voicemail-drop toggle
@@ -282,10 +285,12 @@ class MockDB:
         q = " ".join(query.split())
         if "INSERT INTO organizations" in q and "ON CONFLICT (id) DO UPDATE" in q:
             # params: id, name, created_at, record_bit, auto_bit, message,
-            # default_message (None = leave unchanged via COALESCE).
+            # default_message, sms_numbers_json (None = leave unchanged via
+            # COALESCE).
             org_id = str(params[0])
             record, auto, message = params[3], params[4], params[5]
             default_message = params[6]
+            sms_numbers = params[7]
             org = self.organizations.get(org_id)
             if org is None:
                 self.add_org(
@@ -293,6 +298,7 @@ class MockDB:
                     record_calls=1 if record is None else record,
                     auto_tts_voicemail=1 if auto is None else auto,
                     voicemail_message=message or default_message,
+                    sms_numbers=sms_numbers or "[]",
                 )
             else:
                 if record is not None:
@@ -301,6 +307,8 @@ class MockDB:
                     org["auto_tts_voicemail_enabled"] = auto
                 if message is not None:
                     org["voicemail_tts_message"] = message
+                if sms_numbers is not None:
+                    org["facebook_lead_sms_numbers"] = sms_numbers
             return "INSERT 0 1"
         if "INSERT INTO active_call_sessions" in q:
             return "INSERT 0 1"
@@ -476,6 +484,7 @@ def _settings_http_scenario():
         "call_recordings_enabled": True,
         "auto_tts_voicemail_enabled": True,
         "voicemail_tts_message": DEFAULT_VOICEMAIL_TTS_MESSAGE,
+        "facebook_lead_sms_numbers": [],
     }
     r = client.get("/api/admin/settings", headers=admin_h)
     assert r.status_code == 200, r.text
@@ -507,6 +516,7 @@ def _settings_http_scenario():
         "call_recordings_enabled": True,
         "auto_tts_voicemail_enabled": False,
         "voicemail_tts_message": custom,
+        "facebook_lead_sms_numbers": [],
     }
     assert db.organizations["org-1"]["auto_tts_voicemail_enabled"] == 0
     assert db.organizations["org-1"]["voicemail_tts_message"] == custom
@@ -518,6 +528,34 @@ def _settings_http_scenario():
         "/api/admin/settings", json={"voicemail_tts_message": "x" * 1001}, headers=admin_h
     )
     assert r.status_code == 422, r.text
+
+    # Meta/Facebook lead SMS alert numbers: set, validate, then clear.
+    r = client.patch(
+        "/api/admin/settings",
+        json={"facebook_lead_sms_numbers": ["5555555555", "4444444444"]},
+        headers=admin_h,
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["facebook_lead_sms_numbers"] == ["5555555555", "4444444444"]
+    assert db.organizations["org-1"]["facebook_lead_sms_numbers"] == json.dumps(
+        ["5555555555", "4444444444"]
+    )
+
+    r = client.patch(
+        "/api/admin/settings",
+        json={"facebook_lead_sms_numbers": ["123"]},
+        headers=admin_h,
+    )
+    assert r.status_code == 422, r.text
+
+    r = client.patch(
+        "/api/admin/settings",
+        json={"facebook_lead_sms_numbers": []},
+        headers=admin_h,
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["facebook_lead_sms_numbers"] == []
+    assert db.organizations["org-1"]["facebook_lead_sms_numbers"] == "[]"
 
     # Non-admin -> 403 RFC 7807.
     r = client.get("/api/admin/settings", headers=emp_h)

@@ -6,16 +6,43 @@ Pydantic V2 models for the admin team-management endpoints.
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 from pydantic import BaseModel, Field, field_validator
 
-from core.models import MAX_VOICEMAIL_TTS_MESSAGE_LENGTH
+from core.models import (
+    MAX_FACEBOOK_LEAD_SMS_NUMBERS,
+    MAX_VOICEMAIL_TTS_MESSAGE_LENGTH,
+)
 from core.validation import (
     MAX_PASSWORD_LENGTH,
     MIN_PASSWORD_LENGTH,
     validate_password_strength,
 )
+
+# A Meta lead SMS alert number: 10–15 digits after punctuation is stripped, so
+# US local, US 1-prefixed, and E.164 international forms are all accepted.
+_PHONE_DIGITS_RE = re.compile(r"\D")
+
+
+def _normalize_sms_numbers(numbers: list[str]) -> list[str]:
+    """Trim, validate, and de-duplicate alert numbers (order preserved)."""
+    cleaned: list[str] = []
+    for raw in numbers:
+        number = str(raw).strip()
+        if not number:
+            continue
+        digits = _PHONE_DIGITS_RE.sub("", number)
+        if not 10 <= len(digits) <= 15:
+            raise ValueError(f"Invalid phone number: {raw}")
+        if number not in cleaned:
+            cleaned.append(number)
+    if len(cleaned) > MAX_FACEBOOK_LEAD_SMS_NUMBERS:
+        raise ValueError(
+            f"A maximum of {MAX_FACEBOOK_LEAD_SMS_NUMBERS} alert numbers is allowed."
+        )
+    return cleaned
 
 
 VALID_ROLES = ("admin", "manager", "employee")
@@ -102,6 +129,11 @@ class OrgSettingsResponse(BaseModel):
         ...,
         description="Script the automatic voicemail drop speaks.",
     )
+    facebook_lead_sms_numbers: list[str] = Field(
+        default_factory=list,
+        description="Phone numbers that receive Meta/Facebook lead SMS alerts "
+                    "(empty disables the alerts).",
+    )
 
 
 class OrgSettingsUpdateRequest(BaseModel):
@@ -128,3 +160,16 @@ class OrgSettingsUpdateRequest(BaseModel):
         description="Script the automatic voicemail drop speaks "
                     "(1–1000 characters).",
     )
+    facebook_lead_sms_numbers: Optional[list[str]] = Field(
+        default=None,
+        description="Replace the organization's Meta/Facebook lead SMS alert "
+                    "numbers (up to 20; an empty list clears them). Omit to "
+                    "leave the current numbers unchanged.",
+    )
+
+    @field_validator("facebook_lead_sms_numbers")
+    @classmethod
+    def _validate_sms_numbers(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        if v is None:
+            return None
+        return _normalize_sms_numbers(v)

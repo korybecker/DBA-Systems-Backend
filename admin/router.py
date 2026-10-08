@@ -242,5 +242,6 @@ async def update_settings(
         call_recordings_enabled=data.call_recordings_enabled,
         auto_tts_voicemail_enabled=data.auto_tts_voicemail_enabled,
         voicemail_tts_message=data.voicemail_tts_message,
+        facebook_lead_sms_numbers=data.facebook_lead_sms_numbers,
     )
     return OrgSettingsResponse(**settings)

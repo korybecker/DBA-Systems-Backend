@@ -1011,6 +1011,31 @@ class LeadService:
                 "Property-completed notification emit failed for lead %s", lead_id
             )
 
+        # Second SMS alert of the lead-alert pair: the Meta Instant Form text
+        # was sent when the lead was ingested; now send the website-submitted
+        # address. Only for a Meta lead being completed (the two-step funnel);
+        # a phone match on a non-Facebook lead has no first text to follow up.
+        if match.get("facebook_lead_id"):
+            try:
+                from facebook_leads.alerts import send_facebook_lead_sms
+
+                sms_lines = ["Facebook Lead Address Received"]
+                if new_name:
+                    sms_lines.append(f"Name: {new_name}")
+                phone = (match.get("owner_phone") or "").strip()
+                if phone:
+                    sms_lines.append(f"Phone: {phone}")
+                sms_lines.append(f"Address: {new_address or address}")
+                await send_facebook_lead_sms(
+                    self.db,
+                    organization_id=match.get("organization_id") or DEFAULT_ORG_ID,
+                    body="\n".join(sms_lines),
+                )
+            except Exception:
+                logger.exception(
+                    "Website-completion SMS emit failed for lead %s", lead_id
+                )
+
         return {
             "lead_id": lead_id,
             "matched": True,
