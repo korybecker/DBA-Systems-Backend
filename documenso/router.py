@@ -13,10 +13,16 @@ import os
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 
-from core.deps import get_db, get_current_user
+from core.deps import get_db, get_current_user, require_manager_or_admin
 from core.errors import problem as create_problem_detail
 from core.errors import problem as create_problem_detail
-from .schemas import DraftOfferRequest, PreviewOfferRequest, SendOfferRequest
+from .schemas import (
+    DraftOfferRequest,
+    PreviewOfferRequest,
+    SendOfferRequest,
+    TemplateSourceRequest,
+    TemplateSourceResponse,
+)
 from .service import OfferService, OfferError
 
 logger = logging.getLogger(__name__)
@@ -90,6 +96,26 @@ def _raise_offer_error(e: OfferError, instance: str) -> None:
     )
 
 
+def _assert_can_customize(req, current_user: dict, instance: str) -> None:
+    """
+    Per-generation document editing (custom_html) is a manager/admin
+    capability. Server-side enforcement is the gate; the frontend merely hides
+    the editor for employees. A request that carries custom_html without the
+    required role is rejected 403 before any render.
+    """
+    if getattr(req, "custom_html", None) and current_user.get("role") not in ("admin", "manager"):
+        raise HTTPException(
+            status_code=403,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail="Manager or administrator role required to customize document content.",
+                instance=instance,
+            ),
+        )
+
+
 @router.post("/draft-offer")
 async def draft_offer(
     req: DraftOfferRequest,
@@ -104,6 +130,7 @@ async def draft_offer(
     Protected: dispatches real email from the company domain (P0-1).
     """
     service = OfferService(get_db(request))
+    _assert_can_customize(req, current_user, request.url.path)
     try:
         return await service.send_draft_offer(
             req, organization_id=current_user.get("organization_id")
@@ -127,6 +154,7 @@ async def send_offer(
     Protected: dispatches legally-binding e-signature envelopes (P0-1).
     """
     service = OfferService(get_db(request))
+    _assert_can_customize(req, current_user, request.url.path)
     try:
         return await service.send_offer(
             req,
@@ -154,6 +182,7 @@ async def preview_offer(
     Protected: JWT required; resolution is org-scoped and read-only.
     """
     service = OfferService(get_db(request))
+    _assert_can_customize(req, current_user, request.url.path)
     try:
         result = await service.preview_offer(
             req, organization_id=current_user.get("organization_id")
@@ -165,6 +194,31 @@ async def preview_offer(
         media_type="application/pdf",
         headers={"Content-Disposition": f'inline; filename="{result["filename"]}"'},
     )
+
+
+@router.post(
+    "/template-source",
+    response_model=TemplateSourceResponse,
+    summary="Base contract template source for the document editor",
+)
+async def template_source(
+    req: TemplateSourceRequest,
+    request: Request,
+    current_user: dict = Depends(require_manager_or_admin),
+):
+    """
+    Return the untouched base template source a given deal configuration would
+    render. Seeds the Documents-page editor: the operator edits a per-generation
+    copy returned as `custom_html`; the base template file is never modified.
+
+    Manager/admin only (P: document editing is a leadership capability).
+    """
+    service = OfferService(get_db(request))
+    contract_type = "agent" if req.dialer_source == "agents" else "dts"
+    try:
+        return await service.get_template_source(req, contract_type)
+    except OfferError as e:
+        _raise_offer_error(e, request.url.path)
 
 
 @router.post("/webhook")

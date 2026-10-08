@@ -16,6 +16,17 @@ PLACEHOLDER_TOKENS = (
 )
 
 class LOIGenerator:
+    # template_key (contract_templates registry) -> on-disk base template file.
+    # The base files are the immutable source of truth; per-generation edits
+    # (html_override) are rendered from string and never touch these files.
+    TEMPLATE_FILENAMES = {
+        "dts_purchase_agreement": "dts_purchase_agreement.html",
+        "agent_purchase_agreement": "agent_purchase_agreement.html",
+        "creative_agent_agreement": "creative_agent_agreement.html",
+        "novation_agreement": "novation_agreement.html",
+        "cash_purchase_agreement": "cash_purchase_agreement.html",
+    }
+
     ATTORNEY_STATES = {"GA", "NY", "NC", "SC", "MA", "CT", "DE", "ME", "MD", "NH", "NJ", "RI", "VT", "WV"}
     EST_STATES = {"GA", "NY", "NC", "SC", "FL", "VA", "MA", "CT", "DE", "MD", "NH", "NJ", "PA", "RI", "VT", "WV", "OH", "MI", "IN"}
     CST_STATES = {"TN", "TX", "AL", "MS", "IL", "OK", "MO", "AR", "LA", "KS", "NE", "IA", "MN", "WI"}
@@ -59,6 +70,44 @@ class LOIGenerator:
         elif state_code in self.MST_STATES: return "MST"
         return "PST"
 
+    @staticmethod
+    def select_template_name(contract_type: str, creative_deal: bool = False, novation_deal: bool = False) -> str:
+        """
+        Map a contract type + deal flags to the base template filename.
+        Creative and novation deals only apply to agent-dialer offers (they are
+        structurally agent agreements); every other contract falls back to the
+        agent or direct-to-seller purchase agreement.
+        """
+        if creative_deal and contract_type == "agent":
+            return "creative_agent_agreement.html"
+        if novation_deal and contract_type == "agent":
+            return "novation_agreement.html"
+        return "agent_purchase_agreement.html" if contract_type == "agent" else "dts_purchase_agreement.html"
+
+    @classmethod
+    def template_name_for_key(cls, template_key: str) -> str:
+        filename = cls.TEMPLATE_FILENAMES.get(template_key)
+        if not filename:
+            raise ValueError(f"Unknown template_key '{template_key}'.")
+        return filename
+
+    def read_template_source(self, template_key: str) -> str:
+        """
+        Return the untouched base template source for `template_key` straight
+        from disk. Used to seed the per-generation document editor; the file is
+        never written back, so the base template always remains the original.
+        """
+        filename = self.template_name_for_key(template_key)
+        return (self.template_dir / filename).read_text(encoding="utf-8")
+
+    def validate_template_source(self, source: str) -> None:
+        """
+        Raise jinja2.TemplateSyntaxError when `source` is not valid Jinja/HTML.
+        Called before a customized render so the operator gets a clear 422
+        instead of a 500 at PDF time.
+        """
+        self.env.parse(source)
+
     def generate_pdf_bytes(self, html_content: str) -> bytes:
         from weasyprint import HTML
         """
@@ -77,6 +126,7 @@ class LOIGenerator:
         due_diligence_days: int,
         lead_data: Optional[Dict[str, Any]] = None,
         contract_type: str = "dts",
+        html_override: Optional[str] = None,
         **kwargs
     ) -> str:
         # Creative (seller-financing) and novation (renovate/flip) deals are
@@ -85,13 +135,17 @@ class LOIGenerator:
         # existing template selection unchanged.
         creative_deal = bool(kwargs.get("creative_deal", False)) and contract_type == "agent"
         novation_deal = bool(kwargs.get("novation_deal", False)) and contract_type == "agent"
-        if creative_deal:
-            template_name = "creative_agent_agreement.html"
-        elif novation_deal:
-            template_name = "novation_agreement.html"
+        template_name = self.select_template_name(contract_type, creative_deal, novation_deal)
+
+        # Per-generation customization: when the operator supplied an edited
+        # copy of the base template, render it from string instead of the
+        # on-disk file. The base template on disk is never modified. Rendering
+        # stays Jinja so variables and the {% raw %} Documenso tokens behave
+        # exactly as the base would (and the is_draft branch still works).
+        if html_override:
+            template = self.env.from_string(html_override)
         else:
-            template_name = "agent_purchase_agreement.html" if contract_type == "agent" else "dts_purchase_agreement.html"
-        template = self.env.get_template(template_name)
+            template = self.env.get_template(template_name)
         lead = lead_data or {}
 
         state_code = lead.get("state") or self._extract_state(address)

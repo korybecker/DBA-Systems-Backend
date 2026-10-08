@@ -64,10 +64,33 @@ class NovationTermsMixin(BaseModel):
         return self
 
 
-class DraftOfferRequest(CreativeTermsMixin, NovationTermsMixin):
+class DocumentCustomizationMixin(BaseModel):
+    """
+    Per-generation document editing shared by all three offer paths.
+
+    `custom_html` is an operator-edited copy of the selected base template
+    (seeded from POST /api/documenso/template-source). When present the server
+    renders it from string with the normal Jinja context; the base template
+    file is never modified, so the original always remains intact. Editing is
+    restricted to manager/admin roles at the router layer.
+
+    `property_address` supplies the subject property when no lead/agent record
+    is selected (manual-entry mode).
+    """
+    custom_html: Optional[str] = Field(
+        default=None,
+        description="Operator-edited base-template HTML rendered for this generation only; the base template file is never modified",
+    )
+    property_address: Optional[str] = Field(
+        default=None,
+        description="Subject property address used when no lead/agent record is selected (manual entry)",
+    )
+
+
+class DraftOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, NovationTermsMixin):
     """Draft path payload — flat PDF compiled in RAM and emailed to the
     listing agent via Resend. Never touches Documenso."""
-    prospect_or_lead_id: str
+    prospect_or_lead_id: Optional[str] = Field(default=None, description="Lead/agent id to resolve; omit for manual entry")
     dialer_source: Optional[str] = "prospects"  # "prospects" vs "agents"
     purchase_price: float
     # None means "unset" — the service falls back to the org-scoped contract
@@ -82,10 +105,10 @@ class DraftOfferRequest(CreativeTermsMixin, NovationTermsMixin):
     agent_email: str                     # Resend delivery target (required)
 
 
-class SendOfferRequest(CreativeTermsMixin, NovationTermsMixin):
+class SendOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, NovationTermsMixin):
     """Official path payload — Documenso e-signature envelope for Buyer (r1),
     Seller (r2), and conditionally the Listing Agent (r3)."""
-    prospect_or_lead_id: str
+    prospect_or_lead_id: Optional[str] = Field(default=None, description="Lead/agent id to resolve; omit for manual entry")
     dialer_source: Optional[str] = "prospects"  # parity with the draft model (D1)
     purchase_price: float
     # None means "unset" — the service falls back to the org-scoped contract
@@ -112,7 +135,7 @@ class SendOfferRequest(CreativeTermsMixin, NovationTermsMixin):
         return self
 
 
-class PreviewOfferRequest(CreativeTermsMixin, NovationTermsMixin):
+class PreviewOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, NovationTermsMixin):
     """
     Preview path payload — pure in-RAM render with ZERO side effects.
 
@@ -128,7 +151,7 @@ class PreviewOfferRequest(CreativeTermsMixin, NovationTermsMixin):
                      would sign (require_agent_signature honored, forced off
                      for novation deals)
     """
-    prospect_or_lead_id: str
+    prospect_or_lead_id: Optional[str] = Field(default=None, description="Lead/agent id to resolve; omit for manual entry")
     dialer_source: Optional[str] = "prospects"  # "prospects" vs "agents"
     purchase_price: float
     # None means "unset" — the service falls back to the org-scoped contract
@@ -144,3 +167,20 @@ class PreviewOfferRequest(CreativeTermsMixin, NovationTermsMixin):
     agent_email: Optional[str] = None
     require_agent_signature: bool = False
     preview_mode: Literal["draft", "official"] = "official"
+
+
+class TemplateSourceRequest(BaseModel):
+    """
+    Body for POST /api/documenso/template-source — resolves which base
+    template a given deal configuration would render, so the editor can be
+    seeded with the correct (untouched) base source.
+    """
+    dialer_source: Optional[str] = "prospects"  # "prospects" vs "agents"
+    creative_deal: bool = False
+    novation_deal: bool = False
+
+
+class TemplateSourceResponse(BaseModel):
+    """Base template key + untouched on-disk source for the document editor."""
+    template_key: str
+    html_content: str
