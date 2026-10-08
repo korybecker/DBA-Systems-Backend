@@ -73,10 +73,12 @@ class FakeDB:
         }
 
     def add_buyer(self, buyer_id, *, email, org_id="org-1", full_name="Existing Buyer",
-                  phone="555-0199", source="manual", deleted_at=None):
+                  phone="555-0199", source="manual", buyer_type="buyer",
+                  is_nationwide=0, deleted_at=None):
         self.buyers[buyer_id] = {
             "id": buyer_id, "organization_id": org_id, "full_name": full_name,
             "phone": phone, "email": email, "source": source,
+            "buyer_type": buyer_type, "is_nationwide": is_nationwide,
             "created_at": _now(), "updated_at": _now(), "deleted_at": deleted_at,
         }
 
@@ -154,7 +156,9 @@ class FakeDB:
             self.buyers[params[0]] = {
                 "id": params[0], "organization_id": params[1],
                 "full_name": params[2], "phone": params[3], "email": params[4],
-                "source": params[5], "created_at": params[6], "updated_at": params[6],
+                "source": params[5], "buyer_type": params[6],
+                "is_nationwide": params[7],
+                "created_at": params[8], "updated_at": params[8],
                 "deleted_at": None,
             }
             return "INSERT 0 1"

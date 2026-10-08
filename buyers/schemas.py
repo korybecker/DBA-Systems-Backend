@@ -13,10 +13,15 @@ from __future__ import annotations
 
 from typing import Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # 2-letter US state abbreviations, normalized to uppercase on write.
 VALID_STATE_PATTERN = r"^[A-Z]{2}$"
+
+# Buyer kinds (migration 042): ordinary Buyers vs Developers (buy land/teardowns
+# to build). Mirrors the buyers_buyer_type_check DB CHECK and the frontend
+# BUYER_TYPES constant — change all copies together.
+VALID_BUYER_TYPES = ("buyer", "developer")
 
 
 class BuyerMarketInput(BaseModel):
@@ -54,7 +59,14 @@ class BuyerSignupRequest(BaseModel):
         None, max_length=254, description="Buyer email address (optional)"
     )
     markets: list[BuyerMarketInput] = Field(
-        ..., min_length=1, description="Markets the buyer wants blasts for (min 1)"
+        default_factory=list,
+        description="Markets the buyer wants blasts for (empty when is_nationwide)",
+    )
+    buyer_type: str = Field(
+        "buyer", description="Buyer kind: 'buyer' or 'developer'"
+    )
+    is_nationwide: bool = Field(
+        False, description="Receive every blast regardless of market"
     )
 
     @field_validator("email", mode="before")
@@ -68,6 +80,24 @@ class BuyerSignupRequest(BaseModel):
             return None
         cleaned = str(v).strip().lower()
         return cleaned or None
+
+    @field_validator("buyer_type", mode="before")
+    @classmethod
+    def normalize_buyer_type(cls, v: Optional[str]) -> str:
+        """Trim + lowercase; blank defaults to 'buyer'. Reject unknown kinds."""
+        cleaned = str(v).strip().lower() if v is not None else ""
+        if not cleaned:
+            return "buyer"
+        if cleaned not in VALID_BUYER_TYPES:
+            raise ValueError(f"buyer_type must be one of {', '.join(VALID_BUYER_TYPES)}")
+        return cleaned
+
+    @model_validator(mode="after")
+    def require_markets_unless_nationwide(self) -> "BuyerSignupRequest":
+        """A market is required unless the buyer opted into nationwide reach."""
+        if not self.is_nationwide and not self.markets:
+            raise ValueError("At least one market is required unless the buyer is nationwide.")
+        return self
 
 
 class BuyerCreateRequest(BuyerSignupRequest):
@@ -91,9 +121,17 @@ class BuyerResponse(BaseModel):
     phone: str
     email: Optional[str] = None
     source: str
+    buyer_type: str = "buyer"
+    is_nationwide: bool = False
     markets: list[BuyerMarketResponse] = Field(default_factory=list)
     created_at: str
     updated_at: str
+
+    @field_validator("is_nationwide", mode="before")
+    @classmethod
+    def coerce_nationwide_flag(cls, v) -> bool:
+        """DB stores INTEGER 0/1; expose a real bool on the wire."""
+        return bool(v)
 
 
 class BuyerListResponse(BaseModel):
@@ -107,12 +145,16 @@ class BuyerListResponse(BaseModel):
 
 
 class BuyerUpdateRequest(BaseModel):
-    """Admin update payload — replace name/phone/email and optionally markets."""
+    """Admin update payload — replace name/phone/email/type and optionally markets."""
 
     full_name: Optional[str] = Field(None, min_length=1, max_length=200)
     phone: Optional[str] = Field(None, min_length=7, max_length=30)
     email: Optional[str] = Field(None, max_length=254)
-    markets: Optional[list[BuyerMarketInput]] = Field(None, min_length=1)
+    buyer_type: Optional[str] = Field(None, description="'buyer' or 'developer'")
+    is_nationwide: Optional[bool] = None
+    markets: Optional[list[BuyerMarketInput]] = Field(
+        None, description="Replace markets; empty clears them (nationwide buyers)"
+    )
 
     @field_validator("email", mode="before")
     @classmethod
@@ -121,6 +163,18 @@ class BuyerUpdateRequest(BaseModel):
             return None
         cleaned = str(v).strip().lower()
         return cleaned or None
+
+    @field_validator("buyer_type", mode="before")
+    @classmethod
+    def normalize_buyer_type(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip().lower()
+        if not cleaned:
+            return None
+        if cleaned not in VALID_BUYER_TYPES:
+            raise ValueError(f"buyer_type must be one of {', '.join(VALID_BUYER_TYPES)}")
+        return cleaned
 
 
 class BlastTriggerRequest(BaseModel):

@@ -258,9 +258,16 @@ async def _apply_migrations(conn: asyncpg.Connection) -> None:
         )
     """)
 
-    # Get current migration version
-    row = await conn.fetchrow("SELECT MAX(version) as current_version FROM _migrations")
-    current_version = row["current_version"] if row and row["current_version"] else 0
+    # Apply every migration whose version is not yet recorded — NOT merely those
+    # above MAX(version). Feature branches can land a higher-numbered migration
+    # before a lower one (e.g. 039 is applied, then 038 merges), and a
+    # "> current_version" gate would then skip the lower version forever,
+    # silently leaving its schema change unapplied (this is how the
+    # buyers.email NOT NULL drop in 038 got skipped). Tracking the applied set
+    # and applying any missing version keeps migrations order-independent and
+    # re-runnable.
+    applied_rows = await conn.fetch("SELECT version FROM _migrations")
+    applied_versions = {row["version"] for row in applied_rows}
 
     import os
     import importlib.util
@@ -284,14 +291,19 @@ async def _apply_migrations(conn: asyncpg.Connection) -> None:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
 
-        if hasattr(module, "MIGRATION_VERSION") and module.MIGRATION_VERSION > current_version:
-            if hasattr(module, "get_migration_sql"):
-                sql_statements = module.get_migration_sql()
-                for sql in sql_statements:
-                    await conn.execute(sql)
+        version = getattr(module, "MIGRATION_VERSION", None)
+        if version is None or not hasattr(module, "get_migration_sql"):
+            continue
+        if version in applied_versions:
+            continue
 
-                now = datetime.now(timezone.utc).isoformat()
-                await conn.execute(
-                    "INSERT INTO _migrations (version, name, applied_at) VALUES ($1, $2, $3)",
-                    module.MIGRATION_VERSION, module.MIGRATION_NAME, now
-                )
+        sql_statements = module.get_migration_sql()
+        for sql in sql_statements:
+            await conn.execute(sql)
+
+        now = datetime.now(timezone.utc).isoformat()
+        await conn.execute(
+            "INSERT INTO _migrations (version, name, applied_at) VALUES ($1, $2, $3)",
+            version, module.MIGRATION_NAME, now
+        )
+        applied_versions.add(version)

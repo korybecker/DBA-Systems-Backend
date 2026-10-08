@@ -73,6 +73,7 @@ from types import SimpleNamespace
 from buyers.schemas import (
     BlastTriggerRequest,
     BuyerMarketInput,
+    BuyerResponse,
     BuyerSignupRequest,
     BuyerUpdateRequest,
 )
@@ -112,10 +113,12 @@ class FakeDB:
     # ── fixtures ────────────────────────────────────────────────────────────
 
     def add_buyer(self, buyer_id, *, email, org_id="org-1", full_name="Jane Buyer",
-                  phone="555-0100", source="manual", deleted_at=None):
+                  phone="555-0100", source="manual", buyer_type="buyer",
+                  is_nationwide=0, deleted_at=None):
         self.buyers[buyer_id] = {
             "id": buyer_id, "organization_id": org_id, "full_name": full_name,
             "phone": phone, "email": email, "source": source,
+            "buyer_type": buyer_type, "is_nationwide": is_nationwide,
             "created_at": _now(), "updated_at": _now(), "deleted_at": deleted_at,
         }
 
@@ -210,7 +213,8 @@ class FakeDB:
                     continue
                 if org_id is not None and buyer.get("organization_id") not in (None, org_id):
                     continue
-                matched = any(
+                nationwide = bool(buyer.get("is_nationwide"))
+                matched = nationwide or any(
                     m["state"] == state
                     and (m["city"] is None or (city is not None and m["city"].lower() == city.lower()))
                     for m in self.buyer_markets.values()
@@ -286,7 +290,9 @@ class FakeDB:
             self.buyers[params[0]] = {
                 "id": params[0], "organization_id": params[1],
                 "full_name": params[2], "phone": params[3], "email": params[4],
-                "source": params[5], "created_at": params[6], "updated_at": params[6],
+                "source": params[5], "buyer_type": params[6],
+                "is_nationwide": params[7],
+                "created_at": params[8], "updated_at": params[8],
                 "deleted_at": None,
             }
             return "INSERT 0 1"
@@ -337,13 +343,15 @@ class FakeDB:
                 })
             return "INSERT 0 1"
         if q.startswith("UPDATE buyers SET full_name") and "deleted_at = NULL" in q:
-            # restore-on-resubscription: params (full_name, phone, email, source, now, buyer_id)
-            row = self.buyers.get(params[5])
+            # restore-on-resubscription: params
+            # (full_name, phone, email, source, buyer_type, is_nationwide, now, buyer_id)
+            row = self.buyers.get(params[7])
             if not row:
                 return "UPDATE 0"
             row.update({
                 "full_name": params[0], "phone": params[1], "email": params[2],
-                "source": params[3], "updated_at": params[4], "deleted_at": None,
+                "source": params[3], "buyer_type": params[4],
+                "is_nationwide": params[5], "updated_at": params[6], "deleted_at": None,
             })
             return "UPDATE 1"
         if q.startswith("UPDATE buyers SET deleted_at"):
@@ -537,6 +545,24 @@ def test_create_buyer_without_email_inserts_null():
     asyncio.run(run())
 
 
+def test_create_buyer_with_type_and_nationwide():
+    async def run():
+        db = FakeDB()
+        service = BuyerService(db)
+
+        buyer = await service.create_buyer(
+            "Dev Buyer", "555-0106", "dev@example.com", [],
+            source="manual", buyer_type="developer", is_nationwide=True,
+            organization_id="org-1",
+        )
+
+        assert buyer["buyer_type"] == "developer"
+        assert buyer["is_nationwide"] == 1  # DB stores INTEGER 0/1
+        assert buyer["markets"] == []
+
+    asyncio.run(run())
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 3. match_buyers_for_lead
 # ─────────────────────────────────────────────────────────────────────────────
@@ -630,6 +656,22 @@ def test_match_buyers_skips_buyers_without_email():
         buyers = await service.match_buyers_for_lead("1 St, Nashville, TN 37201", "org-1")
 
         assert {b["email"] for b in buyers} == {"yes@example.com"}
+
+    asyncio.run(run())
+
+
+def test_match_buyers_includes_nationwide_buyer_for_any_market():
+    async def run():
+        db = FakeDB()
+        # Nationwide buyer with no markets matches a lead in any state.
+        db.add_buyer("b-nat", email="nat@example.com", is_nationwide=1)
+        db.add_buyer("b-tx", email="tx@example.com")
+        db.add_market("m-1", buyer_id="b-tx", state="TX", city="Dallas")
+        service = BuyerService(db)
+
+        buyers = await service.match_buyers_for_lead("9 Elm St, Boston, MA 02108", "org-1")
+
+        assert {b["email"] for b in buyers} == {"nat@example.com"}
 
     asyncio.run(run())
 
@@ -802,6 +844,23 @@ def test_update_buyer_missing_returns_none():
     asyncio.run(run())
 
 
+def test_update_buyer_type_and_nationwide():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="a@example.com")
+        service = BuyerService(db)
+
+        buyer = await service.update_buyer(
+            "b-1", {"buyer_type": "developer", "is_nationwide": True},
+            organization_id="org-1",
+        )
+
+        assert buyer["buyer_type"] == "developer"
+        assert buyer["is_nationwide"] == 1
+
+    asyncio.run(run())
+
+
 def test_soft_delete_buyer():
     async def run():
         db = FakeDB()
@@ -859,6 +918,47 @@ def test_signup_request_email_is_optional():
         full_name="Jane", phone="555-0100", email="   ",
         markets=[{"state": "TN"}],
     ).email is None
+
+
+def test_signup_request_buyer_type_and_nationwide():
+    # Nationwide buyers may have no markets.
+    nationwide = BuyerSignupRequest(full_name="A", phone="555-0100", is_nationwide=True)
+    assert nationwide.buyer_type == "buyer"  # default
+    assert nationwide.is_nationwide is True
+    assert nationwide.markets == []
+
+    # buyer_type is trimmed/lowercased and validated.
+    dev = BuyerSignupRequest(
+        full_name="A", phone="555-0100", buyer_type=" Developer ",
+        is_nationwide=True,
+    )
+    assert dev.buyer_type == "developer"
+
+    with pytest.raises(ValidationError):
+        BuyerSignupRequest(
+            full_name="A", phone="555-0100", buyer_type="flipper",
+            markets=[{"state": "TN"}],
+        )
+
+    # Not nationwide => at least one market is required.
+    with pytest.raises(ValidationError):
+        BuyerSignupRequest(full_name="A", phone="555-0100")
+
+
+def test_buyer_response_coerces_type_and_nationwide_flag():
+    resp = BuyerResponse(
+        id="b-1", full_name="A", phone="555-0100", email=None, source="manual",
+        buyer_type="developer", is_nationwide=1, created_at="t", updated_at="t",
+    )
+    assert resp.buyer_type == "developer"
+    assert resp.is_nationwide is True
+
+    default = BuyerResponse(
+        id="b-2", full_name="B", phone="555-0101", email=None, source="manual",
+        created_at="t", updated_at="t",
+    )
+    assert default.buyer_type == "buyer"
+    assert default.is_nationwide is False
 
 
 def test_blast_trigger_request_force_default():
