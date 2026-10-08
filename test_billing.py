@@ -61,6 +61,7 @@ from billing.service import (
     run_rate_cents,
 )
 from core.ratelimit import reset_rate_limits
+from facebook_leads.service import MetaAdsAPIError, MetaAdsService
 
 
 def _hash(password: str) -> str:
@@ -828,6 +829,53 @@ def test_sync_meta_http_error_raises_sync_error():
             await service.sync_meta_spend()
 
     asyncio.run(run())
+
+
+def test_sync_meta_api_error_raises_with_redacted_detail():
+    async def run():
+        api_error = MetaAdsAPIError(
+            status_code=400, code=190, error_subcode=463,
+            message="Invalid OAuth access token", fbtrace_id="AbC123",
+        )
+        service = BillingService(
+            MockDB(), twilio=FakeTwilio(), meta_ads=FakeMeta(error=api_error)
+        )
+        with pytest.raises(MetaSyncError) as excinfo:
+            await service.sync_meta_spend()
+
+        text = str(excinfo.value)
+        assert "code 190" in text
+        assert "Invalid OAuth access token" in text
+        assert "AbC123" in text
+
+    asyncio.run(run())
+
+
+def test_meta_api_error_redacts_access_token():
+    # The token must never end up in a logged message.
+    service = MetaAdsService()
+    service.access_token = "SECRET-TOKEN-123"
+    service.ad_account_id = "123"
+
+    response = httpx.Response(
+        400,
+        json={
+            "error": {
+                "message": "Bad token SECRET-TOKEN-123",
+                "code": 190,
+                "error_subcode": 463,
+                "fbtrace_id": "TraceXYZ",
+            }
+        },
+        request=httpx.Request("GET", "https://graph.facebook.com/v26.0/act_123/insights"),
+    )
+
+    error = service._api_error(response)
+    assert "SECRET-TOKEN-123" not in str(error)
+    assert "***" in str(error)
+    assert error.code == 190
+    assert error.status_code == 400
+    assert error.fbtrace_id == "TraceXYZ"
 
 
 def test_get_meta_usage_aggregates():
