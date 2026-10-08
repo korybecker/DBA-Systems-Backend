@@ -350,6 +350,14 @@ class LeadCreateRequest(BaseModel):
     year_built: Optional[int] = Field(None, ge=0, description="Year built")
     dom: Optional[int] = Field(None, ge=0, description="Days on market")
     raw_description: Optional[str] = Field(None, description="Raw listing description")
+    kanban_stage: Optional[str] = Field(
+        None,
+        description=(
+            "Kanban stage override; only 'Agent Listing' is honored (pocket "
+            "listings created from the dialer/agent modal), otherwise the lead "
+            "enters 'Ingested'"
+        ),
+    )
 
     @field_validator('listed_price', mode='before')
     @classmethod

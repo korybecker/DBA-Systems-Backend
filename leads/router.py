@@ -411,7 +411,9 @@ async def create_lead(
     POST /api/leads
 
     Protected endpoint requiring JWT authentication.
-    Creates a new lead in the 'Ingested' kanban stage.
+    Creates a new lead in the 'Ingested' kanban stage, unless the caller passes
+    kanban_stage='Agent Listing' (the pocket-listing flows) — only that override
+    is honored, mirroring the webhook-ingest contract.
     """
     service = LeadService(get_db(request))
 
@@ -428,7 +430,10 @@ async def create_lead(
         "year_built": data.year_built,
         "dom": data.dom,
         "raw_description": data.raw_description,
-        "kanban_stage": "Ingested",
+        # Only the 'Agent Listing' override is honored (the "+ Add Pocket
+        # Listing" button in the power dialer and agent modal); every other
+        # value — and omission — lands the lead in 'Ingested'.
+        "kanban_stage": data.kanban_stage if data.kanban_stage == "Agent Listing" else "Ingested",
     }
 
     lead_id = await service.create_lead(lead_data, organization_id=current_user.get("organization_id"))
