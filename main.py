@@ -106,6 +106,8 @@ def validate_required_config() -> None:
         print("[WARNING] FACEBOOK_VERIFY_TOKEN not set — the Facebook webhook verification handshake fails closed (500).")
     if not os.getenv("FACEBOOK_ACCESS_TOKEN"):
         print("[WARNING] FACEBOOK_ACCESS_TOKEN not set — Facebook lead retrieval runs in MOCK mode; no leads are fetched from the Graph API.")
+    if not os.getenv("META_AD_ACCOUNT_ID"):
+        print("[WARNING] META_AD_ACCOUNT_ID not set — Meta ad-spend tracking runs in MOCK mode; the Billing page omits Meta costs.")
 
 
 @asynccontextmanager

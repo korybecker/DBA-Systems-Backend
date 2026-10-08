@@ -2,15 +2,17 @@
 backend/billing/schemas.py
 
 Pydantic v2 schemas for the Billing & Infrastructure Expenses module
-(migration 009). Money crosses the wire as dollar floats and is stored as
-integer cents — mode='before' validators perform both directions (root
-AGENTS.md money rule). Decimal(str(v)) is used instead of v * 100 so
-binary-float artifacts (10.46 * 100 == 1045.999...) can never truncate a
-cent.
+(migration 009, extended by migration 039). Money crosses the wire as dollar
+floats and is stored as integer cents — mode='before' validators perform both
+directions (root AGENTS.md money rule). Decimal(str(v)) is used instead of
+v * 100 so binary-float artifacts (10.46 * 100 == 1045.999...) can never
+truncate a cent.
 
-VALID_EXPENSE_CADENCES mirrors the expense_items CHECK constraint in
-migration 009 and the EXPENSE_CADENCES constant in the frontend billing
-hook — change all three copies together (root AGENTS.md vocabulary rule).
+Vocabulary mirrors (change every copy together, root AGENTS.md rule):
+- VALID_EXPENSE_CADENCES -> expense_items.cadence CHECK (009) + frontend
+  EXPENSE_CADENCES.
+- VALID_TAX_CATEGORIES   -> expense_items.tax_category CHECK (039) + frontend
+  TAX_CATEGORIES.
 """
 
 from __future__ import annotations
@@ -26,6 +28,27 @@ from pydantic import BaseModel, Field, field_validator
 VALID_EXPENSE_CADENCES = ("monthly", "yearly", "one_time")
 
 ExpenseCadence = Literal["monthly", "yearly", "one_time"]
+
+# Mirrors the expense_items.tax_category CHECK constraint (migration 039) and
+# the frontend TAX_CATEGORIES constant. A coarse, filing-friendly bucket.
+VALID_TAX_CATEGORIES = (
+    "advertising",
+    "telecommunications",
+    "software",
+    "hosting",
+    "professional_services",
+    "office",
+    "travel",
+    "equipment",
+    "insurance",
+    "other",
+)
+
+TaxCategory = Literal[
+    "advertising", "telecommunications", "software", "hosting",
+    "professional_services", "office", "travel", "equipment", "insurance",
+    "other",
+]
 
 
 def _dollars_to_cents(v: object) -> object:
@@ -85,10 +108,16 @@ class ExpenseCreateRequest(BaseModel):
     start_date: str = Field(..., description="First day the cost applies (YYYY-MM-DD)")
     end_date: Optional[str] = Field(None, description="Last day the cost applies (YYYY-MM-DD); null = ongoing")
     notes: Optional[str] = Field(None, max_length=2000, description="Free-form notes")
+    # ── Tax-audit fields (migration 039) ─────────────────────────────────
+    invoice_number: Optional[str] = Field(None, max_length=100, description="Vendor invoice / receipt reference")
+    tax_category: TaxCategory = Field("other", description="Filing category: advertising, software, hosting, ...")
+    payment_date: Optional[str] = Field(None, description="Date the cost was paid (YYYY-MM-DD)")
+    tax_deductible: bool = Field(True, description="Whether the cost is a deductible business expense")
 
     _amount_cents = field_validator("amount", mode="before")(_dollars_to_cents)
     _start_date = field_validator("start_date", mode="before")(_validate_iso_date)
     _end_date = field_validator("end_date", mode="before")(_validate_iso_date)
+    _payment_date = field_validator("payment_date", mode="before")(_validate_iso_date)
 
 
 class ExpenseUpdateRequest(BaseModel):
@@ -104,10 +133,15 @@ class ExpenseUpdateRequest(BaseModel):
     start_date: Optional[str] = Field(None, description="First day the cost applies (YYYY-MM-DD)")
     end_date: Optional[str] = Field(None, description="Last day the cost applies; explicit null = ongoing")
     notes: Optional[str] = Field(None, max_length=2000, description="Free-form notes")
+    invoice_number: Optional[str] = Field(None, max_length=100, description="Vendor invoice / receipt reference")
+    tax_category: Optional[TaxCategory] = Field(None, description="Filing category")
+    payment_date: Optional[str] = Field(None, description="Date the cost was paid; explicit null clears")
+    tax_deductible: Optional[bool] = Field(None, description="Whether the cost is a deductible business expense")
 
     _amount_cents = field_validator("amount", mode="before")(_dollars_to_cents)
     _start_date = field_validator("start_date", mode="before")(_validate_iso_date)
     _end_date = field_validator("end_date", mode="before")(_validate_iso_date)
+    _payment_date = field_validator("payment_date", mode="before")(_validate_iso_date)
 
 
 class ExpenseResponse(BaseModel):
@@ -120,6 +154,10 @@ class ExpenseResponse(BaseModel):
     start_date: str = Field(..., description="First day the cost applies (YYYY-MM-DD)")
     end_date: Optional[str] = Field(None, description="Last day the cost applies; null = ongoing")
     notes: Optional[str] = Field(None, description="Free-form notes")
+    invoice_number: Optional[str] = Field(None, description="Vendor invoice / receipt reference")
+    tax_category: str = Field("other", description="Filing category")
+    payment_date: Optional[str] = Field(None, description="Date the cost was paid (YYYY-MM-DD)")
+    tax_deductible: bool = Field(True, description="Whether the cost is a deductible business expense")
     monthly_equivalent: Optional[float] = Field(
         None,
         description="Monthly-equivalent cost in dollars (yearly / 12); null for one_time — "
@@ -130,6 +168,7 @@ class ExpenseResponse(BaseModel):
 
     _amount_dollars = field_validator("amount", mode="before")(_cents_to_dollars)
     _monthly_dollars = field_validator("monthly_equivalent", mode="before")(_cents_to_dollars)
+    _tax_deductible_bool = field_validator("tax_deductible", mode="before")(lambda v: bool(v) if v is not None else v)
 
 
 class ExpenseListResponse(BaseModel):
@@ -142,7 +181,7 @@ class ExpenseListResponse(BaseModel):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SUMMARY + TWILIO USAGE
+# SUMMARY + TWILIO / META USAGE
 # ─────────────────────────────────────────────────────────────────────────────
 
 class BillingSummaryResponse(BaseModel):
@@ -150,15 +189,20 @@ class BillingSummaryResponse(BaseModel):
     monthly_run_rate: float = Field(..., description="Monthly-equivalent cost of active recurring expenses (one_time excluded)")
     mtd_static: float = Field(..., description="Month-to-date static cost, prorated by days active this month")
     mtd_twilio: float = Field(..., description="Month-to-date Twilio usage cost from snapshots")
-    mtd_total: float = Field(..., description="mtd_static + mtd_twilio")
+    mtd_meta: float = Field(..., description="Month-to-date Meta ad spend from snapshots")
+    mtd_total: float = Field(..., description="mtd_static + mtd_twilio + mtd_meta")
     active_expense_count: int = Field(..., description="Recurring expenses active today")
     twilio_configured: bool = Field(..., description="False when Twilio credentials are unset (mock mode)")
     twilio_stale: bool = Field(..., description="True when the last sync failed or data is older than the freshness window")
     twilio_synced_at: Optional[str] = Field(None, description="ISO 8601 UTC of the last successful snapshot sync")
+    meta_configured: bool = Field(..., description="False when Meta ad credentials are unset (mock mode)")
+    meta_stale: bool = Field(..., description="True when the last Meta sync failed or data is older than the freshness window")
+    meta_synced_at: Optional[str] = Field(None, description="ISO 8601 UTC of the last successful Meta snapshot sync")
 
     _run_rate = field_validator("monthly_run_rate", mode="before")(_cents_to_dollars)
     _mtd_static = field_validator("mtd_static", mode="before")(_cents_to_dollars)
     _mtd_twilio = field_validator("mtd_twilio", mode="before")(_cents_to_dollars)
+    _mtd_meta = field_validator("mtd_meta", mode="before")(_cents_to_dollars)
     _mtd_total = field_validator("mtd_total", mode="before")(_cents_to_dollars)
 
 
@@ -198,4 +242,34 @@ class TwilioSyncResponse(BaseModel):
     synced: bool = Field(..., description="True when the sync completed")
     records_upserted: int = Field(..., description="Daily usage rows written (idempotent upsert)")
     categories: list[str] = Field(..., description="Categories synced")
+    synced_at: str = Field(..., description="ISO 8601 UTC sync timestamp")
+
+
+class MetaUsageDay(BaseModel):
+    """One day's Meta ad spend."""
+    date: str = Field(..., description="Spend date (YYYY-MM-DD)")
+    amount: float = Field(..., description="Spend in dollars for that day")
+    currency: str = Field("USD", description="Ad account currency")
+
+    _amount_dollars = field_validator("amount", mode="before")(_cents_to_dollars)
+
+
+class MetaUsageResponse(BaseModel):
+    """Response model for GET /api/billing/meta-usage."""
+    days: int = Field(..., description="Window length in days")
+    configured: bool = Field(..., description="False when Meta ad credentials are unset (mock mode)")
+    stale: bool = Field(..., description="True when the last sync failed or data is older than the freshness window")
+    synced_at: Optional[str] = Field(None, description="ISO 8601 UTC of the last successful snapshot sync")
+    currency: str = Field("USD", description="Ad account currency reported by Meta")
+    total_amount: float = Field(0.0, description="Total spend in dollars over the window")
+    daily: list[MetaUsageDay] = Field(..., description="Per-day rows, newest first")
+
+    _total_dollars = field_validator("total_amount", mode="before")(_cents_to_dollars)
+
+
+class MetaSyncResponse(BaseModel):
+    """Response model for POST /api/billing/meta-usage/sync."""
+    synced: bool = Field(..., description="True when the sync completed")
+    records_upserted: int = Field(..., description="Daily spend rows written (idempotent upsert)")
+    ad_account_id: Optional[str] = Field(None, description="Meta ad account synced (act_<id>)")
     synced_at: str = Field(..., description="ISO 8601 UTC sync timestamp")

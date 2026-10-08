@@ -1,10 +1,13 @@
 """
 backend/billing/service.py
 
-Billing & Infrastructure Expenses service (migration 009, approved billing
-plan). Owns every SQL statement and all cost math for the module:
+Billing & Infrastructure Expenses service (migration 009, extended by
+migration 039). Owns every SQL statement and all cost math for the module:
 
-- Static expense CRUD on expense_items (org-scoped, soft-deleted).
+- Static expense CRUD on expense_items (org-scoped, soft-deleted) with
+  tax-audit fields and an append-only expense_item_history trail: every
+  create/update/soft-delete records an immutable JSON snapshot plus the acting
+  operator, so a later correction never erases the prior amount.
 - Monthly run rate: monthly-equivalent of recurring expenses (yearly / 12);
   one_time costs are explicitly excluded from the projection but spike the
   current MTD actuals (approved plan, one-time decision).
@@ -12,10 +15,12 @@ plan). Owns every SQL statement and all cost math for the module:
   month (from start_date / until end_date), one_time counted in full in the
   month it lands.
 - Twilio usage: daily snapshots synced from the Usage Records API through
-  TwilioService (cross-domain rule: never raw httpx here). Sync is
-  on-demand-when-stale (6h TTL + must cover yesterday); read paths serve
-  stale snapshots with a stale flag when a refresh fails, so the page never
-  breaks on a Twilio outage. Only the explicit /sync endpoint surfaces 502.
+  TwilioService; Meta ad spend: daily snapshots synced from the Marketing API
+  Insights endpoint through MetaAdsService (cross-domain rule: never raw httpx
+  here). Both syncs are on-demand-when-stale (6h TTL + must cover yesterday);
+  read paths serve stale snapshots with a stale flag when a refresh fails, so
+  the page never breaks on an upstream outage. Only the explicit /sync
+  endpoints surface 502.
 
 All money is integer cents at rest; the schemas handle dollar conversion.
 Proration uses Decimal with ROUND_HALF_UP — never float math.
@@ -23,6 +28,7 @@ Proration uses Decimal with ROUND_HALF_UP — never float math.
 
 from __future__ import annotations
 
+import json
 import uuid
 from calendar import monthrange
 from datetime import date, datetime, timedelta, timezone
@@ -30,6 +36,11 @@ from decimal import Decimal, ROUND_HALF_UP
 
 import httpx
 
+from facebook_leads.service import (
+    MetaAdsError,
+    MetaAdsNotConfiguredError,
+    get_meta_ads_service,
+)
 from twilio_integration.service import TwilioService, get_twilio_service
 
 # Categories synced from the Twilio Usage Records API. `calls` is the
@@ -39,12 +50,17 @@ from twilio_integration.service import TwilioService, get_twilio_service
 TWILIO_USAGE_CATEGORIES = ("calls", "recordings", "recordingstorage", "phonenumbers")
 
 # On-demand sync freshness: snapshots younger than this AND covering
-# yesterday are served without a Twilio round-trip.
+# yesterday are served without an upstream round-trip.
 SYNC_STALENESS_HOURS = 6
+META_SYNC_STALENESS_HOURS = 6
 
-# Each sync refreshes a rolling window so late-arriving Twilio records and
-# partial current-day data are corrected by the next sync's upsert.
+# Each sync refreshes a rolling window so late-arriving records and partial
+# current-day data are corrected by the next sync's upsert.
 SYNC_WINDOW_DAYS = 30
+META_SYNC_WINDOW_DAYS = 30
+
+# Default tax category when a client omits it (mirrors the DB DEFAULT).
+DEFAULT_TAX_CATEGORY = "other"
 
 
 class TwilioSyncError(Exception):
@@ -53,6 +69,10 @@ class TwilioSyncError(Exception):
 
 class TwilioNotConfiguredError(Exception):
     """Raised when a sync is requested but Twilio credentials are unset."""
+
+
+class MetaSyncError(Exception):
+    """Raised when the Meta Marketing API Insights call fails."""
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -147,15 +167,35 @@ _UPSERT_SNAPSHOT_SQL = """
         synced_at = EXCLUDED.synced_at
 """
 
+_UPSERT_META_SQL = """
+    INSERT INTO meta_ad_spend_snapshots (
+        id, ad_account_id, usage_date, spend_cents, currency, synced_at
+    )
+    VALUES ($1, $2, $3, $4, $5, $6)
+    ON CONFLICT (ad_account_id, usage_date) DO UPDATE SET
+        spend_cents = EXCLUDED.spend_cents,
+        currency = EXCLUDED.currency,
+        synced_at = EXCLUDED.synced_at
+"""
+
+_INSERT_HISTORY_SQL = """
+    INSERT INTO expense_item_history (
+        id, expense_id, organization_id, action, snapshot,
+        actor_operator_id, changed_at
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, $7)
+"""
+
 
 class BillingService:
-    def __init__(self, db, twilio: TwilioService | None = None):
+    def __init__(self, db, twilio: TwilioService | None = None, meta_ads=None):
         self.db = db
-        # Lazy: constructing TwilioService must not be able to break billing
-        # reads. The configured-ness gate is is_configured(); the try/except
-        # is defense-in-depth for twilio.rest.Client versions that raise when
-        # credentials are unset (current versions construct fine).
+        # Lazy: constructing TwilioService/MetaAdsService must not be able to
+        # break billing reads. The configured-ness gate is is_configured();
+        # the try/except is defense-in-depth for client-library versions that
+        # raise when credentials are unset.
         self._twilio = twilio if twilio is not None else _UNSET
+        self._meta = meta_ads if meta_ads is not None else _UNSET
 
     def _get_twilio(self) -> TwilioService | None:
         if self._twilio is _UNSET:
@@ -164,6 +204,14 @@ class BillingService:
             except Exception:
                 self._twilio = None
         return self._twilio
+
+    def _get_meta(self):
+        if self._meta is _UNSET:
+            try:
+                self._meta = get_meta_ads_service()
+            except Exception:
+                self._meta = None
+        return self._meta
 
     # ── Expense CRUD ──────────────────────────────────────────────────────
 
@@ -179,10 +227,39 @@ class BillingService:
             "start_date": row["start_date"],
             "end_date": row.get("end_date"),
             "notes": row.get("notes"),
+            "invoice_number": row.get("invoice_number"),
+            "tax_category": row.get("tax_category") or DEFAULT_TAX_CATEGORY,
+            "payment_date": row.get("payment_date"),
+            # Stored as INTEGER 0/1; the schema coerces back to bool.
+            "tax_deductible": row.get("tax_deductible", 1),
             "monthly_equivalent": monthly_equivalent_cents(row["cadence"], row["amount_cents"]),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
+
+    async def _record_history(
+        self,
+        expense_id: str,
+        organization_id: str | None,
+        action: str,
+        row: dict,
+        actor_operator_id: str | None,
+    ) -> None:
+        """
+        Append one immutable audit snapshot (the raw DB row, cents preserved)
+        recording who changed what and when. Ordered after the primary write;
+        a failure surfaces loudly rather than silently dropping audit data.
+        """
+        await self.db.execute(
+            _INSERT_HISTORY_SQL,
+            str(uuid.uuid4()),
+            expense_id,
+            organization_id,
+            action,
+            json.dumps(dict(row), default=str, sort_keys=True),
+            actor_operator_id,
+            datetime.now(timezone.utc).isoformat(),
+        )
 
     async def list_expenses(
         self,
@@ -219,25 +296,37 @@ class BillingService:
 
         return [self._row_to_response(dict(row)) for row in rows], total or 0
 
-    async def create_expense(self, organization_id: str | None, data: dict) -> dict:
+    async def create_expense(
+        self,
+        organization_id: str | None,
+        data: dict,
+        actor_operator_id: str | None = None,
+    ) -> dict:
         """Insert one expense. `data["amount"]` is already integer cents."""
         now = datetime.now(timezone.utc).isoformat()
         expense_id = str(uuid.uuid4())
+        # bool -> INTEGER 0/1: asyncpg maps a Python bool to BOOLEAN, which the
+        # INTEGER CHECK would reject, so convert explicitly.
+        tax_deductible = 1 if data.get("tax_deductible", True) else 0
 
         await self.db.execute(
             """
             INSERT INTO expense_items (
                 id, organization_id, name, vendor, amount_cents, cadence,
-                start_date, end_date, notes, created_at, updated_at, deleted_at
+                start_date, end_date, notes, invoice_number, tax_category,
+                payment_date, tax_deductible, created_at, updated_at, deleted_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, NULL)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14, NULL)
             """,
             expense_id, organization_id, data["name"], data["vendor"],
             data["amount"], data["cadence"], data["start_date"],
-            data.get("end_date"), data.get("notes"), now,
+            data.get("end_date"), data.get("notes"), data.get("invoice_number"),
+            data.get("tax_category") or DEFAULT_TAX_CATEGORY,
+            data.get("payment_date"), tax_deductible, now,
         )
 
         row = await self.db.fetchrow("SELECT * FROM expense_items WHERE id = $1", expense_id)
+        await self._record_history(expense_id, organization_id, "created", row, actor_operator_id)
         return self._row_to_response(dict(row))
 
     async def update_expense(
@@ -245,6 +334,7 @@ class BillingService:
         expense_id: str,
         organization_id: str | None,
         fields: dict,
+        actor_operator_id: str | None = None,
     ) -> dict | None:
         """
         Apply a partial update (exclude_unset semantics: omitted fields are
@@ -253,6 +343,8 @@ class BillingService:
         """
         if "amount" in fields:
             fields["amount_cents"] = fields.pop("amount")
+        if "tax_deductible" in fields and fields["tax_deductible"] is not None:
+            fields["tax_deductible"] = 1 if fields["tax_deductible"] else 0
 
         set_clauses = []
         params: list = []
@@ -286,9 +378,17 @@ class BillingService:
             return None
 
         row = await self.db.fetchrow("SELECT * FROM expense_items WHERE id = $1", expense_id)
-        return self._row_to_response(dict(row)) if row else None
+        if row is None:
+            return None
+        await self._record_history(expense_id, organization_id, "updated", row, actor_operator_id)
+        return self._row_to_response(dict(row))
 
-    async def delete_expense(self, expense_id: str, organization_id: str | None) -> bool:
+    async def delete_expense(
+        self,
+        expense_id: str,
+        organization_id: str | None,
+        actor_operator_id: str | None = None,
+    ) -> bool:
         """Soft-delete (deleted_at). False when not found in scope."""
         now = datetime.now(timezone.utc).isoformat()
 
@@ -303,12 +403,21 @@ class BillingService:
             f"WHERE id = $2 AND deleted_at IS NULL{org_clause}",
             *params,
         )
-        return int(result.split()[-1]) != 0
+        if int(result.split()[-1]) == 0:
+            return False
+
+        # Snapshot the row AFTER the delete so the audit record captures the
+        # terminal deleted_at (the amount is preserved, never erased).
+        row = await self.db.fetchrow("SELECT * FROM expense_items WHERE id = $1", expense_id)
+        if row is not None:
+            await self._record_history(expense_id, organization_id, "deleted", row, actor_operator_id)
+        return True
 
     # ── Summary ───────────────────────────────────────────────────────────
 
     async def get_summary(self, organization_id: str | None) -> dict:
-        meta = await self._ensure_fresh_snapshots()
+        twilio_meta = await self._ensure_fresh_snapshots()
+        meta_meta = await self._ensure_fresh_meta_snapshots()
 
         params: list = []
         org_clause = ""
@@ -334,6 +443,13 @@ class BillingService:
         )
         mtd_twilio = mtd_twilio or 0
 
+        mtd_meta = await self.db.fetchval(
+            "SELECT COALESCE(SUM(spend_cents), 0) FROM meta_ad_spend_snapshots "
+            "WHERE usage_date >= $1 AND usage_date <= $2",
+            month_start, today.isoformat(),
+        )
+        mtd_meta = mtd_meta or 0
+
         active_count = sum(
             1
             for row in expenses
@@ -346,12 +462,63 @@ class BillingService:
             "monthly_run_rate": monthly_run_rate,
             "mtd_static": mtd_static,
             "mtd_twilio": mtd_twilio,
-            "mtd_total": mtd_static + mtd_twilio,
+            "mtd_meta": mtd_meta,
+            "mtd_total": mtd_static + mtd_twilio + mtd_meta,
             "active_expense_count": active_count,
-            "twilio_configured": meta["configured"],
-            "twilio_stale": meta["stale"],
-            "twilio_synced_at": meta["synced_at"],
+            "twilio_configured": twilio_meta["configured"],
+            "twilio_stale": twilio_meta["stale"],
+            "twilio_synced_at": twilio_meta["synced_at"],
+            "meta_configured": meta_meta["configured"],
+            "meta_stale": meta_meta["stale"],
+            "meta_synced_at": meta_meta["synced_at"],
         }
+
+    # ── Expense report (on-demand download) ───────────────────────────────
+
+    async def get_expense_report(self, organization_id: str | None) -> dict:
+        """
+        Assemble the month-to-date expense report the Financial Summary email
+        and the on-demand CSV download both describe: summary totals plus
+        every active expense line item (with its tax-audit fields).
+
+        Kept here (billing owns its data) so the router can render it without
+        reports/tasks.py importing billing back — no cycle.
+        """
+        summary = await self.get_summary(organization_id)
+
+        params: list = []
+        org_clause = ""
+        if organization_id:
+            org_clause = " AND organization_id = $1"
+            params.append(organization_id)
+
+        rows = await self.db.fetch(
+            f"SELECT * FROM expense_items WHERE deleted_at IS NULL{org_clause} "
+            f"ORDER BY start_date ASC, created_at ASC",
+            *params,
+        )
+        expenses = [self._row_to_response(dict(row)) for row in rows]
+
+        today = datetime.now(timezone.utc).date()
+        org_name = await self._get_org_name(organization_id)
+
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "organization_id": organization_id,
+            "organization_name": org_name,
+            "period_start": today.replace(day=1).isoformat(),
+            "period_end": today.isoformat(),
+            "summary": summary,
+            "expenses": expenses,
+        }
+
+    async def _get_org_name(self, organization_id: str | None) -> str | None:
+        if not organization_id:
+            return None
+        row = await self.db.fetchrow(
+            "SELECT name FROM organizations WHERE id = $1", organization_id
+        )
+        return (row["name"] if row and row.get("name") else None)
 
     # ── Twilio usage ──────────────────────────────────────────────────────
 
@@ -477,6 +644,129 @@ class BillingService:
             "SELECT MAX(synced_at) AS synced_at, MAX(usage_date) AS last_usage_date "
             "FROM twilio_usage_snapshots"
         )
+        health = self._freshness(row, SYNC_STALENESS_HOURS)
+        if health["fresh"]:
+            return {"configured": True, "stale": False, "synced_at": health["synced_at"]}
+
+        try:
+            result = await self.sync_twilio_usage()
+            return {"configured": True, "stale": False, "synced_at": result["synced_at"]}
+        except (TwilioSyncError, TwilioNotConfiguredError) as e:
+            print(f"[WARNING] Twilio usage auto-sync failed; serving stale snapshots: {type(e).__name__}")
+            return {"configured": True, "stale": True, "synced_at": health["synced_at"]}
+
+    # ── Meta ad spend ─────────────────────────────────────────────────────
+
+    async def get_meta_usage(self, days: int) -> dict:
+        """Daily Meta ad spend from the local snapshot cache over `days`."""
+        info = await self._ensure_fresh_meta_snapshots()
+
+        days = min(max(1, days), 365)
+        today = datetime.now(timezone.utc).date()
+        start = today - timedelta(days=days - 1)
+
+        rows = await self.db.fetch(
+            "SELECT * FROM meta_ad_spend_snapshots "
+            "WHERE usage_date >= $1 AND usage_date <= $2 "
+            "ORDER BY usage_date DESC",
+            start.isoformat(), today.isoformat(),
+        )
+
+        daily = [
+            {
+                "date": row["usage_date"],
+                "amount": row["spend_cents"],
+                "currency": row["currency"],
+            }
+            for row in rows
+        ]
+        total_amount = sum(row["spend_cents"] for row in rows)
+        currency = rows[0]["currency"] if rows else "USD"
+
+        return {
+            "days": days,
+            "configured": info["configured"],
+            "stale": info["stale"],
+            "synced_at": info["synced_at"],
+            "currency": currency,
+            "total_amount": total_amount,
+            "daily": daily,
+        }
+
+    async def sync_meta_spend(self, days_back: int = META_SYNC_WINDOW_DAYS) -> dict:
+        """
+        Pull daily account-level ad spend and upsert it into
+        meta_ad_spend_snapshots. Idempotent: the (ad_account_id, usage_date)
+        unique constraint makes re-syncs safe.
+        """
+        meta = self._get_meta()
+        if meta is None or not meta.is_configured():
+            raise MetaAdsNotConfiguredError()
+
+        end = datetime.now(timezone.utc).date()
+        start = end - timedelta(days=days_back)
+        synced_at = datetime.now(timezone.utc).isoformat()
+        account_path = meta.account_path()
+
+        upserted = 0
+        try:
+            records = await meta.fetch_daily_spend(start.isoformat(), end.isoformat())
+            for record in records:
+                if not record.get("usage_date"):
+                    continue  # defensive: never persist a rowless date
+                await self.db.execute(
+                    _UPSERT_META_SQL,
+                    str(uuid.uuid4()),
+                    account_path,
+                    record["usage_date"],
+                    record["spend_cents"],
+                    record.get("currency") or "USD",
+                    synced_at,
+                )
+                upserted += 1
+        except httpx.HTTPError as e:
+            # Log the type server-side only; upstream bodies never reach the
+            # client (ASVS V7.4.1) — the router raises a generic 502.
+            print(f"[WARNING] Meta ad spend sync failed: {type(e).__name__}")
+            raise MetaSyncError() from e
+
+        return {
+            "records_upserted": upserted,
+            "ad_account_id": account_path,
+            "synced_at": synced_at,
+        }
+
+    async def _ensure_fresh_meta_snapshots(self) -> dict:
+        """
+        Meta twin of _ensure_fresh_snapshots: on-demand-when-stale with a
+        stale-serve fallback so a Meta outage never breaks the billing page.
+        """
+        meta = self._get_meta()
+        if meta is None or not meta.is_configured():
+            return {"configured": False, "stale": False, "synced_at": None}
+
+        row = await self.db.fetchrow(
+            "SELECT MAX(synced_at) AS synced_at, MAX(usage_date) AS last_usage_date "
+            "FROM meta_ad_spend_snapshots"
+        )
+        health = self._freshness(row, META_SYNC_STALENESS_HOURS)
+        if health["fresh"]:
+            return {"configured": True, "stale": False, "synced_at": health["synced_at"]}
+
+        try:
+            result = await self.sync_meta_spend()
+            return {"configured": True, "stale": False, "synced_at": result["synced_at"]}
+        except (MetaSyncError, MetaAdsNotConfiguredError, MetaAdsError) as e:
+            print(f"[WARNING] Meta ad spend auto-sync failed; serving stale snapshots: {type(e).__name__}")
+            return {"configured": True, "stale": True, "synced_at": health["synced_at"]}
+
+    @staticmethod
+    def _freshness(row: dict | None, staleness_hours: int) -> dict:
+        """
+        Shared freshness verdict for a snapshot table: fresh when the newest
+        sync is younger than `staleness_hours` AND the newest usage_date covers
+        yesterday (so a silent sync gap is always re-tried).
+        """
         synced_at = row["synced_at"] if row else None
         last_usage_date = row["last_usage_date"] if row else None
 
@@ -490,16 +780,8 @@ class BillingService:
                 if synced_dt.tzinfo is None:
                     # Defensive: a legacy naive timestamp is read as UTC.
                     synced_dt = synced_dt.replace(tzinfo=timezone.utc)
-                fresh = (now - synced_dt) < timedelta(hours=SYNC_STALENESS_HOURS)
+                fresh = (now - synced_dt) < timedelta(hours=staleness_hours)
             except ValueError:
                 fresh = False  # unparseable stored value -> force a resync
 
-        if fresh:
-            return {"configured": True, "stale": False, "synced_at": synced_at}
-
-        try:
-            result = await self.sync_twilio_usage()
-            return {"configured": True, "stale": False, "synced_at": result["synced_at"]}
-        except (TwilioSyncError, TwilioNotConfiguredError) as e:
-            print(f"[WARNING] Twilio usage auto-sync failed; serving stale snapshots: {type(e).__name__}")
-            return {"configured": True, "stale": True, "synced_at": synced_at}
+        return {"fresh": fresh, "synced_at": synced_at}

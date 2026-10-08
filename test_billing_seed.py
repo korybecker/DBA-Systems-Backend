@@ -57,7 +57,7 @@ class FakeExpenseDb:
         assert "INSERT INTO expense_items" in query, f"Unexpected execute: {query}"
         assert "ON CONFLICT (id) DO NOTHING" in query
         (expense_id, organization_id, name, vendor, amount_cents, cadence,
-         start_date, now) = params
+         start_date, tax_category, now) = params
         if expense_id in self.rows:
             return "INSERT 0 0"  # conflict: existing row wins, nothing changes
         self.rows[expense_id] = {
@@ -70,6 +70,7 @@ class FakeExpenseDb:
             "start_date": start_date,
             "end_date": None,
             "notes": None,
+            "tax_category": tax_category,
             "created_at": now,
             "updated_at": now,
             "deleted_at": None,
@@ -190,3 +191,42 @@ def test_seed_does_not_overwrite_admin_edits():
 
     row = asyncio.run(run())
     assert row["amount_cents"] == 2400
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Migration 039 — Meta ad spend + tax-audit hardening
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _load_migration_039():
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "db", "migrations", "039_billing_meta_spend_tax_audit.py",
+    )
+    spec = importlib.util.spec_from_file_location(
+        "db.migrations.039_billing_meta_spend_tax_audit", path
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_migration_039_module_contract_and_idempotency():
+    module = _load_migration_039()
+    assert module.MIGRATION_VERSION == 39
+    assert module.MIGRATION_NAME == "039_billing_meta_spend_tax_audit"
+    statements = module.get_migration_sql()
+    assert len(statements) > 0
+    for sql in statements:
+        assert "IF NOT EXISTS" in sql.upper(), f"Not idempotent: {sql}"
+
+
+def test_migration_039_adds_meta_snapshots_tax_columns_and_history():
+    sql = "\n".join(_load_migration_039().get_migration_sql())
+    assert "CREATE TABLE IF NOT EXISTS meta_ad_spend_snapshots" in sql
+    assert "UNIQUE (ad_account_id, usage_date)" in sql
+    assert "spend_cents INTEGER NOT NULL CHECK (spend_cents >= 0)" in sql
+    for column in ("invoice_number TEXT", "tax_category TEXT", "payment_date TEXT", "tax_deductible INTEGER"):
+        assert f"ADD COLUMN IF NOT EXISTS {column}" in sql
+    assert "expense_items_tax_category_check" in sql
+    assert "CREATE TABLE IF NOT EXISTS expense_item_history" in sql
+    assert "CHECK (action IN ('created', 'updated', 'deleted'))" in sql

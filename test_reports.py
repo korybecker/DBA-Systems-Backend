@@ -630,9 +630,10 @@ async def test_dispatch_monthly_financial_summary(monkeypatch):
         async def get_summary(self, org_id):
             return {
                 "monthly_run_rate": 120000, "mtd_static": 120000,
-                "mtd_twilio": 5000, "mtd_total": 125000,
+                "mtd_twilio": 5000, "mtd_meta": 2500, "mtd_total": 127500,
                 "active_expense_count": 3, "twilio_configured": True,
                 "twilio_stale": False, "twilio_synced_at": None,
+                "meta_configured": True, "meta_stale": False, "meta_synced_at": None,
             }
 
     class FakeDashboardService:

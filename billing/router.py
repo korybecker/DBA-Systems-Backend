@@ -12,9 +12,13 @@ bookkeeping, not operator data.
 - DELETE /api/billing/expenses/{expense_id}
 - GET    /api/billing/twilio-usage?days=30
 - POST   /api/billing/twilio-usage/sync
+- GET    /api/billing/meta-usage?days=30
+- POST   /api/billing/meta-usage/sync
+- GET    /api/billing/report?format=csv
 
-Thin HTTP layer: all SQL, cost math, and Twilio interaction live in
-billing/service.py (which calls TwilioService — never raw httpx here).
+Thin HTTP layer: all SQL, cost math, and upstream interaction live in
+billing/service.py (which calls TwilioService / MetaAdsService — never raw
+httpx here). The CSV body is produced by the pure billing/report.py renderer.
 """
 
 from __future__ import annotations
@@ -24,17 +28,22 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from core.deps import get_db, require_admin
 from core.errors import problem as create_problem_detail, not_found
 from core.ratelimit import rate_limit
+from billing.report import render_expense_report_csv
 from billing.schemas import (
     BillingSummaryResponse,
     ExpenseCreateRequest,
     ExpenseListResponse,
     ExpenseResponse,
     ExpenseUpdateRequest,
+    MetaSyncResponse,
+    MetaUsageResponse,
     TwilioSyncResponse,
     TwilioUsageResponse,
 )
 from billing.service import (
     BillingService,
+    MetaAdsNotConfiguredError,
+    MetaSyncError,
     TwilioNotConfiguredError,
     TwilioSyncError,
 )
@@ -54,7 +63,7 @@ async def get_summary(
     request: Request,
     current_user: dict = Depends(require_admin),
 ):
-    """Run rate, month-to-date actuals (static + Twilio), and sync freshness."""
+    """Run rate, month-to-date actuals (static + Twilio + Meta), and sync freshness."""
     service = BillingService(get_db(request))
     data = await service.get_summary(current_user.get("organization_id"))
     return BillingSummaryResponse(**data)
@@ -109,7 +118,9 @@ async def create_expense(
 ):
     service = BillingService(get_db(request))
     created = await service.create_expense(
-        current_user.get("organization_id"), body.model_dump()
+        current_user.get("organization_id"),
+        body.model_dump(),
+        actor_operator_id=current_user.get("operator_id"),
     )
     return ExpenseResponse(**created)
 
@@ -136,6 +147,7 @@ async def update_expense(
         expense_id,
         current_user.get("organization_id"),
         body.model_dump(exclude_unset=True),
+        actor_operator_id=current_user.get("operator_id"),
     )
     if updated is None:
         raise not_found("Expense not found.", f"/api/billing/expenses/{expense_id}")
@@ -158,10 +170,59 @@ async def delete_expense(
     current_user: dict = Depends(require_admin),
 ):
     service = BillingService(get_db(request))
-    deleted = await service.delete_expense(expense_id, current_user.get("organization_id"))
+    deleted = await service.delete_expense(
+        expense_id,
+        current_user.get("organization_id"),
+        actor_operator_id=current_user.get("operator_id"),
+    )
     if not deleted:
         raise not_found("Expense not found.", f"/api/billing/expenses/{expense_id}")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get(
+    "/report",
+    summary="Download the month-to-date expense report (ADMIN only)",
+    responses={
+        401: {"description": "Authentication Failed"},
+        403: {"description": "Forbidden"},
+        422: {"description": "Input Validation Failed"},
+    },
+)
+async def download_expense_report(
+    request: Request,
+    format: str = Query("csv", description="Report format (csv)"),
+    current_user: dict = Depends(require_admin),
+):
+    """
+    On-demand expense report — the same month-to-date figures as the
+    Financial Summary email, serialized as a downloadable CSV (tax/accounting
+    friendly) so an admin never has to wait for the scheduled report.
+    """
+    if format != "csv":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type=f"{ERROR_BASE}/validation",
+                title="Input Validation Failed",
+                detail="Unsupported report format; only 'csv' is available.",
+                instance="/api/billing/report",
+            ),
+        )
+
+    service = BillingService(get_db(request))
+    report = await service.get_expense_report(current_user.get("organization_id"))
+    csv_body = render_expense_report_csv(report)
+
+    # Month bucket for a stable, sortable filename.
+    period = str(report.get("period_start") or "")[:7] or "report"
+    filename = f"billing-expense-report-{period}.csv"
+    return Response(
+        content=csv_body,
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get(
@@ -229,3 +290,70 @@ async def sync_twilio_usage(
             ),
         )
     return TwilioSyncResponse(synced=True, **result)
+
+
+@router.get(
+    "/meta-usage",
+    response_model=MetaUsageResponse,
+    summary="Meta ad spend by day (ADMIN only)",
+    responses={401: {"description": "Authentication Failed"}, 403: {"description": "Forbidden"}},
+)
+async def get_meta_usage(
+    request: Request,
+    days: int = Query(30, ge=1, le=365),
+    current_user: dict = Depends(require_admin),
+):
+    """
+    Ad spend from the local snapshot cache. Triggers an on-demand Meta sync
+    when snapshots are stale; a failed refresh serves stale data with
+    stale=true instead of failing the page.
+    """
+    service = BillingService(get_db(request))
+    data = await service.get_meta_usage(days)
+    return MetaUsageResponse(**data)
+
+
+@router.post(
+    "/meta-usage/sync",
+    response_model=MetaSyncResponse,
+    summary="Force a Meta ad spend sync (ADMIN only, rate-limited)",
+    responses={
+        401: {"description": "Authentication Failed"},
+        403: {"description": "Forbidden"},
+        429: {"description": "Too Many Requests"},
+        502: {"description": "Meta Sync Failed"},
+        503: {"description": "Meta Not Configured"},
+    },
+)
+async def sync_meta_usage(
+    request: Request,
+    current_user: dict = Depends(require_admin),
+    _limited: None = Depends(rate_limit("billing-meta-sync", 10, 3600)),
+):
+    """Explicit refresh for the UI sync button or an external cron caller."""
+    service = BillingService(get_db(request))
+    try:
+        result = await service.sync_meta_spend()
+    except MetaAdsNotConfiguredError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=create_problem_detail(
+                status_code=503,
+                error_type=f"{ERROR_BASE}/billing-meta-not-configured",
+                title="Meta Ads Not Configured",
+                detail="Meta ad account credentials are not configured on this server.",
+                instance="/api/billing/meta-usage/sync",
+            ),
+        )
+    except MetaSyncError:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=create_problem_detail(
+                status_code=502,
+                error_type=f"{ERROR_BASE}/billing-sync-failed",
+                title="Meta Sync Failed",
+                detail="Could not retrieve ad spend from Meta. Try again later.",
+                instance="/api/billing/meta-usage/sync",
+            ),
+        )
+    return MetaSyncResponse(synced=True, **result)
