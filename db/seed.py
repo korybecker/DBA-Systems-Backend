@@ -49,11 +49,11 @@ DEFAULT_ORG_ID = "org-driven-by-assets"
 # Records "phonenumbers" category is the single source of truth for that cost
 # (approved billing plan, decision D4) — seeding it here would double-count.
 SEED_EXPENSE_ITEMS = (
-    # (id, name, vendor, amount_cents, cadence, start_date)
-    ("00000000-0000-0000-0000-000000000101", "Digital Ocean Droplet", "DigitalOcean", 1200, "monthly", "2026-08-09"),
-    ("00000000-0000-0000-0000-000000000102", "CloudFlare Domain", "Cloudflare", 1046, "yearly", "2026-08-04"),
-    ("00000000-0000-0000-0000-000000000103", "Render Backend Hosting", "Render", 700, "monthly", "2026-08-05"),
-    ("00000000-0000-0000-0000-000000000104", "Google Workspace", "Google", 840, "monthly", "2026-08-20"),
+    # (id, name, vendor, amount_cents, cadence, start_date, tax_category)
+    ("00000000-0000-0000-0000-000000000101", "Digital Ocean Droplet", "DigitalOcean", 1200, "monthly", "2026-08-09", "hosting"),
+    ("00000000-0000-0000-0000-000000000102", "CloudFlare Domain", "Cloudflare", 1046, "yearly", "2026-08-04", "software"),
+    ("00000000-0000-0000-0000-000000000103", "Render Backend Hosting", "Render", 700, "monthly", "2026-08-05", "hosting"),
+    ("00000000-0000-0000-0000-000000000104", "Google Workspace", "Google", 840, "monthly", "2026-08-20", "software"),
 )
 
 
@@ -136,16 +136,16 @@ async def seed_expense_items(db: asyncpg.Connection) -> None:
     """
     now = datetime.now(timezone.utc).isoformat()
 
-    for expense_id, name, vendor, amount_cents, cadence, start_date in SEED_EXPENSE_ITEMS:
+    for expense_id, name, vendor, amount_cents, cadence, start_date, tax_category in SEED_EXPENSE_ITEMS:
         await db.execute(
             """
             INSERT INTO expense_items (
                 id, organization_id, name, vendor, amount_cents, cadence,
-                start_date, end_date, notes, created_at, updated_at, deleted_at
+                start_date, end_date, notes, tax_category, created_at, updated_at, deleted_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, $8, $8, NULL)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, $8, $9, $9, NULL)
             ON CONFLICT (id) DO NOTHING
             """,
             expense_id, DEFAULT_ORG_ID, name, vendor, amount_cents, cadence,
-            start_date, now,
+            start_date, tax_category, now,
         )

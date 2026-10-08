@@ -235,11 +235,12 @@ async def _build_monthly_financial_summary(
     <tr style="background: #f5f5f5;"><td><strong>Monthly run rate (projected)</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(billing['monthly_run_rate']))}</td></tr>
     <tr><td><strong>Month-to-date static costs</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(billing['mtd_static']))}</td></tr>
     <tr style="background: #f5f5f5;"><td><strong>Month-to-date Twilio usage</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(billing['mtd_twilio']))}</td></tr>
-    <tr><td><strong>Month-to-date total costs</strong></td><td style="text-align:right; font-weight:bold;">{html.escape(_fmt_dollars(billing['mtd_total']))}</td></tr>
-    <tr style="background: #f5f5f5;"><td><strong>Active expense items</strong></td><td style="text-align:right;">{billing['active_expense_count']}</td></tr>
-    <tr><td><strong>Offers submitted this month</strong></td><td style="text-align:right;">{offers_monthly}</td></tr>
-    <tr style="background: #f5f5f5;"><td><strong>Contracts signed this month</strong></td><td style="text-align:right;">{contracts_monthly}</td></tr>
-    <tr><td><strong>Contract revenue proxy (signed offers)</strong></td><td style="text-align:right; font-weight:bold; color: #1a6d1a;">{html.escape(_fmt_dollars(revenue_cents))}</td></tr>
+    <tr><td><strong>Month-to-date Meta ad spend</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(billing['mtd_meta']))}</td></tr>
+    <tr style="background: #f5f5f5;"><td><strong>Month-to-date total costs</strong></td><td style="text-align:right; font-weight:bold;">{html.escape(_fmt_dollars(billing['mtd_total']))}</td></tr>
+    <tr><td><strong>Active expense items</strong></td><td style="text-align:right;">{billing['active_expense_count']}</td></tr>
+    <tr style="background: #f5f5f5;"><td><strong>Offers submitted this month</strong></td><td style="text-align:right;">{offers_monthly}</td></tr>
+    <tr><td><strong>Contracts signed this month</strong></td><td style="text-align:right;">{contracts_monthly}</td></tr>
+    <tr style="background: #f5f5f5;"><td><strong>Contract revenue proxy (signed offers)</strong></td><td style="text-align:right; font-weight:bold; color: #1a6d1a;">{html.escape(_fmt_dollars(revenue_cents))}</td></tr>
     """
 
     month_label = date.today().strftime("%B %Y")
@@ -257,7 +258,7 @@ async def _build_monthly_financial_summary(
 </table>
 <p style="color: #888; font-size: 12px; margin-top: 16px;">
 Revenue proxy = sum of offer prices on leads with a contract signed this month.
-Twilio figures come from the last synced usage snapshot.
+Twilio and Meta figures come from the last synced usage snapshot.
 </p>
 </body>
 </html>"""

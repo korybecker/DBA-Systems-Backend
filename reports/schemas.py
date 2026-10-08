@@ -46,7 +46,7 @@ REPORT_CATALOG: dict[str, dict[str, object]] = {
     },
     "monthly_financial_summary": {
         "label": "Financial Summary",
-        "description": "Month-to-date infrastructure costs, Twilio usage, and deal activity.",
+        "description": "Month-to-date infrastructure costs, Twilio and Meta ad spend, and deal activity.",
         "default_schedule": "monthly",
         "allowed_schedules": ("monthly",),
     },

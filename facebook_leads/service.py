@@ -30,6 +30,7 @@ import os
 import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, AsyncIterator, Callable, Optional
 
 import httpx
@@ -554,3 +555,138 @@ class FacebookLeadService:
                     yield conn
         else:
             yield self.db
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# META ADS — account-level daily spend (Marketing API Insights)
+# ══════════════════════════════════════════════════════════════════════════
+
+class MetaAdsError(Exception):
+    """Raised when the Meta Marketing API Insights call fails."""
+
+
+class MetaAdsNotConfiguredError(Exception):
+    """Raised when a sync is requested but Meta ad credentials are unset."""
+
+
+class MetaAdsService:
+    """
+    Read-only client for Meta Marketing API account-level ad spend.
+
+    Used by the Billing module (billing/service.py) exactly like
+    TwilioService: cross-domain calls go through this service, never raw
+    httpx from billing. Zero-cost dev/tests: without FACEBOOK_ACCESS_TOKEN +
+    META_AD_ACCOUNT_ID the service reports not-configured and never makes a
+    network call, so the billing page degrades to "not configured" like the
+    Twilio section does.
+
+    Credentials:
+    - FACEBOOK_ACCESS_TOKEN: a token with the `ads_read` permission (may be
+      the same token used for lead retrieval if it also carries that scope).
+    - META_AD_ACCOUNT_ID: the ad account id, with or without the `act_`
+      prefix (normalized to `act_<id>`).
+    """
+
+    def __init__(self):
+        self.access_token = os.getenv("FACEBOOK_ACCESS_TOKEN")
+        self.ad_account_id = os.getenv("META_AD_ACCOUNT_ID")
+
+    def is_configured(self) -> bool:
+        """True when both the token and the ad account id exist."""
+        return bool(self.access_token and self.ad_account_id)
+
+    def account_path(self) -> str:
+        """Normalize the ad account id to the `act_<id>` Graph path segment."""
+        raw = (self.ad_account_id or "").strip()
+        return raw if raw.startswith("act_") else f"act_{raw}"
+
+    async def fetch_daily_spend(self, start_date: str, end_date: str) -> list[dict]:
+        """
+        Daily account-level spend for the inclusive [start_date, end_date]
+        window (YYYY-MM-DD).
+
+        GET /{version}/act_<id>/insights?fields=spend,account_currency
+            &level=account&time_increment=1&time_range={"since":..,"until":..}
+
+        Returns one normalized dict per day: {usage_date, spend_cents,
+        currency}. `spend` is a decimal string with sub-cent precision; it is
+        converted with Decimal and rounded half-up to integer cents (money
+        rule, mirrors Twilio's price normalization). Meta spend is estimated
+        and the current day is partial until it closes; re-syncs correct it via
+        upsert. Raises MetaAdsNotConfiguredError when credentials are missing
+        and httpx.HTTPError on transport/API failure — the caller maps both.
+        """
+        if not self.is_configured():
+            raise MetaAdsNotConfiguredError()
+
+        url = (
+            f"https://graph.facebook.com/{GRAPH_API_VERSION}/"
+            f"{self.account_path()}/insights"
+        )
+        params = {
+            "fields": "spend,account_currency",
+            "level": "account",
+            "time_increment": "1",
+            "time_range": json.dumps({"since": start_date, "until": end_date}),
+            "access_token": self.access_token,
+        }
+
+        records: list[dict] = []
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            while url:
+                resp = await client.get(url, params=params)
+                resp.raise_for_status()
+                payload = resp.json()
+
+                for row in payload.get("data", []):
+                    normalized = self._normalize_spend_record(row)
+                    if normalized is not None:
+                        records.append(normalized)
+
+                # paging.next is an absolute URL with params baked in.
+                url = (payload.get("paging") or {}).get("next")
+                params = None
+
+        return records
+
+    @staticmethod
+    def _normalize_spend_record(record: Any) -> Optional[dict]:
+        """Map one raw insights row to the snapshot row shape (or None)."""
+        if not isinstance(record, dict):
+            return None
+
+        usage_date = record.get("date_start") or record.get("date_stop")
+        if not usage_date:
+            return None
+
+        raw_spend = record.get("spend") or "0"
+        try:
+            spend_cents = int(
+                (Decimal(str(raw_spend)) * 100).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
+                )
+            )
+        except (InvalidOperation, ValueError):
+            return None
+        if spend_cents < 0:
+            # Defensive: never persist a negative cost.
+            return None
+
+        return {
+            "usage_date": str(usage_date),
+            "spend_cents": spend_cents,
+            "currency": record.get("account_currency") or "USD",
+        }
+
+
+# Shared MetaAdsService singleton (mirrors the TwilioService singleton above):
+# instantiated lazily so importing this module has no side effects.
+_meta_ads_singleton: Optional[MetaAdsService] = None
+
+
+def get_meta_ads_service() -> MetaAdsService:
+    """Return the shared MetaAdsService, constructing it on first use."""
+    global _meta_ads_singleton
+    if _meta_ads_singleton is None:
+        _meta_ads_singleton = MetaAdsService()
+    return _meta_ads_singleton

@@ -30,11 +30,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dotenv import load_dotenv
 load_dotenv()
 
-# Force Twilio mock mode: billing must never touch the network in tests.
-# Empty strings, not pops: db.connection runs load_dotenv() at import time
-# (override=False), which would silently restore popped vars from .env.
+# Force Twilio + Meta mock mode: billing must never touch the network in
+# tests. Empty strings, not pops: db.connection runs load_dotenv() at import
+# time (override=False), which would silently restore popped vars from .env.
 for _var in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_API_KEY",
-             "TWILIO_API_SECRET", "TWILIO_TWIML_APP_SID"):
+             "TWILIO_API_SECRET", "TWILIO_TWIML_APP_SID",
+             "FACEBOOK_ACCESS_TOKEN", "META_AD_ACCOUNT_ID"):
     os.environ[_var] = ""
 
 import bcrypt
@@ -51,6 +52,8 @@ from billing.router import router as billing_router
 from billing.schemas import ExpenseCreateRequest, ExpenseResponse, ExpenseUpdateRequest
 from billing.service import (
     BillingService,
+    MetaAdsNotConfiguredError,
+    MetaSyncError,
     TwilioNotConfiguredError,
     TwilioSyncError,
     monthly_equivalent_cents,
@@ -74,6 +77,8 @@ class MockDB:
         self.organizations = {}   # id -> row
         self.expenses = {}        # id -> row
         self.snapshots = {}       # (category, usage_date) -> row
+        self.meta_snapshots = {}  # (ad_account_id, usage_date) -> row
+        self.history = []         # expense_item_history rows
 
     # ── seed helpers ────────────────────────────────────────────────────────
     def add_org(self, org_id, name, approved=1):
@@ -92,12 +97,16 @@ class MockDB:
         }
 
     def add_expense(self, expense_id, name, vendor, amount_cents, cadence,
-                    start_date, end_date=None, org_id="org-1", deleted_at=None):
+                    start_date, end_date=None, org_id="org-1", deleted_at=None,
+                    invoice_number=None, tax_category="other", payment_date=None,
+                    tax_deductible=1):
         now = datetime.now(timezone.utc).isoformat()
         self.expenses[expense_id] = {
             "id": expense_id, "organization_id": org_id, "name": name,
             "vendor": vendor, "amount_cents": amount_cents, "cadence": cadence,
             "start_date": start_date, "end_date": end_date, "notes": None,
+            "invoice_number": invoice_number, "tax_category": tax_category,
+            "payment_date": payment_date, "tax_deductible": tax_deductible,
             "created_at": now, "updated_at": now, "deleted_at": deleted_at,
         }
 
@@ -107,6 +116,15 @@ class MockDB:
             "id": str(uuid.uuid4()), "category": category, "usage_date": usage_date,
             "usage_quantity": quantity, "usage_unit": unit, "usage_count": 1,
             "price_cents": price_cents, "description": category.title(),
+            "synced_at": synced_at or datetime.now(timezone.utc).isoformat(),
+        }
+
+    def add_meta_snapshot(self, ad_account_id, usage_date, spend_cents,
+                          currency="USD", synced_at=None):
+        self.meta_snapshots[(ad_account_id, usage_date)] = {
+            "id": str(uuid.uuid4()), "ad_account_id": ad_account_id,
+            "usage_date": usage_date, "spend_cents": spend_cents,
+            "currency": currency,
             "synced_at": synced_at or datetime.now(timezone.utc).isoformat(),
         }
 
@@ -143,8 +161,17 @@ class MockDB:
         if "FROM expense_items WHERE id = $1" in q:
             row = self.expenses.get(params[0])
             return dict(row) if row else None
+        if "SELECT name FROM organizations WHERE id = $1" in q:
+            org = self.organizations.get(params[0])
+            return {"name": org["name"]} if org else None
         if "MAX(synced_at)" in q and "twilio_usage_snapshots" in q:
             rows = list(self.snapshots.values())
+            return {
+                "synced_at": max((r["synced_at"] for r in rows), default=None),
+                "last_usage_date": max((r["usage_date"] for r in rows), default=None),
+            }
+        if "MAX(synced_at)" in q and "meta_ad_spend_snapshots" in q:
+            rows = list(self.meta_snapshots.values())
             return {
                 "synced_at": max((r["synced_at"] for r in rows), default=None),
                 "last_usage_date": max((r["usage_date"] for r in rows), default=None),
@@ -161,6 +188,11 @@ class MockDB:
                 r["price_cents"] for r in self.snapshots.values()
                 if params[0] <= r["usage_date"] <= params[1]
             )
+        if "SUM(spend_cents)" in q:
+            return sum(
+                r["spend_cents"] for r in self.meta_snapshots.values()
+                if params[0] <= r["usage_date"] <= params[1]
+            )
         raise AssertionError(f"Unexpected fetchval: {q}")
 
     async def fetch(self, query, *params):
@@ -170,6 +202,7 @@ class MockDB:
             rows = [dict(r) for r in self.expenses.values() if self._expense_visible(r, org_id)]
             if "ORDER BY start_date ASC" in q:
                 rows.sort(key=lambda r: (r["start_date"], r["created_at"]))
+            if "LIMIT" in q:
                 per_page, offset = params[-2], params[-1]
                 return rows[offset:offset + per_page]
             return rows
@@ -180,17 +213,27 @@ class MockDB:
             ]
             rows.sort(key=lambda r: (r["usage_date"], r["category"]), reverse=True)
             return rows
+        if "FROM meta_ad_spend_snapshots WHERE usage_date >=" in q:
+            rows = [
+                dict(r) for r in self.meta_snapshots.values()
+                if params[0] <= r["usage_date"] <= params[1]
+            ]
+            rows.sort(key=lambda r: r["usage_date"], reverse=True)
+            return rows
         raise AssertionError(f"Unexpected fetch: {q}")
 
     async def execute(self, query, *params):
         q = " ".join(query.split())
         if q.startswith("INSERT INTO expense_items"):
-            # (id, org, name, vendor, amount_cents, cadence, start, end, notes, now)
+            # (id, org, name, vendor, amount_cents, cadence, start, end, notes,
+            #  invoice_number, tax_category, payment_date, tax_deductible, now)
             self.expenses[params[0]] = {
                 "id": params[0], "organization_id": params[1], "name": params[2],
                 "vendor": params[3], "amount_cents": params[4], "cadence": params[5],
                 "start_date": params[6], "end_date": params[7], "notes": params[8],
-                "created_at": params[9], "updated_at": params[9], "deleted_at": None,
+                "invoice_number": params[9], "tax_category": params[10],
+                "payment_date": params[11], "tax_deductible": params[12],
+                "created_at": params[13], "updated_at": params[13], "deleted_at": None,
             }
             return "INSERT 0 1"
         if q.startswith("UPDATE expense_items SET"):
@@ -226,6 +269,30 @@ class MockDB:
                     "description": params[7], "synced_at": params[8],
                 }
             return "INSERT 0 1"
+        if q.startswith("INSERT INTO meta_ad_spend_snapshots"):
+            # (id, ad_account_id, usage_date, spend_cents, currency, synced_at)
+            key = (params[1], params[2])
+            if key in self.meta_snapshots:
+                self.meta_snapshots[key].update({
+                    "spend_cents": params[3], "currency": params[4],
+                    "synced_at": params[5],
+                })
+            else:
+                self.meta_snapshots[key] = {
+                    "id": params[0], "ad_account_id": params[1],
+                    "usage_date": params[2], "spend_cents": params[3],
+                    "currency": params[4], "synced_at": params[5],
+                }
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO expense_item_history"):
+            # (id, expense_id, organization_id, action, snapshot, actor, changed_at)
+            self.history.append({
+                "id": params[0], "expense_id": params[1],
+                "organization_id": params[2], "action": params[3],
+                "snapshot": params[4], "actor_operator_id": params[5],
+                "changed_at": params[6],
+            })
+            return "INSERT 0 1"
         raise AssertionError(f"Unexpected execute: {q}")
 
 
@@ -246,6 +313,32 @@ class FakeTwilio:
         if self.error:
             raise self.error
         return self.records_by_category.get(category, [])
+
+
+class FakeMeta:
+    """MetaAdsService stand-in: daily spend rows, or a forced failure."""
+
+    def __init__(self, records=None, configured=True, error=None,
+                 account_id="act_123"):
+        self.records = records or []
+        self._configured = configured
+        self.error = error
+        self.account_id = account_id
+        self.calls = []
+
+    def is_configured(self):
+        return self._configured
+
+    def account_path(self):
+        return self.account_id
+
+    async def fetch_daily_spend(self, start_date, end_date):
+        self.calls.append((start_date, end_date))
+        if self.error:
+            raise self.error
+        # The real Graph call filters server-side; the fake just returns the
+        # configured rows so tests are not coupled to today's date.
+        return list(self.records)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -534,17 +627,21 @@ def test_summary_combines_static_and_twilio():
         usage_day = today.isoformat()
         db.add_snapshot("calls", usage_day, 300)
         db.add_snapshot("phonenumbers", usage_day, 15)
+        db.add_meta_snapshot("act_123", usage_day, 250)
 
-        service = BillingService(db, twilio=FakeTwilio())
+        service = BillingService(db, twilio=FakeTwilio(), meta_ads=FakeMeta())
         summary = await service.get_summary(None)
 
         assert summary["monthly_run_rate"] == 1200  # one_time excluded
         assert summary["mtd_twilio"] == 315
+        assert summary["mtd_meta"] == 250
         assert summary["mtd_static"] > 0  # prorated; exact value covered by pure-math tests
-        assert summary["mtd_total"] == summary["mtd_static"] + 315
+        assert summary["mtd_total"] == summary["mtd_static"] + 315 + 250
         assert summary["active_expense_count"] == 1
         assert summary["twilio_configured"] is True
         assert summary["twilio_stale"] is False
+        assert summary["meta_configured"] is True
+        assert summary["meta_stale"] is False
 
     asyncio.run(run())
 
@@ -598,9 +695,11 @@ def test_summary_contract_in_dollars():
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["monthly_run_rate"] == 12.0 + 0.87
-    assert body["twilio_configured"] is False  # mock mode (env vars popped)
+    assert body["twilio_configured"] is False  # mock mode (env vars blanked)
     assert body["mtd_twilio"] == 0.0
-    assert body["mtd_total"] == body["mtd_static"] + body["mtd_twilio"]
+    assert body["meta_configured"] is False
+    assert body["mtd_meta"] == 0.0
+    assert body["mtd_total"] == body["mtd_static"] + body["mtd_twilio"] + body["mtd_meta"]
 
 
 def test_expense_crud_over_http():
@@ -682,3 +781,183 @@ def test_twilio_usage_endpoint_mock_mode():
     assert body["stale"] is False
     assert body["totals_by_category"] == []
     assert body["daily"] == []
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 6. Meta ad spend (sync, usage, summary) + tax audit + report download
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_sync_meta_upserts_and_is_idempotent():
+    async def run():
+        db = MockDB()
+        meta = FakeMeta(records=[
+            {"usage_date": "2026-08-09", "spend_cents": 1500, "currency": "USD"},
+            {"usage_date": "2026-08-10", "spend_cents": 2000, "currency": "USD"},
+        ])
+        service = BillingService(db, twilio=FakeTwilio(), meta_ads=meta)
+
+        result = await service.sync_meta_spend()
+        assert result["records_upserted"] == 2
+        assert result["ad_account_id"] == "act_123"
+        assert len(db.meta_snapshots) == 2
+
+        # Corrected spend: same keys, updated value (idempotent upsert).
+        meta.records[1]["spend_cents"] = 2500
+        await service.sync_meta_spend()
+        assert len(db.meta_snapshots) == 2
+        assert db.meta_snapshots[("act_123", "2026-08-10")]["spend_cents"] == 2500
+
+    asyncio.run(run())
+
+
+def test_sync_meta_unconfigured_raises():
+    async def run():
+        service = BillingService(MockDB(), twilio=FakeTwilio(), meta_ads=FakeMeta(configured=False))
+        with pytest.raises(MetaAdsNotConfiguredError):
+            await service.sync_meta_spend()
+
+    asyncio.run(run())
+
+
+def test_sync_meta_http_error_raises_sync_error():
+    async def run():
+        service = BillingService(
+            MockDB(), twilio=FakeTwilio(), meta_ads=FakeMeta(error=httpx.ConnectError("boom"))
+        )
+        with pytest.raises(MetaSyncError):
+            await service.sync_meta_spend()
+
+    asyncio.run(run())
+
+
+def test_get_meta_usage_aggregates():
+    async def run():
+        db = MockDB()
+        today = datetime.now(timezone.utc).date()
+        yesterday = (today - timedelta(days=1)).isoformat()
+        db.add_meta_snapshot("act_123", yesterday, 1000)
+        db.add_meta_snapshot("act_123", today.isoformat(), 500, currency="CAD")
+
+        service = BillingService(db, twilio=FakeTwilio(), meta_ads=FakeMeta())
+        data = await service.get_meta_usage(30)
+
+        assert data["configured"] is True
+        assert data["stale"] is False
+        assert data["total_amount"] == 1500
+        assert len(data["daily"]) == 2
+        assert data["daily"][0]["date"] >= data["daily"][-1]["date"]  # newest first
+
+    asyncio.run(run())
+
+
+def test_expense_audit_trail_records_history():
+    async def run():
+        import json as _json
+
+        db = MockDB()
+        service = BillingService(db, twilio=FakeTwilio(), meta_ads=FakeMeta(configured=False))
+
+        created = await service.create_expense("org-1", {
+            "name": "Droplet", "vendor": "DigitalOcean", "amount": 1200,
+            "cadence": "monthly", "start_date": "2026-08-09",
+        }, actor_operator_id="op-1")
+        await service.update_expense(
+            created["id"], "org-1", {"amount": 2400}, actor_operator_id="op-2"
+        )
+        await service.delete_expense(created["id"], "org-1", actor_operator_id="op-3")
+
+        assert [h["action"] for h in db.history] == ["created", "updated", "deleted"]
+        assert [h["actor_operator_id"] for h in db.history] == ["op-1", "op-2", "op-3"]
+        # The original 1200-cent amount survives in history after the edit.
+        assert _json.loads(db.history[0]["snapshot"])["amount_cents"] == 1200
+        assert _json.loads(db.history[1]["snapshot"])["amount_cents"] == 2400
+
+    asyncio.run(run())
+
+
+def test_expense_tax_fields_over_http():
+    db, client, headers = _authed_client()
+
+    r = client.post("/api/billing/expenses", headers=headers, json={
+        "name": "Meta Ads", "vendor": "Meta", "amount": 250.00,
+        "cadence": "one_time", "start_date": "2026-08-01",
+        "invoice_number": "INV-42", "tax_category": "advertising",
+        "payment_date": "2026-08-02", "tax_deductible": True,
+    })
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["tax_category"] == "advertising"
+    assert body["invoice_number"] == "INV-42"
+    assert body["payment_date"] == "2026-08-02"
+    assert body["tax_deductible"] is True
+    # Stored as INTEGER 0/1 at rest.
+    assert db.expenses[body["id"]]["tax_deductible"] == 1
+    assert db.expenses[body["id"]]["tax_category"] == "advertising"
+
+    # Unknown tax category -> RFC 7807 422.
+    r2 = client.post("/api/billing/expenses", headers=headers, json={
+        "name": "X", "vendor": "V", "amount": 1, "cadence": "monthly",
+        "start_date": "2026-08-01", "tax_category": "nonsense",
+    })
+    assert r2.status_code == 422
+    assert r2.json()["type"] == "https://dba-system.example.com/errors/validation"
+
+
+def test_download_expense_report_csv():
+    db, client, headers = _authed_client()
+    db.add_expense("e1", "Droplet", "DigitalOcean", 1200, "monthly", "2026-08-01",
+                   invoice_number="INV-1", tax_category="hosting")
+
+    r = client.get("/api/billing/report?format=csv", headers=headers)
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"].startswith("text/csv")
+    assert "attachment" in r.headers["content-disposition"]
+    text = r.text
+    assert "Droplet" in text
+    assert "DigitalOcean" in text
+    assert "hosting" in text
+    assert "INV-1" in text
+    assert "Month-to-Date Meta Ads" in text
+
+
+def test_download_expense_report_invalid_format_422():
+    _, client, headers = _authed_client()
+    r = client.get("/api/billing/report?format=pdf", headers=headers)
+    assert r.status_code == 422
+    assert r.json()["detail"]["type"] == "https://dba-system.example.com/errors/validation"
+
+
+def test_meta_sync_endpoint_unconfigured_503():
+    _, client, headers = _authed_client()
+    r = client.post("/api/billing/meta-usage/sync", headers=headers)
+    assert r.status_code == 503
+    assert r.json()["detail"]["type"].endswith("/billing-meta-not-configured")
+
+
+def test_meta_usage_endpoint_mock_mode():
+    _, client, headers = _authed_client()
+    r = client.get("/api/billing/meta-usage?days=30", headers=headers)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["configured"] is False
+    assert body["stale"] is False
+    assert body["total_amount"] == 0.0
+    assert body["daily"] == []
+
+
+def test_csv_renderer_neutralizes_formula_injection():
+    from billing.report import render_expense_report_csv
+
+    csv_text = render_expense_report_csv({
+        "generated_at": "2026-08-31T00:00:00+00:00",
+        "period_start": "2026-08-01",
+        "period_end": "2026-08-31",
+        "organization_name": "DBA",
+        "summary": {"mtd_total": 0},
+        "expenses": [{
+            "name": "=cmd()", "vendor": "V", "amount": 100, "cadence": "monthly",
+            "start_date": "2026-08-01", "monthly_equivalent": 100,
+            "tax_deductible": 1, "tax_category": "other",
+        }],
+    })
+    assert "'=cmd()" in csv_text
