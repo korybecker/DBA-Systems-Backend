@@ -13,6 +13,7 @@ from typing import Dict, Any, Optional, Tuple
 import asyncpg
 import httpx
 from fastapi import BackgroundTasks
+from jinja2 import TemplateSyntaxError
 
 from core.models import DEFAULT_ORG_ID
 from core.storage import R2Storage, get_storage
@@ -330,11 +331,12 @@ class OfferService:
 
     async def resolve_lead_and_parties(
         self,
-        prospect_or_lead_id: str,
+        prospect_or_lead_id: Optional[str],
         dialer_source: Optional[str],
         seller_email: Optional[str],
         organization_id: Optional[str] = None,
-    ) -> Tuple[str, dict, str]:
+        property_address: Optional[str] = None,
+    ) -> Tuple[Optional[str], dict, str]:
         """
         Shared lead-resolution block for both offer paths (P2: fork at the edge,
         share only the core). Semantics preserved from the original /draft-offer:
@@ -343,6 +345,8 @@ class OfferService:
           (reusing an existing lead match or creating an 'Ingested' lead —
           the official send path moves it straight to 'Offer Submitted').
         - prospects dialer: the id must be an existing lead.
+        - no id (manual entry): render from operator input only; no lead or
+          agent is looked up, created, or mutated and lead_id returns None.
         - `seller_email` is upserted onto the lead when provided.
 
         P1-5: when `organization_id` is supplied, leads/agents outside that
@@ -358,6 +362,12 @@ class OfferService:
         lead_id = entity_id
         now_iso = datetime.now(timezone.utc).isoformat()
         agent = None
+
+        # Manual-entry mode: no entity selected — no DB read/write at all. The
+        # address comes straight from the operator; seller/agent identity is
+        # supplied as render kwargs (manual input outranks the empty lead row).
+        if not entity_id:
+            return None, {"address": property_address or "Property Address"}, contract_type
 
         # P1-5 tenant-scope fragments (parameterized; empty when unscoped)
         lead_scope = " AND organization_id = $2" if organization_id else ""
@@ -434,11 +444,12 @@ class OfferService:
 
     async def resolve_preview_context(
         self,
-        prospect_or_lead_id: str,
+        prospect_or_lead_id: Optional[str],
         dialer_source: Optional[str],
         seller_email: Optional[str],
         organization_id: Optional[str] = None,
-    ) -> Tuple[str, dict, str]:
+        property_address: Optional[str] = None,
+    ) -> Tuple[Optional[str], dict, str]:
         """
         Read-only sibling of resolve_lead_and_parties for the preview path.
 
@@ -459,6 +470,10 @@ class OfferService:
         contract_type = "agent" if dialer_source == "agents" else "dts"
         lead_id = entity_id
         agent = None
+
+        # Manual-entry mode: no entity — nothing to read, render from input only.
+        if not entity_id:
+            return None, {"address": property_address or "Property Address"}, contract_type
 
         # P1-5 tenant-scope fragments (parameterized; empty when unscoped)
         lead_scope = " AND organization_id = $2" if organization_id else ""
@@ -612,7 +627,7 @@ class OfferService:
     async def _render_offer_pdf(
         self,
         *,
-        lead_id: str,
+        lead_id: Optional[str],
         lead_data: dict,
         contract_type: str,
         req: Any,
@@ -621,11 +636,19 @@ class OfferService:
         earnest_money: float,
         closing_days: int,
         due_diligence_days: int,
+        custom_html: Optional[str] = None,
     ) -> bytes:
         """
         Shared render block for all three offer paths (draft send, official
         send, preview). One Jinja invocation + one WeasyPrint pass means the
         preview is byte-faithful to what dispatch would produce.
+
+        `custom_html`, when present, is an operator-edited copy of the base
+        template for THIS generation only: the generator renders it from
+        string, the base template file stays untouched, and all Jinja context
+        (variables + {% raw %} Documenso tokens + is_draft) still applies. The
+        source is syntax-validated up front so a broken edit is a 422, not a
+        500.
 
         WeasyPrint is synchronous CPU work (hundreds of ms on long contracts);
         it runs in a worker thread via asyncio.to_thread so the async event
@@ -640,6 +663,16 @@ class OfferService:
         structurally incapable of emitting Documenso placeholder tokens, on
         both the send path and the preview.
         """
+        if custom_html:
+            # Reject broken Jinja/HTML before WeasyPrint ever sees it.
+            try:
+                self.generator.validate_template_source(custom_html)
+            except TemplateSyntaxError as exc:
+                raise OfferError(
+                    status_code=422,
+                    detail=f"Customized document content is not valid: {exc.message} (line {exc.lineno}).",
+                )
+
         html_content = self.generator.generate_cash_loi(
             lead_id=lead_id,
             address=lead_data.get('address', 'Property Address'),
@@ -661,6 +694,7 @@ class OfferService:
             novation_deal=req.novation_deal,
             seller_net=req.seller_net,
             flip_days=req.flip_days,
+            html_override=custom_html,
         )
 
         # Defensive assertion: a draft render must contain zero placeholder
@@ -701,6 +735,7 @@ class OfferService:
         lead_id, lead_data, contract_type = await self.resolve_preview_context(
             req.prospect_or_lead_id, req.dialer_source, req.seller_email,
             organization_id=organization_id,
+            property_address=req.property_address,
         )
 
         is_draft = req.preview_mode == "draft"
@@ -722,6 +757,7 @@ class OfferService:
             earnest_money=earnest_money,
             closing_days=closing_days,
             due_diligence_days=due_diligence_days,
+            custom_html=req.custom_html,
         )
 
         now = datetime.now(timezone.utc)
@@ -731,6 +767,26 @@ class OfferService:
         filename = f"{prefix}_Purchase_Agreement_{address_slug}_{now.strftime('%Y%m%d')}.pdf"
 
         return {"pdf_bytes": pdf_bytes, "filename": filename}
+
+    async def get_template_source(self, req: Any, contract_type: str) -> dict:
+        """
+        Resolve which base template `req` would render and return its untouched
+        on-disk source.
+
+        This seeds the Documents-page document editor: the operator edits a
+        per-generation copy that is handed back as `custom_html`; the base
+        template file is never written, so the original always remains intact.
+        Manager/admin-gated at the router layer.
+        """
+        template_key = self._resolve_template_key(req, contract_type)
+        try:
+            html_content = self.generator.read_template_source(template_key)
+        except (ValueError, FileNotFoundError):
+            raise OfferError(
+                status_code=404,
+                detail=f"Base template for '{template_key}' could not be found.",
+            )
+        return {"template_key": template_key, "html_content": html_content}
 
     async def send_draft_offer(self, req: DraftOfferRequest, organization_id: Optional[str] = None) -> dict:
         """
@@ -742,6 +798,7 @@ class OfferService:
         lead_id, lead_data, contract_type = await self.resolve_lead_and_parties(
             req.prospect_or_lead_id, req.dialer_source, req.seller_email,
             organization_id=organization_id,
+            property_address=req.property_address,
         )
 
         # Draft render: token-free by construction (P4). require_agent_signature is
@@ -760,6 +817,7 @@ class OfferService:
             earnest_money=earnest_money,
             closing_days=closing_days,
             due_diligence_days=due_diligence_days,
+            custom_html=req.custom_html,
         )
 
         # Dispatch the raw PDF as a Resend email attachment to the agent only.
@@ -796,13 +854,15 @@ class OfferService:
             raise OfferError(status_code=502, detail=str(e))
 
         # Persist a draft audit marker only — the kanban stage does not move and no
-        # envelope state is written on this path.
-        await self.db.execute("""
-            UPDATE leads
-            SET draft_sent_at = $1,
-                updated_at = $1
-            WHERE id = $2
-        """, now.isoformat(), lead_id)
+        # envelope state is written on this path. Manual-entry docs (lead_id None)
+        # have no lead row to stamp.
+        if lead_id:
+            await self.db.execute("""
+                UPDATE leads
+                SET draft_sent_at = $1,
+                    updated_at = $1
+                WHERE id = $2
+            """, now.isoformat(), lead_id)
 
         # ── Document library: record the draft as an org-scoped document row
         #    so it appears in per-lead history and the dashboard widget.
@@ -819,7 +879,7 @@ class OfferService:
                 "novation_deal": req.novation_deal,
             })
             recipient_json = _json.dumps({"to_email": req.agent_email, "agent_name": req.agent_name, "seller_email": req.seller_email})
-            title = f"Draft — {lead_data.get('address') or lead_id} (${req.purchase_price:,.0f})"
+            title = f"Draft — {lead_data.get('address') or lead_id or 'Manual Document'} (${req.purchase_price:,.0f})"
             await self.db.execute(
                 """
                 INSERT INTO documents (
@@ -866,6 +926,7 @@ class OfferService:
         lead_id, lead_data, contract_type = await self.resolve_lead_and_parties(
             req.prospect_or_lead_id, req.dialer_source, req.seller_email,
             organization_id=organization_id,
+            property_address=req.property_address,
         )
 
         # Official render: tokens present; the r3 acknowledgement block renders iff
@@ -891,6 +952,7 @@ class OfferService:
             earnest_money=earnest_money,
             closing_days=closing_days,
             due_diligence_days=due_diligence_days,
+            custom_html=req.custom_html,
         )
 
         # Locate the placeholder tokens in the rendered PDF so Documenso fields
@@ -902,7 +964,7 @@ class OfferService:
         # Agent data reaches Documenso only when the flag is set.
         documenso_res = await self.documenso_svc.send_contract_for_signature(
             pdf_bytes=pdf_bytes,
-            lead_id=lead_id,
+            lead_id=lead_id or "",
             seller_name=req.seller_name,
             seller_email=req.seller_email,
             agent_name=req.agent_name if effective_agent_signature else None,
@@ -917,32 +979,34 @@ class OfferService:
         # skips the removed 'Offer Generated' stage and lands directly on
         # 'Offer Submitted'. offer_submitted_at is a COALESCE ratchet: a
         # re-sent envelope never moves the original submission timestamp.
-        current_stage = await self.db.fetchval(
-            "SELECT kanban_stage FROM leads WHERE id = $1", lead_id
-        )
+        # Manual-entry docs (lead_id None) skip the lead/stage writes entirely.
+        if lead_id:
+            current_stage = await self.db.fetchval(
+                "SELECT kanban_stage FROM leads WHERE id = $1", lead_id
+            )
 
-        await self.db.execute("""
-            UPDATE leads
-            SET kanban_stage = 'Offer Submitted',
-                updated_at = $1,
-                documenso_document_id = $2,
-                offer_price = $3,
-                offer_sent_at = $1,
-                offer_submitted_at = COALESCE(offer_submitted_at, $1)
-            WHERE id = $4
-        """, now_iso, document_id, int(round(req.purchase_price * 100)), lead_id)
-
-        # Funnel audit trail — only record actual transitions (operator-driven)
-        if current_stage and current_stage != "Offer Submitted":
             await self.db.execute("""
-                INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
-                VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
-            """, str(uuid.uuid4()), lead_id, current_stage, operator_id, now_iso)
+                UPDATE leads
+                SET kanban_stage = 'Offer Submitted',
+                    updated_at = $1,
+                    documenso_document_id = $2,
+                    offer_price = $3,
+                    offer_sent_at = $1,
+                    offer_submitted_at = COALESCE(offer_submitted_at, $1)
+                WHERE id = $4
+            """, now_iso, document_id, int(round(req.purchase_price * 100)), lead_id)
+
+            # Funnel audit trail — only record actual transitions (operator-driven)
+            if current_stage and current_stage != "Offer Submitted":
+                await self.db.execute("""
+                    INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                    VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
+                """, str(uuid.uuid4()), lead_id, current_stage, operator_id, now_iso)
 
         # ── Document library: persist the envelope row + initial event.
         try:
             template_key = "novation_agreement" if req.novation_deal else ("creative_agent_agreement" if req.creative_deal else ("agent_purchase_agreement" if contract_type == "agent" else "dts_purchase_agreement"))
-            title = f"Offer — {lead_data.get('address') or lead_id} (${req.purchase_price:,.0f})"
+            title = f"Offer — {lead_data.get('address') or lead_id or 'Manual Document'} (${req.purchase_price:,.0f})"
             payload_json = _json.dumps({
                 "purchase_price": req.purchase_price,
                 "earnest_money": earnest_money,
