@@ -8,6 +8,7 @@ All operations are scoped to the requesting admin's organization.
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ from typing import Optional
 import asyncpg
 
 from auth.service import AuthService
+from facebook_leads.alerts import parse_sms_numbers
 from lists.service import ListClaimService
 from db.seed import DEFAULT_ORG_ID
 from core.models import DEFAULT_VOICEMAIL_TTS_MESSAGE
@@ -415,13 +417,14 @@ class AdminService:
     async def get_org_settings(self, organization_id: Optional[str]) -> dict:
         """
         Return the organization's telephony settings (recording + voicemail
-        drop). A missing org row defaults to the pre-toggle behavior: recording
-        enabled, auto-TTS voicemail enabled with the default script.
+        drop) plus the Meta lead SMS alert numbers. A missing org row defaults
+        to the pre-toggle behavior: recording enabled, auto-TTS voicemail
+        enabled with the default script, and no SMS alerts.
         """
         row = await self.db.fetchrow(
             """
             SELECT call_recordings_enabled, auto_tts_voicemail_enabled,
-                   voicemail_tts_message
+                   voicemail_tts_message, facebook_lead_sms_numbers
             FROM organizations WHERE id = $1
             """,
             self._settings_org(organization_id),
@@ -431,6 +434,7 @@ class AdminService:
                 "call_recordings_enabled": True,
                 "auto_tts_voicemail_enabled": True,
                 "voicemail_tts_message": DEFAULT_VOICEMAIL_TTS_MESSAGE,
+                "facebook_lead_sms_numbers": [],
             }
         # Defensive normalization at the boundary: a blank/missing stored
         # script falls back to the default rather than sending empty TTS.
@@ -439,6 +443,9 @@ class AdminService:
             "call_recordings_enabled": bool(row["call_recordings_enabled"]),
             "auto_tts_voicemail_enabled": bool(row["auto_tts_voicemail_enabled"]),
             "voicemail_tts_message": message,
+            "facebook_lead_sms_numbers": parse_sms_numbers(
+                row["facebook_lead_sms_numbers"]
+            ),
         }
 
     async def update_org_settings(
@@ -447,16 +454,18 @@ class AdminService:
         call_recordings_enabled: Optional[bool] = None,
         auto_tts_voicemail_enabled: Optional[bool] = None,
         voicemail_tts_message: Optional[str] = None,
+        facebook_lead_sms_numbers: Optional[list[str]] = None,
     ) -> dict:
         """
-        Persist the organization's telephony settings.
+        Persist the organization's telephony and lead-alert settings.
 
         PATCH semantics: an omitted (None) field is left unchanged, so the
-        recording and voicemail controls persist independently. Upsert keeps
-        the write idempotent for any org row (the default org always exists
-        via migration 003's backfill; a fallback row is created only in the
-        impossible case it does not). Returns the full, re-read settings so
-        callers always see the effective values (including defaults).
+        recording, voicemail, and SMS-alert controls persist independently.
+        Upsert keeps the write idempotent for any org row (the default org
+        always exists via migration 003's backfill; a fallback row is created
+        only in the impossible case it does not). Returns the full, re-read
+        settings so callers always see the effective values (including
+        defaults).
         """
         org_id = self._settings_org(organization_id)
         now = datetime.now(timezone.utc).isoformat()
@@ -470,23 +479,33 @@ class AdminService:
         if message == "":
             message = None
 
+        # Numbers are stored as a JSON array (migration 041). None means
+        # "leave unchanged" (COALESCE); an explicit [] clears the list.
+        numbers_json = (
+            json.dumps([n.strip() for n in facebook_lead_sms_numbers])
+            if facebook_lead_sms_numbers is not None
+            else None
+        )
+
         await self.db.execute(
             """
             INSERT INTO organizations (
                 id, name, is_approved, created_at,
                 call_recordings_enabled, auto_tts_voicemail_enabled,
-                voicemail_tts_message
+                voicemail_tts_message, facebook_lead_sms_numbers
             )
-            VALUES ($1, $2, 0, $3, COALESCE($4, 1), COALESCE($5, 1), COALESCE($6, $7))
+            VALUES ($1, $2, 0, $3, COALESCE($4, 1), COALESCE($5, 1), COALESCE($6, $7), COALESCE($8, '[]'))
             ON CONFLICT (id) DO UPDATE SET
                 call_recordings_enabled = COALESCE($4, organizations.call_recordings_enabled),
                 auto_tts_voicemail_enabled = COALESCE($5, organizations.auto_tts_voicemail_enabled),
-                voicemail_tts_message = COALESCE($6, organizations.voicemail_tts_message)
+                voicemail_tts_message = COALESCE($6, organizations.voicemail_tts_message),
+                facebook_lead_sms_numbers = COALESCE($8, organizations.facebook_lead_sms_numbers)
             """,
             org_id, org_id, now,
             _bit(call_recordings_enabled),
             _bit(auto_tts_voicemail_enabled),
             message,
             DEFAULT_VOICEMAIL_TTS_MESSAGE,
+            numbers_json,
         )
         return await self.get_org_settings(organization_id)

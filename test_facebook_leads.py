@@ -149,6 +149,9 @@ class FakeDB:
         self.notifications: list[dict] = []
         self.operators: dict[str, dict] = {}
         self.prefs: dict[tuple, int] = {}
+        # organizations.facebook_lead_sms_numbers (migration 041). Empty by
+        # default so SMS alerts stay off unless a test opts in.
+        self.org_sms_numbers = "[]"
 
     # ── fixtures ────────────────────────────────────────────────────────────
 
@@ -211,6 +214,8 @@ class FakeDB:
             if key in self.prefs:
                 return {"enabled": self.prefs[key]}
             return None
+        if "SELECT facebook_lead_sms_numbers FROM organizations WHERE id = $1" in q:
+            return {"facebook_lead_sms_numbers": self.org_sms_numbers}
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetch(self, query, *params):
@@ -734,6 +739,63 @@ async def _unset_token_is_mock_mode_no_network_no_write():
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# 9. Outbound SMS alerts (Settings -> Organization)
+# ═════════════════════════════════════════════════════════════════════════════
+
+
+class _FakeTwilio:
+    """Captures send_sms_async calls without touching the network."""
+
+    def __init__(self):
+        self.sent: list[tuple[str, str]] = []
+
+    async def send_sms_async(self, *, to, body, client=None):
+        self.sent.append((to, body))
+        return f"SM_{len(self.sent)}"
+
+
+async def _new_lead_texts_every_configured_number():
+    from facebook_leads import alerts as alerts_module
+
+    db = make_db_with_operator()
+    db.org_sms_numbers = json.dumps(["5555555555", "4444444444"])
+    service = make_service(db, {"lg-1": graph_lead("lg-1")})
+
+    fake = _FakeTwilio()
+    original = alerts_module.TwilioService
+    alerts_module.TwilioService = lambda: fake
+    try:
+        await service.ingest_entry(entry("lg-1"), ORG)
+    finally:
+        alerts_module.TwilioService = original
+
+    assert [to for to, _ in fake.sent] == ["5555555555", "4444444444"]
+    body = fake.sent[0][1]
+    assert body.startswith("New Facebook Lead")
+    # The Instant Form answers are texted (form slugs rendered readably).
+    assert "full name: Jane Seller" in body
+    assert "phone number: (314) 555-1234" in body
+    assert "Form: form-1" in body
+
+
+async def _no_configured_numbers_sends_nothing():
+    from facebook_leads import alerts as alerts_module
+
+    db = make_db_with_operator()  # org_sms_numbers defaults to "[]"
+    service = make_service(db, {"lg-1": graph_lead("lg-1")})
+
+    fake = _FakeTwilio()
+    original = alerts_module.TwilioService
+    alerts_module.TwilioService = lambda: fake
+    try:
+        await service.ingest_entry(entry("lg-1"), ORG)
+    finally:
+        alerts_module.TwilioService = original
+
+    assert fake.sent == []
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # Misc: defensive payload walking + org resolution
 # ═════════════════════════════════════════════════════════════════════════════
 
@@ -841,6 +903,14 @@ def test_unset_token_is_mock_mode_no_network_no_write():
 
 def test_iter_entries_ignores_foreign_pages_and_malformed_nodes():
     asyncio.run(_iter_entries_ignores_foreign_pages_and_malformed_nodes())
+
+
+def test_new_lead_texts_every_configured_number():
+    asyncio.run(_new_lead_texts_every_configured_number())
+
+
+def test_no_configured_numbers_sends_nothing():
+    asyncio.run(_no_configured_numbers_sends_nothing())
 
 
 if __name__ == "__main__":
