@@ -85,7 +85,7 @@ class MockDB:
 
     def add_lead(self, lead_id, owner_name, owner_phone, address=None,
                  org=None, do_not_contact=0, agent_id=None, created_at=None,
-                 list_id=None):
+                 list_id=None, lead_source=None):
         self.leads[lead_id] = {
             "id": lead_id, "owner_name": owner_name, "owner_phone": owner_phone,
             "address": address or "123 Main St, Nashville, TN 37201",
@@ -93,7 +93,7 @@ class MockDB:
             "agent_id": agent_id, "deleted_at": None,
             "last_contacted_at": None, "updated_at": _now(),
             "created_at": created_at or _now(),
-            "list_id": list_id,
+            "list_id": list_id, "lead_source": lead_source,
         }
 
     def add_buyer(self, buyer_id, full_name, phone, org=None, do_not_contact=0,
@@ -395,16 +395,19 @@ class MockDB:
 
         org = kind = op = None
         entity_kind = entity_id = None
+        facebook_source = None
         start = 0
         # Deep-link entity lookup: c.entity_kind + c.entity_id (bypasses the
-        # reply-only rail filter; see sms/service.py list_sms_conversations).
-        # Detected BEFORE the kind-filter clause — both share the same
-        # `c.entity_kind = $n` SQL, so the presence of `c.entity_id =` is the
-        # only way to tell them apart.
-        has_entity_lookup = "c.entity_id =" in q
+        # rail filter; see sms/service.py list_sms_conversations). Detected
+        # BEFORE the kind-filter clause — both share the same
+        # `c.entity_kind = $n` SQL, so the presence of `c.entity_id = $` is
+        # the only way to tell them apart. Match on the `$` placeholder so a
+        # literal `c.entity_kind = 'prospect'` (the Facebook rail exception)
+        # is never mistaken for a param-bearing kind filter.
+        has_entity_lookup = "c.entity_id = $" in q
         if "c.organization_id =" in q and start < len(where_params):
             org = where_params[start]; start += 1
-        if not has_entity_lookup and "c.entity_kind =" in q and start < len(where_params):
+        if not has_entity_lookup and "c.entity_kind = $" in q and start < len(where_params):
             kind = where_params[start]; start += 1
         # The actual only_unread filter is the one WHERE clause that starts
         # with `WHERE m.direction = 'inbound'` — the always-present unread
@@ -418,7 +421,12 @@ class MockDB:
                 entity_kind = where_params[start]; start += 1
             if start < len(where_params):
                 entity_id = where_params[start]; start += 1
-        # Reply-only rail filter (alias mi — distinct from the only_unread
+        # Facebook/Meta rail exception: an outbound-only prospect conversation
+        # whose lead_source matches the bound literal still surfaces.
+        has_facebook_filter = "l.lead_source = $" in q
+        if has_facebook_filter and not has_entity_lookup and start < len(where_params):
+            facebook_source = where_params[start]; start += 1
+        # Inbound-reply rail filter (alias mi — distinct from the only_unread
         # subquery's alias m).
         has_inbound_filter = "mi.direction = 'inbound'" in q
 
@@ -437,7 +445,14 @@ class MockDB:
             if has_inbound_filter and not any(
                 m["direction"] == "inbound" for m in self._messages_for(conv["id"])
             ):
-                continue
+                is_facebook_outreach = (
+                    has_facebook_filter
+                    and conv["entity_kind"] == "prospect"
+                    and (self.leads.get(conv.get("entity_id")) or {}).get("lead_source")
+                    == facebook_source
+                )
+                if not is_facebook_outreach:
+                    continue
             if has_only_unread and self._unread_count(conv["id"], op or operator_id or "") == 0:
                 continue
             last = sorted(self._messages_for(conv["id"]), key=lambda m: m["created_at"])

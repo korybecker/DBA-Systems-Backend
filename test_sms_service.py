@@ -14,9 +14,11 @@ Tests for the SMS Messaging Service (backend/sms/):
      queued/skipped counts); DNC entities skipped with reason=dnc.
   5. Conversation reads: paginated rail (unread counts, kind filter), thread
      messages oldest-first, mark-read, unread-count aggregation.
-  6. Reply-only rail: conversations surface only after an inbound reply
-     (unanswered outreach stays out of the feed); the entity_kind+entity_id
-     lookup still resolves outbound-only threads (deep links).
+  6. Rail: conversations surface only after an inbound reply, EXCEPT
+     Facebook/Meta ad-lead outreach which surfaces before a reply
+     (unanswered non-Facebook outreach stays out of the feed); the
+     entity_kind+entity_id lookup still resolves any outbound-only thread
+     (deep links).
 
 Runs against the in-memory fake DB (repo convention). Mock Twilio mode: all
 TWILIO_* env vars are blanked so no test can hit a real carrier.
@@ -928,7 +930,7 @@ def test_router_batch_total_sends_cap_422_rfc7807(client, db):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# 6. Reply-only rail + deep-link thread lookup
+# 6. Inbound-reply rail + Facebook exception + deep-link thread lookup
 # ═════════════════════════════════════════════════════════════════════════════
 
 def test_rail_excludes_outbound_only_conversations(db):
@@ -963,6 +965,34 @@ def test_rail_excludes_outbound_only_conversations(db):
     asyncio.run(run())
 
 
+def test_rail_includes_facebook_outbound_only_conversations(db):
+    """Facebook/Meta ad-lead outreach surfaces before any reply — the
+    speed-to-lead funnel must be visible as soon as the lead is texted.
+    Non-Facebook outbound-only outreach stays hidden."""
+    async def run():
+        db.add_lead("lead-fb", "Maria Diaz", "+13145550444", org="org-1",
+                    lead_source="Facebook")
+        db.add_lead("lead-zillow", "Sam Reed", "+13145550555", org="org-1",
+                    lead_source="Zillow")
+        db.add_conversation("conv-fb", "org-1", "prospect", "lead-fb",
+                            "+13145550444", name="Maria Diaz")
+        db.add_message("conv-fb", "outbound", "Hi Maria, about your offer.",
+                       created_at="2026-08-20T09:00:00")
+        db.add_conversation("conv-zillow", "org-1", "prospect", "lead-zillow",
+                            "+13145550555", name="Sam Reed")
+        db.add_message("conv-zillow", "outbound", "Hi Sam, batch outreach.",
+                       created_at="2026-08-20T09:05:00")
+
+        svc = SmsService(db)
+        items, total = await svc.list_sms_conversations("alice", "org-1")
+        assert total == 1
+        assert items[0]["id"] == "conv-fb"
+        # The surface preview is our outbound message (no reply yet).
+        assert items[0]["last_message_direction"] == "outbound"
+
+    asyncio.run(run())
+
+
 def test_router_rail_reply_only_and_entity_lookup(client, db):
     db.add_conversation("conv-replied", "org-1", "prospect", "lead-1",
                         "+13145550111", name="John Smith")
@@ -992,3 +1022,20 @@ def test_router_rail_reply_only_and_entity_lookup(client, db):
     resp3 = client.get("/api/sms/conversations?entity_kind=agent", headers=headers)
     assert resp3.status_code == 422
     assert resp3.json()["detail"]["type"] == "https://dba-system.example.com/errors/validation"
+
+
+def test_router_rail_includes_facebook_outbound_only(client, db):
+    """Facebook ad-lead outreach is listed before a reply over HTTP too."""
+    db.add_lead("lead-fb", "Maria Diaz", "+13145550444", org="org-1",
+                lead_source="Facebook")
+    db.add_conversation("conv-fb", "org-1", "prospect", "lead-fb",
+                        "+13145550444", name="Maria Diaz")
+    db.add_message("conv-fb", "outbound", "Hi Maria!")
+    headers = _login(client, "alice")
+
+    resp = client.get("/api/sms/conversations", headers=headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["total"] == 1
+    assert body["items"][0]["id"] == "conv-fb"
+    assert body["items"][0]["last_message_direction"] == "outbound"

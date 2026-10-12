@@ -207,10 +207,11 @@ async def list_conversations(
         &entity_kind=&entity_id=
 
     Paginated, newest last_message_at first. `kind` filters to a single
-    entity kind (agent|prospect|buyer|unknown). The rail lists ONLY
-    conversations with an inbound reply; pass BOTH entity_kind AND entity_id
-    to resolve one specific thread (the /messages deep-link lookup), which
-    bypasses the reply-only rule so an outbound-only thread can open.
+    entity kind (agent|prospect|buyer|unknown). The rail lists conversations
+    with an inbound reply — plus Facebook/Meta ad-lead outreach, which
+    surfaces before a reply. Pass BOTH entity_kind AND entity_id to resolve
+    one specific thread (the /messages deep-link lookup), which bypasses the
+    rail rule entirely so any outbound-only thread can open.
     """
     page = max(1, page)
     per_page = min(max(1, per_page), 100)
