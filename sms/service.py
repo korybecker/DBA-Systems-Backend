@@ -40,6 +40,7 @@ from agents.service import AgentService
 from buyers.service import BuyerService
 from core.deps import ROLE_ADMIN
 from core.models import DEFAULT_ORG_ID
+from facebook_leads.schemas import FACEBOOK_SOURCE
 from leads.service import LeadService
 from sms.schemas import (
     BATCH_MAX_RECIPIENTS,
@@ -1191,12 +1192,16 @@ class SmsService:
         """Paginated conversations, newest last_message_at first, each with
         the operator's unread count and the latest message preview.
 
-        The rail lists ONLY conversations with at least one inbound message —
+        The rail lists conversations with at least one inbound message —
         unanswered outreach (thousands of batch texts) must never flood the
-        feed. Pass BOTH entity_kind AND entity_id to bypass that rule for an
-        explicit thread lookup: the frontend's /messages?contact= deep links
-        resolve outbound-only threads this way (the product rule governs the
-        feed, not an explicit navigation to one thread)."""
+        feed. Facebook/Meta ad-lead outreach is the one exception: it surfaces
+        as soon as we text the lead, before any reply, because speed-to-lead
+        texting must be visible immediately (matched via the conversation's
+        prospect entity_id -> leads.lead_source = 'Facebook'). Pass BOTH
+        entity_kind AND entity_id to bypass the rule entirely for an explicit
+        thread lookup: the frontend's /messages?contact= deep links resolve
+        any outbound-only thread this way (the product rule governs the feed,
+        not an explicit navigation to one thread)."""
         per_page = min(max(1, per_page), 100)
         page = max(1, page)
         offset = (page - 1) * per_page
@@ -1233,12 +1238,24 @@ class SmsService:
             params.append(entity_id)
             param_idx += 1
         else:
-            # Reply-only rail: a conversation surfaces only once the contact
-            # has replied — unanswered outreach stays out of the feed.
+            # Reply-only rail, with one deliberate exception: Facebook/Meta
+            # ad-lead outreach surfaces as soon as we text the lead, before
+            # any reply — the speed-to-lead funnel must be visible
+            # immediately. All other unanswered outreach (batch blasts) stays
+            # out of the feed until the contact replies. A conversation is
+            # Facebook-sourced when its prospect entity_id resolves to a lead
+            # whose lead_source is 'Facebook'.
             where.append(
+                "("
                 "EXISTS (SELECT 1 FROM sms_messages mi WHERE mi.conversation_id = c.id"
                 " AND mi.direction = 'inbound')"
+                " OR (c.entity_kind = 'prospect' AND EXISTS ("
+                "SELECT 1 FROM leads l WHERE l.id = c.entity_id"
+                f" AND l.lead_source = ${param_idx} AND l.deleted_at IS NULL))"
+                ")"
             )
+            params.append(FACEBOOK_SOURCE)
+            param_idx += 1
 
         where_sql = " AND ".join(where)
         total = await self.db.fetchval(
