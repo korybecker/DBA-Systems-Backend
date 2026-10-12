@@ -49,7 +49,15 @@ OPT_IN_KEYWORDS = frozenset({"START", "YES", "UNSTOP"})
 HELP_KEYWORDS = frozenset({"HELP"})
 
 # Registered campaign templates (spintax sources in templates/sms_campaigns.json).
-VALID_TEMPLATE_KEYS = frozenset({"agent_missed_call", "homeowner_offer", "buyer_deal"})
+VALID_TEMPLATE_KEYS = frozenset({
+    "agent_missed_call",
+    "homeowner_offer",
+    "buyer_deal",
+    "meta_lead_no_pickup",
+    "agent_missed_appointment",
+    "agent_initial_no_answer",
+    "buyer_market_deal",
+})
 
 # Skip reasons for the batch result payload.
 VALID_SKIP_REASONS = frozenset({"no_phone", "dnc", "scope", "not_found"})
@@ -95,7 +103,15 @@ class SmsBatchRecipient(BaseModel):
 class SmsBatchRequest(BaseModel):
     """Batch text: one campaign template key XOR one literal body."""
 
-    template_key: Literal["agent_missed_call", "homeowner_offer", "buyer_deal"] | None = Field(
+    template_key: Literal[
+        "agent_missed_call",
+        "homeowner_offer",
+        "buyer_deal",
+        "meta_lead_no_pickup",
+        "agent_missed_appointment",
+        "agent_initial_no_answer",
+        "buyer_market_deal",
+    ] | None = Field(
         default=None, description="Registered campaign template key."
     )
     body: str | None = Field(
