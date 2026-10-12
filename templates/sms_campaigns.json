@@ -1,5 +1,9 @@
 {
   "agent_missed_call": "{Hi|Hello|Hey} {{agent_name}}, {this is|it's} {{operator_name}} with Driven By Assets {following up on|reaching out about} our missed call {regarding|about} {{property_address}}. Are you the primary listing agent? Reply STOP to opt out.",
   "homeowner_offer": "{Hi|Hello} {{homeowner_name}}, Driven By Assets {here|checking in} regarding your cash offer inquiry for {{property_address}}. {Are you available for|Do you have time for} a brief 5-minute call today? Reply STOP to unsubscribe.",
-  "buyer_deal": "Driven By Assets: {We have|We've got} a new off-market property {available|listed} in {{city_state}} matching your buy box ({{beds}}/{{baths}}, {{price}}). {View details here|More info}: https://drivenbyassets.com. Reply STOP to opt out."
+  "buyer_deal": "Driven By Assets: {We have|We've got} a new off-market property {available|listed} in {{city_state}} matching your buy box ({{beds}}/{{baths}}, {{price}}). {View details here|More info}: https://drivenbyassets.com. Reply STOP to opt out.",
+  "meta_lead_no_pickup": "{Good morning|Good afternoon|Hi} {{homeowner_name}}, {this is|it's} Diego with Swiftly Sell Homebuyers. I was calling about a form you submitted {looking to|to} receive a cash offer for your property? Reply STOP to end.",
+  "agent_missed_appointment": "{Hey|Hi} {{agent_name}}, it's Diego. I was following up about our call we planned to talk about some of your properties. {When's|When is} a good time to reconnect? Reply STOP to opt-out.",
+  "agent_initial_no_answer": "{Hey|Hi} {{agent_name}}, Diego Britt here. I was calling about a listing. {Was wondering|Wondering} if you ever worked with investors before on your properties? {Would love to|Love to} connect. Reply STOP to end.",
+  "buyer_market_deal": "Diego Britt reaching out. {New deal|New property} under contract in {{city_state}}. Still buying there? Reply YES for details. Reply STOP to end."
 }

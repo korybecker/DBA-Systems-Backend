@@ -336,6 +336,44 @@ def test_spintax_batch_produces_varying_copies(db):
     asyncio.run(run())
 
 
+def test_all_campaign_templates_resolve_fully(db):
+    """Every registered campaign template must fully resolve its {{ variables }}
+    and spintax to plain text for a representative recipient — no leftover
+    braces (a stray {token} is mangled by the spintax pass) and the STOP
+    compliance line preserved. Guards the template registry against a new key
+    that _variables_for() does not feed."""
+    async def run():
+        svc = SmsService(db)
+        db.add_buyer("buyer-mkt", "Mia Investor", "+13145550999", org="org-1",
+                     markets=[{"city": "Nashville", "state": "TN"}])
+        cases = {
+            "agent_missed_call": ("agent", "agent-1"),
+            "agent_missed_appointment": ("agent", "agent-1"),
+            "agent_initial_no_answer": ("agent", "agent-1"),
+            "homeowner_offer": ("prospect", "lead-1"),
+            "meta_lead_no_pickup": ("prospect", "lead-1"),
+            "buyer_deal": ("buyer", "buyer-mkt"),
+            "buyer_market_deal": ("buyer", "buyer-mkt"),
+        }
+        assert set(cases) == set(SMS_CAMPAIGN_TEMPLATES)
+        user = {"role": "admin", "username": "alice", "first_name": "Al",
+                "last_name": "Ice", "organization_id": "org-1"}
+        from sms.service import _substitute_variables
+        from twilio_integration.spintax import resolve_spintax
+        for key, (kind, entity_id) in cases.items():
+            contact = await svc.resolve_contact(kind, entity_id, "org-1")
+            substituted = _substitute_variables(
+                SMS_CAMPAIGN_TEMPLATES[key],
+                await svc._variables_for(contact, template_key=key, user=user),
+            )
+            final = resolve_spintax(substituted)
+            assert "{" not in final and "}" not in final, (key, final)
+            assert "Reply STOP" in final, (key, final)
+            assert len(final) <= 2000, (key, final)
+
+    asyncio.run(run())
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # 4. Batch — scope matrix + DNC skips
 # ═════════════════════════════════════════════════════════════════════════════

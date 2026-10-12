@@ -124,6 +124,10 @@ def _template_body() -> dict[str, str]:
         "agent_missed_call": "{Hi|Hello|Hey} {{agent_name}}, {this is|it's} Diego with Driven By Assets {following up on|reaching out about} our missed call {regarding|about} {{property_address}}. Are you the primary listing agent? Reply STOP to unsubscribe from Driven By Assets.",
         "homeowner_offer": "{Hi|Hello} {{homeowner_name}}, Diego {here|checking in} regarding your cash offer inquiry for {{property_address}}. {Are you available for|Do you have time for} a brief 5-minute call today? Reply STOP to unsubscribe from Driven By Assets.",
         "buyer_deal": "{We have|We've got} a new off-market property {available|under contract} in {{city_state}} matching your buy box ({{beds}}/{{baths}}, {{price}}). {View details here|More info}: https://drivenbyassets.com. Reply STOP to unsubscribe from Driven By Assets.",
+        "meta_lead_no_pickup": "{Good morning|Good afternoon|Hi} {{homeowner_name}}, {this is|it's} Diego with Swiftly Sell Homebuyers. I was calling about a form you submitted {looking to|to} receive a cash offer for your property? Reply STOP to end.",
+        "agent_missed_appointment": "{Hey|Hi} {{agent_name}}, it's Diego. I was following up about our call we planned to talk about some of your properties. {When's|When is} a good time to reconnect? Reply STOP to opt-out.",
+        "agent_initial_no_answer": "{Hey|Hi} {{agent_name}}, Diego Britt here. I was calling about a listing. {Was wondering|Wondering} if you ever worked with investors before on your properties? {Would love to|Love to} connect. Reply STOP to end.",
+        "buyer_market_deal": "Diego Britt reaching out. {New deal|New property} under contract in {{city_state}}. Still buying there? Reply YES for details. Reply STOP to end.",
     }
 
 
@@ -706,22 +710,22 @@ class SmsService:
                 )
                 or "your listing",
             }
+        # Both agent pick-up follow-ups speak to the listing agent by name only.
+        if template_key in ("agent_missed_appointment", "agent_initial_no_answer"):
+            return {"agent_name": contact["name"] or "there"}
         if template_key == "homeowner_offer":
             return {
                 "homeowner_name": contact["name"] or "there",
                 "property_address": row.get("address") or "your property",
             }
-        if template_key == "buyer_deal":
-            market = None
-            markets = row.get("markets") or []
-            if markets:
-                first = markets[0]
-                if first.get("city"):
-                    market = f"{first['city']}, {first['state']}"
-                else:
-                    market = first.get("state") or "your area"
+        # Meta/Facebook ad-lead no-pickup follow-up greets the homeowner.
+        if template_key == "meta_lead_no_pickup":
+            return {"homeowner_name": contact["name"] or "there"}
+        # Both buyer templates name the contract's market (buyer_deal also
+        # carries the buy-box detail slots).
+        if template_key in ("buyer_deal", "buyer_market_deal"):
             return {
-                "city_state": market or "your area",
+                "city_state": self._buyer_market_label(contact),
                 "beds": "—",
                 "baths": "—",
                 "price": "$—",
