@@ -8,9 +8,12 @@ Official path: Documenso e-signature envelope for all parties.
 Both models share the optional creative (seller-financing) terms block
 (CreativeTermsMixin) so the agent agreement can render owner-financed terms —
 Down Payment, Amortization Period, Interest Rate, Balloon — whenever the
-operator toggles a creative deal on, and the optional novation terms block
+operator toggles a creative deal on, the optional novation terms block
 (NovationTermsMixin) so the direct-to-seller agreement can render a fixed
-net-payout flip deal — Seller Net Proceeds, Flip Days.
+net-payout flip deal — Seller Net Proceeds, Flip Days — and the optional
+subject-to terms block (SubjectToTermsMixin) so the subject-to agreement can
+render the existing-mortgage economics — Cash to Seller, Loan Balance,
+Interest Rate, Monthly PITI, Arrears, Servicer, Loan Number.
 """
 
 from __future__ import annotations
@@ -64,6 +67,47 @@ class NovationTermsMixin(BaseModel):
         return self
 
 
+class SubjectToTermsMixin(BaseModel):
+    """
+    Optional subject-to (existing-financing) terms rendered only by the
+    subject_to_agreement. The buyer takes title subject to the seller's
+    existing mortgage (a transfer of the deed, not a lender-approved
+    assumption). The validator enforces the core economics whenever subto_deal
+    is on: cash to seller (down payment), the existing loan balance the buyer
+    takes subject to, the loan's interest rate, and the monthly PITI payment.
+    Arrears, servicer, and loan number are individually optional at entry but
+    are the fields that make the contract operationally complete.
+
+    Field names are deliberately distinct from CreativeTermsMixin (cash_to_seller
+    vs down_payment, existing_interest_rate vs interest_rate) so a single
+    request can carry either deal mode without a Pydantic field collision.
+    """
+    subto_deal: bool = Field(default=False, description="When true, render the subject-to (existing-financing) purchase agreement")
+    cash_to_seller: Optional[float] = Field(default=None, ge=0, description="Cash paid to the seller at closing / down payment in dollars (required when subto_deal)")
+    loan_balance: Optional[float] = Field(default=None, gt=0, description="Existing mortgage unpaid principal balance the buyer takes subject to, in dollars (required when subto_deal)")
+    existing_interest_rate: Optional[float] = Field(default=None, ge=0, le=100, description="Existing mortgage interest rate as a percentage per annum (required when subto_deal)")
+    monthly_payment: Optional[float] = Field(default=None, gt=0, description="Existing mortgage monthly PITI payment in dollars (required when subto_deal)")
+    arrears_amount: Optional[float] = Field(default=None, ge=0, description="Amount required to bring the existing loan current, in dollars (optional)")
+    loan_servicer: Optional[str] = Field(default=None, max_length=200, description="Lender / mortgage servicer name (optional)")
+    loan_number: Optional[str] = Field(default=None, max_length=100, description="Existing mortgage loan number (optional)")
+
+    @model_validator(mode="after")
+    def _subto_terms_required_when_subto_deal(self):
+        """Fail fast (HTTP 422) when a subject-to deal is selected but the core
+        existing-mortgage economics (cash to seller, loan balance, rate, PITI)
+        are missing."""
+        if self.subto_deal:
+            if self.cash_to_seller is None or self.cash_to_seller < 0:
+                raise ValueError("cash_to_seller is required when subto_deal is true")
+            if self.loan_balance is None or self.loan_balance <= 0:
+                raise ValueError("loan_balance is required when subto_deal is true")
+            if self.existing_interest_rate is None or self.existing_interest_rate < 0:
+                raise ValueError("existing_interest_rate is required when subto_deal is true")
+            if self.monthly_payment is None or self.monthly_payment <= 0:
+                raise ValueError("monthly_payment is required when subto_deal is true")
+        return self
+
+
 class DocumentCustomizationMixin(BaseModel):
     """
     Per-generation document editing shared by all three offer paths.
@@ -87,7 +131,7 @@ class DocumentCustomizationMixin(BaseModel):
     )
 
 
-class DraftOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, NovationTermsMixin):
+class DraftOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, NovationTermsMixin, SubjectToTermsMixin):
     """Draft path payload — flat PDF compiled in RAM and emailed to the
     listing agent via Resend. Never touches Documenso."""
     prospect_or_lead_id: Optional[str] = Field(default=None, description="Lead/agent id to resolve; omit for manual entry")
@@ -105,7 +149,7 @@ class DraftOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, Novation
     agent_email: str                     # Resend delivery target (required)
 
 
-class SendOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, NovationTermsMixin):
+class SendOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, NovationTermsMixin, SubjectToTermsMixin):
     """Official path payload — Documenso e-signature envelope for Buyer (r1),
     Seller (r2), and conditionally the Listing Agent (r3)."""
     prospect_or_lead_id: Optional[str] = Field(default=None, description="Lead/agent id to resolve; omit for manual entry")
@@ -135,7 +179,7 @@ class SendOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, NovationT
         return self
 
 
-class PreviewOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, NovationTermsMixin):
+class PreviewOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, NovationTermsMixin, SubjectToTermsMixin):
     """
     Preview path payload — pure in-RAM render with ZERO side effects.
 
@@ -178,6 +222,7 @@ class TemplateSourceRequest(BaseModel):
     dialer_source: Optional[str] = "prospects"  # "prospects" vs "agents"
     creative_deal: bool = False
     novation_deal: bool = False
+    subto_deal: bool = False
 
 
 class TemplateSourceResponse(BaseModel):
