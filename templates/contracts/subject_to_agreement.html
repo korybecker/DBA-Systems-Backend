@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Purchase and Sale Agreement (Subject-To Existing Financing)</title>
+    <style>
+        @page {
+            size: letter;
+            margin: 0.75in;
+            @bottom-right {
+                content: "Page " counter(page) " of " counter(pages);
+                font-family: 'Courier New', Courier, monospace;
+                font-size: 8.5pt;
+            }
+        }
+        body {
+            font-family: 'Courier New', Courier, monospace;
+            color: #000000;
+            line-height: 1.4;
+            font-size: 9.5pt;
+        }
+
+        .doc-title {
+            text-align: center;
+            font-weight: bold;
+            text-decoration: underline;
+            font-size: 12pt;
+            margin-bottom: 4px;
+            text-transform: uppercase;
+        }
+        .doc-subtitle {
+            text-align: center;
+            font-weight: normal;
+            font-size: 9pt;
+            margin-bottom: 20px;
+        }
+
+        p {
+            margin-bottom: 8px;
+            text-align: justify;
+        }
+        ol, ul {
+            margin-top: 4px;
+            margin-bottom: 8px;
+            padding-left: 20px;
+        }
+        li {
+            margin-bottom: 6px;
+            text-align: justify;
+        }
+        .underline {
+            text-decoration: underline;
+        }
+
+        /* Signature Block */
+        .signature-container {
+            margin-top: 25px;
+            page-break-inside: avoid;
+        }
+        .sig-grid {
+            display: table;
+            width: 100%;
+            margin-top: 15px;
+        }
+        .sig-col {
+            display: table-cell;
+            width: 48%;
+            vertical-align: top;
+        }
+        .sig-col-space {
+            display: table-cell;
+            width: 4%;
+        }
+        .sig-line {
+            border-bottom: 1px solid #000000;
+            margin-top: 35px;
+            margin-bottom: 4px;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="doc-title">PURCHASE AND SALE AGREEMENT</div>
+    <div class="doc-subtitle">(Subject-To Existing Financing — No Lender Assumption)</div>
+
+    <p>
+        This Purchase and Sale Agreement ("Agreement") is entered into this <span class="underline"><b>{{ offer_date }}</b></span> ("Effective Date"), by and between 
+        {% if seller_name %}
+            <span class="underline"><b>{{ seller_name }}</b></span>
+        {% elif is_draft %}
+            <u>_______________________________</u>
+        {% else %}
+            <u>{% raw %}{{text, r2}}{% endraw %}</u>
+        {% endif %}, hereinafter called Seller(s), and 
+        <span class="underline"><b>{{ buyer_company_name }}</b></span> and/or assigns, hereinafter called Buyer. Buyer and Seller shall hereafter jointly be referred to as the "Parties".
+    </p>
+
+    <!-- SECTION I -->
+    <p><b>I. PROPERTY DESCRIPTION</b><br>
+    Seller agrees to sell and convey to Buyer, and Buyer agrees to purchase, the real property located at: 
+    {% if property_address %}
+        <span class="underline"><b>{{ property_address }}</b></span>.
+    {% elif is_draft %}
+        <u>_______________________________</u>.
+    {% else %}
+        <u>{% raw %}{{text, r1}}{% endraw %}</u>.
+    {% endif %}
+    </p>
+    <p><b>County:</b> 
+    {% if county_name %}
+        <span class="underline"><b>{{ county_name }}</b></span> County
+    {% elif is_draft %}
+        <u>____________________</u> County
+    {% else %}
+        <u>{% raw %}{{text, r1}}{% endraw %}</u> County
+    {% endif %}
+    | <b>APN / Parcel ID:</b> 
+    {% if parcel_id %}
+        <span class="underline"><b>{{ parcel_id }}</b></span>
+    {% elif is_draft %}
+        <u>____________________</u>
+    {% else %}
+        <u>{% raw %}{{text, r1}}{% endraw %}</u>
+    {% endif %}
+    </p>
+
+    <p><b>Included Items:</b> The property is sold in <u><b>AS-IS condition</b></u>, including all attached fixtures, built-in appliances, window coverings, flooring, heating/cooling equipment, and all existing structures/improvements now on the premises. Any personal property remaining on the premises after closing shall become the property of the Buyer.</p>
+
+    <!-- SECTION II -->
+    <p><b>II. PURCHASE PRICE &amp; SUBJECT-TO EXISTING FINANCING</b><br>
+    The Purchase Price for the Property shall be 
+    {% if purchase_price %}
+        <span class="underline"><b>{{ purchase_price | currency }}</b></span>
+    {% elif is_draft %}
+        $<u>____________________</u>
+    {% else %}
+        $<u>{% raw %}{{text, r1}}{% endraw %}</u>
+    {% endif %} (USD), paid as follows: a cash payment to Seller ("Cash to Seller") of 
+    {% if cash_to_seller is not none %}
+        <span class="underline"><b>{{ cash_to_seller | currency }}</b></span>
+    {% elif is_draft %}
+        $<u>____________________</u>
+    {% else %}
+        $<u>{% raw %}{{text, r1}}{% endraw %}</u>
+    {% endif %}, and Buyer's purchase of the Property <b>SUBJECT TO</b> the existing mortgage (the "Existing Mortgage") that encumbers the Property. <u><b>The Parties expressly agree that Buyer is taking title to the Property SUBJECT TO the Existing Mortgage and is NOT assuming the Existing Mortgage.</b></u> Seller remains the borrower of record on the Existing Mortgage and on the underlying promissory note. No lender-approved assumption is intended or required unless the Parties separately agree in writing.</p>
+
+    <p><b>Existing Mortgage Terms (as disclosed by Seller):</b>
+    <ul>
+        <li><b>Lender / Servicer:</b>
+        {% if loan_servicer %}
+            <span class="underline"><b>{{ loan_servicer }}</b></span>
+        {% else %}
+            <u>_______________________________</u>
+        {% endif %}</li>
+        <li><b>Loan Number:</b>
+        {% if loan_number %}
+            <span class="underline"><b>{{ loan_number }}</b></span>
+        {% else %}
+            <u>____________________</u>
+        {% endif %}</li>
+        <li><b>Current Unpaid Principal Balance (Amount Owed):</b>
+        {% if loan_balance is not none %}
+            <span class="underline"><b>{{ loan_balance | currency }}</b></span>
+        {% else %}
+            $<u>____________________</u>
+        {% endif %}</li>
+        <li><b>Interest Rate:</b>
+        {% if existing_interest_rate is not none %}
+            <span class="underline"><b>{{ existing_interest_rate }}% per annum</b></span>
+        {% else %}
+            <u>____________________</u>% per annum
+        {% endif %}</li>
+        <li><b>Monthly Payment (PITI):</b>
+        {% if monthly_payment is not none %}
+            <span class="underline"><b>{{ monthly_payment | currency }}</b></span>
+        {% else %}
+            $<u>____________________</u>
+        {% endif %} (principal, interest, taxes, and insurance)</li>
+        <li><b>Amount Required to Bring the Loan Current ("Arrears"):</b>
+        {% if arrears_amount %}
+            <span class="underline"><b>{{ arrears_amount | currency }}</b></span>
+        {% else %}
+            $<u>____________________</u>
+        {% endif %}</li>
+    </ul>
+    </p>
+    <p>Seller shall provide Buyer with the most recent mortgage statement(s) and, if available, the current escrow analysis prior to or at closing. Any escrow shortage, forbearance, deferral, or arrearage balance disclosed after execution of this Agreement that materially changes the economics of the transaction shall give Buyer the option to renegotiate the terms of this Agreement or to terminate this Agreement and receive a full refund of any earnest money deposited.</p>
+    <p>The Parties acknowledge that the balance, rate, payment, and arrears figures set forth above are estimates based on Seller's disclosure and that Buyer's obligations are subject to verification with the Lender / Servicer.</p>
+
+    <!-- SECTION III -->
+    <p><b>III. DUE-ON-SALE ACKNOWLEDGMENT &amp; RISK ALLOCATION</b><br>
+    Seller and Buyer acknowledge that the Existing Mortgage may contain a "due-on-sale" or "due-on-transfer" clause giving the Lender the right, at its option, to declare the entire outstanding balance of the Existing Mortgage due and payable upon the transfer of the Property. The Parties further acknowledge that federal law (the Garn-St. Germain Depository Institutions Act of 1982) and the terms of the loan govern whether such a clause may be enforced, and that the availability of any exception depends on the specific facts of this transaction.</p>
+    <p><b>Buyer does not guarantee, and has not represented, that the Lender will not enforce any due-on-sale clause.</b> If the Lender accelerates the Existing Mortgage following closing, Buyer shall have the right, but not the obligation, to (a) refinance the Property, (b) sell the Property, or (c) negotiate with the Lender, in each case without penalty under this Agreement.</p>
+
+    <!-- SECTION IV -->
+    <p><b>IV. PAYMENT ROUTING &amp; SERVICING</b><br>
+    From and after closing, Buyer shall be solely responsible for making the monthly payments due under the Existing Mortgage in a timely manner so that the loan does not become delinquent. The Parties agree that such payments shall be made through a third-party loan-servicing or payment-routing provider, or directly to the Lender / Servicer, at Buyer's election. Seller shall immediately forward to Buyer any notices, statements, or correspondence received from the Lender / Servicer relating to the Existing Mortgage.</p>
+
+    <!-- SECTION V -->
+    <p><b>V. INSURANCE &amp; ESCROW</b><br>
+    Buyer shall maintain hazard insurance on the Property in an amount at least equal to the outstanding balance of the Existing Mortgage. The policy shall name the Lender / Servicer under the applicable mortgagee clause, and the Parties shall cooperate to keep the existing mortgagee clause and mailing arrangements in place so that neither the policy nor the loan is disrupted. If real estate taxes or insurance are escrowed under the Existing Mortgage, Buyer shall ensure the escrow portion of the monthly payment is funded. Failure to maintain compliant insurance shall constitute a default under this Agreement.</p>
+
+    <!-- SECTION VI -->
+    <p><b>VI. SELLER COOPERATION &amp; THIRD-PARTY AUTHORIZATION</b><br>
+    Seller agrees to execute a limited authorization permitting Buyer and Buyer's servicing partner to communicate with the Lender / Servicer regarding the Existing Mortgage (balances, payment history, escrow, and loss-mitigation status). Such authorization shall remain in effect until the Existing Mortgage is refinanced or paid off. Seller further agrees to sign such reasonable documents after closing as are necessary to facilitate servicing, insurance, and tax correspondence, and to refrain from re-encumbering, canceling insurance on, or taking rents from the Property without Buyer's written consent.</p>
+
+    <!-- SECTION VII -->
+    <p><b>VII. REAL ESTATE COMMISSIONS &amp; AGENCY DISCLOSURE</b><br>
+    Seller is represented by 
+    {% if agent_name %}
+        <span class="underline"><b>{{ agent_name }}</b></span> of 
+    {% endif %}
+    {% if listing_brokerage %}
+        <span class="underline"><b>{{ listing_brokerage }}</b></span>
+    {% elif is_draft %}
+        <u>_______________________________</u>
+    {% else %}
+        <u>{% raw %}{{text, r2}}{% endraw %}</u>
+    {% endif %} ("Listing Broker"). Buyer is purchasing the property as a principal investor and is not acting as a real estate agent/broker in this transaction unless expressly disclosed in writing.</p>
+    <p><u><b>Buyer agrees to pay all real estate commissions</b></u> owed to the Listing Broker (and any cooperating brokerages) associated with the sale of the Property, pursuant to any existing listing agreement between Seller and Listing Broker. Seller shall have no financial obligation for real estate commissions at closing.</p>
+
+    <!-- SECTION VIII -->
+    <p><b>VIII. INSPECTION CONTINGENCY &amp; DUE DILIGENCE</b><br>
+    <b>Inspection Period:</b> Buyer shall have <span class="underline"><b>{{ due_diligence_days }} calendar days</b></span> from the Effective Date ("Inspection Period") to perform any and all inspections, property approvals, title reviews, feasibility studies, contractor consultations, and verification of the Existing Mortgage with the Lender / Servicer.</p>
+    <p><b>Right to Cancel:</b> Buyer may, in Buyer’s sole and absolute discretion, terminate this Agreement by delivering written notice to Seller or Listing Broker at any time prior to the expiration of the Inspection Period, including if verification of the Existing Mortgage does not match Seller's disclosure. Upon such termination, any earnest money deposited shall be refunded to Buyer and neither party shall have further liability hereunder.</p>
+
+    <!-- SECTION IX -->
+    <p><b>IX. PROPERTY ACCESS</b><br>
+    Seller shall provide Buyer, Buyer’s agents, inspectors, partners, contractors, and prospective buyers or assignees reasonable access to the Property during normal business hours throughout the duration of this Agreement for the purpose of conducting inspections, walkthroughs, and estimates.</p>
+
+    <!-- SECTION X -->
+    <p><b>X. ASSIGNMENT &amp; TRANSFER</b><br>
+    Buyer retains the absolute right to assign, transfer, or convey all rights, title, and interest in this Agreement to any third party ("Assignee") at any time prior to closing, without requiring additional approval from Seller or Listing Broker. Upon assignment, Buyer shall remain responsible for ensuring closing occurs per the terms hereof unless Assignee assumes all obligations.</p>
+
+    <!-- SECTION XI -->
+    <p><b>XI. TITLE, ESCROW &amp; CLOSING</b><br>
+    Closing shall take place on or before <span class="underline"><b>{{ closing_date }}</b></span> at a Title Company or Closing Attorney designated by Buyer. Seller shall convey marketable and insurable title to the Property via Warranty Deed (or local equivalent), subject only to the Existing Mortgage and any other permitted encumbrances disclosed to and accepted by Buyer in writing.</p>
+
+    <!-- SECTION XII -->
+    <p><b>XII. CLOSING COSTS &amp; EXISTING LIENS</b><br>
+    Real estate taxes, HOA dues, utilities, and rental income (if applicable) shall be prorated to the date of closing. <u><b>Buyer agrees to pay 100% of all closing costs</b></u> related to the sale of the Property, including but not limited to title insurance, escrow fees, settlement fees, attorney fees, transfer taxes, and recording fees. Seller shall satisfy any junior liens, back taxes, tax liens, utility liens, municipal assessments, and HOA liens required to convey the title described in Section XI, and any amounts needed to bring the Existing Mortgage current, from the Cash to Seller or from Seller's other funds at closing.</p>
+
+    <!-- SECTION XIII -->
+    <p><b>XIII. PROPERTY CONDITION ("AS-IS")</b><br>
+    Seller warrants that the Property will be delivered at closing in the same physical condition as of the Effective Date, free of debris and vacant (unless otherwise agreed to in writing). Buyer acknowledges that they are purchasing the property in <u><b>AS-IS, WHERE-IS condition</b></u>, subject only to Buyer’s inspection rights under Section VIII.</p>
+
+    <!-- SECTION XIV -->
+    <p><b>XIV. DEFAULT &amp; REMEDIES</b><br>
+    <b>Buyer Default:</b> If Buyer fails to perform under this Agreement following the expiration of the Inspection Period (and without valid legal excuse), Seller’s sole and exclusive remedy shall be to retain the Earnest Money Deposit as liquidated damages.</p>
+    <p><b>Seller Default:</b> If Seller fails or refuses to convey title as required, misrepresents the terms of the Existing Mortgage, or breaches the cooperation covenants in Section VI, Buyer shall have the right to seek specific performance, to recover any amounts advanced by Buyer to protect the Property or the Existing Mortgage, or to terminate this Agreement and receive a refund of the Earnest Money Deposit (if deposited), in addition to pursuing any legal remedies available under state law.</p>
+
+    <!-- SECTION XV -->
+    <p><b>XV. ADDITIONAL TERMS &amp; SPECIAL PROVISIONS</b><br>
+    {{ additional_terms or 'None.' }}</p>
+
+    <p>Each party acknowledges that he/she has read, understood, and agrees to be bound to each and every provision in this agreement and all signed addendums. This is a Legally Binding Contract.</p>
+
+    <!-- SIGNATURES -->
+    <div class="signature-container">
+        <div class="sig-grid">
+            <div class="sig-col">
+                <b>SELLER:</b>
+                {% if is_draft %}
+                    <div class="sig-line"></div>
+                    <div style="font-size: 8.5pt;">Seller Signature / Date: ____________________</div>
+                {% else %}
+                    <div class="sig-line">{% raw %}{{signature, r2}}{% endraw %}</div>
+                    <div style="font-size: 8.5pt;">Seller Signature / Date: {% raw %}{{date, r2}}{% endraw %}</div>
+                {% endif %}
+            </div>
+            <div class="sig-col-space"></div>
+            <div class="sig-col">
+                <b>BUYER: {{ buyer_company_name }}</b>
+                {% if is_draft %}
+                    <div class="sig-line"></div>
+                    <div style="font-size: 8.5pt;">Buyer Signature / Date: ____________________</div>
+                {% else %}
+                    <div class="sig-line">{% raw %}{{signature, r1}}{% endraw %}</div>
+                    <div style="font-size: 8.5pt;">Buyer Signature / Date: {% raw %}{{date, r1}}{% endraw %}</div>
+                {% endif %}
+            </div>
+        </div>
+
+        {% if require_agent_signature %}
+        <!-- Listing Broker Acknowledgement (rendered only when an agent
+             signature is required; carries the r3 Documenso tags) -->
+        <div style="margin-top: 25px; font-size: 8.5pt; border-top: 1px solid #000000; padding-top: 8px;">
+            <b>Listing Agent / Broker Acknowledgement (Confirmation of receipt):</b><br>
+            {% if agent_name %}
+                Agent: <u>{{ agent_name }}</u> | 
+            {% endif %}
+            Brokerage: 
+            {% if listing_brokerage %}
+                <u>{{ listing_brokerage }}</u>
+            {% else %}
+                <u>{% raw %}{{text, r2}}{% endraw %}</u>
+            {% endif %}
+            <div class="sig-line" style="max-width: 320px;">{% raw %}{{signature, r3}}{% endraw %}</div>
+            <div>Agent Signature / Date: {% raw %}{{date, r3}}{% endraw %}</div>
+        </div>
+        {% endif %}
+    </div>
+
+</body>
+</html>

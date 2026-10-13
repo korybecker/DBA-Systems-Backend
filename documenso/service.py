@@ -440,6 +440,13 @@ class OfferService:
             lead_data.setdefault('agent_name', agent.get('full_name'))
             lead_data.setdefault('agent_email', agent.get('email'))
 
+        # Subject property override (P3): an explicit property_address — e.g. a
+        # listing the operator picked from the selected agent's listings —
+        # supersedes the address derived from the lead/agent record on every
+        # path. Manual-entry mode already returned above.
+        if property_address:
+            lead_data['address'] = property_address
+
         return lead_id, lead_data, contract_type
 
     async def resolve_preview_context(
@@ -537,6 +544,11 @@ class OfferService:
             lead_data.setdefault('agent_name', agent.get('full_name'))
             lead_data.setdefault('agent_email', agent.get('email'))
 
+        # Subject property override (P3), mirroring resolve_lead_and_parties:
+        # an explicit property_address supersedes the record-derived address.
+        if property_address:
+            lead_data['address'] = property_address
+
         return lead_id, lead_data, contract_type
 
     @staticmethod
@@ -545,10 +557,15 @@ class OfferService:
         Map a request + contract type to the contract_templates.template_key
         for the contract actually being rendered. Mirrors the template
         selection in LOIGenerator.generate_cash_loi exactly: creative and
-        novation deals only apply to agent-dialer offers.
+        novation deals only apply to agent-dialer offers; the subject-to
+        agreement applies to both flows (the seller's existing mortgage stays
+        in place regardless of how the lead arrived).
         """
+        subto = bool(getattr(req, "subto_deal", False))
         creative = bool(getattr(req, "creative_deal", False)) and contract_type == "agent"
         novation = bool(getattr(req, "novation_deal", False)) and contract_type == "agent"
+        if subto:
+            return "subject_to_agreement"
         if creative:
             return "creative_agent_agreement"
         if novation:
@@ -694,6 +711,16 @@ class OfferService:
             novation_deal=req.novation_deal,
             seller_net=req.seller_net,
             flip_days=req.flip_days,
+            # Subject-to (existing-financing) terms — rendered only by the
+            # subject_to_agreement template; ignored by every other contract.
+            subto_deal=req.subto_deal,
+            cash_to_seller=req.cash_to_seller,
+            loan_balance=req.loan_balance,
+            existing_interest_rate=req.existing_interest_rate,
+            monthly_payment=req.monthly_payment,
+            arrears_amount=req.arrears_amount,
+            loan_servicer=req.loan_servicer,
+            loan_number=req.loan_number,
             html_override=custom_html,
         )
 
@@ -868,7 +895,7 @@ class OfferService:
         #    so it appears in per-lead history and the dashboard widget.
         #    Best-effort: legacy test fakes may lack the table; ignore then.
         try:
-            template_key = "novation_agreement" if req.novation_deal else ("creative_agent_agreement" if req.creative_deal else ("agent_purchase_agreement" if contract_type == "agent" else "dts_purchase_agreement"))
+            template_key = self._resolve_template_key(req, contract_type)
             doc_id = str(uuid.uuid4())
             payload_json = _json.dumps({
                 "purchase_price": req.purchase_price,
@@ -1005,7 +1032,7 @@ class OfferService:
 
         # ── Document library: persist the envelope row + initial event.
         try:
-            template_key = "novation_agreement" if req.novation_deal else ("creative_agent_agreement" if req.creative_deal else ("agent_purchase_agreement" if contract_type == "agent" else "dts_purchase_agreement"))
+            template_key = self._resolve_template_key(req, contract_type)
             title = f"Offer — {lead_data.get('address') or lead_id or 'Manual Document'} (${req.purchase_price:,.0f})"
             payload_json = _json.dumps({
                 "purchase_price": req.purchase_price,

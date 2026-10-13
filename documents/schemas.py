@@ -32,6 +32,7 @@ VALID_TEMPLATE_KEYS = frozenset({
     "agent_purchase_agreement",
     "creative_agent_agreement",
     "novation_agreement",
+    "subject_to_agreement",
     "cash_purchase_agreement",
 })
 VALID_DOCUMENT_EVENT_TYPES = frozenset({
@@ -43,14 +44,16 @@ VALID_DOCUMENT_EVENT_TYPES = frozenset({
 # slug used in the R2 archival key and signed filename —
 #   organizations/{org_id}/leads/{lead_id}/contracts/signed_purchase_agreement_{deal_type}.pdf
 # deal_type is DTS (direct-to-seller), DTA (through listing agent), creative
-# (seller-financing agent deal), or novation (renovate/flip agent deal). The
-# legacy cash LOI path shares the DTS template family, so it falls back to 'dts'.
+# (seller-financing agent deal), novation (renovate/flip agent deal), or
+# subto (subject-to existing financing, either flow). The legacy cash LOI path
+# shares the DTS template family, so it falls back to 'dts'.
 # Mirror: backend/documenso/service.py (archive step) — update together.
 TEMPLATE_KEY_TO_DEAL_TYPE: dict[str, str] = {
     "dts_purchase_agreement": "dts",
     "agent_purchase_agreement": "dta",
     "creative_agent_agreement": "creative",
     "novation_agreement": "novation",
+    "subject_to_agreement": "subto",
     "cash_purchase_agreement": "dts",
 }
 

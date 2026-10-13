@@ -24,6 +24,7 @@ class LOIGenerator:
         "agent_purchase_agreement": "agent_purchase_agreement.html",
         "creative_agent_agreement": "creative_agent_agreement.html",
         "novation_agreement": "novation_agreement.html",
+        "subject_to_agreement": "subject_to_agreement.html",
         "cash_purchase_agreement": "cash_purchase_agreement.html",
     }
 
@@ -71,13 +72,18 @@ class LOIGenerator:
         return "PST"
 
     @staticmethod
-    def select_template_name(contract_type: str, creative_deal: bool = False, novation_deal: bool = False) -> str:
+    def select_template_name(contract_type: str, creative_deal: bool = False, novation_deal: bool = False, subto_deal: bool = False) -> str:
         """
         Map a contract type + deal flags to the base template filename.
         Creative and novation deals only apply to agent-dialer offers (they are
-        structurally agent agreements); every other contract falls back to the
-        agent or direct-to-seller purchase agreement.
+        structurally agent agreements); the subject-to agreement applies to any
+        deal (on-market agent or direct-to-seller) because the seller's
+        existing mortgage stays in place regardless of how the lead arrived.
+        Every other contract falls back to the agent or direct-to-seller
+        purchase agreement.
         """
+        if subto_deal:
+            return "subject_to_agreement.html"
         if creative_deal and contract_type == "agent":
             return "creative_agent_agreement.html"
         if novation_deal and contract_type == "agent":
@@ -131,11 +137,14 @@ class LOIGenerator:
     ) -> str:
         # Creative (seller-financing) and novation (renovate/flip) deals are
         # both agent-dialer agreements: the operator toggles the matching
-        # template on for on-market agent deals. Every other contract keeps the
-        # existing template selection unchanged.
+        # template on for on-market agent deals. The subject-to agreement is
+        # available on both flows (the existing mortgage stays in place either
+        # way). Every other contract keeps the existing template selection
+        # unchanged.
         creative_deal = bool(kwargs.get("creative_deal", False)) and contract_type == "agent"
         novation_deal = bool(kwargs.get("novation_deal", False)) and contract_type == "agent"
-        template_name = self.select_template_name(contract_type, creative_deal, novation_deal)
+        subto_deal = bool(kwargs.get("subto_deal", False))
+        template_name = self.select_template_name(contract_type, creative_deal, novation_deal, subto_deal)
 
         # Per-generation customization: when the operator supplied an edited
         # copy of the base template, render it from string instead of the
@@ -205,6 +214,18 @@ class LOIGenerator:
             # template; flip_days defaults to 120 when the operator omits it.
             "seller_net": kwargs.get("seller_net"),
             "flip_days": kwargs.get("flip_days") or 120,
+
+            # Subject-To (existing-financing) terms — consumed only by the
+            # subject_to_agreement template; None/blank for every other
+            # contract. Names are distinct from the creative terms so a single
+            # request can carry either deal mode without field collisions.
+            "cash_to_seller": kwargs.get("cash_to_seller"),
+            "loan_balance": kwargs.get("loan_balance"),
+            "existing_interest_rate": kwargs.get("existing_interest_rate"),
+            "monthly_payment": kwargs.get("monthly_payment"),
+            "arrears_amount": kwargs.get("arrears_amount"),
+            "loan_servicer": kwargs.get("loan_servicer"),
+            "loan_number": kwargs.get("loan_number"),
 
             "state_code": state_code,
             "is_attorney_state": state_code in self.ATTORNEY_STATES,
