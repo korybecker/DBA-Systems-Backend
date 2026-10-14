@@ -77,10 +77,12 @@ from marketing.router import (
     delete_entry as router_delete_entry,
     download_document as router_download_document,
     get_entry as router_get_entry,
+    get_subscription as router_get_subscription,
     list_entries as router_list_entries,
     list_recipients as router_list_recipients,
     list_sends as router_list_sends,
     markets_to_source as router_markets_to_source,
+    resubscribe_post as router_resubscribe_post,
     send_entry as router_send_entry,
     unsubscribe_get,
     unsubscribe_post,
@@ -119,11 +121,12 @@ class FakeDB:
 
     def add_buyer(self, buyer_id, *, full_name="Buyer Bob", email="bob@example.com",
                   markets=None, is_nationwide=0, do_not_contact=0, buyer_type="buyer",
-                  org="org-1", deleted_at=None):
+                  email_subscribed=1, org="org-1", deleted_at=None):
         self.buyers[buyer_id] = {
             "id": buyer_id, "full_name": full_name, "email": email,
             "markets": markets or [], "is_nationwide": is_nationwide,
             "do_not_contact": do_not_contact, "buyer_type": buyer_type,
+            "email_subscribed": email_subscribed,
             "organization_id": org, "deleted_at": deleted_at,
         }
 
@@ -176,6 +179,16 @@ class FakeDB:
         if "SELECT id, full_name, email," in q and "FROM agents WHERE id = $1" in q:
             row = self.agents.get(params[0])
             return dict(row) if row and not row.get("deleted_at") else None
+        if "COALESCE(email_subscribed, 1) AS email_subscribed" in q and "FROM buyers" in q:
+            target = (params[0] or "").lower()
+            for b in self.buyers.values():
+                if (b.get("email") or "").lower() == target and b.get("deleted_at") is None:
+                    return {
+                        "id": b["id"],
+                        "full_name": b["full_name"],
+                        "email_subscribed": b.get("email_subscribed", 1),
+                    }
+            return None
         if "SELECT e.*, l.address AS lead_address" in q and "WHERE e.id = $1" in q:
             row = self.entries.get(params[0])
             if not row or row.get("deleted_at") is not None:
@@ -199,6 +212,12 @@ class FakeDB:
 
     async def fetch(self, query, *params):
         q = self._normalize(query)
+        # get_subscription_status -> buyer markets
+        if "SELECT city, state FROM buyer_markets WHERE buyer_id = $1" in q:
+            b = self.buyers.get(params[0])
+            if not b:
+                return []
+            return [{"city": m.get("city"), "state": m["state"]} for m in b["markets"]]
         # match_buyers_for_market
         if "SELECT DISTINCT b.id, b.full_name, b.email, b.buyer_type" in q:
             state, city, org = params[0], params[1], params[2]
@@ -208,6 +227,8 @@ class FakeDB:
                 if b.get("deleted_at") is not None or not b.get("email"):
                     continue
                 if b.get("do_not_contact"):
+                    continue
+                if b.get("email_subscribed", 1) == 0:
                     continue
                 if (b["email"] or "").lower() in unsub:
                     continue
@@ -254,7 +275,9 @@ class FakeDB:
                 {
                     "id": b["id"], "full_name": b["full_name"], "email": b["email"],
                     "buyer_type": b["buyer_type"], "is_nationwide": b["is_nationwide"],
-                    "do_not_contact": b["do_not_contact"], "organization_id": b["organization_id"],
+                    "do_not_contact": b["do_not_contact"],
+                    "email_subscribed": b.get("email_subscribed", 1),
+                    "organization_id": b["organization_id"],
                 }
                 for b in self.buyers.values()
                 if b["id"] in ids and b.get("deleted_at") is None
@@ -380,6 +403,19 @@ class FakeDB:
             if key not in self.unsubscribes:
                 self.unsubscribes[key] = {"id": params[0], "email": key, "reason": params[2], "created_at": params[3]}
             return "INSERT 0 1"
+        if q.startswith("UPDATE buyers SET email_subscribed = 0"):
+            for b in self.buyers.values():
+                if (b.get("email") or "").lower() == (params[1] or "").lower():
+                    b["email_subscribed"] = 0
+            return "UPDATE 1"
+        if q.startswith("UPDATE buyers SET email_subscribed = 1"):
+            for b in self.buyers.values():
+                if (b.get("email") or "").lower() == (params[1] or "").lower():
+                    b["email_subscribed"] = 1
+            return "UPDATE 1"
+        if q.startswith("DELETE FROM email_unsubscribes"):
+            self.unsubscribes.pop((params[0] or "").lower(), None)
+            return "DELETE 1"
         raise AssertionError(f"Unexpected execute: {q}")
 
 
@@ -776,4 +812,87 @@ def test_router_unsubscribe_endpoints():
     assert exc.value.status_code == 400
 
     good = _run(unsubscribe_post(req, "x@example.com", build_unsubscribe_token("x@example.com")))
-    assert good.status_code == 200
+    assert good.status == "unsubscribed"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 17. Buyer email-subscription state (unsubscribe / resubscribe)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_match_excludes_email_unsubscribed_buyer():
+    db = FakeDB()
+    db.add_buyer("ok", email="ok@x.com", markets=[{"city": "Dallas", "state": "TX"}])
+    db.add_buyer("off", email="off@x.com", markets=[{"city": "Dallas", "state": "TX"}],
+                 email_subscribed=0)
+    svc = MarketingService(db)
+    ids = {b["id"] for b in _run(svc.match_buyers_for_market("Dallas", "TX"))}
+    assert ids == {"ok"}
+
+
+def test_queue_send_skips_email_unsubscribed_buyer():
+    db = FakeDB()
+    db.add_buyer("off", email="off@x.com", markets=[{"city": "Dallas", "state": "TX"}],
+                 email_subscribed=0)
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1",
+                                  market_city="Dallas", market_state="TX"))
+    _run(svc.store_document(entry["id"], "f.pdf", "application/pdf", b"%PDF x", "org-1"))
+    result = _run(svc.queue_send(entry["id"], "buyer", buyer_ids=["off"], organization_id="org-1"))
+    assert result["queued_count"] == 0
+    assert result["skipped"] == [{"email": "off@x.com", "reason": "unsubscribed"}]
+
+
+def test_unsubscribe_and_resubscribe_update_buyer():
+    db = FakeDB()
+    db.add_buyer("b1", email="b1@x.com", markets=[{"city": "Nashville", "state": "TN"}],
+                 full_name="Bob Buyer")
+    svc = MarketingService(db)
+
+    _run(svc.record_unsubscribe("B1@x.com", reason="one-click"))
+    assert db.buyers["b1"]["email_subscribed"] == 0
+    status = _run(svc.get_subscription_status("b1@x.com"))
+    assert status["status"] == "unsubscribed"
+    assert status["is_buyer"] is True
+    assert status["name"] == "Bob Buyer"
+    assert status["markets"] == [{"city": "Nashville", "state": "TN"}]
+
+    _run(svc.record_resubscribe("b1@x.com"))
+    assert db.buyers["b1"]["email_subscribed"] == 1
+    assert "b1@x.com" not in db.unsubscribes
+    assert _run(svc.get_subscription_status("b1@x.com"))["status"] == "subscribed"
+
+
+def test_get_subscription_status_for_non_buyer():
+    db = FakeDB()
+    svc = MarketingService(db)
+    assert _run(svc.get_subscription_status("nobody@x.com"))["is_buyer"] is False
+    _run(svc.record_unsubscribe("nobody@x.com"))
+    assert _run(svc.get_subscription_status("nobody@x.com"))["status"] == "unsubscribed"
+
+
+def test_router_subscription_status_and_resubscribe():
+    db = FakeDB()
+    db.add_buyer("b1", email="b1@x.com", markets=[{"city": "Nashville", "state": "TN"}],
+                 full_name="Bob Buyer")
+    req = _request(db)
+    token = build_unsubscribe_token("b1@x.com")
+
+    status = _run(router_get_subscription(req, "b1@x.com", token))
+    assert status.status == "subscribed" and status.name == "Bob Buyer"
+    assert status.markets[0].city == "Nashville"
+
+    with pytest.raises(HTTPException) as exc:
+        _run(router_get_subscription(req, "b1@x.com", "bad"))
+    assert exc.value.status_code == 400
+
+    after_unsub = _run(unsubscribe_post(req, "b1@x.com", token))
+    assert after_unsub.status == "unsubscribed"
+    assert db.buyers["b1"]["email_subscribed"] == 0
+
+    after_resub = _run(router_resubscribe_post(req, "b1@x.com", token))
+    assert after_resub.status == "subscribed"
+    assert db.buyers["b1"]["email_subscribed"] == 1
+
+    with pytest.raises(HTTPException) as exc2:
+        _run(router_resubscribe_post(req, "b1@x.com", "bad"))
+    assert exc2.value.status_code == 400

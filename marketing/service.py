@@ -42,13 +42,18 @@ BUYER_FROM_EMAIL = "deals@drivenbyassets.com"
 AGENT_FROM_EMAIL = "acquisitions@drivenbyassets.com"
 
 # Physical postal address required by CAN-SPAM (§7704) in every commercial
-# email footer. Provisioned via env (never fabricated in code); when unset the
-# footer omits the line and startup warns loudly.
-POSTAL_ADDRESS = os.getenv("MARKETING_POSTAL_ADDRESS", "").strip()
+# email footer. Defaults to the Driven By Assets business address; override via
+# env if it ever changes.
+POSTAL_ADDRESS = os.getenv(
+    "MARKETING_POSTAL_ADDRESS",
+    "Driven By Assets, 500 Hillside Court, Nashville, TN 37203",
+).strip()
 
-# Base URL used to build the hosted one-click unsubscribe link. Defaults to the
-# production SPA origin, whose /api rewrite proxies to the backend.
-_UNSUBSCRIBE_BASE = os.getenv(
+# Origin used for the human "unsubscribe" link (which lands on the CRM
+# /unsubscribe page) and for the RFC 8058 one-click URL in the List-Unsubscribe
+# header. Both default to the production SPA origin, whose /api rewrite proxies
+# to the backend.
+_SITE_BASE = os.getenv(
     "MARKETING_UNSUBSCRIBE_BASE_URL", "https://app.drivenbyassets.com"
 ).rstrip("/")
 
@@ -83,11 +88,22 @@ def verify_unsubscribe_token(email: str, token: str) -> bool:
 
 
 def build_unsubscribe_url(email: str) -> str:
-    """Hosted one-click unsubscribe URL embedded in the email footer/header."""
+    """RFC 8058 one-click unsubscribe URL (List-Unsubscribe header)."""
     from urllib.parse import quote
 
     token = build_unsubscribe_token(email)
-    return f"{_UNSUBSCRIBE_BASE}/api/marketing/unsubscribe?e={quote(email)}&t={token}"
+    return f"{_SITE_BASE}/api/marketing/unsubscribe?e={quote(email)}&t={token}"
+
+
+def build_unsubscribe_page_url(email: str) -> str:
+    """
+    Human-facing unsubscribe URL embedded in the email footer. Lands on the CRM
+    /unsubscribe page, which records the opt-out and offers a resubscribe CTA.
+    """
+    from urllib.parse import quote
+
+    token = build_unsubscribe_token(email)
+    return f"{_SITE_BASE}/unsubscribe?e={quote(email)}&t={token}"
 
 
 def _now() -> str:
@@ -358,19 +374,25 @@ class MarketingService:
     ) -> bool:
         """Soft-delete an entry (never hard-delete)."""
         now = _now()
-        org_clause = ""
-        params = [now, entry_id]
         if organization_id:
-            org_clause = " AND (organization_id IS NULL OR organization_id = $3)"
-            params.append(organization_id)
-        status = await self.db.execute(
-            f"""
-            UPDATE marketing_entries
-            SET deleted_at = $1, updated_at = $1
-            WHERE id = $2 AND deleted_at IS NULL{org_clause}
-            """,
-            *params,
-        )
+            status = await self.db.execute(
+                """
+                UPDATE marketing_entries
+                SET deleted_at = $1, updated_at = $1
+                WHERE id = $2 AND deleted_at IS NULL
+                  AND (organization_id IS NULL OR organization_id = $3)
+                """,
+                now, entry_id, organization_id,
+            )
+        else:
+            status = await self.db.execute(
+                """
+                UPDATE marketing_entries
+                SET deleted_at = $1, updated_at = $1
+                WHERE id = $2 AND deleted_at IS NULL
+                """,
+                now, entry_id,
+            )
         return int(status.split()[-1]) > 0
 
     # ==========================================================================
@@ -465,6 +487,7 @@ class MarketingService:
             WHERE b.deleted_at IS NULL
               AND b.email IS NOT NULL AND b.email <> ''
               AND COALESCE(b.do_not_contact, 0) = 0
+              AND COALESCE(b.email_subscribed, 1) = 1
               AND LOWER(b.email) NOT IN (
                   SELECT LOWER(email) FROM email_unsubscribes
               )
@@ -615,7 +638,7 @@ class MarketingService:
                 if buyer.get("do_not_contact"):
                     skipped.append({"email": email, "reason": "do_not_contact"})
                     continue
-                if await self._is_unsubscribed(email):
+                if buyer.get("email_subscribed") == 0 or await self._is_unsubscribed(email):
                     skipped.append({"email": email, "reason": "unsubscribed"})
                     continue
                 rows_to_insert.append((
@@ -683,7 +706,8 @@ class MarketingService:
         rows = await self.db.fetch(
             f"""
             SELECT id, full_name, email, buyer_type, is_nationwide,
-                   COALESCE(do_not_contact, 0) AS do_not_contact, organization_id
+                   COALESCE(do_not_contact, 0) AS do_not_contact,
+                   COALESCE(email_subscribed, 1) AS email_subscribed, organization_id
             FROM buyers
             WHERE id = ANY($1::TEXT[]) AND deleted_at IS NULL{org_clause}
             """,
@@ -720,19 +744,101 @@ class MarketingService:
         return bool(row)
 
     async def record_unsubscribe(self, email: str, reason: Optional[str] = None) -> bool:
-        """Add an email to the CAN-SPAM suppression list (idempotent)."""
+        """
+        Opt an email out: add it to the CAN-SPAM suppression list AND flip the
+        matching buyer's email_subscribed flag to 0 (mirrors the SMS consent
+        model — the buyer's data shows Unsubscribed and they are excluded from
+        every future email). Idempotent.
+        """
         normalized = (email or "").strip().lower()
         if not normalized:
             return False
+        now = _now()
         await self.db.execute(
             """
             INSERT INTO email_unsubscribes (id, email, reason, created_at)
             VALUES ($1, $2, $3, $4)
             ON CONFLICT (email) DO NOTHING
             """,
-            str(uuid.uuid4()), normalized, reason, _now(),
+            str(uuid.uuid4()), normalized, reason, now,
+        )
+        await self.db.execute(
+            """
+            UPDATE buyers
+            SET email_subscribed = 0, email_status_changed_at = $1, updated_at = $1
+            WHERE LOWER(email) = LOWER($2)
+            """,
+            now, normalized,
         )
         return True
+
+    async def record_resubscribe(self, email: str) -> bool:
+        """
+        Re-opt-in an email: drop it from the suppression list AND flip the
+        matching buyer's email_subscribed flag back to 1 so they can be emailed
+        again. Idempotent.
+        """
+        normalized = (email or "").strip().lower()
+        if not normalized:
+            return False
+        now = _now()
+        await self.db.execute(
+            "DELETE FROM email_unsubscribes WHERE LOWER(email) = LOWER($1)",
+            normalized,
+        )
+        await self.db.execute(
+            """
+            UPDATE buyers
+            SET email_subscribed = 1, email_status_changed_at = $1, updated_at = $1
+            WHERE LOWER(email) = LOWER($2)
+            """,
+            now, normalized,
+        )
+        return True
+
+    async def get_subscription_status(self, email: str) -> dict:
+        """
+        Public subscription context for the CRM /unsubscribe page: the email's
+        current status, whether it maps to a buyer, the buyer's name, and the
+        markets they cover (for the "what you're missing" content).
+        """
+        normalized = (email or "").strip()
+        blank = {
+            "email": normalized.lower(),
+            "status": "subscribed",
+            "is_buyer": False,
+            "name": None,
+            "markets": [],
+        }
+        if not normalized:
+            return blank
+        row = await self.db.fetchrow(
+            """
+            SELECT id, full_name, COALESCE(email_subscribed, 1) AS email_subscribed
+            FROM buyers
+            WHERE LOWER(email) = LOWER($1) AND deleted_at IS NULL
+            """,
+            normalized,
+        )
+        if row is None:
+            unsub = await self._is_unsubscribed(normalized)
+            return {**blank, "status": "unsubscribed" if unsub else "subscribed"}
+        markets = await self.db.fetch(
+            """
+            SELECT city, state FROM buyer_markets
+            WHERE buyer_id = $1 ORDER BY state ASC, city ASC
+            """,
+            row["id"],
+        )
+        return {
+            "email": normalized.lower(),
+            "status": "subscribed" if row.get("email_subscribed") else "unsubscribed",
+            "is_buyer": True,
+            "name": row.get("full_name"),
+            "markets": [
+                {"city": m.get("city"), "state": m.get("state")} for m in markets
+            ],
+        }
 
     # ==========================================================================
     # DISPATCH (called by marketing/tasks.py from a fresh connection)
@@ -840,7 +946,7 @@ class MarketingService:
         import html as html_lib
 
         address = entry.get("title") or "the property"
-        unsubscribe_url = build_unsubscribe_url(email)
+        unsubscribe_url = build_unsubscribe_page_url(email)
         postal = f"<p style=\"font-size:12px;color:#888;\">{html_lib.escape(POSTAL_ADDRESS)}</p>" if POSTAL_ADDRESS else ""
         footer = (
             f'<hr style="border:none;border-top:1px solid #eee;margin:24px 0;" />'

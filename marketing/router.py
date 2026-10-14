@@ -30,7 +30,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse
 
 from core.deps import get_db, require_admin
 from core.errors import not_found, problem as create_problem_detail
@@ -48,11 +48,13 @@ from marketing.schemas import (
     MarketingSendResult,
     MarketsToSourceResponse,
     MarketingRecipient,
+    SubscriptionStatusResponse,
 )
 from marketing.service import (
     MarketingNotFoundError,
     MarketingService,
     MarketingValidationError,
+    build_unsubscribe_page_url,
     verify_unsubscribe_token,
 )
 
@@ -436,31 +438,124 @@ async def send_entry(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# PUBLIC: CAN-SPAM one-click unsubscribe
+# PUBLIC: email subscription (CAN-SPAM unsubscribe + resubscribe)
+#
+# All four endpoints are gated by a stateless HMAC token binding the email
+# address (`e` + `t`) — never by a session. The human unsubscribe link in the
+# email body lands on the CRM /unsubscribe page, which calls these endpoints,
+# records the opt-out (buyer.email_subscribed = 0), and offers a resubscribe
+# CTA. The RFC 8058 one-click POST is what mailbox providers hit.
 # ─────────────────────────────────────────────────────────────────────────────
 
-async def _unsubscribe(request: Request, e: Optional[str], t: Optional[str]) -> bool:
+_SUB_INVALID_TITLE = "Invalid Subscription Link"
+
+
+def _validated_email(e: Optional[str], t: Optional[str]) -> Optional[str]:
+    """Return the normalized email when the HMAC token is valid, else None."""
     if not e or not t or not verify_unsubscribe_token(e, t):
-        return False
+        return None
+    return e.strip()
+
+
+def _invalid_link(instance: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail=create_problem_detail(
+            status_code=400,
+            error_type="https://dba-system.example.com/errors/validation",
+            title=_SUB_INVALID_TITLE,
+            detail="This subscription link is invalid or has expired.",
+            instance=instance,
+        ),
+    )
+
+
+async def _status(request: Request, email: str) -> SubscriptionStatusResponse:
+    status = await MarketingService(get_db(request)).get_subscription_status(email)
+    return SubscriptionStatusResponse(**status)
+
+
+@router.get(
+    "/subscription",
+    response_model=SubscriptionStatusResponse,
+    summary="Email subscription status (token-gated, public)",
+)
+async def get_subscription(
+    request: Request,
+    e: Optional[str] = Query(None, description="Email address"),
+    t: Optional[str] = Query(None, description="HMAC token"),
+):
+    """
+    PUBLIC GET /api/marketing/subscription — read-only status for the CRM
+    /unsubscribe page (status, buyer name, covered markets). Does not mutate.
+    """
+    email = _validated_email(e, t)
+    if email is None:
+        raise _invalid_link("/api/marketing/subscription")
+    return await _status(request, email)
+
+
+@router.post(
+    "/unsubscribe",
+    response_model=SubscriptionStatusResponse,
+    dependencies=[Depends(rate_limit("marketing-unsubscribe", 30, 60))],
+    summary="Unsubscribe (token-gated, public)",
+)
+async def unsubscribe_post(
+    request: Request,
+    e: Optional[str] = Query(None, description="Email address"),
+    t: Optional[str] = Query(None, description="HMAC token"),
+):
+    """
+    PUBLIC POST /api/marketing/unsubscribe — records the opt-out (RFC 8058
+    one-click target, and the CRM page's action). Flips the buyer's
+    email_subscribed flag off and returns the updated status.
+    """
+    email = _validated_email(e, t)
+    if email is None:
+        raise _invalid_link("/api/marketing/unsubscribe")
     service = MarketingService(get_db(request))
-    await service.record_unsubscribe(e, reason="one-click")
-    return True
+    await service.record_unsubscribe(email, reason="one-click")
+    return SubscriptionStatusResponse(**await service.get_subscription_status(email))
 
 
-@router.get("/unsubscribe", summary="One-click unsubscribe (link click)")
+@router.post(
+    "/resubscribe",
+    response_model=SubscriptionStatusResponse,
+    dependencies=[Depends(rate_limit("marketing-resubscribe", 30, 60))],
+    summary="Resubscribe (token-gated, public)",
+)
+async def resubscribe_post(
+    request: Request,
+    e: Optional[str] = Query(None, description="Email address"),
+    t: Optional[str] = Query(None, description="HMAC token"),
+):
+    """
+    PUBLIC POST /api/marketing/resubscribe — clears the opt-out (drop the
+    suppression row, flip buyer.email_subscribed back on) and returns the
+    updated status.
+    """
+    email = _validated_email(e, t)
+    if email is None:
+        raise _invalid_link("/api/marketing/resubscribe")
+    service = MarketingService(get_db(request))
+    await service.record_resubscribe(email)
+    return SubscriptionStatusResponse(**await service.get_subscription_status(email))
+
+
+@router.get("/unsubscribe", summary="Unsubscribe (direct-link fallback)")
 async def unsubscribe_get(
     request: Request,
     e: Optional[str] = Query(None, description="Email address"),
     t: Optional[str] = Query(None, description="HMAC token"),
 ):
     """
-    PUBLIC GET /api/marketing/unsubscribe — CAN-SPAM unsubscribe via link click.
-
-    Gated by the stateless HMAC token binding `e`; no session. Returns a small
-    HTML confirmation page (this URL is clicked from an email client).
+    PUBLIC GET /api/marketing/unsubscribe — for a human hitting the raw
+    one-click URL directly. Records the opt-out and links to the CRM
+    /unsubscribe page (where resubscribe lives).
     """
-    ok = await _unsubscribe(request, e, t)
-    if not ok:
+    email = _validated_email(e, t)
+    if email is None:
         return HTMLResponse(
             content=(
                 "<html><body style='font-family:sans-serif;padding:2rem;'>"
@@ -469,36 +564,15 @@ async def unsubscribe_get(
             ),
             status_code=400,
         )
+    service = MarketingService(get_db(request))
+    await service.record_unsubscribe(email, reason="link")
+    page = build_unsubscribe_page_url(email)
     return HTMLResponse(
         content=(
             "<html><body style='font-family:sans-serif;padding:2rem;'>"
             "<h2>You're unsubscribed</h2>"
-            "<p>You will no longer receive marketing emails from us.</p></body></html>"
+            "<p>You will no longer receive these emails.</p>"
+            f"<p><a href=\"{page}\">Manage your subscription / see what you're missing</a></p>"
+            "</body></html>"
         )
     )
-
-
-@router.post("/unsubscribe", summary="One-click unsubscribe (RFC 8058)")
-async def unsubscribe_post(
-    request: Request,
-    e: Optional[str] = Query(None, description="Email address"),
-    t: Optional[str] = Query(None, description="HMAC token"),
-):
-    """
-    PUBLIC POST /api/marketing/unsubscribe — RFC 8058 List-Unsubscribe=One-Click.
-
-    Mailbox providers POST to this URL with no body; gated by the same token.
-    """
-    ok = await _unsubscribe(request, e, t)
-    if not ok:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=create_problem_detail(
-                status_code=400,
-                error_type="https://dba-system.example.com/errors/validation",
-                title="Invalid Unsubscribe Link",
-                detail="This unsubscribe link is invalid.",
-                instance="/api/marketing/unsubscribe",
-            ),
-        )
-    return JSONResponse({"status": "unsubscribed"})

@@ -226,3 +226,23 @@ class MarketingSendLogResponse(BaseModel):
     page: int
     per_page: int
     pages: int
+
+
+class SubscriptionMarket(BaseModel):
+    """A market a subscriber covers (for the unsubscribe page content)."""
+
+    city: Optional[str] = None
+    state: str
+
+
+class SubscriptionStatusResponse(BaseModel):
+    """
+    Public email-subscription context for the CRM /unsubscribe page and the
+    unsubscribe/resubscribe actions (all token-gated, no session).
+    """
+
+    email: str
+    status: Literal["subscribed", "unsubscribed"]
+    is_buyer: bool = False
+    name: Optional[str] = None
+    markets: list[SubscriptionMarket] = Field(default_factory=list)

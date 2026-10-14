@@ -98,11 +98,6 @@ def validate_required_config() -> None:
     if not os.getenv("R2_BUCKET_AD"):
         print("[WARNING] R2_BUCKET_AD not set — Meta ad-creative assets resolve to the in-memory mock store; GET /api/leads/{id}/ad-creative will 404.")
 
-    # Marketing module CAN-SPAM: the physical postal address must be present in
-    # every commercial email footer. Not a secret — warn (mock-able in dev).
-    if not os.getenv("MARKETING_POSTAL_ADDRESS"):
-        print("[WARNING] MARKETING_POSTAL_ADDRESS not set — marketing email footers omit the CAN-SPAM postal address.")
-
     # Meta/Facebook Lead Ads (A-series). Signature verification is skipped when
     # FACEBOOK_APP_SECRET is unset; the handshake fails closed (500) when
     # FACEBOOK_VERIFY_TOKEN is unset. Both are production-only.
