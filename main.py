@@ -98,6 +98,11 @@ def validate_required_config() -> None:
     if not os.getenv("R2_BUCKET_AD"):
         print("[WARNING] R2_BUCKET_AD not set — Meta ad-creative assets resolve to the in-memory mock store; GET /api/leads/{id}/ad-creative will 404.")
 
+    # Marketing test safety: when on, real sends are blocked and only the
+    # single-recipient Send test path dispatches.
+    if (os.getenv("MARKETING_TEST_MODE", "") or "").strip().lower() in ("1", "true", "yes", "on"):
+        print("[INFO] MARKETING_TEST_MODE is ON — marketing real sends are blocked; use Send test (emails only the configured/entered test address).")
+
     # Meta/Facebook Lead Ads (A-series). Signature verification is skipped when
     # FACEBOOK_APP_SECRET is unset; the handshake fails closed (500) when
     # FACEBOOK_VERIFY_TOKEN is unset. Both are production-only.

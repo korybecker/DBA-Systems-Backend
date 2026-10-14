@@ -24,6 +24,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import uuid
 from base64 import urlsafe_b64encode
 from datetime import datetime, timezone
@@ -56,6 +57,32 @@ POSTAL_ADDRESS = os.getenv(
 _SITE_BASE = os.getenv(
     "MARKETING_UNSUBSCRIBE_BASE_URL", "https://app.drivenbyassets.com"
 ).rstrip("/")
+
+
+# ── Test-safety config ───────────────────────────────────────────────────────
+# While MARKETING_TEST_MODE is on, real sends are refused; the only dispatcher
+# is Send test, which emails a single chosen recipient (the operator's own test
+# buyer/agent). This lets the module be exercised without any risk of reaching
+# real buyers or agents. The default test recipients are optional conveniences.
+
+def _env_flag(name: str) -> bool:
+    return (os.getenv(name, "") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def marketing_test_settings() -> dict:
+    """Read the test-safety config from the environment at call time."""
+    return {
+        "test_mode": _env_flag("MARKETING_TEST_MODE"),
+        "test_buyer_email": (os.getenv("MARKETING_TEST_BUYER_EMAIL") or "").strip() or None,
+        "test_agent_email": (os.getenv("MARKETING_TEST_AGENT_EMAIL") or "").strip() or None,
+    }
+
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _looks_like_email(value: str) -> bool:
+    return bool(value) and bool(_EMAIL_RE.match(value.strip()))
 
 
 class MarketingNotFoundError(Exception):
@@ -610,6 +637,10 @@ class MarketingService:
             raise MarketingNotFoundError("Marketing entry not found.")
         if not entry.get("document_storage_key"):
             raise MarketingValidationError("Upload a PDF before sending.")
+        if marketing_test_settings()["test_mode"]:
+            raise MarketingValidationError(
+                "Marketing test mode is enabled — real sends are disabled. Use Send test."
+            )
 
         now = _now()
         entry_org = entry.get("organization_id") or organization_id
@@ -692,6 +723,88 @@ class MarketingService:
             "skipped_count": len(skipped),
             "skipped": skipped,
         }
+
+    async def queue_test_send(
+        self,
+        entry_id: str,
+        recipient_email: Optional[str] = None,
+        organization_id: Optional[str] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
+    ) -> dict:
+        """
+        Send an entry's email to ONE chosen test recipient (the operator's own
+        test buyer/agent).
+
+        This is the only dispatcher allowed while test mode is on, and it never
+        touches real recipients: a single marketing_sends row flagged is_test is
+        written and dispatched. Suppression (do-not-contact / unsubscribe) is
+        intentionally bypassed so the operator can always re-test their own
+        address.
+
+        Recipient resolution: an explicit `recipient_email` wins; otherwise the
+        entry's agent (for offers) or the configured test buyer email is used.
+        """
+        entry = await self.get_entry(entry_id, organization_id=organization_id)
+        if entry is None:
+            raise MarketingNotFoundError("Marketing entry not found.")
+        if not entry.get("document_storage_key"):
+            raise MarketingValidationError("Upload a PDF before sending.")
+
+        is_offer = entry.get("kind") == "agent_offer"
+        audience = "agent" if is_offer else "buyer"
+        settings = marketing_test_settings()
+
+        recipient = (recipient_email or "").strip()
+        if not recipient:
+            if is_offer:
+                recipient = (entry.get("agent_email") or settings["test_agent_email"] or "").strip()
+            else:
+                recipient = (settings["test_buyer_email"] or "").strip()
+        if not _looks_like_email(recipient):
+            raise MarketingValidationError(
+                "Enter a valid test recipient email — a test send only emails that one address."
+            )
+
+        name = await self._name_for_email(audience, recipient)
+        now = _now()
+        await self.db.execute(
+            """
+            INSERT INTO marketing_sends (
+                id, entry_id, organization_id, audience, buyer_id, agent_id,
+                recipient_email, recipient_name, unsubscribe_token, is_test, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10)
+            """,
+            str(uuid.uuid4()), entry_id,
+            entry.get("organization_id") or organization_id,
+            audience, None, None, recipient, name or "Test recipient",
+            build_unsubscribe_token(recipient), now,
+        )
+
+        bg = background_tasks or self.background_tasks
+        if bg is not None:
+            bg.add_task(process_marketing_sends, entry_id)
+
+        return {
+            "entry_id": entry_id,
+            "audience": audience,
+            "queued_count": 1,
+            "skipped_count": 0,
+            "skipped": [],
+        }
+
+    async def _name_for_email(self, audience: str, email: str) -> Optional[str]:
+        """Look up a buyer/agent display name by email (for the test greeting)."""
+        if audience == "agent":
+            row = await self.db.fetchrow(
+                "SELECT full_name FROM agents WHERE LOWER(email) = LOWER($1) AND deleted_at IS NULL",
+                email,
+            )
+        else:
+            row = await self.db.fetchrow(
+                "SELECT full_name FROM buyers WHERE LOWER(email) = LOWER($1) AND deleted_at IS NULL",
+                email,
+            )
+        return row.get("full_name") if row else None
 
     async def _load_buyers_by_ids(
         self, buyer_ids: list[str], organization_id: Optional[str] = None
@@ -1019,7 +1132,7 @@ class MarketingService:
         rows = await self.db.fetch(
             f"""
             SELECT id, entry_id, audience, recipient_email, recipient_name,
-                   status, error, created_at, sent_at
+                   status, error, is_test, created_at, sent_at
             FROM marketing_sends
             WHERE {where_sql}
             ORDER BY created_at DESC
