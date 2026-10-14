@@ -237,6 +237,9 @@ async def init_database() -> None:
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_list_id ON leads(list_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_agent_id ON leads(agent_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_lead_source ON leads(lead_source)")
+        # Default/board ordering is created_at DESC; without this the sorted
+        # read (and the board query) falls back to a full sort.
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_created_at ON leads(created_at)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_events_lead_id ON events(lead_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_events_agent_id ON events(agent_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_events_event_time ON events(event_time)")

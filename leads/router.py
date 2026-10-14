@@ -49,6 +49,8 @@ from leads.schemas import (
     LeadSignupResponse,
     LeadResponse,
     LeadListResponse,
+    LeadBoardResponse,
+    BoardLeadCard,
     LeadStageUpdateRequest,
     LeadUpdateRequest,
     LeadSubmitResponse,
@@ -308,6 +310,15 @@ async def list_leads(
     list_id: Optional[str] = None,
     agent_id: Optional[str] = None,
     search: Optional[str] = None,
+    lead_source: Optional[str] = None,
+    pipeline_only: bool = Query(
+        False,
+        description="Restrict to active pipeline stages (BOARD_KANBAN_STAGES) — the Leads list view.",
+    ),
+    sort_by: Optional[str] = Query(
+        None, description="Sort column: address|listed_price|lead_source|kanban_stage|created_at."
+    ),
+    sort_dir: Optional[str] = Query(None, description="Sort direction: asc|desc (default desc)."),
     operator_id: Optional[str] = Query(None, description="Filter to leads assigned to this operator (leads in lists they have claimed)."),
     page: int = 1,
     per_page: int = 50,
@@ -319,8 +330,10 @@ async def list_leads(
 
     Per SYSTEM_DESIGN.md Section 3.4:
     - Query params: stage (filter), list_id (filter), agent_id (filter),
-      search (free-text across address/owner identity fields), operator_id
-      (assigned operator filter), page (default 1), per_page (default 50, max 100)
+      search (free-text across address/owner identity fields), lead_source
+      (filter), pipeline_only (active pipeline stages only), sort_by/sort_dir
+      (whitelisted column sort), operator_id (assigned operator filter),
+      page (default 1), per_page (default 50, max 100)
     - Response 200 OK with paginated list
 
     Data scoping: non-admins may only filter by operators inside their
@@ -350,7 +363,10 @@ async def list_leads(
             )
 
     leads, total = await service.get_leads(
-        stage=stage, list_id=list_id, agent_id=agent_id, search=search, page=page, per_page=per_page,
+        stage=stage, list_id=list_id, agent_id=agent_id, search=search,
+        lead_source=lead_source, pipeline_only=pipeline_only,
+        sort_by=sort_by, sort_dir=sort_dir,
+        page=page, per_page=per_page,
         organization_id=current_user.get("organization_id"),
         assigned_operator_id=operator_id,
     )
@@ -392,6 +408,40 @@ async def export_leads(
         iter([csv_text]),
         media_type="text/csv",
         headers={"Content-Disposition": f"attachment; filename={filename}"}
+    )
+
+
+@router.get(
+    "/leads/board",
+    response_model=LeadBoardResponse,
+    summary="List active-pipeline leads for the kanban board",
+)
+async def get_leads_board(
+    request: Request,
+    current_user: dict = Depends(require_prospect_access),
+):
+    """
+    GET /api/leads/board
+
+    Protected endpoint requiring JWT authentication.
+
+    Purpose-built read for the Leads kanban board. The board renders all five
+    active-pipeline columns at once, which previously forced the client to walk
+    every page of /api/leads (13+ sequential round-trips) and then discard
+    Prospect/Agent Listing rows in the browser. This returns the whole board in
+    a single slim query scoped server-side to BOARD_KANBAN_STAGES, with no
+    pagination and no call_logs join.
+
+    Declared BEFORE the parameterized /leads/{lead_id} route so 'board' is not
+    captured as a lead id.
+    """
+    service = LeadService(get_db(request))
+    rows = await service.get_board_leads(
+        organization_id=current_user.get("organization_id")
+    )
+    return LeadBoardResponse(
+        items=[BoardLeadCard(**row) for row in rows],
+        total=len(rows),
     )
 
 

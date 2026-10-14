@@ -25,7 +25,12 @@ import asyncpg
 
 from agents.service import AgentService
 from core.models import ADDRESS_FALLBACK, DEFAULT_ORG_ID
-from leads.schemas import BulkLeadItem, WebhookIngestRequest
+from leads.schemas import (
+    BOARD_KANBAN_STAGES,
+    SORTABLE_LEAD_COLUMNS,
+    BulkLeadItem,
+    WebhookIngestRequest,
+)
 from twilio_integration.service import TwilioService
 
 logger = logging.getLogger(__name__)
@@ -154,7 +159,21 @@ class LeadService:
         )
         return dict(row) if row else None
 
-    async def get_leads(self, stage: Optional[str] = None, list_id: Optional[str] = None, agent_id: Optional[str] = None, page: int = 1, per_page: int = 50, organization_id: Optional[str] = None, assigned_operator_id: Optional[str] = None, search: Optional[str] = None) -> tuple[list[dict], int]:
+    async def get_leads(
+        self,
+        stage: Optional[str] = None,
+        list_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        page: int = 1,
+        per_page: int = 50,
+        organization_id: Optional[str] = None,
+        assigned_operator_id: Optional[str] = None,
+        search: Optional[str] = None,
+        lead_source: Optional[str] = None,
+        pipeline_only: bool = False,
+        sort_by: Optional[str] = None,
+        sort_dir: Optional[str] = None,
+    ) -> tuple[list[dict], int]:
         per_page = min(max(1, per_page), 100)
         offset = (page - 1) * per_page
 
@@ -168,6 +187,19 @@ class LeadService:
         if stage:
             where_clauses.append(f"leads.kanban_stage = ${param_idx}")
             params.append(stage)
+            param_idx += 1
+
+        # The Leads list view shows only active pipeline stages (Prospect and
+        # Agent Listing live in the dialer/agent sections). Scope it in SQL so
+        # the paginated count/total only ever covers the visible set.
+        if pipeline_only:
+            where_clauses.append(f"leads.kanban_stage = ANY(${param_idx})")
+            params.append(list(BOARD_KANBAN_STAGES))
+            param_idx += 1
+
+        if lead_source:
+            where_clauses.append(f"leads.lead_source = ${param_idx}")
+            params.append(lead_source)
             param_idx += 1
 
         if list_id:
@@ -208,14 +240,22 @@ class LeadService:
 
         where_sql = " AND ".join(where_clauses)
 
-        # No-Answer rotation order (see NO_ANSWER_ROTATION_LIST_IDS): oldest
-        # touch first so the just-reassigned lead sinks to the bottom of the
-        # redial queue. created_at is the stable tiebreaker.
-        order_clause = (
-            "leads.updated_at ASC NULLS LAST, leads.created_at ASC"
-            if list_id in NO_ANSWER_ROTATION_LIST_IDS
-            else "created_at DESC"
-        )
+        # Ordering precedence:
+        #   1. An explicit, whitelisted column sort (the Leads list view's
+        #      clickable headers). created_at DESC is the stable tiebreaker.
+        #   2. No-Answer rotation (see NO_ANSWER_ROTATION_LIST_IDS): oldest
+        #      touch first so the just-reassigned lead sinks to the bottom of
+        #      the redial queue.
+        #   3. Default newest-first.
+        if sort_by in SORTABLE_LEAD_COLUMNS:
+            direction = "ASC" if str(sort_dir or "").lower() == "asc" else "DESC"
+            order_clause = (
+                f"{SORTABLE_LEAD_COLUMNS[sort_by]} {direction} NULLS LAST, leads.created_at DESC"
+            )
+        elif list_id in NO_ANSWER_ROTATION_LIST_IDS:
+            order_clause = "leads.updated_at ASC NULLS LAST, leads.created_at ASC"
+        else:
+            order_clause = "created_at DESC"
 
         total = await self.db.fetchval(
             f"SELECT COUNT(*) FROM leads WHERE {where_sql}", *params
@@ -242,6 +282,34 @@ class LeadService:
         )
 
         return [dict(row) for row in rows], total or 0
+
+    async def get_board_leads(self, organization_id: Optional[str] = None) -> list[dict]:
+        """
+        Fetch every lead in the active pipeline stages for the kanban board.
+
+        The board shows all five columns at once, so this loads the whole set in
+        ONE query instead of the client walking `/api/leads` page by page. It is
+        deliberately un-paginated but slim: only card fields are selected, the
+        per-row `call_logs` LATERAL join used by the Callbacks list is omitted,
+        and the stage scope is applied in SQL (Prospect/Agent Listing never
+        leave the database). Ordered newest-first within each stage.
+        """
+        org_clause = " AND organization_id = $2" if organization_id else ""
+        params: list = [list(BOARD_KANBAN_STAGES)]
+        if organization_id:
+            params.append(organization_id)
+        rows = await self.db.fetch(
+            f"""
+            SELECT id, address, owner_name, listed_price, lead_source,
+                   kanban_stage, created_at
+            FROM leads
+            WHERE deleted_at IS NULL
+              AND kanban_stage = ANY($1){org_clause}
+            ORDER BY created_at DESC
+            """,
+            *params,
+        )
+        return [dict(row) for row in rows]
 
     async def update_lead_stage(
         self,
