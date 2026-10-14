@@ -33,6 +33,30 @@ VALID_KANBAN_STAGES = frozenset([
     "Under Contract", "Sent to Buyers"
 ])
 
+# Active pipeline stages shown on the Leads board/list views, in column order.
+# Mirrors frontend KANBAN_STAGES (hooks/useLeads.ts). Prospect and Agent Listing
+# leads are deliberately excluded — those live in the dialer/agent sections, not
+# the acquisition pipeline. The board endpoint and the list view's
+# `pipeline_only` filter both scope to this set server-side, so the browser no
+# longer fetches the whole table just to discard these stages client-side.
+BOARD_KANBAN_STAGES = (
+    "Ingested",
+    "Verbal Offer Submitted",
+    "Offer Submitted",
+    "Under Contract",
+    "Sent to Buyers",
+)
+
+# Columns the list view may sort on. Whitelisted so the ORDER BY can never be
+# built from unsanitized client input.
+SORTABLE_LEAD_COLUMNS = {
+    "address": "leads.address",
+    "listed_price": "leads.listed_price",
+    "lead_source": "leads.lead_source",
+    "kanban_stage": "leads.kanban_stage",
+    "created_at": "leads.created_at",
+}
+
 
 class WebhookIngestRequest(BaseModel):
     """
@@ -266,6 +290,43 @@ class LeadListResponse(BaseModel):
     page: int
     per_page: int
     pages: int
+
+
+class BoardLeadCard(BaseModel):
+    """
+    Slim lead projection for the kanban board (GET /api/leads/board).
+
+    The board renders every active-pipeline card at once, so the payload is
+    deliberately narrowed to the fields a card paints (title, price, source,
+    stage, created date). Heavy columns (raw_description, notes,
+    potential_contacts, Meta ad attribution) and the per-row call_logs LATERAL
+    join are omitted — that is what keeps the board response small and fast.
+    """
+    id: str
+    address: str
+    owner_name: Optional[str] = None
+    listed_price: Optional[float] = None  # dollars (converted from cents)
+    lead_source: Optional[str] = None
+    kanban_stage: str
+    created_at: str
+
+    @field_validator('listed_price', mode='before')
+    @classmethod
+    def convert_listed_price_to_dollars(cls, v):
+        """Convert cents integer to dollars float for API output."""
+        if v is None:
+            return None
+        return v / 100.0
+
+
+class LeadBoardResponse(BaseModel):
+    """
+    Response for the kanban board: every lead in the active pipeline stages
+    (BOARD_KANBAN_STAGES), already grouped-ready for the client. `total` is the
+    number of board cards returned so the client can render column counts.
+    """
+    items: list[BoardLeadCard]
+    total: int
 
 
 class LeadStageUpdateRequest(BaseModel):
