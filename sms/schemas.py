@@ -16,6 +16,7 @@ cannot be texted OR called again until they opt back in.
 from __future__ import annotations
 
 from typing import Literal
+import re
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 from typing_extensions import TypedDict
@@ -48,7 +49,10 @@ OPT_OUT_KEYWORDS = frozenset({"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END",
 OPT_IN_KEYWORDS = frozenset({"START", "YES", "UNSTOP"})
 HELP_KEYWORDS = frozenset({"HELP"})
 
-# Registered campaign templates (spintax sources in templates/sms_campaigns.json).
+# The seven canonical campaign templates seeded by migration 045 as global
+# rows in sms_templates (bodies from templates/sms_campaigns.json). This is the
+# pre-DB fallback registry the service still resolves against when the table is
+# empty/unavailable; admins can add further keys through /api/sms/templates.
 VALID_TEMPLATE_KEYS = frozenset({
     "agent_missed_call",
     "homeowner_offer",
@@ -58,6 +62,15 @@ VALID_TEMPLATE_KEYS = frozenset({
     "agent_initial_no_answer",
     "buyer_market_deal",
 })
+
+# Recipient kinds a template body is written for (mirrors VALID_ENTITY_KINDS;
+# the DB CHECK on sms_templates.audience enforces the same three). The pickers
+# filter templates to the thread/batch recipient kind.
+VALID_TEMPLATE_AUDIENCES = frozenset({"agent", "prospect", "buyer"})
+
+# Template keys are stable slugs stored on sms_messages / message_logs, so they
+# must stay URL/filename safe. Mirrors the seed ids; enforced on create.
+TEMPLATE_KEY_PATTERN = re.compile(r"^[a-z0-9_]{2,64}$")
 
 # Skip reasons for the batch result payload.
 VALID_SKIP_REASONS = frozenset({"no_phone", "dnc", "scope", "not_found"})
@@ -103,16 +116,14 @@ class SmsBatchRecipient(BaseModel):
 class SmsBatchRequest(BaseModel):
     """Batch text: one campaign template key XOR one literal body."""
 
-    template_key: Literal[
-        "agent_missed_call",
-        "homeowner_offer",
-        "buyer_deal",
-        "meta_lead_no_pickup",
-        "agent_missed_appointment",
-        "agent_initial_no_answer",
-        "buyer_market_deal",
-    ] | None = Field(
-        default=None, description="Registered campaign template key."
+    template_key: str | None = Field(
+        default=None, max_length=64,
+        description=(
+            "Registered campaign template key (sms_templates registry, managed "
+            "via /api/sms/templates). Validated against the live registry in "
+            "SmsService.send_batch — the set is no longer a static Literal so "
+            "admins can create custom templates."
+        ),
     )
     body: str | None = Field(
         default=None, max_length=SMS_BODY_MAX,
@@ -164,6 +175,18 @@ class SmsBatchRequest(BaseModel):
         body = v.strip()
         return body or None
 
+    @field_validator("template_key")
+    @classmethod
+    def _validate_template_key(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        key = v.strip()
+        if not key:
+            return None
+        if not TEMPLATE_KEY_PATTERN.match(key):
+            raise ValueError("template_key must be a lowercase slug (a-z, 0-9, _).")
+        return key
+
     @model_validator(mode="after")
     def _exactly_one_source(self) -> "SmsBatchRequest":
         """One and only one of template_key / body is required."""
@@ -185,7 +208,86 @@ class SmsBatchRequest(BaseModel):
         return out
 
 
+# ── Template CRUD models (sms_templates registry) ────────────────────────────
+
+class SmsTemplateCreateRequest(BaseModel):
+    """POST /api/sms/templates — create a new campaign template (ADMIN only)."""
+
+    template_key: str = Field(
+        ..., min_length=2, max_length=64,
+        description="Stable slug stored on message_logs; a-z, 0-9, underscore.",
+    )
+    label: str = Field(..., min_length=1, max_length=120, description="Display label.")
+    audience: Literal["agent", "prospect", "buyer"] = Field(
+        ..., description="Recipient kind this copy is written for."
+    )
+    body: str = Field(
+        ..., min_length=1, max_length=SMS_BODY_MAX,
+        description="Spintax body with {{ variable }} tokens.",
+    )
+
+    @field_validator("template_key")
+    @classmethod
+    def _slug(cls, v: str) -> str:
+        key = v.strip()
+        if not TEMPLATE_KEY_PATTERN.match(key):
+            raise ValueError("template_key must be a lowercase slug (a-z, 0-9, _).")
+        return key
+
+    @field_validator("label", "body")
+    @classmethod
+    def _strip_required(cls, v: str) -> str:
+        out = v.strip()
+        if not out:
+            raise ValueError("must not be blank")
+        return out
+
+
+class SmsTemplateUpdateRequest(BaseModel):
+    """PATCH /api/sms/templates/{template_key} — edit a template (ADMIN only).
+
+    Uses model_dump(exclude_unset=True) so an omitted field is left untouched
+    (clear-vs-ignore semantics); the key itself is immutable.
+    """
+
+    label: str | None = Field(default=None, min_length=1, max_length=120)
+    audience: Literal["agent", "prospect", "buyer"] | None = Field(default=None)
+    body: str | None = Field(default=None, min_length=1, max_length=SMS_BODY_MAX)
+    is_active: bool | None = Field(default=None)
+
+    @field_validator("label", "body")
+    @classmethod
+    def _strip_optional(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        out = v.strip()
+        if not out:
+            raise ValueError("must not be blank")
+        return out
+
+
 # ── Response models ──────────────────────────────────────────────────────────
+
+class SmsTemplateItem(BaseModel):
+    """One resolved campaign template (org override shadowing the global row)."""
+
+    id: str
+    organization_id: str | None = None
+    template_key: str
+    label: str
+    audience: Literal["agent", "prospect", "buyer"]
+    body: str
+    version: int
+    is_active: bool
+    created_at: str
+    updated_at: str
+
+
+class SmsTemplateListResponse(BaseModel):
+    """Bare list envelope for GET /api/sms/templates (todo: pagination later)."""
+
+    items: list[SmsTemplateItem]
+
 
 class SmsMessageItem(BaseModel):
     """One message row in a conversation thread."""

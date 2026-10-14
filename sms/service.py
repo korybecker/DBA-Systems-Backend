@@ -50,6 +50,7 @@ from sms.schemas import (
     OPT_IN_KEYWORDS,
     OPT_OUT_KEYWORDS,
     VALID_ENTITY_KINDS,
+    VALID_TEMPLATE_AUDIENCES,
     SmsBatchResponse,
 )
 from twilio_integration.service import TwilioService, get_twilio_service
@@ -175,12 +176,235 @@ class SmsBatchTooLarge(Exception):
     """Raised when a batch's total outbound sends would exceed BATCH_MAX_SENDS."""
 
 
+class SmsTemplateNotFound(Exception):
+    """Raised when a batch/send names a template_key absent from the registry."""
+
+
+class SmsTemplateDuplicate(Exception):
+    """Raised when creating a template whose key already exists."""
+
+
+class SmsTemplateInvalid(Exception):
+    """Raised when a template body/audience fails registry validation."""
+
+
 class SmsService:
     """All SMS business logic. `db` may be the app pool or a connection."""
 
     def __init__(self, db):
         self.db = db
         self.twilio: TwilioService = get_twilio_service()
+
+    # ══════════════════════════════════════════════════════════════════════
+    # TEMPLATE REGISTRY (sms_templates — CRUD owned by /api/sms/templates)
+    # ══════════════════════════════════════════════════════════════════════
+    #
+    # A global row (organization_id IS NULL) is seeded by migration 045 and an
+    # org row shadows it once an admin edits a template, so one tenant's copy
+    # never leaks into another's. template_key is immutable — it is stored on
+    # sms_messages / message_logs and referenced by historical sends, so an
+    # edit may change label/audience/body but never the key.
+
+    async def list_sms_templates(
+        self, organization_id: Optional[str] = None
+    ) -> list[dict]:
+        """
+        Active templates resolved for an org: org rows shadow global rows of
+        the same key. Ordered by key so the admin table and the pickers are
+        stable.
+        """
+        rows = await self.db.fetch(
+            """
+            SELECT * FROM sms_templates
+            WHERE deleted_at IS NULL AND is_active = 1
+              AND (organization_id IS NULL OR organization_id = $1)
+            ORDER BY template_key ASC, organization_id NULLS LAST, version DESC
+            """,
+            organization_id,
+        )
+        # Per-key dedup: with NULLS LAST the org row sorts first, so the first
+        # occurrence of a key is the effective (org-shadowed) template.
+        seen: dict[str, dict] = {}
+        for row in rows:
+            key = str(row["template_key"])
+            if key not in seen:
+                seen[key] = dict(row)
+        return list(seen.values())
+
+    async def resolve_sms_template(
+        self, template_key: str, organization_id: Optional[str] = None
+    ) -> Optional[dict]:
+        """One active template (org override shadowing the global row)."""
+        row = await self.db.fetchrow(
+            """
+            SELECT * FROM sms_templates
+            WHERE template_key = $1 AND deleted_at IS NULL AND is_active = 1
+              AND (organization_id IS NULL OR organization_id = $2)
+            ORDER BY organization_id NULLS LAST, version DESC
+            LIMIT 1
+            """,
+            template_key, organization_id,
+        )
+        return dict(row) if row else None
+
+    async def resolve_template_body(
+        self, template_key: str, organization_id: Optional[str] = None
+    ) -> Optional[str]:
+        """
+        The spintax source for `template_key`, or None when unknown.
+
+        Reads the DB registry first; falls back to the in-code seed constant
+        (SMS_CAMPAIGN_TEMPLATES) so tests and a pre-migration database still
+        resolve the seven canonical keys. Defensive: a query failure (e.g. the
+        table has not been created yet) degrades to the constant rather than
+        500ing a batch.
+        """
+        try:
+            row = await self.resolve_sms_template(template_key, organization_id)
+        except Exception:
+            logger.exception("sms_templates lookup failed — using fallback registry")
+            row = None
+        if row and row.get("body"):
+            return str(row["body"])
+        return SMS_CAMPAIGN_TEMPLATES.get(template_key)
+
+    async def create_sms_template(
+        self,
+        *,
+        template_key: str,
+        label: str,
+        audience: str,
+        body: str,
+        organization_id: Optional[str],
+        actor_id: Optional[str],
+    ) -> dict:
+        """
+        Create a new campaign template (ADMIN only). Rejects a key that already
+        resolves for this org (409) so a create can never silently shadow an
+        existing template.
+        """
+        if audience not in VALID_TEMPLATE_AUDIENCES:
+            raise SmsTemplateInvalid(f"Invalid audience '{audience}'.")
+        existing = await self.resolve_sms_template(template_key, organization_id)
+        if existing is not None:
+            raise SmsTemplateDuplicate(f"Template '{template_key}' already exists.")
+        new_id = str(uuid.uuid4())
+        now = _now()
+        row = await self.db.fetchrow(
+            """
+            INSERT INTO sms_templates (
+                id, organization_id, template_key, label, audience, body,
+                version, is_active, created_by, created_at, updated_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10)
+            RETURNING *
+            """,
+            new_id, organization_id, template_key, label, audience, body,
+            1, 1, actor_id, now,
+        )
+        return dict(row) if row else {
+            "id": new_id, "organization_id": organization_id,
+            "template_key": template_key, "label": label, "audience": audience,
+            "body": body, "version": 1, "is_active": 1,
+            "created_at": now, "updated_at": now,
+        }
+
+    async def update_sms_template(
+        self,
+        *,
+        template_key: str,
+        organization_id: Optional[str],
+        actor_id: Optional[str],
+        patch: dict,
+    ) -> Optional[dict]:
+        """
+        Patch a template's label/audience/body/is_active (ADMIN only).
+
+        When the resolved row is the global seed and an org context exists, an
+        org override is cloned first so the edit is tenant-scoped (mirrors
+        contract_templates). Version increments on every write. Returns None
+        when the key is unknown (router 404).
+        """
+        current = await self.resolve_sms_template(template_key, organization_id)
+        if current is None:
+            return None
+        if patch.get("audience") is not None and patch["audience"] not in VALID_TEMPLATE_AUDIENCES:
+            raise SmsTemplateInvalid(f"Invalid audience '{patch['audience']}'.")
+
+        # Clone a global seed into an org override before editing it, so a
+        # tenant's change never mutates the shared global row.
+        if organization_id and current.get("organization_id") is None:
+            current = await self._clone_template_for_org(
+                current, organization_id, actor_id
+            )
+
+        # Merge the patch onto the current row in Python, then write every
+        # mutable column — simpler and safer than a dynamic SET list.
+        label = patch["label"] if patch.get("label") is not None else current["label"]
+        audience = patch["audience"] if patch.get("audience") is not None else current["audience"]
+        body = patch["body"] if patch.get("body") is not None else current["body"]
+        is_active = 1 if current.get("is_active", 1) else 0
+        if patch.get("is_active") is not None:
+            is_active = 1 if patch["is_active"] else 0
+        row = await self.db.fetchrow(
+            """
+            UPDATE sms_templates
+            SET label = $1, audience = $2, body = $3, is_active = $4,
+                version = version + 1, updated_at = $5
+            WHERE id = $6
+            RETURNING *
+            """,
+            label, audience, body, is_active, _now(), current["id"],
+        )
+        return dict(row) if row else dict(current)
+
+    async def delete_sms_template(
+        self,
+        *,
+        template_key: str,
+        organization_id: Optional[str],
+    ) -> bool:
+        """
+        Soft-delete a template (ADMIN only). Returns False when the key is
+        unknown. Never hard-deletes: historical message_logs keep their key, so
+        the row must remain resolvable for audit. A global seed is soft-deleted
+        in place (single-tenant deployment); an org override is removed only
+        for that org.
+        """
+        current = await self.resolve_sms_template(template_key, organization_id)
+        if current is None:
+            return False
+        now = _now()
+        if organization_id and current.get("organization_id") is None:
+            # Revoke a shared global for this tenant only: clone then hide.
+            current = await self._clone_template_for_org(current, organization_id, None)
+        await self.db.execute(
+            "UPDATE sms_templates SET deleted_at = $1, updated_at = $1 WHERE id = $2",
+            now, current["id"],
+        )
+        return True
+
+    async def _clone_template_for_org(
+        self, source: dict, organization_id: str, actor_id: Optional[str]
+    ) -> dict:
+        """Copy a global template row into an org-scoped override."""
+        new_id = str(uuid.uuid4())
+        now = _now()
+        row = await self.db.fetchrow(
+            """
+            INSERT INTO sms_templates (
+                id, organization_id, template_key, label, audience, body,
+                version, is_active, created_by, created_at, updated_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10)
+            RETURNING *
+            """,
+            new_id, organization_id, source["template_key"], source["label"],
+            source["audience"], source["body"], int(source.get("version") or 1),
+            1 if source.get("is_active", 1) else 0, actor_id, now,
+        )
+        return dict(row) if row else {
+            **source, "id": new_id, "organization_id": organization_id,
+            "created_at": now, "updated_at": now,
+        }
 
     # ══════════════════════════════════════════════════════════════════════
     # CONTACT RESOLUTION (cross-domain via domain service classes)
@@ -698,8 +922,15 @@ class SmsService:
         *,
         template_key: str,
         user: dict,
+        kind: Optional[str] = None,
     ) -> dict[str, str]:
-        """Per-recipient template variables — substituted BEFORE spintax."""
+        """Per-recipient template variables — substituted BEFORE spintax.
+
+        Known system templates get a hand-tuned variable set. A custom template
+        (created through /api/sms/templates) gets the full documented superset
+        for its kind so an admin-authored {{ token }} never resolves to a
+        leftover brace the spintax pass would then mangle.
+        """
         row = contact["row"] or {}
         if template_key == "agent_missed_call":
             return {
@@ -730,7 +961,19 @@ class SmsService:
                 "baths": "—",
                 "price": "$—",
             }
-        return {}
+        # Custom/unknown template: expose every documented placeholder. Both
+        # name aliases are supplied so an author may write either token.
+        name = contact["name"] or "there"
+        return {
+            "agent_name": name,
+            "homeowner_name": name,
+            "operator_name": self._operator_display_name(user),
+            "property_address": row.get("address") or "your property",
+            "city_state": self._buyer_market_label(contact),
+            "beds": "—",
+            "baths": "—",
+            "price": "$—",
+        }
 
     @staticmethod
     def _operator_display_name(user: dict) -> str:
@@ -786,6 +1029,18 @@ class SmsService:
             raise SmsBatchTooLarge(
                 f"Batch text supports at most {BATCH_MAX_RECIPIENTS} recipients."
             )
+
+        # Resolve the template ONCE up front so an unknown/retired key fails
+        # fast (422) before any recipient is resolved, texted, or delisted.
+        source: Optional[str] = body
+        if source is None:
+            source = await self.resolve_template_body(
+                template_key or "", user.get("organization_id")
+            )
+            if not source:
+                raise SmsTemplateNotFound(
+                    f"Unknown campaign template '{template_key}'."
+                )
 
         queued: list[dict] = []
         skipped: list[dict] = []
@@ -848,7 +1103,8 @@ class SmsService:
                     "contact": per_contact,
                     "phone": entry["phone"],
                     "variables": await self._variables_for(
-                        per_contact, template_key=template_key or "", user=user
+                        per_contact, template_key=template_key or "", user=user,
+                        kind=kind,
                     ),
                 })
             # Every phone on this recipient is covered by the blast (queued or
@@ -873,7 +1129,7 @@ class SmsService:
                 self._run_batch_task,
                 queued=queued,
                 template_key=template_key,
-                body=body,
+                source=source,
                 operator_id=user.get("username"),
                 organization_id=user.get("organization_id"),
                 include_all_contacts=include_all_contacts,
@@ -956,7 +1212,7 @@ class SmsService:
         *,
         queued: list[dict],
         template_key: Optional[str],
-        body: Optional[str],
+        source: str,
         operator_id: str,
         organization_id: Optional[str],
         include_all_contacts: bool = False,
@@ -967,14 +1223,15 @@ class SmsService:
         substituted/spintaxed and sent; one failure never aborts the rest.
         Never asyncio.run(), never the sync send path.
 
-        Execution is bounded by an asyncio.Semaphore (BATCH_SEND_CONCURRENCY)
-        so the single-worker event loop never stalls on one slow Twilio POST
-        while staying under Twilio's messaging throughput. ONE httpx.AsyncClient
-        is reused for the whole run (no per-message connection-pool churn).
-        Sends to the same entity are serialized with a per-entity lock so two
-        phones on one lead can never race the sms_conversations unique index.
+        `source` is the already-resolved spintax template body (resolved once
+        in send_batch against the DB registry). Execution is bounded by an
+        asyncio.Semaphore (BATCH_SEND_CONCURRENCY) so the single-worker event
+        loop never stalls on one slow Twilio POST while staying under Twilio's
+        messaging throughput. ONE httpx.AsyncClient is reused for the whole run
+        (no per-message connection-pool churn). Sends to the same entity are
+        serialized with a per-entity lock so two phones on one lead can never
+        race the sms_conversations unique index.
         """
-        source = body or SMS_CAMPAIGN_TEMPLATES.get(template_key or "", "")
         semaphore = asyncio.Semaphore(BATCH_SEND_CONCURRENCY)
         locks: dict[tuple[str, str], asyncio.Lock] = {}
 
