@@ -3,8 +3,11 @@ backend/test_verbal_offers.py
 
 End-to-end tests for the verbal-offer tracking feature:
 
-  1. POST /api/leads/{id}/verbal-offer records the first verbal offer (200)
-     without touching the kanban stage — the pipeline is never moved.
+  1. POST /api/leads/{id}/verbal-offer records the first verbal offer (200).
+     An 'Ingested' lead graduates to 'Verbal Offer Submitted' (migration 044)
+     so the Ingested column holds only fresh leads; a lead in any other stage
+     keeps its stage (forward-only — a verbal offer never regresses the
+     pipeline).
   2. A second POST on the same lead (the lead-details button AND the power
      dialer button both firing) is idempotent: 200 with the ORIGINAL
      timestamp, never a second record.
@@ -194,8 +197,15 @@ class MockDB:
                 return "UPDATE 0"
             lead["verbal_offer_given_at"] = params[0]
             lead["verbal_offer_given_by"] = params[1]
+            # migration 044: recording the offer graduates an Ingested lead.
+            if lead.get("kanban_stage") == "Ingested":
+                lead["kanban_stage"] = "Verbal Offer Submitted"
             lead["updated_at"] = params[2]
             return "UPDATE 1"
+        # migration 044: funnel-audit row for the Ingested -> Verbal Offer
+        # Submitted transition.
+        if q.startswith("INSERT INTO lead_stage_history"):
+            return "INSERT 0 1"
         raise AssertionError(f"Unexpected execute: {q}")
 
 
@@ -234,7 +244,7 @@ def _record_and_idempotency_scenario():
     first_ts = body["verbal_offer_given_at"]
     assert first_ts is not None
     assert body["verbal_offer_given_by"] == "alice"
-    # Pipeline untouched: the stage is exactly what it was before.
+    # Not an 'Ingested' lead: the prospect pipeline is never reclassified here.
     assert body["kanban_stage"] == "Prospect"
 
     # Second press (power dialer button) — idempotent: same timestamp, no
@@ -254,6 +264,36 @@ def _record_and_idempotency_scenario():
 
 def test_verbal_offer_recording_is_idempotent():
     _record_and_idempotency_scenario()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage graduation: Ingested -> Verbal Offer Submitted (migration 044)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _ingested_graduates_scenario():
+    reset_rate_limits()
+    db = MockDB()
+    client = make_client(db)
+    db.add_org("org-1", "Org One", approved=1)
+    db.add_operator("adm-1", "alice", role="admin")
+    db.add_lead("lead-ingested", kanban_stage="Ingested")
+    db.add_lead("lead-offer", kanban_stage="Offer Submitted")
+    headers = _login_headers(client, "alice")
+
+    # An 'Ingested' lead graduates to the new stage.
+    r = client.post("/api/leads/lead-ingested/verbal-offer", headers=headers)
+    assert r.status_code == 200, r.text
+    assert r.json()["kanban_stage"] == "Verbal Offer Submitted"
+
+    # A lead already further along the pipeline keeps its stage (no regression).
+    r = client.post("/api/leads/lead-offer/verbal-offer", headers=headers)
+    assert r.status_code == 200, r.text
+    assert r.json()["kanban_stage"] == "Offer Submitted"
+    return True
+
+
+def test_verbal_offer_graduates_ingested_lead():
+    _ingested_graduates_scenario()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -355,6 +395,7 @@ def test_verbal_offers_counted_in_analytics():
 
 if __name__ == "__main__":
     _record_and_idempotency_scenario()
+    _ingested_graduates_scenario()
     _missing_and_cross_org_scenario()
     _auth_gates_scenario()
     _analytics_scenario()

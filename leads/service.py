@@ -36,11 +36,14 @@ logger = logging.getLogger(__name__)
 # when sent; see migration 010. 'Dead' was removed — trash (soft delete)
 # replaces it; see migration 018. 'Sent to Buyers' was added — the buyer-
 # blaster automation advances a lead here after its Under Contract deal is
-# emailed to the buyers in the lead's market; see migration 019.)
+# emailed to the buyers in the lead's market; see migration 019.
+# 'Verbal Offer Submitted' was added — recording a verbal offer advances an
+# 'Ingested' lead here, keeping Ingested for fresh leads only; see migration 044.)
 STAGE_ORDER = [
     "Prospect",
     "Agent Listing",
     "Ingested",
+    "Verbal Offer Submitted",
     "Offer Submitted",
     "Under Contract",
     "Sent to Buyers",
@@ -1206,9 +1209,11 @@ class LeadService:
         """
         Record the first verbal offer for a lead, returning the updated lead.
 
-        A verbal offer captures seller intent during a call WITHOUT moving the
-        pipeline: no kanban stage change, no lead_stage_history entry, no
-        buyer-blast trigger — only the verbal_offer_given_at/by columns.
+        A verbal offer captures seller intent during a call. An 'Ingested' lead
+        graduates to 'Verbal Offer Submitted' (migration 044) so the Ingested
+        column holds only fresh, unworked leads; a lead already further along
+        the pipeline keeps its stage (forward-only — recording a verbal offer
+        never regresses a lead). No buyer blast is triggered.
 
         Idempotent by construction: the conditional UPDATE only fires while
         verbal_offer_given_at is still NULL, so concurrent presses (lead
@@ -1217,18 +1222,37 @@ class LeadService:
         and the router returns the lead as-is (200, not an error).
         """
         now = datetime.now(timezone.utc).isoformat()
+
+        # Read the prior stage before the write: only an 'Ingested' lead
+        # graduates, and the funnel-audit row below needs the from_stage. A
+        # missing or out-of-scope lead returns None -> the router raises 404.
+        current = await self.get_lead_by_id(lead_id, organization_id=organization_id)
+        if current is None:
+            return None
+
         org_clause = " AND organization_id = $5" if organization_id else ""
         params = [now, operator_id, now, lead_id, organization_id] if organization_id else [now, operator_id, now, lead_id]
         status = await self.db.execute(f"""
             UPDATE leads
             SET verbal_offer_given_at = $1,
                 verbal_offer_given_by = $2,
+                kanban_stage = CASE
+                    WHEN kanban_stage = 'Ingested' THEN 'Verbal Offer Submitted'
+                    ELSE kanban_stage
+                END,
                 updated_at = $3
             WHERE id = $4 AND deleted_at IS NULL
               AND verbal_offer_given_at IS NULL{org_clause}
         """, *params)
 
-        # 0 rows updated: either the offer was already recorded (idempotent
-        # success — return the current lead) or the lead is missing/out of
-        # scope (get_lead_by_id returns None -> router 404).
+        # Only the winning first press records the transition, and only when
+        # the lead was actually in 'Ingested' (the CASE is a no-op otherwise).
+        if int(status.split()[-1]) > 0 and current["kanban_stage"] == "Ingested":
+            await self.db.execute("""
+                INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                VALUES ($1, $2, $3, $4, $5, $6)
+            """, str(uuid.uuid4()), lead_id, "Ingested", "Verbal Offer Submitted", operator_id, now)
+
+        # 0 rows updated means the offer was already recorded (idempotent
+        # success — return the current lead).
         return await self.get_lead_by_id(lead_id, organization_id=organization_id)
