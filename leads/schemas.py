@@ -24,11 +24,13 @@ from facebook_leads.ad_creatives import resolve_ad_creative
 # being submitted, so leads move straight to 'Offer Submitted'. 'Dead' was
 # removed — trash (soft delete) replaces it. 'Sent to Buyers' was added
 # (migration 019): the buyer-blaster automation advances a lead here after
-# its Under Contract deal is emailed to the buyers in the lead's market.)
+# its Under Contract deal is emailed to the buyers in the lead's market.
+# 'Verbal Offer Submitted' was added (migration 044): recording a verbal offer
+# advances an 'Ingested' lead here so Ingested holds only fresh leads.)
 VALID_KANBAN_STAGES = frozenset([
     "Prospect", "Agent Listing", "Ingested",
-    "Offer Submitted", "Drip Follow-up", "Under Contract",
-    "Sent to Buyers"
+    "Verbal Offer Submitted", "Offer Submitted", "Drip Follow-up",
+    "Under Contract", "Sent to Buyers"
 ])
 
 
