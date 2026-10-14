@@ -216,6 +216,7 @@ class MarketingSendLogItem(BaseModel):
     recipient_name: Optional[str] = None
     status: str
     error: Optional[str] = None
+    is_test: bool = False
     created_at: str
     sent_at: Optional[str] = None
 
@@ -226,6 +227,32 @@ class MarketingSendLogResponse(BaseModel):
     page: int
     per_page: int
     pages: int
+
+
+class MarketingTestSendRequest(BaseModel):
+    """
+    Body for POST /api/marketing/entries/{id}/send-test. When omitted, the
+    recipient defaults to the entry's agent (offers) or the configured test
+    buyer email (broadcasts).
+    """
+
+    recipient_email: Optional[str] = Field(None, max_length=320, description="The single test address; defaults per entry kind.")
+
+    @field_validator("recipient_email", mode="before")
+    @classmethod
+    def _blank_to_none(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        token = str(value).strip()
+        return token or None
+
+
+class MarketingSettingsResponse(BaseModel):
+    """Test-safety configuration surfaced to the admin Marketing page."""
+
+    test_mode: bool = False
+    test_buyer_email: Optional[str] = None
+    test_agent_email: Optional[str] = None
 
 
 class SubscriptionMarket(BaseModel):

@@ -46,6 +46,8 @@ from marketing.schemas import (
     MarketingSendLogResponse,
     MarketingSendRequest,
     MarketingSendResult,
+    MarketingSettingsResponse,
+    MarketingTestSendRequest,
     MarketsToSourceResponse,
     MarketingRecipient,
     SubscriptionStatusResponse,
@@ -55,6 +57,7 @@ from marketing.service import (
     MarketingService,
     MarketingValidationError,
     build_unsubscribe_page_url,
+    marketing_test_settings,
     verify_unsubscribe_token,
 )
 
@@ -186,6 +189,21 @@ async def markets_to_source(
         organization_id=current_user.get("organization_id")
     )
     return MarketsToSourceResponse(items=[MarketToSourceItem(**item) for item in items])
+
+
+@router.get(
+    "/settings",
+    response_model=MarketingSettingsResponse,
+    summary="Marketing test-safety settings",
+)
+async def get_settings(current_user: dict = Depends(require_admin)):
+    """
+    GET /api/marketing/settings — admin-only.
+
+    Exposes the test-safety config: whether real sends are blocked
+    (`test_mode`) and the default test recipients the Send test action uses.
+    """
+    return MarketingSettingsResponse(**marketing_test_settings())
 
 
 @router.get(
@@ -434,6 +452,46 @@ async def send_entry(
         )
     except MarketingValidationError as exc:
         raise _validation_error(str(exc), f"/api/marketing/entries/{entry_id}/send")
+    return MarketingSendResult(**result)
+
+
+@router.post(
+    "/entries/{entry_id}/send-test",
+    response_model=MarketingSendResult,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(rate_limit("marketing-send-test", 20, 60))],
+    summary="Send a single test email (never reaches real recipients)",
+)
+async def send_test(
+    request: Request,
+    entry_id: str,
+    payload: MarketingTestSendRequest,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    POST /api/marketing/entries/{id}/send-test — 202 Accepted.
+
+    Emails the entry's flier/offer to exactly ONE address (the body's
+    `recipient_email`, else the entry's agent for offers or the configured test
+    buyer email). This is the safe way to exercise the email pipeline; it never
+    touches the market-matched recipients.
+    """
+    service = MarketingService(get_db(request), background_tasks=background_tasks)
+    try:
+        result = await service.queue_test_send(
+            entry_id,
+            recipient_email=payload.recipient_email,
+            organization_id=current_user.get("organization_id"),
+            background_tasks=background_tasks,
+        )
+    except MarketingNotFoundError:
+        raise not_found(
+            detail=f"Marketing entry '{entry_id}' does not exist.",
+            instance=f"/api/marketing/entries/{entry_id}/send-test",
+        )
+    except MarketingValidationError as exc:
+        raise _validation_error(str(exc), f"/api/marketing/entries/{entry_id}/send-test")
     return MarketingSendResult(**result)
 
 

@@ -64,6 +64,7 @@ from marketing.schemas import (
     MarketingEntryCreateRequest,
     MarketingEntryUpdateRequest,
     MarketingSendRequest,
+    MarketingTestSendRequest,
 )
 from marketing.service import (
     MarketingNotFoundError,
@@ -77,6 +78,7 @@ from marketing.router import (
     delete_entry as router_delete_entry,
     download_document as router_download_document,
     get_entry as router_get_entry,
+    get_settings as router_get_settings,
     get_subscription as router_get_subscription,
     list_entries as router_list_entries,
     list_recipients as router_list_recipients,
@@ -84,6 +86,7 @@ from marketing.router import (
     markets_to_source as router_markets_to_source,
     resubscribe_post as router_resubscribe_post,
     send_entry as router_send_entry,
+    send_test as router_send_test,
     unsubscribe_get,
     unsubscribe_post,
     update_entry as router_update_entry,
@@ -188,6 +191,18 @@ class FakeDB:
                         "full_name": b["full_name"],
                         "email_subscribed": b.get("email_subscribed", 1),
                     }
+            return None
+        if "SELECT full_name FROM buyers WHERE LOWER(email)" in q:
+            target = (params[0] or "").lower()
+            for b in self.buyers.values():
+                if (b.get("email") or "").lower() == target and b.get("deleted_at") is None:
+                    return {"full_name": b["full_name"]}
+            return None
+        if "SELECT full_name FROM agents WHERE LOWER(email)" in q:
+            target = (params[0] or "").lower()
+            for a in self.agents.values():
+                if (a.get("email") or "").lower() == target and a.get("deleted_at") is None:
+                    return {"full_name": a["full_name"]}
             return None
         if "SELECT e.*, l.address AS lead_address" in q and "WHERE e.id = $1" in q:
             row = self.entries.get(params[0])
@@ -384,6 +399,7 @@ class FakeDB:
                 "recipient_email": params[6], "recipient_name": params[7],
                 "unsubscribe_token": params[8], "created_at": params[9],
                 "status": "queued", "error": None, "sent_at": None,
+                "is_test": 1 if "is_test" in q else 0,
             }
             return "INSERT 0 1"
         if q.startswith("UPDATE marketing_sends SET status = 'sent'"):
@@ -896,3 +912,84 @@ def test_router_subscription_status_and_resubscribe():
     with pytest.raises(HTTPException) as exc2:
         _run(router_resubscribe_post(req, "b1@x.com", "bad"))
     assert exc2.value.status_code == 400
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 18. Test-safety mode + single-recipient Send test
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_queue_send_blocked_in_test_mode(monkeypatch):
+    db = FakeDB()
+    db.add_buyer("b1", email="b1@x.com", markets=[{"city": "Dallas", "state": "TX"}])
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1",
+                                  market_city="Dallas", market_state="TX"))
+    _run(svc.store_document(entry["id"], "f.pdf", "application/pdf", b"%PDF x", "org-1"))
+
+    monkeypatch.setenv("MARKETING_TEST_MODE", "1")
+    with pytest.raises(MarketingValidationError):
+        _run(svc.queue_send(entry["id"], "buyer", organization_id="org-1"))
+    assert db.sends == {}  # nothing queued for real recipients
+
+
+def test_queue_test_send_single_recipient(monkeypatch):
+    db = FakeDB()
+    db.add_buyer("b1", full_name="Bob Buyer", email="testbuyer@example.com",
+                 markets=[{"city": "Dallas", "state": "TX"}])
+    db.add_agent("a1", full_name="Agent Ann", email="testagent@example.com")
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1",
+                                  market_city="Dallas", market_state="TX"))
+    _run(svc.store_document(entry["id"], "f.pdf", "application/pdf", b"%PDF x", "org-1"))
+    monkeypatch.setenv("MARKETING_TEST_MODE", "1")
+
+    result = _run(svc.queue_test_send(entry["id"], recipient_email="testbuyer@example.com",
+                                      organization_id="org-1"))
+    assert result["queued_count"] == 1 and result["audience"] == "buyer"
+    row = next(iter(db.sends.values()))
+    assert row["is_test"] == 1
+    assert row["recipient_email"] == "testbuyer@example.com"
+    assert row["recipient_name"] == "Bob Buyer"  # resolved from the buyer record
+
+    # An agent offer defaults its test recipient to the entry's agent.
+    offer = _run(svc.create_entry("agent_offer", organization_id="org-1", agent_id="a1"))
+    _run(svc.store_document(offer["id"], "o.pdf", "application/pdf", b"%PDF y", "org-1"))
+    res2 = _run(svc.queue_test_send(offer["id"], organization_id="org-1"))
+    assert res2["audience"] == "agent"
+    assert db.sends[[k for k, v in db.sends.items() if v["entry_id"] == offer["id"]][0]]["recipient_email"] == "testagent@example.com"
+
+
+def test_queue_test_send_rejects_bad_recipient(monkeypatch):
+    db = FakeDB()
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1", title="A"))
+    _run(svc.store_document(entry["id"], "f.pdf", "application/pdf", b"%PDF x", "org-1"))
+    monkeypatch.setenv("MARKETING_TEST_MODE", "1")
+    monkeypatch.delenv("MARKETING_TEST_BUYER_EMAIL", raising=False)
+    with pytest.raises(MarketingValidationError):
+        _run(svc.queue_test_send(entry["id"], recipient_email="not-an-email", organization_id="org-1"))
+
+
+def test_router_settings_and_send_test(monkeypatch):
+    db = FakeDB()
+    req = _request(db)
+    entry = _run(MarketingService(db).create_entry("buyer_broadcast", organization_id="org-1", title="A"))
+    _run(MarketingService(db).store_document(entry["id"], "f.pdf", "application/pdf", b"%PDF x", "org-1"))
+
+    monkeypatch.setenv("MARKETING_TEST_MODE", "1")
+    monkeypatch.setenv("MARKETING_TEST_BUYER_EMAIL", "my-test@example.com")
+
+    settings = _run(router_get_settings(ADMIN))
+    assert settings.test_mode is True
+    assert settings.test_buyer_email == "my-test@example.com"
+
+    bg = BackgroundTasks()
+    result = _run(router_send_test(req, entry["id"], MarketingTestSendRequest(), bg, ADMIN))
+    assert result.queued_count == 1
+    row = next(iter(db.sends.values()))
+    assert row["recipient_email"] == "my-test@example.com" and row["is_test"] == 1
+
+    # The real send path is refused while test mode is on.
+    with pytest.raises(HTTPException) as exc:
+        _run(router_send_entry(req, entry["id"], MarketingSendRequest(audience="buyer"), bg, ADMIN))
+    assert exc.value.status_code == 422
