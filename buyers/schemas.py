@@ -23,6 +23,29 @@ VALID_STATE_PATTERN = r"^[A-Z]{2}$"
 # BUYER_TYPES constant — change all copies together.
 VALID_BUYER_TYPES = ("buyer", "developer")
 
+# Buyer sources (migration 046 widened the CHECK): 'manual' (admin add),
+# 'public_form' (website signup), 'dialer' (qualified from a prospect), and
+# 'facebook' (admin add carrying a Facebook profile URL). Mirrors the
+# buyers_source_check DB CHECK and the frontend BUYER_SOURCES constant —
+# change all copies together.
+VALID_BUYER_SOURCES = ("manual", "public_form", "dialer", "facebook")
+
+
+def normalize_facebook_url(value: Optional[str]) -> Optional[str]:
+    """Trim a Facebook profile URL; blank collapses to None.
+
+    A bare value without a scheme (e.g. 'facebook.com/jane') gets an https://
+    prefix so the stored URL is always a safe, clickable link. Non-Facebook
+    domains are left untouched — the field is a free-form profile link."""
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    if not cleaned.lower().startswith(("http://", "https://")):
+        cleaned = f"https://{cleaned}"
+    return cleaned
+
 
 class BuyerMarketInput(BaseModel):
     """One market entry for a buyer. `city` omitted/None = entire state."""
@@ -101,7 +124,20 @@ class BuyerSignupRequest(BaseModel):
 
 
 class BuyerCreateRequest(BuyerSignupRequest):
-    """Admin manual-add payload — same fields as signup, source='manual'."""
+    """Admin manual-add payload — signup fields plus an optional Facebook URL.
+
+    When `facebook_url` is set the buyer is stored with source='facebook'
+    (a manual buyer distinguishable by their social profile).
+    """
+
+    facebook_url: Optional[str] = Field(
+        None, max_length=500, description="Facebook profile URL (source='facebook')"
+    )
+
+    @field_validator("facebook_url", mode="before")
+    @classmethod
+    def normalize_facebook(cls, v: Optional[str]) -> Optional[str]:
+        return normalize_facebook_url(v)
 
 
 class BuyerMarketResponse(BaseModel):
@@ -123,6 +159,7 @@ class BuyerResponse(BaseModel):
     source: str
     buyer_type: str = "buyer"
     is_nationwide: bool = False
+    facebook_url: Optional[str] = None
     markets: list[BuyerMarketResponse] = Field(default_factory=list)
     created_at: str
     updated_at: str
@@ -152,9 +189,17 @@ class BuyerUpdateRequest(BaseModel):
     email: Optional[str] = Field(None, max_length=254)
     buyer_type: Optional[str] = Field(None, description="'buyer' or 'developer'")
     is_nationwide: Optional[bool] = None
+    facebook_url: Optional[str] = Field(
+        None, max_length=500, description="Facebook profile URL ('' clears it)"
+    )
     markets: Optional[list[BuyerMarketInput]] = Field(
         None, description="Replace markets; empty clears them (nationwide buyers)"
     )
+
+    @field_validator("facebook_url", mode="before")
+    @classmethod
+    def normalize_facebook(cls, v: Optional[str]) -> Optional[str]:
+        return normalize_facebook_url(v)
 
     @field_validator("email", mode="before")
     @classmethod

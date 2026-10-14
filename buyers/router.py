@@ -21,6 +21,7 @@ Endpoints:
 from __future__ import annotations
 
 import math
+from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from fastapi.responses import Response
@@ -106,18 +107,28 @@ async def list_buyers(
     request: Request,
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=100),
+    search: Optional[str] = None,
+    buyer_type: Optional[str] = None,
+    source: Optional[str] = None,
+    market: Optional[str] = None,
     current_user: dict = Depends(require_admin),
 ):
     """
     GET /api/buyers
 
     Admin-only paginated list of active buyers, each with their markets.
+    Optional filters: `search` (name/phone/email substring), `buyer_type`,
+    `source`, and `market` ('City, STATE').
     """
     service = BuyerService(get_db(request))
     buyers, total = await service.list_buyers(
         page=page,
         per_page=per_page,
         organization_id=current_user.get("organization_id"),
+        search=search,
+        buyer_type=buyer_type,
+        source=source,
+        market=market,
     )
     pages = math.ceil(total / per_page) if total > 0 else 0
     return BuyerListResponse(
@@ -143,7 +154,8 @@ async def create_buyer(
     """
     POST /api/buyers
 
-    Admin-only manual buyer creation (source='manual').
+    Admin-only manual buyer creation (source='manual', promoted to
+    'facebook' when a Facebook profile URL is supplied).
     """
     service = BuyerService(get_db(request))
     try:
@@ -156,6 +168,7 @@ async def create_buyer(
             buyer_type=data.buyer_type,
             is_nationwide=data.is_nationwide,
             organization_id=current_user.get("organization_id"),
+            facebook_url=data.facebook_url,
         )
     except BuyerEmailTakenError:
         raise HTTPException(

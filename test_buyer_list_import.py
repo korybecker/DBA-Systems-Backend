@@ -159,6 +159,7 @@ class FakeDB:
                 "source": params[5], "buyer_type": params[6],
                 "is_nationwide": params[7],
                 "created_at": params[8], "updated_at": params[8],
+                "facebook_url": params[9] if len(params) > 9 else None,
                 "deleted_at": None,
             }
             return "INSERT 0 1"

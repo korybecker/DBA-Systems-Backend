@@ -90,6 +90,7 @@ class BuyerService:
         buyer_type: str = "buyer",
         is_nationwide: bool = False,
         organization_id: Optional[str] = None,
+        facebook_url: Optional[str] = None,
     ) -> Optional[dict]:
         """
         Insert a buyer plus their markets in one transaction.
@@ -105,13 +106,19 @@ class BuyerService:
 
         `buyer_type` is 'buyer' or 'developer'; `is_nationwide` flags a buyer
         who receives every blast regardless of market (markets are typically
-        empty in that case).
+        empty in that case). A manual add carrying a `facebook_url` is stored
+        with source='facebook' so the Buyers page can render the profile link.
 
         Returns the created buyer (with markets) or None on unexpected failure.
         """
         now = datetime.now(timezone.utc).isoformat()
         email = (email or "").strip() or None
+        facebook_url = (facebook_url or "").strip() or None
         nationwide_flag = 1 if is_nationwide else 0
+        # A manual buyer with a Facebook profile is a distinct 'facebook'
+        # source; every other source (signup/dialer) is left untouched.
+        if source == "manual" and facebook_url:
+            source = "facebook"
 
         existing = None
         if email:
@@ -131,10 +138,11 @@ class BuyerService:
                 UPDATE buyers
                 SET full_name = $1, phone = $2, email = $3,
                     source = $4, buyer_type = $5, is_nationwide = $6,
-                    updated_at = $7, deleted_at = NULL
-                WHERE id = $8
+                    updated_at = $7, facebook_url = $8, deleted_at = NULL
+                WHERE id = $9
                 """,
-                full_name, phone, email, source, buyer_type, nationwide_flag, now, buyer_id,
+                full_name, phone, email, source, buyer_type, nationwide_flag,
+                now, facebook_url, buyer_id,
             )
             await self.db.execute(
                 "DELETE FROM buyer_markets WHERE buyer_id = $1", buyer_id
@@ -156,11 +164,12 @@ class BuyerService:
                         """
                         INSERT INTO buyers (
                             id, organization_id, full_name, phone, email,
-                            source, buyer_type, is_nationwide, created_at, updated_at
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
+                            source, buyer_type, is_nationwide,
+                            created_at, updated_at, facebook_url
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10)
                         """,
                         buyer_id, organization_id, full_name, phone, email,
-                        source, buyer_type, nationwide_flag, now,
+                        source, buyer_type, nationwide_flag, now, facebook_url,
                     )
                     for market in markets:
                         await conn.execute(
@@ -326,8 +335,20 @@ class BuyerService:
         page: int = 1,
         per_page: int = 50,
         organization_id: Optional[str] = None,
+        search: Optional[str] = None,
+        buyer_type: Optional[str] = None,
+        source: Optional[str] = None,
+        market: Optional[str] = None,
     ) -> tuple[list[dict], int]:
-        """Paginated active buyers, each with their markets."""
+        """Paginated active buyers, each with their markets.
+
+        Optional filters (all ANDed):
+        - `search`: case-insensitive substring over name/phone/email
+        - `buyer_type` / `source`: exact match
+        - `market` ('City, STATE'): buyers whose markets contain that market.
+          Whole-state markets (city NULL) match every city in the state, and
+          nationwide buyers always match.
+        """
         per_page = min(max(1, per_page), 100)
         offset = (page - 1) * per_page
 
@@ -338,6 +359,48 @@ class BuyerService:
             where_clauses.append(f"(${param_idx}::TEXT IS NULL OR organization_id IS NULL OR organization_id = ${param_idx})")
             params.append(organization_id)
             param_idx += 1
+
+        if search:
+            where_clauses.append(
+                f"(full_name ILIKE ${param_idx} OR phone ILIKE ${param_idx} "
+                f"OR email ILIKE ${param_idx})"
+            )
+            params.append(f"%{search}%")
+            param_idx += 1
+
+        if buyer_type:
+            where_clauses.append(f"buyer_type = ${param_idx}")
+            params.append(buyer_type)
+            param_idx += 1
+
+        if source:
+            where_clauses.append(f"source = ${param_idx}")
+            params.append(source)
+            param_idx += 1
+
+        if market:
+            # Market filter mirrors the agents page: "City, STATE" matched
+            # against the buyer's markets. A malformed value matches nothing
+            # rather than silently returning every row.
+            city, sep, state = market.rpartition(",")
+            city = city.strip()
+            state = state.strip().upper()
+            if not sep or not city or len(state) != 2 or not state.isalpha():
+                where_clauses.append("1 = 0")
+            else:
+                where_clauses.append(
+                    f"""(
+                        is_nationwide = 1 OR EXISTS (
+                            SELECT 1 FROM buyer_markets bm
+                            WHERE bm.buyer_id = buyers.id
+                              AND bm.state = ${param_idx + 1}
+                              AND (bm.city IS NULL OR LOWER(bm.city) = LOWER(${param_idx}))
+                        )
+                    )"""
+                )
+                params.append(city)
+                params.append(state)
+                param_idx += 2
 
         where_sql = " AND ".join(where_clauses)
         total = await self.db.fetchval(f"SELECT COUNT(*) FROM buyers WHERE {where_sql}", *params)
@@ -374,7 +437,7 @@ class BuyerService:
         params: list = []
         param_idx = 1
 
-        for key in ("full_name", "phone", "email", "buyer_type", "is_nationwide"):
+        for key in ("full_name", "phone", "email", "buyer_type", "is_nationwide", "facebook_url"):
             if key in fields:
                 value = fields[key]
                 # is_nationwide is INTEGER 0/1 in the DB; asyncpg binds Python
@@ -383,6 +446,18 @@ class BuyerService:
                     value = 1 if value else 0
                 set_clauses.append(f"{key} = ${param_idx}")
                 params.append(value)
+                param_idx += 1
+
+        # Keep the source in sync for manual/facebook buyers: adding a Facebook
+        # URL promotes 'manual' -> 'facebook', clearing it demotes back.
+        # Sources set elsewhere (public_form/dialer) are never rewritten.
+        current_source = buyer.get("source")
+        if current_source in ("manual", "facebook"):
+            effective_url = fields.get("facebook_url", buyer.get("facebook_url"))
+            desired_source = "facebook" if effective_url else "manual"
+            if desired_source != current_source:
+                set_clauses.append(f"source = ${param_idx}")
+                params.append(desired_source)
                 param_idx += 1
 
         set_clauses.append(f"updated_at = ${param_idx}")
