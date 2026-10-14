@@ -1,0 +1,898 @@
+"""
+backend/test_marketing.py
+
+Tests for the Marketing module (migration 047 + marketing slice):
+
+  Service (marketing/service.py):
+  1. unsubscribe tokens: build/verify (tamper -> False)
+  2. create_entry derives a title from the lead/agent; agent_offer requires agent
+  3. get_entry joins lead address + agent name/email
+  4. list_entries filters (kind/status/search) + per-market buyer coverage
+  5. update_entry partial fields; soft_delete_entry
+  6. store_document rejects non-PDF / empty; round-trips through the R2 mock
+  7. match_buyers_for_market: city exact, whole-state, nationwide, no-email,
+     do_not_contact and unsubscribed are excluded
+  8. markets_to_source aggregates active broadcast markets + coverage
+  9. list_recipients annotates last_sent_at
+  10. queue_send: buyer bulk, explicit selection (+skips), agent, requires a PDF,
+      wrong-kind validation errors
+  11. process_entry_sends marks rows sent (mock Resend) and records the PDF
+  12. record_unsubscribe is idempotent
+
+  Schemas (marketing/schemas.py):
+  13. state normalization, blank->None, params size cap
+
+  Router (marketing/router.py):
+  14. create 201; invalid agent_offer -> 422 RFC 7807
+  15. get 404 RFC 7807; delete 204; send 202 result; send missing -> 404
+  16. unsubscribe: GET invalid 400 HTML, POST invalid 400 RFC 7807, valid records
+
+Sync wrappers over asyncio.run so the suite runs under plain pytest.
+
+Run: pytest backend/test_marketing.py
+"""
+import asyncio
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+os.environ.setdefault("SECRET_KEY", "test-secret-key-please-change-0123456789")
+os.environ.setdefault("ALGORITHM", "HS256")
+os.environ.setdefault("DATABASE_URL", "postgres://unused")
+# Blank (not pop) paid keys so a developer's plain .env — which db.connection
+# loads with override=False — cannot re-enable the real Resend/R2 clients.
+# This mirrors the documented CI-like test run.
+for _paid in (
+    "RESEND_API_KEY",
+    "NEXT_PRIVATE_RESEND_API_KEY",
+    "R2_ACCESS_KEY_ID",
+    "R2_SECRET_ACCESS_KEY",
+    "R2_BUCKET",
+):
+    os.environ[_paid] = ""
+
+import json
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+from pydantic import ValidationError
+from fastapi import BackgroundTasks, HTTPException
+
+from marketing.schemas import (
+    MarketingEntryCreateRequest,
+    MarketingEntryUpdateRequest,
+    MarketingSendRequest,
+)
+from marketing.service import (
+    MarketingNotFoundError,
+    MarketingService,
+    MarketingValidationError,
+    build_unsubscribe_token,
+    verify_unsubscribe_token,
+)
+from marketing.router import (
+    create_entry as router_create_entry,
+    delete_entry as router_delete_entry,
+    download_document as router_download_document,
+    get_entry as router_get_entry,
+    get_subscription as router_get_subscription,
+    list_entries as router_list_entries,
+    list_recipients as router_list_recipients,
+    list_sends as router_list_sends,
+    markets_to_source as router_markets_to_source,
+    resubscribe_post as router_resubscribe_post,
+    send_entry as router_send_entry,
+    unsubscribe_get,
+    unsubscribe_post,
+    update_entry as router_update_entry,
+    upload_document as router_upload_document,
+)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# In-memory asyncpg stand-in
+# ─────────────────────────────────────────────────────────────────────────────
+
+class FakeDB:
+    def __init__(self):
+        self.entries: dict[str, dict] = {}
+        self.sends: dict[str, dict] = {}
+        self.unsubscribes: dict[str, dict] = {}
+        self.leads: dict[str, dict] = {}
+        self.agents: dict[str, dict] = {}
+        self.buyers: dict[str, dict] = {}
+
+    # ── fixtures ────────────────────────────────────────────────────────────
+    def add_lead(self, lead_id, *, address="123 Main St, Nashville, TN 37201", org="org-1"):
+        self.leads[lead_id] = {"id": lead_id, "address": address, "organization_id": org, "deleted_at": None}
+
+    def add_agent(self, agent_id, *, full_name="Agent Ann", email="ann@example.com",
+                  do_not_contact=0, org="org-1", deleted_at=None):
+        self.agents[agent_id] = {
+            "id": agent_id, "full_name": full_name, "email": email,
+            "do_not_contact": do_not_contact, "organization_id": org, "deleted_at": deleted_at,
+        }
+
+    def add_buyer(self, buyer_id, *, full_name="Buyer Bob", email="bob@example.com",
+                  markets=None, is_nationwide=0, do_not_contact=0, buyer_type="buyer",
+                  email_subscribed=1, org="org-1", deleted_at=None):
+        self.buyers[buyer_id] = {
+            "id": buyer_id, "full_name": full_name, "email": email,
+            "markets": markets or [], "is_nationwide": is_nationwide,
+            "do_not_contact": do_not_contact, "buyer_type": buyer_type,
+            "email_subscribed": email_subscribed,
+            "organization_id": org, "deleted_at": deleted_at,
+        }
+
+    # ── query emulation ─────────────────────────────────────────────────────
+    def _normalize(self, query: str) -> str:
+        return " ".join(query.split())
+
+    def _entry_filters(self, q: str, params) -> list[dict]:
+        idx = 0
+        org = kind = status_f = search = None
+        if "e.organization_id IS NULL OR e.organization_id = " in q:
+            org = params[idx]; idx += 1
+        if "e.kind = " in q:
+            kind = params[idx]; idx += 1
+        if "e.status = " in q:
+            status_f = params[idx]; idx += 1
+        if "e.title ILIKE" in q:
+            search = str(params[idx]).strip("%").lower(); idx += 1
+
+        out = []
+        for e in self.entries.values():
+            if e.get("deleted_at") is not None:
+                continue
+            if org is not None and e.get("organization_id") not in (None, org):
+                continue
+            if kind and e["kind"] != kind:
+                continue
+            if status_f and e["status"] != status_f:
+                continue
+            if search:
+                lead = self.leads.get(e.get("lead_id") or "", {})
+                agent = self.agents.get(e.get("agent_id") or "", {})
+                hay = " ".join(str(x or "") for x in (
+                    e.get("title"), e.get("market_city"),
+                    lead.get("address"), agent.get("full_name"),
+                )).lower()
+                if search not in hay:
+                    continue
+            out.append(e)
+        return out
+
+    async def fetchrow(self, query, *params):
+        q = self._normalize(query)
+        if "SELECT address FROM leads WHERE id = $1" in q:
+            row = self.leads.get(params[0])
+            return row if row and not row.get("deleted_at") else None
+        if "SELECT full_name FROM agents WHERE id = $1" in q:
+            row = self.agents.get(params[0])
+            return row if row and not row.get("deleted_at") else None
+        if "SELECT id, full_name, email," in q and "FROM agents WHERE id = $1" in q:
+            row = self.agents.get(params[0])
+            return dict(row) if row and not row.get("deleted_at") else None
+        if "COALESCE(email_subscribed, 1) AS email_subscribed" in q and "FROM buyers" in q:
+            target = (params[0] or "").lower()
+            for b in self.buyers.values():
+                if (b.get("email") or "").lower() == target and b.get("deleted_at") is None:
+                    return {
+                        "id": b["id"],
+                        "full_name": b["full_name"],
+                        "email_subscribed": b.get("email_subscribed", 1),
+                    }
+            return None
+        if "SELECT e.*, l.address AS lead_address" in q and "WHERE e.id = $1" in q:
+            row = self.entries.get(params[0])
+            if not row or row.get("deleted_at") is not None:
+                return None
+            if len(params) > 1 and row.get("organization_id") not in (None, params[1]):
+                return None
+            return self._joined(row)
+        if "SELECT * FROM marketing_entries WHERE id = $1" in q:
+            row = self.entries.get(params[0])
+            return dict(row) if row else None
+        raise AssertionError(f"Unexpected fetchrow: {q}")
+
+    def _joined(self, row: dict) -> dict:
+        out = dict(row)
+        lead = self.leads.get(row.get("lead_id") or "")
+        agent = self.agents.get(row.get("agent_id") or "")
+        out["lead_address"] = lead.get("address") if lead else None
+        out["agent_name"] = agent.get("full_name") if agent else None
+        out["agent_email"] = agent.get("email") if agent else None
+        return out
+
+    async def fetch(self, query, *params):
+        q = self._normalize(query)
+        # get_subscription_status -> buyer markets
+        if "SELECT city, state FROM buyer_markets WHERE buyer_id = $1" in q:
+            b = self.buyers.get(params[0])
+            if not b:
+                return []
+            return [{"city": m.get("city"), "state": m["state"]} for m in b["markets"]]
+        # match_buyers_for_market
+        if "SELECT DISTINCT b.id, b.full_name, b.email, b.buyer_type" in q:
+            state, city, org = params[0], params[1], params[2]
+            unsub = set(self.unsubscribes.keys())
+            result = []
+            for b in self.buyers.values():
+                if b.get("deleted_at") is not None or not b.get("email"):
+                    continue
+                if b.get("do_not_contact"):
+                    continue
+                if b.get("email_subscribed", 1) == 0:
+                    continue
+                if (b["email"] or "").lower() in unsub:
+                    continue
+                if org is not None and b.get("organization_id") not in (None, org):
+                    continue
+                matched = bool(b.get("is_nationwide")) or any(
+                    m["state"] == state
+                    and (city is None or m.get("city") is None or m["city"].lower() == str(city).lower())
+                    for m in b["markets"]
+                )
+                if matched:
+                    result.append(dict(b))
+            return result
+        # markets_to_source
+        if "SELECT market_city, market_state FROM marketing_entries" in q:
+            org = params[0] if params else None
+            rows = []
+            for e in self.entries.values():
+                if e.get("deleted_at") is not None:
+                    continue
+                if e["kind"] != "buyer_broadcast" or e["status"] != "active":
+                    continue
+                if not e.get("market_state"):
+                    continue
+                if org is not None and e.get("organization_id") not in (None, org):
+                    continue
+                rows.append({"market_city": e.get("market_city"), "market_state": e["market_state"]})
+            return rows
+        # list_recipients last_sent
+        if "SELECT buyer_id, MAX(sent_at) AS last_sent_at" in q:
+            entry_id = params[0]
+            latest: dict[str, str] = {}
+            for s in self.sends.values():
+                if s["entry_id"] == entry_id and s.get("buyer_id"):
+                    prev = latest.get(s["buyer_id"])
+                    if s.get("sent_at") and (prev is None or s["sent_at"] > prev):
+                        latest[s["buyer_id"]] = s["sent_at"]
+            return [{"buyer_id": b, "last_sent_at": t} for b, t in latest.items()]
+        # _load_buyers_by_ids
+        if "FROM buyers WHERE id = ANY($1::TEXT[])" in q:
+            ids = set(params[0])
+            org = params[1] if len(params) > 1 else None
+            return [
+                {
+                    "id": b["id"], "full_name": b["full_name"], "email": b["email"],
+                    "buyer_type": b["buyer_type"], "is_nationwide": b["is_nationwide"],
+                    "do_not_contact": b["do_not_contact"],
+                    "email_subscribed": b.get("email_subscribed", 1),
+                    "organization_id": b["organization_id"],
+                }
+                for b in self.buyers.values()
+                if b["id"] in ids and b.get("deleted_at") is None
+                and (org is None or b.get("organization_id") in (None, org))
+            ]
+        # process_entry_sends queued rows
+        if "SELECT id, audience, recipient_email, recipient_name, unsubscribe_token FROM marketing_sends" in q:
+            return [
+                dict(s) for s in self.sends.values()
+                if s["entry_id"] == params[0] and s["status"] == "queued"
+            ]
+        # list_entries page
+        if "SELECT e.*, l.address AS lead_address" in q and "ORDER BY e.created_at DESC" in q:
+            rows = self._entry_filters(q, params[:-2])
+            rows.sort(key=lambda r: r["created_at"], reverse=True)
+            per_page, offset = params[-2], params[-1]
+            return [self._joined(r) for r in rows[offset:offset + per_page]]
+        # list_sends page
+        if "FROM marketing_sends WHERE" in q and "ORDER BY created_at DESC" in q:
+            org = None
+            idx = 0
+            if "organization_id IS NULL OR organization_id = " in q:
+                org = params[idx]; idx += 1
+            entry_id = None
+            if "entry_id = $" in q:
+                entry_id = params[idx]; idx += 1
+            rows = [
+                dict(s) for s in self.sends.values()
+                if (org is None or s.get("organization_id") in (None, org))
+                and (entry_id is None or s["entry_id"] == entry_id)
+            ]
+            rows.sort(key=lambda r: r["created_at"], reverse=True)
+            per_page, offset = params[-2], params[-1]
+            return rows[offset:offset + per_page]
+        raise AssertionError(f"Unexpected fetch: {q}")
+
+    async def fetchval(self, query, *params):
+        q = self._normalize(query)
+        if "SELECT COUNT(*) FROM marketing_entries e" in q:
+            return len(self._entry_filters(q, params))
+        if "SELECT 1 FROM email_unsubscribes WHERE LOWER(email) = LOWER($1)" in q:
+            return 1 if (params[0] or "").lower() in self.unsubscribes else None
+        if "SELECT COUNT(*) FROM marketing_sends WHERE" in q:
+            org = None
+            idx = 0
+            if "organization_id IS NULL OR organization_id = " in q:
+                org = params[idx]; idx += 1
+            entry_id = None
+            if "entry_id = $" in q:
+                entry_id = params[idx]; idx += 1
+            return sum(
+                1 for s in self.sends.values()
+                if (org is None or s.get("organization_id") in (None, org))
+                and (entry_id is None or s["entry_id"] == entry_id)
+            )
+        raise AssertionError(f"Unexpected fetchval: {q}")
+
+    async def execute(self, query, *params):
+        q = self._normalize(query)
+        if q.startswith("INSERT INTO marketing_entries"):
+            self.entries[params[0]] = {
+                "id": params[0], "organization_id": params[1], "kind": params[2],
+                "title": params[3], "lead_id": params[4], "agent_id": params[5],
+                "market_city": params[6], "market_state": params[7], "market_id": params[8],
+                "offer_type": params[9], "params_json": params[10], "status": params[11],
+                "created_by": params[12], "created_at": params[13], "updated_at": params[13],
+                "document_storage_key": None, "document_filename": None, "deleted_at": None,
+            }
+            return "INSERT 0 1"
+        if q.startswith("UPDATE marketing_entries SET document_storage_key"):
+            row = self.entries.get(params[3])
+            if not row or row.get("deleted_at") is not None:
+                return "UPDATE 0"
+            row["document_storage_key"] = params[0]
+            row["document_filename"] = params[1]
+            row["updated_at"] = params[2]
+            return "UPDATE 1"
+        if q.startswith("UPDATE marketing_entries SET deleted_at"):
+            row = self.entries.get(params[1])
+            if not row or row.get("deleted_at") is not None:
+                return "UPDATE 0"
+            if len(params) > 2 and row.get("organization_id") not in (None, params[2]):
+                return "UPDATE 0"
+            row["deleted_at"] = params[0]
+            row["updated_at"] = params[0]
+            return "UPDATE 1"
+        if q.startswith("UPDATE marketing_entries SET"):
+            set_part = q.split("SET", 1)[1].split("WHERE", 1)[0]
+            cols = [c.strip().split("=")[0].strip() for c in set_part.split(",")]
+            n = len(cols)
+            entry_id = params[n]
+            row = self.entries.get(entry_id)
+            if not row or row.get("deleted_at") is not None:
+                return "UPDATE 0"
+            if "organization_id =" in q and row.get("organization_id") not in (None, params[n + 1]):
+                return "UPDATE 0"
+            for i, col in enumerate(cols):
+                row[col] = params[i]
+            return "UPDATE 1"
+        if q.startswith("INSERT INTO marketing_sends"):
+            self.sends[params[0]] = {
+                "id": params[0], "entry_id": params[1], "organization_id": params[2],
+                "audience": params[3], "buyer_id": params[4], "agent_id": params[5],
+                "recipient_email": params[6], "recipient_name": params[7],
+                "unsubscribe_token": params[8], "created_at": params[9],
+                "status": "queued", "error": None, "sent_at": None,
+            }
+            return "INSERT 0 1"
+        if q.startswith("UPDATE marketing_sends SET status = 'sent'"):
+            row = self.sends.get(params[0])
+            if not row:
+                return "UPDATE 0"
+            row["status"] = "sent"; row["sent_at"] = params[1]; row["error"] = params[2]
+            return "UPDATE 1"
+        if q.startswith("UPDATE marketing_sends SET status = 'failed'"):
+            row = self.sends.get(params[0])
+            if not row:
+                return "UPDATE 0"
+            row["status"] = "failed"; row["error"] = params[1]
+            return "UPDATE 1"
+        if q.startswith("INSERT INTO email_unsubscribes"):
+            key = (params[1] or "").lower()
+            if key not in self.unsubscribes:
+                self.unsubscribes[key] = {"id": params[0], "email": key, "reason": params[2], "created_at": params[3]}
+            return "INSERT 0 1"
+        if q.startswith("UPDATE buyers SET email_subscribed = 0"):
+            for b in self.buyers.values():
+                if (b.get("email") or "").lower() == (params[1] or "").lower():
+                    b["email_subscribed"] = 0
+            return "UPDATE 1"
+        if q.startswith("UPDATE buyers SET email_subscribed = 1"):
+            for b in self.buyers.values():
+                if (b.get("email") or "").lower() == (params[1] or "").lower():
+                    b["email_subscribed"] = 1
+            return "UPDATE 1"
+        if q.startswith("DELETE FROM email_unsubscribes"):
+            self.unsubscribes.pop((params[0] or "").lower(), None)
+            return "DELETE 1"
+        raise AssertionError(f"Unexpected execute: {q}")
+
+
+def _request(db):
+    return SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(db=db)),
+        url=SimpleNamespace(path="/api/marketing"),
+        client=SimpleNamespace(host="127.0.0.1"),
+        headers={},
+    )
+
+
+ADMIN = {"sub": "admin", "role": "admin", "organization_id": "org-1"}
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1. Unsubscribe tokens
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_unsubscribe_token_roundtrip_and_tamper():
+    token = build_unsubscribe_token("buyer@example.com")
+    assert verify_unsubscribe_token("buyer@example.com", token) is True
+    assert verify_unsubscribe_token("BUYER@example.com", token) is True  # case-insensitive
+    assert verify_unsubscribe_token("other@example.com", token) is False
+    assert verify_unsubscribe_token("buyer@example.com", token + "x") is False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2-5. Entry CRUD
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_create_entry_derives_title_and_requires_agent():
+    db = FakeDB()
+    db.add_lead("lead-1", address="55 Oak Ave, Dallas, TX 75201")
+    svc = MarketingService(db)
+
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1",
+                                  created_by="admin", lead_id="lead-1",
+                                  market_city="Dallas", market_state="TX"))
+    assert entry["title"] == "55 Oak Ave, Dallas, TX 75201"
+    assert entry["has_document"] is False
+
+    with pytest.raises(MarketingValidationError):
+        _run(svc.create_entry("agent_offer", organization_id="org-1"))
+
+    db.add_agent("agent-1", full_name="Sally Seller")
+    agent_entry = _run(svc.create_entry("agent_offer", organization_id="org-1",
+                                        agent_id="agent-1", offer_type="Cash"))
+    assert agent_entry["title"] == "Offer — Sally Seller"
+
+
+def test_get_entry_joins_lead_and_agent():
+    db = FakeDB()
+    db.add_lead("lead-1", address="9 Elm St, Austin, TX 73301")
+    db.add_agent("agent-1", full_name="Agent Ann", email="ann@ex.com")
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1", lead_id="lead-1"))
+    fetched = _run(svc.get_entry(entry["id"], organization_id="org-1"))
+    assert fetched["lead_address"] == "9 Elm St, Austin, TX 73301"
+    assert _run(svc.get_entry(entry["id"], organization_id="other-org")) is None
+
+
+def test_list_entries_filters_and_coverage():
+    db = FakeDB()
+    db.add_buyer("b1", markets=[{"city": "Dallas", "state": "TX"}])
+    db.add_buyer("b2", is_nationwide=1)
+    db.add_buyer("b3", markets=[{"city": "Austin", "state": "TX"}])
+    svc = MarketingService(db)
+    _run(svc.create_entry("buyer_broadcast", organization_id="org-1", title="Dallas Deal",
+                          market_city="Dallas", market_state="TX"))
+    _run(svc.create_entry("agent_offer", organization_id="org-1", agent_id="a1", title="Offer X"))
+
+    items, total = _run(svc.list_entries(organization_id="org-1", kind="buyer_broadcast"))
+    assert total == 1
+    # Dallas + nationwide both cover the Dallas market.
+    assert items[0]["buyer_count"] == 2
+
+    items, total = _run(svc.list_entries(organization_id="org-1", search="Offer X"))
+    assert total == 1 and items[0]["title"] == "Offer X"
+
+
+def test_update_and_soft_delete():
+    db = FakeDB()
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1", title="A",
+                                  market_city="Dallas", market_state="TX"))
+    updated = _run(svc.update_entry(entry["id"], {"status": "paused", "title": "B"},
+                                    organization_id="org-1"))
+    assert updated["status"] == "paused" and updated["title"] == "B"
+    assert _run(svc.soft_delete_entry(entry["id"], organization_id="org-1")) is True
+    assert _run(svc.get_entry(entry["id"], organization_id="org-1")) is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 6. Document upload / download
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_store_document_validates_and_roundtrips():
+    db = FakeDB()
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1", title="A"))
+
+    with pytest.raises(MarketingValidationError):
+        _run(svc.store_document(entry["id"], "x.pdf", "application/pdf", b"not a pdf", "org-1"))
+    with pytest.raises(MarketingValidationError):
+        _run(svc.store_document(entry["id"], "x.pdf", "application/pdf", b"", "org-1"))
+
+    stored = _run(svc.store_document(entry["id"], "flier.pdf", "application/pdf",
+                                     b"%PDF-1.4 hello", "org-1"))
+    assert stored["has_document"] is True and stored["document_filename"] == "flier.pdf"
+    data, filename = _run(svc.get_entry_document(entry["id"], organization_id="org-1"))
+    assert data == b"%PDF-1.4 hello" and filename == "flier.pdf"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 7-8. Market matching + aggregation
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_match_buyers_for_market_rules():
+    db = FakeDB()
+    db.add_buyer("city", email="city@x.com", markets=[{"city": "Dallas", "state": "TX"}])
+    db.add_buyer("statewide", email="sw@x.com", markets=[{"city": None, "state": "TX"}])
+    db.add_buyer("nationwide", email="nat@x.com", is_nationwide=1)
+    db.add_buyer("other", email="other@x.com", markets=[{"city": "Miami", "state": "FL"}])
+    db.add_buyer("noemail", email=None, markets=[{"city": "Dallas", "state": "TX"}])
+    db.add_buyer("dnc", email="dnc@x.com", markets=[{"city": "Dallas", "state": "TX"}], do_not_contact=1)
+    db.add_buyer("unsub", email="unsub@x.com", markets=[{"city": "Dallas", "state": "TX"}])
+    db.unsubscribes["unsub@x.com"] = {"email": "unsub@x.com"}
+
+    svc = MarketingService(db)
+    ids = {b["id"] for b in _run(svc.match_buyers_for_market("Dallas", "TX", organization_id="org-1"))}
+    assert ids == {"city", "statewide", "nationwide"}
+    # Whole-state query matches city+statewide+nationwide.
+    ids_all = {b["id"] for b in _run(svc.match_buyers_for_market(None, "TX", organization_id="org-1"))}
+    assert ids_all == {"city", "statewide", "nationwide"}
+    assert _run(svc.match_buyers_for_market("Dallas", None)) == []
+
+
+def test_markets_to_source_aggregates():
+    db = FakeDB()
+    db.add_buyer("b1", markets=[{"city": "Dallas", "state": "TX"}])
+    db.add_buyer("b2", is_nationwide=1)
+    svc = MarketingService(db)
+    _run(svc.create_entry("buyer_broadcast", organization_id="org-1", market_city="Dallas", market_state="TX"))
+    _run(svc.create_entry("buyer_broadcast", organization_id="org-1", market_city="Dallas", market_state="TX"))
+    _run(svc.create_entry("buyer_broadcast", organization_id="org-1", market_city="Austin", market_state="TX",
+                          status="paused"))
+    _run(svc.create_entry("agent_offer", organization_id="org-1", agent_id="a1", market_city="Dallas",
+                          market_state="TX"))
+
+    items = _run(svc.markets_to_source(organization_id="org-1"))
+    assert len(items) == 1
+    assert items[0]["market_state"] == "TX" and items[0]["entry_count"] == 2
+    assert items[0]["buyer_count"] == 2  # city + nationwide
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 9-11. Recipients, send queue, dispatch
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_list_recipients_annotates_last_sent():
+    db = FakeDB()
+    db.add_buyer("b1", markets=[{"city": "Dallas", "state": "TX"}])
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1",
+                                  market_city="Dallas", market_state="TX"))
+    db.sends["s1"] = {"id": "s1", "entry_id": entry["id"], "buyer_id": "b1",
+                      "sent_at": "2026-01-01T00:00:00Z", "status": "sent"}
+    recipients = _run(svc.list_recipients(entry["id"], organization_id="org-1"))
+    assert recipients[0]["last_sent_at"] == "2026-01-01T00:00:00Z"
+
+
+def test_queue_send_buyer_bulk_requires_pdf_and_agent_flow():
+    db = FakeDB()
+    db.add_buyer("b1", email="b1@x.com", markets=[{"city": "Dallas", "state": "TX"}])
+    db.add_buyer("b2", email="b2@x.com", is_nationwide=1)
+    db.add_agent("a1", full_name="Ann", email="ann@x.com")
+    svc = MarketingService(db)
+
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1",
+                                  market_city="Dallas", market_state="TX"))
+
+    # No PDF yet -> validation error.
+    with pytest.raises(MarketingValidationError):
+        _run(svc.queue_send(entry["id"], "buyer"))
+
+    _run(svc.store_document(entry["id"], "f.pdf", "application/pdf", b"%PDF x", "org-1"))
+
+    bg = BackgroundTasks()
+    result = _run(svc.queue_send(entry["id"], "buyer", organization_id="org-1", background_tasks=bg))
+    assert result["queued_count"] == 2 and result["skipped_count"] == 0
+    assert len(bg.tasks) == 1
+
+    # Wrong audience for the entry kind.
+    with pytest.raises(MarketingValidationError):
+        _run(svc.queue_send(entry["id"], "agent", organization_id="org-1"))
+
+    # Explicit selection with skips (unknown id).
+    result2 = _run(svc.queue_send(entry["id"], "buyer", buyer_ids=["b1", "missing"],
+                                  organization_id="org-1"))
+    assert result2["queued_count"] == 1
+    assert result2["skipped"] == [{"email": "missing", "reason": "not_found"}]
+
+    # Agent offer flow.
+    offer = _run(svc.create_entry("agent_offer", organization_id="org-1", agent_id="a1"))
+    _run(svc.store_document(offer["id"], "offer.pdf", "application/pdf", b"%PDF y", "org-1"))
+    res3 = _run(svc.queue_send(offer["id"], "agent", organization_id="org-1"))
+    assert res3["queued_count"] == 1
+
+
+def test_queue_send_skips_dnc_and_unsubscribed():
+    db = FakeDB()
+    db.add_buyer("ok", email="ok@x.com", markets=[{"city": "Dallas", "state": "TX"}])
+    db.add_buyer("dnc", email="dnc@x.com", markets=[{"city": "Dallas", "state": "TX"}], do_not_contact=1)
+    db.add_buyer("unsub", email="unsub@x.com", markets=[{"city": "Dallas", "state": "TX"}])
+    db.unsubscribes["unsub@x.com"] = {"email": "unsub@x.com"}
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1",
+                                  market_city="Dallas", market_state="TX"))
+    _run(svc.store_document(entry["id"], "f.pdf", "application/pdf", b"%PDF x", "org-1"))
+
+    result = _run(svc.queue_send(entry["id"], "buyer", buyer_ids=["ok", "dnc", "unsub"],
+                                 organization_id="org-1"))
+    assert result["queued_count"] == 1
+    reasons = {s["reason"] for s in result["skipped"]}
+    assert reasons == {"do_not_contact", "unsubscribed"}
+
+
+def test_process_entry_sends_marks_sent():
+    db = FakeDB()
+    db.add_buyer("b1", email="b1@x.com", markets=[{"city": "Dallas", "state": "TX"}])
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1",
+                                  market_city="Dallas", market_state="TX"))
+    _run(svc.store_document(entry["id"], "f.pdf", "application/pdf", b"%PDF x", "org-1"))
+    _run(svc.queue_send(entry["id"], "buyer", organization_id="org-1"))
+
+    result = _run(svc.process_entry_sends(entry["id"]))
+    assert result == {"sent": 1, "failed": 0}
+    row = next(iter(db.sends.values()))
+    assert row["status"] == "sent" and row["error"] == "mock"
+
+
+def test_record_unsubscribe_idempotent():
+    db = FakeDB()
+    svc = MarketingService(db)
+    assert _run(svc.record_unsubscribe("X@Example.com")) is True
+    assert _run(svc.record_unsubscribe("x@example.com")) is True
+    assert list(db.unsubscribes.keys()) == ["x@example.com"]
+
+
+def test_list_sends_pagination():
+    db = FakeDB()
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1", title="A"))
+    for i in range(3):
+        db.sends[f"s{i}"] = {"id": f"s{i}", "entry_id": entry["id"], "organization_id": "org-1",
+                             "audience": "buyer", "recipient_email": f"b{i}@x.com",
+                             "recipient_name": None, "status": "sent", "error": None,
+                             "created_at": f"2026-01-0{i+1}T00:00:00Z", "sent_at": None}
+    items, total = _run(svc.list_sends(organization_id="org-1", entry_id=entry["id"], page=1, per_page=2))
+    assert total == 3 and len(items) == 2
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 13. Schemas
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_schema_normalization_and_caps():
+    req = MarketingEntryCreateRequest(kind="buyer_broadcast", market_state="tx",
+                                      market_city="  Dallas  ", lead_id="  ")
+    assert req.market_state == "TX"
+    assert req.market_city == "Dallas"
+    assert req.lead_id is None
+
+    assert MarketingEntryCreateRequest(kind="buyer_broadcast", market_state="X").market_state is None
+
+    with pytest.raises(ValidationError):
+        MarketingEntryCreateRequest(kind="buyer_broadcast",
+                                    params={"blob": "x" * 25000})
+
+    upd = MarketingEntryUpdateRequest()
+    assert upd.model_dump(exclude_unset=True) == {}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 14-16. Router handlers (direct calls; rate-limit deps are bypassed)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_router_create_get_delete():
+    db = FakeDB()
+    db.add_lead("lead-1", address="1 Main St, Dallas, TX 75201")
+    req = _request(db)
+
+    created = _run(router_create_entry(
+        req,
+        MarketingEntryCreateRequest(kind="buyer_broadcast", lead_id="lead-1",
+                                    market_city="Dallas", market_state="TX"),
+        ADMIN,
+    ))
+    assert created.kind == "buyer_broadcast" and created.lead_address == "1 Main St, Dallas, TX 75201"
+
+    with pytest.raises(HTTPException) as exc:
+        _run(router_create_entry(req, MarketingEntryCreateRequest(kind="agent_offer"), ADMIN))
+    assert exc.value.status_code == 422
+    assert exc.value.detail["type"].endswith("/validation")
+
+    fetched = _run(router_get_entry(req, created.id, ADMIN))
+    assert fetched.id == created.id
+
+    with pytest.raises(HTTPException) as exc2:
+        _run(router_get_entry(req, "nope", ADMIN))
+    assert exc2.value.status_code == 404
+    assert exc2.value.detail["type"].endswith("/not-found")
+
+    listing = _run(router_list_entries(req, ADMIN, None, None, None, 1, 50))
+    assert listing.total == 1
+
+    resp = _run(router_delete_entry(req, created.id, ADMIN))
+    assert resp.status_code == 204
+
+
+def test_router_markets_and_recipients_and_send():
+    db = FakeDB()
+    db.add_buyer("b1", email="b1@x.com", markets=[{"city": "Dallas", "state": "TX"}])
+    req = _request(db)
+    entry = _run(MarketingService(db).create_entry(
+        "buyer_broadcast", organization_id="org-1", market_city="Dallas", market_state="TX"))
+    _run(MarketingService(db).store_document(entry["id"], "f.pdf", "application/pdf", b"%PDF x", "org-1"))
+
+    markets = _run(router_markets_to_source(req, ADMIN))
+    assert markets.items[0].buyer_count == 1
+
+    recipients = _run(router_list_recipients(req, entry["id"], ADMIN))
+    assert recipients.total == 1
+
+    bg = BackgroundTasks()
+    result = _run(router_send_entry(
+        req, entry["id"],
+        MarketingSendRequest(audience="buyer"),
+        bg, ADMIN,
+    ))
+    assert result.queued_count == 1 and result.audience == "buyer"
+
+    with pytest.raises(HTTPException) as exc:
+        _run(router_send_entry(req, "missing", MarketingSendRequest(audience="buyer"), bg, ADMIN))
+    assert exc.value.status_code == 404
+
+    sends = _run(router_list_sends(req, ADMIN, entry["id"], 1, 50))
+    assert sends.total == 1
+
+
+def test_router_upload_and_download():
+    db = FakeDB()
+    req = _request(db)
+    entry = _run(MarketingService(db).create_entry("buyer_broadcast", organization_id="org-1", title="A"))
+
+    class _Upload:
+        filename = "flier.pdf"
+        content_type = "application/pdf"
+
+        async def read(self):
+            return b"%PDF-1.4 body"
+
+    updated = _run(router_upload_document(req, entry["id"], _Upload(), ADMIN))
+    assert updated.has_document is True
+
+    resp = _run(router_download_document(req, entry["id"], ADMIN))
+    assert resp.media_type == "application/pdf"
+
+    with pytest.raises(HTTPException) as exc:
+        _run(router_download_document(req, "missing", ADMIN))
+    assert exc.value.status_code == 404
+
+
+def test_router_unsubscribe_endpoints():
+    db = FakeDB()
+    req = _request(db)
+    token = build_unsubscribe_token("buyer@example.com")
+
+    bad = _run(unsubscribe_get(req, "buyer@example.com", "bad"))
+    assert bad.status_code == 400
+
+    ok = _run(unsubscribe_get(req, "buyer@example.com", token))
+    assert ok.status_code == 200
+    assert "buyer@example.com" in db.unsubscribes
+
+    with pytest.raises(HTTPException) as exc:
+        _run(unsubscribe_post(req, "x@example.com", "bad"))
+    assert exc.value.status_code == 400
+
+    good = _run(unsubscribe_post(req, "x@example.com", build_unsubscribe_token("x@example.com")))
+    assert good.status == "unsubscribed"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 17. Buyer email-subscription state (unsubscribe / resubscribe)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_match_excludes_email_unsubscribed_buyer():
+    db = FakeDB()
+    db.add_buyer("ok", email="ok@x.com", markets=[{"city": "Dallas", "state": "TX"}])
+    db.add_buyer("off", email="off@x.com", markets=[{"city": "Dallas", "state": "TX"}],
+                 email_subscribed=0)
+    svc = MarketingService(db)
+    ids = {b["id"] for b in _run(svc.match_buyers_for_market("Dallas", "TX"))}
+    assert ids == {"ok"}
+
+
+def test_queue_send_skips_email_unsubscribed_buyer():
+    db = FakeDB()
+    db.add_buyer("off", email="off@x.com", markets=[{"city": "Dallas", "state": "TX"}],
+                 email_subscribed=0)
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1",
+                                  market_city="Dallas", market_state="TX"))
+    _run(svc.store_document(entry["id"], "f.pdf", "application/pdf", b"%PDF x", "org-1"))
+    result = _run(svc.queue_send(entry["id"], "buyer", buyer_ids=["off"], organization_id="org-1"))
+    assert result["queued_count"] == 0
+    assert result["skipped"] == [{"email": "off@x.com", "reason": "unsubscribed"}]
+
+
+def test_unsubscribe_and_resubscribe_update_buyer():
+    db = FakeDB()
+    db.add_buyer("b1", email="b1@x.com", markets=[{"city": "Nashville", "state": "TN"}],
+                 full_name="Bob Buyer")
+    svc = MarketingService(db)
+
+    _run(svc.record_unsubscribe("B1@x.com", reason="one-click"))
+    assert db.buyers["b1"]["email_subscribed"] == 0
+    status = _run(svc.get_subscription_status("b1@x.com"))
+    assert status["status"] == "unsubscribed"
+    assert status["is_buyer"] is True
+    assert status["name"] == "Bob Buyer"
+    assert status["markets"] == [{"city": "Nashville", "state": "TN"}]
+
+    _run(svc.record_resubscribe("b1@x.com"))
+    assert db.buyers["b1"]["email_subscribed"] == 1
+    assert "b1@x.com" not in db.unsubscribes
+    assert _run(svc.get_subscription_status("b1@x.com"))["status"] == "subscribed"
+
+
+def test_get_subscription_status_for_non_buyer():
+    db = FakeDB()
+    svc = MarketingService(db)
+    assert _run(svc.get_subscription_status("nobody@x.com"))["is_buyer"] is False
+    _run(svc.record_unsubscribe("nobody@x.com"))
+    assert _run(svc.get_subscription_status("nobody@x.com"))["status"] == "unsubscribed"
+
+
+def test_router_subscription_status_and_resubscribe():
+    db = FakeDB()
+    db.add_buyer("b1", email="b1@x.com", markets=[{"city": "Nashville", "state": "TN"}],
+                 full_name="Bob Buyer")
+    req = _request(db)
+    token = build_unsubscribe_token("b1@x.com")
+
+    status = _run(router_get_subscription(req, "b1@x.com", token))
+    assert status.status == "subscribed" and status.name == "Bob Buyer"
+    assert status.markets[0].city == "Nashville"
+
+    with pytest.raises(HTTPException) as exc:
+        _run(router_get_subscription(req, "b1@x.com", "bad"))
+    assert exc.value.status_code == 400
+
+    after_unsub = _run(unsubscribe_post(req, "b1@x.com", token))
+    assert after_unsub.status == "unsubscribed"
+    assert db.buyers["b1"]["email_subscribed"] == 0
+
+    after_resub = _run(router_resubscribe_post(req, "b1@x.com", token))
+    assert after_resub.status == "subscribed"
+    assert db.buyers["b1"]["email_subscribed"] == 1
+
+    with pytest.raises(HTTPException) as exc2:
+        _run(router_resubscribe_post(req, "b1@x.com", "bad"))
+    assert exc2.value.status_code == 400

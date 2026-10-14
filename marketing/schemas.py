@@ -1,0 +1,248 @@
+"""
+backend/marketing/schemas.py
+
+Pydantic v2 request/response models for the Marketing module.
+
+A marketing entry is a work item in one of two flows (SYSTEM_DESIGN.md —
+marketing/broadcast surface):
+  - 'buyer_broadcast': a property flier (uploaded PDF) marketed to buyers in a
+    market — the "which markets do I need buyers in?" list.
+  - 'agent_offer': an offer PDF (uploaded) to be emailed to one agent for a
+    listing, with the offer type and free-form parameters.
+
+Vocabulary constants here mirror the DB CHECK constraints (migration 047) and
+the frontend mirrors in lib/types.ts / useMarketing.ts — change all copies
+together (root AGENTS.md vocabulary rule).
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal, Optional
+
+from pydantic import BaseModel, Field, field_validator
+
+# ── Vocabulary (mirrors migration 047 CHECK constraints) ────────────────────
+VALID_ENTRY_KINDS = ("buyer_broadcast", "agent_offer")
+VALID_ENTRY_STATUSES = ("active", "paused", "closed")
+VALID_OFFER_TYPES = ("Cash", "Subject-To", "Seller Finance")
+VALID_SEND_AUDIENCES = ("buyer", "agent")
+
+EntryKind = Literal["buyer_broadcast", "agent_offer"]
+EntryStatus = Literal["active", "paused", "closed"]
+OfferType = Literal["Cash", "Subject-To", "Seller Finance"]
+SendAudience = Literal["buyer", "agent"]
+
+# A caps guard for the free-form parameter bag (future flier/offer generation).
+MAX_PARAMS_JSON_BYTES = 20_000
+
+
+def _normalize_state(value: Optional[str]) -> Optional[str]:
+    """Normalize a US state token to a 2-letter uppercase code, else None."""
+    if value is None:
+        return None
+    token = str(value).strip().upper()
+    if len(token) != 2 or not token.isalpha():
+        return None
+    return token
+
+
+class MarketingEntryCreateRequest(BaseModel):
+    """Create a marketing entry (buyer broadcast or agent offer)."""
+
+    kind: EntryKind = Field(..., description="'buyer_broadcast' or 'agent_offer'.")
+    title: Optional[str] = Field(None, max_length=200, description="Optional label; derived when omitted.")
+    lead_id: Optional[str] = Field(None, description="Linked lead (the property/listing).")
+    agent_id: Optional[str] = Field(None, description="Linked agent (agent_offer only).")
+    market_city: Optional[str] = Field(None, max_length=120, description="Market city (free-form; not required to be in the catalog).")
+    market_state: Optional[str] = Field(None, max_length=2, description="2-letter market state.")
+    market_id: Optional[str] = Field(None, description="Optional global markets catalog link.")
+    offer_type: Optional[OfferType] = Field(None, description="Offer type for agent_offer entries.")
+    params: Optional[dict[str, Any]] = Field(None, description="Free-form parameter bag (forward-compatible).")
+    status: EntryStatus = Field("active", description="Manual marketing toggle.")
+
+    @field_validator("market_state", mode="before")
+    @classmethod
+    def _state(cls, value: Optional[str]) -> Optional[str]:
+        return _normalize_state(value)
+
+    @field_validator("market_city", mode="before")
+    @classmethod
+    def _city(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        token = str(value).strip()
+        return token or None
+
+    @field_validator("lead_id", "agent_id", "market_id", mode="before")
+    @classmethod
+    def _blank_to_none(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        token = str(value).strip()
+        return token or None
+
+    @field_validator("params")
+    @classmethod
+    def _cap_params(cls, value: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        if value is None:
+            return None
+        import json
+
+        if len(json.dumps(value).encode("utf-8")) > MAX_PARAMS_JSON_BYTES:
+            raise ValueError("params payload is too large.")
+        return value
+
+
+class MarketingEntryUpdateRequest(BaseModel):
+    """Partial update; use model_dump(exclude_unset=True) for clear-vs-ignore."""
+
+    title: Optional[str] = Field(None, max_length=200)
+    lead_id: Optional[str] = None
+    agent_id: Optional[str] = None
+    market_city: Optional[str] = Field(None, max_length=120)
+    market_state: Optional[str] = Field(None, max_length=2)
+    market_id: Optional[str] = None
+    offer_type: Optional[OfferType] = None
+    params: Optional[dict[str, Any]] = None
+    status: Optional[EntryStatus] = None
+
+    @field_validator("market_state", mode="before")
+    @classmethod
+    def _state(cls, value: Optional[str]) -> Optional[str]:
+        return _normalize_state(value)
+
+    @field_validator("params")
+    @classmethod
+    def _cap_params(cls, value: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        if value is None:
+            return None
+        import json
+
+        if len(json.dumps(value).encode("utf-8")) > MAX_PARAMS_JSON_BYTES:
+            raise ValueError("params payload is too large.")
+        return value
+
+
+class MarketingEntryResponse(BaseModel):
+    """A marketing entry as returned to the client."""
+
+    id: str
+    organization_id: Optional[str] = None
+    kind: str
+    title: Optional[str] = None
+    lead_id: Optional[str] = None
+    lead_address: Optional[str] = None
+    agent_id: Optional[str] = None
+    agent_name: Optional[str] = None
+    agent_email: Optional[str] = None
+    market_city: Optional[str] = None
+    market_state: Optional[str] = None
+    market_id: Optional[str] = None
+    offer_type: Optional[str] = None
+    params: Optional[dict[str, Any]] = None
+    has_document: bool = False
+    document_filename: Optional[str] = None
+    status: str
+    created_by: Optional[str] = None
+    created_at: str
+    updated_at: str
+    # Convenience coverage: number of market-matched buyers, computed for
+    # buyer_broadcast entries (None for agent_offer).
+    buyer_count: Optional[int] = None
+
+
+class MarketingEntryListResponse(BaseModel):
+    items: list[MarketingEntryResponse]
+    total: int
+    page: int
+    per_page: int
+    pages: int
+
+
+class MarketingRecipient(BaseModel):
+    """One candidate recipient for a buyer broadcast (preview / selection)."""
+
+    id: str
+    full_name: str
+    email: Optional[str] = None
+    is_nationwide: bool = False
+    buyer_type: Optional[str] = None
+    last_sent_at: Optional[str] = None
+
+
+class MarketingRecipientsResponse(BaseModel):
+    items: list[MarketingRecipient]
+    total: int
+
+
+class MarketToSourceItem(BaseModel):
+    """A market that active buyer broadcasts target, with buyer coverage."""
+
+    market_city: Optional[str] = None
+    market_state: str
+    entry_count: int
+    buyer_count: int
+
+
+class MarketsToSourceResponse(BaseModel):
+    items: list[MarketToSourceItem]
+
+
+class MarketingSendRequest(BaseModel):
+    """Trigger a send for an entry.
+
+    `audience='buyer'` (buyer_broadcast): `buyer_ids` selects specific buyers;
+    omit/null to send to every market-matched buyer (bulk).
+    `audience='agent'` (agent_offer): `buyer_ids` is ignored.
+    """
+
+    audience: SendAudience = Field(..., description="'buyer' or 'agent'.")
+    buyer_ids: Optional[list[str]] = Field(None, description="Explicit buyer selection; omit for all matching.")
+
+
+class MarketingSendResult(BaseModel):
+    entry_id: str
+    audience: str
+    queued_count: int
+    skipped_count: int
+    skipped: list[dict[str, str]] = Field(default_factory=list)
+
+
+class MarketingSendLogItem(BaseModel):
+    id: str
+    entry_id: str
+    audience: str
+    recipient_email: str
+    recipient_name: Optional[str] = None
+    status: str
+    error: Optional[str] = None
+    created_at: str
+    sent_at: Optional[str] = None
+
+
+class MarketingSendLogResponse(BaseModel):
+    items: list[MarketingSendLogItem]
+    total: int
+    page: int
+    per_page: int
+    pages: int
+
+
+class SubscriptionMarket(BaseModel):
+    """A market a subscriber covers (for the unsubscribe page content)."""
+
+    city: Optional[str] = None
+    state: str
+
+
+class SubscriptionStatusResponse(BaseModel):
+    """
+    Public email-subscription context for the CRM /unsubscribe page and the
+    unsubscribe/resubscribe actions (all token-gated, no session).
+    """
+
+    email: str
+    status: Literal["subscribed", "unsubscribed"]
+    is_buyer: bool = False
+    name: Optional[str] = None
+    markets: list[SubscriptionMarket] = Field(default_factory=list)

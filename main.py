@@ -50,6 +50,7 @@ from notifications.router import router as notifications_router
 from reports.router import router as reports_router
 from sms.router import router as sms_router
 from facebook_leads.router import router as facebook_leads_router
+from marketing.router import router as marketing_router
 
 
 # Global database pool for the app
@@ -174,6 +175,8 @@ async def add_security_headers(request: Request, call_next):
     path = request.url.path
     if not path.startswith("/api/loi/") and not (
         path.startswith("/api/documents/") and path.endswith("/pdf")
+    ) and not (
+        path.startswith("/api/marketing/") and path.endswith("/document")
     ) and path != "/api/documenso/preview-offer":
         response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
 
@@ -255,6 +258,7 @@ app.include_router(notifications_router)
 app.include_router(reports_router)
 app.include_router(sms_router)
 app.include_router(facebook_leads_router)
+app.include_router(marketing_router)
 
 @app.get("/")
 async def root():
