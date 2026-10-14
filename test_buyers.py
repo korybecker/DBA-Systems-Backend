@@ -72,10 +72,12 @@ from types import SimpleNamespace
 
 from buyers.schemas import (
     BlastTriggerRequest,
+    BuyerCreateRequest,
     BuyerMarketInput,
     BuyerResponse,
     BuyerSignupRequest,
     BuyerUpdateRequest,
+    VALID_BUYER_SOURCES,
 )
 from buyers.service import BuyerEmailTakenError, BuyerService, parse_address_market
 from buyers.tasks import process_buyer_blast
@@ -114,11 +116,12 @@ class FakeDB:
 
     def add_buyer(self, buyer_id, *, email, org_id="org-1", full_name="Jane Buyer",
                   phone="555-0100", source="manual", buyer_type="buyer",
-                  is_nationwide=0, deleted_at=None):
+                  is_nationwide=0, facebook_url=None, deleted_at=None):
         self.buyers[buyer_id] = {
             "id": buyer_id, "organization_id": org_id, "full_name": full_name,
             "phone": phone, "email": email, "source": source,
             "buyer_type": buyer_type, "is_nationwide": is_nationwide,
+            "facebook_url": facebook_url,
             "created_at": _now(), "updated_at": _now(), "deleted_at": deleted_at,
         }
 
@@ -150,6 +153,70 @@ class FakeDB:
 
     def _normalize(self, query: str) -> str:
         return " ".join(query.split())
+
+    def _filtered_buyer_rows(self, q: str, params) -> list[dict]:
+        """Emulate the list_buyers WHERE clause (org + search/type/source/market).
+
+        `params` is the WHERE-param slice (no LIMIT/OFFSET). Filter presence is
+        detected from the normalized SQL so the same helper serves the COUNT
+        (fetchval) and page (fetch) queries.
+        """
+        if "1 = 0" in q:
+            return []
+        has_org = "organization_id IS NULL OR organization_id = " in q
+        has_search = "full_name ILIKE" in q
+        has_type = "buyer_type = " in q
+        has_source = "source = " in q
+        has_market = "buyer_markets bm" in q
+
+        idx = 0
+        org_id = None
+        if has_org:
+            org_id = params[idx]
+            idx += 1
+        search_term = None
+        if has_search:
+            search_term = str(params[idx]).strip("%").lower()
+            idx += 1
+        type_filter = None
+        if has_type:
+            type_filter = params[idx]
+            idx += 1
+        source_filter = None
+        if has_source:
+            source_filter = params[idx]
+            idx += 1
+        market_city = market_state = None
+        if has_market:
+            market_city, market_state = params[idx], params[idx + 1]
+
+        rows: list[dict] = []
+        for b in self.buyers.values():
+            if b.get("deleted_at") is not None:
+                continue
+            if org_id is not None and b.get("organization_id") not in (None, org_id):
+                continue
+            if search_term:
+                hay = " ".join(
+                    str(b.get(k) or "") for k in ("full_name", "phone", "email")
+                ).lower()
+                if search_term not in hay:
+                    continue
+            if type_filter and b.get("buyer_type") != type_filter:
+                continue
+            if source_filter and b.get("source") != source_filter:
+                continue
+            if market_state and not bool(b.get("is_nationwide")):
+                matches = any(
+                    m["state"] == market_state
+                    and (m["city"] is None or (market_city and m["city"].lower() == str(market_city).lower()))
+                    for m in self.buyer_markets.values()
+                    if m["buyer_id"] == b["id"]
+                )
+                if not matches:
+                    continue
+            rows.append(dict(b))
+        return rows
 
     async def fetchrow(self, query, *params):
         q = self._normalize(query)
@@ -233,14 +300,9 @@ class FakeDB:
             ]
         # list_buyers page fetch
         if "SELECT * FROM buyers WHERE" in q and "ORDER BY created_at DESC" in q:
-            org_id = params[0] if params else None
-            rows = [
-                dict(b) for b in self.buyers.values()
-                if b.get("deleted_at") is None
-                and (org_id is None or b.get("organization_id") in (None, org_id))
-            ]
+            rows = self._filtered_buyer_rows(q, params[:-2])
             rows.sort(key=lambda r: r["created_at"], reverse=True)
-            # params: (org?, per_page, offset) — LIMIT $n OFFSET $n+1
+            # params: (...where..., per_page, offset) — LIMIT $n OFFSET $n+1
             offset = params[-1]
             per_page = params[-2]
             return rows[offset:offset + per_page]
@@ -270,12 +332,7 @@ class FakeDB:
     async def fetchval(self, query, *params):
         q = self._normalize(query)
         if "SELECT COUNT(*) FROM buyers" in q:
-            org_id = params[0] if params else None
-            return sum(
-                1 for b in self.buyers.values()
-                if b.get("deleted_at") is None
-                and (org_id is None or b.get("organization_id") in (None, org_id))
-            )
+            return len(self._filtered_buyer_rows(q, params))
         if "SELECT COUNT(*) FROM blast_queue bq" in q:
             org_id = params[0] if params else None
             return sum(
@@ -293,6 +350,7 @@ class FakeDB:
                 "source": params[5], "buyer_type": params[6],
                 "is_nationwide": params[7],
                 "created_at": params[8], "updated_at": params[8],
+                "facebook_url": params[9] if len(params) > 9 else None,
                 "deleted_at": None,
             }
             return "INSERT 0 1"
@@ -344,14 +402,16 @@ class FakeDB:
             return "INSERT 0 1"
         if q.startswith("UPDATE buyers SET full_name") and "deleted_at = NULL" in q:
             # restore-on-resubscription: params
-            # (full_name, phone, email, source, buyer_type, is_nationwide, now, buyer_id)
-            row = self.buyers.get(params[7])
+            # (full_name, phone, email, source, buyer_type, is_nationwide,
+            #  now, facebook_url, buyer_id)
+            row = self.buyers.get(params[8])
             if not row:
                 return "UPDATE 0"
             row.update({
                 "full_name": params[0], "phone": params[1], "email": params[2],
                 "source": params[3], "buyer_type": params[4],
-                "is_nationwide": params[5], "updated_at": params[6], "deleted_at": None,
+                "is_nationwide": params[5], "updated_at": params[6],
+                "facebook_url": params[7], "deleted_at": None,
             })
             return "UPDATE 1"
         if q.startswith("UPDATE buyers SET deleted_at"):
@@ -1067,7 +1127,7 @@ def test_admin_create_update_delete_handlers():
         db = FakeDB()
 
         created = await router_create_buyer(
-            _request(db), BuyerSignupRequest(
+            _request(db), BuyerCreateRequest(
                 full_name="Manual", phone="555-0300", email="manual@example.com",
                 markets=[{"city": "Memphis", "state": "TN"}],
             ),
@@ -1356,5 +1416,174 @@ def test_advance_lead_after_blast_noop_when_lead_deleted():
 
         assert await service.advance_lead_after_blast("lead-1", _now()) is False
         assert db.lead_stage_history == []
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 14. Facebook source + list search/filters (migration 046)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_valid_buyer_sources_includes_facebook():
+    assert set(VALID_BUYER_SOURCES) == {"manual", "public_form", "dialer", "facebook"}
+
+
+def test_buyer_create_request_normalizes_facebook_url():
+    req = BuyerCreateRequest(
+        full_name="A", phone="555-0100",
+        markets=[{"state": "TN"}],
+        facebook_url="  facebook.com/a  ",
+    )
+    # A bare host gets an https:// scheme so the stored link is clickable.
+    assert req.facebook_url == "https://facebook.com/a"
+
+    blank = BuyerCreateRequest(
+        full_name="A", phone="555-0100", markets=[{"state": "TN"}],
+        facebook_url="   ",
+    )
+    assert blank.facebook_url is None
+
+
+def test_buyer_update_request_normalizes_facebook_url():
+    upd = BuyerUpdateRequest(facebook_url="http://facebook.com/b")
+    assert upd.facebook_url == "http://facebook.com/b"
+    cleared = BuyerUpdateRequest(facebook_url="")
+    assert cleared.facebook_url is None
+
+
+def test_create_buyer_facebook_url_promotes_source():
+    async def run():
+        db = FakeDB()
+        service = BuyerService(db)
+        buyer = await service.create_buyer(
+            "FB Buyer", "555-0400", "fb@example.com",
+            [{"city": "Nashville", "state": "TN"}],
+            source="manual", organization_id="org-1",
+            facebook_url="https://facebook.com/fb.buyer",
+        )
+        assert buyer["source"] == "facebook"
+        assert buyer["facebook_url"] == "https://facebook.com/fb.buyer"
+
+    asyncio.run(run())
+
+
+def test_create_buyer_without_facebook_url_stays_manual():
+    async def run():
+        db = FakeDB()
+        service = BuyerService(db)
+        buyer = await service.create_buyer(
+            "Plain", "555-0401", "plain@example.com",
+            [{"city": "Nashville", "state": "TN"}],
+            source="manual", organization_id="org-1",
+        )
+        assert buyer["source"] == "manual"
+        assert buyer["facebook_url"] is None
+
+    asyncio.run(run())
+
+
+def test_create_buyer_non_manual_source_keeps_its_source():
+    async def run():
+        db = FakeDB()
+        service = BuyerService(db)
+        buyer = await service.create_buyer(
+            "Signup", "555-0402", "signup@example.com",
+            [{"city": "Nashville", "state": "TN"}],
+            source="public_form", organization_id="org-1",
+            facebook_url="https://facebook.com/signup",
+        )
+        # The URL is stored, but a signup buyer is never re-tagged 'facebook'.
+        assert buyer["source"] == "public_form"
+        assert buyer["facebook_url"] == "https://facebook.com/signup"
+
+    asyncio.run(run())
+
+
+def test_update_buyer_promotes_and_demotes_facebook_source():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="b1@example.com")
+        service = BuyerService(db)
+
+        promoted = await service.update_buyer(
+            "b-1", {"facebook_url": "https://facebook.com/b1"},
+            organization_id="org-1",
+        )
+        assert promoted["source"] == "facebook"
+        assert promoted["facebook_url"] == "https://facebook.com/b1"
+
+        demoted = await service.update_buyer(
+            "b-1", {"facebook_url": None}, organization_id="org-1",
+        )
+        assert demoted["source"] == "manual"
+        assert demoted["facebook_url"] is None
+
+    asyncio.run(run())
+
+
+def test_update_buyer_dialer_source_not_rewritten_by_facebook_url():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="b1@example.com", source="dialer")
+        service = BuyerService(db)
+        updated = await service.update_buyer(
+            "b-1", {"facebook_url": "https://facebook.com/b1"},
+            organization_id="org-1",
+        )
+        assert updated["source"] == "dialer"
+
+    asyncio.run(run())
+
+
+def test_list_buyers_search_type_source_market_filters():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="alice@example.com", full_name="Alice Anderson")
+        db.add_market("m-1", buyer_id="b-1", state="TN", city="Nashville")
+        db.add_buyer("b-2", email="bob@example.com", full_name="Bob Brown",
+                     buyer_type="developer", source="facebook",
+                     facebook_url="https://facebook.com/bob")
+        db.add_market("m-2", buyer_id="b-2", state="TX", city=None)
+        db.add_buyer("b-3", email="carol@example.com", full_name="Carol Clark",
+                     source="dialer", is_nationwide=1)
+        service = BuyerService(db)
+
+        rows, total = await service.list_buyers(organization_id="org-1", search="ali")
+        assert total == 1 and rows[0]["id"] == "b-1"
+
+        rows, _ = await service.list_buyers(organization_id="org-1", search="bob@")
+        assert [r["id"] for r in rows] == ["b-2"]
+
+        rows, _ = await service.list_buyers(organization_id="org-1", buyer_type="developer")
+        assert [r["id"] for r in rows] == ["b-2"]
+
+        rows, _ = await service.list_buyers(organization_id="org-1", source="dialer")
+        assert [r["id"] for r in rows] == ["b-3"]
+
+        # Nashville, TN matches b-1's city market; nationwide b-3 always matches.
+        rows, _ = await service.list_buyers(organization_id="org-1", market="Nashville, TN")
+        assert {r["id"] for r in rows} == {"b-1", "b-3"}
+
+        # A whole-state market (city NULL) matches any city in that state.
+        rows, _ = await service.list_buyers(organization_id="org-1", market="Dallas, TX")
+        assert {r["id"] for r in rows} == {"b-2", "b-3"}
+
+        rows, total = await service.list_buyers(organization_id="org-1", market="bad")
+        assert total == 0 and rows == []
+
+    asyncio.run(run())
+
+
+def test_router_list_buyers_passes_filters():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="alice@example.com", full_name="Alice")
+        db.add_buyer("b-2", email="bob@example.com", full_name="Bob", source="dialer")
+        result = await router_list_buyers(
+            _request(db), page=1, per_page=10,
+            source="dialer", current_user=_admin_user(),
+        )
+        assert result.total == 1
+        assert result.items[0].id == "b-2"
 
     asyncio.run(run())
