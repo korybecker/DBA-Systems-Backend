@@ -57,6 +57,8 @@ from sms.service import (
     SmsContactUnavailable,
     SmsOptedOut,
     SmsService,
+    SmsTemplateDuplicate,
+    SmsTemplateNotFound,
     SMS_CAMPAIGN_TEMPLATES,
 )
 from sms.schemas import BATCH_MAX_SENDS
@@ -1077,3 +1079,194 @@ def test_router_rail_includes_facebook_outbound_only(client, db):
     assert body["total"] == 1
     assert body["items"][0]["id"] == "conv-fb"
     assert body["items"][0]["last_message_direction"] == "outbound"
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 7. Template registry — CRUD + live resolution (sms_templates)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def _seed_templates(db):
+    """Seed two global sms_templates rows for the registry tests."""
+    db.add_sms_template(
+        "agent_missed_call", "Agent missed-call follow-up", "agent",
+        "{Hi|Hey} {{agent_name}}, about {{property_address}}. Reply STOP to opt out.",
+    )
+    db.add_sms_template(
+        "homeowner_offer", "Homeowner offer inquiry", "prospect",
+        "{Hi|Hello} {{homeowner_name}}, cash offer inquiry for "
+        "{{property_address}}. Reply STOP to unsubscribe.",
+    )
+
+
+def test_list_templates_org_override_shadows_global(db):
+    async def run():
+        _seed_templates(db)
+        db.add_sms_template(
+            "homeowner_offer", "Custom offer", "prospect",
+            "{Hi} {{homeowner_name}} — org override. Reply STOP.",
+            org="org-1",
+        )
+        svc = SmsService(db)
+        rows = await svc.list_sms_templates("org-1")
+        by_key = {r["template_key"]: r for r in rows}
+        assert set(by_key) == {"agent_missed_call", "homeowner_offer"}
+        # The org row shadows the global of the same key.
+        assert by_key["homeowner_offer"]["label"] == "Custom offer"
+        assert by_key["homeowner_offer"]["organization_id"] == "org-1"
+        # Another org still sees the shared global copy.
+        other = {r["template_key"]: r for r in await svc.list_sms_templates("org-2")}
+        assert other["homeowner_offer"]["label"] == "Homeowner offer inquiry"
+
+    asyncio.run(run())
+
+
+def test_resolve_template_body_falls_back_to_seed_constant(db):
+    """A pre-registry DB (no rows) still resolves the canonical keys."""
+    async def run():
+        svc = SmsService(db)
+        body = await svc.resolve_template_body("homeowner_offer", "org-1")
+        assert body and "cash offer inquiry" in body
+
+    asyncio.run(run())
+
+
+def test_create_update_delete_template_service(db):
+    async def run():
+        svc = SmsService(db)
+        created = await svc.create_sms_template(
+            template_key="custom_reactivation", label="Reactivation",
+            audience="prospect", body="{Hi} {{homeowner_name}} Reply STOP.",
+            organization_id="org-1", actor_id="op-1",
+        )
+        assert created["version"] == 1 and created["is_active"] in (1, True)
+        with pytest.raises(SmsTemplateDuplicate):
+            await svc.create_sms_template(
+                template_key="custom_reactivation", label="Dup",
+                audience="prospect", body="x Reply STOP.",
+                organization_id="org-1", actor_id="op-1",
+            )
+        updated = await svc.update_sms_template(
+            template_key="custom_reactivation", organization_id="org-1",
+            actor_id="op-1", patch={"label": "Reactivation v2"},
+        )
+        assert updated["label"] == "Reactivation v2"
+        assert updated["version"] == 2
+        assert await svc.delete_sms_template(
+            template_key="custom_reactivation", organization_id="org-1"
+        ) is True
+        assert await svc.resolve_sms_template("custom_reactivation", "org-1") is None
+        # Second delete is a no-op (already retired).
+        assert await svc.delete_sms_template(
+            template_key="custom_reactivation", organization_id="org-1"
+        ) is False
+
+    asyncio.run(run())
+
+
+def test_update_global_template_clones_org_override(db):
+    async def run():
+        _seed_templates(db)
+        svc = SmsService(db)
+        updated = await svc.update_sms_template(
+            template_key="homeowner_offer", organization_id="org-1",
+            actor_id="op-1", patch={"body": "{Hi} {{homeowner_name}} Reply STOP."},
+        )
+        # Editing a shared global clones an org-scoped override...
+        assert updated["organization_id"] == "org-1"
+        # ...leaving the global seed untouched for other orgs.
+        assert "cash offer inquiry" in db.sms_templates["tpl_homeowner_offer"]["body"]
+
+    asyncio.run(run())
+
+
+def test_batch_unknown_template_key_raises(db):
+    async def run():
+        svc = SmsService(db)
+        with pytest.raises(SmsTemplateNotFound):
+            await svc.send_batch(
+                template_key="does_not_exist", body=None,
+                recipients=[{"kind": "prospect", "entity_id": "lead-1"}],
+                user={"role": "admin", "username": "alice", "organization_id": "org-1"},
+                background_tasks=None,
+            )
+
+    asyncio.run(run())
+
+
+def test_batch_custom_template_resolves_variables(db):
+    """A DB-authored custom template resolves {{tokens}} (no leftover braces)."""
+    async def run():
+        db.add_sms_template(
+            "custom_reactivation", "Reactivation", "prospect",
+            "{Hi|Hello} {{homeowner_name}}, ready to talk about "
+            "{{property_address}}? Reply STOP to opt out.",
+            org="org-1",
+        )
+        svc = SmsService(db)
+        result = await svc.send_batch(
+            template_key="custom_reactivation", body=None,
+            recipients=[{"kind": "prospect", "entity_id": "lead-1"}],
+            user={"role": "admin", "username": "alice", "organization_id": "org-1"},
+            background_tasks=None,
+        )
+        assert result.queued_count == 1
+
+    asyncio.run(run())
+
+
+def test_router_template_crud_admin_gated(client, db):
+    _seed_templates(db)
+    admin = _login(client, "alice")
+
+    # List is readable by any authenticated operator.
+    resp = client.get("/api/sms/templates", headers=admin)
+    assert resp.status_code == 200
+    keys = {t["template_key"] for t in resp.json()["items"]}
+    assert {"agent_missed_call", "homeowner_offer"} <= keys
+
+    # Create (admin).
+    created = client.post("/api/sms/templates", headers=admin, json={
+        "template_key": "custom_x", "label": "Custom X",
+        "audience": "agent", "body": "{Hi} {{agent_name}} Reply STOP.",
+    })
+    assert created.status_code == 201, created.text
+    assert created.json()["template_key"] == "custom_x"
+
+    # Duplicate key -> 409 RFC 7807.
+    dup = client.post("/api/sms/templates", headers=admin, json={
+        "template_key": "custom_x", "label": "Again",
+        "audience": "agent", "body": "Hi Reply STOP.",
+    })
+    assert dup.status_code == 409
+    assert dup.json()["detail"]["type"].endswith("/sms-template-duplicate")
+
+    # PATCH edits the label.
+    patched = client.patch("/api/sms/templates/custom_x", headers=admin,
+                           json={"label": "Renamed"})
+    assert patched.status_code == 200
+    assert patched.json()["label"] == "Renamed"
+
+    # DELETE soft-deletes; a follow-up PATCH is 404.
+    assert client.delete("/api/sms/templates/custom_x", headers=admin).status_code == 204
+    assert client.patch("/api/sms/templates/custom_x", headers=admin,
+                        json={"label": "Nope"}).status_code == 404
+
+
+def test_router_template_writes_require_admin(client, db):
+    _seed_templates(db)
+    employee = _login(client, "bob")
+    resp = client.post("/api/sms/templates", headers=employee, json={
+        "template_key": "nope", "label": "N", "audience": "agent",
+        "body": "Hi Reply STOP.",
+    })
+    assert resp.status_code == 403
+
+
+def test_router_batch_unknown_template_422(client, db):
+    headers = _login(client, "alice")
+    resp = client.post("/api/sms/batch", headers=headers, json={
+        "template_key": "does_not_exist",
+        "recipients": [{"kind": "prospect", "entity_id": "lead-1"}],
+    })
+    assert resp.status_code == 422
+    assert resp.json()["detail"]["type"].endswith("/sms-template-not-found")

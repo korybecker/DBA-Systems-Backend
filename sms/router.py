@@ -27,7 +27,7 @@ import math
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
 
-from core.deps import ROLE_ADMIN, get_current_user, get_db
+from core.deps import ROLE_ADMIN, get_current_user, get_db, require_admin
 from core.errors import not_found, problem as create_problem_detail
 from sms.schemas import (
     SmsBatchRequest,
@@ -37,12 +37,185 @@ from sms.schemas import (
     SmsMessageItem,
     SmsMessagesResponse,
     SmsSendRequest,
+    SmsTemplateCreateRequest,
+    SmsTemplateItem,
+    SmsTemplateListResponse,
+    SmsTemplateUpdateRequest,
     SmsUnreadCounts,
     VALID_ENTITY_KINDS,
 )
-from sms.service import SmsBatchTooLarge, SmsContactUnavailable, SmsOptedOut, SmsService
+from sms.service import (
+    SmsBatchTooLarge,
+    SmsContactUnavailable,
+    SmsOptedOut,
+    SmsService,
+    SmsTemplateDuplicate,
+    SmsTemplateInvalid,
+    SmsTemplateNotFound,
+)
 
 router = APIRouter(prefix="/api/sms", tags=["sms"])
+
+
+def _template_item(row: dict) -> SmsTemplateItem:
+    """Map an sms_templates row to the API shape."""
+    return SmsTemplateItem(
+        id=str(row["id"]),
+        organization_id=row.get("organization_id"),
+        template_key=str(row["template_key"]),
+        label=str(row["label"]),
+        audience=row["audience"],
+        body=str(row["body"]),
+        version=int(row.get("version") or 1),
+        is_active=bool(row.get("is_active")),
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+    )
+
+
+@router.get(
+    "/templates",
+    response_model=SmsTemplateListResponse,
+    summary="List campaign text templates (org overrides shadowing globals)",
+)
+async def list_sms_templates(
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    GET /api/sms/templates
+
+    Active templates resolved for the caller's org (an org row shadows the
+    global seed of the same key). Drives the template pickers and the admin
+    CRUD table. Read is available to every authenticated operator; writes are
+    ADMIN-only.
+    """
+    service = SmsService(get_db(request))
+    rows = await service.list_sms_templates(
+        organization_id=current_user.get("organization_id")
+    )
+    return SmsTemplateListResponse(items=[_template_item(r) for r in rows])
+
+
+@router.post(
+    "/templates",
+    response_model=SmsTemplateItem,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a campaign text template (ADMIN only)",
+)
+async def create_sms_template(
+    request: Request,
+    data: SmsTemplateCreateRequest,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    POST /api/sms/templates
+
+    Create a new template for the admin's org. 409 when the key already
+    exists, 422 when the audience/body fails validation.
+    """
+    service = SmsService(get_db(request))
+    try:
+        row = await service.create_sms_template(
+            template_key=data.template_key,
+            label=data.label,
+            audience=data.audience,
+            body=data.body,
+            organization_id=current_user.get("organization_id"),
+            actor_id=current_user.get("operator_id"),
+        )
+    except SmsTemplateDuplicate as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=create_problem_detail(
+                status_code=409,
+                error_type="https://dba-system.example.com/errors/sms-template-duplicate",
+                title="Template Already Exists",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    except SmsTemplateInvalid as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/sms-template-invalid",
+                title="Invalid Template",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    return _template_item(row)
+
+
+@router.patch(
+    "/templates/{template_key}",
+    response_model=SmsTemplateItem,
+    summary="Update a campaign text template (ADMIN only)",
+)
+async def update_sms_template(
+    template_key: str,
+    request: Request,
+    data: SmsTemplateUpdateRequest,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    PATCH /api/sms/templates/{template_key}
+
+    Edit label/audience/body/is_active (ADMIN only). The key is immutable
+    (historical sends reference it). 404 when the key is unknown.
+    """
+    service = SmsService(get_db(request))
+    patch = data.model_dump(exclude_unset=True)
+    try:
+        row = await service.update_sms_template(
+            template_key=template_key,
+            organization_id=current_user.get("organization_id"),
+            actor_id=current_user.get("operator_id"),
+            patch=patch,
+        )
+    except SmsTemplateInvalid as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/sms-template-invalid",
+                title="Invalid Template",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    if row is None:
+        raise not_found("Campaign template not found.", instance=request.url.path)
+    return _template_item(row)
+
+
+@router.delete(
+    "/templates/{template_key}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Retire a campaign text template (ADMIN only)",
+)
+async def delete_sms_template(
+    template_key: str,
+    request: Request,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    DELETE /api/sms/templates/{template_key}
+
+    Soft-delete a template (ADMIN only). The row is never hard-deleted —
+    historical message_logs keep the key for audit. 404 when the key is
+    unknown.
+    """
+    service = SmsService(get_db(request))
+    ok = await service.delete_sms_template(
+        template_key=template_key,
+        organization_id=current_user.get("organization_id"),
+    )
+    if not ok:
+        raise not_found("Campaign template not found.", instance=request.url.path)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 def _send_scope_gate(request: Request, user: dict, kind: str) -> None:
@@ -160,6 +333,17 @@ async def send_sms_batch(
                 status_code=422,
                 error_type="https://dba-system.example.com/errors/sms-batch-too-large",
                 title="Batch Too Large",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    except SmsTemplateNotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/sms-template-not-found",
+                title="Unknown Template",
                 detail=str(exc),
                 instance=request.url.path,
             ),

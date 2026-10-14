@@ -57,6 +57,7 @@ class MockDB:
         self.messages: list[dict] = []
         self.reads: dict[tuple[str, str], str] = {}
         self.message_logs: list[dict] = []
+        self.sms_templates: dict[str, dict] = {}
 
     # ── seed helpers ────────────────────────────────────────────────────────
 
@@ -135,6 +136,33 @@ class MockDB:
             "operator_id": operator_id, "created_at": created_at or _now(),
         })
         return mid
+
+    def add_sms_template(self, template_key, label, audience, body,
+                         org=None, is_active=1, deleted_at=None, version=1,
+                         template_id=None):
+        """Seed one sms_templates row (global when org is None)."""
+        tid = template_id or (
+            f"tpl_{template_key}" if org is None else f"tpl_{org}_{template_key}"
+        )
+        now = _now()
+        self.sms_templates[tid] = {
+            "id": tid, "organization_id": org, "template_key": template_key,
+            "label": label, "audience": audience, "body": body,
+            "version": version, "is_active": is_active, "created_by": None,
+            "created_at": now, "updated_at": now, "deleted_at": deleted_at,
+        }
+        return tid
+
+    def _resolve_template(self, template_key, org):
+        """Org row shadows the global row of the same key (active only)."""
+        candidates = [
+            r for r in self.sms_templates.values()
+            if r["template_key"] == template_key and not r.get("deleted_at")
+            and r.get("is_active")
+            and (r["organization_id"] is None or r["organization_id"] == org)
+        ]
+        candidates.sort(key=lambda r: (r["organization_id"] is None, -(r.get("version") or 1)))
+        return dict(candidates[0]) if candidates else None
 
     # ── helpers for tests ───────────────────────────────────────────────────
 
@@ -323,10 +351,55 @@ class MockDB:
         # entity/phone lookups, so no thread state is lost.
         if "FROM sms_conversations" in q and "entity_kind != 'unknown'" in q:
             return None
+        # ── sms_templates registry (CRUD + batch template resolution) ─────
+        if q.startswith("SELECT * FROM sms_templates"):
+            template_key = str(params[0])
+            org = params[1] if len(params) > 1 else None
+            return self._resolve_template(template_key, org)
+        if q.startswith("INSERT INTO sms_templates"):
+            # (id, organization_id, template_key, label, audience, body,
+            #  version, is_active, created_by, created_at)
+            tid = str(params[0])
+            row = {
+                "id": tid, "organization_id": params[1],
+                "template_key": params[2], "label": params[3],
+                "audience": params[4], "body": params[5],
+                "version": int(params[6]), "is_active": int(params[7]),
+                "created_by": params[8], "created_at": params[9],
+                "updated_at": params[9], "deleted_at": None,
+            }
+            self.sms_templates[tid] = row
+            return dict(row)
+        if q.startswith("UPDATE sms_templates SET label = $1"):
+            # Fixed-column update (update_sms_template): label, audience, body,
+            # is_active, updated_at, id.
+            tid = str(params[5])
+            row = self.sms_templates.get(tid)
+            if row is None or row.get("deleted_at"):
+                return None
+            row["label"] = params[0]
+            row["audience"] = params[1]
+            row["body"] = params[2]
+            row["is_active"] = int(params[3])
+            row["version"] = int(row.get("version") or 1) + 1
+            row["updated_at"] = params[4]
+            return dict(row)
         raise AssertionError(f"MockDB.fetchrow unhandled: {q}")
 
     async def fetch(self, query, *params):
         q = _norm(query)
+        # sms_templates list (org overrides shadow globals; service dedups per
+        # key with NULLS LAST, so return org rows first).
+        if q.startswith("SELECT * FROM sms_templates"):
+            org = params[0] if params else None
+            rows = [
+                dict(r) for r in self.sms_templates.values()
+                if not r.get("deleted_at") and r.get("is_active")
+                and (r["organization_id"] is None or r["organization_id"] == org)
+            ]
+            rows.sort(key=lambda r: (r["template_key"], r["organization_id"] is None,
+                                     -(r.get("version") or 1)))
+            return rows
         # unread-count aggregation
         if "FROM sms_messages m" in q and "GROUP BY c.entity_kind" in q:
             operator_id = params[0]
@@ -585,6 +658,14 @@ class MockDB:
                 "created_at": params[5],
             })
             return "INSERT 0 1"
+        # ── sms_templates soft-delete (delete_sms_template) ──────────────────
+        if q.startswith("UPDATE sms_templates SET deleted_at"):
+            row = self.sms_templates.get(str(params[1]))
+            if row is None or row.get("deleted_at"):
+                return "UPDATE 0"
+            row["deleted_at"] = params[0]
+            row["updated_at"] = params[0]
+            return "UPDATE 1"
         # ── campaign list "Texted" stamping (SmsService._mark_lists_texted) ──
         if q.startswith("UPDATE campaign_lists SET last_texted_at"):
             org = params[2] if len(params) > 2 else None
