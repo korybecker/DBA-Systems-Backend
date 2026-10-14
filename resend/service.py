@@ -41,6 +41,8 @@ class ResendService:
         reply_to: Optional[str] = None,
         attachments: Optional[list[dict]] = None,
         from_email: Optional[str] = None,
+        from_name: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """
         Send an HTML email via Resend, optionally with file attachments.
@@ -57,6 +59,9 @@ class ResendService:
 
         `from_email` overrides the service default sender for this call only
         (buyer blasts use deals@; draft PDFs keep the shared default).
+        `from_name` overrides the display name (defaults to "Driven By Assets
+        Acquisitions"). `headers` adds extra RFC 5322 headers to the message —
+        used by the Marketing module for the CAN-SPAM List-Unsubscribe pair.
         """
         if not self.api_key:
             attach_desc = (
@@ -68,8 +73,9 @@ class ResendService:
             return {"id": f"resend_mock_{to_email}", "status": "SENT", "mock": True}
 
         sender = from_email or self.from_email
+        display_name = from_name or "Driven By Assets Acquisitions"
         payload: dict[str, object] = {
-            "from": f"Driven By Assets Acquisitions <{sender}>",
+            "from": f"{display_name} <{sender}>",
             "to": [to_email],
             "subject": subject,
             "html": html_body,
@@ -77,6 +83,8 @@ class ResendService:
         }
         if attachments:
             payload["attachments"] = attachments
+        if headers:
+            payload["headers"] = headers
 
         async with httpx.AsyncClient(timeout=30.0) as client:
             try:

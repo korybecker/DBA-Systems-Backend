@@ -50,6 +50,7 @@ from notifications.router import router as notifications_router
 from reports.router import router as reports_router
 from sms.router import router as sms_router
 from facebook_leads.router import router as facebook_leads_router
+from marketing.router import router as marketing_router
 
 
 # Global database pool for the app
@@ -96,6 +97,11 @@ def validate_required_config() -> None:
         print("[WARNING] R2 credentials not set — signed contracts are archived to the in-memory mock store only; GET /api/documents/{id}/pdf will not serve real files.")
     if not os.getenv("R2_BUCKET_AD"):
         print("[WARNING] R2_BUCKET_AD not set — Meta ad-creative assets resolve to the in-memory mock store; GET /api/leads/{id}/ad-creative will 404.")
+
+    # Marketing module CAN-SPAM: the physical postal address must be present in
+    # every commercial email footer. Not a secret — warn (mock-able in dev).
+    if not os.getenv("MARKETING_POSTAL_ADDRESS"):
+        print("[WARNING] MARKETING_POSTAL_ADDRESS not set — marketing email footers omit the CAN-SPAM postal address.")
 
     # Meta/Facebook Lead Ads (A-series). Signature verification is skipped when
     # FACEBOOK_APP_SECRET is unset; the handshake fails closed (500) when
@@ -174,6 +180,8 @@ async def add_security_headers(request: Request, call_next):
     path = request.url.path
     if not path.startswith("/api/loi/") and not (
         path.startswith("/api/documents/") and path.endswith("/pdf")
+    ) and not (
+        path.startswith("/api/marketing/") and path.endswith("/document")
     ) and path != "/api/documenso/preview-offer":
         response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
 
@@ -255,6 +263,7 @@ app.include_router(notifications_router)
 app.include_router(reports_router)
 app.include_router(sms_router)
 app.include_router(facebook_leads_router)
+app.include_router(marketing_router)
 
 @app.get("/")
 async def root():
