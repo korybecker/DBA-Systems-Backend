@@ -48,6 +48,20 @@ PROSPECT_NO_ANSWER_LIST_ID = "prospect-no-answer-list"
 PROSPECT_CALLBACKS_LIST_ID = "prospect-callbacks-list"
 PROSPECT_CALLBACKS_UNKNOWN_LIST_ID = "prospect-callbacks-unknown-list"
 
+# Offline overflow. When no operator in the organization currently has a live
+# WebRTC device, an inbound call is forwarded to the org's configured
+# offline_forward_number (e.g. a partner's personal cell) instead of ringing
+# browser clients that will never answer. The forwarded leg presents the
+# Twilio number the caller dialed as its caller ID so the receiving cell
+# recognises the business line.
+#
+# A presence row counts as "online" only while its heartbeat is this recent.
+# The frontend heartbeats while its SDK device is registered; the TTL bounds
+# how long a closed/crashed tab keeps counting as online when the clean
+# "offline" beacon never arrives.
+OFFLINE_FORWARD_TIMEOUT_SECONDS = 20
+PRESENCE_TTL_SECONDS = 90
+
 
 def _xml_attr(value: object) -> str:
     """
@@ -485,6 +499,96 @@ class CallService:
         message = (row["voicemail_tts_message"] or "").strip() or DEFAULT_VOICEMAIL_TTS_MESSAGE
         return enabled, message
 
+    # ══════════════════════════════════════════════════════════════════════════
+    # WebRTC presence + offline-call forwarding
+    # ══════════════════════════════════════════════════════════════════════════
+
+    async def set_presence(
+        self, operator_id: str | None, organization_id: str | None, online: bool
+    ) -> None:
+        """
+        Upsert one operator's WebRTC device presence heartbeat.
+
+        Called by the frontend while its Voice SDK device is registered and
+        when it unregisters/unloads. A row is interpreted as "online" only
+        while is_online = 1 AND last_seen_at is within PRESENCE_TTL_SECONDS, so
+        an unclean disconnect stops counting as online on its own.
+        """
+        if not operator_id:
+            return
+        await self.db.execute(
+            """
+            INSERT INTO operator_presence (
+                operator_id, organization_id, is_online, last_seen_at
+            )
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (operator_id) DO UPDATE SET
+                organization_id = EXCLUDED.organization_id,
+                is_online = EXCLUDED.is_online,
+                last_seen_at = EXCLUDED.last_seen_at
+            """,
+            str(operator_id),
+            organization_id,
+            1 if online else 0,
+            datetime.now(timezone.utc).isoformat(),
+        )
+
+    async def has_online_operator(self, organization_id: str | None) -> bool:
+        """
+        True when any operator in the organization has a fresh "online" presence.
+
+        A NULL/unknown org resolves to the default org, mirroring
+        _recordings_enabled / _voicemail_drop_settings so unknown-caller calls
+        use the same tenant's overflow settings.
+        """
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(seconds=PRESENCE_TTL_SECONDS)
+        ).isoformat()
+        row = await self.db.fetchval(
+            """
+            SELECT 1 FROM operator_presence
+            WHERE organization_id = $1 AND is_online = 1 AND last_seen_at > $2
+            LIMIT 1
+            """,
+            organization_id or DEFAULT_ORG_ID,
+            cutoff,
+        )
+        return row is not None
+
+    async def _offline_forward_number(self, organization_id: str | None) -> str | None:
+        """
+        The org's configured offline-forward number, or None when unset.
+
+        A blank/NULL stored value (or a missing org row) means the overflow is
+        disabled and the inbound call follows the normal client-ring path.
+        """
+        row = await self.db.fetchrow(
+            "SELECT offline_forward_number FROM organizations WHERE id = $1",
+            organization_id or DEFAULT_ORG_ID,
+        )
+        if not row:
+            return None
+        return (row["offline_forward_number"] or "").strip() or None
+
+    @staticmethod
+    def _offline_forward_twiml(to_number: str | None, forward_number: str) -> str:
+        """
+        TwiML that dials the offline-forward number (a PSTN cell) directly.
+
+        callerId is the Twilio number the caller dialed (the inbound request's
+        `To`) — a valid caller ID by Twilio's rules and exactly what the
+        receiving cell recognises as the business line. The `action` points at
+        the standard fallback so an unanswered forward still plays voicemail
+        and lands the caller on the Callbacks list.
+        """
+        caller_id_attr = f' callerId="{_xml_attr(to_number)}"' if to_number else ""
+        return f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Dial{caller_id_attr} timeout="{OFFLINE_FORWARD_TIMEOUT_SECONDS}" action="/api/twilio/webhooks/voice/fallback">
+        <Number>{_xml_attr(forward_number)}</Number>
+    </Dial>
+</Response>"""
+
     async def opt_out_by_phone(self, from_number: str) -> None:
         """Permanently flag a lead as do-not-contact (Rule 4)."""
         await self.db.execute(
@@ -893,6 +997,18 @@ class CallService:
                 VALUES ($1, $2, $3, $4, 'inbound', $5)
                 ON CONFLICT (call_sid) DO NOTHING
             """, log_id, call_sid, lead_id, agent_id, now)
+
+        # 2b. Offline overflow: when no operator in the caller's org has a live
+        # WebRTC device, ring the configured offline-forward number (e.g. the
+        # owner's cell) instead of the browser clients that will never answer.
+        # The forwarded leg's caller ID is the number the caller dialed, so the
+        # receiving cell recognises the business line; an unanswered forward
+        # still falls through to the standard voicemail/fallback handler.
+        forward_number = await self._offline_forward_number(organization_id)
+        if forward_number and not await self.has_online_operator(organization_id):
+            # P2-7: no phone numbers in logs (PII) — CallSid correlates the call.
+            print(f"[OFFLINE FORWARD] Routing inbound call to offline forward number (CallSid: {call_sid})")
+            return self._offline_forward_twiml(to_number, forward_number)
 
         # 3. Construct recording callback URL with query parameters
         query_params = []

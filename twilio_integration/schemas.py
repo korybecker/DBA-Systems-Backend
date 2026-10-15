@@ -5,7 +5,7 @@ Request models and constants for the Twilio integration endpoints.
 
 from __future__ import annotations
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 # Canonical disposition values — constrained at write time so analytics
@@ -36,4 +36,19 @@ class MockCallRequest(BaseModel):
     """Simulated call bootstrap (dev only) - optional lead/agent attribution."""
     lead_id: str | None = None
     agent_id: str | None = None
+
+
+class PresenceRequest(BaseModel):
+    """
+    WebRTC device presence heartbeat (POST /api/twilio/presence).
+
+    The frontend reports `online=True` while its Voice SDK device is
+    registered and `online=False` when it unregisters/unloads. Presence drives
+    the offline call-forwarding overflow, so a stale heartbeat must expire
+    (CallService.PRESENCE_TTL_SECONDS) rather than depend on a clean beacon.
+    """
+    online: bool = Field(
+        ...,
+        description="True while this operator's WebRTC device is registered.",
+    )
 

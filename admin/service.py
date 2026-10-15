@@ -424,7 +424,8 @@ class AdminService:
         row = await self.db.fetchrow(
             """
             SELECT call_recordings_enabled, auto_tts_voicemail_enabled,
-                   voicemail_tts_message, facebook_lead_sms_numbers
+                   voicemail_tts_message, facebook_lead_sms_numbers,
+                   offline_forward_number
             FROM organizations WHERE id = $1
             """,
             self._settings_org(organization_id),
@@ -435,6 +436,7 @@ class AdminService:
                 "auto_tts_voicemail_enabled": True,
                 "voicemail_tts_message": DEFAULT_VOICEMAIL_TTS_MESSAGE,
                 "facebook_lead_sms_numbers": [],
+                "offline_forward_number": "",
             }
         # Defensive normalization at the boundary: a blank/missing stored
         # script falls back to the default rather than sending empty TTS.
@@ -446,6 +448,7 @@ class AdminService:
             "facebook_lead_sms_numbers": parse_sms_numbers(
                 row["facebook_lead_sms_numbers"]
             ),
+            "offline_forward_number": (row["offline_forward_number"] or "").strip(),
         }
 
     async def update_org_settings(
@@ -455,6 +458,7 @@ class AdminService:
         auto_tts_voicemail_enabled: Optional[bool] = None,
         voicemail_tts_message: Optional[str] = None,
         facebook_lead_sms_numbers: Optional[list[str]] = None,
+        offline_forward_number: Optional[str] = None,
     ) -> dict:
         """
         Persist the organization's telephony and lead-alert settings.
@@ -487,19 +491,29 @@ class AdminService:
             else None
         )
 
+        # Offline-forward number: None means "leave unchanged" (COALESCE); an
+        # explicit "" clears it (empty strings survive COALESCE, unlike NULL).
+        forward_number = (
+            offline_forward_number.strip()
+            if offline_forward_number is not None
+            else None
+        )
+
         await self.db.execute(
             """
             INSERT INTO organizations (
                 id, name, is_approved, created_at,
                 call_recordings_enabled, auto_tts_voicemail_enabled,
-                voicemail_tts_message, facebook_lead_sms_numbers
+                voicemail_tts_message, facebook_lead_sms_numbers,
+                offline_forward_number
             )
-            VALUES ($1, $2, 0, $3, COALESCE($4, 1), COALESCE($5, 1), COALESCE($6, $7), COALESCE($8, '[]'))
+            VALUES ($1, $2, 0, $3, COALESCE($4, 1), COALESCE($5, 1), COALESCE($6, $7), COALESCE($8, '[]'), $9)
             ON CONFLICT (id) DO UPDATE SET
                 call_recordings_enabled = COALESCE($4, organizations.call_recordings_enabled),
                 auto_tts_voicemail_enabled = COALESCE($5, organizations.auto_tts_voicemail_enabled),
                 voicemail_tts_message = COALESCE($6, organizations.voicemail_tts_message),
-                facebook_lead_sms_numbers = COALESCE($8, organizations.facebook_lead_sms_numbers)
+                facebook_lead_sms_numbers = COALESCE($8, organizations.facebook_lead_sms_numbers),
+                offline_forward_number = COALESCE($9, organizations.offline_forward_number)
             """,
             org_id, org_id, now,
             _bit(call_recordings_enabled),
@@ -507,5 +521,6 @@ class AdminService:
             message,
             DEFAULT_VOICEMAIL_TTS_MESSAGE,
             numbers_json,
+            forward_number,
         )
         return await self.get_org_settings(organization_id)

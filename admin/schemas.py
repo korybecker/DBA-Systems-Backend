@@ -134,6 +134,11 @@ class OrgSettingsResponse(BaseModel):
         description="Phone numbers that receive Meta/Facebook lead SMS alerts "
                     "(empty disables the alerts).",
     )
+    offline_forward_number: str = Field(
+        ...,
+        description="Phone number that receives inbound calls while no operator "
+                    "is online in the CRM (empty disables the overflow).",
+    )
 
 
 class OrgSettingsUpdateRequest(BaseModel):
@@ -166,6 +171,13 @@ class OrgSettingsUpdateRequest(BaseModel):
                     "numbers (up to 20; an empty list clears them). Omit to "
                     "leave the current numbers unchanged.",
     )
+    offline_forward_number: Optional[str] = Field(
+        default=None,
+        max_length=32,
+        description="Forward inbound calls to this number while no operator is "
+                    "online. An empty string clears the overflow; omit to "
+                    "leave the current value unchanged.",
+    )
 
     @field_validator("facebook_lead_sms_numbers")
     @classmethod
@@ -173,3 +185,18 @@ class OrgSettingsUpdateRequest(BaseModel):
         if v is None:
             return None
         return _normalize_sms_numbers(v)
+
+    @field_validator("offline_forward_number")
+    @classmethod
+    def _validate_offline_forward_number(cls, v: Optional[str]) -> Optional[str]:
+        # Empty string is a deliberate "clear the overflow"; a non-empty value
+        # must be a phone number (same 10–15 digit rule as the SMS alerts).
+        if v is None:
+            return None
+        number = v.strip()
+        if number == "":
+            return ""
+        digits = _PHONE_DIGITS_RE.sub("", number)
+        if not 10 <= len(digits) <= 15:
+            raise ValueError(f"Invalid phone number: {v}")
+        return number

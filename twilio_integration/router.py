@@ -12,7 +12,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from auth.service import AuthService
 from core.deps import ROLE_ADMIN, get_db, get_current_user, get_scoped_operator_ids
 from core.errors import problem as create_problem_detail, not_found
-from .schemas import MockCallRequest, DispositionCleanupRequest, AttributeCallRequest
+from .schemas import MockCallRequest, DispositionCleanupRequest, AttributeCallRequest, PresenceRequest
 from .security import verify_twilio_signature
 from .service import CallService, get_twilio_service, get_voice_token_ttl_seconds
 
@@ -52,6 +52,36 @@ async def get_voice_token(current_user: dict = Depends(get_current_user)):
             status_code=500,
             detail="Failed to generate Twilio token."
         )
+
+
+@router.post(
+    "/presence",
+    status_code=204,
+    summary="Report this operator's WebRTC device presence",
+    responses={401: {"description": "Authentication Failed"}},
+)
+async def report_presence(
+    req: PresenceRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Presence heartbeat for the WebRTC dialer.
+
+    The frontend reports online while its Voice SDK device is registered and
+    offline when it unregisters/unloads. Inbound calls are forwarded to the
+    org's offline-forward number while NO operator is online (see
+    CallService.handle_inbound_voice), so the heartbeat must be sent regularly
+    and cleared promptly. Protected: keyed to the authenticated operator.
+    """
+    service = CallService(get_db(request))
+    await service.set_presence(
+        operator_id=current_user.get("operator_id") or current_user.get("username"),
+        organization_id=current_user.get("organization_id"),
+        online=req.online,
+    )
+    return Response(status_code=204)
+
 
 @router.post("/webhooks/sms")
 async def inbound_sms_webhook(

@@ -243,5 +243,6 @@ async def update_settings(
         auto_tts_voicemail_enabled=data.auto_tts_voicemail_enabled,
         voicemail_tts_message=data.voicemail_tts_message,
         facebook_lead_sms_numbers=data.facebook_lead_sms_numbers,
+        offline_forward_number=data.offline_forward_number,
     )
     return OrgSettingsResponse(**settings)
