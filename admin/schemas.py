@@ -82,6 +82,13 @@ class EmployeeUpdateRequest(BaseModel):
     role: Optional[str] = None
     prospect_dialer_access: Optional[bool] = None
     agent_dialer_access: Optional[bool] = None
+    receives_inbound_calls: Optional[bool] = Field(
+        default=None,
+        description="Whether this operator is rung by inbound calls and counted "
+                    "as 'online' for offline call forwarding. Set false for "
+                    "accounts (e.g. an app/ops admin) that should not receive "
+                    "inbound calls or block the forward.",
+    )
     # manager_id follows clear-vs-ignore PATCH semantics: omitted = unchanged,
     # explicit null = clear the assignment (see model_dump(exclude_unset=True)
     # in the router).
@@ -106,6 +113,12 @@ class EmployeeResponse(BaseModel):
     is_active: bool
     prospect_dialer_access: bool
     agent_dialer_access: bool
+    receives_inbound_calls: bool = Field(
+        default=True,
+        description="Whether this operator is rung by inbound calls and counted "
+                    "as 'online' for offline call forwarding. Opt an app/ops "
+                    "admin out so their presence never blocks the forward.",
+    )
     manager_id: Optional[str] = None
     manager_name: Optional[str] = None
     claimed_lists: list[ClaimedListInfo] = []

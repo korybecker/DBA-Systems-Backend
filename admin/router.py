@@ -152,6 +152,7 @@ async def update_employee(
             role=data.role,
             prospect_dialer_access=data.prospect_dialer_access,
             agent_dialer_access=data.agent_dialer_access,
+            receives_inbound_calls=data.receives_inbound_calls,
             manager_id=patch_fields.get("manager_id"),
             manager_id_set="manager_id" in patch_fields,
         )

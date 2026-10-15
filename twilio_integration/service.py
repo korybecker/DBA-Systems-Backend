@@ -535,8 +535,12 @@ class CallService:
 
     async def has_online_operator(self, organization_id: str | None) -> bool:
         """
-        True when any operator in the organization has a fresh "online" presence.
+        True when any INBOUND-CALL-ELIGIBLE operator in the organization has a
+        fresh "online" presence.
 
+        Only operators with operators.receives_inbound_calls = 1 count — an
+        app/ops admin who has opted out never blocks offline forwarding, so a
+        call still reaches the configured forward cell while they are online.
         A NULL/unknown org resolves to the default org, mirroring
         _recordings_enabled / _voicemail_drop_settings so unknown-caller calls
         use the same tenant's overflow settings.
@@ -546,8 +550,15 @@ class CallService:
         ).isoformat()
         row = await self.db.fetchval(
             """
-            SELECT 1 FROM operator_presence
-            WHERE organization_id = $1 AND is_online = 1 AND last_seen_at > $2
+            SELECT 1
+            FROM operator_presence p
+            JOIN operators o ON o.id = p.operator_id
+            WHERE p.organization_id = $1
+              AND p.is_online = 1
+              AND p.last_seen_at > $2
+              AND o.deleted_at IS NULL
+              AND COALESCE(o.is_active, 1) = 1
+              AND COALESCE(o.receives_inbound_calls, 1) = 1
             LIMIT 1
             """,
             organization_id or DEFAULT_ORG_ID,
@@ -998,9 +1009,11 @@ class CallService:
                 ON CONFLICT (call_sid) DO NOTHING
             """, log_id, call_sid, lead_id, agent_id, now)
 
-        # 2b. Offline overflow: when no operator in the caller's org has a live
-        # WebRTC device, ring the configured offline-forward number (e.g. the
-        # owner's cell) instead of the browser clients that will never answer.
+        # 2b. Offline overflow: when no inbound-call-eligible operator in the
+        # caller's org has a live WebRTC device, ring the configured
+        # offline-forward number (e.g. the owner's cell) instead of the browser
+        # clients that will never answer. An app/ops admin who does not answer
+        # calls is opted out via receives_inbound_calls and never blocks this.
         # The forwarded leg's caller ID is the number the caller dialed, so the
         # receiving cell recognises the business line; an unanswered forward
         # still falls through to the standard voicemail/fallback handler.
@@ -1042,10 +1055,14 @@ class CallService:
 
     async def _inbound_client_dial_targets(self, organization_id: str | None) -> str:
         """
-        Build <Client> elements for active operators in the caller's organization.
+        Build <Client> elements for inbound-call-eligible operators in the
+        caller's organization.
 
-        Never rings every operator in the DB (cross-tenant leak). Unknown callers
-        (no org) dial only TWILIO_DEFAULT_CLIENT_IDENTITY or the legacy "admin"
+        Never rings every operator in the DB (cross-tenant leak). Only
+        operators with receives_inbound_calls = 1 are rung, so an app/ops admin
+        who does not answer calls is not disturbed (and does not need to be, as
+        they are also excluded from has_online_operator). Unknown callers (no
+        org) dial only TWILIO_DEFAULT_CLIENT_IDENTITY or the legacy "admin"
         seed identity so busy soft-reject disposition stays meaningful.
         """
         identities: list[str] = []
@@ -1067,6 +1084,7 @@ class CallService:
                 SELECT username FROM operators
                 WHERE deleted_at IS NULL
                   AND COALESCE(is_active, 1) = 1
+                  AND COALESCE(receives_inbound_calls, 1) = 1
                   AND organization_id = $1
                 ORDER BY username
                 """,

@@ -85,7 +85,7 @@ class MockDB:
         }
 
     def add_operator(self, op_id, username, role="employee", org_id="org-1",
-                     is_active=1):
+                     is_active=1, receives_calls=1):
         self.operators[op_id] = {
             "id": op_id, "username": username,
             "password_hash": _hash("Password123!"),
@@ -94,6 +94,7 @@ class MockDB:
             "first_name": "Test", "last_name": "User", "role": role,
             "organization_id": org_id, "is_active": is_active,
             "prospect_dialer_access": 1, "agent_dialer_access": 1,
+            "receives_inbound_calls": receives_calls,
         }
 
     def add_lead(self, lead_id, owner_phone=None, organization_id=None,
@@ -174,25 +175,31 @@ class MockDB:
 
     async def fetchval(self, query, *params):
         q = " ".join(query.split())
-        # CallService.has_online_operator
+        # CallService.has_online_operator — only inbound-eligible operators count
         if "SELECT 1 FROM operator_presence" in q:
             org_id, cutoff = str(params[0]), str(params[1])
             for row in self.presence.values():
-                if (row["organization_id"] == org_id and row["is_online"]
+                if not (row["organization_id"] == org_id and row["is_online"]
                         and row["last_seen_at"] > cutoff):
+                    continue
+                op = self.operators.get(row["operator_id"], {})
+                if (op.get("deleted_at") is None
+                        and op.get("is_active", 1)
+                        and op.get("receives_inbound_calls", 1)):
                     return 1
             return None
         raise AssertionError(f"Unexpected fetchval: {q}")
 
     async def fetch(self, query, *params):
         q = " ".join(query.split())
-        # _inbound_client_dial_targets
+        # _inbound_client_dial_targets — only inbound-eligible operators ring
         if "SELECT username FROM operators" in q:
             org_id = str(params[0])
             rows = [
                 {"username": op["username"]}
                 for op in self.operators.values()
                 if op.get("deleted_at") is None and op.get("is_active")
+                and op.get("receives_inbound_calls", 1)
                 and op.get("organization_id") == org_id
             ]
             rows.sort(key=lambda r: r["username"])
@@ -369,6 +376,51 @@ async def _run_forwarding_scenario():
     return True
 
 
+async def _run_eligibility_scenario():
+    """
+    Only operators with receives_inbound_calls = 1 are rung and counted as
+    online. An app/ops admin who opts out never blocks the forward.
+    """
+    db = MockDB()
+    svc = CallService(db, twilio=FakeTwilioService())
+    partner = "+15559990000"
+    db.add_org("org-1", offline_forward_number=partner)
+    db.add_operator("op-admin", "appadmin", role="admin", org_id="org-1",
+                    receives_calls=0)
+    db.add_operator("op-partner", "partner", role="admin", org_id="org-1",
+                    receives_calls=1)
+    db.add_lead("lead-1", owner_phone="+15550001111", organization_id="org-1")
+
+    # App admin online, partner offline -> presence ignored -> forward.
+    db.add_presence("op-admin", "org-1", online=True, last_seen_at=_iso_ago(5))
+    assert await svc.has_online_operator("org-1") is False
+    twiml = await svc.handle_inbound_voice(
+        from_number="+15550001111", to_number="+15005550001", call_sid="CA-E1",
+    )
+    assert f"<Number>{partner}</Number>" in twiml
+    assert "<Client>" not in twiml
+
+    # Partner comes online -> normal ring, and ONLY the partner is rung.
+    db.add_presence("op-partner", "org-1", online=True, last_seen_at=_iso_ago(5))
+    assert await svc.has_online_operator("org-1") is True
+    twiml = await svc.handle_inbound_voice(
+        from_number="+15550001111", to_number="+15005550001", call_sid="CA-E2",
+    )
+    assert "<Client>partner</Client>" in twiml
+    assert "appadmin" not in twiml
+    assert f"<Number>{partner}</Number>" not in twiml
+
+    # Partner drops while the app admin stays online -> forward again.
+    db.presence["op-partner"]["last_seen_at"] = _iso_ago(PRESENCE_TTL_SECONDS + 10)
+    assert await svc.has_online_operator("org-1") is False
+    twiml = await svc.handle_inbound_voice(
+        from_number="+15550001111", to_number="+15005550001", call_sid="CA-E3",
+    )
+    assert f"<Number>{partner}</Number>" in twiml
+
+    return True
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # HTTP surfaces: admin settings + presence endpoint
 # ─────────────────────────────────────────────────────────────────────────────
@@ -461,6 +513,10 @@ def test_offline_forwarding_service():
     asyncio.run(_run_forwarding_scenario())
 
 
+def test_inbound_call_eligibility():
+    asyncio.run(_run_eligibility_scenario())
+
+
 def test_offline_forward_settings_http():
     _run_settings_http_scenario()
 
@@ -472,6 +528,7 @@ def test_presence_endpoint_http():
 if __name__ == "__main__":
     asyncio.run(_run_presence_scenario())
     asyncio.run(_run_forwarding_scenario())
+    asyncio.run(_run_eligibility_scenario())
     _run_settings_http_scenario()
     _run_presence_http_scenario()
     print("ALL OFFLINE-FORWARD / PRESENCE SCENARIOS PASSED")

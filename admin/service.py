@@ -115,6 +115,7 @@ class AdminService:
             """
             SELECT o.id, o.username, o.email, o.first_name, o.last_name, o.role,
                    o.is_active, o.prospect_dialer_access, o.agent_dialer_access,
+                   o.receives_inbound_calls,
                    o.created_at, o.manager_id,
                    TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name
             FROM operators o
@@ -159,6 +160,7 @@ class AdminService:
                     "is_active": bool(emp.get("is_active", 1)),
                     "prospect_dialer_access": bool(emp.get("prospect_dialer_access", 1)),
                     "agent_dialer_access": bool(emp.get("agent_dialer_access", 1)),
+                    "receives_inbound_calls": bool(emp.get("receives_inbound_calls", 1)),
                     "manager_id": emp.get("manager_id"),
                     "manager_name": emp.get("manager_name") or None,
                     "claimed_lists": claims_by_user.get(emp["id"], []),
@@ -256,6 +258,7 @@ class AdminService:
             "is_active": True,
             "prospect_dialer_access": prospect_dialer_access,
             "agent_dialer_access": agent_dialer_access,
+            "receives_inbound_calls": True,
             "manager_id": manager_id,
             "manager_name": manager_name,
             "claimed_lists": [],
@@ -271,6 +274,7 @@ class AdminService:
         role: Optional[str] = None,
         prospect_dialer_access: Optional[bool] = None,
         agent_dialer_access: Optional[bool] = None,
+        receives_inbound_calls: Optional[bool] = None,
         manager_id: Optional[str] = None,
         manager_id_set: bool = False,
     ) -> dict:
@@ -296,7 +300,8 @@ class AdminService:
                     """
                     SELECT o.id, o.username, o.email, o.first_name, o.last_name,
                            o.role, o.is_active, o.prospect_dialer_access,
-                           o.agent_dialer_access, o.created_at, o.manager_id,
+                           o.agent_dialer_access, o.receives_inbound_calls,
+                           o.created_at, o.manager_id,
                            TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name
                     FROM operators o
                     LEFT JOIN operators m ON m.id = o.manager_id
@@ -319,6 +324,10 @@ class AdminService:
                 new_agent = (
                     emp["agent_dialer_access"] if agent_dialer_access is None
                     else (1 if agent_dialer_access else 0)
+                )
+                new_receives_calls = (
+                    emp.get("receives_inbound_calls", 1) if receives_inbound_calls is None
+                    else (1 if receives_inbound_calls else 0)
                 )
 
                 # Manager reassignment: validate the target (existence, org,
@@ -343,10 +352,11 @@ class AdminService:
                     UPDATE operators
                     SET is_active = $1, role = $2,
                         prospect_dialer_access = $3, agent_dialer_access = $4,
-                        manager_id = $5
-                    WHERE id = $6
+                        receives_inbound_calls = $5, manager_id = $6
+                    WHERE id = $7
                     """,
-                    new_is_active, new_role, new_prospect, new_agent, new_manager_id, employee_id,
+                    new_is_active, new_role, new_prospect, new_agent,
+                    new_receives_calls, new_manager_id, employee_id,
                 )
 
                 # A deactivated caller must never keep lists locked.
@@ -395,6 +405,7 @@ class AdminService:
             "is_active": bool(new_is_active),
             "prospect_dialer_access": bool(new_prospect),
             "agent_dialer_access": bool(new_agent),
+            "receives_inbound_calls": bool(new_receives_calls),
             "manager_id": new_manager_id,
             "manager_name": new_manager_name,
             "claimed_lists": [
