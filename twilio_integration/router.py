@@ -86,16 +86,22 @@ async def report_presence(
 @router.post("/webhooks/sms")
 async def inbound_sms_webhook(
     request: Request,
+    background_tasks: BackgroundTasks,
     _verified: None = Depends(verify_twilio_signature),
 ):
     """
-    Twilio posts here when an SMS arrives on a Messaging Service number.
+    Twilio posts here when an SMS or MMS arrives on a Messaging Service number.
 
     The route REGISTERED in the Twilio Messaging Service Request URL
     (https://dba-systems-backend.onrender.com/api/twilio/webhooks/sms) must
     stay — this handler delegates to SmsService.handle_inbound_sms which owns
     the consent-keyword logic (STOP/STOPALL/UNSUBSCRIBE/CANCEL/END/QUIT,
     START/YES/UNSTOP, HELP), inbound storage, and sms.received notifications.
+
+    MMS attachments (NumMedia / MediaUrl{i} / MediaContentType{i}) are parsed
+    here and handed to the service, which stores the message row synchronously
+    and downloads/stores the media in a BackgroundTask — the ACK is never held
+    open while attachments are fetched from Twilio.
     PUBLIC (Twilio-originated): X-Twilio-Signature verified (P1-1).
 
     P2-7: never log From/Body (PII) — MessageSid only.
@@ -104,6 +110,24 @@ async def inbound_sms_webhook(
     # P2-7: no payload logging (PII) — MessageSid is a pseudonymous reference.
     print(f"💬 Inbound SMS webhook received (MessageSid: {form_data.get('MessageSid')})")
 
+    # Twilio sends NumMedia and one MediaUrl{i}/MediaContentType{i} pair per
+    # attachment (zero-based). Parse defensively — a malformed NumMedia must
+    # never break the ACK for the text portion of the message.
+    media: list[dict] = []
+    try:
+        num_media = int(form_data.get("NumMedia") or 0)
+    except (TypeError, ValueError):
+        num_media = 0
+    for i in range(max(0, num_media)):
+        media_url = form_data.get(f"MediaUrl{i}")
+        if not media_url:
+            continue
+        media.append({
+            "ordinal": i,
+            "url": media_url,
+            "content_type": form_data.get(f"MediaContentType{i}"),
+        })
+
     from sms.service import SmsService
 
     service = SmsService(get_db(request))
@@ -111,6 +135,8 @@ async def inbound_sms_webhook(
         from_number=form_data.get("From"),
         body=form_data.get("Body"),
         message_sid=form_data.get("MessageSid"),
+        media=media or None,
+        background_tasks=background_tasks,
     )
 
     # Empty TwiML ACK so Twilio knows we received it.

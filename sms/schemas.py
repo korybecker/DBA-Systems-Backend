@@ -44,6 +44,22 @@ BATCH_MAX_SENDS = 500
 # so a composer can never submit a body the API would reject with a 422.
 SMS_BODY_MAX = 2000
 
+# Outbound media (image) rules. Only these types may be attached to a send —
+# all three are universally MMS-eligible and web-renderable. Inbound media is
+# NOT restricted to this set (hands-free formats like HEIC are accepted and
+# converted server-side); this gate is outbound-only.
+OUTBOUND_IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/gif"})
+
+# Twilio MMS media limits: <= 5 MB per message and <= 10 media URLs per message.
+# Mirrored on the upload endpoint (rejects an oversized/unknown-type file) and
+# on the send schema (caps media_ids per message).
+SMS_MEDIA_MAX_BYTES = 5 * 1024 * 1024
+SMS_MEDIA_MAX_ATTACHMENTS = 10
+
+# Preview/label used when a message carries media but no caption text, so the
+# conversation rail, notifications, and empty bubbles never render blank.
+MEDIA_ONLY_PLACEHOLDER = "[Photo]"
+
 # Consent keywords — EXACT match on the trimmed, uppercased body.
 OPT_OUT_KEYWORDS = frozenset({"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT"})
 OPT_IN_KEYWORDS = frozenset({"START", "YES", "UNSTOP"})
@@ -84,24 +100,50 @@ VALID_MESSAGE_DIRECTIONS = frozenset({"inbound", "outbound"})
 # ── Request models ───────────────────────────────────────────────────────────
 
 class SmsSendRequest(BaseModel):
-    """One 1:1 SMS to a resolved agent, prospect, or buyer."""
+    """One 1:1 message to a resolved agent, prospect, or buyer.
+
+    Carries either a text body, one or more previously-uploaded media ids, or
+    both — an image-only message (media_ids with an empty body) is valid.
+    """
 
     entity_kind: Literal["agent", "prospect", "buyer"] = Field(
         ..., description="Which entity table the recipient belongs to."
     )
     entity_id: str = Field(..., description="agents.id / leads.id / buyers.id of the recipient.")
     body: str = Field(
-        ..., min_length=1, max_length=SMS_BODY_MAX,
-        description=f"Message body (1..={SMS_BODY_MAX} characters after strip).",
+        default="", max_length=SMS_BODY_MAX,
+        description=f"Message body (optional when media_ids are present); <= {SMS_BODY_MAX} characters.",
+    )
+    media_ids: list[str] = Field(
+        default_factory=list, max_length=SMS_MEDIA_MAX_ATTACHMENTS,
+        description=(
+            "Ids returned by POST /api/sms/media. Images only; "
+            f"at most {SMS_MEDIA_MAX_ATTACHMENTS} per message."
+        ),
     )
 
     @field_validator("body")
     @classmethod
     def _strip_body(cls, v: str) -> str:
-        body = v.strip()
-        if not body:
-            raise ValueError("body must not be blank")
-        return body
+        return (v or "").strip()
+
+    @field_validator("media_ids")
+    @classmethod
+    def _dedupe_media_ids(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for mid in v:
+            mid = (mid or "").strip()
+            if mid and mid not in seen:
+                seen.add(mid)
+                out.append(mid)
+        return out
+
+    @model_validator(mode="after")
+    def _require_content(self) -> "SmsSendRequest":
+        if not self.body and not self.media_ids:
+            raise ValueError("A message must have a body or at least one attachment.")
+        return self
 
 
 class SmsBatchRecipient(BaseModel):
@@ -289,6 +331,32 @@ class SmsTemplateListResponse(BaseModel):
     items: list[SmsTemplateItem]
 
 
+class SmsMessageMediaItem(BaseModel):
+    """One stored attachment on a message.
+
+    The bytes are streamed from GET /api/sms/media/{id}; the client fetches
+    each id to a blob URL so the JWT never appears in an <img> query string.
+    """
+
+    id: str
+    content_type: str
+    byte_size: int
+    filename: str | None = None
+
+
+class SmsMediaUploadResponse(BaseModel):
+    """Result of POST /api/sms/media — a staged outbound image upload.
+
+    `id` is passed back inside SmsSendRequest.media_ids to attach the image to
+    a message.
+    """
+
+    id: str
+    content_type: str
+    byte_size: int
+    filename: str | None = None
+
+
 class SmsMessageItem(BaseModel):
     """One message row in a conversation thread."""
 
@@ -298,6 +366,10 @@ class SmsMessageItem(BaseModel):
     body: str
     status: Literal["sent", "delivered", "failed"]
     created_at: str
+    # Attachment count stamped at insert time. When it exceeds len(media) the
+    # client renders a placeholder while the background download finishes.
+    num_media: int = 0
+    media: list[SmsMessageMediaItem] = Field(default_factory=list)
 
 
 class SmsConversationItem(BaseModel):

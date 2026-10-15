@@ -25,7 +25,18 @@ from __future__ import annotations
 
 import math
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
 
 from core.deps import ROLE_ADMIN, get_current_user, get_db, require_admin
 from core.errors import not_found, problem as create_problem_detail
@@ -34,6 +45,7 @@ from sms.schemas import (
     SmsBatchResponse,
     SmsConversationItem,
     SmsListResponse,
+    SmsMediaUploadResponse,
     SmsMessageItem,
     SmsMessagesResponse,
     SmsSendRequest,
@@ -47,6 +59,8 @@ from sms.schemas import (
 from sms.service import (
     SmsBatchTooLarge,
     SmsContactUnavailable,
+    SmsMediaInvalid,
+    SmsMediaTooLarge,
     SmsOptedOut,
     SmsService,
     SmsTemplateDuplicate,
@@ -250,11 +264,13 @@ async def send_sms(
     current_user: dict = Depends(get_current_user),
 ):
     """
-    POST /api/sms  {entity_kind, entity_id, body}
+    POST /api/sms  {entity_kind, entity_id, body?, media_ids?}
 
     Sends one message through the Twilio Messaging Service and records the
-    conversation + message + message_logs mirror. 403 when the contact opted
-    out, 409 when the contact is unavailable (no phone / missing row).
+    conversation + message + message_logs mirror. `media_ids` attach images
+    previously staged via POST /api/sms/media (body may be empty when media is
+    present). 403 when the contact opted out, 409 when the contact is
+    unavailable (no phone / missing row).
     """
     _send_scope_gate(request, current_user, data.entity_kind)
     service = SmsService(get_db(request))
@@ -265,6 +281,7 @@ async def send_sms(
             body=data.body,
             operator_id=current_user.get("username"),
             organization_id=current_user.get("organization_id"),
+            media_ids=data.media_ids,
         )
     except SmsOptedOut as exc:
         raise HTTPException(
@@ -289,6 +306,95 @@ async def send_sms(
             ),
         )
     return SmsMessageItem(**message)
+
+
+@router.post(
+    "/media",
+    response_model=SmsMediaUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Stage an image attachment for a text message (JPEG/PNG/GIF)",
+)
+async def upload_sms_media(
+    request: Request,
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    POST /api/sms/media  (multipart, field `file`)
+
+    Stages one outbound image attachment. Only JPEG, PNG, and GIF are accepted
+    (422 otherwise) and the file must be <= 5 MB. The backend resizes/compresses
+    the image before storing it and returns an id to pass back in
+    SmsSendRequest.media_ids.
+    """
+    data = await file.read()
+    service = SmsService(get_db(request))
+    try:
+        result = await service.store_upload(
+            data=data,
+            content_type=file.content_type,
+            filename=file.filename,
+            organization_id=current_user.get("organization_id"),
+            actor_id=current_user.get("username"),
+        )
+    except SmsMediaInvalid as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/sms-media-invalid",
+                title="Unsupported Attachment",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    except SmsMediaTooLarge as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/sms-media-too-large",
+                title="Attachment Too Large",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    return SmsMediaUploadResponse(**result)
+
+
+@router.get(
+    "/media/{media_id}",
+    summary="Stream a stored text-message attachment (authenticated)",
+)
+async def get_sms_media(
+    request: Request,
+    media_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    GET /api/sms/media/{media_id}
+
+    Streams one stored attachment inline. The client fetches this with its
+    Authorization header into a blob URL, so the JWT never lands in an <img>
+    query string and the bucket itself is never exposed. 404 when the
+    attachment is missing or outside the caller's org scope.
+    """
+    service = SmsService(get_db(request))
+    result = await service.get_sms_media(
+        media_id, organization_id=current_user.get("organization_id")
+    )
+    if result is None:
+        raise not_found(detail="Attachment not found.", instance=request.url.path)
+    content_type, filename, data = result
+    headers = {"Cache-Control": "private, max-age=3600"}
+    if filename:
+        # Inline so the browser renders it; the filename is a display hint only.
+        headers["Content-Disposition"] = f'inline; filename="{filename}"'
+    return Response(
+        content=data,
+        media_type=content_type or "application/octet-stream",
+        headers=headers,
+    )
 
 
 @router.post(

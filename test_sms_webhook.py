@@ -124,6 +124,41 @@ def _post_status(client, sid, status):
     )
 
 
+def _png_bytes(size=(64, 64)) -> bytes:
+    import io as _io
+    from PIL import Image
+
+    buf = _io.BytesIO()
+    Image.new("RGB", size, (10, 20, 30)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _media_url(message_sid: str, media_sid: str) -> str:
+    return (
+        f"https://api.twilio.com/2010-04-01/Accounts/ACtest"
+        f"/Messages/{message_sid}/Media/{media_sid}"
+    )
+
+
+def _post_mms(client, from_number, body, media_url, content_type, sid="SM-mms-1"):
+    """POST a signed Twilio MMS webhook payload (one attachment)."""
+    url = "http://testserver/api/twilio/webhooks/sms"
+    params = {
+        "From": from_number,
+        "Body": body,
+        "MessageSid": sid,
+        "NumMedia": "1",
+        "MediaUrl0": media_url,
+        "MediaContentType0": content_type,
+    }
+    signature = RequestValidator(os.environ["TWILIO_AUTH_TOKEN"]).compute_signature(url, params)
+    return client.post(
+        "/api/twilio/webhooks/sms",
+        data=params,
+        headers={"X-Twilio-Signature": signature},
+    )
+
+
 def _conv_for(db, kind, entity_id):
     return next(
         c for c in db.conversations.values()
@@ -319,3 +354,73 @@ def test_status_callback_unknown_sid_is_noop(client, db):
     resp = _post_status(client, "SM-nope", "failed")
     assert resp.status_code == 200
     assert db.messages == []
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 9. Inbound MMS — download -> store -> link -> purge -> notify
+# ═════════════════════════════════════════════════════════════════════════════
+
+def test_inbound_mms_downloads_stores_purges_and_notifies(client, db, monkeypatch):
+    twilio = get_twilio_service()
+    fetched: list[str] = []
+    deleted: list[tuple[str, str]] = []
+
+    async def fake_fetch(url):
+        fetched.append(url)
+        return ("image/png", _png_bytes())
+
+    async def fake_delete(message_sid, media_sid):
+        deleted.append((message_sid, media_sid))
+        return True
+
+    monkeypatch.setattr(twilio, "fetch_media", fake_fetch)
+    monkeypatch.setattr(twilio, "delete_media", fake_delete)
+
+    media_sid = "ME1234567890abcdef1234567890abcdef"
+    url = _media_url("SM-mms-1", media_sid)
+    resp = _post_mms(client, "+13145550111", "", url, "image/png", sid="SM-mms-1")
+    assert resp.status_code == 200
+
+    conv = _conv_for(db, "prospect", "lead-1")
+    msgs = db._messages_for(conv["id"])
+    assert len(msgs) == 1
+    assert msgs[0]["num_media"] == 1
+
+    # The attachment was downloaded once, stored in R2, and linked to the row.
+    assert fetched == [url]
+    assert len(db.sms_message_media) == 1
+    stored = db.sms_message_media[0]
+    # RGB PNG is re-compressed to JPEG by the image pipeline (browser-safe).
+    assert stored["content_type"] in ("image/png", "image/jpeg")
+    assert stored["r2_key"].startswith("organizations/org-1/sms/")
+
+    # The Twilio copy is purged immediately after a successful store.
+    assert deleted == [("SM-mms-1", media_sid)]
+
+    emits = [e for e in FakeNotificationService.emits if e["event_type"] == "sms.received"]
+    assert len(emits) == 1
+    assert emits[0]["entity_id"] == "SM-mms-1"
+    assert emits[0]["body"].endswith("[Photo]")
+
+
+def test_inbound_mms_replay_does_not_refetch(client, db, monkeypatch):
+    twilio = get_twilio_service()
+    calls: list[str] = []
+
+    async def fake_fetch(url):
+        calls.append(url)
+        return ("image/png", _png_bytes())
+
+    async def fake_delete(message_sid, media_sid):
+        return True
+
+    monkeypatch.setattr(twilio, "fetch_media", fake_fetch)
+    monkeypatch.setattr(twilio, "delete_media", fake_delete)
+
+    url = _media_url("SM-mms-replay", "MEaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    _post_mms(client, "+13145550111", "", url, "image/png", sid="SM-mms-replay")
+    _post_mms(client, "+13145550111", "", url, "image/png", sid="SM-mms-replay")
+
+    # Replay guard: one message, one download, one media row.
+    assert len(calls) == 1
+    assert len(db.sms_message_media) == 1
