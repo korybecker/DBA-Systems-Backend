@@ -150,6 +150,37 @@ class R2Storage:
         except Exception:
             return False
 
+    async def generate_presigned_url(self, key: str, expires_in: int = 3600) -> str:
+        """
+        Return a short-lived, publicly fetchable GET URL for one object.
+
+        The ONE deliberate exception to the "never hand out bucket URLs" rule:
+        Twilio must fetch outbound MMS media itself from a URL with no
+        Authorization header, so the object is exposed as an opaque, expiring
+        presigned URL rather than through an authenticated proxy. Presigned
+        URLs carry their own signature in the query string; the raw bucket
+        endpoint and credentials are never exposed.
+
+        Mock mode returns a deterministic pseudo-URL (the Twilio send path is
+        itself mocked when credentials are absent, so nothing fetches it).
+        """
+        if self.mock_mode:
+            return f"https://mock-r2.invalid/{self.bucket or 'mock'}/{key}?expires={expires_in}"
+        if not _HAS_AIOTOBOTOCORE:
+            raise StorageError("aiobotocore is not installed — add it to requirements.txt for R2 mode.")
+        async with get_session().create_client(
+            "s3",
+            region_name="auto",
+            endpoint_url=self.endpoint_url,
+            aws_access_key_id=self.access_key_id,
+            aws_secret_access_key=self.secret_access_key,
+        ) as client:
+            return await client.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": self.bucket, "Key": key},
+                ExpiresIn=expires_in,
+            )
+
 
 _storage: Optional[R2Storage] = None
 

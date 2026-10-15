@@ -58,6 +58,8 @@ class MockDB:
         self.reads: dict[tuple[str, str], str] = {}
         self.message_logs: list[dict] = []
         self.sms_templates: dict[str, dict] = {}
+        self.sms_message_media: list[dict] = []
+        self.sms_media_uploads: dict[str, dict] = {}
 
     # ── seed helpers ────────────────────────────────────────────────────────
 
@@ -134,8 +136,20 @@ class MockDB:
             "id": mid, "conversation_id": conv_id, "direction": direction,
             "body": body, "status": status, "message_sid": message_sid,
             "operator_id": operator_id, "created_at": created_at or _now(),
+            "num_media": 0,
         })
         return mid
+
+    def add_media_upload(self, upload_id, org, r2_key, content_type,
+                         byte_size, filename=None, created_by=None):
+        """Seed one staged outbound upload row."""
+        self.sms_media_uploads[upload_id] = {
+            "id": upload_id, "organization_id": org, "r2_key": r2_key,
+            "content_type": content_type, "byte_size": byte_size,
+            "filename": filename, "created_by": created_by,
+            "created_at": _now(),
+        }
+        return upload_id
 
     def add_sms_template(self, template_key, label, audience, body,
                          org=None, is_active=1, deleted_at=None, version=1,
@@ -325,6 +339,15 @@ class MockDB:
                 return None
             newest = max((m["created_at"] for m in self._messages_for(conv_id)), default=None)
             return {"newest": newest}
+        # ── message media / staged uploads ───────────────────────────────
+        if q.startswith("SELECT * FROM sms_message_media WHERE id = $1"):
+            return next(
+                (dict(m) for m in self.sms_message_media if m["id"] == str(params[0])),
+                None,
+            )
+        if q.startswith("SELECT * FROM sms_media_uploads WHERE id = $1"):
+            row = self.sms_media_uploads.get(str(params[0]))
+            return dict(row) if row else None
         if "SELECT call_recordings_enabled FROM organizations WHERE id = $1" in q:
             return None  # missing org row -> enabled by default
         if "FROM operators WHERE LOWER(username)" in q:
@@ -422,13 +445,23 @@ class MockDB:
         if "FROM sms_conversations c" in q:
             return self._list_conversations(q, params)
         # message page (get_sms_messages)
-        if q.startswith("SELECT id, conversation_id, direction, body, status, created_at FROM sms_messages"):
+        if (q.startswith("SELECT id, conversation_id, direction, body, status, created_at")
+                and "FROM sms_messages" in q):
             conv_id, per_page, offset = params[0], params[1], params[2]
             rows = sorted(
                 (dict(m) for m in self._messages_for(conv_id)),
                 key=lambda m: m["created_at"], reverse=True,
             )
-            return rows[offset:offset + per_page]
+            page = rows[offset:offset + per_page]
+            for m in page:
+                m.setdefault("num_media", 0)
+            return page
+        # message media for a batch of message ids (_attach_media)
+        if q.startswith("SELECT id, message_id, ordinal, content_type, byte_size, filename FROM sms_message_media"):
+            ids = set(params[0] or [])
+            rows = [dict(m) for m in self.sms_message_media if m["message_id"] in ids]
+            rows.sort(key=lambda m: m["ordinal"])
+            return rows
         # buyer_markets join (BuyerService._get_markets_for_buyers) — the mock
         # keeps markets inline on the buyer row.
         if "FROM buyer_markets" in q and "ANY($1::TEXT[])" in q:
@@ -543,6 +576,7 @@ class MockDB:
                 "created_at": conv["created_at"],
                 "last_message_body": last_msg["body"] if last_msg else None,
                 "last_message_direction": last_msg["direction"] if last_msg else None,
+                "last_message_num_media": (last_msg.get("num_media") or 0) if last_msg else None,
                 "unread_count": self._unread_count(conv["id"], operator_id or ""),
             })
         rows.sort(key=lambda r: r["last_message_at"], reverse=True)
@@ -554,6 +588,13 @@ class MockDB:
             return len(self._list_conversations(q, list(params)))
         if q.startswith("SELECT COUNT(*) FROM sms_messages WHERE conversation_id = $1"):
             return len(self._messages_for(params[0]))
+        # conversation org lookup for media auth (get_sms_media)
+        if q.startswith("SELECT c.organization_id FROM sms_messages m JOIN sms_conversations c"):
+            msg = next((m for m in self.messages if m["id"] == str(params[0])), None)
+            if msg is None:
+                return None
+            conv = self.conversations.get(msg["conversation_id"])
+            return conv["organization_id"] if conv else None
         raise AssertionError(f"MockDB.fetchval unhandled: {q}")
 
     async def execute(self, query, *params):
@@ -605,10 +646,18 @@ class MockDB:
                 "direction": direction, "body": params[2], "status": "sent",
                 "message_sid": params[3] if len(params) > 3 else None,
                 "operator_id": params[4] if len(params) > 4 and direction == "outbound" else None,
-                "created_at": params[-1],
+                # created_at is second-to-last; num_media is appended last.
+                "created_at": params[-2] if len(params) >= 2 else None,
+                "num_media": int(params[-1]) if len(params) >= 5 else 0,
             }
             self.messages.append(message)
             return "INSERT 0 1"
+        if q.startswith("UPDATE sms_messages SET body"):
+            for m in self.messages:
+                if m["id"] == str(params[1]) and (m.get("body") or "") == "":
+                    m["body"] = params[0]
+                    return "UPDATE 1"
+            return "UPDATE 0"
         if q.startswith("UPDATE sms_messages SET status"):
             for m in self.messages:
                 if m["message_sid"] == params[1]:
@@ -666,6 +715,30 @@ class MockDB:
                     log["status"] = params[0]
                     updated += 1
             return f"UPDATE {updated}"
+        # ── message media / staged uploads ──────────────────────────────────
+        if q.startswith("INSERT INTO sms_message_media"):
+            key = (str(params[1]), int(params[2]))
+            if any((str(m["message_id"]), int(m["ordinal"])) == key
+                   for m in self.sms_message_media):
+                return "INSERT 0"
+            self.sms_message_media.append({
+                "id": str(params[0]), "message_id": str(params[1]),
+                "ordinal": int(params[2]), "r2_key": params[3],
+                "content_type": params[4], "byte_size": int(params[5]),
+                "filename": params[6], "created_at": params[7],
+            })
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO sms_media_uploads"):
+            self.sms_media_uploads[str(params[0])] = {
+                "id": str(params[0]), "organization_id": params[1],
+                "r2_key": params[2], "content_type": params[3],
+                "byte_size": int(params[4]), "filename": params[5],
+                "created_by": params[6], "created_at": params[7],
+            }
+            return "INSERT 0 1"
+        if q.startswith("DELETE FROM sms_media_uploads WHERE id = $1"):
+            existed = self.sms_media_uploads.pop(str(params[0]), None)
+            return "DELETE 1" if existed else "DELETE 0"
         # ── sms_templates soft-delete (delete_sms_template) ──────────────────
         if q.startswith("UPDATE sms_templates SET deleted_at"):
             row = self.sms_templates.get(str(params[1]))

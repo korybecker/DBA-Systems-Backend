@@ -19,6 +19,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from xml.sax.saxutils import escape as _xml_escape
 
+from urllib.parse import urlencode
+
 import asyncpg
 import httpx
 import jwt
@@ -218,13 +220,20 @@ class TwilioService:
     async def send_sms_async(
         self,
         to: str,
-        body: str,
+        body: str = "",
         *,
+        media_urls: list[str] | None = None,
         client: "httpx.AsyncClient | None" = None,
     ) -> str:
         """
-        Send one SMS through the Messaging Service pool via async httpx
+        Send one message through the Messaging Service pool via async httpx
         (never blocking — the backend is async end-to-end).
+
+        `media_urls` turns the message into an MMS: each URL is sent as a
+        repeated `MediaUrl` form field (Twilio fetches each URL itself, so the
+        caller passes publicly fetchable URLs — an R2 presigned GET URL).
+        `body` is optional when media is present (image-only messages). Twilio
+        accepts up to 10 media URLs per message; the caller caps at that.
 
         Status callbacks: when a Messaging Service SID is present the
         delivery updates come from the single console-level Messaging Service
@@ -250,30 +259,91 @@ class TwilioService:
             f"https://api.twilio.com/2010-04-01/Accounts/"
             f"{self.account_sid}/Messages.json"
         )
-        data = {
-            "MessagingServiceSid": self.messaging_service_sid,
-            "To": to,
-            "Body": body,
-        }
+        # A list of pairs (not a dict) so MediaUrl can repeat — a dict can only
+        # carry one value per key and Twilio needs one field per attachment.
+        data: list[tuple[str, str]] = [("To", to)]
+        if self.messaging_service_sid:
+            data.append(("MessagingServiceSid", self.messaging_service_sid))
+        if body:
+            data.append(("Body", body))
+        for media_url in (media_urls or []):
+            data.append(("MediaUrl", media_url))
         if not self.messaging_service_sid:
             # Bare-number deployment: no Messaging Service callback exists,
             # so register the per-message StatusCallback as the only source.
             base_url = os.getenv(
                 "BACKEND_URL", "https://dba-systems-backend.onrender.com"
             ).rstrip("/")
-            data["StatusCallback"] = f"{base_url}/api/twilio/webhooks/sms-status"
+            data.append(("StatusCallback", f"{base_url}/api/twilio/webhooks/sms-status"))
 
         owns_client = client is None
         active_client = client or httpx.AsyncClient(timeout=30.0)
         try:
+            # Encode the form body ourselves: httpx 0.28 rejects a list-of-tuples
+            # `data=` on AsyncClient ("Attempted to send an sync request...") and
+            # a dict cannot repeat MediaUrl, so urlencode the pairs and post the
+            # raw body with the explicit form content type.
             resp = await active_client.post(
-                url, data=data, auth=(self.account_sid, self.auth_token)
+                url,
+                content=urlencode(data),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                auth=(self.account_sid, self.auth_token),
             )
             resp.raise_for_status()
             return resp.json()["sid"]
         finally:
             if owns_client:
                 await active_client.aclose()
+
+    async def fetch_media(self, media_url: str) -> tuple[str, bytes] | None:
+        """
+        Download one inbound MMS attachment from its Twilio API URL.
+
+        Twilio enforces HTTP Basic Auth on the initial request, then redirects
+        (307) to an S3/CDN URL carrying its own presigned query credentials. We
+        send the account credentials on the INITIAL request only and let httpx
+        follow the redirect: httpx strips the Authorization header on a
+        cross-origin redirect by design, so the presigned S3 leg authenticates
+        with its query string instead of (wrongly) re-presenting Basic auth
+        (which S3 would reject with SignatureDoesNotMatch). `follow_redirects`
+        must therefore stay True and no request hook may re-inject Authorization.
+
+        Returns (content_type, bytes), or None in mock mode (no credentials).
+        """
+        if not self.is_configured():
+            return None
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+            resp = await client.get(
+                media_url, auth=(self.account_sid, self.auth_token)
+            )
+            resp.raise_for_status()
+            content_type = resp.headers.get("content-type") or "application/octet-stream"
+            return content_type, resp.content
+
+    async def delete_media(self, message_sid: str, media_sid: str) -> bool:
+        """
+        Delete one stored MMS attachment from Twilio after it is safely in R2.
+
+        Keeps Twilio media storage at zero: the bytes live in our own bucket
+        once ingested, so the Twilio copy is purged immediately. Best-effort —
+        a 404 (already gone) counts as success; transport failures return False
+        (the caller logs and moves on).
+        """
+        if not self.is_configured():
+            return False
+        url = (
+            f"https://api.twilio.com/2010-04-01/Accounts/{self.account_sid}"
+            f"/Messages/{message_sid}/Media/{media_sid}.json"
+        )
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.delete(
+                    url, auth=(self.account_sid, self.auth_token)
+                )
+                return resp.status_code in (200, 204, 404)
+        except Exception:
+            print("[WARNING] Failed to delete Twilio media (best-effort)")
+            return False
 
     def delete_recording(self, recording_sid: str) -> bool:
         """Deletes a recording file from Twilio storage to prevent unnecessary storage costs."""

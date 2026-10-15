@@ -39,16 +39,21 @@ from fastapi import BackgroundTasks
 from agents.service import AgentService
 from buyers.service import BuyerService
 from core.deps import ROLE_ADMIN
+from core.images import extension_for, process_image
 from core.models import DEFAULT_ORG_ID
+from core.storage import KeyNotFoundError, get_storage
 from facebook_leads.schemas import FACEBOOK_SOURCE
 from leads.service import LeadService
 from sms.schemas import (
     BATCH_MAX_RECIPIENTS,
     BATCH_MAX_SENDS,
     HELP_KEYWORDS,
-    SMS_BODY_MAX,
+    MEDIA_ONLY_PLACEHOLDER,
     OPT_IN_KEYWORDS,
     OPT_OUT_KEYWORDS,
+    OUTBOUND_IMAGE_TYPES,
+    SMS_BODY_MAX,
+    SMS_MEDIA_MAX_BYTES,
     VALID_ENTITY_KINDS,
     VALID_TEMPLATE_AUDIENCES,
     SmsBatchResponse,
@@ -186,6 +191,52 @@ class SmsTemplateDuplicate(Exception):
 
 class SmsTemplateInvalid(Exception):
     """Raised when a template body/audience fails registry validation."""
+
+
+class SmsMediaInvalid(Exception):
+    """Raised when an outbound attachment is an unsupported type (image-only)."""
+
+
+class SmsMediaTooLarge(Exception):
+    """Raised when an outbound attachment exceeds the Twilio MMS size limit."""
+
+
+# Twilio media URLs end in /Media/ME<sid> (optionally with an extension); the
+# trailing segment is the MediaSid used to purge the copy from Twilio storage
+# once the bytes are safely in R2.
+_MEDIA_SID_RE = re.compile(r"/Media/(ME[0-9a-fA-F]{32})")
+
+
+def _media_sid_from_url(url: Optional[str]) -> Optional[str]:
+    match = _MEDIA_SID_RE.search(url or "")
+    return match.group(1) if match else None
+
+
+def _normalize_media_payload(media: Optional[list[dict]]) -> list[dict]:
+    """
+    Defensive normalization of the webhook's media list (boundary rule).
+
+    Accepts [{ordinal, url, content_type}]; drops entries without a URL and
+    fills a missing ordinal from the list position so every attachment has a
+    stable, unique key for the sms_message_media UNIQUE(message_id, ordinal).
+    """
+    out: list[dict] = []
+    for idx, item in enumerate(media or []):
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url")
+        if not url:
+            continue
+        try:
+            ordinal = int(item["ordinal"]) if item.get("ordinal") is not None else idx
+        except (TypeError, ValueError):
+            ordinal = idx
+        out.append({
+            "ordinal": ordinal,
+            "url": url,
+            "content_type": item.get("content_type"),
+        })
+    return out
 
 
 class SmsService:
@@ -709,6 +760,7 @@ class SmsService:
         phone: Optional[str] = None,
         include_all_contacts: bool = False,
         client: Optional[httpx.AsyncClient] = None,
+        media: Optional[list[dict]] = None,
     ) -> dict:
         """
         Full outbound pipeline for ONE recipient: resolve, DNC-guard,
@@ -722,6 +774,12 @@ class SmsService:
         `client`, when supplied, is a shared httpx client owned by the batch
         task — reused across every send instead of opening a new connection
         pool per message.
+
+        `media` is the list of claimed outbound uploads (each carrying r2_key/
+        content_type/byte_size/filename/id). Their R2 keys are exchanged for
+        short-lived presigned URLs Twilio can fetch, the message row records
+        num_media, and the sms_message_media rows are linked in the same
+        transaction as the message (the staging upload rows are then dropped).
         """
         contact = await self.resolve_contact(
             kind, entity_id, organization_id,
@@ -762,8 +820,28 @@ class SmsService:
         final_body = _normalize_body(resolve_spintax(substituted))
         now = _now()
 
+        # Exchange each stored upload's R2 key for a short-lived presigned URL
+        # Twilio fetches from the public internet (no Authorization header). A
+        # key that cannot be signed is dropped rather than failing the send.
+        media = media or []
+        media_urls: list[str] = []
+        storage = get_storage()
+        for item in media:
+            try:
+                media_urls.append(
+                    await storage.generate_presigned_url(item["r2_key"], expires_in=900)
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to presign SMS media %s (skipping attachment)",
+                    item.get("id"),
+                )
+
         sid = await self.twilio.send_sms_async(
-            to=target_phone, body=final_body, client=client
+            to=target_phone,
+            body=final_body,
+            media_urls=media_urls or None,
+            client=client,
         )
 
         conv_id = conversation["id"] if conversation else None
@@ -786,11 +864,38 @@ class SmsService:
                     """
                     INSERT INTO sms_messages (
                         id, conversation_id, direction, body, status,
-                        message_sid, operator_id, created_at
-                    ) VALUES ($1, $2, 'outbound', $3, 'sent', $4, $5, $6)
+                        message_sid, operator_id, created_at, num_media
+                    ) VALUES ($1, $2, 'outbound', $3, 'sent', $4, $5, $6, $7)
                     """,
-                    message_id, conv_id, final_body, sid, operator_id, now,
+                    message_id, conv_id, final_body, sid, operator_id, now, len(media),
                 )
+                # Link the claimed uploads to this message and drop the staging
+                # rows, so one upload can never be attached to a second message.
+                media_items: list[dict] = []
+                for ordinal, item in enumerate(media):
+                    media_row_id = str(uuid.uuid4())
+                    await conn.execute(
+                        """
+                        INSERT INTO sms_message_media (
+                            id, message_id, ordinal, r2_key, content_type,
+                            byte_size, filename, created_at
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                        ON CONFLICT (message_id, ordinal) DO NOTHING
+                        """,
+                        media_row_id, message_id, ordinal, item["r2_key"],
+                        item["content_type"], int(item["byte_size"]),
+                        item.get("filename"), now,
+                    )
+                    media_items.append({
+                        "id": media_row_id,
+                        "content_type": item["content_type"],
+                        "byte_size": int(item["byte_size"]),
+                        "filename": item.get("filename"),
+                    })
+                    if item.get("id"):
+                        await conn.execute(
+                            "DELETE FROM sms_media_uploads WHERE id = $1", item["id"]
+                        )
                 # Analytics mirror (migration 002 message_logs) — lead-scoped
                 # column; agent/buyer sends leave lead_id NULL.
                 await conn.execute(
@@ -818,6 +923,8 @@ class SmsService:
             "status": "sent",
             "message_sid": sid,
             "created_at": now,
+            "num_media": len(media),
+            "media": media_items,
         }
 
     async def _substitute_message_variables(
@@ -878,6 +985,86 @@ class SmsService:
                 now, entity_id,
             )
 
+    async def store_upload(
+        self,
+        *,
+        data: bytes,
+        content_type: Optional[str],
+        filename: Optional[str],
+        organization_id: Optional[str],
+        actor_id: Optional[str],
+    ) -> dict:
+        """
+        Stage one outbound image attachment (POST /api/sms/media).
+
+        Outbound media is image-only and restricted to universally MMS-eligible,
+        web-renderable types (jpeg/png/gif); anything else raises
+        SmsMediaInvalid (router -> 422) and an over-limit file raises
+        SmsMediaTooLarge (router -> 422). The bytes are resized/compressed by
+        the shared image pipeline BEFORE they reach R2, so stored media is
+        bubble-sized, and a staging row is written for the send path to claim.
+        """
+        ct = (content_type or "").split(";")[0].strip().lower()
+        if ct not in OUTBOUND_IMAGE_TYPES:
+            raise SmsMediaInvalid(
+                "Only JPEG, PNG, or GIF images can be texted."
+            )
+        if len(data) > SMS_MEDIA_MAX_BYTES:
+            raise SmsMediaTooLarge(
+                f"Image exceeds the {SMS_MEDIA_MAX_BYTES // (1024 * 1024)} MB limit."
+            )
+        # Resize/compress in the backend; process_image returns a web-safe type
+        # (jpeg, or png when alpha must be preserved).
+        data, ct, ext = await process_image(data, ct)
+        if ct not in OUTBOUND_IMAGE_TYPES:
+            ct, ext = "image/jpeg", "jpg"
+        media_id = str(uuid.uuid4())
+        key = f"sms/outbound/{organization_id or DEFAULT_ORG_ID}/{media_id}.{ext}"
+        await get_storage().put_object(key, data, content_type=ct)
+        now = _now()
+        await self.db.execute(
+            """
+            INSERT INTO sms_media_uploads (
+                id, organization_id, r2_key, content_type, byte_size,
+                filename, created_by, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            """,
+            media_id, organization_id, key, ct, len(data), filename, actor_id, now,
+        )
+        return {
+            "id": media_id,
+            "content_type": ct,
+            "byte_size": len(data),
+            "filename": filename,
+        }
+
+    async def _claim_uploads(
+        self, media_ids: list[str], organization_id: Optional[str]
+    ) -> list[dict]:
+        """
+        Resolve staged upload ids to their rows, org-scoped.
+
+        Unknown ids and ids staged by another org are silently dropped (the
+        send still proceeds with whatever remains) — never leak or cross-attach
+        another tenant's upload.
+        """
+        claimed: list[dict] = []
+        for media_id in media_ids:
+            row = await self.db.fetchrow(
+                "SELECT * FROM sms_media_uploads WHERE id = $1", media_id
+            )
+            if not row:
+                continue
+            row = dict(row)
+            if (
+                organization_id
+                and row.get("organization_id")
+                and row["organization_id"] != organization_id
+            ):
+                continue
+            claimed.append(row)
+        return claimed
+
     async def send_message(
         self,
         *,
@@ -886,6 +1073,7 @@ class SmsService:
         body: str,
         operator_id: str,
         organization_id: Optional[str],
+        media_ids: Optional[list[str]] = None,
     ) -> dict:
         """1:1 send. Raises SmsContactUnavailable / SmsOptedOut for the router.
 
@@ -894,11 +1082,17 @@ class SmsService:
         potential_contacts (owner_phone NULL) stays directly reachable from
         the thread composer. There is no fan-out risk here — only the primary
         resolved phone is used (no `phone` override is passed).
+
+        `media_ids` reference images staged via store_upload; they are claimed
+        here and attached to the message. Body may be empty when media is
+        present (image-only message).
         """
+        media = await self._claim_uploads(media_ids or [], organization_id)
         return await self._deliver_message(
             kind=kind, entity_id=entity_id, body=body,
             operator_id=operator_id, organization_id=organization_id,
             include_all_contacts=True,
+            media=media,
         )
 
     # ── batch ──────────────────────────────────────────────────────────────
@@ -1281,9 +1475,11 @@ class SmsService:
         from_number: Optional[str],
         body: Optional[str],
         message_sid: Optional[str],
+        media: Optional[list[dict]] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> None:
         """
-        Full inbound SMS handling (called by the registered webhook route):
+        Full inbound SMS/MMS handling (called by the registered webhook route):
 
         1. Normalize body; EXACT-match consent keywords on the uppercased text
            (a body like "please STOP texting" is normal inbound for triage).
@@ -1295,11 +1491,25 @@ class SmsService:
         4. HELP -> inbound stored + HELP auto-reply, DNC unchanged.
         5. Default -> inbound stored, conversation created if needed,
            sms.received notification (bell parity with call.missed).
+
+        Webhook fast-ACK contract: the message row is written SYNCHRONOUSLY
+        (num_media stamped from Twilio's NumMedia) so a poll in flight sees it
+        immediately, and the heavy attachment download/store runs in a
+        BackgroundTask. The task is enqueued ONLY when the row was newly
+        created, so a Twilio retry (replay) never spawns a second download.
+        For the default branch the sms.received notification is emitted by the
+        ingest task, once media is stored, so its preview reflects the result.
         """
         if not from_number:
             return
         cleaned = (body or "").strip()
         keyword = cleaned.upper()
+        media_items = _normalize_media_payload(media)
+        is_keyword = (
+            keyword in OPT_OUT_KEYWORDS
+            or keyword in OPT_IN_KEYWORDS
+            or keyword in HELP_KEYWORDS
+        )
 
         sender = await self.resolve_inbound_sender(from_number)
         org_id = sender.get("organization_id") or DEFAULT_ORG_ID
@@ -1317,13 +1527,37 @@ class SmsService:
             last_message_at=now,
         )
 
-        stored = await self._store_inbound_message(
-            conversation_id=conversation["id"], body=cleaned, message_sid=message_sid
+        message_id = await self._store_inbound_message(
+            conversation_id=conversation["id"],
+            body=cleaned,
+            message_sid=message_sid,
+            num_media=len(media_items),
         )
-        if not stored:
+        if message_id is None:
             # Replay: the MessageSid already exists (idx_sms_messages_sid
-            # guard). Still re-ACK — Twilio retries must be idempotent.
+            # guard). Still re-ACK — Twilio retries must be idempotent — and
+            # never enqueue a second media download.
             return
+
+        # Ingest attachments out-of-band; the default-branch notification is
+        # emitted from that task so the preview reflects stored media.
+        if media_items:
+            ingest_kwargs = dict(
+                conversation_id=conversation["id"],
+                message_id=message_id,
+                message_sid=message_sid,
+                media=media_items,
+                organization_id=org_id,
+                entity_kind=entity_kind,
+                contact_name=contact_name,
+                from_number=from_number,
+                body=cleaned,
+                emit_received=not is_keyword,
+            )
+            if background_tasks is not None:
+                background_tasks.add_task(self.ingest_inbound_media, **ingest_kwargs)
+            else:
+                await self.ingest_inbound_media(**ingest_kwargs)
 
         if keyword in OPT_OUT_KEYWORDS:
             await self._apply_opt_out(entity_kind, entity_id, conversation["id"], now)
@@ -1351,6 +1585,10 @@ class SmsService:
             await self._best_effort_reply(from_number, HELP_AUTO_REPLY)
             return
 
+        if media_items:
+            # The ingest task already owns the sms.received emit for media.
+            return
+
         await self._emit(
             event_type="sms.received",
             organization_id=org_id,
@@ -1364,28 +1602,116 @@ class SmsService:
             link="/messages",
         )
 
+    async def ingest_inbound_media(
+        self,
+        *,
+        conversation_id: str,
+        message_id: str,
+        message_sid: Optional[str],
+        media: list[dict],
+        organization_id: str,
+        entity_kind: str,
+        contact_name: Optional[str],
+        from_number: str,
+        body: str,
+        emit_received: bool,
+    ) -> None:
+        """
+        BackgroundTask: download each inbound attachment from Twilio, resize +
+        compress it (HEIC/HEIF -> JPEG), store it in R2, link the
+        sms_message_media row, then purge the Twilio copy. Best-effort per
+        attachment — one failure never aborts the rest and the message row
+        always survives (a placeholder body stands in when nothing renders).
+        """
+        stored_any = False
+        storage = get_storage()
+        for item in media:
+            ordinal = item["ordinal"]
+            try:
+                fetched = await self.twilio.fetch_media(item["url"])
+            except Exception:
+                logger.exception("Inbound MMS download failed (best-effort)")
+                continue
+            if fetched is None:
+                # Mock mode (no Twilio credentials): nothing to download.
+                continue
+            content_type, data = fetched
+            data, content_type, ext = await process_image(data, content_type)
+            key = (
+                f"organizations/{organization_id}/sms/{conversation_id}"
+                f"/{message_id}/{ordinal}.{ext}"
+            )
+            try:
+                await storage.put_object(key, data, content_type=content_type)
+            except Exception:
+                logger.exception("Inbound MMS store failed (best-effort)")
+                continue
+            await self.db.execute(
+                """
+                INSERT INTO sms_message_media (
+                    id, message_id, ordinal, r2_key, content_type,
+                    byte_size, filename, created_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                ON CONFLICT (message_id, ordinal) DO NOTHING
+                """,
+                str(uuid.uuid4()), message_id, ordinal, key, content_type,
+                len(data), None, _now(),
+            )
+            stored_any = True
+            # Bytes are safe in R2 — purge the Twilio copy (cost + retention).
+            media_sid = _media_sid_from_url(item["url"])
+            if media_sid and message_sid:
+                await self.twilio.delete_media(message_sid, media_sid)
+
+        if media and not stored_any and not body:
+            # Nothing renderable and no caption — leave a placeholder so the
+            # bubble is never blank.
+            await self.db.execute(
+                "UPDATE sms_messages SET body = $1 WHERE id = $2 AND body = ''",
+                MEDIA_ONLY_PLACEHOLDER, message_id,
+            )
+
+        if emit_received:
+            preview = body or MEDIA_ONLY_PLACEHOLDER
+            await self._emit(
+                event_type="sms.received",
+                organization_id=organization_id,
+                title=f"New text from {contact_name or from_number}",
+                body=f"{KIND_LABELS.get(entity_kind, 'Unknown')}: {preview[:80]}",
+                entity_type="sms",
+                entity_id=message_sid or str(uuid.uuid4()),
+                link="/messages",
+            )
+
     async def _store_inbound_message(
-        self, *, conversation_id: str, body: str, message_sid: Optional[str]
-    ) -> bool:
-        """Insert one inbound message. Returns False on MessageSid replay."""
+        self,
+        *,
+        conversation_id: str,
+        body: str,
+        message_sid: Optional[str],
+        num_media: int = 0,
+    ) -> Optional[str]:
+        """Insert one inbound message. Returns the new message id, or None on
+        MessageSid replay (the caller re-ACKs but enqueues no further work)."""
         now = _now()
+        message_id = str(uuid.uuid4())
         result = await self.db.execute(
             """
             INSERT INTO sms_messages (
                 id, conversation_id, direction, body, status,
-                message_sid, operator_id, created_at
-            ) VALUES ($1, $2, 'inbound', $3, 'sent', $4, NULL, $5)
+                message_sid, operator_id, created_at, num_media
+            ) VALUES ($1, $2, 'inbound', $3, 'sent', $4, NULL, $5, $6)
             ON CONFLICT (message_sid) WHERE message_sid IS NOT NULL DO NOTHING
             """,
-            str(uuid.uuid4()), conversation_id, body, message_sid, now,
+            message_id, conversation_id, body, message_sid, now, num_media,
         )
         if int(str(result).split()[-1]) == 0:
-            return False
+            return None
         await self.db.execute(
             "UPDATE sms_conversations SET last_message_at = $1 WHERE id = $2",
             now, conversation_id,
         )
-        return True
+        return message_id
 
     async def _apply_opt_out(self, entity_kind: str, entity_id: Optional[str], conversation_id: str, now: str) -> None:
         if entity_id and entity_kind in VALID_ENTITY_KINDS:
@@ -1533,6 +1859,7 @@ class SmsService:
                 c.opted_out_at, c.last_message_at, c.created_at,
                 last_msg.body AS last_message_body,
                 last_msg.direction AS last_message_direction,
+                last_msg.num_media AS last_message_num_media,
                 (
                     SELECT COUNT(*) FROM sms_messages m
                     LEFT JOIN sms_conversation_reads r
@@ -1543,7 +1870,7 @@ class SmsService:
                 ) AS unread_count
             FROM sms_conversations c
             LEFT JOIN LATERAL (
-                SELECT body, direction FROM sms_messages
+                SELECT body, direction, num_media FROM sms_messages
                 WHERE conversation_id = c.id
                 ORDER BY created_at DESC
                 LIMIT 1
@@ -1560,6 +1887,10 @@ class SmsService:
             item["unread_count"] = item.get("unread_count") or 0
             item["entity_id"] = item.get("entity_id")
             item["contact_phone"] = item.get("contact_phone") or ""
+            # A media-only last message has an empty body — surface a placeholder
+            # so the rail never shows a blank preview line.
+            if not item.get("last_message_body") and item.get("last_message_num_media"):
+                item["last_message_body"] = MEDIA_ONLY_PLACEHOLDER
             items.append(item)
         return items, total or 0
 
@@ -1602,7 +1933,7 @@ class SmsService:
         )
         rows = await self.db.fetch(
             """
-            SELECT id, conversation_id, direction, body, status, created_at
+            SELECT id, conversation_id, direction, body, status, created_at, num_media
             FROM sms_messages
             WHERE conversation_id = $1
             ORDER BY created_at DESC
@@ -1612,7 +1943,70 @@ class SmsService:
         )
         # Newest-first pagination, then reverse to oldest-first on the wire.
         items = [dict(r) for r in reversed(rows)]
+        await self._attach_media(items)
         return items, total or 0
+
+    async def _attach_media(self, items: list[dict]) -> None:
+        """Attach each message's sms_message_media rows (one batched query)."""
+        ids = [it["id"] for it in items if it.get("id")]
+        if not ids:
+            return
+        rows = await self.db.fetch(
+            """
+            SELECT id, message_id, ordinal, content_type, byte_size, filename
+            FROM sms_message_media
+            WHERE message_id = ANY($1::TEXT[])
+            ORDER BY ordinal ASC
+            """,
+            ids,
+        )
+        by_message: dict[str, list[dict]] = {}
+        for r in rows:
+            by_message.setdefault(r["message_id"], []).append({
+                "id": r["id"],
+                "content_type": r["content_type"],
+                "byte_size": r["byte_size"],
+                "filename": r["filename"],
+            })
+        for it in items:
+            it["media"] = by_message.get(it["id"], [])
+            if not it.get("num_media"):
+                it["num_media"] = len(it["media"])
+
+    async def get_sms_media(
+        self, media_id: str, organization_id: Optional[str]
+    ) -> Optional[tuple[str, Optional[str], bytes]]:
+        """
+        Fetch one stored attachment's bytes for the authenticated serve route.
+
+        Returns (content_type, filename, bytes), or None when the attachment is
+        missing, its R2 object is gone, or it belongs to another org. The
+        conversation the message belongs to carries the org, so cross-tenant
+        reads are rejected even with a valid media id.
+        """
+        row = await self.db.fetchrow(
+            "SELECT * FROM sms_message_media WHERE id = $1", media_id
+        )
+        if not row:
+            return None
+        row = dict(row)
+        if organization_id:
+            conv_org = await self.db.fetchval(
+                """
+                SELECT c.organization_id
+                FROM sms_messages m
+                JOIN sms_conversations c ON c.id = m.conversation_id
+                WHERE m.id = $1
+                """,
+                row["message_id"],
+            )
+            if conv_org and conv_org != organization_id:
+                return None
+        try:
+            data = await get_storage().get_object(row["r2_key"])
+        except KeyNotFoundError:
+            return None
+        return row["content_type"], row.get("filename"), data
 
     async def mark_conversation_read(
         self, conversation_id: str, operator_id: str
