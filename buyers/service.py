@@ -544,6 +544,10 @@ class BuyerService:
         - buyers without an email are skipped: blasts are email-only, so an
           email-less buyer (e.g. qualified from a buyer list) has no address to
           send to until one is added on the Buyers page
+        - buyers who opted out (do_not_contact), unsubscribed, or appear on the
+          email-unsubscribe suppression list are skipped — mirrors
+          MarketingService.match_buyers_for_market so the automatic Under
+          Contract blast honors the same compliance rules
         """
         city, state = parse_address_market(address)
         if not state:
@@ -558,6 +562,11 @@ class BuyerService:
             LEFT JOIN buyer_markets bm ON bm.buyer_id = b.id
             WHERE b.deleted_at IS NULL
               AND b.email IS NOT NULL AND b.email <> ''
+              AND COALESCE(b.do_not_contact, 0) = 0
+              AND COALESCE(b.email_subscribed, 1) = 1
+              AND LOWER(b.email) NOT IN (
+                  SELECT LOWER(email) FROM email_unsubscribes
+              )
               AND (
                     b.is_nationwide = 1
                     OR (

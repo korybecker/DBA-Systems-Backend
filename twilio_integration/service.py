@@ -763,18 +763,6 @@ class CallService:
         recording_callback = f"/api/twilio/webhooks/recording{query_str}"
         amd_callback = f"/api/twilio/webhooks/amd{query_str}"
 
-        # Create initial call record on call initiation
-        if call_sid:
-            log_id = str(uuid.uuid4())
-            now = datetime.now(timezone.utc).isoformat()
-            await db.execute("""
-                INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, operator_id, created_at)
-                VALUES ($1, $2, $3, $4, 'outbound', $5, $6)
-                ON CONFLICT (call_sid) DO UPDATE
-                SET lead_id = EXCLUDED.lead_id, agent_id = EXCLUDED.agent_id,
-                    operator_id = COALESCE(EXCLUDED.operator_id, call_logs.operator_id)
-            """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, operator_id, now)
-
         # Live-coaching session: every outbound call executes inside a Twilio
         # Conference room (conf_{call_id}) so managers can listen / whisper /
         # barge. The browser (agent) leg joins the conference first; the
@@ -787,7 +775,7 @@ class CallService:
         # customer leg connects (startConferenceOnEnter=true starts the room
         # immediately; endConferenceOnExit=true tears it down when the agent
         # hangs up).
-        # 1. Create initial call record on call initiation
+        # Create the initial call_logs record on call initiation.
         if call_sid:
             log_id = str(uuid.uuid4())
             now = datetime.now(timezone.utc).isoformat()
@@ -904,15 +892,21 @@ class CallService:
                     # at the start of a greeting) before the AMD callback runs.
                     participant_params["machine_detection"] = "DetectMessageEnd"
                     participant_params["amd_status_callback"] = f"{base_url}{amd_callback}"
-                    # Fires when the customer leg completes — a human hangup or
-                    # the voicemail drop's <Hangup/> after the <Say> — which is
-                    # the safe point to end the conference and release the
-                    # operator.
-                    participant_params["status_callback"] = (
-                        f"{base_url}/api/twilio/webhooks/call-status?call_id={call_id}"
-                    )
-                    participant_params["status_callback_method"] = "POST"
-                    participant_params["status_callback_event"] = ["completed"]
+                # Fires when the customer leg completes (a human hangup, or the
+                # voicemail drop's <Hangup/> after the <Say>). Armed
+                # UNCONDITIONALLY — independent of MI/auto-TTS/recording —
+                # because this callback is the only place the real talk time
+                # (Twilio's CallDuration) is captured for an outbound call:
+                # without it call_logs.duration stays at its DEFAULT 0 and every
+                # talk-time / conversation metric reads 0. With the auto-TTS
+                # drop on it also ends the conference to release the operator;
+                # with it off the conference already ends via
+                # end_conference_on_exit, so the handler's end is a no-op.
+                participant_params["status_callback"] = (
+                    f"{base_url}/api/twilio/webhooks/call-status?call_id={call_id}"
+                )
+                participant_params["status_callback_method"] = "POST"
+                participant_params["status_callback_event"] = ["completed"]
                 # The customer leg is the FIRST participant to join the
                 # conference (the REST dial runs before the browser leg's
                 # TwiML is returned). Twilio only honors the
@@ -1023,7 +1017,10 @@ class CallService:
             print(f"[OFFLINE FORWARD] Routing inbound call to offline forward number (CallSid: {call_sid})")
             return self._offline_forward_twiml(to_number, forward_number)
 
-        # 3. Construct recording callback URL with query parameters
+        # 3. Construct recording callback URL with query parameters.
+        # Twilio requires an ABSOLUTE callback URL: a relative path is rejected,
+        # so the recording (and its duration) never lands and inbound talk time
+        # stays 0.
         query_params = []
         if lead_id:
             query_params.append(f"lead_id={lead_id}")
@@ -1031,7 +1028,8 @@ class CallService:
             query_params.append(f"agent_id={agent_id}")
 
         query_str = f"?{'&'.join(query_params)}" if query_params else ""
-        recording_callback = f"/api/twilio/webhooks/recording{query_str}"
+        base_url = os.getenv("BACKEND_URL", "https://dba-systems-backend.onrender.com").rstrip("/")
+        recording_callback = f"{base_url}/api/twilio/webhooks/recording{query_str}"
 
         # 4. Ring org-scoped WebRTC identities for 15s (multi-user, tenant-safe).
         # Token identity is JWT sub (= username). Unknown callers use default only.
@@ -1109,11 +1107,14 @@ class CallService:
         to_number: str | None,
         call_sid: str | None,
         dial_status: str,
+        dial_duration: int = 0,
     ) -> str:
         """
         Handle an unanswered/busy/rejected inbound call: move the caller to the
         Callbacks list (creating a Prospect so zero calls are lost), record
-        missed or busy disposition, and return the voicemail TwiML.
+        missed or busy disposition, and return the voicemail TwiML. An answered
+        call also reports its DialCallDuration here, which is persisted as the
+        inbound talk time.
 
         DialCallStatus from Twilio after <Dial>: completed | busy | no-answer |
         failed | canceled. When every Client rejects (Option A soft-reject or
@@ -1126,8 +1127,21 @@ class CallService:
 
         # Normalize Twilio DialCallStatus → canonical disposition
         status_norm = (dial_status or "").strip().lower()
-        # Answered leg already finished — do not play voicemail or rewrite lists
+        # Answered leg already finished — do not play voicemail or rewrite
+        # lists, but DO capture the real talk time (DialCallDuration): this
+        # action callback is the only place an answered inbound call's duration
+        # is reported, so without it inbound talk time stays 0. The
+        # COALESCE guard only ever raises a stored duration.
         if status_norm == "completed":
+            duration = int(dial_duration or 0)
+            if call_sid and duration > 0:
+                await db.execute(
+                    """
+                    UPDATE call_logs SET duration = $1
+                    WHERE call_sid = $2 AND COALESCE(duration, 0) < $1
+                    """,
+                    duration, call_sid,
+                )
             return EMPTY_TWIML
 
         if status_norm == "busy":
@@ -1484,6 +1498,7 @@ class CallService:
         call_id: str | None,
         call_sid: str | None,
         call_status: str | None,
+        call_duration: int | None = None,
     ) -> None:
         """
         Twilio status callback for the dialed customer leg.
@@ -1494,6 +1509,11 @@ class CallService:
         because the customer call is already done, so ending the conference
         cannot cut the voicemail <Say> short. This is why the participant is
         dialed with end_conference_on_exit=false while the drop is enabled.
+
+        It is also the ONLY source of real outbound talk time: Twilio reports
+        the customer leg's CallDuration here, which is persisted onto the
+        call_logs row so analytics talk-time and the duration>30s conversation
+        filter work regardless of whether call recording is enabled.
 
         Idempotent: a non-completed event, a missing session, or a session
         without a conference yet is a no-op.
@@ -1511,6 +1531,23 @@ class CallService:
         # machine that was dropped before its early media bridged).
         if call_sid and not session.get("customer_call_sid"):
             await self.set_customer_call_sid(str(call_id), call_sid)
+
+        # Talk time: the completed customer leg carries CallDuration. The
+        # call_logs row is keyed by the BROWSER leg's CallSid (agent_call_sid),
+        # so update that row. The `COALESCE(duration,0) < $1` guard only ever
+        # raises a stored duration — a recording callback may have already
+        # written one, and CallDuration of 0 (declined/missed) never clobbers.
+        agent_call_sid = session.get("agent_call_sid")
+        duration = int(call_duration or 0)
+        if agent_call_sid and duration > 0:
+            await self.db.execute(
+                """
+                UPDATE call_logs SET duration = $1
+                WHERE call_sid = $2 AND COALESCE(duration, 0) < $1
+                """,
+                duration, agent_call_sid,
+            )
+
         conference_sid = session.get("conference_sid")
         if not conference_sid:
             return

@@ -201,7 +201,23 @@ class MockDB:
         if "FROM notification_preferences WHERE event_type = $1" in q:
             return []
         if "FROM events e" in q:
-            return [dict(e) for e in self.events.get(params[1], [])]
+            rows = []
+            for e in self.events.get(params[1], []):
+                row = dict(e)
+                # Mirror the real LEFT JOIN operators op ON op.username =
+                # e.operator_id: e.operator_id holds the operator USERNAME and
+                # operator_pk is the operators.id the notification feed needs.
+                row["operator_pk"] = next(
+                    (
+                        op["id"]
+                        for op in self.operators.values()
+                        if op.get("username") == e.get("operator_id")
+                        and op.get("deleted_at") is None
+                    ),
+                    None,
+                )
+                rows.append(row)
+            return rows
         raise AssertionError(f"Unexpected fetch: {q}")
 
     async def execute(self, query, *params):
@@ -563,6 +579,9 @@ async def test_dispatch_daily_briefing_fans_out_and_stamps_last_sent(monkeypatch
     db.add_subscription("s1", "org-1", "daily_briefing",
                         recipients='["a@example.com", "b@example.com"]')
     db.add_subscription("s2", "org-2", "daily_briefing", recipients='["c@example.com"]')
+    # events.operator_id is the operator USERNAME; seed the matching operator
+    # so the followup.due notification resolves to a real operators.id.
+    db.add_operator("operator-1", "op-1", "Admin123!", role="admin", org_id="org-1")
     db.add_event("org-1", {
         "id": "ev-1", "event_time": "2026-08-13T09:30:00Z", "outcome_notes": "Call back",
         "status": "Pending", "lead_id": "lead-1", "agent_id": None,

@@ -58,7 +58,8 @@ class DashboardService:
             f"""
             SELECT COUNT(*) as count
             FROM leads
-            WHERE offer_submitted_at >= $1 AND offer_submitted_at < $2{org_clause}
+            WHERE offer_submitted_at >= $1 AND offer_submitted_at < $2
+              AND deleted_at IS NULL{org_clause}
             """,
             *params
         )

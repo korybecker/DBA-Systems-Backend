@@ -254,7 +254,9 @@ class AnalyticsService:
                       AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
                 ) AS conversations,
                 COALESCE(AVG(duration) FILTER (
-                    WHERE direction IN ('outbound', 'inbound') AND COALESCE(duration, 0) > 30
+                    WHERE direction IN ('outbound', 'inbound')
+                      AND COALESCE(duration, 0) > 30
+                      AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
                 ), 0) AS avg_conversation_seconds,
                 COUNT(*) FILTER (WHERE direction = 'inbound') AS inbound_calls,
                 COUNT(*) FILTER (WHERE direction = 'inbound' AND disposition IN ('missed', 'busy')) AS missed_inbound,
@@ -297,7 +299,11 @@ class AnalyticsService:
                 COUNT(*) FILTER (WHERE created_at >= $1 AND created_at < $2) AS followups_scheduled,
                 COUNT(*) FILTER (WHERE status = 'Completed' AND updated_at >= $1 AND updated_at < $2) AS followups_completed,
                 COUNT(*) FILTER (WHERE status = 'Canceled' AND updated_at >= $1 AND updated_at < $2) AS followups_canceled,
-                COUNT(*) FILTER (WHERE status = 'Pending' AND event_time < $3) AS followups_overdue
+                -- Overdue is scoped to the period (event_time >= start): an
+                -- unbounded `event_time < now` also counted every past
+                -- instance of a recurring series (materialized up to 90 days
+                -- ahead and never auto-advanced), inflating it forever.
+                COUNT(*) FILTER (WHERE status = 'Pending' AND event_time >= $1 AND event_time < $3) AS followups_overdue
             FROM events
             WHERE deleted_at IS NULL{sched_org}
             """,
@@ -336,10 +342,13 @@ class AnalyticsService:
             sms_org = " AND (lead_id IN (SELECT id FROM leads WHERE organization_id = $3) OR lead_id IS NULL)"
             sms_params.append(organization_id)
 
+        # 'delivered' is still a successful send; only the terminal 'failed'
+        # bucket counts against deliverability. (message_logs status is mirrored
+        # from the Twilio status callback in SmsService.update_message_status.)
         sms = await self.db.fetchrow(
             f"""
             SELECT
-                COUNT(*) FILTER (WHERE status = 'sent') AS sms_sent,
+                COUNT(*) FILTER (WHERE status IN ('sent', 'delivered')) AS sms_sent,
                 COUNT(*) FILTER (WHERE status = 'failed') AS sms_failed
             FROM message_logs
             WHERE created_at >= $1 AND created_at < $2{sms_org}
@@ -473,10 +482,21 @@ class AnalyticsService:
             row = await self.db.fetchrow(
                 f"""
                 SELECT
-                    COUNT(DISTINCT CASE WHEN to_stage = $2 THEN lead_id END) AS converted,
-                    COUNT(DISTINCT CASE WHEN to_stage = $1 THEN lead_id END) AS base
-                FROM lead_stage_history
-                WHERE changed_at >= $3 AND to_stage IN ($1, $2){conv_org}
+                    COUNT(DISTINCT lead_id)
+                        FILTER (WHERE to_stage = $2 AND reached_from) AS converted,
+                    COUNT(DISTINCT lead_id)
+                        FILTER (WHERE to_stage = $1) AS base
+                FROM (
+                    -- reached_from marks every lead that entered from_stage in
+                    -- the window, so `converted` only counts leads that passed
+                    -- THROUGH from_stage before reaching to_stage. Without it a
+                    -- lead created directly at to_stage (or one that skipped
+                    -- from_stage) inflated `converted` above `base` (rate>100%).
+                    SELECT lead_id, to_stage,
+                           BOOL_OR(to_stage = $1) OVER (PARTITION BY lead_id) AS reached_from
+                    FROM lead_stage_history
+                    WHERE changed_at >= $3 AND to_stage IN ($1, $2){conv_org}
+                ) t
                 """,
                 *conv_params,
             )
@@ -567,7 +587,11 @@ class AnalyticsService:
                 )) / 3600.0 AS hours
                 FROM leads l
                 JOIN call_logs c ON c.lead_id = l.id
-                WHERE l.deleted_at IS NULL AND l.created_at >= $1{speed_org}
+                WHERE l.deleted_at IS NULL AND l.created_at >= $1
+                  -- A call attributed to the lead before the lead existed
+                  -- would yield a negative "hours to first call" and skew the
+                  -- median; only count calls at/after lead creation.
+                  AND c.created_at >= l.created_at{speed_org}
                 GROUP BY l.id
             ) t
             """,
@@ -773,7 +797,9 @@ class AnalyticsService:
                           AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
                     ) AS conversations,
                     COALESCE(AVG(duration) FILTER (
-                        WHERE direction IN ('outbound', 'inbound') AND COALESCE(duration, 0) > 30
+                        WHERE direction IN ('outbound', 'inbound')
+                          AND COALESCE(duration, 0) > 30
+                          AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
                     ), 0) AS avg_conversation_seconds
                 FROM call_logs
                 WHERE operator_id IS NOT NULL AND created_at >= $1 AND created_at < $2{ops_org}
@@ -788,8 +814,8 @@ class AnalyticsService:
             ),
             offer_stats AS (
                 SELECT operator_id,
-                    COUNT(*) FILTER (WHERE to_stage = 'Offer Submitted') AS offers_submitted,
-                    COUNT(*) FILTER (WHERE to_stage = 'Under Contract') AS contracts_signed
+                    COUNT(DISTINCT lead_id) FILTER (WHERE to_stage = 'Offer Submitted') AS offers_submitted,
+                    COUNT(DISTINCT lead_id) FILTER (WHERE to_stage = 'Under Contract') AS contracts_signed
                 FROM lead_stage_history
                 WHERE operator_id IS NOT NULL AND changed_at >= $1 AND changed_at < $2{ops_org}
                 GROUP BY operator_id
