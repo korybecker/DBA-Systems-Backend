@@ -61,6 +61,8 @@ from pydantic import ValidationError
 from fastapi import BackgroundTasks, HTTPException
 
 from marketing.schemas import (
+    MarketingContractGenerateRequest,
+    MarketingContractItem,
     MarketingEntryCreateRequest,
     MarketingEntryUpdateRequest,
     MarketingSendRequest,
@@ -77,14 +79,18 @@ from marketing.router import (
     create_entry as router_create_entry,
     delete_entry as router_delete_entry,
     download_document as router_download_document,
+    download_entry_document as router_download_entry_document,
+    generate_entry_documents as router_generate_entry_documents,
     get_entry as router_get_entry,
     get_settings as router_get_settings,
     get_subscription as router_get_subscription,
     list_entries as router_list_entries,
+    list_entry_documents as router_list_entry_documents,
     list_recipients as router_list_recipients,
     list_sends as router_list_sends,
     markets_to_source as router_markets_to_source,
     resubscribe_post as router_resubscribe_post,
+    revert_entry_document as router_revert_entry_document,
     send_entry as router_send_entry,
     send_test as router_send_test,
     unsubscribe_get,
@@ -110,6 +116,7 @@ class FakeDB:
         self.leads: dict[str, dict] = {}
         self.agents: dict[str, dict] = {}
         self.buyers: dict[str, dict] = {}
+        self.entry_docs: dict[str, dict] = {}
 
     # ── fixtures ────────────────────────────────────────────────────────────
     def add_lead(self, lead_id, *, address="123 Main St, Nashville, TN 37201", org="org-1"):
@@ -173,6 +180,11 @@ class FakeDB:
 
     async def fetchrow(self, query, *params):
         q = self._normalize(query)
+        if "FROM marketing_entry_documents" in q and "WHERE id = $1 AND entry_id = $2" in q:
+            doc = self.entry_docs.get(params[0])
+            if doc and doc["entry_id"] == params[1] and doc.get("deleted_at") is None:
+                return dict(doc)
+            return None
         if "SELECT address FROM leads WHERE id = $1" in q:
             row = self.leads.get(params[0])
             return row if row and not row.get("deleted_at") else None
@@ -227,6 +239,34 @@ class FakeDB:
 
     async def fetch(self, query, *params):
         q = self._normalize(query)
+        # marketing_entry_documents reads (single row / current-only / UI list)
+        if "FROM marketing_entry_documents" in q:
+            if "WHERE id = $1 AND entry_id = $2" in q:
+                doc = self.entry_docs.get(params[0])
+                if doc and doc["entry_id"] == params[1] and doc.get("deleted_at") is None:
+                    return dict(doc)
+                return None
+            entry_id = params[0]
+            docs = [
+                d for d in self.entry_docs.values()
+                if d["entry_id"] == entry_id and d.get("deleted_at") is None
+            ]
+            if "is_current = 1" in q:
+                docs = [d for d in docs if d.get("is_current") == 1]
+                docs.sort(key=lambda d: (d.get("lead_id") or "", d["created_at"]))
+                return [
+                    {"id": d["id"], "lead_id": d["lead_id"],
+                     "pdf_storage_key": d["pdf_storage_key"], "filename": d["filename"]}
+                    for d in docs
+                ]
+            out = []
+            for d in docs:
+                row = dict(d)
+                lead = self.leads.get(d.get("lead_id") or "")
+                row["lead_address"] = lead.get("address") if lead else None
+                out.append(row)
+            out.sort(key=lambda d: (d.get("lead_id") or "", -int(d["version"])))
+            return out
         # get_subscription_status -> buyer markets
         if "SELECT city, state FROM buyer_markets WHERE buyer_id = $1" in q:
             b = self.buyers.get(params[0])
@@ -331,6 +371,14 @@ class FakeDB:
 
     async def fetchval(self, query, *params):
         q = self._normalize(query)
+        if "SELECT MAX(version) FROM marketing_entry_documents" in q:
+            entry_id, lead_id = params[0], params[1]
+            versions = [
+                int(d["version"]) for d in self.entry_docs.values()
+                if d["entry_id"] == entry_id and d.get("lead_id") == lead_id
+                and d.get("deleted_at") is None
+            ]
+            return max(versions) if versions else None
         if "SELECT COUNT(*) FROM marketing_entries e" in q:
             return len(self._entry_filters(q, params))
         if "SELECT 1 FROM email_unsubscribes WHERE LOWER(email) = LOWER($1)" in q:
@@ -352,6 +400,31 @@ class FakeDB:
 
     async def execute(self, query, *params):
         q = self._normalize(query)
+        if q.startswith("INSERT INTO marketing_entry_documents"):
+            self.entry_docs[params[0]] = {
+                "id": params[0], "entry_id": params[1], "lead_id": params[2],
+                "version": params[3], "is_current": 1, "pdf_storage_key": params[4],
+                "filename": params[5], "title": params[6], "source": "generated",
+                "created_by": params[7], "created_at": params[8], "updated_at": params[8],
+                "deleted_at": None,
+            }
+            return "INSERT 0 1"
+        if q.startswith("UPDATE marketing_entry_documents SET is_current = 0"):
+            now, entry_id, lead_id = params[0], params[1], params[2]
+            for d in self.entry_docs.values():
+                if (d["entry_id"] == entry_id and d.get("lead_id") == lead_id
+                        and d.get("is_current") == 1):
+                    d["is_current"] = 0
+                    d["updated_at"] = now
+            return "UPDATE 1"
+        if q.startswith("UPDATE marketing_entry_documents SET is_current = 1"):
+            now, doc_id, entry_id = params[0], params[1], params[2]
+            d = self.entry_docs.get(doc_id)
+            if d and d["entry_id"] == entry_id and d.get("deleted_at") is None:
+                d["is_current"] = 1
+                d["updated_at"] = now
+                return "UPDATE 1"
+            return "UPDATE 0"
         if q.startswith("INSERT INTO marketing_entries"):
             self.entries[params[0]] = {
                 "id": params[0], "organization_id": params[1], "kind": params[2],
@@ -993,3 +1066,173 @@ def test_router_settings_and_send_test(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         _run(router_send_entry(req, entry["id"], MarketingSendRequest(audience="buyer"), bg, ADMIN))
     assert exc.value.status_code == 422
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 19. Generated contract documents (versioning, preview, revert, multi-attach)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _stub_render(monkeypatch, pdf=b"%PDF-1.4 generated", filename="Agent_Purchase_Agreement.pdf"):
+    """Stub the WeasyPrint render so generation is testable without a browser."""
+    async def fake(self, entry, item, terms, organization_id):
+        return pdf, filename
+    monkeypatch.setattr(MarketingService, "_render_listing_pdf", fake)
+
+
+def _add_entry_doc(db, doc_id, entry_id, *, lead_id=None, version=1, is_current=1,
+                   key="k", filename="contract.pdf", created_at="2026-01-01T00:00:00Z"):
+    db.entry_docs[doc_id] = {
+        "id": doc_id, "entry_id": entry_id, "lead_id": lead_id, "version": version,
+        "is_current": is_current, "pdf_storage_key": key, "filename": filename,
+        "title": None, "source": "generated", "created_by": None,
+        "created_at": created_at, "updated_at": created_at, "deleted_at": None,
+    }
+
+
+def test_generate_version_and_revert_documents(monkeypatch):
+    db = FakeDB()
+    db.add_agent("a1", full_name="Ann", email="ann@x.com")
+    db.add_lead("l1", address="1 A St, Dallas, TX 75201")
+    db.add_lead("l2", address="2 B St, Dallas, TX 75201")
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("agent_offer", organization_id="org-1", agent_id="a1"))
+
+    _stub_render(monkeypatch, b"%PDF-1.4 v1")
+    docs = _run(svc.generate_entry_documents(
+        entry["id"],
+        [{"lead_id": "l1", "purchase_price": 100000},
+         {"lead_id": "l2", "purchase_price": 200000}],
+        terms={}, organization_id="org-1", created_by="admin",
+    ))
+    assert len(docs) == 2
+    assert all(d["version"] == 1 and d["is_current"] for d in docs)
+    # The entry's legacy pointer is stamped so has_document stays true.
+    assert db.entries[entry["id"]]["document_storage_key"]
+
+    # Regenerate l1 -> version 2 current, version 1 demoted.
+    _stub_render(monkeypatch, b"%PDF-1.4 v2")
+    docs2 = _run(svc.generate_entry_documents(
+        entry["id"], [{"lead_id": "l1", "purchase_price": 120000}],
+        terms={}, organization_id="org-1", created_by="admin",
+    ))
+    l1 = {d["version"]: d["is_current"] for d in docs2 if d["lead_id"] == "l1"}
+    assert l1 == {1: False, 2: True}
+
+    # Revert l1 to version 1.
+    v1 = next(d for d in docs2 if d["lead_id"] == "l1" and d["version"] == 1)
+    after = _run(svc.set_current_entry_document(entry["id"], v1["id"], organization_id="org-1"))
+    l1_after = {d["version"]: d["is_current"] for d in after if d["lead_id"] == "l1"}
+    assert l1_after == {1: True, 2: False}
+
+
+def test_generate_rejects_non_agent_entry_and_missing_entry(monkeypatch):
+    db = FakeDB()
+    db.add_buyer("b1", email="b1@x.com", markets=[{"city": "Dallas", "state": "TX"}])
+    svc = MarketingService(db)
+    broadcast = _run(svc.create_entry("buyer_broadcast", organization_id="org-1",
+                                      market_city="Dallas", market_state="TX"))
+    _stub_render(monkeypatch)
+    with pytest.raises(MarketingValidationError):
+        _run(svc.generate_entry_documents(broadcast["id"],
+             [{"lead_id": "l1", "purchase_price": 1}], terms={}, organization_id="org-1"))
+    assert _run(svc.generate_entry_documents("missing",
+             [{"lead_id": "l1", "purchase_price": 1}], terms={}, organization_id="org-1")) is None
+
+
+def test_build_send_attachments_current_only_and_cap(monkeypatch):
+    import marketing.service as mkt
+    from core.storage import get_storage
+
+    db = FakeDB()
+    db.add_agent("a1", email="ann@x.com")
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("agent_offer", organization_id="org-1", agent_id="a1"))
+    storage = get_storage()
+    _run(storage.put_object("k1", b"%PDF-a"))
+    _run(storage.put_object("k2", b"%PDF-bb"))
+    _run(storage.put_object("kold", b"%PDF-old"))
+    _add_entry_doc(db, "d1", entry["id"], lead_id="l1", version=1, is_current=1,
+                   key="k1", filename="one.pdf")
+    _add_entry_doc(db, "d2", entry["id"], lead_id="l2", version=1, is_current=1,
+                   key="k2", filename="two.pdf", created_at="2026-01-02T00:00:00Z")
+    # A superseded version must NOT be attached.
+    _add_entry_doc(db, "d0", entry["id"], lead_id="l1", version=0, is_current=0,
+                   key="kold", filename="old.pdf")
+
+    atts = _run(svc._build_send_attachments(db.entries[entry["id"]]))
+    assert {a["filename"] for a in atts} == {"one.pdf", "two.pdf"}
+
+    # Cap: with an 8-byte ceiling only the first (6-byte) file fits.
+    monkeypatch.setattr(mkt, "RESEND_MAX_ATTACHMENT_BYTES", 8)
+    capped = _run(svc._build_send_attachments(db.entries[entry["id"]]))
+    assert len(capped) == 1 and capped[0]["filename"] == "one.pdf"
+
+
+def test_build_send_attachments_falls_back_to_legacy_upload():
+    from core.storage import get_storage
+
+    db = FakeDB()
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1", title="A"))
+    _run(svc.store_document(entry["id"], "flier.pdf", "application/pdf", b"%PDF legacy", "org-1"))
+    atts = _run(svc._build_send_attachments(db.entries[entry["id"]]))
+    assert atts and atts[0]["filename"] == "flier.pdf"
+
+
+def test_router_generate_list_download_revert(monkeypatch):
+    db = FakeDB()
+    db.add_agent("a1", email="ann@x.com")
+    db.add_lead("l1", address="1 A St, Dallas, TX 75201")
+    req = _request(db)
+    entry = _run(MarketingService(db).create_entry("agent_offer", organization_id="org-1", agent_id="a1"))
+    _stub_render(monkeypatch)
+
+    created = _run(router_generate_entry_documents(
+        req, entry["id"],
+        MarketingContractGenerateRequest(items=[MarketingContractItem(lead_id="l1", purchase_price=100000)]),
+        ADMIN,
+    ))
+    assert created.total == 1 and created.items[0].is_current is True
+    doc_id = created.items[0].id
+
+    listed = _run(router_list_entry_documents(req, entry["id"], ADMIN))
+    assert listed.total == 1
+
+    resp = _run(router_download_entry_document(req, entry["id"], doc_id, ADMIN))
+    assert resp.media_type == "application/pdf"
+
+    reverted = _run(router_revert_entry_document(req, entry["id"], doc_id, ADMIN))
+    assert reverted.total == 1 and reverted.items[0].is_current is True
+
+    with pytest.raises(HTTPException) as exc:
+        _run(router_download_entry_document(req, entry["id"], "nope", ADMIN))
+    assert exc.value.status_code == 404
+
+    # Generating on a buyer broadcast is a 422 validation problem.
+    db.add_buyer("b1", email="b1@x.com", markets=[{"city": "Dallas", "state": "TX"}])
+    broadcast = _run(MarketingService(db).create_entry(
+        "buyer_broadcast", organization_id="org-1", market_city="Dallas", market_state="TX"))
+    with pytest.raises(HTTPException) as exc2:
+        _run(router_generate_entry_documents(
+            req, broadcast["id"],
+            MarketingContractGenerateRequest(items=[MarketingContractItem(purchase_price=1)]),
+            ADMIN,
+        ))
+    assert exc2.value.status_code == 422
+
+
+def test_contract_generate_schema_validation():
+    from pydantic import ValidationError as PydanticValidationError
+
+    with pytest.raises(PydanticValidationError):
+        # Empty batch is rejected.
+        MarketingContractGenerateRequest(items=[])
+    with pytest.raises(PydanticValidationError):
+        # Creative deal requires the core financing terms.
+        MarketingContractGenerateRequest(
+            creative_deal=True, items=[MarketingContractItem(purchase_price=1000)]
+        )
+    ok = MarketingContractGenerateRequest(
+        items=[MarketingContractItem(lead_id="  ", purchase_price=1000)]
+    )
+    assert ok.items[0].lead_id is None

@@ -50,6 +50,12 @@ POSTAL_ADDRESS = os.getenv(
     "Driven By Assets, 500 Hillside Court, Nashville, TN 37203",
 ).strip()
 
+# Resend rejects a message whose combined attachment payload exceeds 25 MB. The
+# generated-contract send attaches every current listing's PDF, so the builder
+# stops adding files once the running raw-byte total would cross this ceiling
+# (base64 transport adds ~33% overhead on top of the raw bytes below).
+RESEND_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+
 # Origin used for the human "unsubscribe" link (which lands on the CRM
 # /unsubscribe page) and for the RFC 8058 one-click URL in the List-Unsubscribe
 # header. Both default to the production SPA origin, whose /api rewrite proxies
@@ -480,6 +486,312 @@ class MarketingService:
         data = await get_storage().get_object(entry["document_storage_key"])
         filename = entry.get("document_filename") or "document.pdf"
         return data, filename
+
+    # ==========================================================================
+    # GENERATED CONTRACT DOCUMENTS (marketing_entry_documents, versioned)
+    #
+    # An agent offer's contract PDFs are generated per listing, persisted to R2,
+    # and versioned: regenerating a listing creates the next version and makes
+    # it current; revert flips the current flag back to an earlier version. The
+    # send attaches every listing's current version (see _build_send_attachments).
+    # ==========================================================================
+
+    async def list_entry_documents(
+        self, entry_id: str, organization_id: Optional[str] = None
+    ) -> Optional[list[dict]]:
+        """
+        Every non-deleted generated/attached contract for an entry (newest
+        version first per listing, listing address joined). Returns None when
+        the entry does not exist or is out of scope so the router can 404.
+        """
+        entry = await self.get_entry(entry_id, organization_id=organization_id)
+        if entry is None:
+            return None
+        rows = await self.db.fetch(
+            """
+            SELECT d.id, d.entry_id, d.lead_id, d.version, d.is_current,
+                   d.filename, d.title, d.source, d.created_by,
+                   d.created_at, d.updated_at, l.address AS lead_address
+            FROM marketing_entry_documents d
+            LEFT JOIN leads l ON l.id = d.lead_id
+            WHERE d.entry_id = $1 AND d.deleted_at IS NULL
+            ORDER BY d.lead_id NULLS FIRST, d.version DESC
+            """,
+            entry_id,
+        )
+        return [dict(r) for r in rows]
+
+    async def generate_entry_documents(
+        self,
+        entry_id: str,
+        items: list[dict],
+        terms: Optional[dict] = None,
+        organization_id: Optional[str] = None,
+        created_by: Optional[str] = None,
+    ) -> Optional[list[dict]]:
+        """
+        Render and persist one draft contract PDF per listing for an agent
+        offer, creating the next version in each (entry, listing) group and
+        marking it current.
+
+        Each item is {lead_id, purchase_price, property_address?, custom_html?};
+        `terms` carries the shared deal economics (creative/novation/subject-to)
+        validated by MarketingContractGenerateRequest. Returns the created rows,
+        or None when the entry is missing/out of scope.
+        """
+        entry = await self.get_entry(entry_id, organization_id=organization_id)
+        if entry is None:
+            return None
+        if entry.get("kind") != "agent_offer":
+            raise MarketingValidationError("Contracts can only be generated for agent offers.")
+
+        terms = terms or {}
+        entry_org = entry.get("organization_id") or organization_id
+        now = _now()
+        created: list[dict] = []
+        first_key: Optional[str] = None
+        first_name: Optional[str] = None
+
+        for item in items:
+            lead_id = item.get("lead_id") or None
+            pdf_bytes, filename = await self._render_listing_pdf(
+                entry, item, terms, organization_id
+            )
+            version = await self.db.fetchval(
+                """
+                SELECT MAX(version) FROM marketing_entry_documents
+                WHERE entry_id = $1 AND lead_id IS NOT DISTINCT FROM $2
+                  AND deleted_at IS NULL
+                """,
+                entry_id, lead_id,
+            )
+            version = int(version or 0) + 1
+
+            safe_name = (filename or "contract.pdf").replace("/", "_").replace("\\", "_")
+            if not safe_name.lower().endswith(".pdf"):
+                safe_name = f"{safe_name}.pdf"
+            key = (
+                f"organizations/{entry_org or 'shared'}/marketing/{entry_id}"
+                f"/documents/{lead_id or 'manual'}/v{version}_{safe_name}"
+            )
+            from core.storage import get_storage
+
+            await get_storage().put_object(key, pdf_bytes, content_type="application/pdf")
+
+            # Demote the prior current version before inserting the new one so
+            # the partial unique index (one current per entry+listing) holds.
+            await self.db.execute(
+                """
+                UPDATE marketing_entry_documents
+                SET is_current = 0, updated_at = $1
+                WHERE entry_id = $2 AND lead_id IS NOT DISTINCT FROM $3
+                  AND is_current = 1 AND deleted_at IS NULL
+                """,
+                now, entry_id, lead_id,
+            )
+
+            doc_id = str(uuid.uuid4())
+            title = entry.get("title")
+            await self.db.execute(
+                """
+                INSERT INTO marketing_entry_documents (
+                    id, entry_id, lead_id, version, is_current, pdf_storage_key,
+                    filename, title, source, created_by, created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,1,$5,$6,$7,'generated',$8,$9,$9)
+                """,
+                doc_id, entry_id, lead_id, version, key, safe_name, title,
+                created_by, now,
+            )
+            created.append({
+                "id": doc_id, "entry_id": entry_id, "lead_id": lead_id,
+                "version": version, "is_current": 1, "filename": safe_name,
+                "title": title, "source": "generated", "created_by": created_by,
+                "created_at": now, "updated_at": now,
+            })
+            if first_key is None:
+                first_key, first_name = key, safe_name
+
+        # Keep the entry's legacy document pointer in sync so `has_document`
+        # stays true and the pre-generation upload/download surface still works.
+        if first_key:
+            await self.db.execute(
+                """
+                UPDATE marketing_entries
+                SET document_storage_key = $1, document_filename = $2, updated_at = $3
+                WHERE id = $4 AND deleted_at IS NULL
+                """,
+                first_key, first_name, now, entry_id,
+            )
+
+        return await self.list_entry_documents(entry_id, organization_id=organization_id)
+
+    async def _render_listing_pdf(
+        self, entry: dict, item: dict, terms: dict, organization_id: Optional[str]
+    ) -> tuple[bytes, str]:
+        """
+        Render one draft (token-free) contract PDF for a listing using the
+        shared offer render pipeline (OfferService.preview_offer, preview_mode
+        'draft'). Isolated so tests can stub the WeasyPrint render.
+        """
+        from documenso.schemas import PreviewOfferRequest
+        from documenso.service import OfferError, OfferService
+
+        req = PreviewOfferRequest(
+            prospect_or_lead_id=item.get("lead_id") or None,
+            dialer_source="agents",
+            purchase_price=item.get("purchase_price"),
+            property_address=item.get("property_address"),
+            custom_html=item.get("custom_html"),
+            agent_name=entry.get("agent_name"),
+            agent_email=entry.get("agent_email"),
+            preview_mode="draft",
+            **terms,
+        )
+        try:
+            result = await OfferService(self.db).preview_offer(
+                req, organization_id=organization_id
+            )
+        except OfferError as exc:
+            raise MarketingValidationError(exc.detail)
+        return result["pdf_bytes"], result["filename"]
+
+    async def get_entry_document_bytes(
+        self, entry_id: str, document_id: str, organization_id: Optional[str] = None
+    ) -> Optional[tuple[bytes, str]]:
+        """
+        (pdf_bytes, filename) for one generated document, or None when it does
+        not exist for the entry (or the entry is out of scope).
+        """
+        entry = await self.get_entry(entry_id, organization_id=organization_id)
+        if entry is None:
+            return None
+        row = await self.db.fetchrow(
+            """
+            SELECT id, filename, pdf_storage_key
+            FROM marketing_entry_documents
+            WHERE id = $1 AND entry_id = $2 AND deleted_at IS NULL
+            """,
+            document_id, entry_id,
+        )
+        if row is None:
+            return None
+        from core.storage import get_storage
+
+        data = await get_storage().get_object(row["pdf_storage_key"])
+        return data, (row.get("filename") or "contract.pdf")
+
+    async def set_current_entry_document(
+        self, entry_id: str, document_id: str, organization_id: Optional[str] = None
+    ) -> Optional[list[dict]]:
+        """
+        Revert a listing to a previous version: mark the chosen document current
+        and demote its siblings in the same (entry, listing) group. Returns the
+        updated document list, or None when the entry/document does not exist.
+        """
+        entry = await self.get_entry(entry_id, organization_id=organization_id)
+        if entry is None:
+            return None
+        target = await self.db.fetchrow(
+            """
+            SELECT id, lead_id, pdf_storage_key, filename
+            FROM marketing_entry_documents
+            WHERE id = $1 AND entry_id = $2 AND deleted_at IS NULL
+            """,
+            document_id, entry_id,
+        )
+        if target is None:
+            return None
+        now = _now()
+        await self.db.execute(
+            """
+            UPDATE marketing_entry_documents
+            SET is_current = 0, updated_at = $1
+            WHERE entry_id = $2 AND lead_id IS NOT DISTINCT FROM $3
+              AND is_current = 1 AND deleted_at IS NULL
+            """,
+            now, entry_id, target.get("lead_id"),
+        )
+        await self.db.execute(
+            """
+            UPDATE marketing_entry_documents
+            SET is_current = 1, updated_at = $1
+            WHERE id = $2 AND entry_id = $3 AND deleted_at IS NULL
+            """,
+            now, document_id, entry_id,
+        )
+        # Re-point the entry's legacy document pointer at the reverted file.
+        await self.db.execute(
+            """
+            UPDATE marketing_entries
+            SET document_storage_key = $1, document_filename = $2, updated_at = $3
+            WHERE id = $4 AND deleted_at IS NULL
+            """,
+            target["pdf_storage_key"], target.get("filename"), now, entry_id,
+        )
+        return await self.list_entry_documents(entry_id, organization_id=organization_id)
+
+    async def _build_send_attachments(self, entry: dict) -> Optional[list[dict]]:
+        """
+        Build the Resend attachments list for one entry's send.
+
+        When the entry has generated contract documents, every listing's current
+        version is attached, stopping before the combined raw size crosses
+        Resend's 25 MB ceiling (files that would overflow are logged and
+        skipped). Otherwise the legacy single uploaded PDF is attached when
+        present. Returns None when there is nothing to attach.
+        """
+        import base64
+
+        from core.storage import get_storage
+
+        rows = await self.db.fetch(
+            """
+            SELECT id, lead_id, pdf_storage_key, filename
+            FROM marketing_entry_documents
+            WHERE entry_id = $1 AND is_current = 1 AND deleted_at IS NULL
+            ORDER BY lead_id NULLS FIRST, created_at ASC
+            """,
+            entry["id"],
+        )
+        attachments: list[dict] = []
+        total = 0
+        if rows:
+            for row in rows:
+                try:
+                    data = await get_storage().get_object(row["pdf_storage_key"])
+                except Exception as exc:  # pragma: no cover - storage failure path
+                    logger.error(
+                        "Marketing entry %s: contract fetch failed for %s: %s",
+                        entry["id"], row["id"], exc,
+                    )
+                    continue
+                if total + len(data) > RESEND_MAX_ATTACHMENT_BYTES:
+                    logger.warning(
+                        "Marketing entry %s: skipping %s — attachments would exceed "
+                        "the %d-byte Resend limit",
+                        entry["id"], row.get("filename"), RESEND_MAX_ATTACHMENT_BYTES,
+                    )
+                    continue
+                total += len(data)
+                attachments.append({
+                    "filename": row.get("filename") or "contract.pdf",
+                    "content": base64.b64encode(data).decode("ascii"),
+                })
+            return attachments or None
+
+        if entry.get("document_storage_key"):
+            try:
+                pdf_bytes = await get_storage().get_object(entry["document_storage_key"])
+            except Exception as exc:  # pragma: no cover - storage failure path
+                logger.error("Marketing entry %s: PDF fetch failed: %s", entry["id"], exc)
+                return None
+            if not pdf_bytes:
+                return None
+            return [{
+                "filename": entry.get("document_filename") or "document.pdf",
+                "content": base64.b64encode(pdf_bytes).decode("ascii"),
+            }]
+        return None
 
     # ==========================================================================
     # MARKET MATCHING + COVERAGE
@@ -989,25 +1301,9 @@ class MarketingService:
         if not sends:
             return {"sent": 0, "failed": 0}
 
-        # Fetch the uploaded PDF once (shared attachment for every recipient).
-        pdf_bytes: Optional[bytes] = None
-        if entry.get("document_storage_key"):
-            try:
-                from core.storage import get_storage
-
-                pdf_bytes = await get_storage().get_object(entry["document_storage_key"])
-            except Exception as exc:  # pragma: no cover - storage failure path
-                logger.error("Marketing entry %s: PDF fetch failed: %s", entry_id, exc)
-
-        attachments = None
-        filename = entry.get("document_filename") or "document.pdf"
-        if pdf_bytes:
-            import base64
-
-            attachments = [{
-                "filename": filename,
-                "content": base64.b64encode(pdf_bytes).decode("ascii"),
-            }]
+        # Attach every current generated contract (or the legacy single upload,
+        # for pre-generation entries). Built once and shared across recipients.
+        attachments = await self._build_send_attachments(entry)
 
         resend = ResendService()
         sent = 0
