@@ -130,13 +130,14 @@ class MockDB:
     def add_org(self, org_id, name="Org", approved=1, record_calls=1,
                 auto_tts_voicemail=1,
                 voicemail_message=DEFAULT_VOICEMAIL_TTS_MESSAGE,
-                sms_numbers="[]"):
+                sms_numbers="[]", offline_forward_number=None):
         self.organizations[org_id] = {
             "id": org_id, "name": name, "is_approved": approved,
             "call_recordings_enabled": record_calls,
             "auto_tts_voicemail_enabled": auto_tts_voicemail,
             "voicemail_tts_message": voicemail_message,
             "facebook_lead_sms_numbers": sms_numbers,
+            "offline_forward_number": offline_forward_number,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -232,10 +233,14 @@ class MockDB:
                 "auto_tts_voicemail_enabled": org["auto_tts_voicemail_enabled"],
                 "voicemail_tts_message": org["voicemail_tts_message"],
             }
-        # Admin full settings read (all four columns)
-        if "SELECT call_recordings_enabled, auto_tts_voicemail_enabled, voicemail_tts_message, facebook_lead_sms_numbers FROM organizations WHERE id = $1" in q:
+        # Admin full settings read (all five columns)
+        if "offline_forward_number FROM organizations WHERE id = $1" in q and "call_recordings_enabled," in q:
             org = self.organizations.get(str(params[0]))
             return dict(org) if org else None
+        # CallService._offline_forward_number (inbound offline overflow)
+        if "SELECT offline_forward_number FROM organizations WHERE id = $1" in q:
+            org = self.organizations.get(str(params[0]))
+            return {"offline_forward_number": org.get("offline_forward_number")} if org else None
         # handle_amd org resolution for the voicemail-drop toggle
         if "SELECT organization_id FROM leads WHERE id = $1" in q:
             lead = self.leads.get(str(params[0]))
@@ -291,6 +296,7 @@ class MockDB:
             record, auto, message = params[3], params[4], params[5]
             default_message = params[6]
             sms_numbers = params[7]
+            forward_number = params[8]
             org = self.organizations.get(org_id)
             if org is None:
                 self.add_org(
@@ -299,6 +305,7 @@ class MockDB:
                     auto_tts_voicemail=1 if auto is None else auto,
                     voicemail_message=message or default_message,
                     sms_numbers=sms_numbers or "[]",
+                    offline_forward_number=forward_number,
                 )
             else:
                 if record is not None:
@@ -309,6 +316,8 @@ class MockDB:
                     org["voicemail_tts_message"] = message
                 if sms_numbers is not None:
                     org["facebook_lead_sms_numbers"] = sms_numbers
+                if forward_number is not None:
+                    org["offline_forward_number"] = forward_number
             return "INSERT 0 1"
         if "INSERT INTO active_call_sessions" in q:
             return "INSERT 0 1"
@@ -485,6 +494,7 @@ def _settings_http_scenario():
         "auto_tts_voicemail_enabled": True,
         "voicemail_tts_message": DEFAULT_VOICEMAIL_TTS_MESSAGE,
         "facebook_lead_sms_numbers": [],
+        "offline_forward_number": "",
     }
     r = client.get("/api/admin/settings", headers=admin_h)
     assert r.status_code == 200, r.text
@@ -517,6 +527,7 @@ def _settings_http_scenario():
         "auto_tts_voicemail_enabled": False,
         "voicemail_tts_message": custom,
         "facebook_lead_sms_numbers": [],
+        "offline_forward_number": "",
     }
     assert db.organizations["org-1"]["auto_tts_voicemail_enabled"] == 0
     assert db.organizations["org-1"]["voicemail_tts_message"] == custom

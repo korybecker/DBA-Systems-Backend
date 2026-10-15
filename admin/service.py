@@ -115,6 +115,7 @@ class AdminService:
             """
             SELECT o.id, o.username, o.email, o.first_name, o.last_name, o.role,
                    o.is_active, o.prospect_dialer_access, o.agent_dialer_access,
+                   o.receives_inbound_calls,
                    o.created_at, o.manager_id,
                    TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name
             FROM operators o
@@ -159,6 +160,7 @@ class AdminService:
                     "is_active": bool(emp.get("is_active", 1)),
                     "prospect_dialer_access": bool(emp.get("prospect_dialer_access", 1)),
                     "agent_dialer_access": bool(emp.get("agent_dialer_access", 1)),
+                    "receives_inbound_calls": bool(emp.get("receives_inbound_calls", 1)),
                     "manager_id": emp.get("manager_id"),
                     "manager_name": emp.get("manager_name") or None,
                     "claimed_lists": claims_by_user.get(emp["id"], []),
@@ -256,6 +258,7 @@ class AdminService:
             "is_active": True,
             "prospect_dialer_access": prospect_dialer_access,
             "agent_dialer_access": agent_dialer_access,
+            "receives_inbound_calls": True,
             "manager_id": manager_id,
             "manager_name": manager_name,
             "claimed_lists": [],
@@ -271,6 +274,7 @@ class AdminService:
         role: Optional[str] = None,
         prospect_dialer_access: Optional[bool] = None,
         agent_dialer_access: Optional[bool] = None,
+        receives_inbound_calls: Optional[bool] = None,
         manager_id: Optional[str] = None,
         manager_id_set: bool = False,
     ) -> dict:
@@ -296,7 +300,8 @@ class AdminService:
                     """
                     SELECT o.id, o.username, o.email, o.first_name, o.last_name,
                            o.role, o.is_active, o.prospect_dialer_access,
-                           o.agent_dialer_access, o.created_at, o.manager_id,
+                           o.agent_dialer_access, o.receives_inbound_calls,
+                           o.created_at, o.manager_id,
                            TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name
                     FROM operators o
                     LEFT JOIN operators m ON m.id = o.manager_id
@@ -319,6 +324,10 @@ class AdminService:
                 new_agent = (
                     emp["agent_dialer_access"] if agent_dialer_access is None
                     else (1 if agent_dialer_access else 0)
+                )
+                new_receives_calls = (
+                    emp.get("receives_inbound_calls", 1) if receives_inbound_calls is None
+                    else (1 if receives_inbound_calls else 0)
                 )
 
                 # Manager reassignment: validate the target (existence, org,
@@ -343,10 +352,11 @@ class AdminService:
                     UPDATE operators
                     SET is_active = $1, role = $2,
                         prospect_dialer_access = $3, agent_dialer_access = $4,
-                        manager_id = $5
-                    WHERE id = $6
+                        receives_inbound_calls = $5, manager_id = $6
+                    WHERE id = $7
                     """,
-                    new_is_active, new_role, new_prospect, new_agent, new_manager_id, employee_id,
+                    new_is_active, new_role, new_prospect, new_agent,
+                    new_receives_calls, new_manager_id, employee_id,
                 )
 
                 # A deactivated caller must never keep lists locked.
@@ -395,6 +405,7 @@ class AdminService:
             "is_active": bool(new_is_active),
             "prospect_dialer_access": bool(new_prospect),
             "agent_dialer_access": bool(new_agent),
+            "receives_inbound_calls": bool(new_receives_calls),
             "manager_id": new_manager_id,
             "manager_name": new_manager_name,
             "claimed_lists": [
@@ -424,7 +435,8 @@ class AdminService:
         row = await self.db.fetchrow(
             """
             SELECT call_recordings_enabled, auto_tts_voicemail_enabled,
-                   voicemail_tts_message, facebook_lead_sms_numbers
+                   voicemail_tts_message, facebook_lead_sms_numbers,
+                   offline_forward_number
             FROM organizations WHERE id = $1
             """,
             self._settings_org(organization_id),
@@ -435,6 +447,7 @@ class AdminService:
                 "auto_tts_voicemail_enabled": True,
                 "voicemail_tts_message": DEFAULT_VOICEMAIL_TTS_MESSAGE,
                 "facebook_lead_sms_numbers": [],
+                "offline_forward_number": "",
             }
         # Defensive normalization at the boundary: a blank/missing stored
         # script falls back to the default rather than sending empty TTS.
@@ -446,6 +459,7 @@ class AdminService:
             "facebook_lead_sms_numbers": parse_sms_numbers(
                 row["facebook_lead_sms_numbers"]
             ),
+            "offline_forward_number": (row["offline_forward_number"] or "").strip(),
         }
 
     async def update_org_settings(
@@ -455,6 +469,7 @@ class AdminService:
         auto_tts_voicemail_enabled: Optional[bool] = None,
         voicemail_tts_message: Optional[str] = None,
         facebook_lead_sms_numbers: Optional[list[str]] = None,
+        offline_forward_number: Optional[str] = None,
     ) -> dict:
         """
         Persist the organization's telephony and lead-alert settings.
@@ -487,19 +502,29 @@ class AdminService:
             else None
         )
 
+        # Offline-forward number: None means "leave unchanged" (COALESCE); an
+        # explicit "" clears it (empty strings survive COALESCE, unlike NULL).
+        forward_number = (
+            offline_forward_number.strip()
+            if offline_forward_number is not None
+            else None
+        )
+
         await self.db.execute(
             """
             INSERT INTO organizations (
                 id, name, is_approved, created_at,
                 call_recordings_enabled, auto_tts_voicemail_enabled,
-                voicemail_tts_message, facebook_lead_sms_numbers
+                voicemail_tts_message, facebook_lead_sms_numbers,
+                offline_forward_number
             )
-            VALUES ($1, $2, 0, $3, COALESCE($4, 1), COALESCE($5, 1), COALESCE($6, $7), COALESCE($8, '[]'))
+            VALUES ($1, $2, 0, $3, COALESCE($4, 1), COALESCE($5, 1), COALESCE($6, $7), COALESCE($8, '[]'), $9)
             ON CONFLICT (id) DO UPDATE SET
                 call_recordings_enabled = COALESCE($4, organizations.call_recordings_enabled),
                 auto_tts_voicemail_enabled = COALESCE($5, organizations.auto_tts_voicemail_enabled),
                 voicemail_tts_message = COALESCE($6, organizations.voicemail_tts_message),
-                facebook_lead_sms_numbers = COALESCE($8, organizations.facebook_lead_sms_numbers)
+                facebook_lead_sms_numbers = COALESCE($8, organizations.facebook_lead_sms_numbers),
+                offline_forward_number = COALESCE($9, organizations.offline_forward_number)
             """,
             org_id, org_id, now,
             _bit(call_recordings_enabled),
@@ -507,5 +532,6 @@ class AdminService:
             message,
             DEFAULT_VOICEMAIL_TTS_MESSAGE,
             numbers_json,
+            forward_number,
         )
         return await self.get_org_settings(organization_id)

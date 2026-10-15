@@ -122,6 +122,7 @@ class MockDB:
             "email": email, "first_name": first_name, "last_name": last_name,
             "role": role, "organization_id": org_id, "is_active": active,
             "prospect_dialer_access": prospect, "agent_dialer_access": agent,
+            "receives_inbound_calls": 1,
             "manager_id": manager_id,
         }
 
@@ -273,6 +274,7 @@ class MockDB:
                     "email": params[4], "first_name": params[5], "last_name": params[6],
                     "role": "admin", "organization_id": params[7], "is_active": 1,
                     "prospect_dialer_access": 1, "agent_dialer_access": 1,
+                    "receives_inbound_calls": 1,
                 }
             else:
                 # admin.service: params id, username, password_hash, created_at,
@@ -284,6 +286,7 @@ class MockDB:
                     "email": params[4], "first_name": params[5], "last_name": params[6],
                     "role": params[7], "organization_id": params[8], "is_active": 1,
                     "prospect_dialer_access": params[9], "agent_dialer_access": params[10],
+                    "receives_inbound_calls": 1,
                     "manager_id": params[11] if len(params) > 11 else None,
                 }
             return "INSERT 0 1"
@@ -306,13 +309,15 @@ class MockDB:
                         lst["claimed_at"] = None
                 return "UPDATE 1"
         if q.startswith("UPDATE operators SET is_active"):
-            # params: new_is_active, new_role, prospect, agent, manager_id, id
-            op = self.operators[params[5]]
+            # params: new_is_active, new_role, prospect, agent, receives_calls,
+            #         manager_id, id
+            op = self.operators[params[6]]
             op["is_active"] = params[0]
             op["role"] = params[1]
             op["prospect_dialer_access"] = params[2]
             op["agent_dialer_access"] = params[3]
-            op["manager_id"] = params[4]
+            op["receives_inbound_calls"] = params[4]
+            op["manager_id"] = params[5]
             return "UPDATE 1"
         raise AssertionError(f"Unexpected execute: {q}")
 
@@ -450,6 +455,17 @@ def _scenario():
     assert r.json()["role"] == "employee"
     assert r.json()["agent_dialer_access"] is False
     new_id = r.json()["id"]
+    # New accounts are inbound-call-eligible by default.
+    assert r.json()["receives_inbound_calls"] is True
+
+    # 10b. Inbound-call eligibility can be opted out (app/ops admin case)
+    r = client.patch(f"/api/admin/team/{new_id}", headers=admin_h,
+                     json={"receives_inbound_calls": False})
+    assert r.status_code == 200, r.text
+    assert r.json()["receives_inbound_calls"] is False
+    r = client.get("/api/admin/team", headers=admin_h)
+    team = {e["username"]: e for e in r.json()}
+    assert team["hire@example.com"]["receives_inbound_calls"] is False
 
     r = client.post("/api/admin/team", headers=admin_h, json={
         "first_name": "Dup", "last_name": "Caller",
