@@ -21,6 +21,15 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
+# Reuse the offer-domain option-term mixins so a generated marketing contract
+# validates its deal economics exactly like the Documents-page offer modal
+# (single source of truth for the creative/novation/subject-to rules).
+from documenso.schemas import (
+    CreativeTermsMixin,
+    NovationTermsMixin,
+    SubjectToTermsMixin,
+)
+
 # ── Vocabulary (mirrors migration 047 CHECK constraints) ────────────────────
 VALID_ENTRY_KINDS = ("buyer_broadcast", "agent_offer")
 VALID_ENTRY_STATUSES = ("active", "paused", "closed")
@@ -273,3 +282,79 @@ class SubscriptionStatusResponse(BaseModel):
     is_buyer: bool = False
     name: Optional[str] = None
     markets: list[SubscriptionMarket] = Field(default_factory=list)
+
+
+# ── Generated contract documents (marketing_entry_documents) ─────────────────
+# The versioned contract PDFs attached to an agent-offer entry. Each generate
+# call renders one draft contract per selected listing and persists it to R2;
+# regenerating the same listing creates the next version, and the send attaches
+# every listing's current version.
+
+class MarketingContractItem(BaseModel):
+    """One listing (or manual subject) to render a contract PDF for.
+
+    `custom_html`, when present, is the operator-edited base template used for
+    this generation only (manager/admin capability, enforced by the admin-only
+    marketing router). `purchase_price` is per-listing so a multi-listing
+    generation can carry each listing's own asking price.
+    """
+
+    lead_id: Optional[str] = Field(None, description="Listing (lead) id; omit for a manual-entry subject.")
+    purchase_price: float = Field(..., gt=0, description="Offer price in dollars for this listing.")
+    property_address: Optional[str] = Field(
+        None, description="Subject address used when no lead record is selected (manual entry)."
+    )
+    custom_html: Optional[str] = Field(
+        None, description="Operator-edited base-template HTML for this generation only; the base file is never modified."
+    )
+
+    @field_validator("lead_id", mode="before")
+    @classmethod
+    def _blank_to_none(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        token = str(value).strip()
+        return token or None
+
+
+class MarketingContractGenerateRequest(
+    CreativeTermsMixin, NovationTermsMixin, SubjectToTermsMixin
+):
+    """Body for POST /api/marketing/entries/{id}/documents/generate.
+
+    Shared deal economics apply to every item in the batch (the deal mode is a
+    property of the offer, not the listing); each item carries its own listing
+    and asking price.
+    """
+
+    items: list[MarketingContractItem] = Field(
+        ..., min_length=1, description="One entry per listing to render."
+    )
+
+
+class MarketingEntryDocumentResponse(BaseModel):
+    """One generated/attached contract PDF on a marketing entry."""
+
+    id: str
+    entry_id: str
+    lead_id: Optional[str] = None
+    lead_address: Optional[str] = None
+    version: int
+    is_current: bool
+    filename: str
+    title: Optional[str] = None
+    source: str
+    created_by: Optional[str] = None
+    created_at: str
+    updated_at: str
+
+    @field_validator("is_current", mode="before")
+    @classmethod
+    def _coerce_current(cls, value: Any) -> bool:
+        """DB stores INTEGER 0/1; expose a real bool on the wire."""
+        return bool(value)
+
+
+class MarketingEntryDocumentListResponse(BaseModel):
+    items: list[MarketingEntryDocumentResponse]
+    total: int

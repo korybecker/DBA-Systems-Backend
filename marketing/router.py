@@ -37,7 +37,10 @@ from core.errors import not_found, problem as create_problem_detail
 from core.ratelimit import rate_limit
 from marketing.schemas import (
     MarketToSourceItem,
+    MarketingContractGenerateRequest,
     MarketingEntryCreateRequest,
+    MarketingEntryDocumentListResponse,
+    MarketingEntryDocumentResponse,
     MarketingEntryListResponse,
     MarketingEntryResponse,
     MarketingEntryUpdateRequest,
@@ -88,6 +91,24 @@ def _entry_response(entry: dict) -> MarketingEntryResponse:
         created_at=entry.get("created_at"),
         updated_at=entry.get("updated_at"),
         buyer_count=entry.get("buyer_count"),
+    )
+
+
+def _document_response(row: dict) -> MarketingEntryDocumentResponse:
+    """Map one marketing_entry_documents row onto the wire model."""
+    return MarketingEntryDocumentResponse(
+        id=row["id"],
+        entry_id=row["entry_id"],
+        lead_id=row.get("lead_id"),
+        lead_address=row.get("lead_address"),
+        version=int(row.get("version") or 1),
+        is_current=bool(row.get("is_current")),
+        filename=row["filename"],
+        title=row.get("title"),
+        source=row.get("source") or "generated",
+        created_by=row.get("created_by"),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
     )
 
 
@@ -371,6 +392,136 @@ async def download_document(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={"Content-Disposition": f'inline; filename="{filename}"'},
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GENERATED CONTRACT DOCUMENTS (versioned; agent offers)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@router.post(
+    "/entries/{entry_id}/documents/generate",
+    response_model=MarketingEntryDocumentListResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Generate (and version) contract PDFs for an agent offer",
+)
+async def generate_entry_documents(
+    request: Request,
+    entry_id: str,
+    payload: MarketingContractGenerateRequest,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    POST /api/marketing/entries/{id}/documents/generate — 201 Created.
+
+    Renders one draft contract PDF per selected listing, persists each to R2,
+    and records it as the next version in its (entry, listing) group (marked
+    current). Regenerate to bump V2/V3; revert to restore a prior version.
+    """
+    service = MarketingService(get_db(request))
+    items = [item.model_dump() for item in payload.items]
+    terms = payload.model_dump(exclude={"items"})
+    try:
+        docs = await service.generate_entry_documents(
+            entry_id,
+            items,
+            terms=terms,
+            organization_id=current_user.get("organization_id"),
+            created_by=current_user.get("sub"),
+        )
+    except MarketingValidationError as exc:
+        raise _validation_error(str(exc), f"/api/marketing/entries/{entry_id}/documents/generate")
+    if docs is None:
+        raise not_found(
+            detail=f"Marketing entry '{entry_id}' does not exist.",
+            instance=f"/api/marketing/entries/{entry_id}/documents/generate",
+        )
+    return MarketingEntryDocumentListResponse(
+        items=[_document_response(d) for d in docs], total=len(docs)
+    )
+
+
+@router.get(
+    "/entries/{entry_id}/documents",
+    response_model=MarketingEntryDocumentListResponse,
+    summary="List an entry's generated contract versions",
+)
+async def list_entry_documents(
+    request: Request,
+    entry_id: str,
+    current_user: dict = Depends(require_admin),
+):
+    """GET /api/marketing/entries/{id}/documents — versioned contract list."""
+    service = MarketingService(get_db(request))
+    docs = await service.list_entry_documents(
+        entry_id, organization_id=current_user.get("organization_id")
+    )
+    if docs is None:
+        raise not_found(
+            detail=f"Marketing entry '{entry_id}' does not exist.",
+            instance=f"/api/marketing/entries/{entry_id}/documents",
+        )
+    return MarketingEntryDocumentListResponse(
+        items=[_document_response(d) for d in docs], total=len(docs)
+    )
+
+
+@router.get(
+    "/entries/{entry_id}/documents/{document_id}/pdf",
+    summary="Preview a generated contract PDF",
+)
+async def download_entry_document(
+    request: Request,
+    entry_id: str,
+    document_id: str,
+    current_user: dict = Depends(require_admin),
+):
+    """GET /api/marketing/entries/{id}/documents/{documentId}/pdf — inline."""
+    service = MarketingService(get_db(request))
+    result = await service.get_entry_document_bytes(
+        entry_id, document_id, organization_id=current_user.get("organization_id")
+    )
+    if result is None:
+        raise not_found(
+            detail=f"Contract document '{document_id}' does not exist.",
+            instance=f"/api/marketing/entries/{entry_id}/documents/{document_id}/pdf",
+        )
+    pdf_bytes, filename = result
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{filename}"'},
+    )
+
+
+@router.post(
+    "/entries/{entry_id}/documents/{document_id}/revert",
+    response_model=MarketingEntryDocumentListResponse,
+    summary="Revert a listing to a previous contract version",
+)
+async def revert_entry_document(
+    request: Request,
+    entry_id: str,
+    document_id: str,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    POST /api/marketing/entries/{id}/documents/{documentId}/revert.
+
+    Marks the chosen version current for its listing and demotes its siblings,
+    so the next send attaches the reverted contract.
+    """
+    service = MarketingService(get_db(request))
+    docs = await service.set_current_entry_document(
+        entry_id, document_id, organization_id=current_user.get("organization_id")
+    )
+    if docs is None:
+        raise not_found(
+            detail=f"Contract document '{document_id}' does not exist.",
+            instance=f"/api/marketing/entries/{entry_id}/documents/{document_id}/revert",
+        )
+    return MarketingEntryDocumentListResponse(
+        items=[_document_response(d) for d in docs], total=len(docs)
     )
 
 
