@@ -658,6 +658,14 @@ class MockDB:
                 "created_at": params[5],
             })
             return "INSERT 0 1"
+        # ── message_logs status mirror (update_message_status) ───────────────
+        if q.startswith("UPDATE message_logs SET status"):
+            updated = 0
+            for log in self.message_logs:
+                if log.get("message_sid") == params[1]:
+                    log["status"] = params[0]
+                    updated += 1
+            return f"UPDATE {updated}"
         # ── sms_templates soft-delete (delete_sms_template) ──────────────────
         if q.startswith("UPDATE sms_templates SET deleted_at"):
             row = self.sms_templates.get(str(params[1]))

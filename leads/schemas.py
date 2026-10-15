@@ -216,6 +216,12 @@ class LeadResponse(BaseModel):
     # call_logs via a LATERAL join in LeadService.get_leads). Powers the
     # "Last Callback" column on the Callbacks list.
     last_inbound_call_at: Optional[str] = None  # ISO 8601 UTC
+    # Per-lead dial counters (derived from call_logs in LeadService). They
+    # power the dialer's follow-up/touch counter: call_count is the total
+    # number of outbound attempts (repeat dials included), answered_count is
+    # how many of those the contact answered (disposition 'Answered').
+    call_count: int = 0
+    answered_count: int = 0
     created_at: str
     updated_at: str
 

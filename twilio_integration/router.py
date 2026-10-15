@@ -277,6 +277,8 @@ async def voice_fallback_webhook(
         to_number=form_data.get("To"),
         call_sid=form_data.get("CallSid"),
         dial_status=form_data.get("DialCallStatus", ""),
+        # Real talk time for an answered inbound call (seconds); 0 when absent.
+        dial_duration=int(form_data.get("DialCallDuration", 0) or 0),
     )
 
     return Response(content=xml_response, media_type="application/xml")
@@ -610,6 +612,8 @@ async def call_status_webhook(
         call_id=request.query_params.get("call_id"),
         call_sid=form_data.get("CallSid"),
         call_status=form_data.get("CallStatus"),
+        # Real talk time for the outbound leg (seconds); 0 when absent.
+        call_duration=int(form_data.get("CallDuration", 0) or 0),
     )
 
     return Response(content="<Response></Response>", media_type="application/xml")

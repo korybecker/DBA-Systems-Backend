@@ -1703,6 +1703,15 @@ class SmsService:
             "UPDATE sms_messages SET status = $1 WHERE message_sid = $2",
             normalized, message_sid,
         )
+        # Mirror the terminal status onto the analytics log too. message_logs
+        # is only ever INSERTed as 'sent', so without this the "SMS failed"
+        # KPI is permanently 0 and "SMS sent" counts messages that later
+        # failed/undelivered. Best-effort: the conversation row is the source
+        # of truth for delivery state.
+        await self.db.execute(
+            "UPDATE message_logs SET status = $1 WHERE message_sid = $2",
+            normalized, message_sid,
+        )
         updated = dict(row)
         updated["status"] = normalized
 

@@ -122,6 +122,7 @@ class MockDB:
         self.agents = {}          # id -> row (AMD list routing)
         self.active_call_sessions = {}  # id -> row (browser/customer leg mapping)
         self.disposition_updates = []  # call_sids flipped to 'No Answer (VM Drop)'
+        self.duration_updates = []  # (duration, call_sid) talk-time captures
 
     def acquire(self):
         return MockAcquire(self)
@@ -384,6 +385,12 @@ class MockDB:
             return "UPDATE 1"
         if q.startswith("UPDATE call_logs SET disposition = 'No Answer (VM Drop)'"):
             self.disposition_updates.append(str(params[0]))
+            return "UPDATE 1"
+        # Real talk-time capture (handle_customer_call_status for outbound,
+        # handle_voice_fallback for an answered inbound call): record the
+        # (duration, call_sid) pair so tests can assert it.
+        if q.startswith("UPDATE call_logs SET duration"):
+            self.duration_updates.append((int(params[0]), str(params[1])))
             return "UPDATE 1"
         raise AssertionError(f"Unexpected execute: {q}")
 
@@ -678,9 +685,13 @@ async def _run_service_scenario():
     assert "machine_detection" not in dial
     assert "amd_status_callback" not in dial
     # Drop disabled: a customer leaving still ends the call (original
-    # behavior), and there is no status callback to release the operator.
+    # behavior). The customer-leg status callback is STILL armed regardless of
+    # the drop — it is the only source of real outbound talk time
+    # (CallDuration); its conference-end action is a no-op here because
+    # end_conference_on_exit has already ended the room.
     assert dial["end_conference_on_exit"] is True
-    assert "status_callback" not in dial
+    assert "/api/twilio/webhooks/call-status?call_id=" in dial["status_callback"]
+    assert dial["status_callback_event"] == ["completed"]
 
     # ── Inbound: <Dial> record attribute gated on the caller's org ──────────
     # Unknown caller (no org) while the default org has recording off.
@@ -890,18 +901,23 @@ async def _run_customer_call_status_scenario():
 
     # Completed (human hangup or the drop's <Hangup/>): capture the customer
     # leg and end the conference to release the operator. Safe here because the
-    # customer call is already done.
-    await svc.handle_customer_call_status("call-1", "CA-cust", "completed")
+    # customer call is already done. The completed status callback carries the
+    # real talk time (CallDuration), persisted onto the browser-leg call_logs
+    # row (keyed by agent_call_sid) so analytics talk-time is non-zero even
+    # with recording off.
+    await svc.handle_customer_call_status("call-1", "CA-cust", "completed", call_duration=142)
     assert db.active_call_sessions["call-1"]["customer_call_sid"] == "CA-cust"
+    assert db.duration_updates == [(142, "CA-browser")]
     assert svc.twilio.client.conference_updates == [
         {"conference_sid": "CF-1", "status": "completed"}
     ]
 
     # Idempotent: a missing session and a session with no conference yet are
-    # both no-ops.
+    # both no-ops. A CallDuration of 0 (declined/missed) never writes talk time.
     await svc.handle_customer_call_status("call-missing", "CA-x", "completed")
     db.add_active_call_session("call-2", agent_call_sid="CA-b2", conference_sid=None)
-    await svc.handle_customer_call_status("call-2", "CA-x", "completed")
+    await svc.handle_customer_call_status("call-2", "CA-x", "completed", call_duration=0)
+    assert db.duration_updates == [(142, "CA-browser")]
     assert svc.twilio.client.conference_updates == [
         {"conference_sid": "CF-1", "status": "completed"}
     ]
@@ -912,10 +928,38 @@ def test_customer_call_status():
     asyncio.run(_run_customer_call_status_scenario())
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Answered inbound call: the <Dial> action reports DialCallDuration → talk time
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def _run_inbound_fallback_duration_scenario():
+    from twilio_integration.service import EMPTY_TWIML
+
+    db = MockDB()
+    db.add_org(DEFAULT_ORG_ID, record_calls=0)
+    svc = CallService(db, twilio=FakeTwilioService())
+
+    # A completed DialCallStatus means the client answered and the leg already
+    # ended; the action callback is the only place an answered inbound call's
+    # duration is available, so it must be persisted as talk time.
+    twiml = await svc.handle_voice_fallback(
+        from_number="+15550001", to_number="+15550002",
+        call_sid="CA-in", dial_status="completed", dial_duration=77,
+    )
+    assert twiml == EMPTY_TWIML
+    assert db.duration_updates == [(77, "CA-in")]
+    return True
+
+
+def test_inbound_fallback_captures_talk_time():
+    asyncio.run(_run_inbound_fallback_duration_scenario())
+
+
 if __name__ == "__main__":
     _settings_http_scenario()
     asyncio.run(_run_service_scenario())
     asyncio.run(_run_amd_routing_scenario())
     asyncio.run(_run_amd_voicemail_toggle_scenario())
     asyncio.run(_run_customer_call_status_scenario())
+    asyncio.run(_run_inbound_fallback_duration_scenario())
     print("ALL CALL-RECORDING / VOICEMAIL-DROP SCENARIOS PASSED")

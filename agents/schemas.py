@@ -164,6 +164,11 @@ class AgentResponse(BaseModel):
     # call_logs via a LATERAL join in AgentService.get_agents). Powers the
     # "Last Callback" column on the Callbacks list.
     last_inbound_call_at: Optional[str] = None
+    # Per-agent dial counters (call_logs LATERAL). call_count = outbound
+    # attempts (repeat dials included); answered_count = attempts answered.
+    # Powers the agent dialer's follow-up/touch counter.
+    call_count: int = 0
+    answered_count: int = 0
 
 
 class AgentListResponse(BaseModel):

@@ -67,7 +67,9 @@ async def _build_daily_briefing(
     db: asyncpg.Connection, org_id: str, org_name: str
 ) -> tuple[str, str]:
     """Today's events table — content-identical to the legacy briefing script."""
-    today_str = date.today().isoformat()
+    # UTC "today": persisted event_time is ISO-8601 UTC, so a server-local
+    # date.today() selects the wrong day near the UTC boundary.
+    today_str = datetime.now(timezone.utc).date().isoformat()
     # Params-list idiom (dashboard/service.py precedent): the semgrep
     # asyncpg-sqli audit rule taints any method-call-derived value passed as
     # a bare argument, so the LIKE bound (trusted local date, never user
@@ -83,6 +85,12 @@ async def _build_daily_briefing(
             e.lead_id,
             e.agent_id,
             e.operator_id,
+            -- events.operator_id stores the operator USERNAME; the
+            -- notifications feed keys on operators.id. Resolve the pk so
+            -- followup.due actually delivers — a username in
+            -- recipient_operator_id matched no operator and the notification
+            -- was silently written to nobody.
+            op.id AS operator_pk,
             l.address AS lead_address,
             l.owner_name AS lead_owner,
             l.owner_phone AS lead_phone,
@@ -91,12 +99,11 @@ async def _build_daily_briefing(
         FROM events e
         LEFT JOIN leads l ON e.lead_id = l.id
         LEFT JOIN agents a ON e.agent_id = a.id
+        LEFT JOIN operators op ON op.username = e.operator_id AND op.deleted_at IS NULL
         WHERE e.event_time LIKE $1
           AND e.deleted_at IS NULL
           -- Scoped directly on events.organization_id (the canonical column —
-          -- events/service.py filters it the same way). The legacy
-          -- e.operator_id is the operator username, not operators.id, so an
-          -- operator join could never match and silently emptied the briefing.
+          -- events/service.py filters it the same way).
           AND (e.organization_id = $2 OR $2 IS NULL)
         ORDER BY e.event_time ASC
         """,
@@ -109,8 +116,10 @@ async def _build_daily_briefing(
     # from double-notifying.
     notifier = NotificationService(db)
     for event in events:
-        operator_id = event.get("operator_id")
-        if not operator_id or event.get("status") == "Canceled":
+        # recipient must be operators.id (operator_pk), never the stored
+        # username in e.operator_id.
+        recipient_id = event.get("operator_pk")
+        if not recipient_id or event.get("status") == "Canceled":
             continue
         if event.get("lead_id"):
             subject = event.get("lead_address") or event.get("lead_owner") or "a lead"
@@ -127,7 +136,7 @@ async def _build_daily_briefing(
                 ),
                 entity_type="event",
                 entity_id=event["id"],
-                recipient_operator_ids=[operator_id],
+                recipient_operator_ids=[recipient_id],
                 link="/calendar",
             )
         except Exception as exc:
@@ -189,13 +198,14 @@ async def _build_daily_briefing(
         </div>
         """
 
-    subject = f"{org_name} Follow-up Briefings: Schedule for {date.today().strftime('%b %d, %Y')}"
+    briefing_date = datetime.now(timezone.utc).date()
+    subject = f"{org_name} Follow-up Briefings: Schedule for {briefing_date.strftime('%b %d, %Y')}"
     html_body = f"""\
 <html>
 <head><meta charset="utf-8"></head>
 <body style="font-family: Arial, sans-serif; color: #333; line-height: 1.5;">
 <h2>{html.escape(org_name)} — Follow-up Briefings</h2>
-<p>Here is your organization's schedule for today ({date.today().strftime('%A, %B %d, %Y')}):</p>
+<p>Here is your organization's schedule for today ({briefing_date.strftime('%A, %B %d, %Y')}):</p>
 {content_html}
 </body>
 </html>"""
@@ -213,7 +223,8 @@ async def _build_monthly_financial_summary(
     billing = await BillingService(db).get_summary(org_id)
     dashboard = await DashboardService(db).get_metrics(org_id)
 
-    month_start = date.today().replace(day=1)
+    now_utc = datetime.now(timezone.utc)
+    month_start = now_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     revenue_cents = await db.fetchval(
         """
         SELECT COALESCE(SUM(offer_price), 0)
@@ -223,8 +234,11 @@ async def _build_monthly_financial_summary(
           AND deleted_at IS NULL
           AND organization_id = $3
         """,
-        month_start.isoformat(),
-        date.today().isoformat(),
+        # Full ISO-8601 UTC bounds: contract_signed_at is a UTC timestamp
+        # string, so a date-only upper bound ('YYYY-MM-DD') compares
+        # lexicographically and excludes everything signed today.
+        month_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         org_id,
     )
 
@@ -243,7 +257,7 @@ async def _build_monthly_financial_summary(
     <tr style="background: #f5f5f5;"><td><strong>Contract revenue proxy (signed offers)</strong></td><td style="text-align:right; font-weight:bold; color: #1a6d1a;">{html.escape(_fmt_dollars(revenue_cents))}</td></tr>
     """
 
-    month_label = date.today().strftime("%B %Y")
+    month_label = now_utc.strftime("%B %Y")
     subject = f"{org_name} Financial Summary: {month_label}"
     html_body = f"""\
 <html>
@@ -306,7 +320,7 @@ async def _build_weekly_team_performance(
         </div>
         """
 
-    week_end = date.today()
+    week_end = datetime.now(timezone.utc).date()
     week_start = date.fromisoformat(team["period_start"][:10])
     subject = f"{org_name} Team Performance: {week_start.strftime('%b %d')} – {week_end.strftime('%b %d, %Y')}"
     html_body = f"""\

@@ -264,7 +264,9 @@ class LeadService:
         params.extend([per_page, offset])
         rows = await self.db.fetch(
             f"""
-            SELECT leads.*, lc.created_at AS last_inbound_call_at
+            SELECT leads.*, lc.created_at AS last_inbound_call_at,
+                   COALESCE(cc.call_count, 0) AS call_count,
+                   COALESCE(cc.answered_count, 0) AS answered_count
             FROM leads
             LEFT JOIN LATERAL (
                 -- Latest inbound call: powers the "Last Callback" column on
@@ -275,6 +277,18 @@ class LeadService:
                 ORDER BY created_at DESC
                 LIMIT 1
             ) lc ON TRUE
+            LEFT JOIN LATERAL (
+                -- Follow-up/touch counters for the dialer: total outbound
+                -- attempts and how many the contact answered. Repeat dials
+                -- each add a call_logs row, so call_count reflects every
+                -- follow-up. An empty aggregate yields 0 via the COALESCE.
+                SELECT COUNT(*) FILTER (WHERE direction = 'outbound') AS call_count,
+                       COUNT(*) FILTER (
+                           WHERE direction = 'outbound' AND disposition = 'Answered'
+                       ) AS answered_count
+                FROM call_logs
+                WHERE lead_id = leads.id
+            ) cc ON TRUE
             WHERE {where_sql}
             ORDER BY {order_clause} LIMIT ${param_idx} OFFSET ${param_idx + 1}
             """,

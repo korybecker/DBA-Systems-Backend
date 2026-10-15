@@ -318,7 +318,9 @@ class AgentService:
                    l.address AS property_address,
                    l.listed_price AS property_price,
                    l.source_url AS property_source_url,
-                   lc.created_at AS last_inbound_call_at
+                   lc.created_at AS last_inbound_call_at,
+                   COALESCE(cc.call_count, 0) AS call_count,
+                   COALESCE(cc.answered_count, 0) AS answered_count
             FROM agents a
             LEFT JOIN LATERAL (
                 SELECT address, listed_price, source_url
@@ -336,6 +338,16 @@ class AgentService:
                 ORDER BY created_at DESC
                 LIMIT 1
             ) lc ON TRUE
+            LEFT JOIN LATERAL (
+                -- Follow-up/touch counters for the agent dialer: total
+                -- outbound attempts and how many the agent answered.
+                SELECT COUNT(*) FILTER (WHERE direction = 'outbound') AS call_count,
+                       COUNT(*) FILTER (
+                           WHERE direction = 'outbound' AND disposition = 'Answered'
+                       ) AS answered_count
+                FROM call_logs
+                WHERE agent_id = a.id
+            ) cc ON TRUE
             WHERE {where_clause}
             ORDER BY {order_clause}
             LIMIT ${param_idx} OFFSET ${param_idx + 1}
