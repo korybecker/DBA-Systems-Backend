@@ -143,6 +143,61 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _street_of(address: Optional[str]) -> str:
+    """
+    Street portion of a "Street, City, ST ZIP" address — everything before the
+    first comma, trimmed. Used to build the offer-email subject and attach-list
+    text without the city/state/zip noise.
+    """
+    if not address:
+        return ""
+    return str(address).split(",")[0].strip()
+
+
+def _offer_subject(streets: list[str]) -> str:
+    """
+    Subject for an agent-offer email, listing the subject streets:
+
+      - one:    "Offer: 123 Test"
+      - two:    "Offer: 123 Test & 246 Test W"
+      - three+: "Offer: 123 Test, 246 Test W, & 369 Test E"
+    """
+    cleaned = [s for s in (streets or []) if s]
+    if not cleaned:
+        return "Offer: Property"
+    if len(cleaned) == 1:
+        return f"Offer: {cleaned[0]}"
+    if len(cleaned) == 2:
+        return f"Offer: {cleaned[0]} & {cleaned[1]}"
+    return f"Offer: {', '.join(cleaned[:-1])}, & {cleaned[-1]}"
+
+
+def _render_email_html(inner_html: str, footer_html: str) -> str:
+    """
+    Wrap the message + footer in a light branded HTML shell so marketing email
+    reads as a real, formatted message. Inline styles only (transactional email
+    clients strip <style> blocks) and table-based layout so the 600px card
+    survives Outlook.
+    """
+    return (
+        '<!DOCTYPE html><html><body style="margin:0;padding:0;background-color:#f3f4f6;">'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
+        'style="background-color:#f3f4f6;padding:24px 12px;"><tr><td align="center">'
+        '<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" '
+        'style="width:600px;max-width:100%;background-color:#ffffff;border-radius:10px;'
+        'border:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;color:#111827;">'
+        '<tr><td style="padding:20px 28px;border-bottom:1px solid #e5e7eb;">'
+        '<span style="font-size:18px;font-weight:700;letter-spacing:-0.2px;">'
+        "Driven By Assets</span></td></tr>"
+        '<tr><td style="padding:24px 28px;font-size:15px;line-height:1.6;color:#111827;">'
+        f"{inner_html}</td></tr>"
+        '<tr><td style="padding:16px 28px 22px;border-top:1px solid #e5e7eb;'
+        'font-size:12px;line-height:1.5;color:#6b7280;">'
+        f"{footer_html}</td></tr>"
+        "</table></td></tr></table></body></html>"
+    )
+
+
 def _parse_params(raw: Any) -> Optional[dict]:
     if not raw:
         return None
@@ -1304,6 +1359,8 @@ class MarketingService:
         # Attach every current generated contract (or the legacy single upload,
         # for pre-generation entries). Built once and shared across recipients.
         attachments = await self._build_send_attachments(entry)
+        # Subject/body streets (agent offers list every covered property).
+        streets = await self._contract_street_addresses(entry)
 
         resend = ResendService()
         sent = 0
@@ -1311,7 +1368,7 @@ class MarketingService:
         for send in sends:
             email = send["recipient_email"]
             audience = send["audience"]
-            subject, html_body = self._build_email(entry, audience, send, email)
+            subject, html_body = self._build_email(entry, audience, send, email, streets)
             headers = {
                 "List-Unsubscribe": f"<{build_unsubscribe_url(email)}>",
                 "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
@@ -1348,48 +1405,92 @@ class MarketingService:
 
         return {"sent": sent, "failed": failed}
 
+    async def _contract_street_addresses(self, entry: dict) -> list[str]:
+        """
+        Street addresses (city/state/zip stripped) of the entry's current
+        contract documents, in creation order and de-duplicated.
+
+        Falls back to the entry's own address for legacy single-upload entries
+        (no generated documents) or manual-entry items with no linked listing.
+        """
+        rows = await self.db.fetch(
+            """
+            SELECT d.lead_id, l.address AS lead_address
+            FROM marketing_entry_documents d
+            LEFT JOIN leads l ON l.id = d.lead_id
+            WHERE d.entry_id = $1 AND d.is_current = 1 AND d.deleted_at IS NULL
+            ORDER BY d.created_at ASC
+            """,
+            entry["id"],
+        )
+        fallback = _street_of(entry.get("title") or entry.get("lead_address") or "")
+        streets: list[str] = []
+        for row in rows:
+            source = row.get("lead_address") if row.get("lead_id") else entry.get("title")
+            street = _street_of(source) or fallback
+            if street and street not in streets:
+                streets.append(street)
+        if not streets and fallback:
+            streets = [fallback]
+        return streets
+
     def _build_email(
-        self, entry: dict, audience: str, send: dict, email: str
+        self,
+        entry: dict,
+        audience: str,
+        send: dict,
+        email: str,
+        streets: Optional[list[str]] = None,
     ) -> tuple[str, str]:
-        """Build (subject, html_body) for one marketing send."""
+        """
+        Build (subject, html_body) for one marketing send.
+
+        Agent offers: the subject lists every listed property's street and the
+        body says "offer"/"offers" to match the count. Buyer broadcasts keep the
+        constant subject and reference the single broadcast property.
+        """
         import html as html_lib
 
-        address = entry.get("title") or "the property"
-        unsubscribe_url = build_unsubscribe_page_url(email)
-        postal = f"<p style=\"font-size:12px;color:#888;\">{html_lib.escape(POSTAL_ADDRESS)}</p>" if POSTAL_ADDRESS else ""
+        recipient = html_lib.escape(send.get("recipient_name") or "there")
+        unsubscribe_url = html_lib.escape(build_unsubscribe_page_url(email), quote=True)
+        postal = (
+            f'<p style="margin:8px 0 0;">{html_lib.escape(POSTAL_ADDRESS)}</p>'
+            if POSTAL_ADDRESS else ""
+        )
         footer = (
-            f'<hr style="border:none;border-top:1px solid #eee;margin:24px 0;" />'
-            f'<p style="font-size:12px;color:#888;">You are receiving this because you joined our '
-            f'buyer list. <a href="{unsubscribe_url}">Unsubscribe</a>.</p>'
+            '<p style="margin:0;">You are receiving this because you joined our buyer list. '
+            f'<a href="{unsubscribe_url}" style="color:#6b7280;">Unsubscribe</a>.</p>'
             f"{postal}"
         )
 
         if audience == "buyer":
             subject = "Buyer/Developer Opportunity"
-            body = (
-                f"<p>Hi {html_lib.escape(send.get('recipient_name') or 'there')},</p>"
-                f"<p>We have a new opportunity available: <strong>{html_lib.escape(address)}</strong>.</p>"
-                f"<p>Please see the attached flier for full property details. If it fits your "
-                f"buy box, reply to this email and we will get you the numbers.</p>"
-                f"<p>— Driven By Assets</p>{footer}"
+            address = html_lib.escape(
+                entry.get("title") or entry.get("lead_address") or "a new opportunity"
             )
-            return subject, body
+            inner = (
+                f'<p style="margin:0 0 14px;">Hi {recipient},</p>'
+                f'<p style="margin:0 0 14px;">We have a new opportunity available: '
+                f"<strong>{address}</strong>.</p>"
+                '<p style="margin:0 0 14px;">Please see the attached flier for full property '
+                "details.</p>"
+                '<p style="margin:0 0 14px;">Let us know if you have any questions.</p>'
+                '<p style="margin:0;color:#6b7280;">— Driven By Assets</p>'
+            )
+            return subject, _render_email_html(inner, footer)
 
-        subject = f"Offer: {self._street_address(entry)}"
-        body = (
-            f"<p>Hi {html_lib.escape(send.get('recipient_name') or 'there')},</p>"
-            f"<p>Please find our offer for <strong>{html_lib.escape(address)}</strong> attached.</p>"
-            f"<p>Let us know if you have any questions.</p>"
-            f"<p>— Driven By Assets Acquisitions</p>{footer}"
+        resolved = streets if streets is not None else (
+            [_street_of(entry.get("title") or entry.get("lead_address") or "")] if entry.get("title") else []
         )
-        return subject, body
-
-    @staticmethod
-    def _street_address(entry: dict) -> str:
-        address = (entry.get("title") or "").strip()
-        if not address:
-            return "Property"
-        return address.split(",")[0].strip() or address
+        resolved = [s for s in resolved if s]
+        plural = "s" if len(resolved) > 1 else ""
+        inner = (
+            f'<p style="margin:0 0 14px;">Hi {recipient},</p>'
+            f'<p style="margin:0 0 14px;">Please find our offer{plural} attached.</p>'
+            '<p style="margin:0 0 14px;">Let us know if you have any questions.</p>'
+            '<p style="margin:0;color:#6b7280;">— Driven By Assets Acquisitions</p>'
+        )
+        return _offer_subject(resolved), _render_email_html(inner, footer)
 
     # ==========================================================================
     # SEND LOG

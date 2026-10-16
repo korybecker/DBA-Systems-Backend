@@ -254,6 +254,14 @@ class FakeDB:
             if "is_current = 1" in q:
                 docs = [d for d in docs if d.get("is_current") == 1]
                 docs.sort(key=lambda d: (d.get("lead_id") or "", d["created_at"]))
+                # Address lookup (subject/attach streets) selects the joined
+                # lead address instead of the storage fields.
+                if "lead_address" in q:
+                    return [
+                        {"lead_id": d["lead_id"],
+                         "lead_address": (self.leads.get(d.get("lead_id") or "") or {}).get("address")}
+                        for d in docs
+                    ]
                 return [
                     {"id": d["id"], "lead_id": d["lead_id"],
                      "pdf_storage_key": d["pdf_storage_key"], "filename": d["filename"]}
@@ -1236,3 +1244,73 @@ def test_contract_generate_schema_validation():
         items=[MarketingContractItem(lead_id="  ", purchase_price=1000)]
     )
     assert ok.items[0].lead_id is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 20. Marketing email subject + body
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_offer_subject_and_street_helpers():
+    from marketing.service import _offer_subject, _street_of
+
+    assert _street_of("123 Test, Dallas, TX 75201") == "123 Test"
+    assert _street_of("246 Test W") == "246 Test W"
+    assert _street_of("") == "" and _street_of(None) == ""
+
+    assert _offer_subject(["123 Test"]) == "Offer: 123 Test"
+    assert _offer_subject(["123 Test", "246 Test W"]) == "Offer: 123 Test & 246 Test W"
+    assert (
+        _offer_subject(["123 Test", "246 Test W", "369 Test E"])
+        == "Offer: 123 Test, 246 Test W, & 369 Test E"
+    )
+    assert _offer_subject([]) == "Offer: Property"
+
+
+def test_build_email_agent_single_and_plural():
+    db = FakeDB()
+    svc = MarketingService(db)
+    entry = {"id": "e1", "kind": "agent_offer", "title": "123 Test, Dallas, TX 75201"}
+    send = {"recipient_name": "Ann"}
+
+    subject, body = svc._build_email(entry, "agent", send, "ann@x.com", ["123 Test"])
+    assert subject == "Offer: 123 Test"
+    assert "Please find our offer attached." in body
+    assert "Please find our offers attached." not in body
+    assert "<!DOCTYPE html>" in body and "Driven By Assets" in body
+    # The marketing entry title is gone from the body.
+    assert "123 Test, Dallas" not in body
+
+    subject2, body2 = svc._build_email(entry, "agent", send, "ann@x.com", ["123 Test", "246 Test W"])
+    assert subject2 == "Offer: 123 Test & 246 Test W"
+    assert "Please find our offers attached." in body2
+
+
+def test_build_email_buyer_text_and_html():
+    db = FakeDB()
+    svc = MarketingService(db)
+    entry = {"id": "e2", "kind": "buyer_broadcast", "title": "9 Elm St, Austin, TX 78701"}
+    subject, body = svc._build_email(entry, "buyer", {"recipient_name": "Bud"}, "bud@x.com", [])
+    assert subject == "Buyer/Developer Opportunity"
+    assert "Let us know if you have any questions." in body
+    assert "buy box" not in body
+    assert "9 Elm St" in body
+    assert "<!DOCTYPE html>" in body
+
+
+def test_contract_street_addresses_from_current_docs():
+    db = FakeDB()
+    db.add_lead("l1", address="123 Test, Dallas, TX 75201")
+    db.add_lead("l2", address="246 Test W, Dallas, TX 75201")
+    svc = MarketingService(db)
+    entry = {"id": "e1", "kind": "agent_offer", "title": "ignored, Dallas, TX"}
+    _add_entry_doc(db, "d1", "e1", lead_id="l1", version=1, is_current=1)
+    _add_entry_doc(db, "d2", "e1", lead_id="l2", version=1, is_current=1,
+                   created_at="2026-01-02T00:00:00Z")
+    # A superseded version must not contribute a street.
+    _add_entry_doc(db, "d3", "e1", lead_id="l1", version=0, is_current=0,
+                   created_at="2026-01-03T00:00:00Z")
+    assert _run(svc._contract_street_addresses(entry)) == ["123 Test", "246 Test W"]
+    # Fallback to the entry title when there are no generated documents.
+    assert _run(svc._contract_street_addresses(
+        {"id": "e9", "title": "500 Oak Ave, Austin, TX"}
+    )) == ["500 Oak Ave"]
