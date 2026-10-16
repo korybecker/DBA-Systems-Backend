@@ -15,7 +15,6 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 
 from core.deps import get_db, get_current_user, require_manager_or_admin
 from core.errors import problem as create_problem_detail
-from core.errors import problem as create_problem_detail
 from .schemas import (
     DraftOfferRequest,
     PreviewOfferRequest,

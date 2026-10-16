@@ -366,11 +366,11 @@ class _FakeTwilio:
 
 
 def _patch_twilio(monkey_module):
-    """Install a capturing TwilioService; returns (fake, restore)."""
+    """Install a capturing Twilio service; returns (fake, restore)."""
     fake = _FakeTwilio()
-    original = monkey_module.TwilioService
-    monkey_module.TwilioService = lambda: fake
-    return fake, (lambda: setattr(monkey_module, "TwilioService", original))
+    original = monkey_module.get_twilio_service
+    monkey_module.get_twilio_service = lambda: fake
+    return fake, (lambda: setattr(monkey_module, "get_twilio_service", original))
 
 
 async def _completion_texts_address_to_configured_numbers():

@@ -148,13 +148,17 @@ class BuyerService:
             await self.db.execute(
                 "DELETE FROM buyer_markets WHERE buyer_id = $1", buyer_id
             )
-            for market in markets:
-                await self.db.execute(
+            if markets:
+                # O-20: one executemany for the whole market set.
+                await self.db.executemany(
                     """
                     INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
                     VALUES ($1, $2, $3, $4, $5)
                     """,
-                    str(uuid.uuid4()), buyer_id, market.get("city"), market["state"], now,
+                    [
+                        (str(uuid.uuid4()), buyer_id, m.get("city"), m["state"], now)
+                        for m in markets
+                    ],
                 )
         else:
             buyer_id = str(uuid.uuid4())
@@ -172,13 +176,17 @@ class BuyerService:
                         buyer_id, organization_id, full_name, phone, email,
                         source, buyer_type, nationwide_flag, now, facebook_url,
                     )
-                    for market in markets:
-                        await conn.execute(
+                    if markets:
+                        # O-20: one executemany for the whole market set.
+                        await conn.executemany(
                             """
                             INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
                             VALUES ($1, $2, $3, $4, $5)
                             """,
-                            str(uuid.uuid4()), buyer_id, market.get("city"), market["state"], now,
+                            [
+                                (str(uuid.uuid4()), buyer_id, m.get("city"), m["state"], now)
+                                for m in markets
+                            ],
                         )
 
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
@@ -492,13 +500,17 @@ class BuyerService:
                     await conn.execute(
                         "DELETE FROM buyer_markets WHERE buyer_id = $1", buyer_id
                     )
-                    for market in fields["markets"]:
-                        await conn.execute(
+                    if fields["markets"]:
+                        # O-20: one executemany for the whole market set.
+                        await conn.executemany(
                             """
                             INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
                             VALUES ($1, $2, $3, $4, $5)
                             """,
-                            str(uuid.uuid4()), buyer_id, market.get("city"), market["state"], now,
+                            [
+                                (str(uuid.uuid4()), buyer_id, m.get("city"), m["state"], now)
+                                for m in fields["markets"]
+                            ],
                         )
 
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)

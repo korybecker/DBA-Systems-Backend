@@ -180,6 +180,14 @@ class FakeDB:
 
     async def fetchrow(self, query, *params):
         q = self._normalize(query)
+        if "FROM marketing_entry_documents" in q and "lead_id IS NULL" in q and "MAX(version)" in q:
+            entry_id = params[0]
+            versions = [
+                int(d["version"]) for d in self.entry_docs.values()
+                if d["entry_id"] == entry_id and d.get("lead_id") is None
+                and d.get("deleted_at") is None
+            ]
+            return {"max_version": max(versions) if versions else None}
         if "FROM marketing_entry_documents" in q and "WHERE id = $1 AND entry_id = $2" in q:
             doc = self.entry_docs.get(params[0])
             if doc and doc["entry_id"] == params[1] and doc.get("deleted_at") is None:
@@ -251,6 +259,18 @@ class FakeDB:
         q = self._normalize(query)
         # marketing_entry_documents reads (single row / current-only / UI list)
         if "FROM marketing_entry_documents" in q:
+            if "MAX(version) AS max_version" in q and "GROUP BY lead_id" in q:
+                entry_id = params[0]
+                keys = set(params[1] or [])
+                ceiling: dict[str, int] = {}
+                for d in self.entry_docs.values():
+                    if (d["entry_id"] == entry_id and d.get("deleted_at") is None
+                            and d.get("lead_id") in keys):
+                        lid = d["lead_id"]
+                        ceiling[lid] = max(ceiling.get(lid, 0), int(d["version"]))
+                return [
+                    {"lead_id": k, "max_version": v} for k, v in ceiling.items()
+                ]
             if "WHERE id = $1 AND entry_id = $2" in q:
                 doc = self.entry_docs.get(params[0])
                 if doc and doc["entry_id"] == params[1] and doc.get("deleted_at") is None:
@@ -385,6 +405,10 @@ class FakeDB:
             rows.sort(key=lambda r: r["created_at"], reverse=True)
             per_page, offset = params[-2], params[-1]
             return rows[offset:offset + per_page]
+        # O-3 one-shot unsubscribe set.
+        if "SELECT LOWER(email) AS email FROM email_unsubscribes WHERE LOWER(email) = ANY" in q:
+            wanted = {(e or "").lower() for e in (params[0] or [])}
+            return [{"email": e} for e in self.unsubscribes if e.lower() in wanted]
         raise AssertionError(f"Unexpected fetch: {q}")
 
     async def fetchval(self, query, *params):
@@ -428,10 +452,13 @@ class FakeDB:
             }
             return "INSERT 0 1"
         if q.startswith("UPDATE marketing_entry_documents SET is_current = 0"):
-            now, entry_id, lead_id = params[0], params[1], params[2]
+            now, entry_id, key_or_keys = params[0], params[1], params[2]
+            keys = key_or_keys if isinstance(key_or_keys, (list, tuple, set)) else [key_or_keys]
+            match_null = "lead_id IS NULL" in q
             for d in self.entry_docs.values():
-                if (d["entry_id"] == entry_id and d.get("lead_id") == lead_id
-                        and d.get("is_current") == 1):
+                if d["entry_id"] != entry_id or d.get("is_current") != 1:
+                    continue
+                if d.get("lead_id") in keys or (match_null and d.get("lead_id") is None):
                     d["is_current"] = 0
                     d["updated_at"] = now
             return "UPDATE 1"
@@ -524,6 +551,11 @@ class FakeDB:
             self.unsubscribes.pop((params[0] or "").lower(), None)
             return "DELETE 1"
         raise AssertionError(f"Unexpected execute: {q}")
+
+    async def executemany(self, query, args_list):
+        for args in args_list:
+            await self.execute(query, *args)
+        return None
 
 
 def _request(db):

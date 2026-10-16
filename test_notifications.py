@@ -83,7 +83,7 @@ class FakeDB:
                 return {"enabled": self.prefs[key]}
             return None
         # mark_read row reload.
-        if "SELECT * FROM notifications WHERE id = $1" in q:
+        if "FROM notifications WHERE id = $1" in q:
             nid, op_id = params
             return next(
                 (dict(n) for n in self.notifications
@@ -129,7 +129,7 @@ class FakeDB:
                 if recipient == op_id
             ]
         # Feed page fetch.
-        if "SELECT * FROM notifications WHERE recipient_operator_id = $1" in q \
+        if "FROM notifications WHERE recipient_operator_id = $1" in q \
                 and "ORDER BY (read_at IS NOT NULL) ASC" in q:
             op_id, per_page, offset = params
             rows = [

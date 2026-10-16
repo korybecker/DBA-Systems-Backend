@@ -608,20 +608,66 @@ class MarketingService:
         first_key: Optional[str] = None
         first_name: Optional[str] = None
 
+        # §5 O-4: one grouped version lookup + one batched demote UPDATE +
+        # executemany inserts, instead of a MAX()/demote/INSERT round-trip per
+        # item. `lead_id IS NULL` (manual listings) needs its own grouped probe
+        # because `= ANY()` never matches NULL.
+        lead_keys = [item.get("lead_id") or None for item in items]
+        non_null_keys = [k for k in lead_keys if k]
+        includes_null = any(k is None for k in lead_keys)
+
+        max_rows = await self.db.fetch(
+            """
+            SELECT lead_id, MAX(version) AS max_version
+            FROM marketing_entry_documents
+            WHERE entry_id = $1 AND deleted_at IS NULL
+              AND lead_id = ANY($2::text[])
+            GROUP BY lead_id
+            """,
+            entry_id, non_null_keys,
+        ) if non_null_keys else []
+        version_ceiling: dict[Optional[str], int] = {
+            r["lead_id"]: int(r["max_version"] or 0) for r in max_rows
+        }
+        if includes_null:
+            null_row = await self.db.fetchrow(
+                """
+                SELECT MAX(version) AS max_version
+                FROM marketing_entry_documents
+                WHERE entry_id = $1 AND lead_id IS NULL AND deleted_at IS NULL
+                """,
+                entry_id,
+            )
+            version_ceiling[None] = int((null_row or {}).get("max_version") or 0)
+
+        # Demote every affected listing's current version in ONE UPDATE so the
+        # partial unique index (one current per entry+listing) holds when the
+        # new rows land.
+        demote_match = "lead_id = ANY($3::text[])"
+        if includes_null:
+            demote_match = f"({demote_match} OR lead_id IS NULL)"
+        await self.db.execute(
+            f"""
+            UPDATE marketing_entry_documents
+            SET is_current = 0, updated_at = $1
+            WHERE entry_id = $2 AND deleted_at IS NULL AND is_current = 1
+              AND {demote_match}
+            """,
+            now, entry_id, non_null_keys,
+        )
+
+        from core.storage import get_storage
+
+        insert_params: list[tuple] = []
         for item in items:
             lead_id = item.get("lead_id") or None
             pdf_bytes, filename = await self._render_listing_pdf(
                 entry, item, terms, organization_id
             )
-            version = await self.db.fetchval(
-                """
-                SELECT MAX(version) FROM marketing_entry_documents
-                WHERE entry_id = $1 AND lead_id IS NOT DISTINCT FROM $2
-                  AND deleted_at IS NULL
-                """,
-                entry_id, lead_id,
-            )
-            version = int(version or 0) + 1
+            # Monotonic per-listing version: existing ceiling + 1, bumped again
+            # if the same listing appears twice in one request.
+            version = version_ceiling.get(lead_id, 0) + 1
+            version_ceiling[lead_id] = version
 
             safe_name = (filename or "contract.pdf").replace("/", "_").replace("\\", "_")
             if not safe_name.lower().endswith(".pdf"):
@@ -630,34 +676,15 @@ class MarketingService:
                 f"organizations/{entry_org or 'shared'}/marketing/{entry_id}"
                 f"/documents/{lead_id or 'manual'}/v{version}_{safe_name}"
             )
-            from core.storage import get_storage
 
             await get_storage().put_object(key, pdf_bytes, content_type="application/pdf")
 
-            # Demote the prior current version before inserting the new one so
-            # the partial unique index (one current per entry+listing) holds.
-            await self.db.execute(
-                """
-                UPDATE marketing_entry_documents
-                SET is_current = 0, updated_at = $1
-                WHERE entry_id = $2 AND lead_id IS NOT DISTINCT FROM $3
-                  AND is_current = 1 AND deleted_at IS NULL
-                """,
-                now, entry_id, lead_id,
-            )
-
             doc_id = str(uuid.uuid4())
             title = entry.get("title")
-            await self.db.execute(
-                """
-                INSERT INTO marketing_entry_documents (
-                    id, entry_id, lead_id, version, is_current, pdf_storage_key,
-                    filename, title, source, created_by, created_at, updated_at
-                ) VALUES ($1,$2,$3,$4,1,$5,$6,$7,'generated',$8,$9,$9)
-                """,
+            insert_params.append((
                 doc_id, entry_id, lead_id, version, key, safe_name, title,
                 created_by, now,
-            )
+            ))
             created.append({
                 "id": doc_id, "entry_id": entry_id, "lead_id": lead_id,
                 "version": version, "is_current": 1, "filename": safe_name,
@@ -666,6 +693,17 @@ class MarketingService:
             })
             if first_key is None:
                 first_key, first_name = key, safe_name
+
+        if insert_params:
+            await self.db.executemany(
+                """
+                INSERT INTO marketing_entry_documents (
+                    id, entry_id, lead_id, version, is_current, pdf_storage_key,
+                    filename, title, source, created_by, created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,1,$5,$6,$7,'generated',$8,$9,$9)
+                """,
+                insert_params,
+            )
 
         # Keep the entry's legacy document pointer in sync so `has_document`
         # stays true and the pre-generation upload/download surface still works.
@@ -1029,6 +1067,7 @@ class MarketingService:
                     organization_id=organization_id,
                 )
 
+            candidates: list[tuple[dict, str]] = []
             for buyer in buyers:
                 email = (buyer.get("email") or "").strip()
                 if not email:
@@ -1037,7 +1076,13 @@ class MarketingService:
                 if buyer.get("do_not_contact"):
                     skipped.append({"email": email, "reason": "do_not_contact"})
                     continue
-                if buyer.get("email_subscribed") == 0 or await self._is_unsubscribed(email):
+                candidates.append((buyer, email))
+
+            # §5 O-3: resolve unsubscribes for the whole batch in ONE query
+            # instead of a lookup per recipient, then executemany the inserts.
+            unsubscribed = await self._unsubscribed_emails([e for _, e in candidates])
+            for buyer, email in candidates:
+                if buyer.get("email_subscribed") == 0 or email.lower() in unsubscribed:
                     skipped.append({"email": email, "reason": "unsubscribed"})
                     continue
                 rows_to_insert.append((
@@ -1057,7 +1102,7 @@ class MarketingService:
                     skipped.append({"email": agent.get("full_name") or agent["id"], "reason": "no_email"})
                 elif agent.get("do_not_contact"):
                     skipped.append({"email": email, "reason": "do_not_contact"})
-                elif await self._is_unsubscribed(email):
+                elif email.lower() in await self._unsubscribed_emails([email]):
                     skipped.append({"email": email, "reason": "unsubscribed"})
                 else:
                     rows_to_insert.append((
@@ -1068,15 +1113,16 @@ class MarketingService:
         else:
             raise MarketingValidationError("Unknown send audience.")
 
-        for row in rows_to_insert:
-            await self.db.execute(
+        if rows_to_insert:
+            # asyncpg pipelines the whole batch in one round-trip (§5 O-3).
+            await self.db.executemany(
                 """
                 INSERT INTO marketing_sends (
                     id, entry_id, organization_id, audience, buyer_id, agent_id,
                     recipient_email, recipient_name, unsubscribe_token, created_at
                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                 """,
-                *row,
+                rows_to_insert,
             )
 
         if rows_to_insert:
@@ -1223,6 +1269,18 @@ class MarketingService:
             email,
         )
         return bool(row)
+
+    async def _unsubscribed_emails(self, emails: list[str]) -> set[str]:
+        """Lowercased subset of `emails` on the suppression list — ONE query."""
+        wanted = [(e or "").strip().lower() for e in emails if e]
+        if not wanted:
+            return set()
+        rows = await self.db.fetch(
+            "SELECT LOWER(email) AS email FROM email_unsubscribes "
+            "WHERE LOWER(email) = ANY($1::text[])",
+            wanted,
+        )
+        return {r["email"] for r in rows}
 
     async def record_unsubscribe(self, email: str, reason: Optional[str] = None) -> bool:
         """

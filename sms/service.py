@@ -762,6 +762,7 @@ class SmsService:
         include_all_contacts: bool = False,
         client: Optional[httpx.AsyncClient] = None,
         media: Optional[list[dict]] = None,
+        contact: Optional[dict] = None,
     ) -> dict:
         """
         Full outbound pipeline for ONE recipient: resolve, DNC-guard,
@@ -781,8 +782,12 @@ class SmsService:
         short-lived presigned URLs Twilio can fetch, the message row records
         num_media, and the sms_message_media rows are linked in the same
         transaction as the message (the staging upload rows are then dropped).
+
+        `contact`, when supplied by the batch fan-out, is the already-resolved
+        contact dict so this does not re-run resolve_contact per recipient
+        (§5 O-5).
         """
-        contact = await self.resolve_contact(
+        contact = contact or await self.resolve_contact(
             kind, entity_id, organization_id,
             include_all_contacts=include_all_contacts,
         )
@@ -1118,6 +1123,7 @@ class SmsService:
         template_key: str,
         user: dict,
         kind: Optional[str] = None,
+        property_address: Optional[str] = None,
     ) -> dict[str, str]:
         """Per-recipient template variables — substituted BEFORE spintax.
 
@@ -1128,13 +1134,15 @@ class SmsService:
         """
         row = contact["row"] or {}
         if template_key == "agent_missed_call":
+            address = property_address
+            if address is None:
+                # Fallback for callers that did not prefetch; the batch path
+                # always supplies it (§5 O-5).
+                address = await self._latest_property_address(contact["entity_id"])
             return {
                 "agent_name": contact["name"] or "there",
                 "operator_name": self._operator_display_name(user),
-                "property_address": (
-                    await self._latest_property_address(contact["entity_id"])
-                )
-                or "your listing",
+                "property_address": address or "your listing",
             }
         # Both agent pick-up follow-ups speak to the listing agent by name only.
         if template_key in ("agent_missed_appointment", "agent_initial_no_answer"):
@@ -1189,6 +1197,28 @@ class SmsService:
             agent_id,
         )
         return row["address"] if row else None
+
+    async def _latest_property_addresses(
+        self, agent_ids: list[str]
+    ) -> dict[str, Optional[str]]:
+        """
+        Latest non-deleted listing address per agent in ONE query (§5 O-5).
+
+        DISTINCT ON (agent_id) with the matching ORDER BY returns exactly the
+        same row the per-agent ORDER BY created_at DESC LIMIT 1 would.
+        """
+        if not agent_ids:
+            return {}
+        rows = await self.db.fetch(
+            """
+            SELECT DISTINCT ON (agent_id) agent_id, address
+            FROM leads
+            WHERE agent_id = ANY($1::text[]) AND deleted_at IS NULL
+            ORDER BY agent_id, created_at DESC
+            """,
+            agent_ids,
+        )
+        return {r["agent_id"]: r["address"] for r in rows}
 
     async def send_batch(
         self,
@@ -1247,6 +1277,16 @@ class SmsService:
         # so No Answer delisting treats them as contacted.
         covered: list[tuple[str, dict]] = []
 
+        # §5 O-5: only the agent_missed_call template needs the recipient
+        # agent's latest listing address — fetch them all in ONE query rather
+        # than one per queued phone.
+        address_by_agent: dict[str, Optional[str]] = {}
+        if (template_key or "") == "agent_missed_call":
+            agent_ids = sorted(
+                {r["entity_id"] for r in recipients if r["kind"] == "agent"}
+            )
+            address_by_agent = await self._latest_property_addresses(agent_ids)
+
         for rec in recipients:
             kind = rec["kind"]
             entity_id = rec["entity_id"]
@@ -1300,6 +1340,10 @@ class SmsService:
                     "variables": await self._variables_for(
                         per_contact, template_key=template_key or "", user=user,
                         kind=kind,
+                        property_address=(
+                            address_by_agent.get(entity_id)
+                            if kind == "agent" else None
+                        ),
                     ),
                 })
             # Every phone on this recipient is covered by the blast (queued or
@@ -1449,6 +1493,7 @@ class SmsService:
                             phone=item.get("phone"),
                             include_all_contacts=include_all_contacts,
                             client=client,
+                            contact=item.get("contact"),
                         )
                     except SmsOptedOut:
                         # Contact opted out between queueing and delivery — skip.

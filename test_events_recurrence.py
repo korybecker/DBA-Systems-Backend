@@ -46,6 +46,10 @@ class FakeEventsDB:
         self.rows = list(rows) if rows else []
         self.queries: list[tuple[str, tuple]] = []
 
+    async def executemany(self, query, args_list):
+        for args in args_list:
+            await self.execute(query, *args)
+
     async def execute(self, query, *params):
         self.queries.append((query, params))
         if query.strip().startswith("INSERT INTO events"):

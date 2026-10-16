@@ -364,6 +364,10 @@ class FakeDB:
             )
         raise AssertionError(f"Unexpected fetchval: {q}")
 
+    async def executemany(self, query, args_list):
+        for args in args_list:
+            await self.execute(query, *args)
+
     async def execute(self, query, *params):
         q = self._normalize(query)
         if q.startswith("INSERT INTO buyers"):

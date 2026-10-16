@@ -9,11 +9,13 @@ All operations are scoped to the requesting admin's organization.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
+import anyio
 import asyncpg
 
 from auth.service import AuthService
@@ -21,6 +23,8 @@ from facebook_leads.alerts import parse_sms_numbers
 from lists.service import ListClaimService
 from db.seed import DEFAULT_ORG_ID
 from core.models import DEFAULT_VOICEMAIL_TTS_MESSAGE
+
+logger = logging.getLogger(__name__)
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # Mirrors the operators_role_check CHECK constraint (migration 013).
@@ -202,7 +206,8 @@ class AdminService:
 
         operator_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
-        password_hash = AuthService.hash_password(password)
+        # bcrypt hashing is ~100 ms CPU — off the event loop (AGENTS.md).
+        password_hash = await anyio.to_thread.run_sync(AuthService.hash_password, password)
 
         # A new operator has no subordinates yet, so a cycle is impossible —
         # only existence/org/role/active checks apply on create.
@@ -245,7 +250,10 @@ class AdminService:
                 link="/admin/team",
             )
         except Exception:
-            pass
+            logger.exception(
+                "team.employee_created notification emit failed for operator %s (best-effort)",
+                operator_id,
+            )
 
         return {
             "id": operator_id,
@@ -392,7 +400,10 @@ class AdminService:
                     link="/settings",
                 )
             except Exception:
-                pass
+                logger.exception(
+                    "team.manager_changed notification emit failed for operator %s (best-effort)",
+                    employee_id,
+                )
 
         return {
             "id": emp["id"],

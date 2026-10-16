@@ -223,6 +223,10 @@ class MockDB:
             return rows
         raise AssertionError(f"Unexpected fetch: {q}")
 
+    async def executemany(self, query, args_list):
+        for args in args_list:
+            await self.execute(query, *args)
+
     async def execute(self, query, *params):
         q = " ".join(query.split())
         if q.startswith("INSERT INTO expense_items"):

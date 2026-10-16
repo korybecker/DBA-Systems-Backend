@@ -21,12 +21,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import secrets
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
 import asyncpg
+
+logger = logging.getLogger(__name__)
 
 # Bound on active keys per operator — prevents unbounded key sprawl and
 # keeps the Settings UI a simple list rather than a paginated view.
@@ -186,7 +189,10 @@ class ApiKeysService:
                 datetime.now(timezone.utc).isoformat(), row["key_id"],
             )
         except Exception:
-            pass
+            logger.exception(
+                "api key last_used_at touch failed for key %s (best-effort)",
+                row["key_id"],
+            )
 
         return {
             "authenticated": True,

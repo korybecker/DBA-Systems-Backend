@@ -1,6 +1,7 @@
 # backend/resend/service.py
 
 import base64
+import hashlib
 import logging
 import os
 from typing import Any, Dict, Optional
@@ -10,6 +11,11 @@ import httpx
 logger = logging.getLogger("resend")
 
 RESEND_API_URL = "https://api.resend.com/emails"
+
+
+def _redact_address(email: str) -> str:
+    """Stable non-reversible short hash of a recipient address (no PII in logs)."""
+    return hashlib.sha256((email or "").encode("utf-8")).hexdigest()[:12]
 
 
 class ResendService:
@@ -102,16 +108,19 @@ class ResendService:
             except httpx.HTTPStatusError as e:
                 # P2-1: upstream response bodies stay in server logs; the raised
                 # message is sanitized because it can propagate to task logs
-                # (ASVS V7.4.1).
+                # (ASVS V7.4.1). Recipient is identified by a hash, not the
+                # raw address (no PII in logs).
                 logger.error(
                     f"Resend API {e.response.status_code} on {e.request.method} "
-                    f"{e.request.url}: {e.response.text}"
+                    f"{e.request.url} to={_redact_address(to_email)}: {e.response.text}"
                 )
                 raise RuntimeError(
                     f"Email provider rejected the request (status {e.response.status_code})."
                 )
             except Exception as e:
-                logger.error(f"Resend API Error: {str(e)}")
+                logger.error(
+                    f"Resend API Error to={_redact_address(to_email)}: {str(e)}"
+                )
                 raise RuntimeError("Email provider request failed.")
 
     async def send_draft_pdf(
@@ -131,8 +140,8 @@ class ResendService:
         """
         if not self.api_key:
             logger.info(
-                f"📧 [MOCK RESEND] Draft PDF '{filename}' ({len(pdf_bytes)} bytes) "
-                f"emailed to {to_email} | Subject: {subject}"
+                f"[MOCK RESEND] Draft PDF '{filename}' ({len(pdf_bytes)} bytes) "
+                f"emailed to {_redact_address(to_email)} | Subject: {subject}"
             )
             return {"id": f"resend_mock_{filename}", "status": "SENT", "mock": True}
 
@@ -166,14 +175,17 @@ class ResendService:
             except httpx.HTTPStatusError as e:
                 # P2-1: upstream response bodies stay in server logs; the raised
                 # message is sanitized because it propagates to the client via
-                # OfferError -> HTTPException detail (ASVS V7.4.1).
+                # OfferError -> HTTPException detail (ASVS V7.4.1). Recipient is
+                # identified by a hash, not the raw address (no PII in logs).
                 logger.error(
                     f"Resend API {e.response.status_code} on {e.request.method} "
-                    f"{e.request.url}: {e.response.text}"
+                    f"{e.request.url} to={_redact_address(to_email)}: {e.response.text}"
                 )
                 raise RuntimeError(
                     f"Email provider rejected the request (status {e.response.status_code})."
                 )
             except Exception as e:
-                logger.error(f"Resend API Error: {str(e)}")
+                logger.error(
+                    f"Resend API Error to={_redact_address(to_email)}: {str(e)}"
+                )
                 raise RuntimeError("Email provider request failed.")

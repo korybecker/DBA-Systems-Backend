@@ -7,6 +7,8 @@ Handles CRUD operations for agents with soft-delete support.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 import uuid
 from datetime import datetime, timezone
@@ -15,7 +17,9 @@ from typing import Optional
 import asyncpg
 
 from core.models import DEFAULT_ORG_ID
-from twilio_integration.service import TwilioService
+from twilio_integration.service import get_twilio_service
+
+logger = logging.getLogger(__name__)
 
 
 # Source-to-pipeline-list mapping for agent creation. An explicit
@@ -44,7 +48,8 @@ class AgentService:
     
     def __init__(self, db: asyncpg.Connection):
         self.db = db
-        self.twilio_svc = TwilioService()
+        # §4: reuse the shared TwilioService singleton (no per-request Client).
+        self.twilio_svc = get_twilio_service()
     
     async def create_agent(self, data: dict, organization_id: Optional[str] = None) -> str:
         agent_id = str(uuid.uuid4())
@@ -318,13 +323,28 @@ class AgentService:
         params.extend([per_page, offset])
         rows = await self.db.fetch(
             f"""
+            WITH call_stats AS (
+                -- Aggregate every agent's call_logs in ONE grouped scan instead
+                -- of a per-row LATERAL. idx_call_logs_lead_dir_created (PR 1)
+                -- still backs the per-agent access; MAX(FILTER) supplies the
+                -- "Last Callback" inbound timestamp the lc LATERAL used to.
+                SELECT agent_id,
+                       MAX(created_at) FILTER (WHERE direction = 'inbound') AS last_inbound_call_at,
+                       COUNT(*) FILTER (WHERE direction = 'outbound') AS call_count,
+                       COUNT(*) FILTER (
+                           WHERE direction = 'outbound' AND disposition = 'Answered'
+                       ) AS answered_count
+                FROM call_logs
+                WHERE agent_id IS NOT NULL
+                GROUP BY agent_id
+            )
             SELECT a.*,
                    l.address AS property_address,
                    l.listed_price AS property_price,
                    l.source_url AS property_source_url,
-                   lc.created_at AS last_inbound_call_at,
-                   COALESCE(cc.call_count, 0) AS call_count,
-                   COALESCE(cc.answered_count, 0) AS answered_count
+                   cs.last_inbound_call_at,
+                   COALESCE(cs.call_count, 0) AS call_count,
+                   COALESCE(cs.answered_count, 0) AS answered_count
             FROM agents a
             LEFT JOIN LATERAL (
                 SELECT address, listed_price, source_url
@@ -333,25 +353,7 @@ class AgentService:
                 ORDER BY created_at DESC
                 LIMIT 1
             ) l ON TRUE
-            LEFT JOIN LATERAL (
-                -- Latest inbound call: powers the "Last Callback" column on
-                -- the Callbacks list (missed inbound calls move agents there).
-                SELECT created_at
-                FROM call_logs
-                WHERE agent_id = a.id AND direction = 'inbound'
-                ORDER BY created_at DESC
-                LIMIT 1
-            ) lc ON TRUE
-            LEFT JOIN LATERAL (
-                -- Follow-up/touch counters for the agent dialer: total
-                -- outbound attempts and how many the agent answered.
-                SELECT COUNT(*) FILTER (WHERE direction = 'outbound') AS call_count,
-                       COUNT(*) FILTER (
-                           WHERE direction = 'outbound' AND disposition = 'Answered'
-                       ) AS answered_count
-                FROM call_logs
-                WHERE agent_id = a.id
-            ) cc ON TRUE
+            LEFT JOIN call_stats cs ON cs.agent_id = a.id
             WHERE {where_clause}
             ORDER BY {order_clause}
             LIMIT ${param_idx} OFFSET ${param_idx + 1}
@@ -486,47 +488,90 @@ class AgentService:
             return None
         return await self.get_agent_by_id(agent_id, organization_id=organization_id)
 
-    async def permanent_delete_agent(self, agent_id: str, organization_id: Optional[str] = None) -> bool:
+    async def purge_recordings(self, recording_sids: list[str]) -> None:
         """
-        Permanently deletes an agent.
-        Cascades Twilio audio purges, deletes events/logs, and nullifies lead assignments.
+        Best-effort Twilio recording purge, off the request path.
+
+        Runs the blocking Twilio delete in a worker thread so neither the
+        event loop nor the HTTP response waits on N network round-trips.
         """
-        # P1-5: verify the row belongs to the caller's org before any cascade.
-        if organization_id:
-            owner = await self.db.fetchval(
-                "SELECT 1 FROM agents WHERE id = $1 AND organization_id = $2 AND deleted_at IS NOT NULL",
-                agent_id, organization_id
-            )
-            if not owner:
-                return False
+        for sid in recording_sids:
+            try:
+                await asyncio.to_thread(self.twilio_svc.delete_recording, sid)
+            except Exception:
+                logger.exception(
+                    "recording purge failed", extra={"recording_sid": sid}
+                )
 
-        # 1. Purge Twilio recordings
-        logs = await self.db.fetch(
-            "SELECT recording_sid FROM call_logs WHERE agent_id = $1 AND recording_sid IS NOT NULL",
-            agent_id
+    async def permanent_delete_agent(
+        self,
+        agent_id: str,
+        organization_id: Optional[str] = None,
+        background_tasks=None,
+    ) -> bool:
+        """Thin wrapper over the batched cascade + off-path recording purge."""
+        count = await self.bulk_permanent_delete(
+            [agent_id], organization_id=organization_id, background_tasks=background_tasks
         )
-        for log in logs:
-            self.twilio_svc.delete_recording(log["recording_sid"])
+        return count > 0
 
-        # 2. Cascade delete events and call logs
-        await self.db.execute("DELETE FROM call_logs WHERE agent_id = $1", agent_id)
-        await self.db.execute("DELETE FROM events WHERE agent_id = $1", agent_id)
+    async def bulk_permanent_delete(
+        self,
+        agent_ids: list[str],
+        organization_id: Optional[str] = None,
+        background_tasks=None,
+    ) -> int:
+        """
+        Permanently delete a batch of soft-deleted agents in set-based SQL.
 
-        # 3. SAFETY: Nullify agent_id on any associated leads (Do NOT delete the leads)
-        await self.db.execute("UPDATE leads SET agent_id = NULL WHERE agent_id = $1", agent_id)
+        Ids resolve to the in-scope set first (soft-deleted, caller's org when
+        scoped) so children are never cascaded for an out-of-scope agent, and
+        the Twilio recording purge runs off the request path.
+        """
+        if not agent_ids:
+            return 0
 
-        # 4. Final permanent deletion
-        status = await self.db.execute(
-            "DELETE FROM agents WHERE id = $1 AND deleted_at IS NOT NULL",
-            agent_id
-        )
-        return int(status.split()[-1]) > 0
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                org_clause = " AND organization_id = $2" if organization_id else ""
+                params = [agent_ids, organization_id] if organization_id else [agent_ids]
+                allowed_rows = await conn.fetch(
+                    f"SELECT id FROM agents WHERE id = ANY($1::text[]) "
+                    f"AND deleted_at IS NOT NULL{org_clause}",
+                    *params,
+                )
+                allowed_ids = [r["id"] for r in allowed_rows]
+                if not allowed_ids:
+                    return 0
 
-    async def bulk_permanent_delete(self, agent_ids: list[str], organization_id: Optional[str] = None) -> int:
-        count = 0
-        for agent_id in agent_ids:
-            if await self.permanent_delete_agent(agent_id, organization_id=organization_id):
-                count += 1
+                sid_rows = await conn.fetch(
+                    "SELECT recording_sid FROM call_logs "
+                    "WHERE agent_id = ANY($1::text[]) AND recording_sid IS NOT NULL",
+                    allowed_ids,
+                )
+                await conn.execute(
+                    "DELETE FROM call_logs WHERE agent_id = ANY($1::text[])", allowed_ids
+                )
+                await conn.execute(
+                    "DELETE FROM events WHERE agent_id = ANY($1::text[])", allowed_ids
+                )
+                # SAFETY: nullify agent_id on associated leads (never delete them).
+                await conn.execute(
+                    "UPDATE leads SET agent_id = NULL WHERE agent_id = ANY($1::text[])",
+                    allowed_ids,
+                )
+                status = await conn.execute(
+                    "DELETE FROM agents WHERE id = ANY($1::text[]) AND deleted_at IS NOT NULL",
+                    allowed_ids,
+                )
+
+        count = int(status.split()[-1])
+        sids = [r["recording_sid"] for r in sid_rows]
+        if sids:
+            if background_tasks is not None:
+                background_tasks.add_task(self.purge_recordings, sids)
+            else:
+                await self.purge_recordings(sids)
         return count
 
     async def bulk_restore(self, agent_ids: list[str], organization_id: Optional[str] = None) -> int:
@@ -538,18 +583,19 @@ class AgentService:
         )
         return int(status.split()[-1])
 
-    async def empty_trash(self, organization_id: Optional[str] = None) -> int:
+    async def empty_trash(self, organization_id: Optional[str] = None, background_tasks=None) -> int:
         org_clause = " AND organization_id = $1" if organization_id else ""
         params = [organization_id] if organization_id else []
         rows = await self.db.fetch(
             f"SELECT id FROM agents WHERE deleted_at IS NOT NULL{org_clause}",
             *params
         )
-        count = 0
-        for row in rows:
-            if await self.permanent_delete_agent(row["id"], organization_id=organization_id):
-                count += 1
-        return count
+        agent_ids = [row["id"] for row in rows]
+        if not agent_ids:
+            return 0
+        return await self.bulk_permanent_delete(
+            agent_ids, organization_id=organization_id, background_tasks=background_tasks
+        )
 
     async def get_trashed_agents(self, page: int = 1, per_page: int = 50, organization_id: Optional[str] = None) -> tuple[list[dict], int]:
         offset = (page - 1) * per_page

@@ -148,6 +148,9 @@ class R2Storage:
                 await client.head_object(Bucket=self.bucket, Key=key)
                 return True
         except Exception:
+            # A missing object is the NORMAL negative result here (HEAD raises
+            # for 404), so this stays a quiet sentinel rather than an error.
+            logger.debug("object_exists: HEAD failed for key=%s", key)
             return False
 
     async def generate_presigned_url(self, key: str, expires_in: int = 3600) -> str:
