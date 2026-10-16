@@ -1587,3 +1587,27 @@ def test_router_list_buyers_passes_filters():
         assert result.items[0].id == "b-2"
 
     asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Migration 055 — blast_queue idempotency gate (audit PR 1)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_migration_055_adds_blast_queue_unique_index():
+    import importlib.util as _ilu
+
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "db", "migrations", "055_integrity_indexes.py",
+    )
+    spec = _ilu.spec_from_file_location("migration_055", path)
+    module = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert module.MIGRATION_VERSION == 55
+    assert module.MIGRATION_NAME == "integrity_indexes"
+    sql = " ".join(" ".join(s.split()) for s in module.get_migration_sql())
+    # Duplicates are resolved before the partial unique index builds.
+    assert "UPDATE blast_queue SET status = 'failed'" in sql
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS idx_blast_queue_active_lead" in sql
+    assert "WHERE status IN ('pending', 'in_progress') AND lead_id IS NOT NULL" in sql

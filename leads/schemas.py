@@ -30,9 +30,15 @@ from facebook_leads.ad_creatives import resolve_ad_creative
 # stage of its own. 'Draft Sent' was added in migration 054: the Marketing page
 # emails a draft contract to a listing agent and advances each covered lead here
 # so Ingested holds only fresh leads.)
+#
+# This set must mirror the DB CHECK constraint (re-created by migration 054)
+# and STAGE_ORDER in leads/service.py exactly. A value that is present here
+# but absent from the CHECK would be accepted by the PATCH validator and then
+# rejected by the database (HTTP 500); a value absent from STAGE_ORDER would
+# index to -1 and corrupt the ratchet comparisons in update_lead_stage.
 VALID_KANBAN_STAGES = frozenset([
     "Prospect", "Agent Listing", "Ingested",
-    "Draft Sent", "Offer Submitted", "Drip Follow-up",
+    "Draft Sent", "Offer Submitted",
     "Under Contract", "Sent to Buyers"
 ])
 

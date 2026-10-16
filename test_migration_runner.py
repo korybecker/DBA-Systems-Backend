@@ -92,3 +92,8 @@ def test_runner_applies_all_when_empty():
     asyncio.run(_apply_migrations(conn))
 
     assert conn.inserted == _all_versions()
+
+
+def test_migration_055_is_registered():
+    """PR 1 lands migration 055 (integrity_indexes) as the next free version."""
+    assert 55 in _all_versions()

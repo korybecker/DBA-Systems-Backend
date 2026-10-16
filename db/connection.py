@@ -127,6 +127,15 @@ async def init_database() -> None:
             )
         """)
 
+        # agents.list_id is written and filtered by agents/service.py and
+        # declared in agents/schemas.py, but the column was never created in
+        # DDL (migration 024 only mentions the FK in a comment). Add it to the
+        # baseline so a fresh DB boots with it before migrations run; the
+        # supporting index is created by migration 055.
+        await conn.execute(
+            "ALTER TABLE agents ADD COLUMN IF NOT EXISTS list_id TEXT REFERENCES campaign_lists(id);"
+        )
+
         # Create leads table
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS leads (

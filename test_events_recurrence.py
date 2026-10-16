@@ -547,5 +547,29 @@ def test_restore_to_pending_revives_canceled_series():
     asyncio.run(run())
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Migration 055 — recurrence occurrence uniqueness (audit PR 1, used by PR 2)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_migration_055_adds_events_recurrence_unique_index():
+    import importlib.util as _ilu
+
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "db", "migrations", "055_integrity_indexes.py",
+    )
+    spec = _ilu.spec_from_file_location("migration_055", path)
+    module = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert module.MIGRATION_VERSION == 55
+    sql = " ".join(" ".join(s.split()) for s in module.get_migration_sql())
+    # Dedupe runs before the partial unique index so it can build, and the
+    # index only covers true occurrences (both columns non-NULL).
+    assert "DELETE FROM events a USING events b" in sql
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS idx_events_recurrence_occurrence_unique" in sql
+    assert "WHERE recurrence_id IS NOT NULL AND recurrence_occurrence_date IS NOT NULL" in sql
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

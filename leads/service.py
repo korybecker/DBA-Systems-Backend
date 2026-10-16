@@ -76,7 +76,13 @@ NO_ANSWER_ROTATION_LIST_IDS = frozenset({
 
 
 def _get_stage_index(stage: str) -> int:
-    """Get the numeric index of a kanban stage for comparison."""
+    """
+    Get the numeric index of a kanban stage for comparison.
+
+    Returns -1 for a stage absent from STAGE_ORDER. Callers must never let a
+    -1 index reach a ratchet comparison (it makes an unknown stage look like it
+    precedes everything); update_lead_stage rejects such a stage up front.
+    """
     try:
         return STAGE_ORDER.index(stage)
     except ValueError:
@@ -353,6 +359,14 @@ class LeadService:
         carries the buyer-blast task registered when a lead transitions INTO
         'Under Contract'; None for direct calls (tests) skips registration.
         """
+        # Defensive guard: the router validates against VALID_KANBAN_STAGES
+        # first, but the service must not trust its caller. A stage absent from
+        # STAGE_ORDER indexes to -1 and would slip past every ratchet
+        # comparison below (then violate the DB CHECK -> 500), so reject it
+        # before any read or write.
+        if kanban_stage not in STAGE_ORDER:
+            raise ValueError(f"Unsupported kanban stage: {kanban_stage}")
+
         now = datetime.now(timezone.utc).isoformat()
         current_lead = await self.get_lead_by_id(lead_id, organization_id=organization_id)
 

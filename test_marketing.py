@@ -1375,3 +1375,24 @@ def test_contract_street_addresses_from_current_docs():
     assert _run(svc._contract_street_addresses(
         {"id": "e9", "title": "500 Oak Ave, Austin, TX"}
     )) == ["500 Oak Ave"]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Migration 055 — marketing_sends.claimed_at (audit PR 1, used by PR 2)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_migration_055_adds_marketing_sends_claimed_at():
+    import importlib.util as _ilu
+
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "db", "migrations", "055_integrity_indexes.py",
+    )
+    spec = _ilu.spec_from_file_location("migration_055", path)
+    module = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert module.MIGRATION_VERSION == 55
+    sql = " ".join(" ".join(s.split()) for s in module.get_migration_sql())
+    # A claim column, not a new status value (the status CHECK is untouched).
+    assert "ALTER TABLE marketing_sends ADD COLUMN IF NOT EXISTS claimed_at TEXT" in sql
