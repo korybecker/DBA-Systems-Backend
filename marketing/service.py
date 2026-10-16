@@ -1362,6 +1362,14 @@ class MarketingService:
         # Subject/body streets (agent offers list every covered property).
         streets = await self._contract_street_addresses(entry)
 
+        # Agent offers: the email carried a draft contract per covered listing,
+        # so those leads advance to 'Draft Sent' once the send is confirmed.
+        # Empty for buyer broadcasts and for manual (unlinked) items.
+        draft_lead_ids = (
+            await self._current_document_lead_ids(entry["id"])
+            if entry.get("kind") == "agent_offer" else []
+        )
+
         resend = ResendService()
         sent = 0
         failed = 0
@@ -1394,6 +1402,9 @@ class MarketingService:
                     send["id"], _now(), hint,
                 )
                 sent += 1
+                # A dispatched agent draft is pipeline progress for its listings.
+                if audience == "agent" and draft_lead_ids:
+                    await self._mark_leads_draft_sent(entry, draft_lead_ids)
             except Exception as exc:
                 failed += 1
                 await self.db.execute(
@@ -1404,6 +1415,50 @@ class MarketingService:
             await asyncio.sleep(0.2)
 
         return {"sent": sent, "failed": failed}
+
+    async def _current_document_lead_ids(self, entry_id: str) -> list[str]:
+        """
+        Distinct listing (lead) ids covered by the entry's current contract
+        versions, in creation order. Manual-entry items (no lead_id) are skipped.
+        """
+        rows = await self.db.fetch(
+            """
+            SELECT id, lead_id FROM marketing_entry_documents
+            WHERE entry_id = $1 AND is_current = 1 AND deleted_at IS NULL
+            ORDER BY created_at ASC
+            """,
+            entry_id,
+        )
+        lead_ids: list[str] = []
+        for row in rows:
+            lead_id = row.get("lead_id")
+            if lead_id and lead_id not in lead_ids:
+                lead_ids.append(lead_id)
+        return lead_ids
+
+    async def _mark_leads_draft_sent(self, entry: dict, lead_ids: list[str]) -> None:
+        """
+        Advance each covered listing to 'Draft Sent' after an agent send.
+
+        Cross-domain work goes through LeadService (this module never issues
+        leads SQL directly). Best-effort: the send row has already dispatched, so
+        a failure here is logged for operators rather than failing the send.
+        """
+        from leads.service import LeadService
+
+        svc = LeadService(self.db)
+        for lead_id in lead_ids:
+            try:
+                await svc.mark_draft_sent(
+                    lead_id,
+                    operator_id=entry.get("created_by"),
+                    organization_id=entry.get("organization_id"),
+                )
+            except Exception:
+                logger.exception(
+                    "Marketing entry %s: failed to mark lead %s draft-sent",
+                    entry.get("id"), lead_id,
+                )
 
     async def _contract_street_addresses(self, entry: dict) -> list[str]:
         """

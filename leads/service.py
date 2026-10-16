@@ -42,17 +42,26 @@ logger = logging.getLogger(__name__)
 # replaces it; see migration 018. 'Sent to Buyers' was added — the buyer-
 # blaster automation advances a lead here after its Under Contract deal is
 # emailed to the buyers in the lead's market; see migration 019.
-# 'Verbal Offer Submitted' was added — recording a verbal offer advances an
-# 'Ingested' lead here, keeping Ingested for fresh leads only; see migration 044.)
+# 'Draft Sent' was added and 'Verbal Offer Submitted' retired in migration 054:
+# a draft emailed to a listing agent advances its covered leads here (they may
+# skip 'Ingested' from 'Agent Listing'), while a verbal offer is now only a
+# timestamp/badge and never moves the stage.)
 STAGE_ORDER = [
     "Prospect",
     "Agent Listing",
     "Ingested",
-    "Verbal Offer Submitted",
+    "Draft Sent",
     "Offer Submitted",
     "Under Contract",
     "Sent to Buyers",
 ]
+
+# A draft email is sent to the listing agent for one or more of its properties.
+# Only leads still at (or before) the acquisition threshold advance to
+# 'Draft Sent'; a lead already past it keeps its stage (forward-only, no
+# regression from a re-send). 'Prospect' is intentionally excluded — a prospect
+# is pre-pipeline sourcing and is never pulled onto the board by a draft.
+DRAFT_SENT_ADVANCEABLE_STAGES = ("Ingested", "Agent Listing")
 
 # Prospect No-Answer lists are rotation queues, not recency feeds. Marking a
 # lead No Answer reassigns it onto one of these lists (bumping `updated_at`),
@@ -308,18 +317,22 @@ class LeadService:
         and the stage scope is applied in SQL (Prospect/Agent Listing never
         leave the database). Ordered newest-first within each stage.
         """
-        org_clause = " AND organization_id = $2" if organization_id else ""
+        org_clause = " AND leads.organization_id = $2" if organization_id else ""
         params: list = [list(BOARD_KANBAN_STAGES)]
         if organization_id:
             params.append(organization_id)
         rows = await self.db.fetch(
             f"""
-            SELECT id, address, owner_name, listed_price, lead_source,
-                   kanban_stage, created_at
+            SELECT leads.id, leads.address, leads.owner_name, leads.listed_price,
+                   leads.lead_source, leads.kanban_stage, leads.created_at,
+                   leads.agent_id, a.full_name AS agent_name,
+                   leads.verbal_offer_given_at
             FROM leads
-            WHERE deleted_at IS NULL
-              AND kanban_stage = ANY($1){org_clause}
-            ORDER BY created_at DESC
+            LEFT JOIN agents a
+              ON a.id = leads.agent_id AND a.deleted_at IS NULL
+            WHERE leads.deleted_at IS NULL
+              AND leads.kanban_stage = ANY($1){org_clause}
+            ORDER BY leads.created_at DESC
             """,
             *params,
         )
@@ -1238,6 +1251,87 @@ class LeadService:
         return filename, output.getvalue()
 
     # ==========================================================================
+    # Draft sends (agent offer drafts emailed from the Marketing page)
+    # ==========================================================================
+
+    async def mark_draft_sent(
+        self,
+        lead_id: str,
+        operator_id: Optional[str] = None,
+        organization_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """
+        Record that a draft contract was emailed to the listing agent for this
+        lead's property, and advance the lead to 'Draft Sent'.
+
+        Called by the Marketing send path (MarketingService.process_entry_sends)
+        once per covered lead after the agent email is dispatched. Stamps
+        draft_sent_at (the 'Drafts Sent' KPI source) on every send, and moves a
+        lead to 'Draft Sent' only from 'Ingested'/'Agent Listing' — an agent's
+        listings may skip 'Ingested' and land here directly (migration 054). A
+        lead already past that threshold keeps its stage (forward-only; a
+        re-send never regresses a deal) but still refreshes draft_sent_at.
+
+        The transition writes a funnel-audit row (from_stage -> 'Draft Sent').
+        Returns {id, kanban_stage, draft_sent_at}, or None when the lead does
+        not exist / is out of scope.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+
+        # Read the current stage first: the audit row needs the from_stage, and
+        # a missing / out-of-scope lead returns None so the caller can skip it.
+        org_clause = " AND organization_id = $2" if organization_id else ""
+        select_params = [lead_id, organization_id] if organization_id else [lead_id]
+        row = await self.db.fetchrow(
+            f"SELECT kanban_stage FROM leads WHERE id = $1 AND deleted_at IS NULL{org_clause}",
+            *select_params,
+        )
+        if row is None:
+            return None
+
+        current_stage = row["kanban_stage"]
+        advances = current_stage in DRAFT_SENT_ADVANCEABLE_STAGES
+
+        update_org = " AND organization_id = $3" if organization_id else ""
+        params = [now, lead_id, organization_id] if organization_id else [now, lead_id]
+        if advances:
+            await self.db.execute(
+                f"""
+                UPDATE leads
+                SET kanban_stage = 'Draft Sent',
+                    draft_sent_at = $1,
+                    updated_at = $1
+                WHERE id = $2 AND deleted_at IS NULL{update_org}
+                """,
+                *params,
+            )
+            # Funnel audit trail — the stage actually changed.
+            await self.db.execute(
+                """
+                INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                VALUES ($1, $2, $3, 'Draft Sent', $4, $5)
+                """,
+                str(uuid.uuid4()), lead_id, current_stage, operator_id, now,
+            )
+        else:
+            # Already at Draft Sent or further: refresh the marker only, so the
+            # KPI counts the re-send without regressing the pipeline.
+            await self.db.execute(
+                f"""
+                UPDATE leads
+                SET draft_sent_at = $1, updated_at = $1
+                WHERE id = $2 AND deleted_at IS NULL{update_org}
+                """,
+                *params,
+            )
+
+        return {
+            "id": lead_id,
+            "kanban_stage": "Draft Sent" if advances else current_stage,
+            "draft_sent_at": now,
+        }
+
+    # ==========================================================================
     # Offer submission
     # ==========================================================================
 
@@ -1291,11 +1385,11 @@ class LeadService:
         """
         Record the first verbal offer for a lead, returning the updated lead.
 
-        A verbal offer captures seller intent during a call. An 'Ingested' lead
-        graduates to 'Verbal Offer Submitted' (migration 044) so the Ingested
-        column holds only fresh, unworked leads; a lead already further along
-        the pipeline keeps its stage (forward-only — recording a verbal offer
-        never regresses a lead). No buyer blast is triggered.
+        A verbal offer captures seller intent during a call. It is a *marker*,
+        not pipeline progress: it stamps verbal_offer_given_at/verbal_offer_given_by
+        and never moves the lead's kanban stage (migration 054 retired the
+        'Verbal Offer Submitted' stage; the marker now renders as a card badge).
+        No buyer blast is triggered.
 
         Idempotent by construction: the conditional UPDATE only fires while
         verbal_offer_given_at is still NULL, so concurrent presses (lead
@@ -1305,35 +1399,22 @@ class LeadService:
         """
         now = datetime.now(timezone.utc).isoformat()
 
-        # Read the prior stage before the write: only an 'Ingested' lead
-        # graduates, and the funnel-audit row below needs the from_stage. A
-        # missing or out-of-scope lead returns None -> the router raises 404.
+        # Confirm the lead exists and is in scope first — a missing or
+        # out-of-scope lead returns None so the router raises 404.
         current = await self.get_lead_by_id(lead_id, organization_id=organization_id)
         if current is None:
             return None
 
-        org_clause = " AND organization_id = $5" if organization_id else ""
-        params = [now, operator_id, now, lead_id, organization_id] if organization_id else [now, operator_id, now, lead_id]
-        status = await self.db.execute(f"""
+        org_clause = " AND organization_id = $4" if organization_id else ""
+        params = [now, operator_id, lead_id, organization_id] if organization_id else [now, operator_id, lead_id]
+        await self.db.execute(f"""
             UPDATE leads
             SET verbal_offer_given_at = $1,
                 verbal_offer_given_by = $2,
-                kanban_stage = CASE
-                    WHEN kanban_stage = 'Ingested' THEN 'Verbal Offer Submitted'
-                    ELSE kanban_stage
-                END,
-                updated_at = $3
-            WHERE id = $4 AND deleted_at IS NULL
+                updated_at = $1
+            WHERE id = $3 AND deleted_at IS NULL
               AND verbal_offer_given_at IS NULL{org_clause}
         """, *params)
-
-        # Only the winning first press records the transition, and only when
-        # the lead was actually in 'Ingested' (the CASE is a no-op otherwise).
-        if int(status.split()[-1]) > 0 and current["kanban_stage"] == "Ingested":
-            await self.db.execute("""
-                INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
-                VALUES ($1, $2, $3, $4, $5, $6)
-            """, str(uuid.uuid4()), lead_id, "Ingested", "Verbal Offer Submitted", operator_id, now)
 
         # 0 rows updated means the offer was already recorded (idempotent
         # success — return the current lead).

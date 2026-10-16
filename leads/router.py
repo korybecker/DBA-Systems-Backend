@@ -898,10 +898,10 @@ async def submit_lead(
     description=(
         "Idempotent: each lead can receive at most one verbal offer — a "
         "second call returns the lead with the original timestamp instead of "
-        "creating another record. Recording the offer advances an 'Ingested' "
-        "lead to 'Verbal Offer Submitted' (migration 044) so the Ingested "
-        "column holds only fresh leads; a lead already further along the "
-        "pipeline keeps its stage."
+        "creating another record. A verbal offer is a marker, not pipeline "
+        "progress: it is recorded as a timestamp (rendered as a card badge) and "
+        "never moves the lead's kanban stage (migration 054 retired the "
+        "'Verbal Offer Submitted' stage)."
     ),
 )
 async def record_verbal_offer(
@@ -915,9 +915,9 @@ async def record_verbal_offer(
     Protected endpoint requiring JWT authentication.
 
     Per SYSTEM_DESIGN.md offer lifecycle: records that a verbal offer was
-    made to the seller during a call. An 'Ingested' lead graduates to
-    'Verbal Offer Submitted' (forward-only) with a funnel audit entry; no
-    buyer-blast trigger. Leads already past 'Ingested' keep their stage.
+    made to the seller during a call. The lead's stage is never changed — the
+    marker lives in verbal_offer_given_at and renders as a badge (migration
+    054). No buyer-blast trigger.
     - Response 200 OK with the updated lead (offers the existing record on
       repeat calls — idempotent)
     - Response 404 Not Found if the lead doesn't exist
