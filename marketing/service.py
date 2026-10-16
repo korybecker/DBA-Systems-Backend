@@ -27,13 +27,14 @@ import os
 import re
 import uuid
 from base64 import urlsafe_b64encode
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 import asyncpg
 from fastapi import BackgroundTasks
 
 from auth.service import SECRET_KEY
+from core.db import transaction
 from marketing.tasks import process_marketing_sends
 
 logger = logging.getLogger(__name__)
@@ -1234,22 +1235,26 @@ class MarketingService:
         if not normalized:
             return False
         now = _now()
-        await self.db.execute(
-            """
-            INSERT INTO email_unsubscribes (id, email, reason, created_at)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (email) DO NOTHING
-            """,
-            str(uuid.uuid4()), normalized, reason, now,
-        )
-        await self.db.execute(
-            """
-            UPDATE buyers
-            SET email_subscribed = 0, email_status_changed_at = $1, updated_at = $1
-            WHERE LOWER(email) = LOWER($2)
-            """,
-            now, normalized,
-        )
+        # Compliance unit of work: the suppression row and the buyer's
+        # email_subscribed flip must land together (a crash between them would
+        # leave a buyer marked subscribed while suppressed from every send).
+        async with transaction(self.db) as conn:
+            await conn.execute(
+                """
+                INSERT INTO email_unsubscribes (id, email, reason, created_at)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (email) DO NOTHING
+                """,
+                str(uuid.uuid4()), normalized, reason, now,
+            )
+            await conn.execute(
+                """
+                UPDATE buyers
+                SET email_subscribed = 0, email_status_changed_at = $1, updated_at = $1
+                WHERE LOWER(email) = LOWER($2)
+                """,
+                now, normalized,
+            )
         return True
 
     async def record_resubscribe(self, email: str) -> bool:
@@ -1373,7 +1378,30 @@ class MarketingService:
         resend = ResendService()
         sent = 0
         failed = 0
-        for send in sends:
+        now = _now()
+        # A claim older than this window is presumed crashed and reclaimable,
+        # so a worker that dies mid-dispatch does not strand the row forever.
+        stale_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+        for candidate in sends:
+            # Atomic claim BEFORE dispatch: the UPDATE is the single point that
+            # grants ownership, so two concurrent dispatchers (or a retry after
+            # a crash between send and write) can never double-email a row.
+            # A status/claim mismatch returns no row -> another worker owns it.
+            claimed_row = await self.db.fetchrow(
+                """
+                UPDATE marketing_sends
+                   SET claimed_at = $2
+                 WHERE id = $1
+                   AND status = 'queued'
+                   AND (claimed_at IS NULL OR claimed_at < $3)
+                RETURNING id, audience, recipient_email, recipient_name, unsubscribe_token
+                """,
+                candidate["id"], now, stale_cutoff,
+            )
+            if claimed_row is None:
+                # Lost the race, or the row already sent/failed.
+                continue
+            send = dict(claimed_row)
             email = send["recipient_email"]
             audience = send["audience"]
             subject, html_body = self._build_email(entry, audience, send, email, streets)

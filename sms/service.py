@@ -38,6 +38,7 @@ from fastapi import BackgroundTasks
 
 from agents.service import AgentService
 from buyers.service import BuyerService
+from core.db import transaction
 from core.deps import ROLE_ADMIN
 from core.images import extension_for, process_image
 from core.models import DEFAULT_ORG_ID
@@ -1533,14 +1534,47 @@ class SmsService:
             message_sid=message_sid,
             num_media=len(media_items),
         )
-        if message_id is None:
-            # Replay: the MessageSid already exists (idx_sms_messages_sid
-            # guard). Still re-ACK — Twilio retries must be idempotent — and
-            # never enqueue a second media download.
+        # Consent keywords are idempotent and MUST run even on a replay: if the
+        # first delivery stored the message and then crashed before the opt-out,
+        # Twilio's retry (which hits the replay guard) must repair it. The
+        # auto-reply and the sms.received emit run only on the first delivery
+        # (message_id is not None) so a retry never double-sends or re-emits.
+        if keyword in OPT_OUT_KEYWORDS:
+            await self._apply_opt_out(entity_kind, entity_id, conversation["id"], now)
+            if message_id is not None:
+                await self._best_effort_reply(from_number, OPT_OUT_CONFIRMATION)
+                await self._emit(
+                    event_type="sms.opt_out",
+                    organization_id=org_id,
+                    title="Contact opted out",
+                    body=(
+                        f"{KIND_LABELS.get(entity_kind, 'A contact')} replied STOP — "
+                        "texting and calling are blocked until they reply START."
+                    ),
+                    entity_type="sms",
+                    entity_id=message_sid or str(uuid.uuid4()),
+                    link="/messages",
+                )
             return
 
-        # Ingest attachments out-of-band; the default-branch notification is
-        # emitted from that task so the preview reflects stored media.
+        if keyword in OPT_IN_KEYWORDS:
+            await self._apply_opt_in(entity_kind, entity_id, conversation["id"], now)
+            if message_id is not None:
+                await self._best_effort_reply(from_number, OPT_IN_CONFIRMATION)
+            return
+
+        if keyword in HELP_KEYWORDS:
+            if message_id is not None:
+                await self._best_effort_reply(from_number, HELP_AUTO_REPLY)
+            return
+
+        if message_id is None:
+            # Plain replay of a non-keyword message: never re-enqueue media or
+            # re-emit.
+            return
+
+        # Ingest attachments out-of-band; the notification is emitted from that
+        # task so the preview reflects stored media.
         if media_items:
             ingest_kwargs = dict(
                 conversation_id=conversation["id"],
@@ -1558,35 +1592,7 @@ class SmsService:
                 background_tasks.add_task(self.ingest_inbound_media, **ingest_kwargs)
             else:
                 await self.ingest_inbound_media(**ingest_kwargs)
-
-        if keyword in OPT_OUT_KEYWORDS:
-            await self._apply_opt_out(entity_kind, entity_id, conversation["id"], now)
-            await self._best_effort_reply(from_number, OPT_OUT_CONFIRMATION)
-            await self._emit(
-                event_type="sms.opt_out",
-                organization_id=org_id,
-                title="Contact opted out",
-                body=(
-                    f"{KIND_LABELS.get(entity_kind, 'A contact')} replied STOP — "
-                    "texting and calling are blocked until they reply START."
-                ),
-                entity_type="sms",
-                entity_id=message_sid or str(uuid.uuid4()),
-                link="/messages",
-            )
-            return
-
-        if keyword in OPT_IN_KEYWORDS:
-            await self._apply_opt_in(entity_kind, entity_id, conversation["id"], now)
-            await self._best_effort_reply(from_number, OPT_IN_CONFIRMATION)
-            return
-
-        if keyword in HELP_KEYWORDS:
-            await self._best_effort_reply(from_number, HELP_AUTO_REPLY)
-            return
-
-        if media_items:
-            # The ingest task already owns the sms.received emit for media.
+            # The ingest task owns the sms.received emit for media.
             return
 
         await self._emit(
@@ -1695,55 +1701,64 @@ class SmsService:
         MessageSid replay (the caller re-ACKs but enqueues no further work)."""
         now = _now()
         message_id = str(uuid.uuid4())
-        result = await self.db.execute(
-            """
-            INSERT INTO sms_messages (
-                id, conversation_id, direction, body, status,
-                message_sid, operator_id, created_at, num_media
-            ) VALUES ($1, $2, 'inbound', $3, 'sent', $4, NULL, $5, $6)
-            ON CONFLICT (message_sid) WHERE message_sid IS NOT NULL DO NOTHING
-            """,
-            message_id, conversation_id, body, message_sid, now, num_media,
-        )
-        if int(str(result).split()[-1]) == 0:
-            return None
-        await self.db.execute(
-            "UPDATE sms_conversations SET last_message_at = $1 WHERE id = $2",
-            now, conversation_id,
-        )
+        # The message write and the conversation's last_message_at bump are one
+        # unit of work so a crash never leaves a message with a stale thread
+        # timestamp (the Messages rail orders by it).
+        async with transaction(self.db) as conn:
+            result = await conn.execute(
+                """
+                INSERT INTO sms_messages (
+                    id, conversation_id, direction, body, status,
+                    message_sid, operator_id, created_at, num_media
+                ) VALUES ($1, $2, 'inbound', $3, 'sent', $4, NULL, $5, $6)
+                ON CONFLICT (message_sid) WHERE message_sid IS NOT NULL DO NOTHING
+                """,
+                message_id, conversation_id, body, message_sid, now, num_media,
+            )
+            if int(str(result).split()[-1]) == 0:
+                return None
+            await conn.execute(
+                "UPDATE sms_conversations SET last_message_at = $1 WHERE id = $2",
+                now, conversation_id,
+            )
         return message_id
 
     async def _apply_opt_out(self, entity_kind: str, entity_id: Optional[str], conversation_id: str, now: str) -> None:
-        if entity_id and entity_kind in VALID_ENTITY_KINDS:
-            table = {
-                "agent": "agents",
-                "prospect": "leads",
-                "buyer": "buyers",
-            }[entity_kind]
-            await self.db.execute(
-                f"UPDATE {table} SET do_not_contact = 1, updated_at = $1 WHERE id = $2",
-                now, entity_id,
+        # The entity do_not_contact flag and the conversation close are one
+        # compliance unit: never close a thread while the entity is still
+        # textable (or vice versa).
+        async with transaction(self.db) as conn:
+            if entity_id and entity_kind in VALID_ENTITY_KINDS:
+                table = {
+                    "agent": "agents",
+                    "prospect": "leads",
+                    "buyer": "buyers",
+                }[entity_kind]
+                await conn.execute(
+                    f"UPDATE {table} SET do_not_contact = 1, updated_at = $1 WHERE id = $2",
+                    now, entity_id,
+                )
+            await conn.execute(
+                "UPDATE sms_conversations SET status = 'closed', opted_out_at = $1, last_message_at = $1 WHERE id = $2",
+                now, conversation_id,
             )
-        await self.db.execute(
-            "UPDATE sms_conversations SET status = 'closed', opted_out_at = $1, last_message_at = $1 WHERE id = $2",
-            now, conversation_id,
-        )
 
     async def _apply_opt_in(self, entity_kind: str, entity_id: Optional[str], conversation_id: str, now: str) -> None:
-        if entity_id and entity_kind in VALID_ENTITY_KINDS:
-            table = {
-                "agent": "agents",
-                "prospect": "leads",
-                "buyer": "buyers",
-            }[entity_kind]
-            await self.db.execute(
-                f"UPDATE {table} SET do_not_contact = 0, updated_at = $1 WHERE id = $2",
-                now, entity_id,
+        async with transaction(self.db) as conn:
+            if entity_id and entity_kind in VALID_ENTITY_KINDS:
+                table = {
+                    "agent": "agents",
+                    "prospect": "leads",
+                    "buyer": "buyers",
+                }[entity_kind]
+                await conn.execute(
+                    f"UPDATE {table} SET do_not_contact = 0, updated_at = $1 WHERE id = $2",
+                    now, entity_id,
+                )
+            await conn.execute(
+                "UPDATE sms_conversations SET status = 'open', opted_in_at = $1, last_message_at = $1 WHERE id = $2",
+                now, conversation_id,
             )
-        await self.db.execute(
-            "UPDATE sms_conversations SET status = 'open', opted_in_at = $1, last_message_at = $1 WHERE id = $2",
-            now, conversation_id,
-        )
 
     async def _best_effort_reply(self, to_number: str, body: str) -> None:
         """Async auto-reply — never blocks the webhook ACK (best-effort)."""

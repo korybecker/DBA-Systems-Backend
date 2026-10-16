@@ -192,6 +192,29 @@ class MockDB:
             row["claimed_by_name"] = full or None
             row["claimed_by_username"] = owner.get("username")
             return row
+        # lists.service.claim_list atomic claim (folded cap, RETURNING id)
+        if "UPDATE campaign_lists SET claimed_by_user_id = $1, claimed_at = $2" in q:
+            operator_id = params[0]
+            list_id = params[2]
+            lst = self.lists.get(list_id)
+            if not lst:
+                return None
+            owner = lst.get("claimed_by_user_id")
+            if owner not in (None, operator_id):
+                return None
+            if owner == operator_id:
+                return {"id": list_id}
+            if "SELECT COUNT(*)" in q:
+                active = sum(
+                    1 for l in self.lists.values()
+                    if l.get("claimed_by_user_id") == operator_id
+                    and l.get("deleted_at") is None
+                )
+                if active >= params[3]:
+                    return None
+            lst["claimed_by_user_id"] = operator_id
+            lst["claimed_at"] = params[1]
+            return {"id": list_id}
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetchval(self, query, *params):

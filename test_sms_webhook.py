@@ -304,6 +304,34 @@ def test_duplicate_message_sid_replay_is_idempotent(client, db):
     assert len(emits) == 1
 
 
+def test_replayed_stop_after_crash_still_applies_opt_out(client, db):
+    """
+    Compliance regression (R-1): if the first STOP delivery stored the message
+    and then crashed before _apply_opt_out, Twilio's retry hits the replay guard
+    (message_id is None) — the consent must still be applied by the replay, with
+    no duplicate auto-reply and no duplicate opt-out notification.
+    """
+    # First delivery stored the inbound message but never applied consent.
+    db.add_conversation("conv-replay", "org-1", "prospect", "lead-1",
+                        "+13145550111", name="John Smith", status="open")
+    db.add_message("conv-replay", "inbound", "STOP", status="sent",
+                   message_sid="SM-replay-stop")
+    assert db.leads["lead-1"]["do_not_contact"] == 0
+
+    resp = _post_sms(client, "+13145550111", "STOP", sid="SM-replay-stop")
+    assert resp.status_code == 200
+
+    # Consent is repaired by the replay...
+    assert db.leads["lead-1"]["do_not_contact"] == 1
+    assert db.conversations["conv-replay"]["status"] == "closed"
+    assert db.conversations["conv-replay"]["opted_out_at"] is not None
+    # ...without a second message row, auto-reply, or notification.
+    assert len(db._messages_for("conv-replay")) == 1
+    assert client._sent_sms == []
+    emits = [e for e in FakeNotificationService.emits if e["event_type"] == "sms.opt_out"]
+    assert emits == []
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # 8. Status callback
 # ═════════════════════════════════════════════════════════════════════════════

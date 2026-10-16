@@ -66,6 +66,21 @@ class MockDB:
         }
 
     async def fetchrow(self, query, *params):
+        if "INSERT INTO leads" in query and "ingest_key" in query:
+            # create_lead ingest path: organization_id = $20, ingest_key = $21
+            ingest_key = params[20]
+            for row in self.leads.values():
+                if row.get("ingest_key") == ingest_key:
+                    return None
+            self.leads[params[0]] = {
+                "id": params[0], "organization_id": params[19], "ingest_key": ingest_key,
+            }
+            return {"id": params[0]}
+        if "SELECT id FROM leads WHERE ingest_key" in query:
+            for row in self.leads.values():
+                if row.get("ingest_key") == params[0]:
+                    return {"id": row["id"]}
+            return None
         if "FROM operator_api_keys k" in query:
             key_hash = params[0]
             for key in self.api_keys.values():

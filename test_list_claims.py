@@ -51,8 +51,9 @@ class MockConnection:
         return MockTransaction()
 
     async def fetchrow(self, query, *params):
+        q = " ".join(query.split())
         # ListClaimService._get_list()
-        if "FROM campaign_lists cl" in query:
+        if "FROM campaign_lists cl" in q:
             lst = self.db.lists.get(params[0])
             if not lst:
                 return None
@@ -61,7 +62,34 @@ class MockConnection:
             row["claimed_by_name"] = f"{owner.get('first_name', '')} {owner.get('last_name', '')}".strip() or None
             row["claimed_by_username"] = owner.get("username")
             return row
-        raise AssertionError(f"Unexpected fetchrow: {query}")
+        # Atomic claim with RETURNING (folded max-claims cap for non-admins).
+        if "UPDATE campaign_lists" in q and "SET claimed_by_user_id = $1, claimed_at = $2" in q:
+            operator_id = params[0]
+            list_id = params[2]
+            lst = self.db.lists.get(list_id)
+            if not lst or lst.get("deleted_at") is not None:
+                return None
+            owner = lst.get("claimed_by_user_id")
+            # First disjunct: unclaimed or already owned by this caller.
+            if owner not in (None, operator_id):
+                return None
+            if owner == operator_id:
+                return {"id": list_id}
+            # Unclaimed: the cap subquery (present only on the non-admin path)
+            # blocks the claim when this caller is already at the limit.
+            if "SELECT COUNT(*)" in q:
+                max_claims = params[3]
+                active = sum(
+                    1 for l in self.db.lists.values()
+                    if l.get("claimed_by_user_id") == operator_id
+                    and l.get("deleted_at") is None
+                )
+                if active >= max_claims:
+                    return None
+            lst["claimed_by_user_id"] = operator_id
+            lst["claimed_at"] = params[1]
+            return {"id": list_id}
+        raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetchval(self, query, *params):
         # Active-claim count for the max-2 gate
@@ -269,6 +297,29 @@ async def _release_all_for_operator():
     assert db.lists["list-c"]["claimed_by_user_id"] == "caller-2"
 
 
+async def _concurrent_claims_cannot_exceed_cap():
+    # Caller already holds one list; two near-simultaneous claims for free
+    # lists must not both succeed (the cap is folded into the atomic UPDATE).
+    db = MockDB()
+    db.add_list("owned", claimed_by="caller-1")
+    db.add_list("free-a")
+    db.add_list("free-b")
+    service = ListClaimService(db)
+
+    results = await asyncio.gather(
+        service.claim_list("free-a", caller("caller-1")),
+        service.claim_list("free-b", caller("caller-1")),
+        return_exceptions=True,
+    )
+
+    successes = [r for r in results if not isinstance(r, Exception)]
+    limits = [r for r in results if isinstance(r, ClaimLimitReachedError)]
+    assert len(successes) == 1
+    assert len(limits) == 1
+    held = [l for l in db.lists.values() if l.get("claimed_by_user_id") == "caller-1"]
+    assert len(held) == MAX_ACTIVE_CLAIMS
+
+
 # Sync wrappers so the tests run under plain pytest (no pytest-asyncio dependency)
 def test_caller_claims_unclaimed_list():
     asyncio.run(_caller_claims_unclaimed_list())
@@ -312,6 +363,10 @@ def test_claim_missing_list_raises_not_found():
 
 def test_release_all_for_operator():
     asyncio.run(_release_all_for_operator())
+
+
+def test_concurrent_claims_cannot_exceed_cap():
+    asyncio.run(_concurrent_claims_cannot_exceed_cap())
 
 
 if __name__ == "__main__":

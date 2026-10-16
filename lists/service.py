@@ -143,33 +143,56 @@ class ListClaimService:
                     if list_type != "AGENT" and not user.get("prospect_dialer_access", True):
                         raise ScopeForbiddenError("prospect")
 
-                    # Max-2 active claims gate. Soft-deleted lists no longer
-                    # consume a claim slot.
-                    active_claims = await conn.fetchval(
-                        "SELECT COUNT(*) FROM campaign_lists WHERE claimed_by_user_id = $1 AND deleted_at IS NULL",
-                        user["operator_id"],
+                    # Max-N active-claims cap folded INTO the atomic claim: the
+                    # count is evaluated by the same statement that grants the
+                    # claim, so two concurrent claims can never together exceed
+                    # the cap (the old read-then-claim COUNT was a TOCTOU).
+                    # Soft-deleted lists no longer consume a claim slot. The
+                    # first disjunct still allows an idempotent re-claim of a
+                    # list you already own even when at the cap.
+                    claimed_row = await conn.fetchrow(
+                        """
+                        UPDATE campaign_lists
+                        SET claimed_by_user_id = $1, claimed_at = $2
+                        WHERE id = $3 AND deleted_at IS NULL
+                          AND (claimed_by_user_id IS NULL OR claimed_by_user_id = $1)
+                          AND (claimed_by_user_id = $1
+                               OR (SELECT COUNT(*) FROM campaign_lists
+                                     WHERE claimed_by_user_id = $1 AND deleted_at IS NULL) < $4)
+                        RETURNING id
+                        """,
+                        user["operator_id"], now, list_id, MAX_ACTIVE_CLAIMS,
                     )
-                    if (active_claims or 0) >= MAX_ACTIVE_CLAIMS and lst["claimed_by_user_id"] != user["operator_id"]:
+                    if claimed_row is None:
+                        # The row is either owned by someone else or the cap
+                        # blocked a free list — discriminate for the caller.
+                        current = await self._get_list(conn, list_id)
+                        owner = (current or {}).get("claimed_by_user_id")
+                        if owner not in (None, user["operator_id"]):
+                            raise AlreadyClaimedError(
+                                (current or {}).get("claimed_by_name")
+                                or (current or {}).get("claimed_by_username")
+                            )
                         raise ClaimLimitReachedError()
-
-                # Atomic claim: only succeeds while the list is unclaimed or
-                # already owned by this same caller (idempotent re-claim).
-                result = await conn.execute(
-                    """
-                    UPDATE campaign_lists
-                    SET claimed_by_user_id = $1, claimed_at = $2
-                    WHERE id = $3
-                      AND (claimed_by_user_id IS NULL OR claimed_by_user_id = $1)
-                    """,
-                    user["operator_id"], now, list_id,
-                )
-
-                if result.endswith(" 0"):
-                    current = await self._get_list(conn, list_id)
-                    raise AlreadyClaimedError(
-                        (current or {}).get("claimed_by_name")
-                        or (current or {}).get("claimed_by_username")
+                else:
+                    # Admins bypass the cap: plain atomic claim (still cannot
+                    # steal a list another operator holds).
+                    claimed_row = await conn.fetchrow(
+                        """
+                        UPDATE campaign_lists
+                        SET claimed_by_user_id = $1, claimed_at = $2
+                        WHERE id = $3 AND deleted_at IS NULL
+                          AND (claimed_by_user_id IS NULL OR claimed_by_user_id = $1)
+                        RETURNING id
+                        """,
+                        user["operator_id"], now, list_id,
                     )
+                    if claimed_row is None:
+                        current = await self._get_list(conn, list_id)
+                        raise AlreadyClaimedError(
+                            (current or {}).get("claimed_by_name")
+                            or (current or {}).get("claimed_by_username")
+                        )
 
                 claimed = await self._get_list(conn, list_id)
 

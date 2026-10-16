@@ -30,6 +30,7 @@ import asyncpg
 from fastapi import BackgroundTasks
 
 from buyers.tasks import process_buyer_blast
+from core.db import transaction
 
 logger = logging.getLogger(__name__)
 
@@ -595,11 +596,13 @@ class BuyerService:
         """
         Queue a buyer blast for a lead and register the background task.
 
-        Idempotency gate (unless `force=True`): when the lead already has a
-        pending or in_progress blast, return that row unchanged — the Documenso
-        webhook can fire repeatedly for one completion and must never double-
-        blast. `force=True` (admin-triggered resend) skips the gate and creates
-        a fresh blast.
+        Idempotency gate (unless `force=True`): a partial unique index on
+        blast_queue enforces at most one pending/in_progress blast per lead, so
+        the insert uses ON CONFLICT DO NOTHING. When a concurrent completion (or
+        a webhook retry) loses the race, the existing active row is echoed —
+        the Documenso webhook can fire repeatedly for one completion and must
+        never double-blast. `force=True` (admin-triggered resend) first retires
+        any active blast so a fresh one can be inserted.
 
         The blast's email sends run as a FastAPI BackgroundTask (the in-app
         task queue — was previously Celery): `background_tasks` comes from the
@@ -609,28 +612,6 @@ class BuyerService:
 
         Returns the blast row dict, or None when the lead does not exist.
         """
-        if not force:
-            existing = await self.db.fetchrow(
-                """
-                SELECT id, lead_id, organization_id, status, recipient_count,
-                       created_at
-                FROM blast_queue
-                WHERE lead_id = $1 AND status IN ('pending', 'in_progress')
-                """,
-                lead_id,
-            )
-            if existing:
-                # Echo the existing blast (same shape as the fresh-insert
-                # return) so the 202 response contract stays uniform.
-                return {
-                    "blast_id": existing["id"],
-                    "lead_id": existing["lead_id"],
-                    "organization_id": existing["organization_id"],
-                    "status": existing["status"],
-                    "recipient_count": existing["recipient_count"],
-                    "created_at": existing["created_at"],
-                }
-
         lead = await self.db.fetchrow(
             "SELECT id, address, organization_id FROM leads "
             "WHERE id = $1 AND deleted_at IS NULL",
@@ -648,25 +629,64 @@ class BuyerService:
         blast_org = lead["organization_id"]
 
         # Acquire a connection from the pool (Pool has no transaction() method)
-        async with self.db.acquire() as conn:
-            async with conn.transaction():
+        async with transaction(self.db) as conn:
+            if force:
+                # Admin resend: retire any active blast so the fresh insert
+                # below does not collide with the partial unique index.
                 await conn.execute(
                     """
-                    INSERT INTO blast_queue (
-                        id, lead_id, organization_id, status,
-                        recipient_count, sent_count, created_at
-                    ) VALUES ($1, $2, $3, 'pending', $4, 0, $5)
+                    UPDATE blast_queue
+                    SET status = 'completed', completed_at = $2
+                    WHERE lead_id = $1 AND status IN ('pending', 'in_progress')
                     """,
-                    blast_id, lead_id, blast_org, len(buyers), now,
+                    lead_id, now,
                 )
-                for buyer in buyers:
-                    await conn.execute(
-                        """
-                        INSERT INTO blast_recipients (id, blast_id, buyer_id, email, status)
-                        VALUES ($1, $2, $3, $4, 'queued')
-                        """,
-                        str(uuid.uuid4()), blast_id, buyer["id"], buyer["email"],
-                    )
+            row = await conn.fetchrow(
+                """
+                INSERT INTO blast_queue (
+                    id, lead_id, organization_id, status,
+                    recipient_count, sent_count, created_at
+                ) VALUES ($1, $2, $3, 'pending', $4, 0, $5)
+                ON CONFLICT (lead_id) WHERE status IN ('pending', 'in_progress')
+                    AND lead_id IS NOT NULL
+                DO NOTHING
+                RETURNING id, lead_id, organization_id, status, recipient_count, created_at
+                """,
+                blast_id, lead_id, blast_org, len(buyers), now,
+            )
+            if row is None:
+                # Lost the race (or an active blast already existed): echo the
+                # existing active blast so the 202 response contract is uniform.
+                existing = await conn.fetchrow(
+                    """
+                    SELECT id, lead_id, organization_id, status, recipient_count,
+                           created_at
+                    FROM blast_queue
+                    WHERE lead_id = $1 AND status IN ('pending', 'in_progress')
+                    """,
+                    lead_id,
+                )
+                if existing is None:
+                    # The conflicting row vanished between the failed insert and
+                    # this read (retired concurrently); report no blast rather
+                    # than fabricating one.
+                    return None
+                return {
+                    "blast_id": existing["id"],
+                    "lead_id": existing["lead_id"],
+                    "organization_id": existing["organization_id"],
+                    "status": existing["status"],
+                    "recipient_count": existing["recipient_count"],
+                    "created_at": existing["created_at"],
+                }
+            for buyer in buyers:
+                await conn.execute(
+                    """
+                    INSERT INTO blast_recipients (id, blast_id, buyer_id, email, status)
+                    VALUES ($1, $2, $3, $4, 'queued')
+                    """,
+                    str(uuid.uuid4()), blast_id, buyer["id"], buyer["email"],
+                )
 
         # Register the in-app background task: run the blast after the
         # response is sent. Prefer the per-call handle (router dependency),

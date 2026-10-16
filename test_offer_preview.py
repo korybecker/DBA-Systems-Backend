@@ -69,7 +69,7 @@ if "weasyprint" not in sys.modules:
 from auth.service import AuthService
 import documenso.router as documenso_router_module
 from documenso.router import router as documenso_router
-from documenso.schemas import PreviewOfferRequest
+from documenso.schemas import PreviewOfferRequest, SendOfferRequest
 from documenso.service import OfferService
 
 PDF_BYTES = b"%PDF-1.4 preview contract bytes"
@@ -221,6 +221,105 @@ class FakeGenerator:
 
     def generate_pdf_bytes(self, html_content: str) -> bytes:
         return PDF_BYTES
+
+    def extract_placeholder_positions(self, pdf_bytes) -> dict:
+        # The send path locates Documenso field anchors; the fake has none.
+        return {}
+
+
+class RecordingDocumensoService:
+    """Records dispatch calls; returns a stub envelope id."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def send_contract_for_signature(self, **kwargs):
+        self.calls.append(kwargs)
+        return {"document_id": "env-1", "mock": True}
+
+    async def download_completed_pdf(self, document_id: str) -> bytes:
+        return PDF_BYTES
+
+
+class OfferSendDB(MockDB):
+    """
+    Writable stand-in for the send_offer persist-before-send path: emulates the
+    documents idempotency-key unique index so a repeated dispatch short-circuits.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.executes: list[str] = []
+
+    async def fetchrow(self, query, *params):
+        q = " ".join(query.split())
+        # persist-before-send reservation (ON CONFLICT idempotency_key)
+        if "INSERT INTO documents" in q and "ON CONFLICT (idempotency_key)" in q:
+            key = params[9]
+            for doc in self.documents.values():
+                if doc.get("idempotency_key") == key:
+                    return None  # conflict -> DO NOTHING
+            self.documents[params[0]] = {
+                "id": params[0], "organization_id": params[1], "lead_id": params[2],
+                "kind": params[3], "template_key": params[4], "title": params[5],
+                "status": "queued", "created_by": params[6],
+                "payload_json": params[7], "recipient_json": params[8],
+                "idempotency_key": key, "documenso_document_id": None,
+                "created_at": params[10], "updated_at": params[10],
+            }
+            return {"id": params[0]}
+        if "SELECT id, status, documenso_document_id FROM documents WHERE idempotency_key" in q:
+            for doc in self.documents.values():
+                if doc.get("idempotency_key") == params[0]:
+                    return doc
+            return None
+        return await super().fetchrow(query, *params)
+
+    async def fetchval(self, query, *params):
+        q = " ".join(query.split())
+        if "SELECT kanban_stage FROM leads WHERE id = $1" in q:
+            lead = self.leads.get(params[0])
+            return lead.get("kanban_stage") if lead else None
+        return await super().fetchval(query, *params)
+
+    async def execute(self, query, *params):
+        q = " ".join(query.split())
+        self.executes.append(q)
+        if q.startswith("UPDATE documents SET status"):
+            doc = self.documents.get(params[0])
+            if doc:
+                doc["status"] = params[1]
+                doc["documenso_document_id"] = params[2]
+                doc["updated_at"] = params[3]
+            return "UPDATE 1"
+        if q.startswith("INSERT INTO document_events"):
+            self.document_events.append({
+                "id": params[0], "document_id": params[1], "event_type": params[2],
+                "actor": params[3], "created_at": params[4],
+            })
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO lead_stage_history"):
+            self.lead_stage_history.append({
+                "id": params[0], "lead_id": params[1], "from_stage": params[2],
+                "to_stage": "Offer Submitted", "operator_id": params[3],
+                "changed_at": params[4],
+            })
+            return "INSERT 0 1"
+        if q.startswith("UPDATE leads SET owner_email"):
+            lead = self.leads.get(params[1])
+            if lead:
+                lead["owner_email"] = params[0]
+            return "UPDATE 1"
+        if q.startswith("UPDATE leads SET kanban_stage"):
+            lead = self.leads.get(params[3])
+            if lead:
+                lead["kanban_stage"] = "Offer Submitted"
+                lead["documenso_document_id"] = params[1]
+                lead["offer_sent_at"] = params[0]
+                lead["offer_submitted_at"] = params[0]
+                lead["updated_at"] = params[0]
+            return "UPDATE 1"
+        raise AssertionError(f"Unexpected execute: {q}")
 
 
 class RaisingDocumensoService:
@@ -564,4 +663,64 @@ def test_preview_zero_db_mutations_deep_snapshot():
         before = db.snapshot()
         await service.preview_offer(req, organization_id="org-1")
         assert db.snapshot() == before
+    asyncio.run(_run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Send-path idempotency (R-5 / R-6): persist-before-send
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_send_offer_repeated_dispatch_reuses_persisted_document():
+    """A retry with identical inputs must not mint a second envelope."""
+    async def _run():
+        db = OfferSendDB()
+        db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+        db.add_lead("lead-1", org_id="org-1")
+        generator = FakeGenerator()
+        documenso = RecordingDocumensoService()
+        service = OfferService(db, documenso_svc=documenso, generator=generator)
+        req = SendOfferRequest(
+            prospect_or_lead_id="lead-1",
+            dialer_source="prospects",
+            purchase_price=150000.0,
+            seller_name="John Smith",
+            seller_email="seller@example.com",
+        )
+
+        first = await service.send_offer(req, organization_id="org-1", operator_id="op-1")
+        second = await service.send_offer(req, organization_id="org-1", operator_id="op-1")
+
+        assert first["document_id"] == "env-1"
+        # The retry short-circuits on the idempotency key: same envelope, and the
+        # provider is called exactly once.
+        assert second["document_id"] == "env-1"
+        assert len(documenso.calls) == 1
+        assert len(db.documents) == 1
+        stored = next(iter(db.documents.values()))
+        assert stored["status"] == "sent"
+        assert stored["documenso_document_id"] == "env-1"
+
+    asyncio.run(_run())
+
+
+def test_send_offer_distinct_terms_dispatch_separately():
+    """A legitimately different offer still dispatches a fresh envelope."""
+    async def _run():
+        db = OfferSendDB()
+        db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+        db.add_lead("lead-1", org_id="org-1")
+        generator = FakeGenerator()
+        documenso = RecordingDocumensoService()
+        service = OfferService(db, documenso_svc=documenso, generator=generator)
+
+        base = dict(prospect_or_lead_id="lead-1", dialer_source="prospects",
+                    seller_name="John Smith", seller_email="seller@example.com")
+        await service.send_offer(SendOfferRequest(purchase_price=150000.0, **base),
+                                 organization_id="org-1", operator_id="op-1")
+        await service.send_offer(SendOfferRequest(purchase_price=160000.0, **base),
+                                 organization_id="org-1", operator_id="op-1")
+
+        assert len(documenso.calls) == 2
+        assert len(db.documents) == 2
+
     asyncio.run(_run())
