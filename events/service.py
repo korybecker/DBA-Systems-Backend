@@ -189,6 +189,9 @@ class EventService:
                                 recurrence_until, recurrence_canceled_at,
                                 recurrence_occurrence_date)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+            ON CONFLICT (recurrence_id, recurrence_occurrence_date)
+                WHERE recurrence_id IS NOT NULL AND recurrence_occurrence_date IS NOT NULL
+            DO NOTHING
         """
 
         async def run(conn) -> None:

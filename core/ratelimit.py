@@ -31,6 +31,13 @@ from core.errors import problem as create_problem_detail
 _buckets: dict[str, deque[float]] = {}
 _lock = threading.Lock()
 
+# Buckets are otherwise evicted only when their own IP makes another request,
+# so an IP seen once would leak its entry forever (one key per IP ever seen).
+# Sweep fully-aged-out buckets every N requests to bound the dict without an
+# O(n) scan on every call.
+_EVICT_EVERY = 1024
+_since_evict = 0
+
 
 def _client_key(request: Request) -> str:
     return request.client.host if request.client else "unknown"
@@ -44,6 +51,7 @@ def rate_limit(name: str, max_hits: int, window_seconds: int = 60):
     """
 
     async def _enforce(request: Request) -> None:
+        global _since_evict
         key = f"{name}:{_client_key(request)}"
         now = time.monotonic()
         cutoff = now - window_seconds
@@ -67,6 +75,15 @@ def rate_limit(name: str, max_hits: int, window_seconds: int = 60):
                 )
 
             hits.append(now)
+
+            # Opportunistic eviction: drop buckets whose newest hit has aged
+            # out of the window so the dict stays bounded. The current key was
+            # just appended and always survives.
+            _since_evict += 1
+            if _since_evict >= _EVICT_EVERY:
+                _since_evict = 0
+                for stale_key in [k for k, q in _buckets.items() if not q or q[-1] <= cutoff]:
+                    del _buckets[stale_key]
 
     return _enforce
 

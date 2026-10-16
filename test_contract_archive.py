@@ -132,6 +132,16 @@ class MockDB:
                 if lead.get("documenso_document_id") == params[0] and lead.get("deleted_at") is None:
                     return dict(lead)
             return None
+        # documenso completion compare-and-swap (RETURNING id)
+        if "UPDATE leads" in q and "SET kanban_stage = 'Under Contract'" in q and "RETURNING id" in q:
+            lead = self.leads.get(params[0])
+            if (not lead or lead.get("deleted_at") is not None
+                    or lead.get("kanban_stage") != params[2]):
+                return None
+            lead["kanban_stage"] = "Under Contract"
+            lead["contract_signed_at"] = lead.get("contract_signed_at") or params[1]
+            lead["updated_at"] = params[1]
+            return {"id": lead["id"]}
         # archive org resolution from the lead
         if "SELECT organization_id FROM leads WHERE" in q:
             lead = self.leads.get(params[0])
@@ -197,6 +207,13 @@ class MockDB:
                     lead["kanban_stage"] = "Under Contract"
                     lead["contract_signed_at"] = params[0]
                     lead["updated_at"] = params[0]
+            return "UPDATE 1"
+        # repeated completion: refresh the signed-at ratchet only
+        if q.startswith("UPDATE leads SET contract_signed_at = COALESCE"):
+            lead = self.leads.get(params[0])
+            if lead and lead.get("deleted_at") is None:
+                lead["contract_signed_at"] = lead.get("contract_signed_at") or params[1]
+                lead["updated_at"] = params[1]
             return "UPDATE 1"
         if q.startswith("INSERT INTO document_events"):
             self.document_events.append({

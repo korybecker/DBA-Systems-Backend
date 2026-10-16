@@ -248,6 +248,29 @@ class FakeDB:
                 if row["lead_id"] == params[0] and row["status"] in ("pending", "in_progress"):
                     return dict(row)
             return None
+        # enqueue_blast insert with the partial unique index via ON CONFLICT
+        if "INSERT INTO blast_queue" in q and "ON CONFLICT" in q:
+            for row in self.blast_queue.values():
+                if row["lead_id"] == params[1] and row["status"] in ("pending", "in_progress"):
+                    return None  # conflict -> DO NOTHING (no row)
+            new_row = {
+                "id": params[0], "lead_id": params[1], "organization_id": params[2],
+                "status": "pending", "recipient_count": params[3], "sent_count": 0,
+                "error": None, "created_at": params[4], "started_at": None,
+                "completed_at": None,
+            }
+            self.blast_queue[params[0]] = new_row
+            return dict(new_row)
+        # documenso completion compare-and-swap (RETURNING id)
+        if "UPDATE leads" in q and "SET kanban_stage = 'Under Contract'" in q and "RETURNING id" in q:
+            row = self.leads.get(params[0])
+            if (not row or row.get("deleted_at") is not None
+                    or row.get("kanban_stage") != params[2]):
+                return None
+            row["kanban_stage"] = "Under Contract"
+            row["contract_signed_at"] = row.get("contract_signed_at") or params[1]
+            row["updated_at"] = params[1]
+            return {"id": row["id"]}
         # get_blast (org-scoped optional)
         if "SELECT * FROM blast_queue WHERE id = $1" in q:
             row = self.blast_queue.get(params[0])
@@ -480,6 +503,21 @@ class FakeDB:
             if params[2]:
                 row["contract_signed_at"] = params[2]
             row["updated_at"] = params[3]
+            return "UPDATE 1"
+        if "UPDATE blast_queue SET status = 'completed'" in q:
+            # force-resend: retire any active blast so a fresh one can insert
+            for row in self.blast_queue.values():
+                if row["lead_id"] == params[0] and row["status"] in ("pending", "in_progress"):
+                    row["status"] = "completed"
+                    row["completed_at"] = params[1]
+            return "UPDATE 1"
+        if "UPDATE leads SET contract_signed_at = COALESCE" in q:
+            # repeated completion: refresh the signed-at ratchet only
+            row = self.leads.get(params[0])
+            if not row or row.get("deleted_at") is not None:
+                return "UPDATE 0"
+            row["contract_signed_at"] = row.get("contract_signed_at") or params[1]
+            row["updated_at"] = params[1]
             return "UPDATE 1"
         raise AssertionError(f"Unexpected execute: {q}")
 
@@ -815,6 +853,28 @@ def test_enqueue_blast_force_bypasses_gate():
         assert len(bg.tasks) == 1
         assert bg.tasks[0].args == (result["blast_id"],)
         assert len([r for r in db.blast_recipients.values()]) == 2
+
+    asyncio.run(run())
+
+
+def test_enqueue_blast_two_calls_produce_one_blast_row():
+    async def run():
+        db = FakeDB()
+        _seed_markets(db)
+        db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201")
+        bg = BackgroundTasks()
+        service = BuyerService(db, background_tasks=bg)
+
+        # Two webhook conversions of the same lead (concurrent/replayed): the
+        # ON CONFLICT partial-unique-index insert lets exactly one through and
+        # echoes it for the loser — never two active blasts.
+        first = await service.enqueue_blast("lead-1", organization_id="org-1")
+        second = await service.enqueue_blast("lead-1", organization_id="org-1")
+
+        assert len(db.blast_queue) == 1
+        assert first["blast_id"] == second["blast_id"]
+        # Only the winner registered a dispatch task.
+        assert len(bg.tasks) == 1
 
     asyncio.run(run())
 
@@ -1333,6 +1393,8 @@ def test_documenso_webhook_enqueues_blast_once_across_redelivery():
 
         assert db.leads["lead-1"]["kanban_stage"] == "Under Contract"
         assert len(bg.tasks) == 1
+        blob_history = [h for h in db.lead_stage_history if h.get("to_stage") == "Under Contract"]
+        assert len(blob_history) == 1  # compare-and-swap: transitioned once
         blast_id = bg.tasks[0].args[0]
         assert db.blast_queue[blast_id]["lead_id"] == "lead-1"
         assert len([r for r in db.blast_recipients.values() if r["blast_id"] == blast_id]) == 2

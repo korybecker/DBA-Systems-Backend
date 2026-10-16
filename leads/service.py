@@ -13,6 +13,7 @@ Updated for Off-Market & Campaign List architecture:
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import logging
 import re
@@ -24,6 +25,7 @@ from typing import Optional
 import asyncpg
 
 from agents.service import AgentService
+from core.db import transaction
 from core.models import ADDRESS_FALLBACK, DEFAULT_ORG_ID
 from leads.schemas import (
     BOARD_KANBAN_STAGES,
@@ -89,14 +91,70 @@ def _get_stage_index(stage: str) -> int:
         return -1
 
 
+def _normalize_address(value: Optional[str]) -> str:
+    """Collapse case + whitespace so equivalent address strings share a key."""
+    return " ".join(str(value or "").strip().lower().split())
+
+
 class LeadService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
         self.twilio_svc = TwilioService()
 
-    async def create_lead(self, data: dict, organization_id: Optional[str] = None) -> str:
+    async def create_lead(
+        self,
+        data: dict,
+        organization_id: Optional[str] = None,
+        ingest_key: Optional[str] = None,
+    ) -> str:
         lead_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
+
+        if ingest_key is not None:
+            # Ingest idempotency: a re-delivered bookmarklet POST (same
+            # normalized address + source_url) conflicts on the partial unique
+            # index and returns no row — echo the existing lead instead of
+            # creating a duplicate. Non-ingest callers keep the plain insert.
+            row = await self.db.fetchrow("""
+                INSERT INTO leads (
+                    id, source_url, address, listed_price, arv_override,
+                    owner_name, owner_phone, lead_source, agent_id,
+                    beds, baths, sqft, year_built, dom, price_cuts,
+                    raw_description, kanban_stage, created_at, updated_at,
+                    organization_id, ingest_key
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+                ON CONFLICT (ingest_key) WHERE ingest_key IS NOT NULL DO NOTHING
+                RETURNING id
+            """,
+                lead_id,
+                data.get("source_url"),
+                data["address"],
+                data.get("listed_price"),
+                data.get("arv_override"),
+                data.get("owner_name"),
+                data.get("owner_phone"),
+                data.get("lead_source"),
+                data.get("agent_id"),
+                data.get("beds"),
+                data.get("baths"),
+                data.get("sqft"),
+                data.get("year_built"),
+                data.get("dom"),
+                data.get("price_cuts"),
+                data.get("raw_description"),
+                data.get("kanban_stage", "Ingested"),
+                now,
+                now,
+                organization_id,
+                ingest_key,
+            )
+            if row is None:
+                existing = await self.db.fetchrow(
+                    "SELECT id FROM leads WHERE ingest_key = $1", ingest_key
+                )
+                if existing:
+                    return existing["id"]
+            return lead_id
 
         await self.db.execute("""
             INSERT INTO leads (
@@ -402,43 +460,50 @@ class LeadService:
         if organization_id:
             params.append(organization_id)
 
-        status = await self.db.execute(f"""
-            UPDATE leads
-            SET kanban_stage = $1,
-                offer_submitted_at = $2,
-                contract_signed_at = $3,
-                updated_at = $4
-            WHERE id = $5 AND deleted_at IS NULL{org_clause}
-        """, *params)
+        status = None
+        advanced_to_under_contract = False
+        # The stage write and its funnel-audit row are one unit of work: a
+        # crash between them would leave a stage change with no audit trail.
+        async with transaction(self.db) as conn:
+            status = await conn.execute(f"""
+                UPDATE leads
+                SET kanban_stage = $1,
+                    offer_submitted_at = $2,
+                    contract_signed_at = $3,
+                    updated_at = $4
+                WHERE id = $5 AND deleted_at IS NULL{org_clause}
+            """, *params)
 
-        if int(status.split()[-1]) == 0:
-            return None
+            if int(status.split()[-1]) == 0:
+                return None
 
-        # Funnel audit trail — only record actual transitions
-        if current_stage != kanban_stage:
-            await self.db.execute("""
-                INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
-                VALUES ($1, $2, $3, $4, $5, $6)
-            """, str(uuid.uuid4()), lead_id, current_stage, kanban_stage, operator_id, now)
+            # Funnel audit trail — only record actual transitions
+            if current_stage != kanban_stage:
+                await conn.execute("""
+                    INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                    VALUES ($1, $2, $3, $4, $5, $6)
+                """, str(uuid.uuid4()), lead_id, current_stage, kanban_stage, operator_id, now)
+                advanced_to_under_contract = kanban_stage == "Under Contract"
 
-            # Automated buyer blast: the moment a lead transitions INTO Under
-            # Contract, every buyer whose markets contain this lead's market
-            # gets emailed by the background task. Fires only on actual
-            # transitions (no-op re-sets to the same stage skip). Best-effort
-            # and idempotent — a blast failure never fails the stage update.
-            if kanban_stage == "Under Contract":
-                try:
-                    from buyers.service import BuyerService
-                    await BuyerService(self.db).enqueue_blast(
-                        lead_id,
-                        organization_id=organization_id,
-                        background_tasks=background_tasks,
-                    )
-                except Exception:
-                    logger.exception(
-                        "Buyer blast enqueue failed for lead %s (stage -> Under Contract)",
-                        lead_id,
-                    )
+        # Automated buyer blast: the moment a lead transitions INTO Under
+        # Contract, every buyer whose markets contain this lead's market gets
+        # emailed by the background task. Fires only on actual transitions
+        # (no-op re-sets to the same stage skip). Best-effort and idempotent —
+        # a blast failure never fails the stage update. Runs AFTER the
+        # transaction commits (enqueue_blast acquires its own connection).
+        if advanced_to_under_contract:
+            try:
+                from buyers.service import BuyerService
+                await BuyerService(self.db).enqueue_blast(
+                    lead_id,
+                    organization_id=organization_id,
+                    background_tasks=background_tasks,
+                )
+            except Exception:
+                logger.exception(
+                    "Buyer blast enqueue failed for lead %s (stage -> Under Contract)",
+                    lead_id,
+                )
 
         return await self.get_lead_by_id(lead_id, organization_id=organization_id)
 
@@ -514,25 +579,27 @@ class LeadService:
 
         org_clause = " AND organization_id = $5" if organization_id else ""
         params = [offer_type, loi_pdf_path, now, lead_id, organization_id] if organization_id else [offer_type, loi_pdf_path, now, lead_id]
-        status = await self.db.execute(f"""
-            UPDATE leads
-            SET offer_type = $1,
-                loi_pdf_path = $2,
-                kanban_stage = 'Offer Submitted',
-                offer_submitted_at = COALESCE(offer_submitted_at, $3),
-                updated_at = $3
-            WHERE id = $4 AND deleted_at IS NULL{org_clause}
-        """, *params)
+        # Persist the LOI + stage advance and its funnel-audit row together.
+        async with transaction(self.db) as conn:
+            status = await conn.execute(f"""
+                UPDATE leads
+                SET offer_type = $1,
+                    loi_pdf_path = $2,
+                    kanban_stage = 'Offer Submitted',
+                    offer_submitted_at = COALESCE(offer_submitted_at, $3),
+                    updated_at = $3
+                WHERE id = $4 AND deleted_at IS NULL{org_clause}
+            """, *params)
 
-        if int(status.split()[-1]) == 0:
-            return None
+            if int(status.split()[-1]) == 0:
+                return None
 
-        # Funnel audit trail — only record actual transitions
-        if current_stage != "Offer Submitted":
-            await self.db.execute("""
-                INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
-                VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
-            """, str(uuid.uuid4()), lead_id, current_stage, operator_id, now)
+            # Funnel audit trail — only record actual transitions
+            if current_stage != "Offer Submitted":
+                await conn.execute("""
+                    INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                    VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
+                """, str(uuid.uuid4()), lead_id, current_stage, operator_id, now)
 
         return await self.get_lead_by_id(lead_id, organization_id=organization_id)
 
@@ -799,27 +866,40 @@ class LeadService:
     async def get_or_create_agent_campaign_list(
         self, list_name: str, organization_id: Optional[str] = None
     ) -> str:
-        """Find an AGENT campaign list by name, creating it when missing."""
-        list_id = await self.db.fetchval(
-            "SELECT id FROM campaign_lists WHERE name = $1 AND list_type = 'AGENT' AND deleted_at IS NULL",
-            list_name
-        )
+        """
+        Find an AGENT campaign list by name, creating it when missing.
 
-        if not list_id:
+        A transaction-scoped advisory lock serializes concurrent creators: the
+        plain SELECT-then-INSERT let concurrent Meta ingest for a new market
+        create duplicate lists. A unique index is deliberately NOT used here —
+        it would require merging operator-created lists and repointing FKs (a
+        risky data migration); the lock needs no schema change.
+        """
+        async with transaction(self.db) as conn:
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1))",
+                f"agent-list:{list_name}",
+            )
+            row = await conn.fetchrow(
+                "SELECT id FROM campaign_lists WHERE name = $1 AND list_type = 'AGENT' AND deleted_at IS NULL",
+                list_name,
+            )
+            if row:
+                return row["id"]
+
             list_id = str(uuid.uuid4())
             now = datetime.now(timezone.utc).isoformat()
             # Ingest-created lists belong to the scraping operator's
             # organization (API-key identity); the legacy no-identity path
             # falls back to the default organization.
-            await self.db.execute(
+            await conn.execute(
                 """
                 INSERT INTO campaign_lists (id, name, list_type, created_at, organization_id)
                 VALUES ($1, $2, 'AGENT', $3, $4)
                 """,
                 list_id, list_name, now, organization_id or DEFAULT_ORG_ID
             )
-
-        return list_id
+            return list_id
 
     async def resolve_scraped_agent_id(
         self,
@@ -954,9 +1034,16 @@ class LeadService:
 
         # API-key-authenticated scrapes attribute rows to the operator's
         # organization; the legacy no-identity path (P1-5) falls back to the
-        # default organization.
+        # default organization. The ingest key (normalized address + source_url)
+        # makes a re-delivered POST idempotent: it conflicts on the partial
+        # unique index and create_lead echoes the existing lead.
+        ingest_key = hashlib.sha256(
+            f"{_normalize_address(data.address)}|{data.source_url or ''}".encode()
+        ).hexdigest()
         lead_id = await self.create_lead(
-            lead_data, organization_id=organization_id or DEFAULT_ORG_ID
+            lead_data,
+            organization_id=organization_id or DEFAULT_ORG_ID,
+            ingest_key=ingest_key,
         )
 
         # In-app notification (best-effort): every active operator in the org
@@ -1308,36 +1395,39 @@ class LeadService:
 
         update_org = " AND organization_id = $3" if organization_id else ""
         params = [now, lead_id, organization_id] if organization_id else [now, lead_id]
-        if advances:
-            await self.db.execute(
-                f"""
-                UPDATE leads
-                SET kanban_stage = 'Draft Sent',
-                    draft_sent_at = $1,
-                    updated_at = $1
-                WHERE id = $2 AND deleted_at IS NULL{update_org}
-                """,
-                *params,
-            )
-            # Funnel audit trail — the stage actually changed.
-            await self.db.execute(
-                """
-                INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
-                VALUES ($1, $2, $3, 'Draft Sent', $4, $5)
-                """,
-                str(uuid.uuid4()), lead_id, current_stage, operator_id, now,
-            )
-        else:
-            # Already at Draft Sent or further: refresh the marker only, so the
-            # KPI counts the re-send without regressing the pipeline.
-            await self.db.execute(
-                f"""
-                UPDATE leads
-                SET draft_sent_at = $1, updated_at = $1
-                WHERE id = $2 AND deleted_at IS NULL{update_org}
-                """,
-                *params,
-            )
+        # The Draft-Sent transition and its funnel-audit row are one unit of
+        # work: a crash between them would lose the audit trail entry.
+        async with transaction(self.db) as conn:
+            if advances:
+                await conn.execute(
+                    f"""
+                    UPDATE leads
+                    SET kanban_stage = 'Draft Sent',
+                        draft_sent_at = $1,
+                        updated_at = $1
+                    WHERE id = $2 AND deleted_at IS NULL{update_org}
+                    """,
+                    *params,
+                )
+                # Funnel audit trail — the stage actually changed.
+                await conn.execute(
+                    """
+                    INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                    VALUES ($1, $2, $3, 'Draft Sent', $4, $5)
+                    """,
+                    str(uuid.uuid4()), lead_id, current_stage, operator_id, now,
+                )
+            else:
+                # Already at Draft Sent or further: refresh the marker only, so
+                # the KPI counts the re-send without regressing the pipeline.
+                await conn.execute(
+                    f"""
+                    UPDATE leads
+                    SET draft_sent_at = $1, updated_at = $1
+                    WHERE id = $2 AND deleted_at IS NULL{update_org}
+                    """,
+                    *params,
+                )
 
         return {
             "id": lead_id,
@@ -1359,26 +1449,28 @@ class LeadService:
 
         org_clause = " AND organization_id = $3" if organization_id else ""
         params = [offer_submitted_at, lead_id, organization_id] if organization_id else [offer_submitted_at, lead_id]
-        await self.db.execute(
-            f"""
-            UPDATE leads
-            SET kanban_stage = 'Offer Submitted',
-                offer_submitted_at = $1,
-                updated_at = $1
-            WHERE id = $2{org_clause}
-            """,
-            *params
-        )
+        # Submit write + funnel-audit row commit together.
+        async with transaction(self.db) as conn:
+            await conn.execute(
+                f"""
+                UPDATE leads
+                SET kanban_stage = 'Offer Submitted',
+                    offer_submitted_at = $1,
+                    updated_at = $1
+                WHERE id = $2{org_clause}
+                """,
+                *params
+            )
 
-        # Funnel audit trail
-        await self.db.execute(
-            """
-            INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
-            VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
-            """,
-            str(uuid.uuid4()), lead_id, current_stage,
-            operator_id, offer_submitted_at
-        )
+            # Funnel audit trail
+            await conn.execute(
+                """
+                INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
+                """,
+                str(uuid.uuid4()), lead_id, current_stage,
+                operator_id, offer_submitted_at
+            )
 
         return {
             "id": lead_id,

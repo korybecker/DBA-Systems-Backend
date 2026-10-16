@@ -752,17 +752,25 @@ async def resubscribe_post(
     return SubscriptionStatusResponse(**await service.get_subscription_status(email))
 
 
-@router.get("/unsubscribe", summary="Unsubscribe (direct-link fallback)")
+@router.get("/unsubscribe", summary="Unsubscribe (read-only confirmation)")
 async def unsubscribe_get(
     request: Request,
     e: Optional[str] = Query(None, description="Email address"),
     t: Optional[str] = Query(None, description="HMAC token"),
 ):
     """
-    PUBLIC GET /api/marketing/unsubscribe — for a human hitting the raw
-    one-click URL directly. Records the opt-out and links to the CRM
-    /unsubscribe page (where resubscribe lives).
+    PUBLIC GET /api/marketing/unsubscribe — READ-ONLY.
+
+    Mailbox link scanners (Outlook SafeLinks, security gateways) prefetch links,
+    so a GET must never mutate subscription state. This handler only renders a
+    confirmation page that links to the CRM /unsubscribe page (which performs the
+    opt-out via POST) and offers a no-JS click-to-confirm form that POSTs to the
+    RFC 8058 one-click endpoint. The POST route is the sole mutating path.
     """
+    from html import escape as html_escape
+    from urllib.parse import quote
+
+    headers = {"Cache-Control": "no-store", "X-Robots-Tag": "noindex"}
     email = _validated_email(e, t)
     if email is None:
         return HTMLResponse(
@@ -772,16 +780,22 @@ async def unsubscribe_get(
                 "<p>This link is invalid or has expired.</p></body></html>"
             ),
             status_code=400,
+            headers=headers,
         )
-    service = MarketingService(get_db(request))
-    await service.record_unsubscribe(email, reason="link")
     page = build_unsubscribe_page_url(email)
+    post_url = f"/api/marketing/unsubscribe?e={quote(email)}&t={quote(t or '')}"
+    safe_email = html_escape(email)
     return HTMLResponse(
         content=(
             "<html><body style='font-family:sans-serif;padding:2rem;'>"
-            "<h2>You're unsubscribed</h2>"
-            "<p>You will no longer receive these emails.</p>"
-            f"<p><a href=\"{page}\">Manage your subscription / see what you're missing</a></p>"
+            "<h2>Manage your subscription</h2>"
+            f"<p>{safe_email} is still subscribed.</p>"
+            f"<form method=\"post\" action=\"{html_escape(post_url, quote=True)}\">"
+            "<button type='submit' style='padding:.5rem 1rem;'>Unsubscribe</button>"
+            "</form>"
+            f"<p><a href=\"{html_escape(page, quote=True)}\">"
+            "Manage your subscription / see what you're missing</a></p>"
             "</body></html>"
-        )
+        ),
+        headers=headers,
     )

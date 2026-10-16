@@ -27,6 +27,8 @@ from typing import Optional
 
 import asyncpg
 
+from core.db import transaction
+
 
 class DocumentService:
     """Service class for documents / document_events / contract_templates."""
@@ -59,30 +61,33 @@ class DocumentService:
         """
         now_iso = now_iso or datetime.now(timezone.utc).isoformat()
         document_id = str(uuid.uuid4())
-        await self.db.execute(
-            """
-            INSERT INTO documents (
-                id, organization_id, lead_id, agent_id,
+        initial_event = "draft_sent" if kind == "draft" else "sent"
+        # One unit of work: a document row never exists without its initial
+        # timeline event (a crash between the two would orphan the document).
+        async with transaction(self.db) as conn:
+            await conn.execute(
+                """
+                INSERT INTO documents (
+                    id, organization_id, lead_id, agent_id,
+                    kind, template_key, title, status,
+                    documenso_document_id, pdf_storage_key,
+                    created_by, payload_json, recipient_json,
+                    created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14)
+                """,
+                document_id, organization_id, lead_id, agent_id,
                 kind, template_key, title, status,
                 documenso_document_id, pdf_storage_key,
                 created_by, payload_json, recipient_json,
-                created_at, updated_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14)
-            """,
-            document_id, organization_id, lead_id, agent_id,
-            kind, template_key, title, status,
-            documenso_document_id, pdf_storage_key,
-            created_by, payload_json, recipient_json,
-            now_iso,
-        )
-        initial_event = "draft_sent" if kind == "draft" else "sent"
-        await self.db.execute(
-            """
-            INSERT INTO document_events (id, document_id, event_type, actor, created_at)
-            VALUES ($1,$2,$3,$4,$5)
-            """,
-            str(uuid.uuid4()), document_id, initial_event, created_by, now_iso,
-        )
+                now_iso,
+            )
+            await conn.execute(
+                """
+                INSERT INTO document_events (id, document_id, event_type, actor, created_at)
+                VALUES ($1,$2,$3,$4,$5)
+                """,
+                str(uuid.uuid4()), document_id, initial_event, created_by, now_iso,
+            )
         return document_id
 
     async def append_event(

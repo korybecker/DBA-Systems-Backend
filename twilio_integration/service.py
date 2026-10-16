@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -28,6 +29,7 @@ from twilio.rest import Client
 from twilio.jwt.access_token import AccessToken
 from twilio.jwt.access_token.grants import VoiceGrant
 
+from core.db import transaction
 from core.deps import ROLE_ADMIN, ROLE_MANAGER
 from core.models import DEFAULT_VOICEMAIL_TTS_MESSAGE
 from db.seed import DEFAULT_ORG_ID
@@ -100,6 +102,13 @@ def _display_name(row: dict) -> str:
 # than this is definitionally a ghost; list_active_calls auto-closes it so
 # the live list reflects reality.
 MAX_ACTIVE_CALL_DURATION = timedelta(hours=4)
+
+# Minimum spacing between ghost-session sweeps. list_active_calls is polled by
+# the live dashboard, and running the sweep UPDATE on every poll is pure write
+# amplification; a 60s interval self-heals within a minute while collapsing a
+# burst of polls into one UPDATE. Idempotent, so a rare race just sweeps twice.
+ACTIVE_CALL_SWEEP_MIN_INTERVAL_SECONDS = 60
+_last_active_call_sweep_at = 0.0
 
 # Voice Access Token lifetime. Twilio rejects tokens outside [60s, 24h] (the
 # JWTTokenExpirationTooLong signaling error), and the frontend refreshes
@@ -849,21 +858,25 @@ class CallService:
         if call_sid:
             log_id = str(uuid.uuid4())
             now = datetime.now(timezone.utc).isoformat()
-            await db.execute("""
-                INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, operator_id, created_at)
-                VALUES ($1, $2, $3, $4, 'outbound', $5, $6)
-                ON CONFLICT (call_sid) DO UPDATE
-                SET lead_id = EXCLUDED.lead_id, agent_id = EXCLUDED.agent_id,
-                    operator_id = COALESCE(EXCLUDED.operator_id, call_logs.operator_id)
-            """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, operator_id, now)
+            # Call-log upsert and the agent's last-contacted stamp are one unit
+            # of work (a crash between them leaves "Last Contacted" stale on an
+            # attempt that did connect).
+            async with transaction(db) as conn:
+                await conn.execute("""
+                    INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, operator_id, created_at)
+                    VALUES ($1, $2, $3, $4, 'outbound', $5, $6)
+                    ON CONFLICT (call_sid) DO UPDATE
+                    SET lead_id = EXCLUDED.lead_id, agent_id = EXCLUDED.agent_id,
+                        operator_id = COALESCE(EXCLUDED.operator_id, call_logs.operator_id)
+                """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, operator_id, now)
 
-            # Stamp the agent's "Last Contacted" on every outbound attempt —
-            # the agents list and details modal surface this timestamp.
-            if agent_id:
-                await db.execute(
-                    "UPDATE agents SET last_contacted_at = $2, updated_at = $2 WHERE id = $1",
-                    agent_id, now
-                )
+                # Stamp the agent's "Last Contacted" on every outbound attempt —
+                # the agents list and details modal surface this timestamp.
+                if agent_id:
+                    await conn.execute(
+                        "UPDATE agents SET last_contacted_at = $2, updated_at = $2 WHERE id = $1",
+                        agent_id, now
+                    )
 
         # 2. Start tracking the conference for the browser leg
         call_id = str(uuid.uuid4())
@@ -1223,94 +1236,100 @@ class CallService:
         # Callbacks Unknown list while handling an unmatched caller below.
         destination_label = "the callbacks list"
 
-        if from_number:
-            # Check Agent
-            agent = await db.fetchrow("SELECT id, full_name FROM agents WHERE phone = $1 AND deleted_at IS NULL", from_number)
-            if agent:
-                agent_id = agent["id"]
-                display_name = agent.get("full_name") or "an agent"
-                display_detail = "agent"
-                now = datetime.now(timezone.utc).isoformat()
-                await db.execute(
-                    "UPDATE agents SET list_id = 'agent-callbacks-list', last_contacted_at = $2, updated_at = $2 WHERE id = $1",
-                    agent_id, now
-                )
-            else:
-                # Check Lead
-                lead = await db.fetchrow(
-                    "SELECT id, owner_name, address, list_id FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL",
-                    from_number,
-                )
-                if lead:
-                    lead_id = lead["id"]
-                    display_name = lead.get("owner_name") or "a prospect"
-                    display_detail = lead.get("address") or None
-                    # A lead the system auto-created for an unknown caller
-                    # stays on the Callbacks Unknown queue across repeat calls;
-                    # a genuine prospect/lead moves to the standard Callbacks
-                    # list.
-                    callback_list_id = (
-                        PROSPECT_CALLBACKS_UNKNOWN_LIST_ID
-                        if lead.get("list_id") == PROSPECT_CALLBACKS_UNKNOWN_LIST_ID
-                        else PROSPECT_CALLBACKS_LIST_ID
-                    )
-                    destination_label = (
-                        "the Callbacks Unknown list"
-                        if callback_list_id == PROSPECT_CALLBACKS_UNKNOWN_LIST_ID
-                        else "the callbacks list"
-                    )
-                    await db.execute(
-                        "UPDATE leads SET list_id = $2, updated_at = $3 WHERE id = $1",
-                        lead_id, callback_list_id, datetime.now(timezone.utc).isoformat()
+        # One unit of work: the caller's list move (or the new unknown-caller
+        # Prospect) and the call_log disposition write commit together, so a
+        # crash can never leave a missed call with no queue placement (or a
+        # placed caller with no disposition). Twilio retries the action callback
+        # on failure, so the whole block is safely re-runnable.
+        async with transaction(db) as conn:
+            if from_number:
+                # Check Agent
+                agent = await conn.fetchrow("SELECT id, full_name FROM agents WHERE phone = $1 AND deleted_at IS NULL", from_number)
+                if agent:
+                    agent_id = agent["id"]
+                    display_name = agent.get("full_name") or "an agent"
+                    display_detail = "agent"
+                    now = datetime.now(timezone.utc).isoformat()
+                    await conn.execute(
+                        "UPDATE agents SET list_id = 'agent-callbacks-list', last_contacted_at = $2, updated_at = $2 WHERE id = $1",
+                        agent_id, now
                     )
                 else:
-                    # Fallback: create a new Prospect on the Callbacks Unknown
-                    # queue so zero calls are lost. organization_id MUST be set
-                    # or tenant-scoped reads (GET /api/leads/{id}) hide the row
-                    # — the old INSERT omitted it, which is why the lead never
-                    # appeared in any callbacks list and the notification link
-                    # 404'd.
-                    lead_id = str(uuid.uuid4())
-                    now = datetime.now(timezone.utc).isoformat()
-                    await db.execute("""
-                        INSERT INTO leads (
-                            id, address, owner_phone, kanban_stage, list_id,
-                            assigned_caller_id, organization_id, created_at, updated_at
+                    # Check Lead
+                    lead = await conn.fetchrow(
+                        "SELECT id, owner_name, address, list_id FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL",
+                        from_number,
+                    )
+                    if lead:
+                        lead_id = lead["id"]
+                        display_name = lead.get("owner_name") or "a prospect"
+                        display_detail = lead.get("address") or None
+                        # A lead the system auto-created for an unknown caller
+                        # stays on the Callbacks Unknown queue across repeat calls;
+                        # a genuine prospect/lead moves to the standard Callbacks
+                        # list.
+                        callback_list_id = (
+                            PROSPECT_CALLBACKS_UNKNOWN_LIST_ID
+                            if lead.get("list_id") == PROSPECT_CALLBACKS_UNKNOWN_LIST_ID
+                            else PROSPECT_CALLBACKS_LIST_ID
                         )
-                        VALUES ($1, $2, $3, 'Prospect', $4, $5, $6, $7, $7)
-                    """, lead_id, f"Inbound Call ({from_number})", from_number,
-                        PROSPECT_CALLBACKS_UNKNOWN_LIST_ID, to_number,
-                        DEFAULT_ORG_ID, now)
-                    display_name = from_number
-                    display_detail = "unknown caller"
-                    destination_label = "the Callbacks Unknown list"
-        else:
-            display_name = None
-            display_detail = None
+                        destination_label = (
+                            "the Callbacks Unknown list"
+                            if callback_list_id == PROSPECT_CALLBACKS_UNKNOWN_LIST_ID
+                            else "the callbacks list"
+                        )
+                        await conn.execute(
+                            "UPDATE leads SET list_id = $2, updated_at = $3 WHERE id = $1",
+                            lead_id, callback_list_id, datetime.now(timezone.utc).isoformat()
+                        )
+                    else:
+                        # Fallback: create a new Prospect on the Callbacks Unknown
+                        # queue so zero calls are lost. organization_id MUST be set
+                        # or tenant-scoped reads (GET /api/leads/{id}) hide the row
+                        # — the old INSERT omitted it, which is why the lead never
+                        # appeared in any callbacks list and the notification link
+                        # 404'd.
+                        lead_id = str(uuid.uuid4())
+                        now = datetime.now(timezone.utc).isoformat()
+                        await conn.execute("""
+                            INSERT INTO leads (
+                                id, address, owner_phone, kanban_stage, list_id,
+                                assigned_caller_id, organization_id, created_at, updated_at
+                            )
+                            VALUES ($1, $2, $3, 'Prospect', $4, $5, $6, $7, $7)
+                        """, lead_id, f"Inbound Call ({from_number})", from_number,
+                            PROSPECT_CALLBACKS_UNKNOWN_LIST_ID, to_number,
+                            DEFAULT_ORG_ID, now)
+                        display_name = from_number
+                        display_detail = "unknown caller"
+                        destination_label = "the Callbacks Unknown list"
+            else:
+                display_name = None
+                display_detail = None
 
-            # Prefer UPDATE of the row created on ring; INSERT if missing
-            if call_sid:
-                updated = await db.execute(
-                    """
-                    UPDATE call_logs
-                    SET disposition = $1,
-                        lead_id = COALESCE(lead_id, $2),
-                        agent_id = COALESCE(agent_id, $3)
-                    WHERE call_sid = $4
-                    """,
-                    disposition,
-                    lead_id,
-                    agent_id,
-                    call_sid,
-                )
-                if int(str(updated).split()[-1]) == 0:
-                    log_id = str(uuid.uuid4())
-                    now = datetime.now(timezone.utc).isoformat()
-                    await db.execute("""
-                        INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, disposition, created_at)
-                        VALUES ($1, $2, $3, $4, 'inbound', $5, $6)
-                        ON CONFLICT (call_sid) DO UPDATE SET disposition = EXCLUDED.disposition
-                    """, log_id, call_sid, lead_id, agent_id, disposition, now)
+                # Prefer UPDATE of the row created on ring; INSERT if missing
+                if call_sid:
+                    updated = await conn.execute(
+                        """
+                        UPDATE call_logs
+                        SET disposition = $1,
+                            lead_id = COALESCE(lead_id, $2),
+                            agent_id = COALESCE(agent_id, $3)
+                        WHERE call_sid = $4
+                        """,
+                        disposition,
+                        lead_id,
+                        agent_id,
+                        call_sid,
+                    )
+                    if int(str(updated).split()[-1]) == 0:
+                        log_id = str(uuid.uuid4())
+                        now = datetime.now(timezone.utc).isoformat()
+                        await conn.execute("""
+                            INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, disposition, created_at)
+                            VALUES ($1, $2, $3, $4, 'inbound', $5, $6)
+                            ON CONFLICT (call_sid) DO UPDATE SET disposition = EXCLUDED.disposition
+                        """, log_id, call_sid, lead_id, agent_id, disposition, now)
 
         # TwiML Voicemail Greeting with recording callback. When the caller's
         # org has disabled recording, return the greeting WITHOUT the <Record>
@@ -1634,7 +1653,16 @@ class CallService:
         webhook (proxy signature mismatch, downtime, Twilio hiccup) would
         otherwise strand the row as 'active' forever. Idempotent and guarded
         so it only ever touches rows still marked 'active'.
+
+        Throttled: list_active_calls is polled, so the sweep runs at most once
+        per ACTIVE_CALL_SWEEP_MIN_INTERVAL_SECONDS (module-level, process-wide).
         """
+        global _last_active_call_sweep_at
+        now_monotonic = time.monotonic()
+        if now_monotonic - _last_active_call_sweep_at < ACTIVE_CALL_SWEEP_MIN_INTERVAL_SECONDS:
+            return
+        _last_active_call_sweep_at = now_monotonic
+
         now = datetime.now(timezone.utc)
         cutoff = (now - MAX_ACTIVE_CALL_DURATION).isoformat()
         await self.db.execute(

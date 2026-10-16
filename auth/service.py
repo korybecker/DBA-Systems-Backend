@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 import os
+import threading
 import time
 import uuid
 
@@ -38,7 +39,14 @@ _DUMMY_HASH = bcrypt.hashpw(b"timing-equalization", bcrypt.gensalt())
 # rejected until their natural expiry, then purged. Process-local by design —
 # matches the single-worker deployment; the live operator reload in
 # get_current_user remains the deactivation backstop.
+#
+# Process-local, so a logout on one worker is invisible to another. Hardening
+# that (a persisted `revoked_tokens(jti, exp)` table checked inside
+# verify_token) is a schema + infra change tracked separately; it is NOT
+# implemented here. A lock is still required: the dict is read/written from
+# the threadpool that runs sync request handlers.
 _revoked_tokens: dict[str, float] = {}
+_revoked_lock = threading.Lock()
 
 
 def revoke_token(jti: Optional[str], exp: Optional[int]) -> None:
@@ -49,15 +57,19 @@ def revoke_token(jti: Optional[str], exp: Optional[int]) -> None:
     if not jti or not exp:
         return
     now = time.time()
-    # Lazy purge keeps the dict bounded to unexpired revoked tokens.
-    expired = [key for key, expiry in _revoked_tokens.items() if expiry <= now]
-    for key in expired:
-        del _revoked_tokens[key]
-    _revoked_tokens[jti] = float(exp)
+    with _revoked_lock:
+        # Lazy purge keeps the dict bounded to unexpired revoked tokens.
+        expired = [key for key, expiry in _revoked_tokens.items() if expiry <= now]
+        for key in expired:
+            del _revoked_tokens[key]
+        _revoked_tokens[jti] = float(exp)
 
 
 def _is_revoked(jti: Optional[str]) -> bool:
-    return bool(jti) and jti in _revoked_tokens
+    if not jti:
+        return False
+    with _revoked_lock:
+        return jti in _revoked_tokens
 
 
 class AccountDeactivatedError(Exception):

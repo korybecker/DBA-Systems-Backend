@@ -1,6 +1,7 @@
 # backend/documenso/service.py
 
 import asyncio
+import hashlib
 import os
 import json as _json
 import logging
@@ -15,6 +16,7 @@ import httpx
 from fastapi import BackgroundTasks
 from jinja2 import TemplateSyntaxError
 
+from core.db import transaction
 from core.models import DEFAULT_ORG_ID
 from core.storage import R2Storage, get_storage
 from documents.schemas import TEMPLATE_KEY_TO_DEAL_TYPE
@@ -23,6 +25,19 @@ from resend.service import ResendService
 from .schemas import DraftOfferRequest, PreviewOfferRequest, SendOfferRequest
 
 logger = logging.getLogger("documenso")
+
+
+def _dispatch_idempotency_key(
+    lead_id: Optional[str], template_key: str, canonical_terms_json: str
+) -> str:
+    """
+    Deterministic key for one offer/draft dispatch. Derived from the inputs
+    that fully determine the document (lead + template + canonical terms), so a
+    legitimately different offer still dispatches while a retry of the same one
+    is deduped by the documents.idempotency_key partial unique index.
+    """
+    raw = f"{lead_id or ''}:{template_key}:{canonical_terms_json}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 BUYER_NAME = "Acquisitions Manager"
 BUYER_EMAIL = "acquisitions@drivenbyassets.com"
@@ -815,6 +830,63 @@ class OfferService:
             )
         return {"template_key": template_key, "html_content": html_content}
 
+    async def _reserve_document_dispatch(
+        self,
+        *,
+        organization_id: Optional[str],
+        lead_id: Optional[str],
+        kind: str,
+        template_key: str,
+        title: str,
+        created_by: Optional[str],
+        payload_json: str,
+        recipient_json: str,
+        idempotency_key: str,
+    ) -> Tuple[str, Optional[str], Optional[str]]:
+        """
+        Persist a 'queued' documents row for this exact offer/draft BEFORE the
+        external provider is called (persist-before-send), so a retry cannot
+        mint a second legally binding envelope / draft email.
+
+        Returns (doc_id, existing_status, existing_envelope_id):
+          - fresh reservation  -> (new_id, None, None)
+          - idempotency hit    -> (existing_id, existing_status, existing_document_id)
+
+        The caller short-circuits when the existing status is not 'queued'
+        (already dispatched); a 'queued' hit means a previous attempt crashed
+        before/around dispatch, so the same row is reused rather than a second
+        one inserted.
+        """
+        now_iso = datetime.now(timezone.utc).isoformat()
+        new_id = str(uuid.uuid4())
+        async with transaction(self.db) as conn:
+            inserted = await conn.fetchrow(
+                """
+                INSERT INTO documents (
+                    id, organization_id, lead_id, kind, template_key, title, status,
+                    created_by, payload_json, recipient_json, idempotency_key,
+                    created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,'queued',$7,$8,$9,$10,$11,$11)
+                ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+                RETURNING id
+                """,
+                new_id, organization_id, lead_id, kind, template_key, title,
+                created_by, payload_json, recipient_json, idempotency_key, now_iso,
+            )
+            if inserted is not None:
+                return str(inserted["id"]), None, None
+            existing = await conn.fetchrow(
+                "SELECT id, status, documenso_document_id FROM documents WHERE idempotency_key = $1",
+                idempotency_key,
+            )
+        if existing is None:
+            return new_id, None, None
+        return (
+            str(existing["id"]),
+            existing.get("status"),
+            existing.get("documenso_document_id"),
+        )
+
     async def send_draft_offer(self, req: DraftOfferRequest, organization_id: Optional[str] = None) -> dict:
         """
         Review-and-Trigger draft path: compile the Jinja HTML, render a flat PDF
@@ -834,6 +906,45 @@ class OfferService:
         earnest_money, closing_days, due_diligence_days = await self._resolve_contract_economics(
             req, contract_type, organization_id
         )
+
+        # Persist-before-send: reserve the documents row (idempotency key) BEFORE
+        # rendering/emailing, so a retry with identical inputs cannot send a
+        # second draft email. A row already dispatched short-circuits.
+        template_key = self._resolve_template_key(req, contract_type)
+        payload_json = _json.dumps({
+            "purchase_price": req.purchase_price,
+            "earnest_money": earnest_money,
+            "closing_days": closing_days,
+            "due_diligence_days": due_diligence_days,
+            "creative_deal": req.creative_deal,
+            "novation_deal": req.novation_deal,
+        })
+        recipient_json = _json.dumps({"to_email": req.agent_email, "agent_name": req.agent_name, "seller_email": req.seller_email})
+        title = f"Draft — {lead_data.get('address') or lead_id or 'Manual Document'} (${req.purchase_price:,.0f})"
+        idempotency_key = _dispatch_idempotency_key(lead_id, template_key, payload_json)
+
+        doc_id, existing_status, _existing_envelope = await self._reserve_document_dispatch(
+            organization_id=organization_id,
+            lead_id=lead_id,
+            kind="draft",
+            template_key=template_key,
+            title=title,
+            created_by=None,
+            payload_json=payload_json,
+            recipient_json=recipient_json,
+            idempotency_key=idempotency_key,
+        )
+        if existing_status not in (None, "queued"):
+            # This exact draft was already emailed: reuse the stored dispatch,
+            # never send a duplicate.
+            return {
+                "status": "success",
+                "lead_id": lead_id,
+                "draft_sent_to": req.agent_email,
+                "mock": False,
+                "contract_type": contract_type,
+            }
+
         pdf_bytes = await self._render_offer_pdf(
             lead_id=lead_id,
             lead_data=lead_data,
@@ -880,50 +991,25 @@ class OfferService:
             # side effects exist on this path by construction.
             raise OfferError(status_code=502, detail=str(e))
 
-        # Persist a draft audit marker only — the kanban stage does not move and no
-        # envelope state is written on this path. Manual-entry docs (lead_id None)
-        # have no lead row to stamp.
-        if lead_id:
-            await self.db.execute("""
-                UPDATE leads
-                SET draft_sent_at = $1,
-                    updated_at = $1
-                WHERE id = $2
-            """, now.isoformat(), lead_id)
-
-        # ── Document library: record the draft as an org-scoped document row
-        #    so it appears in per-lead history and the dashboard widget.
-        #    Best-effort: legacy test fakes may lack the table; ignore then.
-        try:
-            template_key = self._resolve_template_key(req, contract_type)
-            doc_id = str(uuid.uuid4())
-            payload_json = _json.dumps({
-                "purchase_price": req.purchase_price,
-                "earnest_money": earnest_money,
-                "closing_days": closing_days,
-                "due_diligence_days": due_diligence_days,
-                "creative_deal": req.creative_deal,
-                "novation_deal": req.novation_deal,
-            })
-            recipient_json = _json.dumps({"to_email": req.agent_email, "agent_name": req.agent_name, "seller_email": req.seller_email})
-            title = f"Draft — {lead_data.get('address') or lead_id or 'Manual Document'} (${req.purchase_price:,.0f})"
-            await self.db.execute(
-                """
-                INSERT INTO documents (
-                    id, organization_id, lead_id, kind, template_key, title, status,
-                    created_by, payload_json, recipient_json, created_at, updated_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11)
-                ON CONFLICT (id) DO NOTHING
-                """,
-                doc_id, organization_id, lead_id, "draft", template_key, title, "draft_sent",
-                None, payload_json, recipient_json, now.isoformat(),
+        # Persist the draft audit marker (lead ratchet) and flip the reserved
+        # document row to draft_sent with its timeline event, all together. The
+        # ratchet only happens after a successful send (never on failure).
+        async with transaction(self.db) as conn:
+            if lead_id:
+                await conn.execute("""
+                    UPDATE leads
+                    SET draft_sent_at = $1,
+                        updated_at = $1
+                    WHERE id = $2
+                """, now.isoformat(), lead_id)
+            await conn.execute(
+                "UPDATE documents SET status = $2, updated_at = $3 WHERE id = $1",
+                doc_id, "draft_sent", now.isoformat(),
             )
-            await self.db.execute(
+            await conn.execute(
                 "INSERT INTO document_events (id, document_id, event_type, actor, created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO NOTHING",
                 str(uuid.uuid4()), doc_id, "draft_sent", None, now.isoformat(),
             )
-        except Exception:
-            pass
 
         return {
             "status": "success",
@@ -969,6 +1055,49 @@ class OfferService:
             req, contract_type, organization_id
         )
 
+        # Persist-before-send: reserve the envelope row (idempotency key) BEFORE
+        # rendering/dispatching, so a retry with identical inputs cannot mint a
+        # second legally binding envelope. A row already dispatched short-circuits.
+        template_key = self._resolve_template_key(req, contract_type)
+        title = f"Offer — {lead_data.get('address') or lead_id or 'Manual Document'} (${req.purchase_price:,.0f})"
+        payload_json = _json.dumps({
+            "purchase_price": req.purchase_price,
+            "earnest_money": earnest_money,
+            "closing_days": closing_days,
+            "due_diligence_days": due_diligence_days,
+            "require_agent_signature": effective_agent_signature,
+            "creative_deal": req.creative_deal,
+            "novation_deal": req.novation_deal,
+        })
+        recipient_json = _json.dumps({
+            "seller_name": req.seller_name, "seller_email": req.seller_email,
+            "agent_name": req.agent_name if effective_agent_signature else None,
+            "agent_email": req.agent_email if effective_agent_signature else None,
+        })
+        idempotency_key = _dispatch_idempotency_key(lead_id, template_key, payload_json)
+
+        doc_id, existing_status, existing_envelope = await self._reserve_document_dispatch(
+            organization_id=organization_id,
+            lead_id=lead_id,
+            kind="envelope",
+            template_key=template_key,
+            title=title,
+            created_by=operator_id,
+            payload_json=payload_json,
+            recipient_json=recipient_json,
+            idempotency_key=idempotency_key,
+        )
+        if existing_status not in (None, "queued"):
+            # This exact offer was already dispatched: reuse the stored envelope,
+            # never create a second one.
+            return {
+                "status": "success",
+                "lead_id": lead_id,
+                "document_id": existing_envelope or "",
+                "mock": False,
+                "contract_type": contract_type,
+            }
+
         pdf_bytes = await self._render_offer_pdf(
             lead_id=lead_id,
             lead_data=lead_data,
@@ -1001,71 +1130,45 @@ class OfferService:
         )
         document_id = documenso_res["document_id"]
 
-        # Commit state, document tracking, and offer economics to database.
-        # The offer cannot be generated without being submitted, so the lead
-        # skips the removed 'Offer Generated' stage and lands directly on
-        # 'Offer Submitted'. offer_submitted_at is a COALESCE ratchet: a
-        # re-sent envelope never moves the original submission timestamp.
-        # Manual-entry docs (lead_id None) skip the lead/stage writes entirely.
-        if lead_id:
-            current_stage = await self.db.fetchval(
-                "SELECT kanban_stage FROM leads WHERE id = $1", lead_id
+        # Commit lead state, funnel audit, and the reserved document row's
+        # dispatch metadata together. The offer cannot be generated without
+        # being submitted, so the lead skips the removed 'Offer Generated' stage
+        # and lands directly on 'Offer Submitted'. offer_submitted_at is a
+        # COALESCE ratchet: a re-sent envelope never moves the original
+        # submission timestamp. Manual-entry docs (lead_id None) skip the
+        # lead/stage writes entirely.
+        async with transaction(self.db) as conn:
+            if lead_id:
+                current_stage = await conn.fetchval(
+                    "SELECT kanban_stage FROM leads WHERE id = $1", lead_id
+                )
+
+                await conn.execute("""
+                    UPDATE leads
+                    SET kanban_stage = 'Offer Submitted',
+                        updated_at = $1,
+                        documenso_document_id = $2,
+                        offer_price = $3,
+                        offer_sent_at = $1,
+                        offer_submitted_at = COALESCE(offer_submitted_at, $1)
+                    WHERE id = $4
+                """, now_iso, document_id, int(round(req.purchase_price * 100)), lead_id)
+
+                # Funnel audit trail — only record actual transitions (operator-driven)
+                if current_stage and current_stage != "Offer Submitted":
+                    await conn.execute("""
+                        INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                        VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
+                    """, str(uuid.uuid4()), lead_id, current_stage, operator_id, now_iso)
+
+            await conn.execute(
+                "UPDATE documents SET status = $2, documenso_document_id = $3, updated_at = $4 WHERE id = $1",
+                doc_id, "sent", document_id, now_iso,
             )
-
-            await self.db.execute("""
-                UPDATE leads
-                SET kanban_stage = 'Offer Submitted',
-                    updated_at = $1,
-                    documenso_document_id = $2,
-                    offer_price = $3,
-                    offer_sent_at = $1,
-                    offer_submitted_at = COALESCE(offer_submitted_at, $1)
-                WHERE id = $4
-            """, now_iso, document_id, int(round(req.purchase_price * 100)), lead_id)
-
-            # Funnel audit trail — only record actual transitions (operator-driven)
-            if current_stage and current_stage != "Offer Submitted":
-                await self.db.execute("""
-                    INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
-                    VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
-                """, str(uuid.uuid4()), lead_id, current_stage, operator_id, now_iso)
-
-        # ── Document library: persist the envelope row + initial event.
-        try:
-            template_key = self._resolve_template_key(req, contract_type)
-            title = f"Offer — {lead_data.get('address') or lead_id or 'Manual Document'} (${req.purchase_price:,.0f})"
-            payload_json = _json.dumps({
-                "purchase_price": req.purchase_price,
-                "earnest_money": earnest_money,
-                "closing_days": closing_days,
-                "due_diligence_days": due_diligence_days,
-                "require_agent_signature": effective_agent_signature,
-                "creative_deal": req.creative_deal,
-                "novation_deal": req.novation_deal,
-            })
-            recipient_json = _json.dumps({
-                "seller_name": req.seller_name, "seller_email": req.seller_email,
-                "agent_name": req.agent_name if effective_agent_signature else None,
-                "agent_email": req.agent_email if effective_agent_signature else None,
-            })
-            doc_id = str(uuid.uuid4())
-            await self.db.execute(
-                """
-                INSERT INTO documents (
-                    id, organization_id, lead_id, kind, template_key, title, status,
-                    documenso_document_id, created_by, payload_json, recipient_json, created_at, updated_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12)
-                ON CONFLICT (id) DO NOTHING
-                """,
-                doc_id, organization_id, lead_id, "envelope", template_key, title, "sent",
-                document_id, operator_id, payload_json, recipient_json, now_iso,
-            )
-            await self.db.execute(
+            await conn.execute(
                 "INSERT INTO document_events (id, document_id, event_type, actor, created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO NOTHING",
                 str(uuid.uuid4()), doc_id, "sent", operator_id, now_iso,
             )
-        except Exception:
-            pass
 
         return {
             "status": "success",
@@ -1346,28 +1449,54 @@ class OfferService:
                     doc_id
                 )
 
-                # Update the lead kanban stage and contract signed timestamp
-                await self.db.execute("""
-                    UPDATE leads
-                    SET kanban_stage = 'Under Contract',
-                        contract_signed_at = $1,
-                        updated_at = $1
-                    WHERE documenso_document_id = $2
-                """, now_iso, doc_id)
+                # Compare-and-swap the transition: exactly one delivery wins. A
+                # concurrent delivery or a webhook retry finds the stage already
+                # 'Under Contract' (or loses the row race) and claims nothing, so
+                # the audit row, buyer blast, and notification fire exactly once.
+                claimed = False
+                if lead_row:
+                    observed = lead_row["kanban_stage"]
+                    async with transaction(self.db) as conn:
+                        if observed != "Under Contract":
+                            claimed_row = await conn.fetchrow(
+                                """
+                                UPDATE leads
+                                SET kanban_stage = 'Under Contract',
+                                    contract_signed_at = COALESCE(contract_signed_at, $2),
+                                    updated_at = $2
+                                WHERE id = $1 AND deleted_at IS NULL AND kanban_stage = $3
+                                RETURNING id
+                                """,
+                                lead_row["id"], now_iso, observed,
+                            )
+                            if claimed_row is not None:
+                                claimed = True
+                                # Funnel audit trail (system transition, no operator)
+                                await conn.execute("""
+                                    INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                                    VALUES ($1, $2, $3, 'Under Contract', NULL, $4)
+                                """, str(uuid.uuid4()), lead_row["id"], observed, now_iso)
+                        else:
+                            # Already Under Contract: refresh the signed-at ratchet
+                            # without touching the stage or re-running side effects.
+                            await conn.execute(
+                                """
+                                UPDATE leads
+                                SET contract_signed_at = COALESCE(contract_signed_at, $2),
+                                    updated_at = $2
+                                WHERE id = $1
+                                """,
+                                lead_row["id"], now_iso,
+                            )
 
-                # Funnel audit trail (system-driven transition, no operator)
-                if lead_row and lead_row["kanban_stage"] != "Under Contract":
-                    await self.db.execute("""
-                        INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
-                        VALUES ($1, $2, $3, 'Under Contract', NULL, $4)
-                    """, str(uuid.uuid4()), lead_row["id"], lead_row["kanban_stage"], now_iso)
-
+                if claimed:
                     # Automated buyer blast: every buyer whose markets contain
                     # this lead's market gets emailed by the background worker.
-                    # Fires only on the actual transition (webhook retries find
-                    # the stage already 'Under Contract' and skip). Best-effort
-                    # and idempotent — failures never fail the webhook ACK,
-                    # mirroring the archive step below.
+                    # Fires only for the winning transition. Best-effort and
+                    # idempotent — failures never fail the webhook ACK,
+                    # mirroring the archive step below. Runs AFTER the
+                    # transaction commits (enqueue_blast acquires its own
+                    # connection).
                     try:
                         from buyers.service import BuyerService
                         await BuyerService(self.db).enqueue_blast(
@@ -1383,8 +1512,7 @@ class OfferService:
 
                     # In-app notification: every active operator in the lead's
                     # org learns a contract was signed. Best-effort and
-                    # idempotent (per-recipient dedupe key on lead id), and
-                    # gated on the actual stage transition like the blast.
+                    # idempotent (per-recipient dedupe key on lead id).
                     await self._emit_notification(
                         event_type="contract.signed",
                         organization_id=lead_row["organization_id"],

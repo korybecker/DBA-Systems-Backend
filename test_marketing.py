@@ -226,6 +226,16 @@ class FakeDB:
         if "SELECT * FROM marketing_entries WHERE id = $1" in q:
             row = self.entries.get(params[0])
             return dict(row) if row else None
+        # process_entry_sends atomic claim (RETURNING)
+        if "UPDATE marketing_sends" in q and "SET claimed_at = $2" in q and "RETURNING" in q:
+            send = self.sends.get(params[0])
+            if not send or send.get("status") != "queued":
+                return None
+            claimed_at = send.get("claimed_at")
+            if claimed_at is not None and claimed_at >= params[2]:
+                return None
+            send["claimed_at"] = params[1]
+            return dict(send)
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     def _joined(self, row: dict) -> dict:
@@ -760,6 +770,72 @@ def test_process_entry_sends_marks_sent():
     assert row["status"] == "sent" and row["error"] == "mock"
 
 
+def test_process_entry_sends_claims_atomically(monkeypatch):
+    """Two dispatches of the same entry must email each queued row exactly once."""
+    from resend.service import ResendService
+
+    db = FakeDB()
+    db.add_buyer("b1", email="b1@x.com", markets=[{"city": "Dallas", "state": "TX"}])
+    db.add_buyer("b2", email="b2@x.com", markets=[{"city": "Dallas", "state": "TX"}])
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1",
+                                  market_city="Dallas", market_state="TX"))
+    _run(svc.store_document(entry["id"], "f.pdf", "application/pdf", b"%PDF x", "org-1"))
+    _run(svc.queue_send(entry["id"], "buyer", organization_id="org-1"))
+
+    sent: list[str] = []
+
+    async def fake_send_html(self, **kwargs):
+        sent.append(kwargs["to_email"])
+        return {"mock": True}
+
+    monkeypatch.setattr(ResendService, "send_html", fake_send_html)
+
+    first = _run(svc.process_entry_sends(entry["id"]))
+    # Second dispatch: every row is already claimed/sent -> nothing to send.
+    second = _run(svc.process_entry_sends(entry["id"]))
+
+    assert first == {"sent": 2, "failed": 0}
+    assert second == {"sent": 0, "failed": 0}
+    assert sorted(sent) == ["b1@x.com", "b2@x.com"]
+
+
+def test_process_entry_sends_reclaims_stale_claim(monkeypatch):
+    """A crashed claim older than the stale window is re-claimable; a fresh one is not."""
+    from resend.service import ResendService
+
+    db = FakeDB()
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1",
+                                  market_city="Dallas", market_state="TX"))
+    _run(svc.store_document(entry["id"], "f.pdf", "application/pdf", b"%PDF x", "org-1"))
+
+    base = {
+        "entry_id": entry["id"], "organization_id": "org-1", "audience": "buyer",
+        "recipient_name": "B", "unsubscribe_token": "t",
+        "created_at": "2026-01-01T00:00:00Z", "status": "queued",
+        "error": None, "sent_at": None,
+    }
+    db.sends["stale"] = {**base, "id": "stale", "recipient_email": "stale@x.com",
+                         "claimed_at": "2000-01-01T00:00:00+00:00"}
+    db.sends["fresh"] = {**base, "id": "fresh", "recipient_email": "fresh@x.com",
+                         "claimed_at": "2999-01-01T00:00:00+00:00"}
+
+    sent: list[str] = []
+
+    async def fake_send_html(self, **kwargs):
+        sent.append(kwargs["to_email"])
+        return {"mock": True}
+
+    monkeypatch.setattr(ResendService, "send_html", fake_send_html)
+
+    result = _run(svc.process_entry_sends(entry["id"]))
+    # Only the stale claim is reclaimed and dispatched.
+    assert result == {"sent": 1, "failed": 0}
+    assert sent == ["stale@x.com"]
+    assert db.sends["fresh"]["status"] == "queued"
+
+
 def test_agent_offer_send_marks_covered_leads_draft_sent(monkeypatch):
     """A dispatched agent offer advances each covered listing to 'Draft Sent'."""
     from leads.service import LeadService
@@ -961,9 +1037,13 @@ def test_router_unsubscribe_endpoints():
     bad = _run(unsubscribe_get(req, "buyer@example.com", "bad"))
     assert bad.status_code == 400
 
+    # GET is READ-ONLY: a mailbox link scanner prefetching the one-click URL
+    # must not change subscription state.
     ok = _run(unsubscribe_get(req, "buyer@example.com", token))
     assert ok.status_code == 200
-    assert "buyer@example.com" in db.unsubscribes
+    assert "buyer@example.com" not in db.unsubscribes
+    assert ok.headers["cache-control"] == "no-store"
+    assert "unsubscribe" in ok.body.decode().lower()
 
     with pytest.raises(HTTPException) as exc:
         _run(unsubscribe_post(req, "x@example.com", "bad"))
@@ -971,6 +1051,8 @@ def test_router_unsubscribe_endpoints():
 
     good = _run(unsubscribe_post(req, "x@example.com", build_unsubscribe_token("x@example.com")))
     assert good.status == "unsubscribed"
+    # The POST one-click endpoint is the sole mutating path.
+    assert "x@example.com" in db.unsubscribes
 
 
 # ─────────────────────────────────────────────────────────────────────────────

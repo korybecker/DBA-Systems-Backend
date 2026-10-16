@@ -71,6 +71,29 @@ class MockDB:
             if row and row["deleted_at"] is None:
                 return row
             return None
+        # ingest-key idempotent lead insert (ON CONFLICT ... DO NOTHING)
+        if "INSERT INTO leads" in query and "ingest_key" in query:
+            ingest_key = params[-1]
+            for row in self.leads.values():
+                if row.get("ingest_key") == ingest_key:
+                    return None  # conflict -> no row returned
+            self.leads[params[0]] = {
+                "id": params[0], "agent_id": params[8],
+                "address": params[2], "source_url": params[1],
+                "ingest_key": ingest_key,
+            }
+            return {"id": params[0]}
+        if "SELECT id FROM leads WHERE ingest_key" in query:
+            for row in self.leads.values():
+                if row.get("ingest_key") == params[0]:
+                    return {"id": row["id"]}
+            return None
+        # advisory-locked AGENT campaign-list lookup
+        if "FROM campaign_lists WHERE name = $1" in query:
+            for row in self.campaign_lists.values():
+                if row["name"] == params[0]:
+                    return {"id": row["id"]}
+            return None
         raise AssertionError(f"Unexpected fetchrow: {query}")
 
     async def fetchval(self, query, *params):
@@ -82,6 +105,8 @@ class MockDB:
         raise AssertionError(f"Unexpected fetchval: {query}")
 
     async def execute(self, query, *params):
+        if "pg_advisory_xact_lock" in query:
+            return "SELECT 1"
         if query.strip().startswith("INSERT INTO agents"):
             row = {
                 "id": params[0], "full_name": params[1], "phone": params[2],
@@ -196,6 +221,20 @@ async def _trashed_agent_rescrape_restores_and_links():
     assert db.agents["trashed-jane"]["deleted_at"] is None, "agent not restored from trash"
 
 
+async def _identical_post_twice_yields_one_lead():
+    db = MockDB()
+    first = await ingest_lead(make_request(db), payload(
+        "123 Main St, Saint Louis, MO 63111", "Jane Agent",
+        "jane.agent.3145551234@scraped.com", "314-555-1234"))
+    # A re-delivered bookmarklet POST (same normalized address + source_url)
+    # conflicts on the ingest_key partial unique index and echoes the original.
+    second = await ingest_lead(make_request(db), payload(
+        "123 Main St, Saint Louis, MO 63111", "Jane Agent",
+        "jane.agent.3145551234@scraped.com", "314-555-1234"))
+    assert len(db.leads) == 1, "duplicate lead created on re-delivered ingest"
+    assert second.lead_id == first.lead_id
+
+
 # Sync wrappers so the tests run under plain pytest (no pytest-asyncio dependency)
 def test_first_scrape_creates_agent_and_links_lead():
     asyncio.run(_first_scrape_creates_agent_and_links_lead())
@@ -215,6 +254,10 @@ def test_no_phone_scrape_matched_by_scraped_name():
 
 def test_trashed_agent_rescrape_restores_and_links():
     asyncio.run(_trashed_agent_rescrape_restores_and_links())
+
+
+def test_identical_post_twice_yields_one_lead():
+    asyncio.run(_identical_post_twice_yields_one_lead())
 
 
 if __name__ == "__main__":
