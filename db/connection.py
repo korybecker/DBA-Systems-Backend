@@ -148,9 +148,8 @@ async def init_database() -> None:
                 raw_description TEXT,
                 kanban_stage TEXT NOT NULL DEFAULT 'Prospect'
                     CHECK (kanban_stage IN (
-                        'Prospect', 'Agent Listing', 'Ingested',
-                        'Verbal Offer Submitted', 'Offer Submitted',
-                        'Under Contract', 'Sent to Buyers'
+                        'Prospect', 'Agent Listing', 'Ingested', 'Draft Sent',
+                        'Offer Submitted', 'Under Contract', 'Sent to Buyers'
                     )),
                 estimated_repairs INTEGER,
                 hvac_condition TEXT CHECK (hvac_condition IN ('Good', 'Fair', 'Poor')),

@@ -445,11 +445,14 @@ class AnalyticsService:
         # 'Dead' was removed (migration 018) — trash replaces it. 'Sent to
         # Buyers' (migration 019) is the buyer-blaster automation stage: a
         # lead advances here after its Under Contract deal is emailed to the
-        # buyers in the lead's market, so the funnel ends there. 'Verbal Offer
-        # Submitted' (migration 044) sits between 'Ingested' and 'Offer
-        # Submitted': recording a verbal offer graduates an Ingested lead here.
+        # buyers in the lead's market, so the funnel ends there. 'Draft Sent'
+        # (migration 054) sits between 'Ingested' and 'Offer Submitted': the
+        # Marketing page emails a draft contract to the listing agent and
+        # advances each covered lead here. The 'Verbal Offer Submitted' stage
+        # (migration 044) was retired in 054 — a verbal offer is now a marker,
+        # not a funnel step.
         stage_order = [
-            "Prospect", "Agent Listing", "Ingested", "Verbal Offer Submitted",
+            "Prospect", "Agent Listing", "Ingested", "Draft Sent",
             "Offer Submitted", "Under Contract", "Sent to Buyers",
         ]
         lead_funnel = []
@@ -467,8 +470,8 @@ class AnalyticsService:
         lead_conversions = []
         funnel_pairs = [
             ("Prospect", "Ingested"),
-            ("Ingested", "Verbal Offer Submitted"),
-            ("Verbal Offer Submitted", "Offer Submitted"),
+            ("Ingested", "Draft Sent"),
+            ("Draft Sent", "Offer Submitted"),
             ("Offer Submitted", "Under Contract"),
             ("Under Contract", "Sent to Buyers"),
         ]

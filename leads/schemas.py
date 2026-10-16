@@ -25,11 +25,14 @@ from facebook_leads.ad_creatives import resolve_ad_creative
 # removed — trash (soft delete) replaces it. 'Sent to Buyers' was added
 # (migration 019): the buyer-blaster automation advances a lead here after
 # its Under Contract deal is emailed to the buyers in the lead's market.
-# 'Verbal Offer Submitted' was added (migration 044): recording a verbal offer
-# advances an 'Ingested' lead here so Ingested holds only fresh leads.)
+# 'Verbal Offer Submitted' (migration 044) was retired in migration 054: a
+# verbal offer is now a timestamp/badge on the lead's existing stage, not a
+# stage of its own. 'Draft Sent' was added in migration 054: the Marketing page
+# emails a draft contract to a listing agent and advances each covered lead here
+# so Ingested holds only fresh leads.)
 VALID_KANBAN_STAGES = frozenset([
     "Prospect", "Agent Listing", "Ingested",
-    "Verbal Offer Submitted", "Offer Submitted", "Drip Follow-up",
+    "Draft Sent", "Offer Submitted", "Drip Follow-up",
     "Under Contract", "Sent to Buyers"
 ])
 
@@ -41,7 +44,7 @@ VALID_KANBAN_STAGES = frozenset([
 # longer fetches the whole table just to discard these stages client-side.
 BOARD_KANBAN_STAGES = (
     "Ingested",
-    "Verbal Offer Submitted",
+    "Draft Sent",
     "Offer Submitted",
     "Under Contract",
     "Sent to Buyers",
@@ -315,6 +318,14 @@ class BoardLeadCard(BaseModel):
     lead_source: Optional[str] = None
     kanban_stage: str
     created_at: str
+    # Agent attribution drives the board's per-stage agent grouping (one card
+    # per agent, expandable to its properties). Null for off-market leads with
+    # no referring agent, which stay individual cards.
+    agent_id: Optional[str] = None
+    agent_name: Optional[str] = None
+    # Verbal-offer marker (migration 054 retired its stage): rendered as a badge
+    # so the info survives without a dedicated column.
+    verbal_offer_given_at: Optional[str] = None
 
     @field_validator('listed_price', mode='before')
     @classmethod

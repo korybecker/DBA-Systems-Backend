@@ -117,11 +117,13 @@ async def _board_query_is_slim_and_stage_scoped():
     await LeadService(db).get_board_leads(organization_id="org-1")
     sql = db.queries[-1]
     assert "kanban_stage = ANY($1)" in sql
-    assert "AND organization_id = $2" in sql
+    assert "AND leads.organization_id = $2" in sql
     # Slim projection: no fat columns, no per-row call_logs join.
     assert "call_logs" not in sql
     assert "raw_description" not in sql
     assert "notes" not in sql
+    # Agent attribution rides along for the board's per-stage agent grouping.
+    assert "agent_name" in sql
     assert db.params[-1][0] == list(BOARD_KANBAN_STAGES)
 
 
@@ -172,6 +174,9 @@ def test_board_endpoint_returns_slim_converted_cards():
                 "lead_source": "Facebook",
                 "kanban_stage": "Ingested",
                 "created_at": "2026-09-15T00:00:00.000Z",
+                "agent_id": "agent-1",
+                "agent_name": "Agent Ann",
+                "verbal_offer_given_at": "2026-09-16T00:00:00.000Z",
             }
         ]
     )
@@ -186,6 +191,10 @@ def test_board_endpoint_returns_slim_converted_cards():
     assert card["id"] == "lead-1"
     assert card["listed_price"] == 2500.0  # dollars
     assert card["kanban_stage"] == "Ingested"
+    # Agent attribution + verbal marker feed the board grouping/badge.
+    assert card["agent_id"] == "agent-1"
+    assert card["agent_name"] == "Agent Ann"
+    assert card["verbal_offer_given_at"] == "2026-09-16T00:00:00.000Z"
     # Slim payload: heavy fields are absent.
     assert "notes" not in card
     assert "raw_description" not in card

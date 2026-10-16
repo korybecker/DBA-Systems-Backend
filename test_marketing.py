@@ -760,6 +760,67 @@ def test_process_entry_sends_marks_sent():
     assert row["status"] == "sent" and row["error"] == "mock"
 
 
+def test_agent_offer_send_marks_covered_leads_draft_sent(monkeypatch):
+    """A dispatched agent offer advances each covered listing to 'Draft Sent'."""
+    from leads.service import LeadService
+
+    db = FakeDB()
+    db.add_agent("a1", full_name="Ann", email="ann@x.com")
+    db.add_lead("l1", address="1 A St, Dallas, TX 75201")
+    db.add_lead("l2", address="2 B St, Dallas, TX 75201")
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("agent_offer", organization_id="org-1",
+                                  agent_id="a1", created_by="admin"))
+    _stub_render(monkeypatch)
+    _run(svc.generate_entry_documents(
+        entry["id"],
+        [{"lead_id": "l1", "purchase_price": 100000},
+         {"lead_id": "l2", "purchase_price": 200000}],
+        terms={}, organization_id="org-1", created_by="admin",
+    ))
+    _run(svc.queue_send(entry["id"], "agent", organization_id="org-1"))
+
+    calls: list[tuple] = []
+
+    async def fake_mark(self, lead_id, operator_id=None, organization_id=None):
+        calls.append((lead_id, operator_id, organization_id))
+        return {"id": lead_id, "kanban_stage": "Draft Sent", "draft_sent_at": "now"}
+
+    monkeypatch.setattr(LeadService, "mark_draft_sent", fake_mark)
+
+    result = _run(svc.process_entry_sends(entry["id"]))
+    assert result == {"sent": 1, "failed": 0}
+    # Both covered listings are marked, with the entry's creator + org threaded.
+    assert {c[0] for c in calls} == {"l1", "l2"}
+    assert all(c[1] == "admin" for c in calls)
+    assert all(c[2] == "org-1" for c in calls)
+
+
+def test_buyer_broadcast_send_does_not_mark_draft_sent(monkeypatch):
+    """Buyer broadcasts are not drafts-to-agents; no lead is advanced."""
+    from leads.service import LeadService
+
+    db = FakeDB()
+    db.add_buyer("b1", email="b1@x.com", markets=[{"city": "Dallas", "state": "TX"}])
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1",
+                                  market_city="Dallas", market_state="TX"))
+    _run(svc.store_document(entry["id"], "f.pdf", "application/pdf", b"%PDF x", "org-1"))
+    _run(svc.queue_send(entry["id"], "buyer", organization_id="org-1"))
+
+    calls: list[tuple] = []
+
+    async def fake_mark(self, lead_id, operator_id=None, organization_id=None):
+        calls.append((lead_id, operator_id, organization_id))
+        return None
+
+    monkeypatch.setattr(LeadService, "mark_draft_sent", fake_mark)
+
+    result = _run(svc.process_entry_sends(entry["id"]))
+    assert result == {"sent": 1, "failed": 0}
+    assert calls == []
+
+
 def test_record_unsubscribe_idempotent():
     db = FakeDB()
     svc = MarketingService(db)

@@ -4,10 +4,10 @@ backend/test_verbal_offers.py
 End-to-end tests for the verbal-offer tracking feature:
 
   1. POST /api/leads/{id}/verbal-offer records the first verbal offer (200).
-     An 'Ingested' lead graduates to 'Verbal Offer Submitted' (migration 044)
-     so the Ingested column holds only fresh leads; a lead in any other stage
-     keeps its stage (forward-only — a verbal offer never regresses the
-     pipeline).
+     A verbal offer is a marker, not pipeline progress: it stamps the
+     timestamp (rendered as a card badge) and NEVER moves the lead's kanban
+     stage (migration 054 retired the 'Verbal Offer Submitted' stage), whatever
+     stage the lead is in.
   2. A second POST on the same lead (the lead-details button AND the power
      dialer button both firing) is idempotent: 200 with the ORIGINAL
      timestamp, never a second record.
@@ -185,27 +185,22 @@ class MockDB:
 
     async def execute(self, query, *params):
         q = " ".join(query.split())
-        # leads.record_verbal_offer atomic conditional UPDATE:
-        # params = (given_at, given_by, updated_at, lead_id[, organization_id])
+        # leads.record_verbal_offer atomic conditional UPDATE (pipeline-neutral):
+        # params = (given_at, given_by, lead_id[, organization_id])
         if q.startswith("UPDATE leads SET verbal_offer_given_at"):
-            lead = self.leads.get(params[3])
+            lead = self.leads.get(params[2])
             if not lead or lead.get("deleted_at") is not None:
                 return "UPDATE 0"
-            if "AND organization_id" in q and lead.get("organization_id") != params[4]:
+            if "AND organization_id" in q and lead.get("organization_id") != params[3]:
                 return "UPDATE 0"
             if lead.get("verbal_offer_given_at") is not None:
                 return "UPDATE 0"
             lead["verbal_offer_given_at"] = params[0]
             lead["verbal_offer_given_by"] = params[1]
-            # migration 044: recording the offer graduates an Ingested lead.
-            if lead.get("kanban_stage") == "Ingested":
-                lead["kanban_stage"] = "Verbal Offer Submitted"
-            lead["updated_at"] = params[2]
+            # migration 054: the stage is never touched — a verbal offer is a
+            # marker, not a funnel step.
+            lead["updated_at"] = params[0]
             return "UPDATE 1"
-        # migration 044: funnel-audit row for the Ingested -> Verbal Offer
-        # Submitted transition.
-        if q.startswith("INSERT INTO lead_stage_history"):
-            return "INSERT 0 1"
         raise AssertionError(f"Unexpected execute: {q}")
 
 
@@ -267,10 +262,10 @@ def test_verbal_offer_recording_is_idempotent():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Stage graduation: Ingested -> Verbal Offer Submitted (migration 044)
+# Pipeline neutrality: a verbal offer never moves the stage (migration 054)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _ingested_graduates_scenario():
+def _verbal_offer_is_pipeline_neutral_scenario():
     reset_rate_limits()
     db = MockDB()
     client = make_client(db)
@@ -280,20 +275,22 @@ def _ingested_graduates_scenario():
     db.add_lead("lead-offer", kanban_stage="Offer Submitted")
     headers = _login_headers(client, "alice")
 
-    # An 'Ingested' lead graduates to the new stage.
+    # An 'Ingested' lead records the marker but stays in 'Ingested' — the stage
+    # no longer exists as a funnel step.
     r = client.post("/api/leads/lead-ingested/verbal-offer", headers=headers)
     assert r.status_code == 200, r.text
-    assert r.json()["kanban_stage"] == "Verbal Offer Submitted"
+    assert r.json()["verbal_offer_given_at"] is not None
+    assert r.json()["kanban_stage"] == "Ingested"
 
-    # A lead already further along the pipeline keeps its stage (no regression).
+    # A lead further along the pipeline is likewise unmoved.
     r = client.post("/api/leads/lead-offer/verbal-offer", headers=headers)
     assert r.status_code == 200, r.text
     assert r.json()["kanban_stage"] == "Offer Submitted"
     return True
 
 
-def test_verbal_offer_graduates_ingested_lead():
-    _ingested_graduates_scenario()
+def test_verbal_offer_is_pipeline_neutral():
+    _verbal_offer_is_pipeline_neutral_scenario()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -395,7 +392,7 @@ def test_verbal_offers_counted_in_analytics():
 
 if __name__ == "__main__":
     _record_and_idempotency_scenario()
-    _ingested_graduates_scenario()
+    _verbal_offer_is_pipeline_neutral_scenario()
     _missing_and_cross_org_scenario()
     _auth_gates_scenario()
     _analytics_scenario()
