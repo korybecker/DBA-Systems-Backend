@@ -1,6 +1,7 @@
 # backend/loi/generator.py
 
 from __future__ import annotations
+import logging
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any
@@ -8,6 +9,8 @@ import re
 from jinja2 import Environment, FileSystemLoader
 
 import pymupdf
+
+logger = logging.getLogger(__name__)
 
 PLACEHOLDER_TOKENS = (
     "{{signature, r1}}", "{{signature, r2}}", "{{signature, r3}}",
@@ -170,7 +173,11 @@ class LOIGenerator:
                 dt = datetime.strptime(closing_date, "%Y-%m-%d")
                 formatted_closing_date = dt.strftime("%B %d, %Y")
         except Exception:
-            pass
+            # Non-ISO closing dates (e.g. "30 Days from Execution") are
+            # legitimate — log the malformed value instead of swallowing it.
+            logger.exception(
+                "Could not reformat closing_date=%r; using the raw value", closing_date
+            )
 
         context = {
             "buyer_company_name": "Driven By Assets LLC",

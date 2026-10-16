@@ -294,4 +294,8 @@ def test_recording_audio_returns_404_in_mock_mode(client, auth_headers):
         params={"token": auth_headers["Authorization"].split(" ")[1]},
     )
     assert resp.status_code == 404
-    assert "not available" in resp.json()["detail"]
+    # §7: error responses are RFC 7807 Problem Details (message text preserved,
+    # envelope changed from a bare string to the problem-detail object).
+    body = resp.json()["detail"]
+    assert body["type"] == "https://dba-system.example.com/errors/not-found"
+    assert "not available" in body["detail"]

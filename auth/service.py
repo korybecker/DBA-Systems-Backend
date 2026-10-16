@@ -10,11 +10,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone, timedelta
 from typing import Optional
+import logging
 import os
 import threading
 import time
 import uuid
 
+import anyio
 import jwt
 import bcrypt
 
@@ -23,6 +25,8 @@ import asyncpg
 from dotenv import load_dotenv
 
 load_dotenv(os.getenv("DOTENV_FILE", ".env"))
+
+logger = logging.getLogger(__name__)
 
 # JWT Configuration
 # In production, this should be loaded from environment variables
@@ -134,27 +138,35 @@ class AuthService:
         if not row:
             # P3-3: burn a bcrypt comparison so unknown usernames take the
             # same time as known ones (username-enumeration timing oracle).
-            bcrypt.checkpw(password.encode("utf-8"), _DUMMY_HASH)
-            print(f"🚨 LOGIN FAILED: User '{username}' not found in database.")
+            # Offloaded to a worker thread: bcrypt is ~100 ms of pure CPU and
+            # must never block the event loop (AGENTS.md async rule).
+            await anyio.to_thread.run_sync(
+                bcrypt.checkpw, password.encode("utf-8"), _DUMMY_HASH
+            )
+            # PII: log the failure without the attempted username.
+            logger.warning("LOGIN FAILED: unknown account")
             return None
 
         operator = dict(row)
 
-        if not self.verify_password(password, operator["password_hash"]):
-            print(f"🚨 LOGIN FAILED: Password mismatch for user '{username}'.")
+        # Same offload for the real comparison (bcrypt is CPU-bound).
+        if not await anyio.to_thread.run_sync(
+            AuthService.verify_password, password, operator["password_hash"]
+        ):
+            logger.warning("LOGIN FAILED: password mismatch for operator %s", operator["id"])
             return None
 
         # PoC global lock + deactivation gates (only after password matches,
         # so unapproved/deactivated status never leaks to invalid logins).
         if not operator.get("is_active", 1):
-            print(f"🚨 LOGIN BLOCKED: User '{username}' is deactivated.")
+            logger.warning("LOGIN BLOCKED: operator %s is deactivated", operator["id"])
             raise AccountDeactivatedError()
 
         if operator.get("organization_id") and not operator.get("organization_is_approved", 1):
-            print(f"🚨 LOGIN BLOCKED: User '{username}' org pending activation.")
+            logger.warning("LOGIN BLOCKED: operator %s org pending activation", operator["id"])
             raise OrganizationPendingError(operator.get("organization_name"))
 
-        print(f"✅ LOGIN SUCCESS: User '{username}' authenticated successfully.")
+        logger.info("LOGIN SUCCESS: operator %s authenticated", operator["id"])
         return operator
 
     async def get_operator_profile(self, username: str) -> Optional[dict]:

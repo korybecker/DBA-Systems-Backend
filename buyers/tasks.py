@@ -206,7 +206,7 @@ async def _process(blast_id: str, database_url: str) -> None:
             }]
 
         sent_count = 0
-        for recipient in recipients:
+        for idx, recipient in enumerate(recipients):
             try:
                 await resend.send_html(
                     to_email=recipient["email"],
@@ -222,7 +222,11 @@ async def _process(blast_id: str, database_url: str) -> None:
                     recipient["id"], now,
                 )
             except Exception as e:
-                print(f"Buyer blast {blast_id}: failed to send to {recipient['email']}: {str(e)}")
+                # PII: never log the recipient email — blast id + index suffice.
+                logger.warning(
+                    "Buyer blast %s: send failed for recipient #%d: %s",
+                    blast_id, idx, type(e).__name__,
+                )
                 await conn.execute(
                     "UPDATE blast_recipients SET status = 'failed', error = $2 WHERE id = $1",
                     recipient["id"], str(e)[:500],
@@ -240,8 +244,11 @@ async def _process(blast_id: str, database_url: str) -> None:
                 await BuyerService(conn).advance_lead_after_blast(
                     blast["lead_id"], now
                 )
-            except Exception as e:
-                print(f"Buyer blast {blast_id}: failed to advance lead stage: {str(e)}")
+            except Exception:
+                logger.exception(
+                    "Buyer blast %s: failed to advance lead stage (best-effort)",
+                    blast_id,
+                )
 
         final_status = "completed" if sent_count > 0 else "failed"
         await conn.execute(
@@ -252,7 +259,10 @@ async def _process(blast_id: str, database_url: str) -> None:
             """,
             blast_id, final_status, sent_count, datetime.now(timezone.utc).isoformat(),
         )
-        print(f"Buyer blast {blast_id}: {final_status} ({sent_count}/{len(recipients)} sent)")
+        logger.info(
+            "Buyer blast %s: %s (%d/%d sent)",
+            blast_id, final_status, sent_count, len(recipients),
+        )
 
         # In-app notifications (best-effort — NotificationService.emit never
         # raises, so a notification failure can never fail the task):
@@ -304,6 +314,8 @@ async def process_buyer_blast(blast_id: str):
     """
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
-        print(f"Buyer blast {blast_id}: DATABASE_URL not set — cannot process.")
+        logger.warning(
+            "Buyer blast %s: DATABASE_URL not set — cannot process.", blast_id
+        )
         return
     await _process(blast_id, database_url)

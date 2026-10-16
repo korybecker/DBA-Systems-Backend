@@ -5,6 +5,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import asyncpg
+import logging
 import os
 import sys
 
@@ -56,6 +57,8 @@ from marketing.router import router as marketing_router
 # Global database pool for the app
 _app_db: asyncpg.Pool = None
 
+logger = logging.getLogger("dba.main")
+
 
 def validate_required_config() -> None:
     """
@@ -82,43 +85,51 @@ def validate_required_config() -> None:
         # [WARNING] tag is ASCII-only: the warning-triangle emoji's UTF-8
         # bytes are undecodable under the Windows cp1252 locale and break
         # tooling that reads sources with the default encoding (Semgrep MCP).
-        print("[WARNING] SECRET_KEY is shorter than 32 bytes — use a longer random secret (RFC 7518).")
+        logger.warning("[WARNING] SECRET_KEY is shorter than 32 bytes — use a longer random secret (RFC 7518).")
 
     for var in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_API_KEY",
                 "TWILIO_API_SECRET", "TWILIO_TWIML_APP_SID"):
         if not os.getenv(var):
-            print(f"[WARNING] {var} not set — Twilio features will fail at request time.")
+            logger.warning("[WARNING] %s not set — Twilio features will fail at request time.", var)
 
     if not os.getenv("DOCUMENSO_API_KEY"):
-        print("[WARNING] DOCUMENSO_API_KEY not set — Documenso runs in MOCK mode; no envelopes will be dispatched.")
+        logger.warning("[WARNING] DOCUMENSO_API_KEY not set — Documenso runs in MOCK mode; no envelopes will be dispatched.")
     if not (os.getenv("RESEND_API_KEY") or os.getenv("NEXT_PRIVATE_RESEND_API_KEY")):
-        print("[WARNING] RESEND_API_KEY not set — draft-offer emails are log-only (mock mode).")
+        logger.warning("[WARNING] RESEND_API_KEY not set — draft-offer emails are log-only (mock mode).")
     if not (os.getenv("R2_ACCESS_KEY_ID") and os.getenv("R2_SECRET_ACCESS_KEY") and os.getenv("R2_BUCKET")):
-        print("[WARNING] R2 credentials not set — signed contracts are archived to the in-memory mock store only; GET /api/documents/{id}/pdf will not serve real files.")
+        logger.warning("[WARNING] R2 credentials not set — signed contracts are archived to the in-memory mock store only; GET /api/documents/{id}/pdf will not serve real files.")
     if not os.getenv("R2_BUCKET_AD"):
-        print("[WARNING] R2_BUCKET_AD not set — Meta ad-creative assets resolve to the in-memory mock store; GET /api/leads/{id}/ad-creative will 404.")
+        logger.warning("[WARNING] R2_BUCKET_AD not set — Meta ad-creative assets resolve to the in-memory mock store; GET /api/leads/{id}/ad-creative will 404.")
 
     # Marketing test safety: when on, real sends are blocked and only the
     # single-recipient Send test path dispatches.
     if (os.getenv("MARKETING_TEST_MODE", "") or "").strip().lower() in ("1", "true", "yes", "on"):
-        print("[INFO] MARKETING_TEST_MODE is ON — marketing real sends are blocked; use Send test (emails only the configured/entered test address).")
+        logger.info("[INFO] MARKETING_TEST_MODE is ON — marketing real sends are blocked; use Send test (emails only the configured/entered test address).")
 
     # Meta/Facebook Lead Ads (A-series). Signature verification is skipped when
     # FACEBOOK_APP_SECRET is unset; the handshake fails closed (500) when
     # FACEBOOK_VERIFY_TOKEN is unset. Both are production-only.
     if not os.getenv("FACEBOOK_APP_SECRET"):
-        print("[WARNING] FACEBOOK_APP_SECRET not set — Facebook lead webhooks are accepted without signature verification (mock/dev mode).")
+        logger.warning("[WARNING] FACEBOOK_APP_SECRET not set — Facebook lead webhooks are accepted without signature verification (mock/dev mode).")
     if not os.getenv("FACEBOOK_VERIFY_TOKEN"):
-        print("[WARNING] FACEBOOK_VERIFY_TOKEN not set — the Facebook webhook verification handshake fails closed (500).")
+        logger.warning("[WARNING] FACEBOOK_VERIFY_TOKEN not set — the Facebook webhook verification handshake fails closed (500).")
     if not os.getenv("FACEBOOK_ACCESS_TOKEN"):
-        print("[WARNING] FACEBOOK_ACCESS_TOKEN not set — Facebook lead retrieval runs in MOCK mode; no leads are fetched from the Graph API.")
+        logger.warning("[WARNING] FACEBOOK_ACCESS_TOKEN not set — Facebook lead retrieval runs in MOCK mode; no leads are fetched from the Graph API.")
     if not os.getenv("META_AD_ACCOUNT_ID"):
-        print("[WARNING] META_AD_ACCOUNT_ID not set — Meta ad-spend tracking runs in MOCK mode; the Billing page omits Meta costs.")
+        logger.warning("[WARNING] META_AD_ACCOUNT_ID not set — Meta ad-spend tracking runs in MOCK mode; the Billing page omits Meta costs.")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _app_db
+
+    # §8.1: the one logging configuration for the process. Before this, module
+    # loggers emitted nothing structured and startup diagnostics used print.
+    # Configured first so validate_required_config's warnings are captured.
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
 
     validate_required_config()
 
@@ -138,6 +149,19 @@ async def lifespan(app: FastAPI):
     )
     
     app.state.db = _app_db
+
+    # §4: eagerly construct the Twilio singleton once so concurrent first
+    # requests can never race the unlocked lazy init in get_twilio_service().
+    # Mock tolerance: construction succeeds without credentials (mock mode),
+    # but a failure must never block startup — the lazy path still works.
+    from twilio_integration.service import get_twilio_service
+
+    try:
+        get_twilio_service()
+    except Exception:
+        logger.exception(
+            "[WARNING] Twilio service eager init failed — falling back to lazy init."
+        )
     
     outputs_dir = Path(__file__).parent.parent / "outputs"
     outputs_dir.mkdir(parents=True, exist_ok=True)

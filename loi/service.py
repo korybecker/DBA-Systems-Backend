@@ -11,6 +11,8 @@ Based on SYSTEM_DESIGN.md Section 3.5.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from pathlib import Path
 from typing import Optional
 
@@ -22,6 +24,8 @@ from datetime import datetime as _dt, timezone as _tz
 
 from leads.service import LeadService
 from loi.generator import LOIGenerator
+
+logger = logging.getLogger(__name__)
 
 
 class LOIValidationError(Exception):
@@ -73,7 +77,11 @@ class LOIService:
                     "purchase_price, earnest_money_deposit, and closing_date are required for Cash offers."
                 )
 
-            pdf_path = generator.generate_cash_loi(
+            # Reachable via POST /api/loi/generate (loi/router.py). The legacy
+            # generator renders Jinja + WeasyPrint + writes to disk — all
+            # blocking, so offload to a worker thread (§3).
+            pdf_path = await asyncio.to_thread(
+                generator.generate_cash_loi,
                 lead_id=lead_id,
                 address=address,
                 purchase_price=purchase_price,
@@ -97,7 +105,8 @@ class LOIService:
                     "cash_to_seller, arrears_to_be_paid, existing_monthly_payment, and estimated_principal_balance are required for Subject-To offers."
                 )
 
-            pdf_path = generator.generate_subject_to_loi(
+            pdf_path = await asyncio.to_thread(
+                generator.generate_subject_to_loi,
                 lead_id=lead_id,
                 address=address,
                 cash_to_seller=cash_to_seller,
@@ -123,7 +132,8 @@ class LOIService:
             amortization_months = data.get("amortization_months", 360)
             balloon_months = data.get("balloon_months", 60)
 
-            pdf_path = generator.generate_seller_finance_loi(
+            pdf_path = await asyncio.to_thread(
+                generator.generate_seller_finance_loi,
                 lead_id=lead_id,
                 address=address,
                 total_purchase_price=total_purchase_price,
@@ -176,7 +186,10 @@ class LOIService:
                 str(_uuid.uuid4()), doc_id, "sent", operator_id, now_iso,
             )
         except Exception:
-            pass
+            logger.exception(
+                "LOI document library mirror failed for lead %s (best-effort)",
+                lead_id,
+            )
 
         filename = Path(pdf_path).name
         return f"/api/loi/{filename}"

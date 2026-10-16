@@ -43,20 +43,6 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/facebook", tags=["facebook-leads"])
 
-_ERROR_BASE = "https://dba-system.example.com/errors"
-
-
-def _problem(
-    request: Request, status_code: int, slug: str, title: str, detail: str
-) -> dict:
-    return create_problem_detail(
-        status_code=status_code,
-        error_type=f"{_ERROR_BASE}/{slug}",
-        title=title,
-        detail=detail,
-        instance=request.url.path,
-    )
-
 
 @router.get(
     "/webhooks/leads",
@@ -80,12 +66,12 @@ async def verify_webhook(
     if not expected:
         raise HTTPException(
             status_code=500,
-            detail=_problem(
-                request,
-                500,
-                "internal",
-                "Internal Server Error",
-                "Webhook verification is not configured.",
+            detail=create_problem_detail(
+                status_code=500,
+                error_type="https://dba-system.example.com/errors/internal",
+                title="Internal Server Error",
+                detail="Webhook verification is not configured.",
+                instance=request.url.path,
             ),
         )
 
@@ -93,12 +79,12 @@ async def verify_webhook(
     if hub_mode != "subscribe" or not hmac.compare_digest(provided, expected):
         raise HTTPException(
             status_code=403,
-            detail=_problem(
-                request,
-                403,
-                "forbidden",
-                "Forbidden",
-                "Invalid webhook verification token.",
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail="Invalid webhook verification token.",
+                instance=request.url.path,
             ),
         )
 
@@ -134,7 +120,13 @@ async def receive_webhook(
         )
         raise HTTPException(
             status_code=exc.status_code,
-            detail=_problem(request, exc.status_code, slug, title, exc.detail),
+            detail=create_problem_detail(
+                status_code=exc.status_code,
+                error_type=f"https://dba-system.example.com/errors/{slug}",
+                title=title,
+                detail=exc.detail,
+                instance=request.url.path,
+            ),
         )
 
     try:
@@ -142,12 +134,12 @@ async def receive_webhook(
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=422,
-            detail=_problem(
-                request,
-                422,
-                "validation",
-                "Input Validation Failed",
-                "Webhook body is not valid JSON.",
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Input Validation Failed",
+                detail="Webhook body is not valid JSON.",
+                instance=request.url.path,
             ),
         )
 

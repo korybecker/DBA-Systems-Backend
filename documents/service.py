@@ -20,6 +20,7 @@ vertical-slice + asyncpg conventions.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import uuid
 from datetime import datetime, timezone
@@ -28,6 +29,8 @@ from typing import Optional
 import asyncpg
 
 from core.db import transaction
+
+logger = logging.getLogger(__name__)
 
 
 class DocumentService:
@@ -381,6 +384,10 @@ class DocumentService:
             try:
                 defaults = json.loads(existing_org_row["defaults_json"] or "{}")
             except Exception:
+                logger.exception(
+                    "Malformed defaults_json for org template %s; using empty defaults",
+                    template_key,
+                )
                 defaults = {}
             updates: dict[str, object] = {}
             if label is not None:
@@ -426,6 +433,10 @@ class DocumentService:
             try:
                 base_defaults = json.loads(global_row["defaults_json"] or "{}")
             except Exception:
+                logger.exception(
+                    "Malformed defaults_json for global template %s; using empty defaults",
+                    template_key,
+                )
                 base_defaults = {}
         if label is not None:
             base_label = label

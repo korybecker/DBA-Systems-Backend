@@ -29,7 +29,7 @@ import logging
 import os
 import re
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, AsyncIterator, Callable, Optional
 
@@ -697,6 +697,17 @@ class MetaAdsService:
         }
 
         records: list[dict] = []
+        # §6: account-insights rows are one per day inside the requested
+        # window, so the result is bounded by the window itself. Stop paging
+        # once we have that many rows so a misbehaving/looping `paging.next`
+        # can never grow this list without bound.
+        try:
+            _start = date.fromisoformat(start_date)
+            _end = date.fromisoformat(end_date)
+            max_rows = max(0, (_end - _start).days + 1)
+        except (ValueError, TypeError):
+            max_rows = 0
+
         async with httpx.AsyncClient(timeout=30.0) as client:
             while url:
                 resp = await client.get(url, params=params)
@@ -718,6 +729,9 @@ class MetaAdsService:
                     normalized = self._normalize_spend_record(row)
                     if normalized is not None:
                         records.append(normalized)
+
+                if max_rows and len(records) >= max_rows:
+                    break
 
                 # paging.next is an absolute URL with params baked in.
                 url = (payload.get("paging") or {}).get("next")

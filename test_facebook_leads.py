@@ -762,12 +762,12 @@ async def _new_lead_texts_every_configured_number():
     service = make_service(db, {"lg-1": graph_lead("lg-1")})
 
     fake = _FakeTwilio()
-    original = alerts_module.TwilioService
-    alerts_module.TwilioService = lambda: fake
+    original = alerts_module.get_twilio_service
+    alerts_module.get_twilio_service = lambda: fake
     try:
         await service.ingest_entry(entry("lg-1"), ORG)
     finally:
-        alerts_module.TwilioService = original
+        alerts_module.get_twilio_service = original
 
     assert [to for to, _ in fake.sent] == ["5555555555", "4444444444"]
     body = fake.sent[0][1]
@@ -785,12 +785,12 @@ async def _no_configured_numbers_sends_nothing():
     service = make_service(db, {"lg-1": graph_lead("lg-1")})
 
     fake = _FakeTwilio()
-    original = alerts_module.TwilioService
-    alerts_module.TwilioService = lambda: fake
+    original = alerts_module.get_twilio_service
+    alerts_module.get_twilio_service = lambda: fake
     try:
         await service.ingest_entry(entry("lg-1"), ORG)
     finally:
-        alerts_module.TwilioService = original
+        alerts_module.get_twilio_service = original
 
     assert fake.sent == []
 

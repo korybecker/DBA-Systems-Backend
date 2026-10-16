@@ -17,7 +17,7 @@ from __future__ import annotations
 from typing import Optional
 from math import ceil
 
-from fastapi import APIRouter, Depends, Request, HTTPException, status, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, HTTPException, status, Query
 from fastapi.responses import Response
 
 from core.deps import require_agent_access
@@ -243,19 +243,28 @@ async def bulk_restore_agents(
 async def bulk_permanent_delete_agents(
     request: Request,
     data: BulkActionRequest,
+    background_tasks: BackgroundTasks,
     current_user: dict = Depends(require_agent_access)
 ):
     service = AgentService(request.app.state.db)
-    count = await service.bulk_permanent_delete(data.ids, organization_id=current_user.get("organization_id"))
+    count = await service.bulk_permanent_delete(
+        data.ids,
+        organization_id=current_user.get("organization_id"),
+        background_tasks=background_tasks,
+    )
     return {"deleted_count": count}
 
 @router.post("/trash/empty", summary="Empty the trash for agents")
 async def empty_agents_trash(
     request: Request,
+    background_tasks: BackgroundTasks,
     current_user: dict = Depends(require_agent_access)
 ):
     service = AgentService(request.app.state.db)
-    count = await service.empty_trash(organization_id=current_user.get("organization_id"))
+    count = await service.empty_trash(
+        organization_id=current_user.get("organization_id"),
+        background_tasks=background_tasks,
+    )
     return {"deleted_count": count}
 
 @router.get(
@@ -397,13 +406,18 @@ async def restore_agent(
 async def permanent_delete_agent(
     request: Request,
     agent_id: str,
+    background_tasks: BackgroundTasks,
     current_user: dict = Depends(require_agent_access)
 ):
     """
     Permanently delete a soft-deleted agent from trash.
     """
     service = AgentService(request.app.state.db)
-    deleted = await service.permanent_delete_agent(agent_id, organization_id=current_user.get("organization_id"))
+    deleted = await service.permanent_delete_agent(
+        agent_id,
+        organization_id=current_user.get("organization_id"),
+        background_tasks=background_tasks,
+    )
 
     if not deleted:
         raise HTTPException(

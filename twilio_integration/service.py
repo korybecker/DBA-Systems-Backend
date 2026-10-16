@@ -12,8 +12,11 @@ window filters used by the analytics/dashboard queries.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -34,6 +37,8 @@ from core.deps import ROLE_ADMIN, ROLE_MANAGER
 from core.models import DEFAULT_VOICEMAIL_TTS_MESSAGE
 from db.seed import DEFAULT_ORG_ID
 from auth.service import SECRET_KEY, ALGORITHM
+
+logger = logging.getLogger(__name__)
 
 
 # System no-answer queue slugs — a vocabulary copy that must stay in sync with
@@ -261,7 +266,7 @@ class TwilioService:
         """
         if not self.is_configured():
             # P2-7: phone numbers are PII — the log line never carries the To.
-            print("[MOCK TWILIO] SMS to <redacted>")
+            logger.info("[MOCK TWILIO] SMS to <redacted>")
             return f"mock_{uuid.uuid4()}"
 
         url = (
@@ -351,7 +356,7 @@ class TwilioService:
                 )
                 return resp.status_code in (200, 204, 404)
         except Exception:
-            print("[WARNING] Failed to delete Twilio media (best-effort)")
+            logger.warning("[WARNING] Failed to delete Twilio media (best-effort)")
             return False
 
     def delete_recording(self, recording_sid: str) -> bool:
@@ -360,12 +365,12 @@ class TwilioService:
             self.client.recordings(recording_sid).delete()
             # No emoji: the wastebasket + variation selector's UTF-8 bytes
             # break cp1252-locale tooling (see main.py [WARNING] note).
-            print(f"Twilio Recording {recording_sid} successfully deleted.")
+            logger.info("Twilio recording %s successfully deleted.", recording_sid)
             return True
-        except Exception as e:
+        except Exception:
             # [WARNING] tag is ASCII-only (see main.py note on emoji bytes
             # breaking cp1252-locale tooling).
-            print(f"[WARNING] Failed to delete Twilio recording {recording_sid}: {e}")
+            logger.exception("[WARNING] Failed to delete Twilio recording %s", recording_sid)
             return False
 
     async def fetch_recording_audio(self, recording_sid: str, range_header: str | None = None) -> tuple[int, bytes]:
@@ -478,15 +483,20 @@ class TwilioService:
 
 # Shared TwilioService singleton. Instantiated lazily so importing this module
 # has no side effects; reusing one instance preserves the round-robin caller
-# ID rotation state across requests.
+# ID rotation state across requests. main.py's lifespan eagerly constructs it
+# at startup so concurrent first requests cannot race construction; the lock
+# here keeps a direct (test/script) first use from racing too.
 _twilio_singleton: TwilioService | None = None
+_twilio_singleton_lock = threading.Lock()
 
 
 def get_twilio_service() -> TwilioService:
     """Return the shared TwilioService, creating it on first use."""
     global _twilio_singleton
     if _twilio_singleton is None:
-        _twilio_singleton = TwilioService()
+        with _twilio_singleton_lock:
+            if _twilio_singleton is None:
+                _twilio_singleton = TwilioService()
     return _twilio_singleton
 
 
@@ -686,7 +696,7 @@ class CallService:
             from_number
         )
         # P2-7: phone numbers are PII — log the event without the number.
-        print("Opt-out processed for inbound SMS sender")
+        logger.info("Opt-out processed for inbound SMS sender")
 
     async def _dnc_by_phone(self, to_number: str | None):
         """
@@ -791,7 +801,7 @@ class CallService:
         else:
             dnc_row = await self._dnc_by_phone(to_number)
         if dnc_row and dnc_row.get("do_not_contact"):
-            print(f"[BLOCKED] DNC (CallSid: {call_sid})")
+            logger.info("[BLOCKED] DNC (CallSid: %s)", call_sid)
             return DNC_BLOCKED_TWIML
 
         # Domain-scope backstop at dial time: list claiming and the dialer
@@ -821,7 +831,10 @@ class CallService:
                     # P2-7: no entity ids or phone numbers in logs (PII).
                     # [BLOCKED] tag is ASCII-only: emoji bytes are undecodable
                     # under the Windows cp1252 locale and break Semgrep MCP.
-                    print(f"[BLOCKED] Outbound call rejected: operator lacks {domain} dialer scope (CallSid: {call_sid})")
+                    logger.warning(
+                        "[BLOCKED] Outbound call rejected: operator lacks %s dialer scope (CallSid: %s)",
+                        domain, call_sid,
+                    )
                     return SCOPE_REJECT_TWIML
 
         # 4. Final Fallback if unlinked call
@@ -829,7 +842,7 @@ class CallService:
             caller_id = self.twilio.get_next_caller_id()
 
         # P2-7: no phone numbers in logs (PII) — CallSid correlates the call.
-        print(f"🔗 Bridging outbound WebRTC call (CallSid: {call_sid})")
+        logger.info("Bridging outbound WebRTC call (CallSid: %s)", call_sid)
 
         # Construct dynamic query string so Twilio echoes the IDs back in webhooks
         query_params = []
@@ -936,7 +949,10 @@ class CallService:
                     exclude_operator_ids=[operator_row["id"]],
                 )
             except Exception:
-                pass
+                logger.exception(
+                    "team.call_started notification emit failed for call %s (best-effort)",
+                    call_id,
+                )
 
         # 3. Dial the outbound customer into the conference via Twilio REST API.
         # record=True + the recording callback are only passed while the org has
@@ -1008,11 +1024,18 @@ class CallService:
                     participant_params["record"] = True
                     participant_params["recording_status_callback"] = f"{base_url}{recording_callback}"
 
-                self.twilio.client.conferences(conference_name).participants.create(
-                    **participant_params
+                # The Twilio REST SDK is synchronous — run the participant
+                # dial in a worker thread so the event loop is never blocked on
+                # the network round-trip (AGENTS.md async rule).
+                await asyncio.to_thread(
+                    lambda: self.twilio.client.conferences(conference_name)
+                    .participants.create(**participant_params)
                 )
-            except Exception as e:
-                print(f"[ERROR] Failed to dial customer participant into conference: {e}")
+            except Exception:
+                logger.exception(
+                    "[ERROR] Failed to dial customer participant into conference (CallSid: %s)",
+                    call_sid,
+                )
 
         # 4. Return the browser TwiML: operator enters the conference silently and hears the early_media ringing
         return f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -1097,7 +1120,10 @@ class CallService:
         forward_number = await self._offline_forward_number(organization_id)
         if forward_number and not await self.has_online_operator(organization_id):
             # P2-7: no phone numbers in logs (PII) — CallSid correlates the call.
-            print(f"[OFFLINE FORWARD] Routing inbound call to offline forward number (CallSid: {call_sid})")
+            logger.info(
+                "[OFFLINE FORWARD] Routing inbound call to offline forward number (CallSid: %s)",
+                call_sid,
+            )
             return self._offline_forward_twiml(to_number, forward_number)
 
         # 3. Construct recording callback URL with query parameters.
@@ -1374,7 +1400,10 @@ class CallService:
                     link=f"/leads/{lead_id}" if lead_id else None,
                 )
             except Exception:
-                pass
+                logger.exception(
+                    "call.missed notification emit failed for call %s (best-effort)",
+                    call_sid,
+                )
 
         if await self._recordings_enabled(organization_id):
             return VOICEMAIL_TWIML
@@ -1641,9 +1670,13 @@ class CallService:
         if not conference_sid:
             return
         try:
-            self.twilio.client.conferences(conference_sid).update(status="completed")
-        except Exception as e:
-            print(f"[WARNING] Failed to end conference {conference_sid}: {e}")
+            # Sync Twilio SDK — off the event loop.
+            await asyncio.to_thread(
+                lambda: self.twilio.client.conferences(conference_sid)
+                .update(status="completed")
+            )
+        except Exception:
+            logger.exception("[WARNING] Failed to end conference %s", conference_sid)
 
     async def _sweep_stale_active_calls(self) -> None:
         """
@@ -1822,8 +1855,12 @@ class CallService:
         await self.db.execute("UPDATE call_logs SET disposition = $1 WHERE call_sid = $2", disposition, call_sid)
 
         if disposition == "No Answer" and row and row["recording_sid"]:
-            # Delete audio file from Twilio
-            self.twilio.delete_recording(row["recording_sid"])
+            # Delete audio file from Twilio. The REST SDK is synchronous, so
+            # the blocking delete runs in a worker thread — the request path
+            # must never stall on the network round-trip (AGENTS.md async rule).
+            await asyncio.to_thread(
+                self.twilio.delete_recording, row["recording_sid"]
+            )
             # Clear URL from database record
             await self.db.execute("UPDATE call_logs SET recording_url = NULL, recording_sid = NULL WHERE call_sid = $1", call_sid)
             return {"status": "purged"}
@@ -1929,13 +1966,16 @@ class CallService:
             # leave the voicemail by hand. The list move and disposition are
             # skipped too — the operator's manual disposition is the source of
             # truth for a voicemail they recorded themselves.
-            print(
-                f"📠 Answering machine detected on CallSid {call_sid} "
-                f"({answered_by}). Auto-TTS off; operator leaves the voicemail."
+            logger.info(
+                "Answering machine detected on CallSid %s (%s). Auto-TTS off; operator leaves the voicemail.",
+                call_sid, answered_by,
             )
             return
 
-        print(f"📠 Answering machine detected on CallSid {call_sid} ({answered_by}). Executing VM drop...")
+        logger.info(
+            "Answering machine detected on CallSid %s (%s). Executing VM drop...",
+            call_sid, answered_by,
+        )
 
         # 1. Update contact list in DB to 'No Answer'
         if lead_id:
@@ -1978,8 +2018,11 @@ class CallService:
     <Hangup/>
 </Response>"""
 
-            # Execute live call update to trigger immediate WebRTC disconnect
-            self.twilio.client.calls(call_sid).update(twiml=tts_twiml)
+            # Execute live call update to trigger immediate WebRTC disconnect.
+            # Sync SDK — off the event loop.
+            await asyncio.to_thread(
+                lambda: self.twilio.client.calls(call_sid).update(twiml=tts_twiml)
+            )
 
             # Update call log disposition. call_logs.call_sid holds the BROWSER
             # leg, but the AMD callback carries the CUSTOMER leg's CallSid, so
@@ -2004,5 +2047,5 @@ class CallService:
                     target_sid,
                 )
 
-        except Exception as e:
-            print(f"[WARNING] Failed to execute VM drop on CallSid {call_sid}: {e}")
+        except Exception:
+            logger.exception("[WARNING] Failed to execute VM drop on CallSid %s", call_sid)

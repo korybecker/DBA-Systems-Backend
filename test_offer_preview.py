@@ -643,7 +643,9 @@ def test_preview_weasyprint_runs_in_worker_thread():
             asyncio.to_thread = original_to_thread
 
     asyncio.run(_run())
-    assert calls == ["generate_pdf_bytes"]
+    # §3: BOTH synchronous passes (Jinja render via generate_cash_loi and the
+    # WeasyPrint pass via generate_pdf_bytes) run in a worker thread now.
+    assert calls == ["generate_cash_loi", "generate_pdf_bytes"]
 
 
 def test_preview_zero_db_mutations_deep_snapshot():

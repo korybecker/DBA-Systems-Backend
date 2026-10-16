@@ -7,6 +7,8 @@ results in Responses. All SQL, Twilio API calls, and TwiML construction
 live in twilio_integration/service.py (CallService / TwilioService).
 """
 
+import logging
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, Query, status
 
 from auth.service import AuthService
@@ -15,6 +17,8 @@ from core.errors import problem as create_problem_detail, not_found
 from .schemas import MockCallRequest, DispositionCleanupRequest, AttributeCallRequest, PresenceRequest
 from .security import verify_twilio_signature
 from .service import CallService, get_twilio_service, get_voice_token_ttl_seconds
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/twilio", tags=["twilio"])
 
@@ -44,13 +48,19 @@ async def get_voice_token(current_user: dict = Depends(get_current_user)):
         if not twilio.is_configured():
             resp["mock"] = True
         return resp
-    except Exception as e:
+    except Exception:
         # P2-1: the exception detail stays in server logs; clients receive a
         # generic message (ASVS V7.4.1 — no internal detail leakage).
-        print(f"Twilio Token Generation Error: {str(e)}")
+        logger.exception("Twilio token generation failed")
         raise HTTPException(
             status_code=500,
-            detail="Failed to generate Twilio token."
+            detail=create_problem_detail(
+                status_code=500,
+                error_type="https://dba-system.example.com/errors/internal",
+                title="Internal Server Error",
+                detail="Failed to generate Twilio token.",
+                instance="/api/twilio/token",
+            ),
         )
 
 
@@ -108,7 +118,7 @@ async def inbound_sms_webhook(
     """
     form_data = await request.form()
     # P2-7: no payload logging (PII) — MessageSid is a pseudonymous reference.
-    print(f"💬 Inbound SMS webhook received (MessageSid: {form_data.get('MessageSid')})")
+    logger.info(f"Inbound SMS webhook received (MessageSid: {form_data.get('MessageSid')})")
 
     # Twilio sends NumMedia and one MediaUrl{i}/MediaContentType{i} pair per
     # attachment (zero-based). Parse defensively — a malformed NumMedia must
@@ -164,7 +174,7 @@ async def sms_status_webhook(
     """
     form_data = await request.form()
     # P2-7: no payload logging (PII) — MessageSid only.
-    print(f"📩 SMS status callback received (MessageSid: {form_data.get('MessageSid')})")
+    logger.info(f"SMS status callback received (MessageSid: {form_data.get('MessageSid')})")
 
     from sms.service import SmsService
 
@@ -195,7 +205,7 @@ async def outbound_voice_webhook(
     form_data = await request.form()
     # P2-7: never log the full form payload — it contains phone numbers (PII).
     # CallSid is a pseudonymous reference and safe to log for traceability.
-    print(f"📞 Outbound voice webhook received (CallSid: {form_data.get('CallSid')})")
+    logger.info(f"Outbound voice webhook received (CallSid: {form_data.get('CallSid')})")
 
     service = CallService(get_db(request))
 
@@ -243,7 +253,7 @@ async def conference_webhook(
     """
     form_data = await request.form()
     # P2-7: no payload logging (PII) — CallSid only.
-    print(f"📞 Conference status callback (CallSid: {form_data.get('CallSid')})")
+    logger.info(f"Conference status callback (CallSid: {form_data.get('CallSid')})")
 
     call_id = request.query_params.get("call_id")
     service = CallService(get_db(request))
@@ -269,7 +279,7 @@ async def inbound_voice_webhook(
     """
     form_data = await request.form()
     # P2-7: no payload logging (PII) — CallSid only.
-    print(f"📥 Inbound voice call received (CallSid: {form_data.get('CallSid')})")
+    logger.info(f"Inbound voice call received (CallSid: {form_data.get('CallSid')})")
 
     service = CallService(get_db(request))
     xml_response = await service.handle_inbound_voice(
@@ -295,7 +305,7 @@ async def voice_fallback_webhook(
     # P2-7: no payload logging (PII) — CallSid only.
     # [FALLBACK] tag is ASCII-only: the former warning emoji's VS16 byte
     # (0x8F) is undecodable under the Windows cp1252 locale (Semgrep MCP).
-    print(f"[FALLBACK] Call fallback triggered (CallSid: {form_data.get('CallSid')})")
+    logger.info(f"[FALLBACK] Call fallback triggered (CallSid: {form_data.get('CallSid')})")
 
     service = CallService(get_db(request))
     xml_response = await service.handle_voice_fallback(
@@ -337,7 +347,7 @@ async def recording_webhook(
     # P2-7: no payload logging (PII) — CallSid only.
     # [RECORDING] tag is ASCII-only: the former microphone emoji's VS16 byte
     # (0x8F) is undecodable under the Windows cp1252 locale (Semgrep MCP).
-    print(f"[RECORDING] Recording callback received (CallSid: {form_data.get('CallSid')})")
+    logger.info(f"[RECORDING] Recording callback received (CallSid: {form_data.get('CallSid')})")
 
     call_sid = form_data.get("CallSid")
     recording_sid = form_data.get("RecordingSid")
@@ -379,7 +389,7 @@ async def voicemail_webhook(
     """
     form_data = await request.form()
     # P2-7: no payload logging (PII) — CallSid only.
-    print(f"📟 Voicemail callback received (CallSid: {form_data.get('CallSid')})")
+    logger.info(f"Voicemail callback received (CallSid: {form_data.get('CallSid')})")
 
     call_sid = form_data.get("CallSid")
     recording_sid = form_data.get("RecordingSid")
@@ -558,23 +568,53 @@ async def get_recording_audio(
     # 2. Validate the JWT signature/expiry — token presence alone is not
     #    authentication (P0-3). Expired or forged tokens are rejected.
     if not auth_token:
-        raise HTTPException(status_code=401, detail="Missing or invalid Authorization token.")
+        raise HTTPException(
+            status_code=401,
+            detail=create_problem_detail(
+                status_code=401,
+                error_type="https://dba-system.example.com/errors/auth-failed",
+                title="Authentication Failed",
+                detail="Missing or invalid Authorization token.",
+                instance=f"/api/twilio/recordings/{recording_sid}/audio",
+            ),
+        )
 
     is_valid, _, _ = AuthService.verify_token(auth_token)
     if not is_valid:
-        raise HTTPException(status_code=401, detail="Missing or invalid Authorization token.")
+        raise HTTPException(
+            status_code=401,
+            detail=create_problem_detail(
+                status_code=401,
+                error_type="https://dba-system.example.com/errors/auth-failed",
+                title="Authentication Failed",
+                detail="Missing or invalid Authorization token.",
+                instance=f"/api/twilio/recordings/{recording_sid}/audio",
+            ),
+        )
 
     # Forward Range header if browser is seeking through the audio
     range_header = request.headers.get("range") if "range" in request.headers else None
 
     if not get_twilio_service().is_configured():
-        raise HTTPException(status_code=404, detail="Recording not available (Twilio not configured).")
+        raise not_found(
+            detail="Recording not available (Twilio not configured).",
+            instance=f"/api/twilio/recordings/{recording_sid}/audio",
+        )
 
     status_code, content = await get_twilio_service().fetch_recording_audio(
         recording_sid, range_header=range_header
     )
     if status_code not in (200, 206):
-        raise HTTPException(status_code=status_code, detail="Failed to fetch recording from Twilio.")
+        raise HTTPException(
+            status_code=status_code,
+            detail=create_problem_detail(
+                status_code=status_code,
+                error_type="https://dba-system.example.com/errors/internal",
+                title="Upstream Error",
+                detail="Failed to fetch recording from Twilio.",
+                instance=f"/api/twilio/recordings/{recording_sid}/audio",
+            ),
+        )
 
     return Response(
         content=content,
@@ -595,7 +635,7 @@ async def amd_webhook(
     """
     form_data = await request.form()
     # P2-7: no payload logging (PII) — CallSid only.
-    print(f"🤖 AMD callback received (CallSid: {form_data.get('CallSid')})")
+    logger.info(f"AMD callback received (CallSid: {form_data.get('CallSid')})")
 
     answered_by = form_data.get("AnsweredBy", "")
     call_sid = form_data.get("CallSid")
@@ -631,7 +671,7 @@ async def call_status_webhook(
     """
     form_data = await request.form()
     # P2-7: no payload logging (PII) — CallSid only.
-    print(f"📴 Call-status callback received (CallSid: {form_data.get('CallSid')})")
+    logger.info(f"Call-status callback received (CallSid: {form_data.get('CallSid')})")
 
     service = CallService(get_db(request))
     await service.handle_customer_call_status(

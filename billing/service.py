@@ -29,6 +29,7 @@ Proration uses Decimal with ROUND_HALF_UP — never float math.
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from calendar import monthrange
 from datetime import date, datetime, timedelta, timezone
@@ -43,6 +44,8 @@ from facebook_leads.service import (
     get_meta_ads_service,
 )
 from twilio_integration.service import TwilioService, get_twilio_service
+
+logger = logging.getLogger(__name__)
 
 # Categories synced from the Twilio Usage Records API. `calls` is the
 # aggregate voice category — never combine it with calls-inbound/outbound
@@ -531,7 +534,9 @@ class BillingService:
         start = today - timedelta(days=days - 1)
 
         rows = await self.db.fetch(
-            "SELECT * FROM twilio_usage_snapshots "
+            # O-7: the response only reads these columns — no `SELECT *`.
+            "SELECT category, usage_date, usage_quantity, usage_unit, price_cents "
+            "FROM twilio_usage_snapshots "
             "WHERE usage_date >= $1 AND usage_date <= $2 "
             "ORDER BY usage_date DESC, category ASC",
             start.isoformat(), today.isoformat(),
@@ -598,6 +603,7 @@ class BillingService:
 
         upserted = 0
         try:
+            snapshot_params: list[tuple] = []
             for category in TWILIO_USAGE_CATEGORIES:
                 records = await twilio.fetch_usage_records(
                     category, start.isoformat(), end.isoformat()
@@ -605,8 +611,7 @@ class BillingService:
                 for record in records:
                     if not record.get("usage_date"):
                         continue  # defensive: never persist a rowless date
-                    await self.db.execute(
-                        _UPSERT_SNAPSHOT_SQL,
+                    snapshot_params.append((
                         str(uuid.uuid4()),
                         record["category"],
                         record["usage_date"],
@@ -616,12 +621,18 @@ class BillingService:
                         record["price_cents"],
                         record.get("description"),
                         synced_at,
-                    )
-                    upserted += 1
+                    ))
+            # O-20: pipeline every snapshot upsert in one executemany.
+            if snapshot_params:
+                await self.db.executemany(_UPSERT_SNAPSHOT_SQL, snapshot_params)
+            upserted = len(snapshot_params)
         except httpx.HTTPError as e:
             # Log the type server-side only; the upstream body never reaches
             # the client (ASVS V7.4.1) — the router raises a generic 502.
-            print(f"[WARNING] Twilio usage sync failed: {type(e).__name__}", flush=True)
+            logger.warning(
+                "[WARNING] Twilio usage sync failed (%s) account=%s",
+                type(e).__name__, getattr(twilio, "account_sid", None),
+            )
             raise TwilioSyncError() from e
 
         return {
@@ -653,10 +664,10 @@ class BillingService:
             result = await self.sync_twilio_usage()
             return {"configured": True, "stale": False, "synced_at": result["synced_at"]}
         except (TwilioSyncError, TwilioNotConfiguredError) as e:
-            print(
-                f"[WARNING] Twilio usage auto-sync failed; serving stale "
-                f"snapshots: {type(e).__name__}",
-                flush=True,
+            logger.warning(
+                "[WARNING] Twilio usage auto-sync failed; serving stale "
+                "snapshots: %s",
+                type(e).__name__,
             )
             return {"configured": True, "stale": True, "synced_at": health["synced_at"]}
 
@@ -671,7 +682,9 @@ class BillingService:
         start = today - timedelta(days=days - 1)
 
         rows = await self.db.fetch(
-            "SELECT * FROM meta_ad_spend_snapshots "
+            # O-7: the response only reads these columns — no `SELECT *`.
+            "SELECT usage_date, spend_cents, currency "
+            "FROM meta_ad_spend_snapshots "
             "WHERE usage_date >= $1 AND usage_date <= $2 "
             "ORDER BY usage_date DESC",
             start.isoformat(), today.isoformat(),
@@ -716,36 +729,44 @@ class BillingService:
         upserted = 0
         try:
             records = await meta.fetch_daily_spend(start.isoformat(), end.isoformat())
+            meta_params: list[tuple] = []
             for record in records:
                 if not record.get("usage_date"):
                     continue  # defensive: never persist a rowless date
-                await self.db.execute(
-                    _UPSERT_META_SQL,
+                meta_params.append((
                     str(uuid.uuid4()),
                     account_path,
                     record["usage_date"],
                     record["spend_cents"],
                     record.get("currency") or "USD",
                     synced_at,
-                )
-                upserted += 1
+                ))
+            # O-20: pipeline every daily spend upsert in one executemany.
+            if meta_params:
+                await self.db.executemany(_UPSERT_META_SQL, meta_params)
+            upserted = len(meta_params)
         except MetaAdsAPIError as e:
             # Meta returned a structured error (bad token, missing ads_read,
             # invalid/inaccessible ad account, rate limit, ...). Log the full
             # redacted envelope + fbtrace_id so the cause is diagnosable in
             # the server logs; the client only ever sees a generic 502
             # (backend/AGENTS.md error-surface rule, ASVS V7.4.1).
-            print(f"[WARNING] Meta ad spend sync failed: {e}", flush=True)
+            logger.warning(
+                "[WARNING] Meta ad spend sync failed account=%s: %s",
+                account_path, e,
+            )
             raise MetaSyncError(str(e)) from e
         except httpx.HTTPError as e:
-            print(
-                f"[WARNING] Meta ad spend sync failed (transport): "
-                f"{type(e).__name__}: {e}",
-                flush=True,
+            logger.warning(
+                "[WARNING] Meta ad spend sync failed (transport) account=%s: %s: %s",
+                account_path, type(e).__name__, e,
             )
             raise MetaSyncError() from e
         except MetaAdsError as e:
-            print(f"[WARNING] Meta ad spend sync failed: {e}", flush=True)
+            logger.warning(
+                "[WARNING] Meta ad spend sync failed account=%s: %s",
+                account_path, e,
+            )
             raise MetaSyncError(str(e)) from e
 
         return {
@@ -775,10 +796,10 @@ class BillingService:
             result = await self.sync_meta_spend()
             return {"configured": True, "stale": False, "synced_at": result["synced_at"]}
         except (MetaSyncError, MetaAdsNotConfiguredError, MetaAdsError) as e:
-            print(
-                f"[WARNING] Meta ad spend auto-sync failed; serving stale "
-                f"snapshots: {e}",
-                flush=True,
+            logger.warning(
+                "[WARNING] Meta ad spend auto-sync failed; serving stale "
+                "snapshots: %s",
+                e,
             )
             return {"configured": True, "stale": True, "synced_at": health["synced_at"]}
 

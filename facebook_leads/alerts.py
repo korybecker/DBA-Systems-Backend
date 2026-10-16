@@ -25,7 +25,7 @@ import json
 import logging
 from typing import Any, Optional
 
-from twilio_integration.service import TwilioService
+from twilio_integration.service import get_twilio_service
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +102,8 @@ async def send_facebook_lead_sms(
         text = (body or "").strip()[:MAX_SMS_LENGTH]
         if not text:
             return
-        twilio = TwilioService()
+        # §4: shared singleton — no per-alert SDK Client construction.
+        twilio = get_twilio_service()
         for number in numbers:
             try:
                 await twilio.send_sms_async(to=number, body=text)

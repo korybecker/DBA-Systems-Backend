@@ -213,7 +213,9 @@ class NotificationService:
         )
         rows = await self.db.fetch(
             """
-            SELECT * FROM notifications
+            SELECT id, event_type, title, body, entity_type, entity_id,
+                   link, read_at, created_at
+            FROM notifications
             WHERE recipient_operator_id = $1 AND deleted_at IS NULL
             ORDER BY (read_at IS NOT NULL) ASC, created_at DESC
             LIMIT $2 OFFSET $3
@@ -256,7 +258,9 @@ class NotificationService:
             return None
         row = await self.db.fetchrow(
             """
-            SELECT * FROM notifications
+            SELECT id, event_type, title, body, entity_type, entity_id,
+                   link, read_at, created_at
+            FROM notifications
             WHERE id = $1 AND recipient_operator_id = $2 AND deleted_at IS NULL
             """,
             notification_id, operator_id,

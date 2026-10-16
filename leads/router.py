@@ -400,12 +400,13 @@ async def export_leads(
     - Excludes leads where deleted_at IS NOT NULL
     """
     service = LeadService(get_db(request))
-    filename, csv_text = await service.export_leads_csv(
-        organization_id=current_user.get("organization_id")
-    )
+    filename = service.leads_export_filename()
 
+    # §6: stream the CSV page-by-page so peak memory stays O(chunk).
     return StreamingResponse(
-        iter([csv_text]),
+        service.stream_leads_csv(
+            organization_id=current_user.get("organization_id")
+        ),
         media_type="text/csv",
         headers={"Content-Disposition": f"attachment; filename={filename}"}
     )
@@ -538,20 +539,30 @@ async def bulk_restore_leads(
 async def bulk_permanent_delete_leads(
     request: Request,
     data: BulkActionRequest,
+    background_tasks: BackgroundTasks,
     current_user: dict = Depends(require_prospect_access),
 ):
     service = LeadService(get_db(request))
-    count = await service.bulk_permanent_delete(data.ids, organization_id=current_user.get("organization_id"))
+    count = await service.bulk_permanent_delete(
+        data.ids,
+        organization_id=current_user.get("organization_id"),
+        background_tasks=background_tasks,
+    )
     return {"deleted_count": count}
 
 @router.post("/leads/trash/empty", summary="Empty the trash for leads or prospects")
 async def empty_leads_trash(
     request: Request,
+    background_tasks: BackgroundTasks,
     is_prospect: bool = Query(False, description="Empty prospects or leads"),
     current_user: dict = Depends(require_prospect_access),
 ):
     service = LeadService(get_db(request))
-    count = await service.empty_trash(is_prospect=is_prospect, organization_id=current_user.get("organization_id"))
+    count = await service.empty_trash(
+        is_prospect=is_prospect,
+        organization_id=current_user.get("organization_id"),
+        background_tasks=background_tasks,
+    )
     return {"deleted_count": count}
 
 
@@ -989,6 +1000,7 @@ async def restore_lead(
 async def permanent_delete_lead(
     request: Request,
     lead_id: str,
+    background_tasks: BackgroundTasks,
     current_user: dict = Depends(require_prospect_access),
 ):
     """
@@ -997,7 +1009,11 @@ async def permanent_delete_lead(
     """
     service = LeadService(get_db(request))
 
-    deleted = await service.permanent_delete_lead(lead_id, organization_id=current_user.get("organization_id"))
+    deleted = await service.permanent_delete_lead(
+        lead_id,
+        organization_id=current_user.get("organization_id"),
+        background_tasks=background_tasks,
+    )
 
     if not deleted:
         raise HTTPException(

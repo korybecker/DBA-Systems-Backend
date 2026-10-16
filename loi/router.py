@@ -14,6 +14,7 @@ loi/service.py; shared auth comes from core/.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.responses import FileResponse
@@ -22,6 +23,8 @@ from core.deps import get_db, get_current_user
 from leads.service import LeadService
 from loi.schemas import LOIGenerateResponse
 from loi.service import LOIService, LOIValidationError
+
+logger = logging.getLogger(__name__)
 
 
 router = APIRouter(prefix="/api", tags=["loi"])
@@ -134,10 +137,10 @@ async def generate_loi(
                 "instance": "/api/loi/generate",
             },
         )
-    except Exception as e:
+    except Exception:
         # P2-1: log the real exception server-side; the client gets a generic
         # message (ASVS V7.4.1 — no internal detail leakage).
-        print(f"🚨 LOI GENERATION ERROR for lead {lead_id}: {e}")
+        logger.exception("LOI generation failed for lead %s", lead_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={

@@ -18,6 +18,7 @@ Rules (per Phase 5A design):
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -25,6 +26,8 @@ from typing import Optional
 import asyncpg
 
 from core.deps import ROLE_ADMIN
+
+logger = logging.getLogger(__name__)
 
 MAX_ACTIVE_CLAIMS = 2
 
@@ -252,7 +255,10 @@ class ListClaimService:
                     link="/dashboard",
                 )
             except Exception:
-                pass
+                logger.exception(
+                    "list.claim_released notification emit failed for list %s (best-effort)",
+                    list_id,
+                )
 
         return {
             "list_id": lst["id"],

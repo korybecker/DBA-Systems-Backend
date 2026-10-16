@@ -462,6 +462,20 @@ class MockDB:
             rows = [dict(m) for m in self.sms_message_media if m["message_id"] in ids]
             rows.sort(key=lambda m: m["ordinal"])
             return rows
+        # O-5 batched latest listing address per agent.
+        if "DISTINCT ON (agent_id) agent_id, address" in q:
+            ids = set(params[0] or [])
+            latest: dict[str, dict] = {}
+            for lead in self.leads.values():
+                aid = lead.get("agent_id")
+                if aid in ids and not lead.get("deleted_at"):
+                    prev = latest.get(aid)
+                    if prev is None or (lead.get("created_at") or "") > (prev.get("created_at") or ""):
+                        latest[aid] = lead
+            return [
+                {"agent_id": aid, "address": lead.get("address")}
+                for aid, lead in latest.items()
+            ]
         # buyer_markets join (BuyerService._get_markets_for_buyers) — the mock
         # keeps markets inline on the buyer row.
         if "FROM buyer_markets" in q and "ANY($1::TEXT[])" in q:

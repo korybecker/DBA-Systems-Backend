@@ -27,6 +27,7 @@ from fastapi.responses import Response
 from typing import Optional
 
 from core.deps import get_db, get_current_user
+from core.errors import not_found
 from core.models import BulkActionRequest
 from events.schemas import (
     CreateEventRequest,
@@ -147,7 +148,7 @@ async def update_event(
     )
 
     if not event:
-        raise HTTPException(status_code=404, detail="Event not found")
+        raise not_found("Event not found", f"/api/events/{event_id}")
 
     return EventResponse(**event)
 

@@ -12,6 +12,7 @@ Updated for Off-Market & Campaign List architecture:
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import hashlib
 import io
@@ -33,9 +34,20 @@ from leads.schemas import (
     BulkLeadItem,
     WebhookIngestRequest,
 )
-from twilio_integration.service import TwilioService
+from twilio_integration.service import get_twilio_service
 
 logger = logging.getLogger(__name__)
+
+# Hard server-side ceiling for the kanban board payload. The board is one
+# un-paginated query by design (all five columns at once), but an unbounded
+# active pipeline would let one request materialize the whole table. The cap is
+# far above any realistic pipeline size, so current boards are unchanged while
+# memory stays bounded.
+BOARD_LEADS_MAX = 2000
+
+# Rows materialized per chunk when streaming the CSV export, so peak memory is
+# O(chunk) instead of O(all leads).
+CSV_EXPORT_CHUNK_SIZE = 500
 
 # Pipeline stage ordering for one-way ratchet logic
 # Lower index = earlier stage
@@ -99,7 +111,9 @@ def _normalize_address(value: Optional[str]) -> str:
 class LeadService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
-        self.twilio_svc = TwilioService()
+        # §4: reuse the shared TwilioService singleton instead of constructing
+        # a new SDK Client per request (round-robin caller-ID state is shared).
+        self.twilio_svc = get_twilio_service()
 
     async def create_lead(
         self,
@@ -337,31 +351,26 @@ class LeadService:
         params.extend([per_page, offset])
         rows = await self.db.fetch(
             f"""
-            SELECT leads.*, lc.created_at AS last_inbound_call_at,
-                   COALESCE(cc.call_count, 0) AS call_count,
-                   COALESCE(cc.answered_count, 0) AS answered_count
-            FROM leads
-            LEFT JOIN LATERAL (
-                -- Latest inbound call: powers the "Last Callback" column on
-                -- the Callbacks list (missed inbound calls move leads there).
-                SELECT created_at
-                FROM call_logs
-                WHERE lead_id = leads.id AND direction = 'inbound'
-                ORDER BY created_at DESC
-                LIMIT 1
-            ) lc ON TRUE
-            LEFT JOIN LATERAL (
-                -- Follow-up/touch counters for the dialer: total outbound
-                -- attempts and how many the contact answered. Repeat dials
-                -- each add a call_logs row, so call_count reflects every
-                -- follow-up. An empty aggregate yields 0 via the COALESCE.
-                SELECT COUNT(*) FILTER (WHERE direction = 'outbound') AS call_count,
+            WITH call_stats AS (
+                -- Aggregate each lead's call_logs in ONE grouped scan instead
+                -- of per-row LATERALs. idx_call_logs_lead_dir_created (PR 1)
+                -- backs the grouped access; MAX(FILTER) supplies the "Last
+                -- Callback" inbound timestamp the old lc LATERAL selected.
+                SELECT lead_id,
+                       MAX(created_at) FILTER (WHERE direction = 'inbound') AS last_inbound_call_at,
+                       COUNT(*) FILTER (WHERE direction = 'outbound') AS call_count,
                        COUNT(*) FILTER (
                            WHERE direction = 'outbound' AND disposition = 'Answered'
                        ) AS answered_count
                 FROM call_logs
-                WHERE lead_id = leads.id
-            ) cc ON TRUE
+                WHERE lead_id IS NOT NULL
+                GROUP BY lead_id
+            )
+            SELECT leads.*, cs.last_inbound_call_at,
+                   COALESCE(cs.call_count, 0) AS call_count,
+                   COALESCE(cs.answered_count, 0) AS answered_count
+            FROM leads
+            LEFT JOIN call_stats cs ON cs.lead_id = leads.id
             WHERE {where_sql}
             ORDER BY {order_clause} LIMIT ${param_idx} OFFSET ${param_idx + 1}
             """,
@@ -397,6 +406,7 @@ class LeadService:
             WHERE leads.deleted_at IS NULL
               AND leads.kanban_stage = ANY($1){org_clause}
             ORDER BY leads.created_at DESC
+            LIMIT {BOARD_LEADS_MAX}
             """,
             *params,
         )
@@ -625,44 +635,99 @@ class LeadService:
             return None
         return await self.get_lead_by_id(lead_id, organization_id=organization_id)
 
-    async def permanent_delete_lead(self, lead_id: str, organization_id: Optional[str] = None) -> bool:
+    async def purge_recordings(self, recording_sids: list[str]) -> None:
         """
-        Permanently deletes a lead.
-        Cascades Twilio audio purges, call_logs, and events.
-        """
-        # P1-5: verify the row belongs to the caller's org before any cascade.
-        if organization_id:
-            owner = await self.db.fetchval(
-                "SELECT 1 FROM leads WHERE id = $1 AND organization_id = $2 AND deleted_at IS NOT NULL",
-                lead_id, organization_id
-            )
-            if not owner:
-                return False
+        Best-effort Twilio recording purge, off the request path.
 
-        # 1. Fetch all associated call logs that have recordings
-        logs = await self.db.fetch(
-            "SELECT recording_sid FROM call_logs WHERE lead_id = $1 AND recording_sid IS NOT NULL",
-            lead_id
+        Runs the blocking Twilio delete in a worker thread (the SDK is
+        synchronous) so neither the event loop nor the HTTP response waits on
+        N network round-trips. Called from a BackgroundTask by the bulk/empty
+        trash routes; tests and direct calls await it inline.
+        """
+        for sid in recording_sids:
+            try:
+                await asyncio.to_thread(self.twilio_svc.delete_recording, sid)
+            except Exception:
+                logger.exception(
+                    "recording purge failed", extra={"recording_sid": sid}
+                )
+
+    async def permanent_delete_lead(
+        self,
+        lead_id: str,
+        organization_id: Optional[str] = None,
+        background_tasks=None,
+    ) -> bool:
+        """
+        Permanently delete one soft-deleted lead.
+
+        Thin wrapper over the batch path so a single delete uses the same
+        batched cascade and off-request-path recording purge.
+        """
+        count = await self.bulk_permanent_delete(
+            [lead_id], organization_id=organization_id, background_tasks=background_tasks
         )
+        return count > 0
 
-        # 2. Trigger Twilio API to purge MP3 files
-        for log in logs:
-            self.twilio_svc.delete_recording(log["recording_sid"])
+    async def bulk_permanent_delete(
+        self,
+        lead_ids: list[str],
+        organization_id: Optional[str] = None,
+        background_tasks=None,
+    ) -> int:
+        """
+        Permanently delete a batch of soft-deleted leads in set-based SQL.
 
-        # 3. Cascade delete relational database rows
-        await self.db.execute("DELETE FROM call_logs WHERE lead_id = $1", lead_id)
-        await self.db.execute("DELETE FROM events WHERE lead_id = $1", lead_id)
+        All cascade deletes are `= ANY($1::text[])` (one round-trip per table,
+        not per lead), ids are resolved to the in-scope set first so children
+        are never deleted for a lead the caller cannot see, and the Twilio
+        recording purge runs OFF the request path (BackgroundTask) so the
+        response never waits on N network round-trips.
+        """
+        if not lead_ids:
+            return 0
 
-        # 4. Final permanent deletion
-        status = await self.db.execute("DELETE FROM leads WHERE id = $1 AND deleted_at IS NOT NULL", lead_id)
-        return int(status.split()[-1]) > 0
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                # Only soft-deleted rows, scoped to the caller's org when set.
+                # Deleting children for an out-of-scope id would be a
+                # cross-tenant cascade, so resolve the allow-list first.
+                org_clause = " AND organization_id = $2" if organization_id else ""
+                params = [lead_ids, organization_id] if organization_id else [lead_ids]
+                allowed_rows = await conn.fetch(
+                    f"SELECT id FROM leads WHERE id = ANY($1::text[]) "
+                    f"AND deleted_at IS NOT NULL{org_clause}",
+                    *params,
+                )
+                allowed_ids = [r["id"] for r in allowed_rows]
+                if not allowed_ids:
+                    return 0
 
-    async def bulk_permanent_delete(self, lead_ids: list[str], organization_id: Optional[str] = None) -> int:
-        """Executes full cascading permanent deletion on a batch of leads."""
-        count = 0
-        for lead_id in lead_ids:
-            if await self.permanent_delete_lead(lead_id, organization_id=organization_id):
-                count += 1
+                sid_rows = await conn.fetch(
+                    "SELECT recording_sid FROM call_logs "
+                    "WHERE lead_id = ANY($1::text[]) AND recording_sid IS NOT NULL",
+                    allowed_ids,
+                )
+                await conn.execute(
+                    "DELETE FROM call_logs WHERE lead_id = ANY($1::text[])", allowed_ids
+                )
+                await conn.execute(
+                    "DELETE FROM events WHERE lead_id = ANY($1::text[])", allowed_ids
+                )
+                status = await conn.execute(
+                    "DELETE FROM leads WHERE id = ANY($1::text[]) AND deleted_at IS NOT NULL",
+                    allowed_ids,
+                )
+
+        count = int(status.split()[-1])
+        sids = [r["recording_sid"] for r in sid_rows]
+        if sids:
+            if background_tasks is not None:
+                # Response returns immediately; the purge drains in the
+                # background (fastapi BackgroundTasks).
+                background_tasks.add_task(self.purge_recordings, sids)
+            else:
+                await self.purge_recordings(sids)  # tests / direct calls
         return count
 
     async def bulk_restore(self, lead_ids: list[str], organization_id: Optional[str] = None) -> int:
@@ -675,10 +740,18 @@ class LeadService:
         )
         return int(status.split()[-1])
 
-    async def empty_trash(self, is_prospect: bool = False, organization_id: Optional[str] = None) -> int:
+    async def empty_trash(
+        self,
+        is_prospect: bool = False,
+        organization_id: Optional[str] = None,
+        background_tasks=None,
+    ) -> int:
         """
-        Purges all soft-deleted records based on kanban_stage.
-        Forces the loop to ensure Twilio audio is cleanly removed.
+        Purge every soft-deleted record for the given stage partition.
+
+        Enumerates ids only (never full rows) and hands them to the batched
+        bulk_permanent_delete, which cascades in set-based SQL and schedules
+        the Twilio recording purge off the request path.
         """
         stage_condition = (
             "kanban_stage = 'Prospect'"
@@ -693,11 +766,12 @@ class LeadService:
             *params
         )
 
-        count = 0
-        for row in rows:
-            if await self.permanent_delete_lead(row["id"], organization_id=organization_id):
-                count += 1
-        return count
+        lead_ids = [row["id"] for row in rows]
+        if not lead_ids:
+            return 0
+        return await self.bulk_permanent_delete(
+            lead_ids, organization_id=organization_id, background_tasks=background_tasks
+        )
 
     async def get_trashed_leads(self, is_prospect: bool = False, page: int = 1, per_page: int = 50, organization_id: Optional[str] = None) -> tuple[list[dict], int]:
         """Paginated fetch for trashed leads/prospects to support Phase 2."""
@@ -771,6 +845,29 @@ class LeadService:
                     for lead_data in leads_data:
                         address_groups[lead_data["address"]].append(lead_data)
 
+                    # Build the guarded INSERT's parameter sets once, then send
+                    # the whole batch with executemany (asyncpg pipelines them)
+                    # instead of one round-trip per address group. The
+                    # WHERE NOT EXISTS guard keeps the import idempotent (the
+                    # previous `ON CONFLICT (address)` assumed a unique
+                    # constraint that was never created and raised).
+                    insert_sql = """
+                        INSERT INTO leads (
+                            id, source_url, address, listed_price,
+                            owner_name, owner_phone, potential_contacts, lead_source,
+                            beds, baths, sqft, year_built, dom,
+                            raw_description, kanban_stage,
+                            list_id, agent_id, created_at, updated_at,
+                            organization_id, owner_email
+                        )
+                        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM leads WHERE address = $3 AND deleted_at IS NULL
+                        )
+                    """
+                    insert_params: list[tuple] = []
+                    candidate_ids: list[str] = []
+
                     for address, rows in address_groups.items():
                         contacts_map: dict[str, set[str]] = {}
                         for row in rows:
@@ -802,27 +899,8 @@ class LeadService:
                                     break
 
                         lead_id = str(uuid.uuid4())
-
-                        # Idempotent dedup by non-deleted address. The previous
-                        # `ON CONFLICT (address)` assumed a unique constraint
-                        # that was never created, so it raised
-                        # InvalidColumnReferenceError and failed every import.
-                        # A guarded INSERT ... SELECT reproduces the intended
-                        # DO NOTHING behavior without requiring the constraint.
-                        status = await conn.execute("""
-                            INSERT INTO leads (
-                                id, source_url, address, listed_price,
-                                owner_name, owner_phone, potential_contacts, lead_source,
-                                beds, baths, sqft, year_built, dom,
-                                raw_description, kanban_stage,
-                                list_id, agent_id, created_at, updated_at,
-                                organization_id, owner_email
-                            )
-                            SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
-                            WHERE NOT EXISTS (
-                                SELECT 1 FROM leads WHERE address = $3 AND deleted_at IS NULL
-                            )
-                        """,
+                        candidate_ids.append(lead_id)
+                        insert_params.append((
                             lead_id,
                             merged.get("source_url"),
                             address,
@@ -844,9 +922,19 @@ class LeadService:
                             now,
                             organization_id,
                             merged.get("owner_email"),
+                        ))
+
+                    if insert_params:
+                        # The guarded INSERT may insert nothing per row, so the
+                        # actually-inserted ids are read back (not assumed) —
+                        # this preserves imported_count for a fully deduped import.
+                        await conn.executemany(insert_sql, insert_params)
+                        inserted = await conn.fetch(
+                            "SELECT id FROM leads WHERE id = ANY($1::text[])",
+                            candidate_ids,
                         )
-                        if int(status.split()[-1]) > 0:
-                            lead_ids.append(lead_id)
+                        inserted_ids = {r["id"] for r in inserted}
+                        lead_ids = [cid for cid in candidate_ids if cid in inserted_ids]
 
             return {
                 "list_id": list_id,
@@ -855,8 +943,8 @@ class LeadService:
                 "lead_ids": lead_ids
             }
 
-        except Exception as e:
-            print(f"🚨 BULK IMPORT DB ERROR: {e}")
+        except Exception:
+            logger.exception("Bulk import failed for list '%s'", list_name)
             return None
 
     # ==========================================================================
@@ -1068,7 +1156,10 @@ class LeadService:
                 link=f"/leads/{lead_id}",
             )
         except Exception:
-            pass
+            logger.exception(
+                "lead.ingested notification emit failed for lead %s (best-effort)",
+                lead_id,
+            )
 
         return lead_id
 
@@ -1307,49 +1398,85 @@ class LeadService:
     # CSV export
     # ==========================================================================
 
+    def leads_export_filename(self) -> str:
+        """Dated CSV export filename (shared by the streamed route)."""
+        today = datetime.now(timezone.utc).strftime("%Y%m%d")
+        return f"leads_export_{today}.csv"
+
     async def export_leads_csv(self, organization_id: Optional[str] = None) -> tuple[str, str]:
         """
         Export all non-deleted leads as CSV.
 
         Returns (filename, csv_text). Price fields are converted from cents
-        to dollars for the export.
+        to dollars for the export. Kept for callers that want the whole file
+        at once; the /api/leads/export route uses stream_leads_csv instead so
+        peak memory stays O(chunk) (§6).
         """
-        org_clause = " AND organization_id = $1" if organization_id else ""
-        params = [organization_id] if organization_id else []
-        rows = await self.db.fetch(
-            f"""
-            SELECT address, listed_price, arv_override, kanban_stage,
-                   offer_submitted_at, contract_signed_at, estimated_repairs, motivation_level
-            FROM leads
-            WHERE deleted_at IS NULL{org_clause}
-            ORDER BY created_at DESC
-            """,
-            *params
-        )
+        filename = self.leads_export_filename()
+        chunks = [chunk async for chunk in self.stream_leads_csv(organization_id)]
+        return filename, "".join(chunks)
 
-        output = io.StringIO()
-        writer = csv.writer(output)
+    async def stream_leads_csv(self, organization_id: Optional[str] = None):
+        """
+        Yield the leads CSV in fixed-size pages (async generator).
 
-        writer.writerow([
+        Peak memory is O(chunk), not O(all leads) + the whole string (§6).
+        The column set and cents->dollars conversion match the previous
+        single-shot export; the ONLY addition is an `id` tiebreaker so chunked
+        LIMIT/OFFSET paging is a stable total order (no row can repeat or be
+        skipped across pages). File bytes are identical for the same data.
+        """
+        header = [
             "address", "listed_price", "arv_override", "kanban_stage",
-            "offer_submitted_at", "contract_signed_at", "estimated_repairs", "motivation_level"
-        ])
+            "offer_submitted_at", "contract_signed_at", "estimated_repairs",
+            "motivation_level",
+        ]
+        buf = io.StringIO()
+        csv.writer(buf).writerow(header)
+        yield buf.getvalue()
 
-        for row in rows:
-            writer.writerow([
-                row["address"],
-                row["listed_price"] / 100.0 if row["listed_price"] else "",
-                row["arv_override"] / 100.0 if row["arv_override"] else "",
-                row["kanban_stage"] or "",
-                row["offer_submitted_at"] or "",
-                row["contract_signed_at"] or "",
-                row["estimated_repairs"] / 100.0 if row["estimated_repairs"] else "",
-                row["motivation_level"] or ""
-            ])
+        org_clause = " AND organization_id = $1" if organization_id else ""
+        limit_idx = 2 if organization_id else 1
+        offset = 0
+        while True:
+            params = (
+                [organization_id, CSV_EXPORT_CHUNK_SIZE, offset]
+                if organization_id
+                else [CSV_EXPORT_CHUNK_SIZE, offset]
+            )
+            rows = await self.db.fetch(
+                f"""
+                SELECT address, listed_price, arv_override, kanban_stage,
+                       offer_submitted_at, contract_signed_at, estimated_repairs,
+                       motivation_level
+                FROM leads
+                WHERE deleted_at IS NULL{org_clause}
+                ORDER BY created_at DESC, id DESC
+                LIMIT ${limit_idx} OFFSET ${limit_idx + 1}
+                """,
+                *params,
+            )
+            if not rows:
+                break
 
-        today = datetime.now(timezone.utc).strftime("%Y%m%d")
-        filename = f"leads_export_{today}.csv"
-        return filename, output.getvalue()
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            for row in rows:
+                writer.writerow([
+                    row["address"],
+                    row["listed_price"] / 100.0 if row["listed_price"] else "",
+                    row["arv_override"] / 100.0 if row["arv_override"] else "",
+                    row["kanban_stage"] or "",
+                    row["offer_submitted_at"] or "",
+                    row["contract_signed_at"] or "",
+                    row["estimated_repairs"] / 100.0 if row["estimated_repairs"] else "",
+                    row["motivation_level"] or "",
+                ])
+            yield buf.getvalue()
+
+            if len(rows) < CSV_EXPORT_CHUNK_SIZE:
+                break
+            offset += CSV_EXPORT_CHUNK_SIZE
 
     # ==========================================================================
     # Draft sends (agent offer drafts emailed from the Marketing page)

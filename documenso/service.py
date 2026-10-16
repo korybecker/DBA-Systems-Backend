@@ -705,7 +705,10 @@ class OfferService:
                     detail=f"Customized document content is not valid: {exc.message} (line {exc.lineno}).",
                 )
 
-        html_content = self.generator.generate_cash_loi(
+        # Jinja render + template read is CPU/IO-bound — off the event loop so
+        # one large contract render cannot stall every other request (§3).
+        html_content = await asyncio.to_thread(
+            self.generator.generate_cash_loi,
             lead_id=lead_id,
             address=lead_data.get('address', 'Property Address'),
             purchase_price=req.purchase_price,
@@ -1114,7 +1117,10 @@ class OfferService:
         # Locate the placeholder tokens in the rendered PDF so Documenso fields
         # are placed exactly over them (the tokens are hidden in the document but
         # remain extractable from the PDF text layer).
-        placeholder_positions = self.generator.extract_placeholder_positions(pdf_bytes)
+        # PyMuPDF text extraction is CPU-bound — run it in a worker thread.
+        placeholder_positions = await asyncio.to_thread(
+            self.generator.extract_placeholder_positions, pdf_bytes
+        )
 
         # Map the separated party variables explicitly — no overloaded recipient_*.
         # Agent data reaches Documenso only when the flag is set.
@@ -1366,7 +1372,10 @@ class OfferService:
                                 str(uuid.uuid4()), str(_row["id"]), "completed", "system:documenso-webhook", _webhook_meta, datetime.now(timezone.utc).isoformat(),
                             )
                         except Exception:
-                            pass
+                            logger.exception(
+                                "document_events 'completed' audit write failed for document %s",
+                                _row["id"],
+                            )
                 elif "declined" in event_lower or "rejected" in event_lower or status_lower in ("declined", "rejected"):
                     await self.db.execute(
                         "UPDATE documents SET status='declined', updated_at=$2 WHERE documenso_document_id=$1 AND deleted_at IS NULL",
@@ -1380,7 +1389,10 @@ class OfferService:
                                 str(uuid.uuid4()), str(_row["id"]), "declined", "system:documenso-webhook", _webhook_meta, datetime.now(timezone.utc).isoformat(),
                             )
                         except Exception:
-                            pass
+                            logger.exception(
+                                "document_events 'declined' audit write failed for document %s",
+                                _row["id"],
+                            )
                     # In-app notification (best-effort): a seller declined.
                     await self._emit_document_status_notification(
                         event_type="contract.declined",
@@ -1401,7 +1413,10 @@ class OfferService:
                                 str(uuid.uuid4()), str(_row["id"]), "expired", "system:documenso-webhook", _webhook_meta, datetime.now(timezone.utc).isoformat(),
                             )
                         except Exception:
-                            pass
+                            logger.exception(
+                                "document_events 'expired' audit write failed for document %s",
+                                _row["id"],
+                            )
                     # In-app notification (best-effort): envelope expired.
                     await self._emit_document_status_notification(
                         event_type="contract.expired",
@@ -1422,7 +1437,10 @@ class OfferService:
                                 str(uuid.uuid4()), str(_row["id"]), "viewed", "system:documenso-webhook", _webhook_meta, datetime.now(timezone.utc).isoformat(),
                             )
                         except Exception:
-                            pass
+                            logger.exception(
+                                "document_events 'viewed' audit write failed for document %s",
+                                _row["id"],
+                            )
                     # In-app notification only on the actual sent->viewed
                     # transition (webhook retries find status != 'sent' and
                     # skip, mirroring the ratchet semantics elsewhere).

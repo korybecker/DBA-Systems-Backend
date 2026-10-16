@@ -110,6 +110,9 @@ class FakeDB:
 
     async def fetch(self, query, *params):
         q = self._normalize(query)
+        if "SELECT id FROM leads WHERE id = ANY" in q:
+            wanted = params[0]
+            return [{"id": i} for i in wanted if i in self.leads]
         if "FROM buyer_markets WHERE buyer_id = ANY" in q:
             wanted = set(params[0])
             return [
@@ -118,6 +121,10 @@ class FakeDB:
                 if m["buyer_id"] in wanted
             ]
         raise AssertionError(f"Unexpected fetch: {q}")
+
+    async def executemany(self, query, args_list):
+        for args in args_list:
+            await self.execute(query, *args)
 
     async def execute(self, query, *params):
         q = self._normalize(query)

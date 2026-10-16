@@ -195,16 +195,22 @@ class EventService:
         """
 
         async def run(conn) -> None:
-            for r in rows:
-                await conn.execute(
-                    sql,
-                    r["id"], r["lead_id"], r["agent_id"], r["event_time"],
-                    r["notes"], "Pending", r["operator_id"], r["created_at"],
-                    r["updated_at"], r["organization_id"], r["recurrence_id"],
-                    r["recurrence_start"], r["recurrence_weekdays"],
-                    r["recurrence_times"], r["recurrence_until"],
-                    r["recurrence_canceled_at"], r["recurrence_occurrence_date"],
-                )
+            # O-20: pipeline the whole series in one executemany (asyncpg
+            # batches these) instead of a round-trip per occurrence.
+            await conn.executemany(
+                sql,
+                [
+                    (
+                        r["id"], r["lead_id"], r["agent_id"], r["event_time"],
+                        r["notes"], "Pending", r["operator_id"], r["created_at"],
+                        r["updated_at"], r["organization_id"], r["recurrence_id"],
+                        r["recurrence_start"], r["recurrence_weekdays"],
+                        r["recurrence_times"], r["recurrence_until"],
+                        r["recurrence_canceled_at"], r["recurrence_occurrence_date"],
+                    )
+                    for r in rows
+                ],
+            )
 
         if hasattr(self.db, "acquire"):
             # Pool: one transaction so a partial series can never be left behind.
