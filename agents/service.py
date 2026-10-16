@@ -232,6 +232,10 @@ class AgentService:
         per_page: int = 50,
         organization_id: Optional[str] = None,
     ) -> tuple[list[dict], int]:
+        # Clamp defensively — the router clamps too, but the service must never
+        # trust its caller: raw values would flow straight into LIMIT/OFFSET.
+        page = max(1, page)
+        per_page = min(max(1, per_page), 100)
         offset = (page - 1) * per_page
         conditions = ["a.deleted_at IS NULL"]
         params = []

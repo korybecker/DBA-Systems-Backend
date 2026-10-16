@@ -762,9 +762,20 @@ async def update_lead_stage(
     """
     service = LeadService(get_db(request))
 
-    # Manually validate stage since we removed Pydantic validator
+    # Update the stage with one-way ratchet timestamp management. The service
+    # validates the stage against STAGE_ORDER and raises ValueError for an
+    # unknown value; translating it here keeps the 400 the authoritative
+    # invalid-stage response (an unlisted value used to slip through the write
+    # and then violate the DB CHECK constraint -> HTTP 500).
     stage = data.kanban_stage
-    if stage not in VALID_KANBAN_STAGES:
+    try:
+        lead = await service.update_lead_stage(
+            lead_id, stage,
+            operator_id=current_user.get("sub"),
+            organization_id=current_user.get("organization_id"),
+            background_tasks=background_tasks,
+        )
+    except ValueError:
         valid_stages = ", ".join(sorted(VALID_KANBAN_STAGES))
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -776,14 +787,6 @@ async def update_lead_stage(
                 "instance": f"/api/leads/{lead_id}/stage",
             },
         )
-
-    # Update the stage with one-way ratchet timestamp management
-    lead = await service.update_lead_stage(
-        lead_id, stage,
-        operator_id=current_user.get("sub"),
-        organization_id=current_user.get("organization_id"),
-        background_tasks=background_tasks,
-    )
 
     if lead is None:
         raise HTTPException(

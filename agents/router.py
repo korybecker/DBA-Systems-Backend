@@ -173,6 +173,11 @@ async def list_agents(
     """
     service = AgentService(request.app.state.db)
 
+    # Clamp pagination bounds before the service (mirrors leads/router.py);
+    # get_agents clamps again because the service must not trust its caller.
+    page = max(1, page)
+    per_page = min(max(1, per_page), 100)
+
     agents, total = await service.get_agents(
         status=status,
         list_id=list_id,
