@@ -1,0 +1,38 @@
+{
+  "features": [
+    {
+      "attributes": {
+        "Permit__": "2023074927",
+        "Address": "4501 HARDING PIKE",
+        "City": "NASHVILLE",
+        "State": "TN",
+        "ZIP": "37205",
+        "Contact": "TRI STAR TRANSPORT LLC",
+        "Purpose": "To reface an existing building sign only for Ellerslie Interiors. POC: Heather Cook, hcook@tristartransport.com, 615-687-4165"
+      }
+    },
+    {
+      "attributes": {
+        "Permit__": "2023060895",
+        "Address": "3030 GALLATIN PIKE",
+        "City": "NASHVILLE",
+        "State": "TN",
+        "ZIP": "37216",
+        "Contact": "R & A PLUMBING LLC",
+        "Purpose": "To conduct general renovations for new tenant. Poc: Michael Dickinson 615-969-1432  bb poc wayde morrow"
+      }
+    },
+    {
+      "attributes": {
+        "Permit__": "2022033483",
+        "Address": "1600 WEST END AVE 108",
+        "City": "NASHVILLE",
+        "State": "TN",
+        "ZIP": "37203",
+        "Contact": "ANDREW ROGERSON",
+        "Purpose": "Finish out restaurant tenant shell space on ground floor. POC ANDREW ROGERSON. SP ZONING."
+      }
+    }
+  ],
+  "exceededTransferLimit": false
+}

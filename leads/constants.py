@@ -56,9 +56,11 @@ DRAFT_SENT_ADVANCEABLE_STAGES: tuple[str, ...] = ("Ingested", "Agent Listing")
 
 # Lead origins written anywhere in the system — the union of the frontend
 # LEAD_SOURCES constant (hooks/useLeads.ts), the bookmarklet ingest defaults,
-# the public website signup, and the Propwire buyer export ("Propwire Buyer").
-# The DB `leads.lead_source` column is free-text (no CHECK), so this is the
-# reference set, not a constraint; a parity test keeps the frontend in sync.
+# the public website signup, the Propwire buyer export ("Propwire Buyer"), and
+# the S-series sourcing adapters ("Permit", "GC License", "Contractor
+# License"). The DB `leads.lead_source` column is free-text (no CHECK), so this
+# is the reference set, not a constraint; a parity test keeps the frontend in
+# sync.
 VALID_LEAD_SOURCES = frozenset({
     "Agent Listing",
     "Zillow",
@@ -69,5 +71,9 @@ VALID_LEAD_SOURCES = frozenset({
     "Facebook",
     "Website",
     "Drive for Dollars",
+    # S1 sourcing adapters (sourcing/adapters/*.py lead_source values).
+    "Permit",
+    "GC License",
+    "Contractor License",
     "Other",
 })
