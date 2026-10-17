@@ -480,7 +480,7 @@ class FakeSourcingDB:
                 self.candidates.pop(candidate_id, None)
             return f"DELETE {len(delete_ids)}"
 
-        if "AND NOT has_phone" in q:
+        if "AND has_phone = 0" in q:
             delete_ids = [
                 candidate_id
                 for candidate_id, row in self.candidates.items()
