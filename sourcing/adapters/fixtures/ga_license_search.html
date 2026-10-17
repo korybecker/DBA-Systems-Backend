@@ -1,0 +1,193 @@
+<!DOCTYPE html><html><head><title>LicenseSearchGrid - License Search </title>
+
+
+
+
+
+    <!-- Single Unified Kendo Theme CSS -->
+
+    <link href="/LicenseSearch/Content/kendo/2026.3.811/default-main.css" rel="stylesheet" type="text/css" />
+
+
+
+    <!-- Application & Bootstrap Styles -->
+
+    <link href="/LicenseSearch/Content/bootstrap.min.css" rel="stylesheet" type="text/css" />
+
+    <link href="/LicenseSearch/Content/Site.css" rel="stylesheet" type="text/css" />
+
+
+
+    <!-- Core Scripts -->
+
+    <script src="/LicenseSearch/Scripts/modernizr-2.6.2.js"></script>
+
+    <script src="/LicenseSearch/Scripts/jquery-3.3.1.min.js"></script>
+
+
+
+    <!-- Kendo Scripts -->
+
+    <script src="/LicenseSearch/Scripts/kendo/2026.3.811/kendo.all.min.js"></script>
+
+    <script src="/LicenseSearch/Scripts/kendo/2026.3.811/kendo.aspnetmvc.min.js"></script>
+
+    <script src="/LicenseSearch/Scripts/bootstrap.min.js"></script>
+
+
+
+    <style>
+
+        body {
+
+            padding-top: 0 !important;
+
+            padding-bottom: 0 !important;
+
+        }
+
+
+
+        .rcorners1 {
+
+            border-radius: 25px;
+
+            border: 2px solid #73AD21;
+
+            padding: 20px;
+
+            width: 1200px;
+
+            max-width: 1200px;
+
+            height: 80%;
+
+            background-color: White;
+
+        }
+
+
+
+        .navbar-inverse .navbar-nav > li > a {
+
+            color: #fff;
+
+        }
+
+
+
+        button, input, select[multiple], textarea {
+
+            background-image: none;
+
+            color: black;
+
+        }
+
+
+
+        img {
+
+            cursor: pointer;
+
+        }
+
+
+
+        .btn-info {
+
+            color: #fff;
+
+            background-color: #1d7647;
+
+            border-color: #1d7647;
+
+        }
+
+
+
+            .btn-info:hover {
+
+                color: #fff;
+
+                background-color: #1d7647;
+
+                border-color: #1d7647;
+
+            }
+
+
+
+        .btn-primary {
+
+            color: #fff;
+
+            background-color: #1d7647;
+
+            border-color: #1d7647;
+
+            outline: none;
+
+        }
+
+
+
+            .btn-primary:hover {
+
+                color: #fff;
+
+                background-color: #1d7647;
+
+                border-color: #1d7647;
+
+                outline: none;
+
+            }
+
+
+
+            .btn-primary:focus {
+
+                color: #fff;
+
+                background-color: #1d7647;
+
+                border-color: #1d7647;
+
+                outline: none;
+
+            }
+
+
+
+        .btn-default {
+
+            color: #fff;
+
+            background-color: #1d7647;
+
+            border-color: #1d7647;
+
+            outline: none;
+
+        }
+
+
+
+            .btn-default:hover {
+
+                color: #fff;
+
+                background-color: #1d7647;
+
+                border-color: #1d7647;
+
+                outline: none;
+
+            }
+
+    </style>
+
+
+
+</head><body><div id="kLicenseGrid"></div><script>jQuery("#kProgramID").kendoDropDownList({dataSource:{transport:{read:{url:"/LicenseSearch/CompanyDropdown/RemoteDataSource_GetCompanies"}}}});</script><script>transport:{read:{url:"/LicenseSearch/LicenseReport/LicenseSearchGrid"}}</script></body></html>

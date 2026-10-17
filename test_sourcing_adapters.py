@@ -1,4 +1,4 @@
-"""
+﻿"""
 backend/test_sourcing_adapters.py
 
 Adapter unit tests (S1 §5): every adapter is exercised against a saved fixture
@@ -11,14 +11,15 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
 
-from core.phone import phone_key
+from core.phone import format_phone, phone_key
 from sourcing.adapters.al_genconbd import AlGenconbdAdapter, parse_roster_csv
 from sourcing.adapters.base import AdapterUnavailable, Market, SourcedContact, synthetic_address
-from sourcing.adapters.ga_agr_licenses import GaAgrLicensesAdapter, parse_export_csv
+from sourcing.adapters.ga_agr_licenses import GaAgrLicensesAdapter
 from sourcing.adapters.nashville_permits import NashvillePermitsAdapter, extract_phone
 from sourcing.adapters.oh_ocilb_rosters import OhOcilbRostersAdapter, parse_roster_csv as parse_oh_roster
 
@@ -170,6 +171,17 @@ def test_extract_phone_ignores_long_digit_runs():
     assert extract_phone("email only, no number") is None
 
 
+def test_format_phone_returns_one_dialable_number():
+    # Multiple numbers in one cell -> the first is kept.
+    assert format_phone("912-236-1331/912-443-6858") == "(912) 236-1331"
+    # Slash-separated area code and bare 10-digit values are normalized.
+    assert format_phone("513/896-6731") == "(513) 896-6731"
+    assert format_phone("9124418941") == "(912) 441-8941"
+    assert format_phone("+1 912 236 1331") == "(912) 236-1331"
+    assert format_phone("(   )    -") is None
+    assert format_phone("N/A") is None
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Alabama general contractors roster (CSV)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -245,66 +257,351 @@ def test_alabama_http_failure_raises_unavailable():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Georgia agriculture (UI-only export)
+# Georgia agriculture (Kendo grid JSON over plain HTTP)
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_georgia_fixture_parses_export_rows():
-    contacts = parse_export_csv(
-        _fixture_text("ga_agr_licenses.csv"),
-        market=Market(city=None, state="GA"),
-        zip_codes=None,
-    )
-    assert [contact.business_name for contact in contacts] == [
-        "PEACHTREE BUILDERS LLC",
-        "SAVANNAH HOMES INC",
-    ]
-    assert phone_key(contacts[0].phone) == "4045550142"
-    assert contacts[0].lead_source == "Contractor License"
+def _ga_handler(
+    *,
+    programs=None,
+    grid85=None,
+    grid86=None,
+    forms=None,
+    grid_status=200,
+    grid_text=None,
+    grid_rows_by_page=None,
+):
+    """Stateful MockTransport handler for the Georgia multi-step flow."""
+    if programs is None:
+        programs = json.loads(_fixture_text("ga_programs.json"))
+    if grid85 is None:
+        grid85 = json.loads(_fixture_text("ga_grid_85.json"))
+    if grid86 is None:
+        grid86 = json.loads(_fixture_text("ga_grid_86.json"))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/LicenseSearch":
+            return httpx.Response(200, text=_fixture_text("ga_license_search.html"))
+        if path == "/LicenseSearch/CompanyDropdown/RemoteDataSource_GetCompanies":
+            return httpx.Response(200, json=programs)
+        if path == "/LicenseSearch/LicenseReport/LicenseSearchGrid":
+            form = parse_qs(request.content.decode(), keep_blank_values=True)
+            if forms is not None:
+                forms.append(form)
+            if grid_text is not None:
+                return httpx.Response(grid_status, text=grid_text)
+            if grid_rows_by_page is not None:
+                page = int(form.get("page", ["1"])[0])
+                return httpx.Response(200, json=grid_rows_by_page(page))
+            program_id = form.get("ProgramID", [""])[0]
+            return httpx.Response(200, json=grid85 if program_id == "85" else grid86)
+        return httpx.Response(404)
+
+    return handler
 
 
-def test_georgia_fetch_reports_ui_only_export_as_unavailable():
+def _ga_fetch(handler, *, city=None, zip_codes=None):
     async def run():
-        async with _client(lambda request: httpx.Response(200, text="")) as client:
-            await GaAgrLicensesAdapter().fetch(
-                Market(city=None, state="GA"), zip_codes=None, client=client
+        async with _client(handler) as client:
+            return await GaAgrLicensesAdapter().fetch(
+                Market(city=city, state="GA"), zip_codes=zip_codes, client=client
             )
 
+    return _run(run())
+
+
+def test_georgia_fetch_queries_catalogue_then_grid():
+    forms: list[dict] = []
+    contacts = _ga_fetch(_ga_handler(forms=forms))
+
+    assert {form["ProgramID"][0] for form in forms} == {"85", "86"}
+    # The curated set excludes Food Establishments (104), even though the
+    # catalogue advertises it.
+    assert "104" not in {form["ProgramID"][0] for form in forms}
+    assert len(contacts) == 6
+    first = contacts[0]
+    assert first.business_name == "Cingo"
+    # The first live row has no named contact; later rows do.
+    assert first.owner_name is None
+    assert any(contact.owner_name == "A. LICENSEE" for contact in contacts)
+    assert first.phone == "(912) 826-5565"
+    assert first.city == "Savannah"
+    assert first.state == "GA"
+    assert first.zip_code == "31405"
+    assert first.lead_source == "Contractor License"
+    assert first.source_slug == "ga_agr_licenses"
+    assert first.source_url.endswith("/LicenseSearch?id=85")
+
+
+def test_georgia_city_and_single_zip_are_applied_at_the_source():
+    forms: list[dict] = []
+    contacts = _ga_fetch(
+        _ga_handler(forms=forms),
+        city="Savannah",
+        zip_codes={"31405"},
+    )
+
+    assert forms[0]["City"] == ["Savannah"]
+    assert forms[0]["Zip"] == ["31405"]
+    # One Savannah 31405 row in each program fixture.
+    assert len(contacts) == 2
+    assert all(contact.city == "Savannah" for contact in contacts)
+    assert all(contact.zip_code == "31405" for contact in contacts)
+
+
+def test_georgia_multiple_zips_filter_locally_and_omit_the_source_zip():
+    forms: list[dict] = []
+    contacts = _ga_fetch(
+        _ga_handler(forms=forms),
+        zip_codes={"31405", "31533"},
+    )
+
+    # The grid accepts one ZIP; a multi-ZIP market must not narrow the source.
+    assert forms[0]["Zip"] == [""]
+    assert {contact.zip_code for contact in contacts} == {"31405", "31533"}
+    assert len(contacts) == 4
+
+
+def test_georgia_drops_non_georgia_and_other_city_rows():
+    base = json.loads(_fixture_text("ga_grid_85.json"))["Data"]
+    rows = [dict(base[0]), dict(base[1])]
+    rows[0]["State"] = "NY"
+    rows[1]["City"] = "Atlanta"
+    payload = {"Data": rows, "Total": len(rows), "AggregateResults": None, "Errors": None}
+
+    contacts = _ga_fetch(
+        _ga_handler(programs=[{"ProgramID": 85, "Program": "Pesticide Contractors"}], grid85=payload),
+        city="Savannah",
+    )
+
+    assert contacts == []
+
+
+def test_georgia_pages_until_a_short_page():
+    forms: list[dict] = []
+
+    def rows_by_page(page: int):
+        if page == 1:
+            rows = [
+                {
+                    "Company": f"ATLANTA BIZ {index}",
+                    "Contact": "",
+                    "Phone": "404-555-0101",
+                    "Address": f"{index} PEACHTREE ST",
+                    "City": "Atlanta",
+                    "State": "GA",
+                    "Zip": "30303",
+                }
+                for index in range(1000)
+            ]
+        else:
+            rows = [
+                {
+                    "Company": f"ATLANTA BIZ {index}",
+                    "Contact": "",
+                    "Phone": "404-555-0101",
+                    "Address": f"{index} PEACHTREE ST",
+                    "City": "Atlanta",
+                    "State": "GA",
+                    "Zip": "30303",
+                }
+                for index in range(1000, 1002)
+            ]
+        return {"Data": rows, "Total": 1002, "AggregateResults": None, "Errors": None}
+
+    contacts = _ga_fetch(
+        _ga_handler(
+            programs=[{"ProgramID": 85, "Program": "Pesticide Contractors"}],
+            forms=forms,
+            grid_rows_by_page=rows_by_page,
+        )
+    )
+
+    assert [form["page"][0] for form in forms] == ["1", "2"]
+    assert len(contacts) == 1002
+
+
+def test_georgia_grid_failure_raises_unavailable():
     with pytest.raises(AdapterUnavailable):
-        _run(run())
+        _ga_fetch(_ga_handler(grid_status=500, grid_text="down"))
+
+
+def test_georgia_malformed_grid_raises_unavailable():
+    with pytest.raises(AdapterUnavailable):
+        _ga_fetch(_ga_handler(grid_text="not json"))
+
+
+def test_georgia_missing_programs_raises_unavailable():
+    with pytest.raises(AdapterUnavailable):
+        _ga_fetch(_ga_handler(programs=[{"ProgramID": 104, "Program": "Food Establishments"}]))
+
+
+def test_georgia_catalogue_failure_raises_unavailable():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/LicenseSearch":
+            return httpx.Response(200, text=_fixture_text("ga_license_search.html"))
+        return httpx.Response(500, text="down")
+
+    with pytest.raises(AdapterUnavailable):
+        _ga_fetch(handler)
+
+
+def test_georgia_search_page_failure_raises_unavailable():
+    with pytest.raises(AdapterUnavailable):
+        _ga_fetch(lambda request: httpx.Response(503, text="down"))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Ohio OCILB (UI-only postback, unverified phone column)
+# Ohio OCILB (ASP.NET WebForms postback -> CSV download)
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_ohio_fixture_parses_roster_rows():
+def _oh_handler(
+    *,
+    generate_html=None,
+    download_html=None,
+    csv_text=None,
+    posts=None,
+    post_location="/Lookup/DownloadRoster.aspx",
+    download_status=200,
+    download_type="text/csv",
+    generate_status=200,
+):
+    """Stateful MockTransport handler for the Ohio two-step flow."""
+    if generate_html is None:
+        generate_html = _fixture_text("oh_generate_roster.html")
+    if download_html is None:
+        download_html = _fixture_text("oh_download_roster.html")
+    if csv_text is None:
+        csv_text = _fixture_text("oh_ocilb_rosters.csv")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/Lookup/GenerateRoster.aspx" and request.method == "GET":
+            return httpx.Response(generate_status, text=generate_html)
+        if path == "/Lookup/GenerateRoster.aspx" and request.method == "POST":
+            if posts is not None:
+                posts.append(parse_qs(request.content.decode(), keep_blank_values=True))
+            return httpx.Response(302, headers={"Location": post_location})
+        if path == "/Lookup/DownloadRoster.aspx":
+            return httpx.Response(200, text=download_html)
+        if path == "/Lookup/FileDownload.aspx":
+            return httpx.Response(
+                download_status,
+                text=csv_text,
+                headers={"Content-Type": download_type},
+            )
+        return httpx.Response(404)
+
+    return handler
+
+
+def _oh_fetch(handler, *, city=None, zip_codes=None):
+    async def run():
+        async with _client(handler) as client:
+            return await OhOcilbRostersAdapter().fetch(
+                Market(city=city, state="OH"), zip_codes=zip_codes, client=client
+            )
+
+    return _run(run())
+
+
+def test_ohio_fetch_replays_the_webforms_flow_and_parses_the_csv():
+    posts: list[dict] = []
+    contacts = _oh_fetch(_oh_handler(posts=posts))
+
+    form = posts[0]
+    assert form["__VIEWSTATE"]
+    assert form["ctl00$MainContentPlaceHolder$ckbRoster0"] == ["on"]
+    assert form["ctl00$MainContentPlaceHolder$ucSearchCriteria139$lbMultipleCredentialTypePrefix"] == [
+        "63",
+        "64",
+        "65",
+        "66",
+        "67",
+    ]
+    assert form["ctl00$MainContentPlaceHolder$ucSearchCriteria139$ddStates"] == ["OH"]
+    assert form["ctl00$MainContentPlaceHolder$btnRosterContinue"] == ["Continue"]
+
+    assert len(contacts) == 5
+    first = contacts[0]
+    assert first.business_name == "DC GENERATORS LLC"
+    assert first.owner_name == "A. LICENSEE"
+    assert first.phone == "(330) 847-6777"
+    assert first.city == "Warren"
+    assert first.state == "OH"
+    assert first.zip_code == "44481"
+    assert first.lead_source == "Contractor License"
+    assert first.source_slug == "oh_ocilb_rosters"
+    # Three of the five fixture rows carry a phone.
+    assert sum(1 for contact in contacts if contact.phone) == 3
+
+
+def test_ohio_city_and_zip_filters():
+    warren = _oh_fetch(_oh_handler(), city="Warren")
+    assert [contact.business_name for contact in warren] == ["DC GENERATORS LLC"]
+
+    # ZIP+4 is normalized to its 5-digit ZIP.
+    plain_city = _oh_fetch(_oh_handler(), zip_codes={"43064"})
+    assert [contact.business_name for contact in plain_city] == ["BAERENBURG LTD"]
+    assert plain_city[0].zip_code == "43064"
+
+
+def test_ohio_roster_csv_normalizes_columns_and_zip4():
     contacts = parse_oh_roster(
         _fixture_text("oh_ocilb_rosters.csv"),
         market=Market(city=None, state="OH"),
         zip_codes=None,
     )
-    assert [contact.business_name for contact in contacts] == [
-        "COLUMBUS ELECTRIC LLC",
-        "AKRON PLUMBING CO",
-    ]
-    assert contacts[0].city == "COLUMBUS"
+    assert len(contacts) == 5
+    assert contacts[0].business_name == "DC GENERATORS LLC"
+    assert contacts[1].zip_code == "43064"  # fixture stores 43064-1144
+    # The final row is an OH licensee whose company address is in Virginia.
+    assert contacts[4].state == "VA"
 
 
-def test_ohio_fetch_reports_postback_flow_as_unavailable():
-    async def run():
-        async with _client(lambda request: httpx.Response(200, text="")) as client:
-            await OhOcilbRostersAdapter().fetch(
-                Market(city=None, state="OH"), zip_codes=None, client=client
-            )
-
+def test_ohio_missing_roster_id_raises_unavailable():
     with pytest.raises(AdapterUnavailable):
-        _run(run())
+        _oh_fetch(_oh_handler(download_html="<html>There are no rosters.</html>"))
 
 
-def test_ohio_adapter_does_not_claim_phone_completeness():
-    assert OhOcilbRostersAdapter.includes_phone is False
+def test_ohio_non_csv_download_raises_unavailable():
+    with pytest.raises(AdapterUnavailable):
+        _oh_fetch(_oh_handler(download_type="text/html"))
+
+
+def test_ohio_download_http_failure_raises_unavailable():
+    with pytest.raises(AdapterUnavailable):
+        _oh_fetch(_oh_handler(download_status=500))
+
+
+def test_ohio_offsite_redirect_is_refused():
+    with pytest.raises(AdapterUnavailable):
+        _oh_fetch(_oh_handler(post_location="https://evil.example.com/roster"))
+
+
+def test_ohio_malformed_csv_raises_unavailable():
+    with pytest.raises(AdapterUnavailable):
+        _oh_fetch(_oh_handler(csv_text=""))
+
+
+def test_ohio_missing_viewstate_raises_unavailable():
+    with pytest.raises(AdapterUnavailable):
+        _oh_fetch(_oh_handler(generate_html="<html><form></form></html>"))
+
+
+def test_ohio_generate_page_failure_raises_unavailable():
+    with pytest.raises(AdapterUnavailable):
+        _oh_fetch(_oh_handler(generate_status=503))
+
+
+def test_ohio_adapter_flags_are_verified():
+    adapter = OhOcilbRostersAdapter()
+    assert adapter.includes_phone is True
+    assert adapter.has_zip is True
+    assert GaAgrLicensesAdapter.includes_phone is True
+    assert GaAgrLicensesAdapter.has_zip is True
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -343,3 +640,5 @@ def test_synthetic_address_falls_back_to_name_and_city():
 def test_synthetic_address_is_never_empty():
     empty = _contact(business_name=None)
     assert synthetic_address(empty) == "Nashville, TN 37201"
+
+
