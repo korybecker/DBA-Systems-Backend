@@ -45,7 +45,8 @@ def _normalize_sms_numbers(numbers: list[str]) -> list[str]:
     return cleaned
 
 
-VALID_ROLES = ("admin", "manager", "employee")
+# Role vocabulary is canonical in core/deps.py (VALID_ROLES mirrors the DB
+# CHECK + frontend role types).
 
 
 class EmployeeCreateRequest(BaseModel):

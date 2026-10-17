@@ -12,6 +12,35 @@ network dependency on the registration path).
 
 from __future__ import annotations
 
+from typing import Annotated
+
+from pydantic import AfterValidator, Field
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PHONE FIELDS (audit PR 4 §3)
+# ─────────────────────────────────────────────────────────────────────────────
+# Accepts US local, US 1-prefixed, and E.164 forms across the self-registration
+# schemas (agents/buyers/admin). Digits-only validation/last-10 keying for
+# cross-record lookups lives in core/phone.py; this only owns the shared field
+# shape + whitespace normalization so every phone-accepting schema agrees.
+
+
+def normalize_phone(value: object) -> object:
+    """Trim a phone number; None passes through. Storage keeps the user's shape."""
+    if value is None:
+        return None
+    return str(value).strip()
+
+
+# The one shared phone field type: trimmed, 7–30 chars (matches the historical
+# per-schema Field(min_length=7, max_length=30) bound).
+PhoneStr = Annotated[
+    str,
+    Field(min_length=7, max_length=30),
+    AfterValidator(normalize_phone),
+]
+
+
 # Case-insensitive exact-match blocklist (top breached/crackable passwords).
 COMMON_PASSWORDS = frozenset({
     "password", "password1", "password123", "passw0rd", "p@ssw0rd",

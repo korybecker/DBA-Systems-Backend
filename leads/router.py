@@ -282,13 +282,13 @@ async def bulk_import_leads(
     if result is None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={
-                "type": "https://dba-system.example.com/errors/validation",
-                "title": "Input Validation Failed",
-                "status": 422,
-                "detail": "Bulk import failed. The transaction has been rolled back. No leads were created.",
-                "instance": "/api/leads/import",
-            },
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Input Validation Failed",
+                detail="Bulk import failed. The transaction has been rolled back. No leads were created.",
+                instance="/api/leads/import",
+            ),
         )
 
     return BulkImportResponse(**result)
@@ -468,26 +468,9 @@ async def create_lead(
     """
     service = LeadService(get_db(request))
 
-    lead_data = {
-        "address": data.address,
-        "listed_price": data.listed_price,
-        "owner_name": data.owner_name,
-        "owner_phone": data.owner_phone,
-        "lead_source": data.lead_source,
-        "agent_id": data.agent_id,
-        "beds": data.beds,
-        "baths": data.baths,
-        "sqft": data.sqft,
-        "year_built": data.year_built,
-        "dom": data.dom,
-        "raw_description": data.raw_description,
-        # Only the 'Agent Listing' override is honored (the "+ Add Pocket
-        # Listing" button in the power dialer and agent modal); every other
-        # value — and omission — lands the lead in 'Ingested'.
-        "kanban_stage": data.kanban_stage if data.kanban_stage == "Agent Listing" else "Ingested",
-    }
-
-    lead_id = await service.create_lead(lead_data, organization_id=current_user.get("organization_id"))
+    lead_id = await service.create_lead(
+        data.to_lead_data(), organization_id=current_user.get("organization_id")
+    )
     lead = await service.get_lead_by_id(lead_id, organization_id=current_user.get("organization_id"))
 
     return LeadResponse(**lead)
@@ -592,13 +575,13 @@ async def get_lead(
     if lead is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail={
-                "type": "https://dba-system.example.com/errors/not-found",
-                "title": "Resource Not Found",
-                "status": 404,
-                "detail": f"Lead with id '{lead_id}' does not exist.",
-                "instance": f"/api/leads/{lead_id}",
-            },
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Lead with id '{lead_id}' does not exist.",
+                instance=f"/api/leads/{lead_id}",
+            ),
         )
 
     return LeadResponse(**lead)
@@ -699,42 +682,34 @@ async def update_lead(
     if existing is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail={
-                "type": "https://dba-system.example.com/errors/not-found",
-                "title": "Resource Not Found",
-                "status": 404,
-                "detail": f"Lead with id '{lead_id}' does not exist.",
-                "instance": f"/api/leads/{lead_id}",
-            },
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Lead with id '{lead_id}' does not exist.",
+                instance=f"/api/leads/{lead_id}",
+            ),
         )
 
-    # Build update fields dict from explicitly-sent keys only (clear-vs-ignore
-    # PATCH semantics): a key present in the body is applied verbatim — null
-    # clears, a value sets — while absent keys are left untouched. arv_override
-    # and listed_price are already converted to cents by Pydantic validators.
+    # Clear-vs-ignore PATCH semantics: a key present in the body is applied
+    # verbatim (null clears, a value sets) while absent keys are left untouched.
+    # arv_override and listed_price are already converted to cents by Pydantic
+    # validators. The whitelist lives in LeadService (audit PR 4 §7).
     explicit_fields = data.model_dump(exclude_unset=True)
-    fields_to_update = {}
-
-    for key in (
-        "arv_override", "owner_name", "owner_phone", "lead_source",
-        "agent_id", "list_id", "next_follow_up_at",
-        "address", "listed_price", "beds", "baths", "sqft", "notes",
-    ):
-        if key in explicit_fields:
-            fields_to_update[key] = explicit_fields[key]
+    fields_to_update = service.filter_patch_fields(explicit_fields)
 
     if fields_to_update:
         lead = await service.update_lead_fields(lead_id, fields_to_update, organization_id=current_user.get("organization_id"))
         if lead is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail={
-                    "type": "https://dba-system.example.com/errors/not-found",
-                    "title": "Resource Not Found",
-                    "status": 404,
-                    "detail": f"Lead with id '{lead_id}' does not exist.",
-                    "instance": f"/api/leads/{lead_id}",
-                },
+                detail=create_problem_detail(
+                    status_code=404,
+                    error_type="https://dba-system.example.com/errors/not-found",
+                    title="Resource Not Found",
+                    detail=f"Lead with id '{lead_id}' does not exist.",
+                    instance=f"/api/leads/{lead_id}",
+                ),
             )
     else:
         lead = existing
@@ -790,25 +765,25 @@ async def update_lead_stage(
         valid_stages = ", ".join(sorted(VALID_KANBAN_STAGES))
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "type": "https://dba-system.example.com/errors/invalid-stage",
-                "title": "Invalid Kanban Stage",
-                "status": 400,
-                "detail": f"Stage '{stage}' is not a valid Kanban stage. Valid stages are: {valid_stages}",
-                "instance": f"/api/leads/{lead_id}/stage",
-            },
+            detail=create_problem_detail(
+                status_code=400,
+                error_type="https://dba-system.example.com/errors/invalid-stage",
+                title="Invalid Kanban Stage",
+                detail=f"Stage '{stage}' is not a valid Kanban stage. Valid stages are: {valid_stages}",
+                instance=f"/api/leads/{lead_id}/stage",
+            ),
         )
 
     if lead is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail={
-                "type": "https://dba-system.example.com/errors/not-found",
-                "title": "Resource Not Found",
-                "status": 404,
-                "detail": f"Lead with id '{lead_id}' does not exist.",
-                "instance": f"/api/leads/{lead_id}/stage",
-            },
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Lead with id '{lead_id}' does not exist.",
+                instance=f"/api/leads/{lead_id}/stage",
+            ),
         )
 
     return LeadResponse(**lead)
@@ -837,13 +812,13 @@ async def delete_lead(
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail={
-                "type": "https://dba-system.example.com/errors/not-found",
-                "title": "Resource Not Found",
-                "status": 404,
-                "detail": f"Lead with id '{lead_id}' not found.",
-                "instance": f"/api/leads/{lead_id}",
-            },
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Lead with id '{lead_id}' not found.",
+                instance=f"/api/leads/{lead_id}",
+            ),
         )
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -873,26 +848,26 @@ async def submit_lead(
     if lead is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail={
-                "type": "https://dba-system.example.com/errors/not-found",
-                "title": "Resource Not Found",
-                "status": 404,
-                "detail": f"Lead with id '{lead_id}' does not exist.",
-                "instance": f"/api/leads/{lead_id}/submit",
-            },
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Lead with id '{lead_id}' does not exist.",
+                instance=f"/api/leads/{lead_id}/submit",
+            ),
         )
 
     # Check if already submitted
     if lead.get("kanban_stage") == "Offer Submitted" and lead.get("offer_submitted_at"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "type": "https://dba-system.example.com/errors/already-submitted",
-                "title": "Lead Already Submitted",
-                "status": 400,
-                "detail": f"Lead with id '{lead_id}' has already been submitted.",
-                "instance": f"/api/leads/{lead_id}/submit",
-            },
+            detail=create_problem_detail(
+                status_code=400,
+                error_type="https://dba-system.example.com/errors/already-submitted",
+                title="Lead Already Submitted",
+                detail=f"Lead with id '{lead_id}' has already been submitted.",
+                instance=f"/api/leads/{lead_id}/submit",
+            ),
         )
 
     result = await service.submit_lead(
@@ -947,13 +922,13 @@ async def record_verbal_offer(
     if lead is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail={
-                "type": "https://dba-system.example.com/errors/not-found",
-                "title": "Resource Not Found",
-                "status": 404,
-                "detail": f"Lead with id '{lead_id}' does not exist.",
-                "instance": f"/api/leads/{lead_id}/verbal-offer",
-            },
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Lead with id '{lead_id}' does not exist.",
+                instance=f"/api/leads/{lead_id}/verbal-offer",
+            ),
         )
 
     return LeadResponse(**lead)
@@ -980,13 +955,13 @@ async def restore_lead(
     if lead is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail={
-                "type": "https://dba-system.example.com/errors/not-found",
-                "title": "Resource Not Found",
-                "status": 404,
-                "detail": f"Lead with id '{lead_id}' not found in trash.",
-                "instance": f"/api/leads/{lead_id}/restore",
-            },
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Lead with id '{lead_id}' not found in trash.",
+                instance=f"/api/leads/{lead_id}/restore",
+            ),
         )
 
     return LeadResponse(**lead)
@@ -1018,13 +993,13 @@ async def permanent_delete_lead(
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail={
-                "type": "https://dba-system.example.com/errors/not-found",
-                "title": "Resource Not Found",
-                "status": 404,
-                "detail": f"Lead with id '{lead_id}' not found in trash.",
-                "instance": f"/api/leads/{lead_id}/permanent",
-            },
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Lead with id '{lead_id}' not found in trash.",
+                instance=f"/api/leads/{lead_id}/permanent",
+            ),
         )
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)

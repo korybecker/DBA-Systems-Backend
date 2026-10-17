@@ -34,6 +34,7 @@ import asyncpg
 from fastapi import BackgroundTasks
 
 from auth.service import SECRET_KEY
+from core.address import street_of
 from core.db import transaction
 from marketing.tasks import process_marketing_sends
 
@@ -147,12 +148,10 @@ def _now() -> str:
 def _street_of(address: Optional[str]) -> str:
     """
     Street portion of a "Street, City, ST ZIP" address — everything before the
-    first comma, trimmed. Used to build the offer-email subject and attach-list
-    text without the city/state/zip noise.
+    first comma, trimmed. Delegates to the canonical core.address.street_of
+    (audit PR 4 §3).
     """
-    if not address:
-        return ""
-    return str(address).split(",")[0].strip()
+    return street_of(address)
 
 
 def _offer_subject(streets: list[str]) -> str:
@@ -834,9 +833,8 @@ class MarketingService:
         skipped). Otherwise the legacy single uploaded PDF is attached when
         present. Returns None when there is nothing to attach.
         """
-        import base64
-
         from core.storage import get_storage
+        from resend.service import ResendService
 
         rows = await self.db.fetch(
             """
@@ -867,10 +865,9 @@ class MarketingService:
                     )
                     continue
                 total += len(data)
-                attachments.append({
-                    "filename": row.get("filename") or "contract.pdf",
-                    "content": base64.b64encode(data).decode("ascii"),
-                })
+                attachments.append(
+                    ResendService.attachment(row.get("filename") or "contract.pdf", data)
+                )
             return attachments or None
 
         if entry.get("document_storage_key"):
@@ -881,10 +878,11 @@ class MarketingService:
                 return None
             if not pdf_bytes:
                 return None
-            return [{
-                "filename": entry.get("document_filename") or "document.pdf",
-                "content": base64.b64encode(pdf_bytes).decode("ascii"),
-            }]
+            return [
+                ResendService.attachment(
+                    entry.get("document_filename") or "document.pdf", pdf_bytes
+                )
+            ]
         return None
 
     # ==========================================================================

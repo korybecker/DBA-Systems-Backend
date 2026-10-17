@@ -19,6 +19,8 @@ import bcrypt
 
 import asyncpg
 
+from db.system_lists import SYSTEM_LIST_IDS
+
 # Seed usernames are identifiers, not secrets; passwords are never hardcoded.
 SEED_USERNAMES = ("admin", "operator")
 SEED_PASSWORD_ENV_VARS = {
@@ -99,21 +101,17 @@ async def seed_operators(db: asyncpg.Connection) -> None:
 
     # System campaign lists are seeded inline in connection.py; these are
     # redundant but kept for consistency with the "seeds run from both"
-    # convention. ON CONFLICT DO NOTHING makes re-runs no-ops.
-    for list_id, list_name in (
-        ('prospect-no-answer-list', 'System: No Answer'),
-        ('prospect-callbacks-list', 'System: Callbacks'),
-        ('prospect-callbacks-unknown-list', 'Callbacks Unknown'),
-        ('prospect-facebook-list', 'Facebook Inbound Leads'),
-        ('prospect-facebook-no-answer-list', 'Facebook: No Answer'),
-    ):
+    # convention. ON CONFLICT DO NOTHING makes re-runs no-ops. Both paths now
+    # iterate the ONE canonical registry (db/system_lists.py) so the startup
+    # seed can no longer silently omit the agent-* lists.
+    for list_id, list_name, list_type in SYSTEM_LIST_IDS:
         await db.execute(
             """
             INSERT INTO campaign_lists (id, name, list_type, created_at)
-            VALUES ($1, $2, 'PROSPECT', $3)
+            VALUES ($1, $2, $3, $4)
             ON CONFLICT (id) DO NOTHING
             """,
-            list_id, list_name, now,
+            list_id, list_name, list_type, now,
         )
 
 async def seed_operators_if_empty(db: asyncpg.Connection) -> None:

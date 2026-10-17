@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import re
 import threading
 import time
 import uuid
@@ -33,8 +32,11 @@ from twilio.jwt.access_token import AccessToken
 from twilio.jwt.access_token.grants import VoiceGrant
 
 from core.db import transaction
+from core.contact_guard import ContactGuard
 from core.deps import ROLE_ADMIN, ROLE_MANAGER
 from core.models import DEFAULT_VOICEMAIL_TTS_MESSAGE
+from core.phone import phone_key
+from core.time import parse_iso_utc
 from db.seed import DEFAULT_ORG_ID
 from auth.service import SECRET_KEY, ALGORITHM
 
@@ -82,13 +84,11 @@ def _xml_attr(value: object) -> str:
 
 
 def _parse_iso(value: str | None) -> datetime | None:
-    """Parse an ISO-8601 TEXT timestamp (with or without a trailing Z)."""
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
+    """Parse an ISO-8601 TEXT timestamp (with or without a trailing Z).
+
+    Delegates to the canonical core.time.parse_iso_utc (audit PR 4 §3).
+    """
+    return parse_iso_utc(value)
 
 
 def _display_name(row: dict) -> str:
@@ -701,33 +701,10 @@ class CallService:
     async def _dnc_by_phone(self, to_number: str | None):
         """
         Resolve a dial target by phone (leads -> agents -> buyers) and return
-        its do_not_contact flag row, using digit-normalized matching so
-        '(314) 555-1234' and '+13145551234' resolve the same record. None when
-        the number is unparseable or matches nothing — callers fall through.
+        its do_not_contact flag row. Delegates to the shared ContactGuard
+        (audit PR 4 §4) so the resolve-by-phone + flag check lives in one place.
         """
-        if not to_number:
-            return None
-        digits = re.sub(r"\D", "", str(to_number))
-        if len(digits) < 10:
-            return None
-        phone_key = digits[-10:]
-        for table, column in (
-            ("leads", "owner_phone"),
-            ("agents", "phone"),
-            ("buyers", "phone"),
-        ):
-            row = await self.db.fetchrow(
-                f"""
-                SELECT do_not_contact FROM {table}
-                WHERE right(regexp_replace({column}, '\\D', '', 'g'), 10) = $1
-                  AND deleted_at IS NULL
-                LIMIT 1
-                """,
-                phone_key,
-            )
-            if row:
-                return row
-        return None
+        return await ContactGuard(self.db).resolve(to_number)
 
     async def prepare_outbound_call(
         self,
@@ -1413,14 +1390,25 @@ class CallService:
         """
         Fast lookup for incoming WebRTC calls.
         Returns entity type, display name, and property/status details.
+
+        [PR 4 / FLAGGED behavior fix] The caller number is reduced to its
+        last-10-digits key and matched against the persisted *_phone_key
+        columns, so an inbound call from '(314) 555-1234' now resolves a lead
+        stored as '+13145551234'. Previously this used exact `phone = $1`
+        equality (with only .strip()), so those two never matched. This is the
+        one intentional behavior change in PR 4 and is isolated in its own
+        commit (see test_phone_key_lookup.py).
         """
         clean_phone = phone.strip()
+        key = phone_key(phone)
 
         # 1. Check Agents
-        agent = await self.db.fetchrow(
-            "SELECT id, full_name, connection_status FROM agents WHERE phone = $1 AND deleted_at IS NULL",
-            clean_phone
-        )
+        agent = None
+        if key is not None:
+            agent = await self.db.fetchrow(
+                "SELECT id, full_name, connection_status FROM agents WHERE phone_key = $1 AND deleted_at IS NULL",
+                key,
+            )
         if agent:
             return {
                 "type": "agent",
@@ -1430,10 +1418,12 @@ class CallService:
             }
 
         # 2. Check Leads / Prospects
-        lead = await self.db.fetchrow(
-            "SELECT id, address, owner_name, kanban_stage FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL",
-            clean_phone
-        )
+        lead = None
+        if key is not None:
+            lead = await self.db.fetchrow(
+                "SELECT id, address, owner_name, kanban_stage FROM leads WHERE owner_phone_key = $1 AND deleted_at IS NULL",
+                key,
+            )
         if lead:
             return {
                 "type": "prospect",

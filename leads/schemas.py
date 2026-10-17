@@ -17,44 +17,13 @@ from typing import Optional, Any
 import json
 
 from facebook_leads.ad_creatives import resolve_ad_creative
+from core.money import cents_to_dollars, dollars_to_cents
+from leads.constants import BOARD_KANBAN_STAGES, VALID_KANBAN_STAGES
 
+# Re-exported from leads/constants.py (the canonical vocabulary) so existing
+# importers of `leads.schemas.VALID_KANBAN_STAGES` keep working. See that
+# module for the stage history and the DB-CHECK parity contract.
 
-# Valid kanban stages per REQUIREMENTS.md FR-009
-# ('Offer Generated' was removed — an offer cannot be generated without
-# being submitted, so leads move straight to 'Offer Submitted'. 'Dead' was
-# removed — trash (soft delete) replaces it. 'Sent to Buyers' was added
-# (migration 019): the buyer-blaster automation advances a lead here after
-# its Under Contract deal is emailed to the buyers in the lead's market.
-# 'Verbal Offer Submitted' (migration 044) was retired in migration 054: a
-# verbal offer is now a timestamp/badge on the lead's existing stage, not a
-# stage of its own. 'Draft Sent' was added in migration 054: the Marketing page
-# emails a draft contract to a listing agent and advances each covered lead here
-# so Ingested holds only fresh leads.)
-#
-# This set must mirror the DB CHECK constraint (re-created by migration 054)
-# and STAGE_ORDER in leads/service.py exactly. A value that is present here
-# but absent from the CHECK would be accepted by the PATCH validator and then
-# rejected by the database (HTTP 500); a value absent from STAGE_ORDER would
-# index to -1 and corrupt the ratchet comparisons in update_lead_stage.
-VALID_KANBAN_STAGES = frozenset([
-    "Prospect", "Agent Listing", "Ingested",
-    "Draft Sent", "Offer Submitted",
-    "Under Contract", "Sent to Buyers"
-])
-
-# Active pipeline stages shown on the Leads board/list views, in column order.
-# Mirrors frontend KANBAN_STAGES (hooks/useLeads.ts). Prospect and Agent Listing
-# leads are deliberately excluded — those live in the dialer/agent sections, not
-# the acquisition pipeline. The board endpoint and the list view's
-# `pipeline_only` filter both scope to this set server-side, so the browser no
-# longer fetches the whole table just to discard these stages client-side.
-BOARD_KANBAN_STAGES = (
-    "Ingested",
-    "Draft Sent",
-    "Offer Submitted",
-    "Under Contract",
-    "Sent to Buyers",
-)
 
 # Columns the list view may sort on. Whitelisted so the ORDER BY can never be
 # built from unsanitized client input.
@@ -104,7 +73,7 @@ class WebhookIngestRequest(BaseModel):
         if v is None:
             return None
         if isinstance(v, (int, float)):
-            return int(round(v * 100))
+            return dollars_to_cents(v)
         return v
 
 
@@ -260,7 +229,7 @@ class LeadResponse(BaseModel):
         """Convert cents integer to dollars float for API output."""
         if v is None:
             return None
-        return v / 100.0
+        return cents_to_dollars(v)
 
     @field_validator('arv_override', mode='before')
     @classmethod
@@ -268,7 +237,7 @@ class LeadResponse(BaseModel):
         """Convert cents integer to dollars float for API output."""
         if v is None:
             return None
-        return v / 100.0
+        return cents_to_dollars(v)
 
     @field_validator('estimated_repairs', mode='before')
     @classmethod
@@ -276,7 +245,7 @@ class LeadResponse(BaseModel):
         """Convert cents integer to dollars float for API output."""
         if v is None:
             return None
-        return v / 100.0
+        return cents_to_dollars(v)
 
     @field_validator('price_cuts', mode='before')
     @classmethod
@@ -292,9 +261,9 @@ class LeadResponse(BaseModel):
             return None
         if isinstance(v, str):
             cents_list = json.loads(v)
-            return [c / 100.0 for c in cents_list]
+            return [cents_to_dollars(c) for c in cents_list]
         if isinstance(v, list):
-            return [c / 100.0 for c in v]
+            return [cents_to_dollars(c) for c in v]
         return v
 
 
@@ -339,7 +308,7 @@ class BoardLeadCard(BaseModel):
         """Convert cents integer to dollars float for API output."""
         if v is None:
             return None
-        return v / 100.0
+        return cents_to_dollars(v)
 
 
 class LeadBoardResponse(BaseModel):
@@ -391,7 +360,7 @@ class LeadUpdateRequest(BaseModel):
         """Convert ARV dollar float to cents integer for storage."""
         if v is None:
             return None
-        return int(round(v * 100))
+        return dollars_to_cents(v)
 
     @field_validator('listed_price', mode='before')
     @classmethod
@@ -399,7 +368,7 @@ class LeadUpdateRequest(BaseModel):
         """Convert listed-price dollar float to cents integer for storage."""
         if v is None:
             return None
-        return int(round(v * 100))
+        return dollars_to_cents(v)
 
 
 class LeadSubmitResponse(BaseModel):
@@ -451,8 +420,35 @@ class LeadCreateRequest(BaseModel):
         if v is None:
             return None
         if isinstance(v, (int, float)):
-            return int(round(v * 100))
+            return dollars_to_cents(v)
         return v
+
+    def to_lead_data(self) -> dict:
+        """
+        Assemble the create payload for LeadService (audit PR 4 §7).
+
+        Only the 'Agent Listing' kanban override is honored (the "+ Add Pocket
+        Listing" button in the power dialer and agent modal); every other value
+        — and omission — lands the lead in 'Ingested', mirroring the
+        webhook-ingest contract. Previously this assembly lived in the router.
+        """
+        return {
+            "address": self.address,
+            "listed_price": self.listed_price,
+            "owner_name": self.owner_name,
+            "owner_phone": self.owner_phone,
+            "lead_source": self.lead_source,
+            "agent_id": self.agent_id,
+            "beds": self.beds,
+            "baths": self.baths,
+            "sqft": self.sqft,
+            "year_built": self.year_built,
+            "dom": self.dom,
+            "raw_description": self.raw_description,
+            "kanban_stage": (
+                self.kanban_stage if self.kanban_stage == "Agent Listing" else "Ingested"
+            ),
+        }
 
 
 class BulkLeadItem(BaseModel):
@@ -484,7 +480,7 @@ class BulkLeadItem(BaseModel):
         if v is None:
             return None
         if isinstance(v, (int, float)):
-            return int(round(v * 100))
+            return dollars_to_cents(v)
         return v
 
 

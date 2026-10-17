@@ -52,7 +52,7 @@ class MockDB:
                 if row["email"] == email and (include_deleted or row["deleted_at"] is None):
                     return row
             return None
-        if "regexp_replace(phone" in query:
+        if "phone_key = $1" in query and "FROM agents" in query:
             key = params[0]
             for row in sorted(self.agents.values(), key=lambda r: r["created_at"]):
                 if row["deleted_at"] is None and digits10(row["phone"]) == key:

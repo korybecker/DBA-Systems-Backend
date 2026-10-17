@@ -137,6 +137,10 @@ class ResendService:
 
         `pdf_bytes` is the in-memory WeasyPrint output; it is base64-encoded
         for the Resend attachments payload and never touches disk.
+
+        Delegates the real send to send_html with a single attachment (audit
+        PR 4 §3) — the mock branch is kept verbatim so its distinct log line and
+        mock id are preserved for tests.
         """
         if not self.api_key:
             logger.info(
@@ -145,47 +149,22 @@ class ResendService:
             )
             return {"id": f"resend_mock_{filename}", "status": "SENT", "mock": True}
 
-        payload = {
-            "from": f"Driven By Assets Acquisitions <{self.from_email}>",
-            "to": [to_email],
-            "subject": subject,
-            "html": html_body,
-            "reply_to": reply_to or self.from_email,
-            "attachments": [
-                {
-                    "filename": filename,
-                    "content": base64.b64encode(pdf_bytes).decode("ascii"),
-                }
-            ],
-        }
+        return await self.send_html(
+            to_email=to_email,
+            subject=subject,
+            html_body=html_body,
+            reply_to=reply_to,
+            attachments=[self.attachment(filename, pdf_bytes)],
+        )
 
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            try:
-                res = await client.post(
-                    RESEND_API_URL,
-                    json=payload,
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json",
-                    },
-                )
-                res.raise_for_status()
-                data = res.json()
-                return {"id": data.get("id"), "status": "SENT"}
-            except httpx.HTTPStatusError as e:
-                # P2-1: upstream response bodies stay in server logs; the raised
-                # message is sanitized because it propagates to the client via
-                # OfferError -> HTTPException detail (ASVS V7.4.1). Recipient is
-                # identified by a hash, not the raw address (no PII in logs).
-                logger.error(
-                    f"Resend API {e.response.status_code} on {e.request.method} "
-                    f"{e.request.url} to={_redact_address(to_email)}: {e.response.text}"
-                )
-                raise RuntimeError(
-                    f"Email provider rejected the request (status {e.response.status_code})."
-                )
-            except Exception as e:
-                logger.error(
-                    f"Resend API Error to={_redact_address(to_email)}: {str(e)}"
-                )
-                raise RuntimeError("Email provider request failed.")
+    @staticmethod
+    def attachment(filename: str, data: bytes) -> Dict[str, str]:
+        """
+        Build one Resend attachments entry (audit PR 4 §3): base64-encode the
+        file bytes once here instead of duplicating the payload shape in every
+        caller.
+        """
+        return {
+            "filename": filename,
+            "content": base64.b64encode(data).decode("ascii"),
+        }

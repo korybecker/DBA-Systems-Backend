@@ -30,6 +30,7 @@ Routers must NOT redefine these locally — import from here instead:
 
 from __future__ import annotations
 
+from enum import Enum
 from typing import Optional
 
 from fastapi import Depends, HTTPException, Request, status
@@ -47,6 +48,19 @@ bearer_scheme = HTTPBearer(auto_error=False)
 ROLE_ADMIN = "admin"
 ROLE_MANAGER = "manager"
 ROLE_EMPLOYEE = "employee"
+
+# Canonical ordered role vocabulary (audit PR 4 §2). Mirrors the DB CHECK and
+# the frontend OperatorRole/TeamRole types; schemas import this instead of
+# re-declaring the tuple.
+VALID_ROLES: tuple[str, ...] = (ROLE_ADMIN, ROLE_MANAGER, ROLE_EMPLOYEE)
+
+
+class Role(str, Enum):
+    """Typed operator role; str-valued so it compares/serializes as the slug."""
+
+    ADMIN = ROLE_ADMIN
+    MANAGER = ROLE_MANAGER
+    EMPLOYEE = ROLE_EMPLOYEE
 
 
 def get_db(request: Request) -> asyncpg.Pool:

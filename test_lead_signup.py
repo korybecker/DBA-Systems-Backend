@@ -96,7 +96,7 @@ class FakeDB:
 
     async def fetchrow(self, query, *params):
         q = " ".join(query.split())
-        if "regexp_replace(owner_phone" in q:
+        if "owner_phone_key = $1" in q:
             phone_key = params[0]
             org = params[1] if len(params) > 1 else None
             matches = [

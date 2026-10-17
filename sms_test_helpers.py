@@ -219,17 +219,17 @@ class MockDB:
                 if org and row.get("organization_id") and row["organization_id"] != org:
                     return None
             return dict(row)
-        # phone-keyed entity lookups (digit normalized). Case-insensitive:
-        # get_lead_by_phone uses lowercase `regexp_replace`, while
-        # resolve_inbound_sender's lead lookup uses uppercase `REGEXP_REPLACE`.
-        if "regexp_replace(owner_phone" in q.lower():
+        # phone-keyed entity lookups via the persisted *_phone_key columns
+        # (audit PR 4 §5). The param is already the normalized last-10-digits
+        # key; stored phones are raw, so normalize them the same way.
+        if q.startswith("SELECT * FROM leads") and "owner_phone_key = $1" in q:
             key = _digits_key(params[0] or "")
             matches = [
                 dict(r) for r in self.leads.values()
                 if r.get("deleted_at") is None and _digits_key(r.get("owner_phone")) == key
             ]
             return matches[0] if matches else None
-        if "regexp_replace(phone" in q and "FROM agents" in q:
+        if q.startswith("SELECT * FROM agents") and "phone_key = $1" in q:
             key = _digits_key(params[0] or "")
             matches = [
                 dict(r) for r in self.agents.values()
@@ -237,12 +237,31 @@ class MockDB:
             ]
             matches.sort(key=lambda r: r.get("created_at") or "")
             return matches[0] if matches else None
-        if "regexp_replace(phone" in q and "FROM buyers" in q:
+        if q.startswith("SELECT * FROM buyers") and "phone_key = $1" in q:
             key = _digits_key(params[0] or "")
             matches = [
                 dict(r) for r in self.buyers.values()
                 if r.get("deleted_at") is None and _digits_key(r.get("phone")) == key
             ]
+            return matches[0] if matches else None
+        # resolve_inbound_sender: lead resolve by phone key.
+        if q.startswith("SELECT id, owner_name, organization_id FROM leads") and "owner_phone_key = $1" in q:
+            key = _digits_key(params[0] or "")
+            matches = [
+                dict(r) for r in self.leads.values()
+                if r.get("deleted_at") is None and _digits_key(r.get("owner_phone")) == key
+            ]
+            matches.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+            return matches[0] if matches else None
+        # resolve_inbound_sender: existing conversation match by phone key.
+        if q.startswith("SELECT organization_id, entity_kind, entity_id, contact_name FROM sms_conversations") and "contact_phone_key = $1" in q:
+            key = _digits_key(params[0] or "")
+            matches = [
+                dict(c) for c in self.conversations.values()
+                if c.get("deleted_at") is None and c.get("entity_kind") != "unknown"
+                and _digits_key(c.get("contact_phone")) == key
+            ]
+            matches.sort(key=lambda c: c.get("created_at") or "")
             return matches[0] if matches else None
         if q.startswith("SELECT address FROM leads WHERE agent_id = $1"):
             for lead in self.leads.values():
@@ -276,10 +295,10 @@ class MockDB:
         if q.startswith("SELECT do_not_contact FROM agents WHERE id = $1"):
             row = self.agents.get(str(params[0]))
             return {"do_not_contact": row["do_not_contact"]} if row and not row.get("deleted_at") else None
-        if q.startswith("SELECT do_not_contact FROM") and "regexp_replace" in q:
-            # _dnc_by_phone: leads -> agents -> buyers digit-normalized lookup.
+        if q.startswith("SELECT do_not_contact FROM") and "phone_key = $1" in q:
+            # _dnc_by_phone: leads -> agents -> buyers keyed lookup.
             key = _digits_key(params[0] or "")
-            if "owner_phone" in q:
+            if "FROM leads" in q:
                 for row in self.leads.values():
                     if row.get("deleted_at") is None and _digits_key(row.get("owner_phone")) == key:
                         return {"do_not_contact": row["do_not_contact"]}
@@ -302,7 +321,7 @@ class MockDB:
             return None
         # create_or_get_conversation phone-digit fallback (conversation already
         # exists for this number even though the entity lookup missed).
-        if q.startswith("SELECT * FROM sms_conversations WHERE organization_id = $1 AND RIGHT(REGEXP_REPLACE(contact_phone"):
+        if q.startswith("SELECT * FROM sms_conversations WHERE organization_id = $1 AND contact_phone_key = $2"):
             org, digits = params[0], params[1]
             matches = [
                 dict(conv) for conv in self.conversations.values()
