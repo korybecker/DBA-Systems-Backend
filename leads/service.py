@@ -96,6 +96,142 @@ def _normalize_address(value: Optional[str]) -> str:
     return " ".join(str(value or "").strip().lower().split())
 
 
+async def insert_leads_into_list(
+    conn,
+    *,
+    list_name: str,
+    organization_id: Optional[str],
+    is_buyer_list: bool,
+    list_type: Optional[str],
+    leads_data: list[dict],
+) -> tuple[str, list[str]]:
+    """
+    Create a campaign_list plus its leads with the guarded NOT EXISTS(address)
+    insert, returning (list_id, inserted_lead_ids). Caller owns the transaction.
+
+    Extracted from LeadService.bulk_import (S1 §7.1) so the sourcing commit path
+    reuses the exact bulk-insert semantics instead of duplicating them. The
+    dedupe guard is scoped to the organization: a lead owned by another org must
+    never suppress this org's import (cross-tenant existence leak / data loss).
+
+    `potential_contacts` is derived from the owner/phone grouping exactly as the
+    CSV import does. The read-back of actually-inserted ids keeps imported_count
+    correct when the guard suppresses a duplicate.
+    """
+    from collections import defaultdict
+
+    list_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc).isoformat()
+
+    await conn.execute(
+        """
+        INSERT INTO campaign_lists (id, name, created_at, organization_id, is_buyer_list, list_type)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        """,
+        list_id, list_name, now, organization_id, 1 if is_buyer_list else 0, list_type,
+    )
+
+    address_groups: dict[str, list[dict]] = defaultdict(list)
+    for lead_data in leads_data:
+        address_groups[lead_data["address"]].append(lead_data)
+
+    # Build the guarded INSERT's parameter sets once, then send the whole batch
+    # with executemany (asyncpg pipelines them) instead of one round-trip per
+    # address group. The WHERE NOT EXISTS guard keeps the import idempotent (the
+    # previous `ON CONFLICT (address)` assumed a unique constraint that was
+    # never created and raised). $20 is the org id, so the guard only matches
+    # leads owned by the same organization (NULL-org system rows match NULL).
+    insert_sql = """
+        INSERT INTO leads (
+            id, source_url, address, listed_price,
+            owner_name, owner_phone, potential_contacts, lead_source,
+            beds, baths, sqft, year_built, dom,
+            raw_description, kanban_stage,
+            list_id, agent_id, created_at, updated_at,
+            organization_id, owner_email
+        )
+        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
+        WHERE NOT EXISTS (
+            SELECT 1 FROM leads
+             WHERE address = $3 AND deleted_at IS NULL
+               AND organization_id IS NOT DISTINCT FROM $20
+        )
+    """
+    insert_params: list[tuple] = []
+    candidate_ids: list[str] = []
+
+    for address, rows in address_groups.items():
+        contacts_map: dict[str, set[str]] = {}
+        for row in rows:
+            name = row.get("owner_name")
+            phone = row.get("owner_phone")
+            if name:
+                if name not in contacts_map:
+                    contacts_map[name] = set()
+                if phone:
+                    contacts_map[name].add(phone)
+
+        potential_contacts_json = json.dumps([
+            {"name": name, "phones": sorted(list(phones))}
+            for name, phones in sorted(contacts_map.items())
+            if name
+        ])
+
+        merged: dict[str, object] = {}
+        scalar_keys = (
+            "source_url", "listed_price", "lead_source",
+            "beds", "baths", "sqft", "year_built", "dom",
+            "raw_description", "agent_id", "owner_email",
+        )
+        for key in scalar_keys:
+            for row in rows:
+                val = row.get(key)
+                if val is not None:
+                    merged[key] = val
+                    break
+
+        lead_id = str(uuid.uuid4())
+        candidate_ids.append(lead_id)
+        insert_params.append((
+            lead_id,
+            merged.get("source_url"),
+            address,
+            merged.get("listed_price"),
+            None,
+            None,
+            potential_contacts_json,
+            merged.get("lead_source"),
+            merged.get("beds"),
+            merged.get("baths"),
+            merged.get("sqft"),
+            merged.get("year_built"),
+            merged.get("dom"),
+            merged.get("raw_description"),
+            "Prospect",
+            list_id,
+            merged.get("agent_id"),
+            now,
+            now,
+            organization_id,
+            merged.get("owner_email"),
+        ))
+
+    inserted_ids: set[str] = set()
+    if insert_params:
+        # The guarded INSERT may insert nothing per row, so the actually-
+        # inserted ids are read back (not assumed) — this preserves
+        # imported_count for a fully deduped import.
+        await conn.executemany(insert_sql, insert_params)
+        inserted = await conn.fetch(
+            "SELECT id FROM leads WHERE id = ANY($1::text[])",
+            candidate_ids,
+        )
+        inserted_ids = {r["id"] for r in inserted}
+
+    lead_ids = [cid for cid in candidate_ids if cid in inserted_ids]
+    return list_id, lead_ids
+
+
 class LeadService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
@@ -802,8 +938,6 @@ class LeadService:
         organization_id: Optional[str] = None,
         is_buyer_list: bool = False,
     ) -> Optional[dict]:
-        from collections import defaultdict
-
         # Map validated request items onto lead column dicts.
         # Note: listed_price is already converted to cents (or None) by Pydantic.
         leads_data = [
@@ -826,120 +960,26 @@ class LeadService:
             for item in leads
         ]
 
-        list_id = str(uuid.uuid4())
-        now = datetime.now(timezone.utc).isoformat()
-        lead_ids = []
-
         try:
-            # Acquire a dedicated connection from the pool for the transaction
+            # Acquire a dedicated connection from the pool for the transaction;
+            # the list + guarded lead inserts live in insert_leads_into_list so
+            # the sourcing commit path reuses the exact bulk-import semantics.
             async with self.db.acquire() as conn:
                 async with conn.transaction():
-                    
-                    await conn.execute("""
-                        INSERT INTO campaign_lists (id, name, created_at, organization_id, is_buyer_list)
-                        VALUES ($1, $2, $3, $4, $5)
-                    """, list_id, list_name, now, organization_id, 1 if is_buyer_list else 0)
-
-                    address_groups: dict[str, list[dict]] = defaultdict(list)
-                    for lead_data in leads_data:
-                        address_groups[lead_data["address"]].append(lead_data)
-
-                    # Build the guarded INSERT's parameter sets once, then send
-                    # the whole batch with executemany (asyncpg pipelines them)
-                    # instead of one round-trip per address group. The
-                    # WHERE NOT EXISTS guard keeps the import idempotent (the
-                    # previous `ON CONFLICT (address)` assumed a unique
-                    # constraint that was never created and raised).
-                    insert_sql = """
-                        INSERT INTO leads (
-                            id, source_url, address, listed_price,
-                            owner_name, owner_phone, potential_contacts, lead_source,
-                            beds, baths, sqft, year_built, dom,
-                            raw_description, kanban_stage,
-                            list_id, agent_id, created_at, updated_at,
-                            organization_id, owner_email
-                        )
-                        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
-                        WHERE NOT EXISTS (
-                            SELECT 1 FROM leads WHERE address = $3 AND deleted_at IS NULL
-                        )
-                    """
-                    insert_params: list[tuple] = []
-                    candidate_ids: list[str] = []
-
-                    for address, rows in address_groups.items():
-                        contacts_map: dict[str, set[str]] = {}
-                        for row in rows:
-                            name = row.get("owner_name")
-                            phone = row.get("owner_phone")
-                            if name:
-                                if name not in contacts_map:
-                                    contacts_map[name] = set()
-                                if phone:
-                                    contacts_map[name].add(phone)
-
-                        potential_contacts_json = json.dumps([
-                            {"name": name, "phones": sorted(list(phones))}
-                            for name, phones in sorted(contacts_map.items())
-                            if name
-                        ])
-
-                        merged: dict[str, object] = {}
-                        scalar_keys = (
-                            "source_url", "listed_price", "lead_source",
-                            "beds", "baths", "sqft", "year_built", "dom",
-                            "raw_description", "agent_id", "owner_email",
-                        )
-                        for key in scalar_keys:
-                            for row in rows:
-                                val = row.get(key)
-                                if val is not None:
-                                    merged[key] = val
-                                    break
-
-                        lead_id = str(uuid.uuid4())
-                        candidate_ids.append(lead_id)
-                        insert_params.append((
-                            lead_id,
-                            merged.get("source_url"),
-                            address,
-                            merged.get("listed_price"),
-                            None,
-                            None,
-                            potential_contacts_json,
-                            merged.get("lead_source"),
-                            merged.get("beds"),
-                            merged.get("baths"),
-                            merged.get("sqft"),
-                            merged.get("year_built"),
-                            merged.get("dom"),
-                            merged.get("raw_description"),
-                            "Prospect",
-                            list_id,
-                            merged.get("agent_id"),
-                            now,
-                            now,
-                            organization_id,
-                            merged.get("owner_email"),
-                        ))
-
-                    if insert_params:
-                        # The guarded INSERT may insert nothing per row, so the
-                        # actually-inserted ids are read back (not assumed) —
-                        # this preserves imported_count for a fully deduped import.
-                        await conn.executemany(insert_sql, insert_params)
-                        inserted = await conn.fetch(
-                            "SELECT id FROM leads WHERE id = ANY($1::text[])",
-                            candidate_ids,
-                        )
-                        inserted_ids = {r["id"] for r in inserted}
-                        lead_ids = [cid for cid in candidate_ids if cid in inserted_ids]
+                    list_id, lead_ids = await insert_leads_into_list(
+                        conn,
+                        list_name=list_name,
+                        organization_id=organization_id,
+                        is_buyer_list=is_buyer_list,
+                        list_type=None,
+                        leads_data=leads_data,
+                    )
 
             return {
                 "list_id": list_id,
                 "list_name": list_name,
                 "imported_count": len(lead_ids),
-                "lead_ids": lead_ids
+                "lead_ids": lead_ids,
             }
 
         except Exception:
