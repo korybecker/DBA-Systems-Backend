@@ -198,6 +198,16 @@ def test_stale_reclaim_sql_is_atomic():
     assert normalized.endswith("RETURNING id")
 
 
+def test_finalize_phoneless_predicate_is_integer_safe():
+    # has_phone is INTEGER; PostgreSQL rejects `NOT has_phone` with
+    # DatatypeMismatchError ("argument of NOT must be type boolean").
+    from sourcing.service import _FINALIZE_DELETE_PHONELESS_SQL
+
+    normalized = " ".join(_FINALIZE_DELETE_PHONELESS_SQL.split())
+    assert "has_phone = 0" in normalized
+    assert "NOT has_phone" not in normalized
+
+
 def test_resume_skips_sources_already_done():
     db = FakeSourcingDB()
     done = StubAdapter("a", [_contact("SHOULD NOT RUN", "615-555-0199", slug="a")])
