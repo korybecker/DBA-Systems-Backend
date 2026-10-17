@@ -180,8 +180,10 @@ _MERGE_DEDUPE_KEY_SQL = """
 
 # Finalize (audit fix 3): free-only jobs drop phoneless rows; the guard accepts
 # `running` and `enriching` so an async-enrichment resume finalizes too.
+# `has_phone` is INTEGER, so the predicate must be `= 0` — PostgreSQL rejects
+# `NOT has_phone` (DatatypeMismatchError: argument of NOT must be type boolean).
 _FINALIZE_DELETE_PHONELESS_SQL = (
-    "DELETE FROM sourcing_candidates WHERE job_id = $1 AND NOT has_phone"
+    "DELETE FROM sourcing_candidates WHERE job_id = $1 AND has_phone = 0"
 )
 _FINALIZE_SQL = """
     UPDATE sourcing_jobs
