@@ -159,10 +159,12 @@ class MockDB:
             "organization_id": organization_id, "deleted_at": None,
         }
 
-    def add_agent(self, agent_id, list_id=None, organization_id=None):
+    def add_agent(self, agent_id, list_id=None, organization_id=None,
+                  assigned_caller_id=None):
         self.agents[agent_id] = {
             "id": agent_id, "list_id": list_id,
             "organization_id": organization_id, "deleted_at": None,
+            "assigned_caller_id": assigned_caller_id,
         }
 
     def add_operator(self, op_id, username, role="employee", org_id="org-1"):
@@ -276,6 +278,26 @@ class MockDB:
             for lead in self.leads.values():
                 if lead.get("deleted_at") is None and lead.get("owner_phone") == str(params[0]):
                     return dict(lead)
+            return None
+        # prepare_outbound_call: agent sticky caller id (by metadata id).
+        if "SELECT assigned_caller_id FROM agents WHERE id = $1" in q:
+            agent = self.agents.get(str(params[0]))
+            return {"assigned_caller_id": agent.get("assigned_caller_id")} if agent else None
+        # prepare_outbound_call: agent DNC backstop (agents.id path).
+        if "SELECT do_not_contact FROM agents WHERE id = $1" in q:
+            agent = self.agents.get(str(params[0]))
+            return {"do_not_contact": 0} if agent else None
+        # prepare_outbound_call: dial-time domain-scope backstop.
+        if "SELECT role, prospect_dialer_access, agent_dialer_access FROM operators" in q:
+            for op in self.operators.values():
+                if op["deleted_at"] is None and (
+                    op["id"] == str(params[0]) or op["username"].lower() == str(params[0]).lower()
+                ):
+                    return {
+                        "role": op["role"],
+                        "prospect_dialer_access": op["prospect_dialer_access"],
+                        "agent_dialer_access": op["agent_dialer_access"],
+                    }
             return None
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
@@ -391,6 +413,12 @@ class MockDB:
         # (duration, call_sid) pair so tests can assert it.
         if q.startswith("UPDATE call_logs SET duration"):
             self.duration_updates.append((int(params[0]), str(params[1])))
+            return "UPDATE 1"
+        # prepare_outbound_call: agent sticky caller-id assignment.
+        if q.startswith("UPDATE agents SET assigned_caller_id"):
+            agent = self.agents.get(str(params[1]))
+            if agent is not None:
+                agent["assigned_caller_id"] = params[0]
             return "UPDATE 1"
         raise AssertionError(f"Unexpected execute: {q}")
 
@@ -690,6 +718,30 @@ async def _run_service_scenario():
     # (CallDuration); its conference-end action is a no-op here because
     # end_conference_on_exit has already ended the room.
     assert dial["end_conference_on_exit"] is True
+    assert "/api/twilio/webhooks/call-status?call_id=" in dial["status_callback"]
+    assert dial["status_callback_event"] == ["completed"]
+
+    # ── Agent/brokerage calls NEVER arm AMD ─────────────────────────────────
+    # Agent lists are IVR-heavy (brokerage main lines, team CRMs, showing
+    # desks): a "press 1 for..." menu ends its greeting and waits silently,
+    # which DetectMessageEnd reports as machine_end_silence. Arming AMD there
+    # would hijack the live call with a TTS drop + <Hangup/> as the caller
+    # reaches for the keypad — so AMD is gated to prospect calls only, even
+    # when the org's auto-TTS drop is on. The customer leg is dialed like a
+    # normal call and a customer leaving ends it.
+    db.add_org("org-agent-amd", record_calls=1, auto_tts_voicemail=1)
+    db.add_operator("op-agent-amd", "opagentamd", role="employee", org_id="org-agent-amd")
+    db.add_agent("agent-amd", list_id="agent-active-deals-list", organization_id="org-agent-amd")
+    svc = CallService(db, twilio=FakeTwilioService())
+    await svc.prepare_outbound_call(
+        lead_id=None, agent_id="agent-amd", to_number="+15005550111",
+        operator_id="op-agent-amd", call_sid=None,
+    )
+    dial = svc.twilio.client.participant_calls[0]
+    assert "machine_detection" not in dial
+    assert "amd_status_callback" not in dial
+    assert dial["end_conference_on_exit"] is True
+    # The talk-time status callback is armed independently of AMD.
     assert "/api/twilio/webhooks/call-status?call_id=" in dial["status_callback"]
     assert dial["status_callback_event"] == ["completed"]
 

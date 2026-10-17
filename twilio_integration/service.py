@@ -940,14 +940,23 @@ class CallService:
         )
         if to_number and self.twilio.is_configured():
             try:
-                # AMD + the voicemail drop are only armed while the org has the
-                # auto-TTS voicemail drop enabled. With it off the customer leg
-                # is dialed exactly like a normal call (no machine detection),
-                # so the operator stays on the line after the beep and leaves
-                # the voicemail themselves.
+                # AMD + the voicemail drop are armed only for PROSPECT calls in
+                # an org that has the auto-TTS voicemail drop enabled. Two gates:
+                #   * Org toggle off -> the customer leg is dialed like a normal
+                #     call (no machine detection), so the operator stays on the
+                #     line after the beep and leaves the voicemail themselves.
+                #   * agent_id present -> agent/brokerage lists. These are
+                #     IVR-heavy lines (brokerage main lines, team CRMs, showing
+                #     desks): a "press 1 for..." menu ends its greeting and then
+                #     waits silently, which DetectMessageEnd reports as
+                #     machine_end_silence and would hijack the live call with a
+                #     TTS drop + <Hangup/> exactly as the caller moves to press a
+                #     key. Never arm AMD there — leave the caller bridged to
+                #     navigate the menu with the in-call DTMF keypad.
                 auto_tts_voicemail, _vm_message = await self._voicemail_drop_settings(
                     operator_row["organization_id"] if operator_row else None
                 )
+                arm_amd = auto_tts_voicemail and not agent_id
                 # Resolve absolute URL for Twilio REST API callbacks
                 participant_params = dict(
                     from_=caller_id,
@@ -959,11 +968,12 @@ class CallService:
                     # still-playing <Say>) down the instant AMD fires — the
                     # "hangs up at the beep with no voicemail" bug. The customer
                     # leg's completed status callback releases the operator
-                    # instead. With the drop disabled, a customer leaving should
-                    # still end the call, so keep the original behavior.
-                    end_conference_on_exit=not auto_tts_voicemail,
+                    # instead. Without an armed drop (org toggle off, or an
+                    # agent/brokerage call) a customer leaving should end the
+                    # call, so keep the original behavior.
+                    end_conference_on_exit=not arm_amd,
                 )
-                if auto_tts_voicemail:
+                if arm_amd:
                     # DetectMessageEnd waits for the beep (rather than guessing
                     # at the start of a greeting) before the AMD callback runs.
                     participant_params["machine_detection"] = "DetectMessageEnd"
