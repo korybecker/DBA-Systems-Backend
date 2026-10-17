@@ -40,3 +40,35 @@ def phone_key(value: object) -> str | None:
     if len(digits) < 10:
         return None
     return digits[-10:]
+
+
+# One US phone shape. A separator (or parentheses) is required between the
+# exchange and line so a bare 10-digit identifier is not mistaken for a phone;
+# the lookarounds keep the match out of longer digit runs.
+_PHONE_SHAPE = re.compile(
+    r"(?<!\d)(?:\(\d{3}\)\s*|\d{3}[\s.\-])\d{3}[\s.\-]\d{4}(?!\d)"
+)
+
+
+def format_phone(value: object) -> str | None:
+    """
+    Return ONE dialable US phone number, or None.
+
+    Dedicated phone columns (sourcing license/permit sources) sometimes carry
+    multiple numbers ('912-236-1331/912-443-6858'), slash-separated area codes
+    ('513/896-6731'), or bare 10-digit values ('9124418941'). The first
+    phone-shaped token wins; otherwise a field whose digits are exactly 10
+    (or 11 with a leading 1) is treated as a bare number. Everything is emitted
+    as '(XXX) XXX-XXXX' so the dialer never receives a composite string.
+    """
+    text = str(value or "").strip()
+    match = _PHONE_SHAPE.search(text)
+    if match:
+        digits = re.sub(r"\D", "", match.group(0))
+    else:
+        digits = re.sub(r"\D", "", text)
+        if len(digits) == 11 and digits.startswith("1"):
+            digits = digits[1:]
+    if len(digits) != 10:
+        return None
+    return f"({digits[:3]}) {digits[3:6]}-{digits[6:]}"

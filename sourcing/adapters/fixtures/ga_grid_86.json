@@ -1,0 +1,41 @@
+{
+  "Data": [
+    {
+      "ProgramID": null,
+      "Type": "RUP Dealers",
+      "License": "RUP16516",
+      "Company": " Cingo",
+      "Contact": "",
+      "Address": "5000 Business Center Dr, Ste. 600B",
+      "City": "Savannah",
+      "State": "GA",
+      "Zip": "31405",
+      "County": "EFFINGHAM",
+      "Phone": "912-826-5565",
+      "IssueDate": "/Date(1320033600000)/",
+      "ExpirationDate": "/Date(1798693200000)/",
+      "Email": null,
+      "DateImported": "/Date(-62135578800000)/"
+    },
+    {
+      "ProgramID": null,
+      "Type": "RUP Dealers",
+      "License": "RUP16519",
+      "Company": " Cingo",
+      "Contact": "A. LICENSEE",
+      "Address": "102 N. Peterson Ave. Suite 200",
+      "City": "Douglas",
+      "State": "GA",
+      "Zip": "31533",
+      "County": "COFFEE",
+      "Phone": "912-384-3073",
+      "IssueDate": "/Date(1320033600000)/",
+      "ExpirationDate": "/Date(1798693200000)/",
+      "Email": null,
+      "DateImported": "/Date(-62135578800000)/"
+    }
+  ],
+  "Total": 2,
+  "AggregateResults": null,
+  "Errors": null
+}

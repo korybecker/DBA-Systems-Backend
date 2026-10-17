@@ -1,0 +1,17 @@
+[
+  {
+    "ProgramID": 104,
+    "Program": "Food Safety - Food Establishment Licenses",
+    "ProgramWebPage": "https://agr.georgia.gov/food-and-fuel"
+  },
+  {
+    "ProgramID": 85,
+    "Program": "Pesticide Contractors",
+    "ProgramWebPage": "https://www.agr.georgia.gov/agricultural-pest-control"
+  },
+  {
+    "ProgramID": 86,
+    "Program": "RUP Dealers",
+    "ProgramWebPage": "https://www.agr.georgia.gov/pesticide-products"
+  }
+]

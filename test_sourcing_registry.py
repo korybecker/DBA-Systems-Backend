@@ -54,10 +54,10 @@ class RegistryEligibilityTests(unittest.TestCase):
     def test_georgia_statewide(self):
         assert _slugs(Market(city=None, state="GA")) == ["ga_agr_licenses"]
 
-    def test_ohio_is_excluded_in_free_only_mode(self):
-        # OH's roster download is UI-only and its phone column is unverified,
-        # so it declares includes_phone=False and must not be scraped free.
-        assert _slugs(Market(city=None, state="OH")) == []
+    def test_ohio_is_included_in_free_only_mode(self):
+        # Verified live: the OCILB roster CSV carries Company Phone
+        # (6,783 / 10,416 rows), so the adapter declares includes_phone=True.
+        assert _slugs(Market(city=None, state="OH")) == ["oh_ocilb_rosters"]
 
     def test_ohio_is_included_when_paid_enrichment_is_enabled(self):
         assert _slugs(Market(city=None, state="OH"), include_paid=True) == [
