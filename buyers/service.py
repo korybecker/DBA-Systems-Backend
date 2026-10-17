@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -30,7 +29,9 @@ import asyncpg
 from fastapi import BackgroundTasks
 
 from buyers.tasks import process_buyer_blast
+from core.address import parse_address_market  # re-exported canonical helper
 from core.db import transaction
+from core.phone import phone_key
 
 logger = logging.getLogger(__name__)
 
@@ -45,27 +46,6 @@ class BuyerLeadIncompleteError(Exception):
     def __init__(self, missing: list[str]):
         self.missing = missing
         super().__init__("Missing: " + ", ".join(missing))
-
-
-def parse_address_market(address: Optional[str]) -> tuple[Optional[str], Optional[str]]:
-    """
-    Extract (city, state) from a free-text property address.
-
-    Expects the "123 Main St, Nashville, TN 37201" shape used across the
-    system (see leads/service.py resolve_scraped_agent_id). Returns
-    (None, None) when the address cannot be parsed — callers treat that as
-    "no market, no blast" rather than crashing.
-    """
-    if not address or not str(address).strip():
-        return None, None
-    parts = [p.strip() for p in str(address).split(",")]
-    if len(parts) < 2:
-        return None, None
-    city = parts[-2].strip().title()
-    state_token = parts[-1].strip().split(" ")[0].upper()
-    if len(state_token) != 2 or not state_token.isalpha():
-        return None, None
-    return (city or None), state_token
 
 
 class BuyerService:
@@ -309,19 +289,18 @@ class BuyerService:
         Returns None when the input carries fewer than 10 digits
         (e.g. 'N/A' placeholders from external forms) or no row matches.
         """
-        digits = re.sub(r"\D", "", phone or "")
-        if len(digits) < 10:
+        key = phone_key(phone)
+        if key is None:
             return None
-        phone_key = digits[-10:]
         row = await self.db.fetchrow(
             """
             SELECT * FROM buyers
-            WHERE right(regexp_replace(phone, '\\D', '', 'g'), 10) = $1
+            WHERE phone_key = $1
               AND deleted_at IS NULL
             ORDER BY created_at ASC
             LIMIT 1
             """,
-            phone_key,
+            key,
         )
         return dict(row) if row else None
 

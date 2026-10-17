@@ -42,6 +42,7 @@ from core.db import transaction
 from core.deps import ROLE_ADMIN
 from core.images import extension_for, process_image
 from core.models import DEFAULT_ORG_ID
+from core.phone import phone_key
 from core.storage import KeyNotFoundError, get_storage
 from facebook_leads.schemas import FACEBOOK_SOURCE
 from leads.service import LeadService
@@ -161,13 +162,12 @@ def _normalize_body(body: str) -> str:
     return body.strip()
 
 def _digits(phone: Optional[str]) -> Optional[str]:
-    """Last-10-digits normalization key, or None for unparseable input."""
-    if not phone:
-        return None
-    digits = re.sub(r"\D", "", str(phone))
-    if len(digits) < 10:
-        return None
-    return digits[-10:]
+    """Last-10-digits normalization key, or None for unparseable input.
+
+    Delegates to the canonical core.phone.phone_key so every module keys phones
+    identically (audit PR 4 §3).
+    """
+    return phone_key(phone)
 
 
 class SmsContactUnavailable(Exception):
@@ -592,7 +592,7 @@ class SmsService:
                 SELECT organization_id, entity_kind, entity_id, contact_name
                 FROM sms_conversations
                 WHERE entity_kind != 'unknown'
-                  AND RIGHT(REGEXP_REPLACE(contact_phone, '\\D', '', 'g'), 10) = $1
+                  AND contact_phone_key = $1
                   AND deleted_at IS NULL
                 ORDER BY created_at ASC
                 LIMIT 1
@@ -612,7 +612,7 @@ class SmsService:
             lead = await self.db.fetchrow(
                 """
                 SELECT id, owner_name, organization_id FROM leads
-                WHERE RIGHT(REGEXP_REPLACE(owner_phone, '\\D', '', 'g'), 10) = $1
+                WHERE owner_phone_key = $1
                   AND deleted_at IS NULL
                 ORDER BY created_at DESC
                 LIMIT 1
@@ -695,7 +695,7 @@ class SmsService:
                 """
                 SELECT * FROM sms_conversations
                 WHERE organization_id = $1
-                  AND RIGHT(REGEXP_REPLACE(contact_phone, '\\D', '', 'g'), 10) = $2
+                  AND contact_phone_key = $2
                   AND deleted_at IS NULL
                 ORDER BY created_at ASC
                 LIMIT 1

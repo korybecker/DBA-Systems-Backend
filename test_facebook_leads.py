@@ -195,7 +195,7 @@ class FakeDB:
                 if row.get("facebook_lead_id") == params[0]:
                     return {"id": row["id"]}
             return None
-        if "regexp_replace(owner_phone" in q:
+        if "owner_phone_key = $1" in q:
             phone_key = params[0]
             org = params[1] if len(params) > 1 else None
             matches = [

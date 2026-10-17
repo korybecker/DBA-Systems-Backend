@@ -17,7 +17,6 @@ import csv
 import hashlib
 import io
 import logging
-import re
 import uuid
 import json
 from datetime import datetime, timezone
@@ -28,6 +27,8 @@ import asyncpg
 from agents.service import AgentService
 from core.db import transaction
 from core.models import ADDRESS_FALLBACK, DEFAULT_ORG_ID
+from core.phone import phone_key
+from leads.constants import DRAFT_SENT_ADVANCEABLE_STAGES, STAGE_ORDER
 from leads.schemas import (
     BOARD_KANBAN_STAGES,
     SORTABLE_LEAD_COLUMNS,
@@ -49,33 +50,20 @@ BOARD_LEADS_MAX = 2000
 # O(chunk) instead of O(all leads).
 CSV_EXPORT_CHUNK_SIZE = 500
 
-# Pipeline stage ordering for one-way ratchet logic
-# Lower index = earlier stage
-# ('Offer Generated' was removed — offers go straight to 'Offer Submitted'
-# when sent; see migration 010. 'Dead' was removed — trash (soft delete)
-# replaces it; see migration 018. 'Sent to Buyers' was added — the buyer-
-# blaster automation advances a lead here after its Under Contract deal is
-# emailed to the buyers in the lead's market; see migration 019.
-# 'Draft Sent' was added and 'Verbal Offer Submitted' retired in migration 054:
-# a draft emailed to a listing agent advances its covered leads here (they may
-# skip 'Ingested' from 'Agent Listing'), while a verbal offer is now only a
-# timestamp/badge and never moves the stage.)
-STAGE_ORDER = [
-    "Prospect",
-    "Agent Listing",
-    "Ingested",
-    "Draft Sent",
-    "Offer Submitted",
-    "Under Contract",
-    "Sent to Buyers",
-]
+# Pipeline stage ordering and the draft-advanceable stage set now live in the
+# canonical leads/constants.py (re-exported here for any legacy importer). See
+# that module for the full stage history and the DB-CHECK parity contract.
 
-# A draft email is sent to the listing agent for one or more of its properties.
-# Only leads still at (or before) the acquisition threshold advance to
-# 'Draft Sent'; a lead already past it keeps its stage (forward-only, no
-# regression from a re-send). 'Prospect' is intentionally excluded — a prospect
-# is pre-pipeline sourcing and is never pulled onto the board by a draft.
-DRAFT_SENT_ADVANCEABLE_STAGES = ("Ingested", "Agent Listing")
+# Fields the PATCH /api/leads/{id} endpoint may update. Whitelisted in the
+# service (audit PR 4 §7) so the router stays thin and an unlisted key can never
+# reach the UPDATE builder. Clear-vs-ignore semantics: a key present in the
+# request body is applied verbatim (null clears, a value sets) while absent
+# keys are left untouched.
+LEAD_PATCHABLE_FIELDS = (
+    "arv_override", "owner_name", "owner_phone", "lead_source",
+    "agent_id", "list_id", "next_follow_up_at",
+    "address", "listed_price", "beds", "baths", "sqft", "notes",
+)
 
 # Prospect No-Answer lists are rotation queues, not recency feeds. Marking a
 # lead No Answer reassigns it onto one of these lists (bumping `updated_at`),
@@ -228,16 +216,15 @@ class LeadService:
         merge a same-phone lead out of another tenant's book. Callers with a
         known tenant (the Facebook leadgen ingest) must always pass it.
         """
-        digits = re.sub(r"\D", "", phone or "")
-        if len(digits) < 10:
+        key = phone_key(phone)
+        if key is None:
             return None
-        phone_key = digits[-10:]
         org_clause = " AND organization_id = $2" if organization_id else ""
-        params = [phone_key, organization_id] if organization_id else [phone_key]
+        params = [key, organization_id] if organization_id else [key]
         row = await self.db.fetchrow(
             f"""
             SELECT * FROM leads
-            WHERE right(regexp_replace(owner_phone, '\\D', '', 'g'), 10) = $1
+            WHERE owner_phone_key = $1
               AND deleted_at IS NULL{org_clause}
             ORDER BY created_at DESC
             LIMIT 1
@@ -531,6 +518,18 @@ class LeadService:
             return None
 
         return await self.get_lead_by_id(lead_id, organization_id=organization_id)
+
+    @staticmethod
+    def filter_patch_fields(explicit_fields: dict) -> dict:
+        """
+        Whitelist an explicit PATCH payload to the fields the endpoint may
+        update (audit PR 4 §7). Keeps unknown keys out of the UPDATE builder.
+        """
+        return {
+            key: value
+            for key, value in explicit_fields.items()
+            if key in LEAD_PATCHABLE_FIELDS
+        }
 
     async def update_lead_fields(self, lead_id: str, fields: dict, organization_id: Optional[str] = None) -> Optional[dict]:
         now = datetime.now(timezone.utc).isoformat()

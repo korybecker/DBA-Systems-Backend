@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -17,6 +16,7 @@ from typing import Optional
 import asyncpg
 
 from core.models import DEFAULT_ORG_ID
+from core.phone import phone_key
 from twilio_integration.service import get_twilio_service
 
 logger = logging.getLogger(__name__)
@@ -186,19 +186,18 @@ class AgentService:
         Returns None when the input carries fewer than 10 digits
         (e.g. 'N/A' placeholders from the bookmarklet).
         """
-        digits = re.sub(r"\D", "", phone or "")
-        if len(digits) < 10:
+        key = phone_key(phone)
+        if key is None:
             return None
-        phone_key = digits[-10:]
         row = await self.db.fetchrow(
             """
             SELECT * FROM agents
-            WHERE right(regexp_replace(phone, '\\D', '', 'g'), 10) = $1
+            WHERE phone_key = $1
               AND deleted_at IS NULL
             ORDER BY created_at ASC
             LIMIT 1
             """,
-            phone_key
+            key
         )
         return dict(row) if row else None
 

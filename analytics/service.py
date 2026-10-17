@@ -22,6 +22,8 @@ from typing import Literal, Optional
 
 import asyncpg
 
+from leads.constants import STAGE_ORDER
+
 Period = Literal["daily", "weekly", "monthly"]
 
 _TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
@@ -451,10 +453,10 @@ class AnalyticsService:
         # advances each covered lead here. The 'Verbal Offer Submitted' stage
         # (migration 044) was retired in 054 — a verbal offer is now a marker,
         # not a funnel step.
-        stage_order = [
-            "Prospect", "Agent Listing", "Ingested", "Draft Sent",
-            "Offer Submitted", "Under Contract", "Sent to Buyers",
-        ]
+        # Stages documented in the canonical leads/constants.py STAGE_ORDER;
+        # imported so the funnel can never diverge from the board/ratchet
+        # vocabulary.
+        stage_order = list(STAGE_ORDER)
         lead_funnel = []
         for stage in stage_order:
             hist = history_by_stage.get(stage)

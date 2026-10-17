@@ -1,0 +1,44 @@
+"""
+backend/db/system_lists.py
+
+Canonical registry of seeded system campaign lists (audit PR 4 §2).
+
+Previously the system list IDs lived in two places: the inline bootstrap list
+in db/connection.py (11 entries, PROSPECT + AGENT) and a hard-coded PROSPECT-
+only subset in db/seed.py (5 entries) that structurally could not seed the
+agent-* lists. Both now iterate this one tuple, so the bootstrap and the
+startup seed can never diverge.
+
+Each entry is (id, name, list_type). IDs are stable well-known slugs
+(migration 028 canonicalized the retired UUID forms — never reintroduce them).
+"""
+
+from __future__ import annotations
+
+# (id, name, list_type)
+SYSTEM_LIST_IDS: tuple[tuple[str, str, str], ...] = (
+    ("prospect-no-answer-list", "System: No Answer", "PROSPECT"),
+    ("prospect-callbacks-list", "System: Callbacks", "PROSPECT"),
+    # Queue for missed inbound calls from numbers with no CRM match. Kept
+    # separate from System: Callbacks so unknown callers never mix with known
+    # prospects/leads; dialable AND batch-textable.
+    ("prospect-callbacks-unknown-list", "Callbacks Unknown", "PROSPECT"),
+    ("agent-no-answer-list", "Agent: No Answer", "AGENT"),
+    ("agent-callbacks-list", "Agent: Callbacks", "AGENT"),
+    ("agent-nurture-list", "Agent: Nurture", "AGENT"),
+    ("agent-active-deals-list", "Agent: Active Deals", "AGENT"),
+    # Source-based agent pipelines: agents created with these sources are
+    # auto-assigned here (see agents/service.py SOURCE_TO_SYSTEM_LIST), so they
+    # are power-dialable from the Agents page. 'Website' holds every agent that
+    # self-registered through the public main-website form.
+    ("agent-facebook-list", "Facebook", "AGENT"),
+    ("agent-referral-list", "Referral", "AGENT"),
+    ("agent-website-list", "Website", "AGENT"),
+    # Prospect Facebook inbound-lead queues (A-series): the speed-to-lead
+    # default drop point and the dialable no-answer redial list.
+    ("prospect-facebook-list", "Facebook Inbound Leads", "PROSPECT"),
+    ("prospect-facebook-no-answer-list", "Facebook: No Answer", "PROSPECT"),
+)
+
+# Convenience: the ID set, for membership checks / tests.
+SYSTEM_LIST_IDS_SET = frozenset(entry[0] for entry in SYSTEM_LIST_IDS)

@@ -19,7 +19,6 @@ with statement_cache_size=0 (PgBouncer).
 
 from __future__ import annotations
 
-import base64
 import html
 import json
 import logging
@@ -28,6 +27,7 @@ from datetime import datetime, timezone
 
 import asyncpg
 
+from core.address import parse_address_parts
 from core.storage import R2Storage, KeyNotFoundError
 from resend.service import ResendService
 
@@ -49,12 +49,7 @@ def _build_blast_email(lead: dict, contract_payload: dict | None = None) -> tupl
     and the full signed contract PDF is attached to every email.
     """
     address = lead.get("address") or "Property"
-    city, state = "", ""
-    if address:
-        parts = [p.strip() for p in address.split(",")]
-        if len(parts) >= 2:
-            city = parts[-2]
-            state = parts[-1].split(" ")[0].upper()
+    _street, city, state, _zip = parse_address_parts(address)
 
     market = f"{city}, {state}" if city and state else "your market"
     offer_type = lead.get("offer_type") or "cash purchase"
@@ -200,10 +195,7 @@ async def _process(blast_id: str, database_url: str) -> None:
 
         attachments: list[dict] | None = None
         if pdf_bytes:
-            attachments = [{
-                "filename": pdf_filename,
-                "content": base64.b64encode(pdf_bytes).decode("ascii"),
-            }]
+            attachments = [ResendService.attachment(pdf_filename, pdf_bytes)]
 
         sent_count = 0
         for idx, recipient in enumerate(recipients):

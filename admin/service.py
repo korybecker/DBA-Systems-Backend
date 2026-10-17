@@ -19,6 +19,7 @@ import anyio
 import asyncpg
 
 from auth.service import AuthService
+from core.deps import VALID_ROLES
 from facebook_leads.alerts import parse_sms_numbers
 from lists.service import ListClaimService
 from db.seed import DEFAULT_ORG_ID
@@ -27,8 +28,8 @@ from core.models import DEFAULT_VOICEMAIL_TTS_MESSAGE
 logger = logging.getLogger(__name__)
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-# Mirrors the operators_role_check CHECK constraint (migration 013).
-VALID_ROLES = ("admin", "manager", "employee")
+# Role vocabulary now imported from core/deps.py (canonical; mirrors the
+# operators_role_check CHECK constraint from migration 013).
 
 
 class EmailTakenError(Exception):

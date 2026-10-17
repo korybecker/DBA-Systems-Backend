@@ -18,10 +18,12 @@ Vocabulary mirrors (change every copy together, root AGENTS.md rule):
 from __future__ import annotations
 
 from datetime import date
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
+
+from core.money import cents_to_dollars as _cents_to_dollars
+from core.money import dollars_to_cents as _dollars_to_cents
 
 # Mirrors the expense_items.cadence CHECK constraint (migration 009) and
 # the frontend EXPENSE_CADENCES constant.
@@ -51,31 +53,9 @@ TaxCategory = Literal[
 ]
 
 
-def _dollars_to_cents(v: object) -> object:
-    """Dollar float/int/str -> integer cents, half-up, no float math."""
-    if v is None:
-        return None
-    if isinstance(v, bool):
-        return v  # bool is an int subclass; leave it for the float coercion to reject
-    if isinstance(v, (int, float, str)):
-        try:
-            return int((Decimal(str(v)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-        except InvalidOperation:
-            # Pydantic only converts ValueError into a 422; Decimal raises
-            # InvalidOperation (an ArithmeticError) for non-numeric strings.
-            raise ValueError("amount must be a number") from None
-    return v
-
-
-def _cents_to_dollars(v: object) -> object:
-    """Integer cents -> dollar float for API output."""
-    if v is None:
-        return None
-    # float is accepted defensively: a cents value that passed through a
-    # float-typed field (or mock) still converts instead of leaking through.
-    if isinstance(v, (int, float)) and not isinstance(v, bool):
-        return v / 100.0
-    return v
+# Money conversion is canonical in core/money.py (audit PR 4 §3);
+# _dollars_to_cents / _cents_to_dollars are imported above and used by the
+# mode='before' validators below.
 
 
 def _validate_iso_date(v: object) -> object:

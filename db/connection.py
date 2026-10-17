@@ -8,6 +8,8 @@ from typing import AsyncGenerator
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 
+from db.system_lists import SYSTEM_LIST_IDS
+
 load_dotenv(os.getenv("DOTENV_FILE", ".env"))
 
 # Load Supabase connection string from .env
@@ -76,33 +78,9 @@ async def init_database() -> None:
             "ALTER TABLE campaign_lists ADD COLUMN IF NOT EXISTS is_buyer_list INTEGER NOT NULL DEFAULT 0;"
         )
 
-        # Seed system campaign lists using readable slug IDs
-        system_lists = [
-            ('prospect-no-answer-list', 'System: No Answer', 'PROSPECT'),
-            ('prospect-callbacks-list', 'System: Callbacks', 'PROSPECT'),
-            # Queue for missed inbound calls from numbers with no CRM match.
-            # Kept separate from System: Callbacks so unknown callers never
-            # mix with known prospects/leads; dialable AND batch-textable.
-            ('prospect-callbacks-unknown-list', 'Callbacks Unknown', 'PROSPECT'),
-            ('agent-no-answer-list', 'Agent: No Answer', 'AGENT'),
-            ('agent-callbacks-list', 'Agent: Callbacks', 'AGENT'),
-            ('agent-nurture-list', 'Agent: Nurture', 'AGENT'),
-            ('agent-active-deals-list', 'Agent: Active Deals', 'AGENT'),
-            # Source-based agent pipelines: agents created with these sources
-            # are auto-assigned here (see agents/service.py
-            # SOURCE_TO_SYSTEM_LIST), so they are power-dialable from the
-            # Agents page like Nurture / Active Deals. 'Website' holds every
-            # agent that self-registered through the public main-website form
-            # (POST /api/agents/signup).
-            ('agent-facebook-list', 'Facebook', 'AGENT'),
-            ('agent-referral-list', 'Referral', 'AGENT'),
-            ('agent-website-list', 'Website', 'AGENT'),
-            # Prospect Facebook inbound-lead queues (A-series): the speed-to-lead
-            # default drop point and the dialable no-answer redial list.
-            ('prospect-facebook-list', 'Facebook Inbound Leads', 'PROSPECT'),
-            ('prospect-facebook-no-answer-list', 'Facebook: No Answer', 'PROSPECT'),
-        ]
-        for list_id, list_name, list_type in system_lists:
+        # Seed system campaign lists from the ONE canonical registry
+        # (db/system_lists.py) that db/seed.py also iterates.
+        for list_id, list_name, list_type in SYSTEM_LIST_IDS:
             await conn.execute("""
                 INSERT INTO campaign_lists (id, name, list_type, created_at)
                 VALUES ($1, $2, $3, NOW())

@@ -209,7 +209,7 @@ class MockDB:
         # SMS DNC backstop phone lookup (prepare_outbound_call): the mock has
         # no leads/agents/buyers rows, so nothing resolves -> falls through to
         # the normal bridge (do_not_contact=0 default).
-        if q.startswith("SELECT do_not_contact FROM") and "regexp_replace" in q:
+        if q.startswith("SELECT do_not_contact FROM") and "phone_key = $1" in q:
             return None
         # Outbound operator row (org attribution for the recording toggle +
         # the live-call display name; column list widened by the notification

@@ -71,7 +71,9 @@ def make_client(db) -> TestClient:
 
 
 def test_vocabulary_mirrors_stage_order():
-    assert set(VALID_KANBAN_STAGES) == set(STAGE_ORDER + ["Prospect", "Agent Listing"])
+    # VALID_KANBAN_STAGES is now DERIVED from STAGE_ORDER in leads/constants.py,
+    # so the two are identical by construction (PR 4 §2).
+    assert set(VALID_KANBAN_STAGES) == set(STAGE_ORDER)
 
 
 def test_drip_follow_up_removed_from_every_copy():

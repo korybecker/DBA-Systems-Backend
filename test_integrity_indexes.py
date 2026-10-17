@@ -114,18 +114,22 @@ class _CapturingDB:
         return None
 
 
-def test_lead_phone_lookup_expression_matches_index():
+def test_lead_phone_lookup_uses_generated_key_column():
+    # PR 1 shipped the interim expression index; PR 4 (§5) replaced the lookup
+    # with the persisted owner_phone_key generated column. The service must now
+    # issue a plain equality against that column (the interim expression
+    # indexes are dropped by migration 057).
     db = _CapturingDB()
     asyncio.run(LeadService(db).get_lead_by_phone("+1 314 555 1234"))
-    assert LEADS_PHONE_EXPR in db.queries[0]
-    assert LEADS_PHONE_EXPR in _sql_text()
+    assert "owner_phone_key = $1" in db.queries[0]
+    assert "regexp_replace(owner_phone" not in db.queries[0]
 
 
-def test_agent_phone_lookup_expression_matches_index():
+def test_agent_phone_lookup_uses_generated_key_column():
     db = _CapturingDB()
     asyncio.run(AgentService(db).get_agent_by_phone("+1 314 555 1234"))
-    assert AGENTS_PHONE_EXPR in db.queries[0]
-    assert AGENTS_PHONE_EXPR in _sql_text()
+    assert "phone_key = $1" in db.queries[0]
+    assert "regexp_replace(phone" not in db.queries[0]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
