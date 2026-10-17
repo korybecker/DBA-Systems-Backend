@@ -1390,14 +1390,25 @@ class CallService:
         """
         Fast lookup for incoming WebRTC calls.
         Returns entity type, display name, and property/status details.
+
+        [PR 4 / FLAGGED behavior fix] The caller number is reduced to its
+        last-10-digits key and matched against the persisted *_phone_key
+        columns, so an inbound call from '(314) 555-1234' now resolves a lead
+        stored as '+13145551234'. Previously this used exact `phone = $1`
+        equality (with only .strip()), so those two never matched. This is the
+        one intentional behavior change in PR 4 and is isolated in its own
+        commit (see test_phone_key_lookup.py).
         """
         clean_phone = phone.strip()
+        key = phone_key(phone)
 
         # 1. Check Agents
-        agent = await self.db.fetchrow(
-            "SELECT id, full_name, connection_status FROM agents WHERE phone = $1 AND deleted_at IS NULL",
-            clean_phone
-        )
+        agent = None
+        if key is not None:
+            agent = await self.db.fetchrow(
+                "SELECT id, full_name, connection_status FROM agents WHERE phone_key = $1 AND deleted_at IS NULL",
+                key,
+            )
         if agent:
             return {
                 "type": "agent",
@@ -1407,10 +1418,12 @@ class CallService:
             }
 
         # 2. Check Leads / Prospects
-        lead = await self.db.fetchrow(
-            "SELECT id, address, owner_name, kanban_stage FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL",
-            clean_phone
-        )
+        lead = None
+        if key is not None:
+            lead = await self.db.fetchrow(
+                "SELECT id, address, owner_name, kanban_stage FROM leads WHERE owner_phone_key = $1 AND deleted_at IS NULL",
+                key,
+            )
         if lead:
             return {
                 "type": "prospect",
