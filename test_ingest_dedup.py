@@ -88,8 +88,8 @@ class MockDB:
                 if row.get("ingest_key") == params[0]:
                     return {"id": row["id"]}
             return None
-        # advisory-locked AGENT campaign-list lookup
-        if "FROM campaign_lists WHERE name = $1" in query:
+        # advisory-locked AGENT campaign-list lookup (live + revive-by-name)
+        if "FROM campaign_lists" in query and "name = $1" in query:
             for row in self.campaign_lists.values():
                 if row["name"] == params[0]:
                     return {"id": row["id"]}
@@ -131,6 +131,14 @@ class MockDB:
             return "INSERT 0 1"
         if "UPDATE agents SET deleted_at = NULL" in query:
             self.agents[params[1]]["deleted_at"] = None
+            return "UPDATE 1"
+        # Restore revives the agent's auto-pruned market list (AgentService
+        # ._revive_list_for_restored_agents) so the agent is not stranded.
+        if "UPDATE campaign_lists" in query and "SET deleted_at = NULL" in query:
+            for aid in params[0]:
+                agent_row = self.agents.get(aid)
+                if agent_row and agent_row.get("list_id") in self.campaign_lists:
+                    self.campaign_lists[agent_row["list_id"]]["deleted_at"] = None
             return "UPDATE 1"
         raise AssertionError(f"Unexpected execute: {query}")
 

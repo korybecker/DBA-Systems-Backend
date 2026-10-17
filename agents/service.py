@@ -17,6 +17,7 @@ import asyncpg
 
 from core.models import DEFAULT_ORG_ID
 from core.phone import phone_key
+from db.system_lists import SYSTEM_LIST_IDS_SET
 from twilio_integration.service import get_twilio_service
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,19 @@ SOURCE_TO_SYSTEM_LIST = {
 # most-recently-contacted-first order. Mirrors the prospect no-answer rotation
 # in leads/service.py (which keys off `updated_at`, the lead equivalent).
 AGENT_NO_ANSWER_LIST_ID = "agent-no-answer-list"
+
+# Monotonic No-Answer attempt cap. The dialer hides the "No Answer" action once
+# an agent's no_answer_count reaches this value, forcing a follow-up (Nurture)
+# or a trash — so the redial queue always terminates instead of looping on
+# never-answering agents. Only the power dialer increments the counter (POST
+# /api/agents/{id}/no-answer); no other surface may, so it can't drift by
+# entry point.
+AGENT_NO_ANSWER_COUNT_CAP = 2
+
+# Engaged cohort: an agent who replies by text while sitting on the No-Answer
+# queue is moved here (SmsService.handle_inbound_sms), leaving the dial loop
+# regardless of how many attempts remain.
+AGENT_TEXTED_BACK_LIST_ID = "agent-texted-back-list"
 
 
 class AgentService:
@@ -244,6 +258,8 @@ class AgentService:
         conditions = ["a.deleted_at IS NULL"]
         params = []
         param_idx = 1
+        list_param_idx: Optional[int] = None
+        org_param_idx: Optional[int] = None
 
         if status:
             conditions.append(f"a.connection_status = ${param_idx}")
@@ -253,6 +269,7 @@ class AgentService:
         if list_id:
             conditions.append(f"a.list_id = ${param_idx}")
             params.append(list_id)
+            list_param_idx = param_idx
             param_idx += 1
 
         if search:
@@ -301,7 +318,23 @@ class AgentService:
         if organization_id:
             conditions.append(f"a.organization_id = ${param_idx}")
             params.append(organization_id)
+            org_param_idx = param_idx
             param_idx += 1
+
+        # Min-count gate for the agent No-Answer redial queue: only the lowest
+        # no_answer_count tier is dialable, so a pass drains the count-0 agents
+        # (each leaving for a default list/trash, or bumping to count 1), then
+        # the next tier opens — the queue can never loop on the same
+        # never-answering agents. The floor is computed inside the same tenant
+        # scope as the outer query so a multi-org list can't under-select.
+        if list_id == AGENT_NO_ANSWER_LIST_ID and list_param_idx is not None:
+            floor = (
+                "SELECT MIN(a2.no_answer_count) FROM agents a2 "
+                f"WHERE a2.list_id = ${list_param_idx} AND a2.deleted_at IS NULL"
+            )
+            if org_param_idx is not None:
+                floor += f" AND a2.organization_id = ${org_param_idx}"
+            conditions.append(f"a.no_answer_count = ({floor})")
 
         where_clause = " AND ".join(conditions)
         
@@ -462,7 +495,136 @@ class AgentService:
                 VALUES ($1, $2, $3, $4, $5, $6)
             """, str(uuid.uuid4()), agent_id, existing.get("connection_status"), new_status, operator_id, now)
 
+        # Auto-prune: moving this agent out may have emptied its previous
+        # ingest-created market list — silently soft-delete it so it leaves the
+        # sidebar (revived by the next scrape of that market, or a restore).
+        if "list_id" in data and existing.get("list_id") != data.get("list_id"):
+            await self._prune_list_if_empty(existing.get("list_id"))
+
         return await self.get_agent_by_id(agent_id, organization_id=organization_id)
+
+    async def record_no_answer(
+        self, agent_id: str, description: Optional[str] = None,
+        organization_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """
+        Record a No Answer disposition from the power dialer.
+
+        Increments the monotonic attempt counter (capped implicitly by the UI,
+        which hides the action at AGENT_NO_ANSWER_COUNT_CAP), reassigns the
+        agent to the No-Answer redial list, and stamps last_contacted_at so the
+        rotation sinks them to the bottom. This is the ONLY path that may
+        increment no_answer_count — the details-modal status change no longer
+        offers No Answer.
+        """
+        existing = await self.get_agent_by_id(agent_id, organization_id=organization_id)
+        if existing is None:
+            return None
+
+        now = datetime.now(timezone.utc).isoformat()
+        fields = [
+            "list_id = $1",
+            "no_answer_count = no_answer_count + 1",
+            "last_contacted_at = $2",
+        ]
+        params: list = [AGENT_NO_ANSWER_LIST_ID, now]
+        if description is not None:
+            params.append(description)
+            fields.append(f"description = ${len(params)}")
+        params.append(agent_id)
+        id_idx = len(params)
+        org_clause = ""
+        if organization_id:
+            params.append(organization_id)
+            org_clause = f" AND organization_id = ${len(params)}"
+        params.append(now)
+        updated_at_idx = len(params)
+        fields.append(f"updated_at = ${updated_at_idx}")
+
+        await self.db.execute(
+            f"""
+            UPDATE agents
+            SET {', '.join(fields)}
+            WHERE id = ${id_idx} AND deleted_at IS NULL{org_clause}
+            """,
+            *params,
+        )
+        return await self.get_agent_by_id(agent_id, organization_id=organization_id)
+
+    async def _prune_list_if_empty(self, list_id: Optional[str]) -> None:
+        """
+        Silently soft-delete an emptied ingest-created AGENT campaign list.
+
+        A campaign list is a "not yet dialed" queue: once its last live member
+        has been dialed out (to a default list) or trashed, the list is stale
+        and must leave the sidebar. Only ingest-created lists (auto_prune=1)
+        are affected — hand-made lists and seeded system lists never are. The
+        soft-delete (never a hard delete) keeps the agents.list_id FK valid and
+        lets a restore/scrape revive the same row.
+        """
+        if not list_id or list_id in SYSTEM_LIST_IDS_SET:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        await self.db.execute(
+            """
+            UPDATE campaign_lists
+            SET deleted_at = $1
+            WHERE id = $2
+              AND deleted_at IS NULL
+              AND auto_prune = 1
+              AND NOT EXISTS (
+                  SELECT 1 FROM agents a
+                  WHERE a.list_id = $2 AND a.deleted_at IS NULL
+              )
+            """,
+            now, list_id,
+        )
+
+    async def _prune_list_if_empty_for_agent(self, agent_id: str) -> None:
+        """
+        Prune the market list a just-trashed agent left behind.
+
+        The soft-deleted agent keeps its list_id, so the list is resolved from
+        the agent row and pruned only when no live member remains.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        await self.db.execute(
+            """
+            UPDATE campaign_lists
+            SET deleted_at = $1
+            WHERE deleted_at IS NULL
+              AND auto_prune = 1
+              AND id = (SELECT list_id FROM agents WHERE id = $2)
+              AND NOT EXISTS (
+                  SELECT 1 FROM agents a
+                  WHERE a.list_id = campaign_lists.id AND a.deleted_at IS NULL
+              )
+            """,
+            now, agent_id,
+        )
+
+    async def _revive_list_for_restored_agents(self, agent_ids: list[str]) -> None:
+        """
+        Un-delete the auto-prune market list(s) of restored agents.
+
+        A trashed agent keeps its list_id; if that market list was auto-pruned
+        while the agent sat in the trash, restoring the agent must bring the
+        list back so it is not stranded in All Agents.
+        """
+        if not agent_ids:
+            return
+        await self.db.execute(
+            """
+            UPDATE campaign_lists
+            SET deleted_at = NULL
+            WHERE deleted_at IS NOT NULL
+              AND auto_prune = 1
+              AND id IN (
+                  SELECT list_id FROM agents WHERE id = ANY($1::text[])
+              )
+            """,
+            agent_ids,
+        )
 
     async def delete_agent(self, agent_id: str, organization_id: Optional[str] = None) -> bool:
         now = datetime.now(timezone.utc).isoformat()
@@ -473,7 +635,12 @@ class AgentService:
             *params
         )
         # Check if the execution returned 'UPDATE 1' or higher
-        return int(status.split()[-1]) > 0
+        deleted = int(status.split()[-1]) > 0
+        if deleted:
+            # The soft-deleted agent retains its list_id; if it was the last
+            # live member, its market list is now stale and is pruned.
+            await self._prune_list_if_empty_for_agent(agent_id)
+        return deleted
 
     async def restore_agent(self, agent_id: str, organization_id: Optional[str] = None) -> Optional[dict]:
         now = datetime.now(timezone.utc).isoformat()
@@ -485,6 +652,9 @@ class AgentService:
         )
         if int(status.split()[-1]) == 0:
             return None
+        # Bring back the agent's market list if it was auto-pruned while the
+        # agent sat in the trash, so the restore is not stranded.
+        await self._revive_list_for_restored_agents([agent_id])
         return await self.get_agent_by_id(agent_id, organization_id=organization_id)
 
     async def purge_recordings(self, recording_sids: list[str]) -> None:
@@ -580,7 +750,10 @@ class AgentService:
             f"UPDATE agents SET deleted_at = NULL WHERE id = ANY($1){org_clause}",
             *params
         )
-        return int(status.split()[-1])
+        count = int(status.split()[-1])
+        if count > 0:
+            await self._revive_list_for_restored_agents(agent_ids)
+        return count
 
     async def empty_trash(self, organization_id: Optional[str] = None, background_tasks=None) -> int:
         org_clause = " AND organization_id = $1" if organization_id else ""

@@ -272,6 +272,34 @@ def test_non_exact_keyword_is_normal_inbound(client, db):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# 5b. Texted-back interrupt — an inbound reply pulls an agent off the
+#     No-Answer queue onto the dedicated Texted Back list.
+# ═════════════════════════════════════════════════════════════════════════════
+
+def test_inbound_reply_moves_agent_off_no_answer_to_texted_back(client, db):
+    db.agents["agent-1"]["list_id"] = "agent-no-answer-list"
+    resp = _post_sms(client, "+13145550222", "Yes, please call me")
+    assert resp.status_code == 200
+    assert db.agents["agent-1"]["list_id"] == "agent-texted-back-list"
+
+
+def test_opt_in_reply_moves_agent_off_no_answer_to_texted_back(client, db):
+    db.agents["agent-1"]["list_id"] = "agent-no-answer-list"
+    resp = _post_sms(client, "+13145550222", "START", sid="SM-start-na")
+    assert resp.status_code == 200
+    assert db.agents["agent-1"]["list_id"] == "agent-texted-back-list"
+
+
+def test_stop_leaves_agent_on_no_answer_list(client, db):
+    # STOP is handled by consent logic (DNC blocks further contact) and must
+    # NOT relocate the agent — the user asked to leave STOP where it is.
+    db.agents["agent-1"]["list_id"] = "agent-no-answer-list"
+    resp = _post_sms(client, "+13145550222", "STOP", sid="SM-stop-na")
+    assert resp.status_code == 200
+    assert db.agents["agent-1"]["list_id"] == "agent-no-answer-list"
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # 6. Unknown sender
 # ═════════════════════════════════════════════════════════════════════════════
 

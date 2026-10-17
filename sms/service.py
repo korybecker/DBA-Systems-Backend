@@ -103,6 +103,16 @@ NO_ANSWER_LIST_IDS = {
     "prospect": {"prospect-no-answer-list", "prospect-facebook-no-answer-list"},
 }
 
+# A contact who REPLIES by text while sitting on a No-Answer list is engaged
+# and leaves the dial loop entirely — whatever their remaining attempt budget.
+# They land on a dedicated Texted Back list so the caller works them
+# deliberately (likely Nurture-bound). Only agents have one today; prospects
+# keep the batch-delist behavior (list_id = NULL). Mirrors the canonical
+# db/system_lists.py registry.
+TEXTED_BACK_LIST_IDS = {
+    "agent": "agent-texted-back-list",
+}
+
 # Max concurrent Twilio sends inside one batch run. Keeps the event loop
 # responsive (no single-thread stall) while staying well under Twilio's
 # per-account Messaging throughput, which would otherwise trigger 429s and
@@ -1446,6 +1456,38 @@ class SmsService:
             *params,
         )
 
+    async def _move_to_texted_back(
+        self, kind: str, entity_id: Optional[str], organization_id: Optional[str]
+    ) -> None:
+        """Move a contact off the No-Answer queue when they reply by text.
+
+        An inbound reply is engagement: the contact leaves the dial loop
+        entirely (whatever their remaining attempt budget) and lands on the
+        dedicated Texted Back list for their kind. Conditional UPDATE guarded
+        on the No-Answer list id so a concurrent dialer/AMD reassignment is
+        never clobbered. Kinds without a Texted Back list (prospects) are a
+        no-op — they keep the batch-delist behavior.
+        """
+        target = TEXTED_BACK_LIST_IDS.get(kind)
+        no_answer_lists = NO_ANSWER_LIST_IDS.get(kind)
+        if not target or not no_answer_lists or not entity_id:
+            return
+        # Every kind with a Texted Back list currently has exactly one
+        # No-Answer source list; the guard is an equality (extend to IN if a
+        # second source ever appears).
+        no_answer_list = sorted(no_answer_lists)[0]
+        table = "leads" if kind == "prospect" else "agents"
+        params: list = [target, _now(), entity_id, no_answer_list]
+        org_clause = ""
+        if organization_id:
+            params.append(organization_id)
+            org_clause = f" AND organization_id = ${len(params)}"
+        await self.db.execute(
+            f"UPDATE {table} SET list_id = $1, updated_at = $2"
+            f" WHERE id = $3 AND list_id = $4 AND deleted_at IS NULL{org_clause}",
+            *params,
+        )
+
     async def _run_batch_task(
         self,
         *,
@@ -1606,12 +1648,18 @@ class SmsService:
             await self._apply_opt_in(entity_kind, entity_id, conversation["id"], now)
             if message_id is not None:
                 await self._best_effort_reply(from_number, OPT_IN_CONFIRMATION)
+            await self._move_to_texted_back(entity_kind, entity_id, org_id)
             return
 
         if keyword in HELP_KEYWORDS:
             if message_id is not None:
                 await self._best_effort_reply(from_number, HELP_AUTO_REPLY)
             return
+
+        # Any inbound reply (non-keyword) pulls the contact off the No-Answer
+        # queue — they engaged by text, whatever their remaining attempt
+        # budget. Idempotent, so a plain replay is harmless.
+        await self._move_to_texted_back(entity_kind, entity_id, org_id)
 
         if message_id is None:
             # Plain replay of a non-keyword message: never re-enqueue media or

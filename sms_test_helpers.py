@@ -717,6 +717,20 @@ class MockDB:
             row["list_id"] = None
             row["updated_at"] = params[0]
             return "UPDATE 1"
+        # Texted-back move: an inbound reply relocates the contact from the
+        # No-Answer list to the dedicated Texted Back list (SmsService
+        # ._move_to_texted_back). Guarded on the current list id.
+        if q.startswith("UPDATE agents SET list_id = $1, updated_at = $2"):
+            row = self.agents.get(str(params[2]))
+            if row is None or row.get("deleted_at"):
+                return "UPDATE 0"
+            if row.get("list_id") != params[3]:
+                return "UPDATE 0"
+            if len(params) > 4 and row.get("organization_id") and row["organization_id"] != params[4]:
+                return "UPDATE 0"
+            row["list_id"] = params[0]
+            row["updated_at"] = params[1]
+            return "UPDATE 1"
         for table, attr in (("agents", "agents"), ("leads", "leads"), ("buyers", "buyers")):
             if q.startswith(f"UPDATE {table} SET"):
                 row = getattr(self, attr).get(str(params[-1]))
