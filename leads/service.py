@@ -961,6 +961,12 @@ class LeadService:
         create duplicate lists. A unique index is deliberately NOT used here —
         it would require merging operator-created lists and repointing FKs (a
         risky data migration); the lock needs no schema change.
+
+        A previously auto-pruned list (every member dialed out/trashed, then
+        silently soft-deleted) is REVIVED by name rather than duplicated, so a
+        new scrape in that market lands back in the same list. Ingest-created
+        lists carry auto_prune=1; hand-made lists never do and are never
+        auto-removed.
         """
         async with transaction(self.db) as conn:
             await conn.execute(
@@ -974,15 +980,33 @@ class LeadService:
             if row:
                 return row["id"]
 
+            # Revive a soft-deleted market list (most recent first) instead of
+            # creating a duplicate name.
+            pruned = await conn.fetchrow(
+                """
+                SELECT id FROM campaign_lists
+                WHERE name = $1 AND list_type = 'AGENT' AND deleted_at IS NOT NULL
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                list_name,
+            )
+            if pruned:
+                await conn.execute(
+                    "UPDATE campaign_lists SET deleted_at = NULL WHERE id = $1",
+                    pruned["id"],
+                )
+                return pruned["id"]
+
             list_id = str(uuid.uuid4())
             now = datetime.now(timezone.utc).isoformat()
             # Ingest-created lists belong to the scraping operator's
             # organization (API-key identity); the legacy no-identity path
-            # falls back to the default organization.
+            # falls back to the default organization. auto_prune=1 marks the
+            # list as silently removable once it falls empty.
             await conn.execute(
                 """
-                INSERT INTO campaign_lists (id, name, list_type, created_at, organization_id)
-                VALUES ($1, $2, 'AGENT', $3, $4)
+                INSERT INTO campaign_lists (id, name, list_type, created_at, organization_id, auto_prune)
+                VALUES ($1, $2, 'AGENT', $3, $4, 1)
                 """,
                 list_id, list_name, now, organization_id or DEFAULT_ORG_ID
             )

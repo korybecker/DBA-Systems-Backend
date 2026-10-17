@@ -28,6 +28,7 @@ from agents.schemas import (
     AgentCreateRequest,
     AgentSignupRequest,
     AgentUpdateRequest,
+    AgentNoAnswerRequest,
     AgentResponse,
     AgentListResponse,
 )
@@ -266,6 +267,51 @@ async def empty_agents_trash(
         background_tasks=background_tasks,
     )
     return {"deleted_count": count}
+
+@router.post(
+    "/{agent_id}/no-answer",
+    response_model=AgentResponse,
+    summary="Record a power-dialer No Answer disposition",
+    responses={
+        401: {"description": "Unauthorized"},
+        404: {"description": "Agent not found"},
+    },
+)
+async def record_agent_no_answer(
+    request: Request,
+    agent_id: str,
+    data: AgentNoAnswerRequest,
+    current_user: dict = Depends(require_agent_access),
+):
+    """
+    Record a No Answer from the agent power dialer.
+
+    Increments the monotonic no_answer_count, reassigns the agent to the
+    No-Answer redial list, and stamps last_contacted_at. This is the ONLY
+    surface that may increment the counter — the details-modal status change
+    no longer offers No Answer — so the redial queue always terminates.
+    """
+    service = AgentService(request.app.state.db)
+    agent = await service.record_no_answer(
+        agent_id,
+        description=data.description,
+        organization_id=current_user.get("organization_id"),
+    )
+
+    if agent is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "type": "https://dba-system.example.com/errors/not-found",
+                "title": "Resource Not Found",
+                "status": 404,
+                "detail": f"Agent with id '{agent_id}' not found",
+                "instance": f"/api/agents/{agent_id}/no-answer",
+            },
+        )
+
+    return AgentResponse(**agent)
+
 
 @router.get(
     "/{agent_id}",

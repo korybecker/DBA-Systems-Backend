@@ -24,6 +24,11 @@ SYSTEM_LIST_IDS: tuple[tuple[str, str, str], ...] = (
     # prospects/leads; dialable AND batch-textable.
     ("prospect-callbacks-unknown-list", "Callbacks Unknown", "PROSPECT"),
     ("agent-no-answer-list", "Agent: No Answer", "AGENT"),
+    # Engaged cohort: an agent who replies by text while sitting on the
+    # No-Answer queue is moved here (SmsService.handle_inbound_sms), leaving
+    # the dial loop regardless of how many attempts remain. The caller works
+    # this list deliberately (likely Nurture-bound) instead of the general pool.
+    ("agent-texted-back-list", "Agent: Texted Back", "AGENT"),
     ("agent-callbacks-list", "Agent: Callbacks", "AGENT"),
     ("agent-nurture-list", "Agent: Nurture", "AGENT"),
     ("agent-active-deals-list", "Agent: Active Deals", "AGENT"),

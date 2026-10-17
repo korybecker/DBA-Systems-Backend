@@ -169,6 +169,18 @@ class AgentResponse(BaseModel):
     # Powers the agent dialer's follow-up/touch counter.
     call_count: int = 0
     answered_count: int = 0
+    # Monotonic count of power-dialer No Answer dispositions (migration 058).
+    # The Agent No-Answer list is a min-count rotation queue and the dialer
+    # hides the No Answer action once this reaches AGENT_NO_ANSWER_COUNT_CAP.
+    no_answer_count: int = 0
+
+
+class AgentNoAnswerRequest(BaseModel):
+    """Request model for POST /api/agents/{id}/no-answer (power dialer)."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    description: Optional[str] = None
 
 
 class AgentListResponse(BaseModel):
