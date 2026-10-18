@@ -24,7 +24,7 @@ import asyncpg
 
 from leads.constants import STAGE_ORDER
 
-Period = Literal["daily", "weekly", "monthly"]
+Period = Literal["daily", "weekly", "monthly", "yearly"]
 
 _TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -44,8 +44,10 @@ def period_bounds(period: Period) -> tuple[str, str]:
         start = day_start
     elif period == "weekly":
         start = day_start - timedelta(days=day_start.weekday())  # Monday
-    else:  # monthly
+    elif period == "monthly":
         start = day_start.replace(day=1)
+    else:  # yearly
+        start = day_start.replace(month=1, day=1)
 
     end = now
     return start.strftime(_TS_FMT), end.strftime(_TS_FMT)
