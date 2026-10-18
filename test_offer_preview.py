@@ -669,6 +669,89 @@ def test_preview_zero_db_mutations_deep_snapshot():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Marketing blank-Seller behavior (MKT1)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_preview_blank_seller_flag_reaches_generator():
+    async def _run():
+        db = MockDB()
+        db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+        db.add_agent("agent-1", org_id="org-1", full_name="Agent Smith")
+        db.add_lead(
+            "lead-1", org_id="org-1", owner_name="Agent Smith",
+            agent_id="agent-1", kanban_stage="Agent Listing",
+        )
+        generator = FakeGenerator()
+        service = OfferService(db, documenso_svc=RaisingDocumensoService(), generator=generator)
+        req = PreviewOfferRequest(
+            prospect_or_lead_id="lead-1",
+            dialer_source="agents",
+            purchase_price=150000.0,
+            preview_mode="draft",
+            blank_seller=True,
+        )
+        await service.preview_offer(req, organization_id="org-1")
+        assert generator.calls[0]["blank_seller"] is True
+    asyncio.run(_run())
+
+
+def test_real_generator_blanks_seller_when_requested():
+    from loi.generator import LOIGenerator
+
+    html = LOIGenerator().generate_cash_loi(
+        lead_id="lead-1",
+        address="123 Main St, Nashville, TN 37201",
+        purchase_price=150000.0,
+        earnest_money_deposit=1000.0,
+        closing_date="30 Days from Execution",
+        due_diligence_days=14,
+        lead_data={"owner_name": "Agent Smith", "agent_name": "Agent Smith"},
+        contract_type="agent",
+        seller_name=None,
+        blank_seller=True,
+        is_draft=True,
+    )
+    preamble = html.split("hereinafter called Seller")[0][-600:]
+    assert "Agent Smith" not in preamble
+    assert "_______________________________" in preamble
+
+
+def test_non_marketing_draft_preview_keeps_seller_fallback():
+    """blank_seller defaults False: the P3 lead-owner fallback is unchanged."""
+    async def _run():
+        db = MockDB()
+        db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+        db.add_lead("lead-1", org_id="org-1", owner_name="John Smith")
+        generator = FakeGenerator()
+        service = OfferService(db, documenso_svc=RaisingDocumensoService(), generator=generator)
+        req = PreviewOfferRequest(
+            prospect_or_lead_id="lead-1",
+            dialer_source="agents",
+            purchase_price=150000.0,
+            preview_mode="draft",
+        )
+        await service.preview_offer(req, organization_id="org-1")
+        assert generator.calls[0]["blank_seller"] is False
+    asyncio.run(_run())
+
+    from loi.generator import LOIGenerator
+
+    html = LOIGenerator().generate_cash_loi(
+        lead_id="lead-1",
+        address="123 Main St, Nashville, TN 37201",
+        purchase_price=150000.0,
+        earnest_money_deposit=1000.0,
+        closing_date="30 Days from Execution",
+        due_diligence_days=14,
+        lead_data={"owner_name": "John Smith"},
+        contract_type="agent",
+        is_draft=True,
+    )
+    preamble = html.split("hereinafter called Seller")[0][-600:]
+    assert "John Smith" in preamble
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Send-path idempotency (R-5 / R-6): persist-before-send
 # ─────────────────────────────────────────────────────────────────────────────
 

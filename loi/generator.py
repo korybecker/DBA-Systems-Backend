@@ -198,7 +198,16 @@ class LOIGenerator:
             "property_address": address if address and address != "On-Market Listing" else None,
             # Precedence (P3): manual operator input -> lead DB record -> None
             # (the template falls back to a fill-in token / blank line).
-            "seller_name": kwargs.get("seller_name") or lead.get("owner_name") or lead.get("full_name") or lead.get("seller_name"),
+            # Marketing draft generation forces the Seller line blank: an
+            # agent-owned pocket-listing lead carries the agent's name in
+            # owner_name, which must never be printed as the seller. Every
+            # other flow keeps the P3 fallback.
+            "seller_name": None if kwargs.get("blank_seller") else (
+                kwargs.get("seller_name")
+                or lead.get("owner_name")
+                or lead.get("full_name")
+                or lead.get("seller_name")
+            ),
             "county_name": lead.get("county"),
             "parcel_id": lead.get("apn") or lead.get("parcel_id"),
             "agent_name": kwargs.get("agent_name") or lead.get("agent_name"),

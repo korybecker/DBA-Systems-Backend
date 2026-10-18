@@ -718,6 +718,9 @@ class OfferService:
             lead_data=lead_data,
             contract_type=contract_type,
             seller_name=req.seller_name,
+            # getattr: only PreviewOfferRequest defines blank_seller; the
+            # Draft/Send request models intentionally keep the seller fallback.
+            blank_seller=getattr(req, "blank_seller", False),
             agent_name=req.agent_name,
             require_agent_signature=effective_agent_signature,
             is_draft=is_draft,
