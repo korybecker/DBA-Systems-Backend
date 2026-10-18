@@ -22,11 +22,16 @@ from typing import Literal, Optional
 
 import asyncpg
 
-from leads.constants import STAGE_ORDER
+from leads.constants import PIPELINE_LANES, PIPELINE_SKIP_EDGES, STAGE_ORDER
 
-Period = Literal["daily", "weekly", "monthly", "yearly"]
+Period = Literal["daily", "weekly", "monthly", "yearly", "all"]
 
 _TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+# 'All Time' is an unbounded lower bound rather than a magic number sprinkled
+# through the queries; every timestamp column is ISO TEXT and sorts correctly
+# against this value.
+ALL_TIME_START = "1970-01-01T00:00:00Z"
 
 
 def _display_name(row: dict) -> str:
@@ -46,8 +51,10 @@ def period_bounds(period: Period) -> tuple[str, str]:
         start = day_start - timedelta(days=day_start.weekday())  # Monday
     elif period == "monthly":
         start = day_start.replace(day=1)
-    else:  # yearly
+    elif period == "yearly":
         start = day_start.replace(month=1, day=1)
+    else:  # all — before any row can exist
+        start = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
     end = now
     return start.strftime(_TS_FMT), end.strftime(_TS_FMT)
@@ -72,13 +79,17 @@ class AnalyticsService:
         data = await self.get_activity(start, end, organization_id=organization_id)
         return {"period_start": start, "period_end": end, **data}
 
-    async def get_funnel_last_days(self, days: int, organization_id: Optional[str] = None) -> dict:
-        """Pipeline funnel over the last `days` days."""
-        return await self.get_funnel(since(days), organization_id=organization_id)
+    async def get_funnel_by_period(self, period: Period, organization_id: Optional[str] = None) -> dict:
+        """Pipeline funnel for the leads acquired in `period`."""
+        start, end = period_bounds(period)
+        data = await self.get_funnel(start, end, organization_id=organization_id)
+        return {"period": period, "period_start": start, "period_end": end, **data}
 
-    async def get_sources_last_days(self, days: int, organization_id: Optional[str] = None) -> dict:
-        """Source ROI over the last `days` days (prospects and agents)."""
-        return await self.get_sources(since(days), organization_id=organization_id)
+    async def get_sources_by_period(self, period: Period, organization_id: Optional[str] = None) -> dict:
+        """Source ROI for the leads/agents/buyers acquired in `period`."""
+        start, end = period_bounds(period)
+        data = await self.get_sources(start, end, organization_id=organization_id)
+        return {"period": period, "period_start": start, "period_end": end, **data}
 
     async def get_operators_by_period(self, period: Period, organization_id: Optional[str] = None) -> dict:
         """Per-operator leaderboard plus the resolved period bounds."""
@@ -406,24 +417,45 @@ class AnalyticsService:
     # Funnel
     # ==========================================================================
 
-    async def get_funnel(self, since: str, organization_id: Optional[str] = None) -> dict:
-        # P1-5: history tables carry no org column, so they are scoped through
-        # their parent lead/agent row.
-        stage_org = ""
-        stage_params: list = [since]
+    async def get_funnel(self, start: str, end: str, organization_id: Optional[str] = None) -> dict:
+        # ── Acquisition cohort ──────────────────────────────────────────────
+        # Every funnel number is computed for the leads CREATED in the window
+        # (transitions may happen later), so "This Month" answers "of the leads
+        # I acquired this month, how many moved on" and never produces a rate
+        # above 100% by mixing an in-window numerator with an out-of-window
+        # denominator. Trashed leads stay in the cohort: they were still
+        # acquired (decision: acquisition cost must not disappear).
+        cohort_org = ""
+        cohort_params: list = [start, end]
         if organization_id:
-            stage_org = " AND lead_id IN (SELECT id FROM leads WHERE organization_id = $2)"
-            stage_params.append(organization_id)
+            cohort_org = " AND organization_id = $3"
+            cohort_params.append(organization_id)
 
-        stage_rows = await self.db.fetch(
+        cohort = await self.db.fetch(
             f"""
-            SELECT to_stage, COUNT(*) AS entries, COUNT(DISTINCT lead_id) AS unique_leads
-            FROM lead_stage_history
-            WHERE changed_at >= $1{stage_org}
-            GROUP BY to_stage
+            SELECT id FROM leads
+            WHERE created_at >= $1 AND created_at < $2{cohort_org}
             """,
-            *stage_params,
+            *cohort_params,
         )
+        cohort_ids = [r["id"] for r in cohort]
+
+        if cohort_ids:
+            # P1-5: history tables carry no org column, so they are scoped
+            # through their parent lead row (already applied by the cohort).
+            stage_rows = await self.db.fetch(
+                """
+                SELECT to_stage,
+                       COUNT(*) AS entries,
+                       COUNT(DISTINCT lead_id) AS unique_leads
+                FROM lead_stage_history
+                WHERE lead_id = ANY($1::text[])
+                GROUP BY to_stage
+                """,
+                cohort_ids,
+            )
+        else:
+            stage_rows = []
 
         current_org = ""
         current_params: list = []
@@ -469,52 +501,42 @@ class AnalyticsService:
                 "current_count": current_by_stage.get(stage, 0),
             })
 
-        # Stage-to-stage conversion: unique leads that ever reached each stage
-        # pair (within the window), as a ratio of the earlier stage's uniques.
-        lead_conversions = []
-        funnel_pairs = [
-            ("Prospect", "Ingested"),
-            ("Ingested", "Draft Sent"),
-            ("Draft Sent", "Offer Submitted"),
-            ("Offer Submitted", "Under Contract"),
-            ("Under Contract", "Sent to Buyers"),
-        ]
-        for from_stage, to_stage in funnel_pairs:
-            conv_org = ""
-            conv_params: list = [from_stage, to_stage, since]
-            if organization_id:
-                conv_org = " AND lead_id IN (SELECT id FROM leads WHERE organization_id = $4)"
-                conv_params.append(organization_id)
-
-            row = await self.db.fetchrow(
-                f"""
-                SELECT
-                    COUNT(DISTINCT lead_id)
-                        FILTER (WHERE to_stage = $2 AND reached_from) AS converted,
-                    COUNT(DISTINCT lead_id)
-                        FILTER (WHERE to_stage = $1) AS base
-                FROM (
-                    -- reached_from marks every lead that entered from_stage in
-                    -- the window, so `converted` only counts leads that passed
-                    -- THROUGH from_stage before reaching to_stage. Without it a
-                    -- lead created directly at to_stage (or one that skipped
-                    -- from_stage) inflated `converted` above `base` (rate>100%).
-                    SELECT lead_id, to_stage,
-                           BOOL_OR(to_stage = $1) OVER (PARTITION BY lead_id) AS reached_from
-                    FROM lead_stage_history
-                    WHERE changed_at >= $3 AND to_stage IN ($1, $2){conv_org}
-                ) t
-                """,
-                *conv_params,
-            )
-            base = row["base"] or 0
-            converted = row["converted"] or 0
-            lead_conversions.append({
-                "from_stage": from_stage,
-                "to_stage": to_stage,
-                "converted": converted,
-                "rate": (converted / base) if base else 0.0,
-            })
+        # ── Stage-to-stage conversion (two-lane DAG) ────────────────────────
+        # Only the edges in PIPELINE_EDGES count. A backward drag or a retired
+        # stage therefore contributes nothing, and the lanes stay readable
+        # instead of pretending the pipeline is one linear chain. The
+        # direct Prospect→Offer Submitted edge is surfaced as a 'skip' so a
+        # motivated agent is visible without looking like a normal step.
+        lead_transitions = []
+        for lane_name, lane_edges in PIPELINE_LANES:
+            for from_stage, to_stage in lane_edges:
+                if cohort_ids:
+                    row = await self.db.fetchrow(
+                        """
+                        SELECT
+                            COUNT(DISTINCT lead_id) FILTER (WHERE to_stage = $2) AS base,
+                            COUNT(DISTINCT lead_id) FILTER (
+                                WHERE from_stage = $2 AND to_stage = $3
+                            ) AS converted
+                        FROM lead_stage_history
+                        WHERE lead_id = ANY($1::text[])
+                          AND (to_stage = $2 OR from_stage = $2)
+                        """,
+                        cohort_ids, from_stage, to_stage,
+                    )
+                else:
+                    row = {"base": 0, "converted": 0}
+                base = row["base"] or 0
+                converted = row["converted"] or 0
+                lead_transitions.append({
+                    "lane": lane_name,
+                    "from_stage": from_stage,
+                    "to_stage": to_stage,
+                    "base": base,
+                    "converted": converted,
+                    "rate": (converted / base) if base else 0.0,
+                    "skips_stage": (from_stage, to_stage) in PIPELINE_SKIP_EDGES,
+                })
 
         # Agent pipeline funnel
         agent_current_org = ""
@@ -533,16 +555,16 @@ class AnalyticsService:
         )
 
         agent_trans_org = ""
-        agent_trans_params: list = [since]
+        agent_trans_params: list = [start, end]
         if organization_id:
-            agent_trans_org = " AND agent_id IN (SELECT id FROM agents WHERE organization_id = $2)"
+            agent_trans_org = " AND agent_id IN (SELECT id FROM agents WHERE organization_id = $3)"
             agent_trans_params.append(organization_id)
 
         agent_transitions = await self.db.fetch(
             f"""
             SELECT to_status, COUNT(*) AS transitions_in
             FROM agent_status_history
-            WHERE changed_at >= $1{agent_trans_org}
+            WHERE changed_at >= $1 AND changed_at < $2{agent_trans_org}
             GROUP BY to_status
             """,
             *agent_trans_params,
@@ -578,11 +600,13 @@ class AnalyticsService:
         active_agents = pocket["active_agents"] or 0
         pocket_per_agent = (pocket["pocket_listings"] / active_agents) if active_agents else 0.0
 
-        # Speed metrics (timestamps stored as ISO TEXT — cast for math)
+        # Speed metrics (timestamps stored as ISO TEXT — cast for math).
+        # Same acquisition cohort as the rest of the funnel: a lead's speed to
+        # draft/offer is measured whenever it happened, even after the window.
         speed_org = ""
-        speed_params: list = [since]
+        speed_params: list = [start, end]
         if organization_id:
-            speed_org = " AND l.organization_id = $2"
+            speed_org = " AND l.organization_id = $3"
             speed_params.append(organization_id)
 
         speed_first_call = await self.db.fetchval(
@@ -594,7 +618,7 @@ class AnalyticsService:
                 )) / 3600.0 AS hours
                 FROM leads l
                 JOIN call_logs c ON c.lead_id = l.id
-                WHERE l.deleted_at IS NULL AND l.created_at >= $1
+                WHERE l.created_at >= $1 AND l.created_at < $2
                   -- A call attributed to the lead before the lead existed
                   -- would yield a negative "hours to first call" and skew the
                   -- median; only count calls at/after lead creation.
@@ -605,52 +629,69 @@ class AnalyticsService:
             *speed_params,
         )
 
-        speed2_org = ""
-        speed2_params: list = [since]
-        if organization_id:
-            speed2_org = " AND organization_id = $2"
-            speed2_params.append(organization_id)
-
-        speed_to_offer = await self.db.fetchval(
+        # One row per cohort lead, then conditional medians. The draft
+        # timestamp prefers the FIRST transition into 'Draft Sent' (history is
+        # immutable) and only falls back to draft_sent_at, which is overwritten
+        # on every re-send — using it alone measured the LATEST draft.
+        speed_row = await self.db.fetchrow(
             f"""
-            SELECT COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY days), NULL)
-            FROM (
-                SELECT EXTRACT(EPOCH FROM (
-                    NULLIF(offer_submitted_at, '')::timestamptz - NULLIF(created_at, '')::timestamptz
-                )) / 86400.0 AS days
-                FROM leads
-                WHERE deleted_at IS NULL AND offer_submitted_at IS NOT NULL
-                  AND created_at >= $1{speed2_org}
-            ) t
+            WITH cohort AS (
+                SELECT
+                    l.created_at,
+                    COALESCE(
+                        (
+                            SELECT MIN(NULLIF(h.changed_at, ''))
+                            FROM lead_stage_history h
+                            WHERE h.lead_id = l.id AND h.to_stage = 'Draft Sent'
+                        ),
+                        NULLIF(l.draft_sent_at, '')
+                    ) AS draft_at,
+                    NULLIF(l.offer_submitted_at, '') AS offer_at,
+                    NULLIF(l.contract_signed_at, '') AS contract_at
+                FROM leads l
+                WHERE l.created_at >= $1 AND l.created_at < $2{speed_org}
+            )
+            SELECT
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY
+                    EXTRACT(EPOCH FROM (draft_at::timestamptz - created_at::timestamptz)) / 86400.0
+                ) FILTER (WHERE draft_at IS NOT NULL) AS days_to_draft,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY
+                    EXTRACT(EPOCH FROM (offer_at::timestamptz - draft_at::timestamptz)) / 86400.0
+                ) FILTER (WHERE draft_at IS NOT NULL AND offer_at IS NOT NULL) AS days_draft_to_offer,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY
+                    EXTRACT(EPOCH FROM (offer_at::timestamptz - created_at::timestamptz)) / 86400.0
+                ) FILTER (WHERE offer_at IS NOT NULL) AS days_to_offer,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY
+                    EXTRACT(EPOCH FROM (contract_at::timestamptz - offer_at::timestamptz)) / 86400.0
+                ) FILTER (WHERE offer_at IS NOT NULL AND contract_at IS NOT NULL) AS days_offer_to_contract
+            FROM cohort
             """,
-            *speed2_params,
-        )
-        speed_offer_to_contract = await self.db.fetchval(
-            f"""
-            SELECT COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY days), NULL)
-            FROM (
-                SELECT EXTRACT(EPOCH FROM (
-                    NULLIF(contract_signed_at, '')::timestamptz - NULLIF(offer_submitted_at, '')::timestamptz
-                )) / 86400.0 AS days
-                FROM leads
-                WHERE deleted_at IS NULL
-                  AND offer_submitted_at IS NOT NULL
-                  AND contract_signed_at IS NOT NULL
-                  AND contract_signed_at >= $1{speed2_org}
-            ) t
-            """,
-            *speed2_params,
+            *speed_params,
         )
 
         return {
             "lead_funnel": lead_funnel,
-            "lead_conversions": lead_conversions,
+            "lead_transitions": lead_transitions,
             "agent_funnel": agent_funnel,
             "pocket_listings_per_active_agent": float(pocket_per_agent),
             "speed": {
                 "median_hours_to_first_call": float(speed_first_call) if speed_first_call is not None else None,
-                "median_days_to_offer": float(speed_to_offer) if speed_to_offer is not None else None,
-                "median_days_offer_to_contract": float(speed_offer_to_contract) if speed_offer_to_contract is not None else None,
+                "median_days_to_draft": (
+                    float(speed_row["days_to_draft"])
+                    if speed_row and speed_row["days_to_draft"] is not None else None
+                ),
+                "median_days_draft_to_offer": (
+                    float(speed_row["days_draft_to_offer"])
+                    if speed_row and speed_row["days_draft_to_offer"] is not None else None
+                ),
+                "median_days_to_offer": (
+                    float(speed_row["days_to_offer"])
+                    if speed_row and speed_row["days_to_offer"] is not None else None
+                ),
+                "median_days_offer_to_contract": (
+                    float(speed_row["days_offer_to_contract"])
+                    if speed_row and speed_row["days_offer_to_contract"] is not None else None
+                ),
             },
         }
 
@@ -658,15 +699,32 @@ class AnalyticsService:
     # Sources
     # ==========================================================================
 
-    async def get_sources(self, since: str, organization_id: Optional[str] = None) -> dict:
-        # Window is [since, now]. The explicit upper bound keeps the call_logs
-        # join predicate symmetric with the entity created_at filters — without
-        # it the dials/conversations columns were all-time counts under a
-        # "Last N Days" heading.
-        end = datetime.now(timezone.utc).strftime(_TS_FMT)
+    async def get_sources(self, start: str, end: str, organization_id: Optional[str] = None) -> dict:
+        # Acquisition cohorts: rows counted are entities CREATED in the window;
+        # dials/conversations are bounded to the window, while drafts/offers/
+        # contracts follow the cohort whenever they happened (same semantics as
+        # the funnel). Trashed leads are included — acquisition cost must not
+        # disappear because the record was later trashed.
+        #
+        # Populations are mutually exclusive and evaluated in this order:
+        #   buyer    — a buyer-list contact (never sent seller offers)
+        #   listing  — an agent pocket listing / on-market property
+        #   seller   — everything else (off-market, inbound and prospect)
+        # AGENT-type lists (sourcing destination=agent) are not any of the
+        # three: they hold sourced agent contacts, not acquisition leads.
+        population_sql = """
+            CASE
+                WHEN COALESCE(cl.list_type, '') = 'AGENT' THEN 'excluded'
+                WHEN COALESCE(cl.is_buyer_list, 0) = 1 THEN 'buyer'
+                WHEN l.kanban_stage = 'Agent Listing'
+                  OR l.lead_source IN ('Zillow', 'Agent Listing')
+                  OR l.agent_id IS NOT NULL THEN 'listing'
+                ELSE 'seller'
+            END
+        """
 
         src_org = ""
-        src_params: list = [since, end]
+        src_params: list = [start, end]
         if organization_id:
             src_org = " AND l.organization_id = $3"
             src_params.append(organization_id)
@@ -674,13 +732,37 @@ class AnalyticsService:
         rows = await self.db.fetch(
             f"""
             SELECT
-                COALESCE(l.lead_source, 'Unknown') AS lead_source,
+                {population_sql} AS population,
+                -- `Unknown` is not a source. A blank attribution is reported with a
+                -- population-appropriate bucket below ('Prospects' for sellers,
+                -- 'Agent Listing' for listings, 'Buyers' for buyer lists).
+                COALESCE(NULLIF(l.lead_source, ''), '') AS lead_source,
                 COUNT(DISTINCT l.id) AS leads,
-                COUNT(DISTINCT l.id) FILTER (WHERE l.offer_submitted_at IS NOT NULL) AS offers,
-                COUNT(DISTINCT l.id) FILTER (WHERE l.contract_signed_at IS NOT NULL) AS contracts,
+                COUNT(DISTINCT l.id) FILTER (
+                    WHERE NULLIF(l.draft_sent_at, '') IS NOT NULL
+                ) AS drafts,
+                COUNT(DISTINCT l.id) FILTER (
+                    WHERE NULLIF(l.draft_sent_at, '') IS NOT NULL
+                      AND NULLIF(l.offer_submitted_at, '') IS NOT NULL
+                ) AS drafts_converted,
+                COUNT(DISTINCT l.id) FILTER (
+                    WHERE NULLIF(l.offer_submitted_at, '') IS NOT NULL
+                ) AS offers,
+                COUNT(DISTINCT l.id) FILTER (
+                    WHERE NULLIF(l.contract_signed_at, '') IS NOT NULL
+                ) AS contracts,
                 AVG(EXTRACT(EPOCH FROM (
                     NULLIF(l.offer_submitted_at, '')::timestamptz - NULLIF(l.created_at, '')::timestamptz
-                )) / 86400.0) FILTER (WHERE l.offer_submitted_at IS NOT NULL) AS avg_days_to_offer,
+                )) / 86400.0) FILTER (WHERE NULLIF(l.offer_submitted_at, '') IS NOT NULL) AS avg_days_to_offer,
+                AVG(EXTRACT(EPOCH FROM (
+                    NULLIF(l.draft_sent_at, '')::timestamptz - NULLIF(l.created_at, '')::timestamptz
+                )) / 86400.0) FILTER (WHERE NULLIF(l.draft_sent_at, '') IS NOT NULL) AS avg_days_listing_to_draft,
+                AVG(EXTRACT(EPOCH FROM (
+                    NULLIF(l.offer_submitted_at, '')::timestamptz - NULLIF(l.draft_sent_at, '')::timestamptz
+                )) / 86400.0) FILTER (
+                    WHERE NULLIF(l.draft_sent_at, '') IS NOT NULL
+                      AND NULLIF(l.offer_submitted_at, '') IS NOT NULL
+                ) AS avg_days_draft_to_offer,
                 COUNT(c.id) FILTER (WHERE c.direction = 'outbound') AS dials,
                 COUNT(c.id) FILTER (WHERE c.direction = 'inbound') AS inbound_calls,
                 COUNT(c.id) FILTER (
@@ -689,44 +771,138 @@ class AnalyticsService:
                       AND COALESCE(c.disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
                 ) AS conversations
             FROM leads l
+            LEFT JOIN campaign_lists cl ON cl.id = l.list_id
             LEFT JOIN call_logs c
                 ON c.lead_id = l.id
                AND c.created_at >= $1 AND c.created_at < $2
-            WHERE l.deleted_at IS NULL AND l.created_at >= $1 AND l.created_at < $2{src_org}
-            GROUP BY COALESCE(l.lead_source, 'Unknown')
+            WHERE l.created_at >= $1 AND l.created_at < $2{src_org}
+            GROUP BY population, COALESCE(NULLIF(l.lead_source, ''), '')
             ORDER BY leads DESC
             """,
             *src_params,
         )
 
-        sources = []
+        seller_sources: list[dict] = []
+        listing_sources: list[dict] = []
+        buyer_rows: list[dict] = []
+
         for r in rows:
+            population = r["population"]
+            # Legacy rows predate required attribution. Report them with a
+            # bucket that names the population instead of a meaningless
+            # "Unknown": a list-less seller is a sourced prospect, a pocket
+            # listing is an agent listing, and a buyer-list contact is a buyer.
+            fallback_source = {
+                "seller": "Prospects",
+                "listing": "Agent Listing",
+                "buyer": "Buyers",
+            }.get(population, "Prospects")
+            source = r["lead_source"] or fallback_source
             leads = r["leads"] or 0
             dials = r["dials"] or 0
             conversations = r["conversations"] or 0
             inbound_calls = r["inbound_calls"] or 0
             total_calls = dials + inbound_calls
+            drafts = r["drafts"] or 0
+            drafts_converted = r["drafts_converted"] or 0
             offers = r["offers"] or 0
             contracts = r["contracts"] or 0
-            sources.append({
-                "lead_source": r["lead_source"],
-                "leads": leads,
-                "dials": dials,
-                "conversations": conversations,
-                # Both-direction contact rate, mirroring the activity card:
-                # conversations over dials + inbound calls for this source.
-                "contact_rate": (conversations / total_calls) if total_calls else 0.0,
-                "offers": offers,
-                "contracts": contracts,
-                "offer_rate": (offers / leads) if leads else 0.0,
-                "contract_rate": (contracts / leads) if leads else 0.0,
-                "avg_days_to_offer": float(r["avg_days_to_offer"]) if r["avg_days_to_offer"] is not None else None,
-            })
+
+            if population == "seller":
+                seller_sources.append({
+                    "lead_source": source,
+                    "leads": leads,
+                    "dials": dials,
+                    "conversations": conversations,
+                    # Both-direction contact rate, mirroring the activity card.
+                    "contact_rate": (conversations / total_calls) if total_calls else 0.0,
+                    "drafts": drafts,
+                    "offers": offers,
+                    "offer_rate": (offers / leads) if leads else 0.0,
+                    "contracts": contracts,
+                    "contract_rate": (contracts / leads) if leads else 0.0,
+                    "avg_days_to_offer": (
+                        float(r["avg_days_to_offer"])
+                        if r["avg_days_to_offer"] is not None else None
+                    ),
+                })
+            elif population == "listing":
+                # No dials column by design: pocket listings are dialed through
+                # the AGENTS dialer and logged against agent_id, not lead_id, so
+                # a lead-level dial count is structurally 0 and misleading.
+                listing_sources.append({
+                    "lead_source": source,
+                    "listings": leads,
+                    "drafts": drafts,
+                    "draft_rate": (drafts / leads) if leads else 0.0,
+                    "offers": offers,
+                    "draft_to_offer_rate": (
+                        (drafts_converted / drafts) if drafts else 0.0
+                    ),
+                    "contracts": contracts,
+                    "contract_rate": (contracts / leads) if leads else 0.0,
+                    "avg_days_listing_to_draft": (
+                        float(r["avg_days_listing_to_draft"])
+                        if r["avg_days_listing_to_draft"] is not None else None
+                    ),
+                    "avg_days_draft_to_offer": (
+                        float(r["avg_days_draft_to_offer"])
+                        if r["avg_days_draft_to_offer"] is not None else None
+                    ),
+                })
+            elif population == "buyer":
+                buyer_rows.append({
+                    "lead_source": source,
+                    "buyer_contacts": leads,
+                    "dials": dials,
+                    "conversations": conversations,
+                    "contact_rate": (conversations / total_calls) if total_calls else 0.0,
+                })
+
+        # Buyer qualification: the origin lead is copied onto the buyer at
+        # upgrade time (migration 061), so this survives the lead soft-delete
+        # that the "Qualify to Buyer" flow performs.
+        qualified_by_source: dict[str, int] = {}
+        if buyer_rows:
+            qualified_org = ""
+            qualified_params: list = [start, end]
+            if organization_id:
+                qualified_org = " AND l.organization_id = $3"
+                qualified_params.append(organization_id)
+            qualified_rows = await self.db.fetch(
+                f"""
+                SELECT
+                    COALESCE(NULLIF(b.origin_lead_source, ''), 'Buyers') AS lead_source,
+                    COUNT(DISTINCT b.id) AS qualified_buyers
+                FROM buyers b
+                JOIN leads l ON l.id = b.origin_lead_id
+                LEFT JOIN campaign_lists cl ON cl.id = l.list_id
+                WHERE l.created_at >= $1 AND l.created_at < $2
+                  AND COALESCE(cl.is_buyer_list, 0) = 1{qualified_org}
+                GROUP BY COALESCE(NULLIF(b.origin_lead_source, ''), 'Buyers')
+                """,
+                *qualified_params,
+            )
+            qualified_by_source = {
+                r["lead_source"]: r["qualified_buyers"] for r in qualified_rows
+            }
+
+        buyer_sources = [
+            {
+                **r,
+                "qualified_buyers": qualified_by_source.get(r["lead_source"], 0),
+                "qualification_rate": (
+                    qualified_by_source.get(r["lead_source"], 0) / r["buyer_contacts"]
+                    if r["buyer_contacts"] else 0.0
+                ),
+            }
+            for r in buyer_rows
+        ]
 
         # Agent branch: agents.source (migration 004) mirrors leads.lead_source;
         # dials/conversations attribute via call_logs.agent_id.
         agent_org = ""
-        agent_params: list = [since, end]
+        agent_params: list = [start, end]
         if organization_id:
             agent_org = " AND a.organization_id = $3"
             agent_params.append(organization_id)
@@ -775,7 +951,12 @@ class AnalyticsService:
                 "conversion_rate": (active_deals / agents) if agents else 0.0,
             })
 
-        return {"sources": sources, "agent_sources": agent_sources}
+        return {
+            "seller_sources": seller_sources,
+            "listing_sources": listing_sources,
+            "buyer_sources": buyer_sources,
+            "agent_sources": agent_sources,
+        }
 
     # ==========================================================================
     # Operators

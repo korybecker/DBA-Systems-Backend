@@ -105,6 +105,8 @@ class MockDB:
         raise AssertionError(f"Unexpected fetchval: {query}")
 
     async def execute(self, query, *params):
+        if "INSERT INTO lead_stage_history" in query:
+            return "INSERT 0 1"
         if "pg_advisory_xact_lock" in query:
             return "SELECT 1"
         if query.strip().startswith("INSERT INTO agents"):

@@ -39,6 +39,7 @@ from core.phone import phone_key
 from core.time import parse_iso_utc
 from db.seed import DEFAULT_ORG_ID
 from auth.service import SECRET_KEY, ALGORITHM
+from core.lead_events import record_initial_stage
 
 logger = logging.getLogger(__name__)
 
@@ -1306,13 +1307,16 @@ class CallService:
                         now = datetime.now(timezone.utc).isoformat()
                         await conn.execute("""
                             INSERT INTO leads (
-                                id, address, owner_phone, kanban_stage, list_id,
+                                id, address, owner_phone, lead_source, kanban_stage, list_id,
                                 assigned_caller_id, organization_id, created_at, updated_at
                             )
-                            VALUES ($1, $2, $3, 'Prospect', $4, $5, $6, $7, $7)
+                            VALUES ($1, $2, $3, 'Other', 'Prospect', $4, $5, $6, $7, $7)
                         """, lead_id, f"Inbound Call ({from_number})", from_number,
                             PROSPECT_CALLBACKS_UNKNOWN_LIST_ID, to_number,
                             DEFAULT_ORG_ID, now)
+                        # Inbound callers enter the direct lane; seed the entry
+                        # stage so they are not invisible to Stage-to-Stage.
+                        await record_initial_stage(conn, lead_id, "Prospect", now)
                         display_name = from_number
                         display_detail = "unknown caller"
                         destination_label = "the Callbacks Unknown list"

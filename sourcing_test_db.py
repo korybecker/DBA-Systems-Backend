@@ -39,6 +39,7 @@ class FakeSourcingDB:
         self.leads: list[dict] = []
         self.buyers: list[dict] = []
         self.lists: dict[str, dict] = {}
+        self.stage_history: list = []
         self.sql_log: list[str] = []
 
     # ── Fixture helpers ────────────────────────────────────────────────────
@@ -150,6 +151,9 @@ class FakeSourcingDB:
         if q.startswith("INSERT INTO leads"):
             self._insert_lead(params)
             return "INSERT 0 1"
+        if q.startswith("INSERT INTO lead_stage_history"):
+            self.stage_history.append(params)
+            return "INSERT 0 1"
         if q.startswith("UPDATE sourcing_jobs"):
             return self._update_job(q, params)
         if q.startswith("DELETE FROM sourcing_candidates"):
@@ -170,6 +174,9 @@ class FakeSourcingDB:
         if q.startswith("INSERT INTO leads"):
             for params in params_list:
                 self._insert_lead(params)
+            return None
+        if q.startswith("INSERT INTO lead_stage_history"):
+            self.stage_history.extend(params_list)
             return None
 
         raise AssertionError(f"FakeSourcingDB: unhandled executemany SQL: {q}")

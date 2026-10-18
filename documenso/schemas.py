@@ -146,7 +146,25 @@ class DraftOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, Novation
     seller_name: Optional[str] = None
     seller_email: Optional[str] = None   # upserted onto the lead when present
     agent_name: Optional[str] = None
-    agent_email: str                     # Resend delivery target (required)
+    agent_email: Optional[str] = Field(
+        default=None,
+        description=(
+            "Resend delivery target for an on-market draft. Optional when "
+            "seller_email is supplied (off-market leads have no listing agent); "
+            "the service falls back to the lead's agent/owner email."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _recipient_required(self):
+        """A draft is an email: at least one address must be supplied. The
+        service can still resolve a record-carried address, so this only rejects
+        the case where manual entry supplies nothing at all."""
+        if not (self.agent_email or "").strip() and not (self.seller_email or "").strip():
+            raise ValueError(
+                "agent_email or seller_email is required to email the draft"
+            )
+        return self
 
 
 class SendOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, NovationTermsMixin, SubjectToTermsMixin):

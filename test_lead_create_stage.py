@@ -53,9 +53,21 @@ class MockCreateDB:
 
     def __init__(self):
         self.leads: dict[str, dict] = {}
+        self.stage_history: list[dict] = []
 
     async def execute(self, query, *params):
         q = " ".join(query.split())
+        if q.startswith("INSERT INTO lead_stage_history"):
+            # Creation-time funnel row written by record_initial_stage.
+            history_id, lead_id, stage, changed_at = params
+            self.stage_history.append({
+                "id": history_id,
+                "lead_id": lead_id,
+                "from_stage": None,
+                "to_stage": stage,
+                "changed_at": changed_at,
+            })
+            return "INSERT 0 1"
         if q.startswith("INSERT INTO leads"):
             (
                 lead_id, source_url, address, listed_price, arv_override,
@@ -120,22 +132,26 @@ def test_agent_listing_stage_is_honored():
 
     res = client.post(
         "/api/leads",
-        json={"address": "777 Pocket Ln, Nashville, TN", "agent_id": "agent-1", "kanban_stage": "Agent Listing"},
+        json={"address": "777 Pocket Ln, Nashville, TN", "lead_source": "Agent Listing", "agent_id": "agent-1", "kanban_stage": "Agent Listing"},
     )
 
     assert res.status_code == 201, res.text
     assert res.json()["kanban_stage"] == "Agent Listing"
     assert db.leads[res.json()["id"]]["kanban_stage"] == "Agent Listing"
+    # The lane entry is seeded so Stage-to-Stage has a denominator (migration 060).
+    assert [h["to_stage"] for h in db.stage_history] == ["Agent Listing"]
+    assert db.stage_history[0]["from_stage"] is None
 
 
 def test_omitted_stage_defaults_to_ingested():
     db = MockCreateDB()
     client = make_client(db)
 
-    res = client.post("/api/leads", json={"address": "123 Main St, Nashville, TN"})
+    res = client.post("/api/leads", json={"address": "123 Main St, Nashville, TN", "lead_source": "Referral"})
 
     assert res.status_code == 201, res.text
     assert res.json()["kanban_stage"] == "Ingested"
+    assert db.stage_history[0]["to_stage"] == "Ingested"
 
 
 def test_non_agent_listing_stage_falls_back_to_ingested():
@@ -145,8 +161,22 @@ def test_non_agent_listing_stage_falls_back_to_ingested():
     # A caller cannot fast-forward a brand-new lead into a later stage.
     res = client.post(
         "/api/leads",
-        json={"address": "1 Contract Way", "kanban_stage": "Under Contract"},
+        json={"address": "1 Contract Way", "lead_source": "Referral", "kanban_stage": "Under Contract"},
     )
 
     assert res.status_code == 201, res.text
     assert res.json()["kanban_stage"] == "Ingested"
+
+
+def test_manual_add_requires_a_source():
+    """Manual adds must be attributed: an omitted source is a validation error,
+    not a silent NULL that Source ROI would have to report as 'Unknown'."""
+    db = MockCreateDB()
+    client = make_client(db)
+
+    res = client.post("/api/leads", json={"address": "5 Unknown Way"})
+
+    assert res.status_code == 422, res.text
+    body = res.json()
+    assert body["type"].endswith("/validation")
+    assert any("lead_source" in e["field"] for e in body["errors"])

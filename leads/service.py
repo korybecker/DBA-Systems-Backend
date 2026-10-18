@@ -28,6 +28,7 @@ from agents.service import AgentService
 from core.db import transaction
 from core.models import ADDRESS_FALLBACK, DEFAULT_ORG_ID
 from core.phone import phone_key
+from core.lead_events import record_initial_stage
 from leads.constants import DRAFT_SENT_ADVANCEABLE_STAGES, STAGE_ORDER
 from leads.schemas import (
     BOARD_KANBAN_STAGES,
@@ -229,6 +230,17 @@ async def insert_leads_into_list(
         inserted_ids = {r["id"] for r in inserted}
 
     lead_ids = [cid for cid in candidate_ids if cid in inserted_ids]
+    if lead_ids:
+        # Every imported row enters at 'Prospect'; seed the funnel base so the
+        # Stage-to-Stage chart can convert out of the lane entry (migration 060).
+        await conn.executemany(
+            """
+            INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+            VALUES ($1, $2, NULL, 'Prospect', NULL, $3)
+            ON CONFLICT DO NOTHING
+            """,
+            [(str(uuid.uuid4()), lid, now) for lid in lead_ids],
+        )
     return list_id, lead_ids
 
 
@@ -247,6 +259,12 @@ class LeadService:
     ) -> str:
         lead_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
+
+        # A pocket listing always has a listing source; if a legacy caller omits
+        # it, attribute the lead rather than writing a NULL that would later be
+        # reported as the 'Prospects' bucket.
+        if data.get("kanban_stage") == "Agent Listing" and not data.get("lead_source"):
+            data = {**data, "lead_source": "Agent Listing"}
 
         if ingest_key is not None:
             # Ingest idempotency: a re-delivered bookmarklet POST (same
@@ -292,6 +310,12 @@ class LeadService:
                 )
                 if existing:
                     return existing["id"]
+                return lead_id
+            # Fresh ingest: seed the lane entry (Ingested, or Agent Listing for
+            # the bookmarklet's pocket-listing mode) as the funnel base.
+            await record_initial_stage(
+                self.db, str(row["id"]), data.get("kanban_stage", "Ingested"), now
+            )
             return lead_id
 
         await self.db.execute("""
@@ -323,6 +347,11 @@ class LeadService:
             now,
             now,
             organization_id
+        )
+        # Seed the creation stage so a lead that never transitions still has a
+        # funnel denominator (migration 060 backfills the same for old rows).
+        await record_initial_stage(
+            self.db, lead_id, data.get("kanban_stage", "Ingested"), now
         )
         return lead_id
 

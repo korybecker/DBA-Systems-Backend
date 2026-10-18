@@ -128,6 +128,8 @@ class FakeDB:
 
     async def execute(self, query, *params):
         q = self._normalize(query)
+        if "INSERT INTO lead_stage_history" in q:
+            return "INSERT 0 1"
         if q.startswith("INSERT INTO campaign_lists"):
             self.campaign_lists[params[0]] = {
                 "id": params[0], "name": params[1], "created_at": params[2],
@@ -176,6 +178,14 @@ class FakeDB:
                 "state": params[3], "created_at": params[4],
             }
             return "INSERT 0 1"
+        if q.startswith("UPDATE buyers SET origin_lead_id"):
+            # Attribution backfill when the same buyer already existed.
+            row = self.buyers.get(params[2])
+            if row is not None:
+                row["origin_lead_id"] = row.get("origin_lead_id") or params[0]
+                row["origin_lead_source"] = row.get("origin_lead_source") or params[1]
+                return "UPDATE 1"
+            return "UPDATE 0"
         if q.startswith("UPDATE leads SET deleted_at"):
             row = self.leads.get(params[2])
             if not row or row.get("deleted_at") is not None:
