@@ -49,7 +49,7 @@ class SourcingActivity(BaseModel):
 
 
 class ActivityResponse(BaseModel):
-    period: str                            # daily | weekly | monthly
+    period: str                            # daily | weekly | monthly | yearly
     period_start: str
     period_end: str
     calls: CallActivity

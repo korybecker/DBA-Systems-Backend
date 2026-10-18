@@ -3,10 +3,10 @@ backend/analytics/router.py
 
 FastAPI router for analytics & KPI endpoints.
 
-- GET /api/analytics/activity?period=daily|weekly|monthly
+- GET /api/analytics/activity?period=daily|weekly|monthly|yearly
 - GET /api/analytics/funnel?days=30
 - GET /api/analytics/sources?days=90
-- GET /api/analytics/operators?period=daily|weekly|monthly
+- GET /api/analytics/operators?period=daily|weekly|monthly|yearly
 - GET /api/analytics/team?days=30   (admin/manager team-performance leaderboard)
 
 All endpoints require JWT authentication. Thin HTTP layer: all queries and
@@ -37,7 +37,8 @@ async def get_activity(
     period: Period = Query("daily"),
     current_user: dict = Depends(get_current_user),
 ):
-    """Activity metrics: calls, offers, scheduling, sourcing for the period."""
+    """Activity metrics: calls, offers, scheduling, sourcing for the period
+    (daily|weekly|monthly|yearly)."""
     service = AnalyticsService(get_db(request))
     data = await service.get_activity_by_period(
         period, organization_id=current_user.get("organization_id")

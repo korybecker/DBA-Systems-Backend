@@ -322,3 +322,19 @@ def test_leaderboard_unattributed_calls_credit_no_one(client, db, auth_headers):
     resp = client.get("/api/analytics/operators?period=daily", headers=auth_headers)
     assert resp.status_code == 200
     assert resp.json()["operators"] == []
+
+
+# ── 3. period vocabulary: yearly is the calendar year to date ────────────────
+def test_period_bounds_yearly_starts_jan_1():
+    from analytics.service import period_bounds
+
+    start, _end = period_bounds("yearly")
+    year = datetime.now(timezone.utc).year
+    assert start == f"{year}-01-01T00:00:00Z"
+
+
+@pytest.mark.parametrize("period", ["daily", "weekly", "monthly", "yearly"])
+def test_activity_accepts_every_period(client, auth_headers, period):
+    resp = client.get(f"/api/analytics/activity?period={period}", headers=auth_headers)
+    assert resp.status_code == 200
+    assert resp.json()["period"] == period
