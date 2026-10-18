@@ -3,10 +3,10 @@ backend/analytics/router.py
 
 FastAPI router for analytics & KPI endpoints.
 
-- GET /api/analytics/activity?period=daily|weekly|monthly|yearly
-- GET /api/analytics/funnel?days=30
-- GET /api/analytics/sources?days=90
-- GET /api/analytics/operators?period=daily|weekly|monthly|yearly
+- GET /api/analytics/activity?period=daily|weekly|monthly|yearly|all
+- GET /api/analytics/funnel?period=monthly
+- GET /api/analytics/sources?period=monthly
+- GET /api/analytics/operators?period=daily|weekly|monthly|yearly|all
 - GET /api/analytics/team?days=30   (admin/manager team-performance leaderboard)
 
 All endpoints require JWT authentication. Thin HTTP layer: all queries and
@@ -49,29 +49,33 @@ async def get_activity(
 @router.get("/funnel", response_model=FunnelResponse)
 async def get_funnel(
     request: Request,
-    days: int = Query(30, ge=1, le=365),
+    period: Period = Query("monthly"),
     current_user: dict = Depends(get_current_user),
 ):
-    """Pipeline funnel: stage entries, conversions, agent funnel, speed metrics."""
+    """Pipeline funnel: stage entries, lane conversions, agent funnel, speed.
+
+    Every section uses the same period selector (today / this week / this month
+    / this year / all time), so the numbers line up across the page."""
     service = AnalyticsService(get_db(request))
-    data = await service.get_funnel_last_days(
-        days, organization_id=current_user.get("organization_id")
+    data = await service.get_funnel_by_period(
+        period, organization_id=current_user.get("organization_id")
     )
-    return FunnelResponse(days=days, **data)
+    return FunnelResponse(**data)
 
 
 @router.get("/sources", response_model=SourcesResponse)
 async def get_sources(
     request: Request,
-    days: int = Query(90, ge=1, le=365),
+    period: Period = Query("monthly"),
     current_user: dict = Depends(get_current_user),
 ):
-    """Source ROI: prospect rates by lead_source, agent rates by source."""
+    """Source ROI split by population: sellers, listings, and buyers, plus the
+    agent-source table."""
     service = AnalyticsService(get_db(request))
-    data = await service.get_sources_last_days(
-        days, organization_id=current_user.get("organization_id")
+    data = await service.get_sources_by_period(
+        period, organization_id=current_user.get("organization_id")
     )
-    return SourcesResponse(days=days, **data)
+    return SourcesResponse(**data)
 
 
 @router.get("/operators", response_model=OperatorsResponse)

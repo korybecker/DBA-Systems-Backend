@@ -397,7 +397,15 @@ class LeadCreateRequest(BaseModel):
     listed_price: Optional[float] = Field(None, gt=0, description="Listed price in dollars")
     owner_name: Optional[str] = Field(None, description="Seller/owner name")
     owner_phone: Optional[str] = Field(None, description="Seller/owner phone")
-    lead_source: Optional[str] = Field(None, description="Lead origin channel")
+    lead_source: str = Field(
+        ...,
+        min_length=1,
+        description=(
+            "Lead origin channel (required). Manual adds must attribute the "
+            "lead so Source ROI never has to fall back to an 'Unknown' bucket; "
+            "pocket listings send 'Agent Listing' or the listing portal."
+        ),
+    )
     agent_id: Optional[str] = Field(None, description="UUID of the referring agent")
     beds: Optional[int] = Field(None, ge=0, description="Number of bedrooms")
     baths: Optional[float] = Field(None, ge=0, description="Number of bathrooms")

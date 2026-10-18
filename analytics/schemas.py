@@ -49,7 +49,7 @@ class SourcingActivity(BaseModel):
 
 
 class ActivityResponse(BaseModel):
-    period: str                            # daily | weekly | monthly | yearly
+    period: str                            # daily | weekly | monthly | yearly | all
     period_start: str
     period_end: str
     calls: CallActivity
@@ -64,16 +64,19 @@ class ActivityResponse(BaseModel):
 
 class FunnelStage(BaseModel):
     stage: str
-    entries: int                           # transitions INTO this stage
+    entries: int                           # cohort leads that reached this stage
     unique_leads: int
     current_count: int                     # leads currently sitting in this stage
 
 
-class FunnelConversion(BaseModel):
+class FunnelTransition(BaseModel):
+    lane: str                              # "Direct / Off-Market", "Agent / On-Market", ...
     from_stage: str
     to_stage: str
-    converted: int
-    rate: float                            # 0-1; unique leads reaching to_stage / from_stage
+    base: int                              # cohort leads that reached from_stage
+    converted: int                         # cohort leads that took this exact edge
+    rate: float                            # converted / base (0-1)
+    skips_stage: bool                      # true for the Prospect→Offer shortcut
 
 
 class AgentFunnelStage(BaseModel):
@@ -84,14 +87,18 @@ class AgentFunnelStage(BaseModel):
 
 class SpeedMetrics(BaseModel):
     median_hours_to_first_call: Optional[float]
-    median_days_to_offer: Optional[float]
+    median_days_to_draft: Optional[float]          # created → first Draft Sent
+    median_days_draft_to_offer: Optional[float]    # first Draft Sent → Offer Submitted
+    median_days_to_offer: Optional[float]          # created → Offer Submitted (total)
     median_days_offer_to_contract: Optional[float]
 
 
 class FunnelResponse(BaseModel):
-    days: int
+    period: str                            # daily | weekly | monthly | yearly | all
+    period_start: str
+    period_end: str
     lead_funnel: list[FunnelStage]
-    lead_conversions: list[FunnelConversion]
+    lead_transitions: list[FunnelTransition]
     agent_funnel: list[AgentFunnelStage]
     pocket_listings_per_active_agent: float
     speed: SpeedMetrics
@@ -101,17 +108,46 @@ class FunnelResponse(BaseModel):
 # /api/analytics/sources
 # ==============================================================================
 
-class SourceRow(BaseModel):
+class SellerSourceRow(BaseModel):
+    """Off-market / inbound seller sources — the only population that receives
+    offers without a listing agent. Dial metrics are meaningful here."""
     lead_source: str
     leads: int
     dials: int
     conversations: int
     contact_rate: float                    # conversations / (dials + inbound_calls) (0-1)
+    drafts: int
     offers: int
-    contracts: int
     offer_rate: float                      # offers / leads
+    contracts: int
     contract_rate: float                   # contracts / leads
     avg_days_to_offer: Optional[float]
+
+
+class ListingSourceRow(BaseModel):
+    """Agent pocket-listing sources. Calls to these leads are logged against
+    the AGENT dialer (agent_id), so there is deliberately no dials column."""
+    lead_source: str
+    listings: int
+    drafts: int
+    draft_rate: float                      # drafts / listings
+    offers: int
+    draft_to_offer_rate: float             # offers that followed a draft / drafts
+    contracts: int
+    contract_rate: float                   # contracts / listings
+    avg_days_listing_to_draft: Optional[float]
+    avg_days_draft_to_offer: Optional[float]
+
+
+class BuyerSourceRow(BaseModel):
+    """Buyer-list sources. These contacts never receive seller offers."""
+    lead_source: str
+    buyer_contacts: int
+    dials: int
+    conversations: int
+    contact_rate: float                    # conversations / (dials + inbound_calls) (0-1)
+    qualified_buyers: int
+    qualification_rate: float              # qualified_buyers / buyer_contacts
 
 
 class AgentSourceRow(BaseModel):
@@ -126,8 +162,12 @@ class AgentSourceRow(BaseModel):
 
 
 class SourcesResponse(BaseModel):
-    days: int
-    sources: list[SourceRow]
+    period: str
+    period_start: str
+    period_end: str
+    seller_sources: list[SellerSourceRow]
+    listing_sources: list[ListingSourceRow]
+    buyer_sources: list[BuyerSourceRow]
     agent_sources: list[AgentSourceRow] = []   # default keeps older clients valid
 
 

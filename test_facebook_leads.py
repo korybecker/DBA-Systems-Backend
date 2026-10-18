@@ -234,6 +234,9 @@ class FakeDB:
 
     async def execute(self, query, *params):
         q = " ".join(query.split())
+        if "INSERT INTO lead_stage_history" in q:
+            # Creation-time funnel row (migration 060); not asserted here.
+            return "INSERT 0 1"
         if q.startswith("INSERT INTO leads"):
             (
                 lead_id, source_url, address, listed_price, arv_override,

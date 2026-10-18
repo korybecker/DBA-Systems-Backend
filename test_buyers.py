@@ -430,8 +430,8 @@ class FakeDB:
         if q.startswith("UPDATE buyers SET full_name") and "deleted_at = NULL" in q:
             # restore-on-resubscription: params
             # (full_name, phone, email, source, buyer_type, is_nationwide,
-            #  now, facebook_url, buyer_id)
-            row = self.buyers.get(params[8])
+            #  now, facebook_url, origin_lead_id, origin_lead_source, buyer_id)
+            row = self.buyers.get(params[10])
             if not row:
                 return "UPDATE 0"
             row.update({
@@ -440,6 +440,10 @@ class FakeDB:
                 "is_nationwide": params[5], "updated_at": params[6],
                 "facebook_url": params[7], "deleted_at": None,
             })
+            if params[8] is not None:
+                row["origin_lead_id"] = params[8]
+            if params[9] is not None:
+                row["origin_lead_source"] = params[9]
             return "UPDATE 1"
         if q.startswith("UPDATE buyers SET deleted_at"):
             # soft delete: params (now, buyer_id[, org])

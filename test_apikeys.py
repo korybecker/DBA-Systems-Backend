@@ -116,6 +116,8 @@ class MockDB:
         raise AssertionError(f"Unexpected fetch: {query}")
 
     async def execute(self, query, *params):
+        if "INSERT INTO lead_stage_history" in query:
+            return "INSERT 0 1"
         if query.strip().startswith("INSERT INTO operator_api_keys"):
             self.api_keys[params[0]] = {
                 "id": params[0], "operator_id": params[1], "name": params[2],

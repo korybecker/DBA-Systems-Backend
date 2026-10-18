@@ -72,6 +72,8 @@ class BuyerService:
         is_nationwide: bool = False,
         organization_id: Optional[str] = None,
         facebook_url: Optional[str] = None,
+        origin_lead_id: Optional[str] = None,
+        origin_lead_source: Optional[str] = None,
     ) -> Optional[dict]:
         """
         Insert a buyer plus their markets in one transaction.
@@ -119,11 +121,14 @@ class BuyerService:
                 UPDATE buyers
                 SET full_name = $1, phone = $2, email = $3,
                     source = $4, buyer_type = $5, is_nationwide = $6,
-                    updated_at = $7, facebook_url = $8, deleted_at = NULL
-                WHERE id = $9
+                    updated_at = $7, facebook_url = $8,
+                    origin_lead_id = COALESCE($9, origin_lead_id),
+                    origin_lead_source = COALESCE($10, origin_lead_source),
+                    deleted_at = NULL
+                WHERE id = $11
                 """,
                 full_name, phone, email, source, buyer_type, nationwide_flag,
-                now, facebook_url, buyer_id,
+                now, facebook_url, origin_lead_id, origin_lead_source, buyer_id,
             )
             await self.db.execute(
                 "DELETE FROM buyer_markets WHERE buyer_id = $1", buyer_id
@@ -150,11 +155,13 @@ class BuyerService:
                         INSERT INTO buyers (
                             id, organization_id, full_name, phone, email,
                             source, buyer_type, is_nationwide,
-                            created_at, updated_at, facebook_url
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10)
+                            created_at, updated_at, facebook_url,
+                            origin_lead_id, origin_lead_source
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11, $12)
                         """,
                         buyer_id, organization_id, full_name, phone, email,
                         source, buyer_type, nationwide_flag, now, facebook_url,
+                        origin_lead_id, origin_lead_source,
                     )
                     if markets:
                         # O-20: one executemany for the whole market set.
@@ -233,6 +240,11 @@ class BuyerService:
             buyer = await self.create_buyer(
                 full_name, phone, email, markets,
                 source="dialer", organization_id=lead_org,
+                # Preserve the acquisition source through the upgrade: the lead
+                # row is soft-deleted below, so Analytics can only attribute the
+                # qualified buyer if the origin is copied here (migration 061).
+                origin_lead_id=lead_id,
+                origin_lead_source=lead.get("lead_source"),
             )
         except BuyerEmailTakenError:
             # Already a buyer (e.g. a retry after a partial upgrade) — treat the
@@ -247,6 +259,19 @@ class BuyerService:
             buyer = (
                 await self.get_buyer_by_id(existing["id"], organization_id=lead_org)
                 if existing else None
+            )
+
+        # An idempotent re-upgrade can land on an existing buyer — backfill the
+        # origin without overwriting an earlier attribution.
+        if buyer and buyer.get("id"):
+            await self.db.execute(
+                """
+                UPDATE buyers
+                SET origin_lead_id = COALESCE(origin_lead_id, $1),
+                    origin_lead_source = COALESCE(origin_lead_source, $2)
+                WHERE id = $3
+                """,
+                lead_id, lead.get("lead_source"), buyer["id"],
             )
 
         # The upgrade moves the prospect out of the prospect pool (soft-delete;

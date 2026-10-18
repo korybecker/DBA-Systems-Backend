@@ -54,6 +54,66 @@ BOARD_KANBAN_STAGES: tuple[str, ...] = tuple(
 # stages from which a draft recipient advance is allowed.
 DRAFT_SENT_ADVANCEABLE_STAGES: tuple[str, ...] = ("Ingested", "Agent Listing")
 
+# ==============================================================================
+# Pipeline graph (Analytics Stage-to-Stage conversion)
+# ==============================================================================
+# The acquisition pipeline is a two-lane DAG, not a single chain. Off-market
+# sellers enter from sourcing/dialing ('Prospect') or inbound marketing
+# ('Ingested'); on-market listings enter from the agent bookmarklet
+# ('Agent Listing') and either get qualified to 'Ingested' or receive a draft
+# directly ('Draft Sent'). Both lanes meet at 'Offer Submitted', which is also
+# reachable directly from 'Prospect' — a motivated agent who accepts an offer on
+# the first call never needs a qualified seller lead.
+#
+# Only these edges count toward Stage-to-Stage conversion. A lead dragged
+# backwards (or any retired stage) produces no matching edge, so the funnel can
+# never be inflated by backward movement.
+#
+# Lanes are ordered groups of edges, not groups of stages: `Agent Listing →
+# Ingested` leaves its lane, and both lanes merge into the offer. Grouping by
+# edge keeps each arrow in exactly one place in the UI.
+PIPELINE_LANES: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    (
+        "Direct / Off-Market",
+        (
+            ("Prospect", "Ingested"),
+            ("Prospect", "Offer Submitted"),
+        ),
+    ),
+    (
+        "Agent / On-Market",
+        (
+            ("Agent Listing", "Ingested"),
+            ("Agent Listing", "Draft Sent"),
+        ),
+    ),
+    (
+        "Lane merge",
+        (
+            ("Ingested", "Draft Sent"),
+            ("Ingested", "Offer Submitted"),
+            ("Draft Sent", "Offer Submitted"),
+        ),
+    ),
+    (
+        "Post-offer",
+        (
+            ("Offer Submitted", "Under Contract"),
+            ("Under Contract", "Sent to Buyers"),
+        ),
+    ),
+)
+
+PIPELINE_EDGES: tuple[tuple[str, str], ...] = tuple(
+    edge for _lane, edges in PIPELINE_LANES for edge in edges
+)
+
+# Edges that skip the canonical next stage. Surfaced separately in the UI so a
+# motivated-seller shortcut is visible without being mistaken for a normal step.
+PIPELINE_SKIP_EDGES: frozenset[tuple[str, str]] = frozenset({
+    ("Prospect", "Offer Submitted"),
+})
+
 # Lead origins written anywhere in the system — the union of the frontend
 # LEAD_SOURCES constant (hooks/useLeads.ts), the bookmarklet ingest defaults,
 # the public website signup, the Propwire buyer export ("Propwire Buyer"), and

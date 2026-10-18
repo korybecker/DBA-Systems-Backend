@@ -383,6 +383,8 @@ class MockDB:
             agent["last_contacted_at"] = params[1]
             agent["updated_at"] = params[1]
             return "UPDATE 1"
+        if q.startswith("INSERT INTO lead_stage_history"):
+            return "INSERT 0 1"
         # handle_voice_fallback: unmatched inbound caller -> create the Prospect
         # on the Callbacks Unknown queue (org-scoped, so scoped reads see it).
         if q.startswith("INSERT INTO leads"):

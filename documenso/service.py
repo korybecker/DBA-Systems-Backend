@@ -20,6 +20,8 @@ from core.db import transaction
 from core.models import DEFAULT_ORG_ID
 from core.storage import R2Storage, get_storage
 from documents.schemas import TEMPLATE_KEY_TO_DEAL_TYPE
+from core.lead_events import record_initial_stage
+from leads.constants import DRAFT_SENT_ADVANCEABLE_STAGES
 from loi.generator import LOIGenerator
 from resend.service import ResendService
 from .schemas import DraftOfferRequest, PreviewOfferRequest, SendOfferRequest
@@ -426,12 +428,15 @@ class OfferService:
                     # straight to 'Offer Submitted' once the envelope is
                     # dispatched ('Offer Generated' was removed, migration 010).
                     inserted_lead = await db.fetchrow("""
-                        INSERT INTO leads (id, owner_name, owner_phone, owner_email, address, kanban_stage, agent_id, created_at, updated_at, organization_id)
-                        VALUES ($1, $2, $3, $4, $5, 'Ingested', $6, $7, $7, $8)
+                        INSERT INTO leads (id, owner_name, owner_phone, owner_email, address, lead_source, kanban_stage, agent_id, created_at, updated_at, organization_id)
+                        VALUES ($1, $2, $3, $4, $5, 'Agent Listing', 'Ingested', $6, $7, $7, $8)
                         RETURNING id
                     """, new_lead_id, agent['full_name'], agent['phone'], seller_email, agent.get('office_address') or 'On-Market Listing', entity_id, now_iso, organization_id)
 
                     lead_id = str(inserted_lead['id'])
+                    # On-market creation: seed the listing lane entry so the
+                    # Stage-to-Stage chart has a base for this lead (migration 060).
+                    await record_initial_stage(db, lead_id, "Agent Listing", now_iso)
                     lead_data = dict(agent)
                     lead_data['address'] = agent.get('office_address') or 'On-Market Listing'
                     lead_data['owner_name'] = agent['full_name']
@@ -896,15 +901,43 @@ class OfferService:
     async def send_draft_offer(self, req: DraftOfferRequest, organization_id: Optional[str] = None) -> dict:
         """
         Review-and-Trigger draft path: compile the Jinja HTML, render a flat PDF
-        in RAM via WeasyPrint, and email it as a Resend attachment directly to the
-        listing agent. This path never calls Documenso, never extracts placeholder
-        positions, and never writes `documenso_document_id`.
+        in RAM via WeasyPrint, and email it as a Resend attachment. This path
+        never calls Documenso, never extracts placeholder positions, and never
+        writes `documenso_document_id`.
+
+        The recipient is the listing agent when one exists and the seller
+        otherwise — an off-market lead has no agent, and the draft is still the
+        normal first step before an official envelope. A successful send also
+        advances the lead to 'Draft Sent' (forward-only) and writes the funnel
+        audit row, exactly like the Marketing send path; before this, the
+        lead-detail draft stamped `draft_sent_at` without moving the stage, so
+        those drafts were invisible to Stage-to-Stage conversion.
         """
         lead_id, lead_data, contract_type = await self.resolve_lead_and_parties(
             req.prospect_or_lead_id, req.dialer_source, req.seller_email,
             organization_id=organization_id,
             property_address=req.property_address,
         )
+
+        # Recipient precedence: explicit agent → explicit seller → the record's
+        # agent email → the record's owner email. Manual entry has no record, so
+        # the operator must supply one of the two addresses.
+        is_agent_recipient = bool((req.agent_email or "").strip())
+        recipient_email = (
+            (req.agent_email or "").strip()
+            or (req.seller_email or "").strip()
+            or (lead_data.get("agent_email") or "").strip()
+            or (lead_data.get("owner_email") or "").strip()
+        )
+        if not recipient_email:
+            raise OfferError(
+                status_code=422,
+                detail=(
+                    "A recipient email is required to email the draft: provide "
+                    "the listing agent's email, or the seller's email for an "
+                    "off-market lead."
+                ),
+            )
 
         # Draft render: token-free by construction (P4). require_agent_signature is
         # forced False regardless of any UI state — the draft never carries an r3.
@@ -925,7 +958,12 @@ class OfferService:
             "creative_deal": req.creative_deal,
             "novation_deal": req.novation_deal,
         })
-        recipient_json = _json.dumps({"to_email": req.agent_email, "agent_name": req.agent_name, "seller_email": req.seller_email})
+        recipient_json = _json.dumps({
+            "to_email": recipient_email,
+            "agent_name": req.agent_name,
+            "seller_email": req.seller_email,
+            "recipient_kind": "agent" if is_agent_recipient else "seller",
+        })
         title = f"Draft — {lead_data.get('address') or lead_id or 'Manual Document'} (${req.purchase_price:,.0f})"
         idempotency_key = _dispatch_idempotency_key(lead_id, template_key, payload_json)
 
@@ -946,7 +984,7 @@ class OfferService:
             return {
                 "status": "success",
                 "lead_id": lead_id,
-                "draft_sent_to": req.agent_email,
+                "draft_sent_to": recipient_email,
                 "mock": False,
                 "contract_type": contract_type,
             }
@@ -964,16 +1002,23 @@ class OfferService:
             custom_html=req.custom_html,
         )
 
-        # Dispatch the raw PDF as a Resend email attachment to the agent only.
+        # Dispatch the raw PDF as a Resend email attachment.
         now = datetime.now(timezone.utc)
         address = lead_data.get('address') or 'the subject property'
         address_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", address).strip("_")[:60] or "Property"
         filename = f"Draft_Purchase_Agreement_{address_slug}_{now.strftime('%Y%m%d')}.pdf"
-        agent_display = req.agent_name or lead_data.get('agent_name') or "Listing Agent"
+        if is_agent_recipient:
+            recipient_display = (
+                req.agent_name or lead_data.get('agent_name') or "Listing Agent"
+            )
+        else:
+            recipient_display = (
+                req.seller_name or lead_data.get('owner_name') or "there"
+            )
 
         subject = f"DRAFT for Review: Purchase Agreement — {address} (${req.purchase_price:,.0f})"
         html_body = f"""
-            <p>Hi {escape(agent_display)},</p>
+            <p>Hi {escape(recipient_display)},</p>
             <p>Attached is a <b>DRAFT</b> Purchase and Sale Agreement for
             <b>{escape(address)}</b> at an offer price of
             <b>${req.purchase_price:,.0f}</b>.</p>
@@ -986,7 +1031,7 @@ class OfferService:
 
         try:
             email_res = await self.resend_svc.send_draft_pdf(
-                to_email=req.agent_email,
+                to_email=recipient_email,
                 subject=subject,
                 html_body=html_body,
                 pdf_bytes=pdf_bytes,
@@ -1000,27 +1045,57 @@ class OfferService:
         # Persist the draft audit marker (lead ratchet) and flip the reserved
         # document row to draft_sent with its timeline event, all together. The
         # ratchet only happens after a successful send (never on failure).
+        # The stage/history write mirrors LeadService.mark_draft_sent so the
+        # Marketing path and the lead-detail path cannot drift.
+        now_iso = now.isoformat()
         async with transaction(self.db) as conn:
             if lead_id:
-                await conn.execute("""
-                    UPDATE leads
-                    SET draft_sent_at = $1,
-                        updated_at = $1
-                    WHERE id = $2
-                """, now.isoformat(), lead_id)
+                current = await conn.fetchrow(
+                    "SELECT kanban_stage FROM leads WHERE id = $1 AND deleted_at IS NULL",
+                    lead_id,
+                )
+                if current is not None and current["kanban_stage"] in DRAFT_SENT_ADVANCEABLE_STAGES:
+                    await conn.execute(
+                        """
+                        UPDATE leads
+                        SET kanban_stage = 'Draft Sent',
+                            draft_sent_at = $1,
+                            updated_at = $1
+                        WHERE id = $2
+                        """,
+                        now_iso, lead_id,
+                    )
+                    await conn.execute(
+                        """
+                        INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                        VALUES ($1, $2, $3, 'Draft Sent', NULL, $4)
+                        """,
+                        str(uuid.uuid4()), lead_id, current["kanban_stage"], now_iso,
+                    )
+                else:
+                    # Already at Draft Sent or further: refresh the marker only,
+                    # so a re-send never regresses the pipeline.
+                    await conn.execute(
+                        """
+                        UPDATE leads
+                        SET draft_sent_at = $1, updated_at = $1
+                        WHERE id = $2
+                        """,
+                        now_iso, lead_id,
+                    )
             await conn.execute(
                 "UPDATE documents SET status = $2, updated_at = $3 WHERE id = $1",
-                doc_id, "draft_sent", now.isoformat(),
+                doc_id, "draft_sent", now_iso,
             )
             await conn.execute(
                 "INSERT INTO document_events (id, document_id, event_type, actor, created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO NOTHING",
-                str(uuid.uuid4()), doc_id, "draft_sent", None, now.isoformat(),
+                str(uuid.uuid4()), doc_id, "draft_sent", None, now_iso,
             )
 
         return {
             "status": "success",
             "lead_id": lead_id,
-            "draft_sent_to": req.agent_email,
+            "draft_sent_to": recipient_email,
             # True when the server has no Resend API key configured — the "send"
             # was log-only and no real email left the building. The UI must say so.
             "mock": bool(email_res.get("mock")),
