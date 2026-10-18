@@ -738,6 +738,9 @@ class MarketingService:
             agent_name=entry.get("agent_name"),
             agent_email=entry.get("agent_email"),
             preview_mode="draft",
+            # Marketing drafts never print a Seller: the listing is agent-owned,
+            # so the lead owner_name is the agent and must not fill that slot.
+            blank_seller=True,
             **terms,
         )
         try:

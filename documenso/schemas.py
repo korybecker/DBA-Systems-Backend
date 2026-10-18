@@ -211,6 +211,17 @@ class PreviewOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, Novati
     agent_email: Optional[str] = None
     require_agent_signature: bool = False
     preview_mode: Literal["draft", "official"] = "official"
+    # Marketing-generated drafts only: leave the Seller line blank on every
+    # offer type. An agent-owned pocket listing carries the agent's name in
+    # owner_name, so the normal lead fallback would print the agent as Seller.
+    blank_seller: bool = Field(
+        default=False,
+        description=(
+            "Force the Seller line blank (Marketing-generated drafts). When true, "
+            "the lead/agent seller fallbacks are suppressed and the draft template "
+            "renders its blank fill-in line."
+        ),
+    )
 
 
 class TemplateSourceRequest(BaseModel):

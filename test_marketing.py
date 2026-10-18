@@ -1510,3 +1510,32 @@ def test_migration_055_adds_marketing_sends_claimed_at():
     sql = " ".join(" ".join(s.split()) for s in module.get_migration_sql())
     # A claim column, not a new status value (the status CHECK is untouched).
     assert "ALTER TABLE marketing_sends ADD COLUMN IF NOT EXISTS claimed_at TEXT" in sql
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MKT1 — Marketing-generated contracts leave the Seller line blank
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_render_listing_pdf_requests_blank_seller(monkeypatch):
+    from documenso.service import OfferService
+
+    captured = {}
+
+    async def fake_preview(self, req, organization_id=None):
+        captured["blank_seller"] = req.blank_seller
+        captured["seller_name"] = req.seller_name
+        return {"pdf_bytes": b"%PDF", "filename": "x.pdf"}
+
+    monkeypatch.setattr(OfferService, "preview_offer", fake_preview)
+    db = FakeDB()
+    db.add_agent("a1", full_name="Agent Smith", email="agent@x.com")
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("agent_offer", organization_id="org-1", agent_id="a1"))
+    pdf, filename = _run(svc._render_listing_pdf(
+        dict(entry, agent_name="Agent Smith", agent_email="agent@x.com"),
+        {"lead_id": "l1", "purchase_price": 100000},
+        {},
+        "org-1",
+    ))
+    assert captured == {"blank_seller": True, "seller_name": None}
+    assert pdf == b"%PDF" and filename == "x.pdf"
