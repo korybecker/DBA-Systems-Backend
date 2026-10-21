@@ -44,11 +44,11 @@ SOURCE_TO_SYSTEM_LIST = {
 AGENT_NO_ANSWER_LIST_ID = "agent-no-answer-list"
 
 # Monotonic No-Answer attempt cap. The dialer hides the "No Answer" action once
-# an agent's no_answer_count reaches this value, forcing a follow-up (Nurture)
-# or a trash — so the redial queue always terminates instead of looping on
-# never-answering agents. Only the power dialer increments the counter (POST
-# /api/agents/{id}/no-answer); no other surface may, so it can't drift by
-# entry point.
+# an agent's no_answer_count reaches this value, forcing a follow-up (Nurture),
+# a Call Again list move, or a trash — so the redial queue always terminates
+# instead of looping on never-answering agents. Only the power dialer increments
+# the counter (POST /api/agents/{id}/no-answer); no other surface may, so it
+# can't drift by entry point.
 AGENT_NO_ANSWER_COUNT_CAP = 2
 
 # Engaged cohort: an agent who replies by text while sitting on the No-Answer

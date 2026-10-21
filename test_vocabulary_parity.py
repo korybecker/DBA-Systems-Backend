@@ -91,6 +91,7 @@ def test_system_list_registry_is_single_source():
         "prospect-callbacks-unknown-list",
         "agent-no-answer-list",
         "agent-website-list",
+        "agent-call-again-list",
         "prospect-facebook-list",
         "prospect-facebook-no-answer-list",
     ):

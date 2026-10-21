@@ -30,6 +30,10 @@ SYSTEM_LIST_IDS: tuple[tuple[str, str, str], ...] = (
     # this list deliberately (likely Nurture-bound) instead of the general pool.
     ("agent-texted-back-list", "Agent: Texted Back", "AGENT"),
     ("agent-callbacks-list", "Agent: Callbacks", "AGENT"),
+    # Cold-caller re-dial queue: agents the caller must call again, kept
+    # distinct from Agent: Callbacks (missed inbound calls) and Agent: Nurture
+    # (long-term parking).
+    ("agent-call-again-list", "Agent: Call Again", "AGENT"),
     ("agent-nurture-list", "Agent: Nurture", "AGENT"),
     ("agent-active-deals-list", "Agent: Active Deals", "AGENT"),
     # Source-based agent pipelines: agents created with these sources are
