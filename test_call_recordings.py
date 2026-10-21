@@ -121,6 +121,7 @@ class MockDB:
         self.leads = {}           # id -> row (AMD list routing)
         self.agents = {}          # id -> row (AMD list routing)
         self.active_call_sessions = {}  # id -> row (browser/customer leg mapping)
+        self.call_logs = {}            # call_sid -> row (recording attribution)
         self.disposition_updates = []  # call_sids flipped to 'No Answer (VM Drop)'
         self.duration_updates = []  # (duration, call_sid) talk-time captures
 
@@ -144,13 +145,23 @@ class MockDB:
 
     def add_active_call_session(self, call_id, agent_call_sid="CA-browser",
                                 customer_call_sid=None, conference_sid="CF-1",
-                                started_at=None):
+                                started_at=None, operator_id=None):
         self.active_call_sessions[call_id] = {
             "id": call_id, "agent_call_sid": agent_call_sid,
+            "operator_id": operator_id,
             "customer_call_sid": customer_call_sid,
             "conference_sid": conference_sid,
             "started_at": started_at or datetime.now(timezone.utc).isoformat(),
             "status": "active", "deleted_at": None,
+        }
+
+    def add_call_log(self, call_sid, operator_id=None, recording_sid=None,
+                     duration=0):
+        self.call_logs[call_sid] = {
+            "call_sid": call_sid, "recording_sid": recording_sid,
+            "recording_url": None, "duration": duration,
+            "lead_id": None, "agent_id": None, "direction": "outbound",
+            "operator_id": operator_id, "disposition": None,
         }
 
     def add_lead(self, lead_id, list_id=None, organization_id=None):
@@ -251,6 +262,23 @@ class MockDB:
         if "SELECT organization_id FROM agents WHERE id = $1" in q:
             agent = self.agents.get(str(params[0]))
             return {"organization_id": agent.get("organization_id")} if agent else None
+        # handle_recording: resolve both the browser leg and the caller's
+        # username from the live session so the recording lands on the row the
+        # caller's scoped call history can see.
+        if "SELECT s.agent_call_sid, o.username AS operator_username" in q:
+            matches = [
+                s for s in self.active_call_sessions.values()
+                if s.get("customer_call_sid") == str(params[0]) and s.get("deleted_at") is None
+            ]
+            if not matches:
+                return None
+            matches.sort(key=lambda s: s.get("started_at") or "", reverse=True)
+            session = matches[0]
+            operator = self.operators.get(session.get("operator_id"))
+            return {
+                "agent_call_sid": session.get("agent_call_sid"),
+                "operator_username": operator["username"] if operator else None,
+            }
         # handle_amd disposition target: resolve the browser leg from the
         # customer leg stored on the live session.
         if "SELECT agent_call_sid FROM active_call_sessions WHERE customer_call_sid = $1" in q:
@@ -410,6 +438,42 @@ class MockDB:
         if q.startswith("UPDATE call_logs SET disposition = 'No Answer (VM Drop)'"):
             self.disposition_updates.append(str(params[0]))
             return "UPDATE 1"
+        # handle_recording: attach the recording to the resolved browser leg.
+        if q.startswith("UPDATE call_logs SET recording_sid = $1"):
+            target = str(params[5])
+            row = self.call_logs.get(target)
+            if row is None:
+                return "UPDATE 0"
+            row["recording_sid"] = params[0]
+            row["recording_url"] = params[1]
+            if int(params[2]) > 0:
+                row["duration"] = int(params[2])
+            if row.get("lead_id") is None:
+                row["lead_id"] = params[3]
+            if row.get("agent_id") is None:
+                row["agent_id"] = params[4]
+            return "UPDATE 1"
+        # handle_recording fallback insert (browser row was missing).
+        if q.startswith("INSERT INTO call_logs"):
+            sid = str(params[1])
+            row = self.call_logs.get(sid)
+            if row is None:
+                row = {
+                    "call_sid": sid, "recording_sid": None,
+                    "recording_url": None, "duration": 0,
+                    "lead_id": None, "agent_id": None,
+                    "direction": "outbound", "operator_id": None,
+                    "disposition": None,
+                }
+                self.call_logs[sid] = row
+            row["recording_sid"] = params[2]
+            row["lead_id"] = row.get("lead_id") or params[3]
+            row["agent_id"] = row.get("agent_id") or params[4]
+            if int(params[5]) > 0:
+                row["duration"] = int(params[5])
+            row["recording_url"] = params[6]
+            row["operator_id"] = row.get("operator_id") or params[7]
+            return "INSERT 0 1"
         # Real talk-time capture (handle_customer_call_status for outbound,
         # handle_voice_fallback for an answered inbound call): record the
         # (duration, call_sid) pair so tests can assert it.
@@ -1009,6 +1073,55 @@ def test_inbound_fallback_captures_talk_time():
     asyncio.run(_run_inbound_fallback_duration_scenario())
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Outbound recording attribution: the callback carries the CUSTOMER leg's
+# CallSid, so it must land on the browser-leg row the caller can see.
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def _run_recording_attribution_scenario():
+    db = MockDB()
+    db.add_operator("op-1", "caller")
+    db.add_active_call_session(
+        "call-1", agent_call_sid="CA-browser",
+        customer_call_sid="CA-customer", operator_id="op-1",
+    )
+    db.add_call_log("CA-browser", operator_id="caller")
+    svc = CallService(db, twilio=FakeTwilioService())
+
+    await svc.handle_recording(
+        "CA-customer", "RE-1", "https://api.twilio.com/rec", 42,
+        lead_id=None, agent_id="agent-1",
+    )
+
+    # One row only, keyed by the browser leg, carrying the recording.
+    assert set(db.call_logs) == {"CA-browser"}
+    row = db.call_logs["CA-browser"]
+    assert row["recording_sid"] == "RE-1"
+    assert row["recording_url"] == "https://api.twilio.com/rec.mp3"
+    assert row["duration"] == 42
+    assert row["agent_id"] == "agent-1"
+
+    # If the browser row is missing, the fallback insert must inherit the
+    # session's operator attribution so scoped call history still sees it.
+    db.add_active_call_session(
+        "call-2", agent_call_sid="CA-browser-2",
+        customer_call_sid="CA-customer-2", operator_id="op-1",
+    )
+    await svc.handle_recording(
+        "CA-customer-2", "RE-2", "https://api.twilio.com/rec2", 7,
+        lead_id=None, agent_id="agent-1",
+    )
+    assert db.call_logs["CA-browser-2"]["operator_id"] == "caller"
+    assert db.call_logs["CA-browser-2"]["recording_sid"] == "RE-2"
+    assert "CA-customer" not in db.call_logs
+    assert "CA-customer-2" not in db.call_logs
+    return True
+
+
+def test_recording_attribution_uses_browser_leg():
+    asyncio.run(_run_recording_attribution_scenario())
+
+
 if __name__ == "__main__":
     _settings_http_scenario()
     asyncio.run(_run_service_scenario())
@@ -1016,4 +1129,5 @@ if __name__ == "__main__":
     asyncio.run(_run_amd_voicemail_toggle_scenario())
     asyncio.run(_run_customer_call_status_scenario())
     asyncio.run(_run_inbound_fallback_duration_scenario())
+    asyncio.run(_run_recording_attribution_scenario())
     print("ALL CALL-RECORDING / VOICEMAIL-DROP SCENARIOS PASSED")

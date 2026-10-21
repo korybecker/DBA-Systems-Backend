@@ -1467,6 +1467,28 @@ class CallService:
         if call_sid and recording_url:
             mp3_url = f"{recording_url}.mp3"
 
+            # Recording is enabled on the CUSTOMER conference participant, so
+            # its status callback carries that leg's CallSid. call_logs.call_sid
+            # holds the BROWSER leg, so resolve it through the live session the
+            # same way handle_amd does. Without this the UPDATE misses and the
+            # fallback INSERT creates an unattributed duplicate that scoped
+            # call history (employees/managers) never returns.
+            target_sid = call_sid
+            operator_username = None
+            session_row = await self.db.fetchrow(
+                """
+                SELECT s.agent_call_sid, o.username AS operator_username
+                FROM active_call_sessions s
+                LEFT JOIN operators o ON o.id = s.operator_id
+                WHERE s.customer_call_sid = $1 AND s.deleted_at IS NULL
+                ORDER BY s.started_at DESC LIMIT 1
+                """,
+                call_sid,
+            )
+            if session_row:
+                target_sid = session_row.get("agent_call_sid") or call_sid
+                operator_username = session_row.get("operator_username")
+
             # 1. Direct UPDATE for existing outbound call records.
             # Duration guard: a missing/zero RecordingDuration must never
             # clobber a previously stored duration (conversation threshold
@@ -1479,23 +1501,26 @@ class CallService:
                     lead_id = COALESCE(call_logs.lead_id, $4),
                     agent_id = COALESCE(call_logs.agent_id, $5)
                 WHERE call_sid = $6
-            """, recording_sid, mp3_url, duration, lead_id, agent_id, call_sid)
+            """, recording_sid, mp3_url, duration, lead_id, agent_id, target_sid)
 
-            # 2. Fallback: If no call log row existed yet for this CallSid, insert a new record
+            # 2. Fallback: If no call log row existed yet for the browser leg,
+            # insert one. Carry the operator attribution from the live session
+            # so the row is visible to the caller's scoped call history.
             if updated_row == "UPDATE 0":
                 log_id = str(uuid.uuid4())
                 now = datetime.now(timezone.utc).isoformat()
                 await self.db.execute("""
-                    INSERT INTO call_logs (id, call_sid, recording_sid, lead_id, agent_id, direction, duration, recording_url, created_at)
-                    VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, $8)
+                    INSERT INTO call_logs (id, call_sid, recording_sid, lead_id, agent_id, direction, duration, recording_url, operator_id, created_at)
+                    VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, $8, $9)
                     ON CONFLICT (call_sid) DO UPDATE
                     SET recording_sid = EXCLUDED.recording_sid,
                         recording_url = EXCLUDED.recording_url,
                         duration = CASE WHEN EXCLUDED.duration > 0 THEN EXCLUDED.duration
                                         ELSE COALESCE(call_logs.duration, 0) END,
                         lead_id = COALESCE(call_logs.lead_id, EXCLUDED.lead_id),
-                        agent_id = COALESCE(call_logs.agent_id, EXCLUDED.agent_id)
-                """, log_id, call_sid, recording_sid, lead_id, agent_id, duration, mp3_url, now)
+                        agent_id = COALESCE(call_logs.agent_id, EXCLUDED.agent_id),
+                        operator_id = COALESCE(call_logs.operator_id, EXCLUDED.operator_id)
+                """, log_id, target_sid, recording_sid, lead_id, agent_id, duration, mp3_url, operator_username, now)
 
     async def handle_voicemail(
         self,

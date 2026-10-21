@@ -48,6 +48,7 @@ SYSTEM_LIST_IDS = frozenset({
     "agent-no-answer-list",
     "agent-texted-back-list",
     "agent-callbacks-list",
+    "agent-call-again-list",
     "agent-nurture-list",
     "agent-active-deals-list",
     "agent-facebook-list",
