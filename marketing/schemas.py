@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # Reuse the offer-domain option-term mixins so a generated marketing contract
 # validates its deal economics exactly like the Documents-page offer modal
@@ -291,16 +291,29 @@ class SubscriptionStatusResponse(BaseModel):
 # every listing's current version.
 
 class MarketingContractItem(BaseModel):
-    """One listing (or manual subject) to render a contract PDF for.
+    """One contract to render.
+
+    An item covers one listing (single offer) or several listings (joint
+    purchase), and carries the combined asking price for that contract.
+    `lead_ids` is the canonical input; the legacy singular `lead_id` is still
+    accepted and folded into `lead_ids` so older clients keep working.
 
     `custom_html`, when present, is the operator-edited base template used for
     this generation only (manager/admin capability, enforced by the admin-only
-    marketing router). `purchase_price` is per-listing so a multi-listing
-    generation can carry each listing's own asking price.
+    marketing router).
     """
 
-    lead_id: Optional[str] = Field(None, description="Listing (lead) id; omit for a manual-entry subject.")
-    purchase_price: float = Field(..., gt=0, description="Offer price in dollars for this listing.")
+    lead_ids: list[str] = Field(
+        default_factory=list,
+        description="Listings covered by this contract, in display order. Multiple ids render a joint-purchase contract.",
+    )
+    lead_id: Optional[str] = Field(
+        None,
+        description="Legacy single-listing id; normalized into lead_ids.",
+    )
+    purchase_price: float = Field(
+        ..., gt=0, description="Combined offer price in dollars for this contract."
+    )
     property_address: Optional[str] = Field(
         None, description="Subject address used when no lead record is selected (manual entry)."
     )
@@ -308,13 +321,18 @@ class MarketingContractItem(BaseModel):
         None, description="Operator-edited base-template HTML for this generation only; the base file is never modified."
     )
 
-    @field_validator("lead_id", mode="before")
-    @classmethod
-    def _blank_to_none(cls, value: Optional[str]) -> Optional[str]:
-        if value is None:
-            return None
-        token = str(value).strip()
-        return token or None
+    @model_validator(mode="after")
+    def _normalize_lead_ids(self):
+        """Fold legacy `lead_id` into `lead_ids`, strip blanks, and de-duplicate
+        while preserving the operator's display order."""
+        ids: list[str] = []
+        for raw in [*(self.lead_ids or []), self.lead_id]:
+            token = str(raw).strip() if raw is not None else ""
+            if token and token not in ids:
+                ids.append(token)
+        self.lead_ids = ids
+        self.lead_id = ids[0] if ids else None
+        return self
 
 
 class MarketingContractGenerateRequest(
@@ -323,13 +341,26 @@ class MarketingContractGenerateRequest(
     """Body for POST /api/marketing/entries/{id}/documents/generate.
 
     Shared deal economics apply to every item in the batch (the deal mode is a
-    property of the offer, not the listing); each item carries its own listing
-    and asking price.
+    property of the offer, not the listing); each item is one contract with its
+    own covered listings and combined asking price.
     """
 
     items: list[MarketingContractItem] = Field(
-        ..., min_length=1, description="One entry per listing to render."
+        ..., min_length=1, description="One entry per contract to render."
     )
+
+    @model_validator(mode="after")
+    def _no_listing_in_two_contracts(self):
+        """A listing can only be on one contract: duplicate coverage would
+        produce two current documents for the same property and advance the
+        same lead twice on send."""
+        seen: set[str] = set()
+        for item in self.items:
+            for lead_id in item.lead_ids:
+                if lead_id in seen:
+                    raise ValueError("Each listing can appear in only one contract.")
+                seen.add(lead_id)
+        return self
 
 
 class MarketingEntryDocumentResponse(BaseModel):
@@ -338,6 +369,15 @@ class MarketingEntryDocumentResponse(BaseModel):
     id: str
     entry_id: str
     lead_id: Optional[str] = None
+    lead_ids: list[str] = Field(
+        default_factory=list,
+        description="Every listing covered by this contract, in display order.",
+    )
+    property_addresses: list[str] = Field(
+        default_factory=list,
+        description="Addresses covered by this contract; more than one means a joint purchase.",
+    )
+    contract_key: str
     lead_address: Optional[str] = None
     version: int
     is_current: bool

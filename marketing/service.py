@@ -154,15 +154,32 @@ def _street_of(address: Optional[str]) -> str:
     return street_of(address)
 
 
-def _offer_subject(streets: list[str]) -> str:
+def _offer_subject(
+    streets: list[str],
+    property_count: Optional[int] = None,
+    contract_count: Optional[int] = None,
+) -> str:
     """
-    Subject for an agent-offer email, listing the subject streets:
+    Subject for an agent-offer email.
 
+    Up to three covered properties list their streets:
       - one:    "Offer: 123 Test"
       - two:    "Offer: 123 Test & 246 Test W"
-      - three+: "Offer: 123 Test, 246 Test W, & 369 Test E"
+      - three:  "Offer: 123 Test, 246 Test W, & 369 Test E"
+
+    More than three properties would produce an unusable subject, so it
+    collapses to the contract count instead:
+      - "Offers: 8 contracts" (a joint contract covering two homes counts once)
+
+    `property_count` and `contract_count` are supplied by the send path from the
+    current contract groups; the street-list fallback keeps direct helper calls
+    (and the pre-generation single-PDF path) working.
     """
     cleaned = [s for s in (streets or []) if s]
+    properties = property_count if property_count is not None else len(cleaned)
+    if properties > 3 and contract_count is not None:
+        noun = "contract" if contract_count == 1 else "contracts"
+        return f"Offers: {contract_count} {noun}"
     if not cleaned:
         return "Offer: Property"
     if len(cleaned) == 1:
@@ -170,6 +187,21 @@ def _offer_subject(streets: list[str]) -> str:
     if len(cleaned) == 2:
         return f"Offer: {cleaned[0]} & {cleaned[1]}"
     return f"Offer: {', '.join(cleaned[:-1])}, & {cleaned[-1]}"
+
+
+def _contract_key(lead_ids: list[str], property_address: Optional[str] = None) -> str:
+    """
+    Stable version-group key for one contract.
+
+    A single listing keeps its raw lead id (so existing rows keep their group),
+    a joint contract uses the order-independent sorted id pair, and a manual
+    entry gets a deterministic hash of its address.
+    """
+    ids = sorted({(lead or "").strip() for lead in lead_ids if (lead or "").strip()})
+    if ids:
+        return "|".join(ids)
+    token = (property_address or "manual").strip()
+    return "manual:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
 
 
 def _render_email_html(inner_html: str, footer_html: str) -> str:
@@ -564,17 +596,72 @@ class MarketingService:
             return None
         rows = await self.db.fetch(
             """
-            SELECT d.id, d.entry_id, d.lead_id, d.version, d.is_current,
-                   d.filename, d.title, d.source, d.created_by,
+            SELECT d.id, d.entry_id, d.lead_id, d.contract_key, d.version,
+                   d.is_current, d.filename, d.title, d.source, d.created_by,
                    d.created_at, d.updated_at, l.address AS lead_address
             FROM marketing_entry_documents d
             LEFT JOIN leads l ON l.id = d.lead_id
             WHERE d.entry_id = $1 AND d.deleted_at IS NULL
-            ORDER BY d.lead_id NULLS FIRST, d.version DESC
+            ORDER BY d.contract_key, d.version DESC
             """,
             entry_id,
         )
-        return [dict(r) for r in rows]
+        links = await self.db.fetch(
+            """
+            SELECT dl.document_id, dl.lead_id, dl.position, l.address
+            FROM marketing_entry_document_leads dl
+            JOIN marketing_entry_documents d ON d.id = dl.document_id
+            LEFT JOIN leads l ON l.id = dl.lead_id
+            WHERE d.entry_id = $1 AND d.deleted_at IS NULL
+            ORDER BY dl.document_id, dl.position
+            """,
+            entry_id,
+        )
+        covered: dict[str, list[dict]] = {}
+        for link in links:
+            covered.setdefault(link["document_id"], []).append(link)
+
+        documents: list[dict] = []
+        for row in rows:
+            doc = dict(row)
+            doc_links = covered.get(doc["id"], [])
+            doc["lead_ids"] = [link["lead_id"] for link in doc_links]
+            doc["property_addresses"] = [
+                link["address"] for link in doc_links if link.get("address")
+            ]
+            # Legacy rows may predate the link table; fall back to the primary
+            # lead so list responses stay complete for old contracts.
+            if not doc["lead_ids"] and doc.get("lead_id"):
+                doc["lead_ids"] = [doc["lead_id"]]
+            if not doc["property_addresses"] and doc.get("lead_address"):
+                doc["property_addresses"] = [doc["lead_address"]]
+            documents.append(doc)
+        return documents
+
+    async def _resolve_contract_addresses(
+        self, lead_ids: list[str], organization_id: Optional[str]
+    ) -> dict[str, str]:
+        """
+        Map listing id -> address for every property a contract covers, scoped
+        to the entry's organization. Missing/out-of-scope ids are simply absent
+        from the result so the caller can reject the generation.
+        """
+        if not lead_ids:
+            return {}
+        rows = await self.db.fetch(
+            """
+            SELECT id, address
+            FROM leads
+            WHERE id = ANY($1::text[]) AND deleted_at IS NULL
+              AND ($2::text IS NULL OR organization_id IS NULL OR organization_id = $2)
+            """,
+            lead_ids, organization_id,
+        )
+        return {
+            row["id"]: row["address"]
+            for row in rows
+            if row.get("address")
+        }
 
     async def generate_entry_documents(
         self,
@@ -607,66 +694,98 @@ class MarketingService:
         first_key: Optional[str] = None
         first_name: Optional[str] = None
 
-        # §5 O-4: one grouped version lookup + one batched demote UPDATE +
-        # executemany inserts, instead of a MAX()/demote/INSERT round-trip per
-        # item. `lead_id IS NULL` (manual listings) needs its own grouped probe
-        # because `= ANY()` never matches NULL.
-        lead_keys = [item.get("lead_id") or None for item in items]
-        non_null_keys = [k for k in lead_keys if k]
-        includes_null = any(k is None for k in lead_keys)
+        # Normalize each item into one contract group: one listing (single
+        # offer) or several (joint purchase), with one combined asking price.
+        # Legacy `lead_id` input is folded into `lead_ids` so older clients keep
+        # generating single-listing contracts.
+        normalized: list[dict] = []
+        all_lead_ids: list[str] = []
+        for item in items:
+            lead_ids: list[str] = []
+            for raw in [*(item.get("lead_ids") or []), item.get("lead_id")]:
+                token = str(raw).strip() if raw else ""
+                if token and token not in lead_ids:
+                    lead_ids.append(token)
+            for lead_id in lead_ids:
+                if lead_id not in all_lead_ids:
+                    all_lead_ids.append(lead_id)
+            normalized.append({
+                **item,
+                "lead_ids": lead_ids,
+                "lead_id": lead_ids[0] if lead_ids else None,
+            })
 
+        address_by_lead = await self._resolve_contract_addresses(all_lead_ids, entry_org)
+        missing = [lead_id for lead_id in all_lead_ids if lead_id not in address_by_lead]
+        if missing:
+            raise MarketingValidationError("One or more selected listings were not found.")
+
+        for item in normalized:
+            addresses = [
+                address_by_lead[lead_id]
+                for lead_id in item["lead_ids"]
+                if address_by_lead.get(lead_id)
+            ]
+            if item["lead_ids"] and len(addresses) != len(item["lead_ids"]):
+                raise MarketingValidationError(
+                    "Every property in a joint contract needs a street address."
+                )
+            if not item["lead_ids"]:
+                manual = (item.get("property_address") or "").strip()
+                addresses = [manual] if manual else []
+            item["property_addresses"] = addresses
+            item["property_address"] = item.get("property_address") or (
+                addresses[0] if addresses else None
+            )
+            item["contract_key"] = _contract_key(
+                item["lead_ids"], item.get("property_address")
+            )
+
+        contract_keys = list(dict.fromkeys(item["contract_key"] for item in normalized))
+
+        # One grouped version lookup for every contract key in this batch.
+        # A joint contract's key is its sorted listing ids, so regenerating the
+        # same group bumps V2 for the single PDF that covers all its properties.
         max_rows = await self.db.fetch(
             """
-            SELECT lead_id, MAX(version) AS max_version
+            SELECT contract_key, MAX(version) AS max_version
             FROM marketing_entry_documents
             WHERE entry_id = $1 AND deleted_at IS NULL
-              AND lead_id = ANY($2::text[])
-            GROUP BY lead_id
+              AND contract_key = ANY($2::text[])
+            GROUP BY contract_key
             """,
-            entry_id, non_null_keys,
-        ) if non_null_keys else []
-        version_ceiling: dict[Optional[str], int] = {
-            r["lead_id"]: int(r["max_version"] or 0) for r in max_rows
+            entry_id, contract_keys,
+        )
+        version_ceiling: dict[str, int] = {
+            r["contract_key"]: int(r["max_version"] or 0) for r in max_rows
         }
-        if includes_null:
-            null_row = await self.db.fetchrow(
-                """
-                SELECT MAX(version) AS max_version
-                FROM marketing_entry_documents
-                WHERE entry_id = $1 AND lead_id IS NULL AND deleted_at IS NULL
-                """,
-                entry_id,
-            )
-            version_ceiling[None] = int((null_row or {}).get("max_version") or 0)
 
-        # Demote every affected listing's current version in ONE UPDATE so the
-        # partial unique index (one current per entry+listing) holds when the
+        # Demote every affected contract's current version in ONE UPDATE so the
+        # partial unique index (one current per entry+contract) holds when the
         # new rows land.
-        demote_match = "lead_id = ANY($3::text[])"
-        if includes_null:
-            demote_match = f"({demote_match} OR lead_id IS NULL)"
         await self.db.execute(
-            f"""
+            """
             UPDATE marketing_entry_documents
             SET is_current = 0, updated_at = $1
             WHERE entry_id = $2 AND deleted_at IS NULL AND is_current = 1
-              AND {demote_match}
+              AND contract_key = ANY($3::text[])
             """,
-            now, entry_id, non_null_keys,
+            now, entry_id, contract_keys,
         )
 
         from core.storage import get_storage
 
         insert_params: list[tuple] = []
-        for item in items:
-            lead_id = item.get("lead_id") or None
+        link_params: list[tuple] = []
+        for item in normalized:
+            lead_id = item["lead_id"]
             pdf_bytes, filename = await self._render_listing_pdf(
                 entry, item, terms, organization_id
             )
-            # Monotonic per-listing version: existing ceiling + 1, bumped again
-            # if the same listing appears twice in one request.
-            version = version_ceiling.get(lead_id, 0) + 1
-            version_ceiling[lead_id] = version
+            # Monotonic per-contract version: existing ceiling + 1, bumped again
+            # if the same contract key appears twice in one request.
+            version = version_ceiling.get(item["contract_key"], 0) + 1
+            version_ceiling[item["contract_key"]] = version
 
             safe_name = (filename or "contract.pdf").replace("/", "_").replace("\\", "_")
             if not safe_name.lower().endswith(".pdf"):
@@ -681,11 +800,16 @@ class MarketingService:
             doc_id = str(uuid.uuid4())
             title = entry.get("title")
             insert_params.append((
-                doc_id, entry_id, lead_id, version, key, safe_name, title,
-                created_by, now,
+                doc_id, entry_id, lead_id, item["contract_key"], version, key,
+                safe_name, title, created_by, now,
             ))
+            for position, covered_id in enumerate(item["lead_ids"]):
+                link_params.append((doc_id, covered_id, position))
             created.append({
                 "id": doc_id, "entry_id": entry_id, "lead_id": lead_id,
+                "lead_ids": list(item["lead_ids"]),
+                "property_addresses": list(item["property_addresses"]),
+                "contract_key": item["contract_key"],
                 "version": version, "is_current": 1, "filename": safe_name,
                 "title": title, "source": "generated", "created_by": created_by,
                 "created_at": now, "updated_at": now,
@@ -697,11 +821,22 @@ class MarketingService:
             await self.db.executemany(
                 """
                 INSERT INTO marketing_entry_documents (
-                    id, entry_id, lead_id, version, is_current, pdf_storage_key,
-                    filename, title, source, created_by, created_at, updated_at
-                ) VALUES ($1,$2,$3,$4,1,$5,$6,$7,'generated',$8,$9,$9)
+                    id, entry_id, lead_id, contract_key, version, is_current,
+                    pdf_storage_key, filename, title, source, created_by,
+                    created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8,'generated',$9,$10,$10)
                 """,
                 insert_params,
+            )
+        if link_params:
+            await self.db.executemany(
+                """
+                INSERT INTO marketing_entry_document_leads (
+                    document_id, lead_id, position
+                ) VALUES ($1,$2,$3)
+                ON CONFLICT DO NOTHING
+                """,
+                link_params,
             )
 
         # Keep the entry's legacy document pointer in sync so `has_document`
@@ -734,6 +869,11 @@ class MarketingService:
             dialer_source="agents",
             purchase_price=item.get("purchase_price"),
             property_address=item.get("property_address"),
+            property_addresses=(
+                item.get("property_addresses")
+                if len(item.get("property_addresses") or []) > 1
+                else None
+            ),
             custom_html=item.get("custom_html"),
             agent_name=entry.get("agent_name"),
             agent_email=entry.get("agent_email"),
@@ -789,7 +929,7 @@ class MarketingService:
             return None
         target = await self.db.fetchrow(
             """
-            SELECT id, lead_id, pdf_storage_key, filename
+            SELECT id, lead_id, contract_key, pdf_storage_key, filename
             FROM marketing_entry_documents
             WHERE id = $1 AND entry_id = $2 AND deleted_at IS NULL
             """,
@@ -802,10 +942,10 @@ class MarketingService:
             """
             UPDATE marketing_entry_documents
             SET is_current = 0, updated_at = $1
-            WHERE entry_id = $2 AND lead_id IS NOT DISTINCT FROM $3
+            WHERE entry_id = $2 AND contract_key = $3
               AND is_current = 1 AND deleted_at IS NULL
             """,
-            now, entry_id, target.get("lead_id"),
+            now, entry_id, target["contract_key"],
         )
         await self.db.execute(
             """
@@ -1423,8 +1563,9 @@ class MarketingService:
         # Attach every current generated contract (or the legacy single upload,
         # for pre-generation entries). Built once and shared across recipients.
         attachments = await self._build_send_attachments(entry)
-        # Subject/body streets (agent offers list every covered property).
-        streets = await self._contract_street_addresses(entry)
+        # Subject/body data: the covered streets plus the property and contract
+        # counts (a joint contract covers several properties but is one PDF).
+        streets, property_count, contract_count = await self._contract_subject_data(entry)
 
         # Agent offers: the email carried a draft contract per covered listing,
         # so those leads advance to 'Draft Sent' once the send is confirmed.
@@ -1463,7 +1604,9 @@ class MarketingService:
             send = dict(claimed_row)
             email = send["recipient_email"]
             audience = send["audience"]
-            subject, html_body = self._build_email(entry, audience, send, email, streets)
+            subject, html_body = self._build_email(
+                entry, audience, send, email, streets, property_count, contract_count
+            )
             headers = {
                 "List-Unsubscribe": f"<{build_unsubscribe_url(email)}>",
                 "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
@@ -1506,19 +1649,23 @@ class MarketingService:
     async def _current_document_lead_ids(self, entry_id: str) -> list[str]:
         """
         Distinct listing (lead) ids covered by the entry's current contract
-        versions, in creation order. Manual-entry items (no lead_id) are skipped.
+        versions, in creation order. A joint contract contributes every listing
+        in its group, not just the primary. Manual-entry items (no lead_id) are
+        skipped.
         """
         rows = await self.db.fetch(
             """
-            SELECT id, lead_id FROM marketing_entry_documents
-            WHERE entry_id = $1 AND is_current = 1 AND deleted_at IS NULL
-            ORDER BY created_at ASC
+            SELECT d.id, d.lead_id, dl.lead_id AS covered_lead_id, dl.position
+            FROM marketing_entry_documents d
+            LEFT JOIN marketing_entry_document_leads dl ON dl.document_id = d.id
+            WHERE d.entry_id = $1 AND d.is_current = 1 AND d.deleted_at IS NULL
+            ORDER BY d.created_at ASC, dl.position ASC NULLS FIRST
             """,
             entry_id,
         )
         lead_ids: list[str] = []
         for row in rows:
-            lead_id = row.get("lead_id")
+            lead_id = row.get("covered_lead_id") or row.get("lead_id")
             if lead_id and lead_id not in lead_ids:
                 lead_ids.append(lead_id)
         return lead_ids
@@ -1547,17 +1694,24 @@ class MarketingService:
                     entry.get("id"), lead_id,
                 )
 
-    async def _contract_street_addresses(self, entry: dict) -> list[str]:
+    async def _contract_subject_data(
+        self, entry: dict
+    ) -> tuple[list[str], int, int]:
         """
-        Street addresses (city/state/zip stripped) of the entry's current
-        contract documents, in creation order and de-duplicated.
+        Return (streets, property_count, contract_count) for an agent offer.
+
+        - streets: street portions of every covered property, de-duplicated, in
+          contract creation order.
+        - property_count: distinct full addresses covered by the current
+          contracts (a joint contract contributes all of its homes).
+        - contract_count: number of current contract PDFs being attached.
 
         Falls back to the entry's own address for legacy single-upload entries
         (no generated documents) or manual-entry items with no linked listing.
         """
         rows = await self.db.fetch(
             """
-            SELECT d.lead_id, l.address AS lead_address
+            SELECT d.id, d.lead_id, l.address AS lead_address
             FROM marketing_entry_documents d
             LEFT JOIN leads l ON l.id = d.lead_id
             WHERE d.entry_id = $1 AND d.is_current = 1 AND d.deleted_at IS NULL
@@ -1565,15 +1719,52 @@ class MarketingService:
             """,
             entry["id"],
         )
+        links = await self.db.fetch(
+            """
+            SELECT dl.document_id, dl.lead_id, dl.position, l.address
+            FROM marketing_entry_document_leads dl
+            JOIN marketing_entry_documents d ON d.id = dl.document_id
+            LEFT JOIN leads l ON l.id = dl.lead_id
+            WHERE d.entry_id = $1 AND d.is_current = 1 AND d.deleted_at IS NULL
+            ORDER BY dl.document_id, dl.position
+            """,
+            entry["id"],
+        )
+        covered: dict[str, list[str]] = {}
+        for link in links:
+            if link.get("address"):
+                covered.setdefault(link["document_id"], []).append(link["address"])
+
         fallback = _street_of(entry.get("title") or entry.get("lead_address") or "")
         streets: list[str] = []
+        seen_properties: set[str] = set()
+        property_count = 0
         for row in rows:
-            source = row.get("lead_address") if row.get("lead_id") else entry.get("title")
-            street = _street_of(source) or fallback
-            if street and street not in streets:
-                streets.append(street)
+            addresses = covered.get(row["id"]) or []
+            if not addresses:
+                legacy_address = row.get("lead_address") if row.get("lead_id") else None
+                addresses = [legacy_address or entry.get("title") or ""]
+            for address in addresses:
+                token = (address or "").strip()
+                if not token:
+                    continue
+                normalized = token.lower()
+                if normalized in seen_properties:
+                    continue
+                seen_properties.add(normalized)
+                property_count += 1
+                street = _street_of(token) or fallback
+                if street and street not in streets:
+                    streets.append(street)
+
         if not streets and fallback:
             streets = [fallback]
+            property_count = 1
+        return streets, property_count, len(rows)
+
+    async def _contract_street_addresses(self, entry: dict) -> list[str]:
+        """Street list used by the subject line (compatibility wrapper)."""
+        streets, _, _ = await self._contract_subject_data(entry)
         return streets
 
     def _build_email(
@@ -1583,13 +1774,18 @@ class MarketingService:
         send: dict,
         email: str,
         streets: Optional[list[str]] = None,
+        property_count: Optional[int] = None,
+        contract_count: Optional[int] = None,
     ) -> tuple[str, str]:
         """
         Build (subject, html_body) for one marketing send.
 
-        Agent offers: the subject lists every listed property's street and the
-        body says "offer"/"offers" to match the count. Buyer broadcasts keep the
-        constant subject and reference the single broadcast property.
+        Agent offers: up to three properties are listed by street; more than
+        three collapses the subject to the contract count ("Offers: 8
+        contracts"). The body says "offer"/"offers" based on the number of
+        contract PDFs attached, so a joint contract is still one offer. Buyer
+        broadcasts keep the constant subject and reference the single broadcast
+        property.
         """
         import html as html_lib
 
@@ -1625,14 +1821,18 @@ class MarketingService:
             [_street_of(entry.get("title") or entry.get("lead_address") or "")] if entry.get("title") else []
         )
         resolved = [s for s in resolved if s]
-        plural = "s" if len(resolved) > 1 else ""
+        offers = contract_count if contract_count is not None else len(resolved)
+        plural = "s" if offers > 1 else ""
         inner = (
             f'<p style="margin:0 0 14px;">Hi {recipient},</p>'
             f'<p style="margin:0 0 14px;">Please find our offer{plural} attached.</p>'
             '<p style="margin:0 0 14px;">Let us know if you have any questions.</p>'
             '<p style="margin:0;color:#6b7280;">— Driven By Assets Acquisitions</p>'
         )
-        return _offer_subject(resolved), _render_email_html(inner, footer)
+        return (
+            _offer_subject(resolved, property_count, contract_count),
+            _render_email_html(inner, footer),
+        )
 
     # ==========================================================================
     # SEND LOG

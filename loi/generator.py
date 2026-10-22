@@ -159,6 +159,9 @@ class LOIGenerator:
         else:
             template = self.env.get_template(template_name)
         lead = lead_data or {}
+        property_addresses = [
+            a for a in (kwargs.get("property_addresses") or []) if a
+        ]
 
         state_code = lead.get("state") or self._extract_state(address)
         expiration_tz = self._get_timezone_str(state_code)
@@ -196,6 +199,12 @@ class LOIGenerator:
             "earnest_money": earnest_money_deposit,
 
             "property_address": address if address and address != "On-Market Listing" else None,
+            # Joint purchase (marketing agent offers): more than one property is
+            # conveyed under a single contract. The agent template renders the
+            # plural property sentence and defines the combined set as
+            # "Property" so the rest of the agreement stays singular. Every
+            # other template/flow leaves this empty and uses property_address.
+            "property_addresses": property_addresses if len(property_addresses) > 1 else None,
             # Precedence (P3): manual operator input -> lead DB record -> None
             # (the template falls back to a fill-in token / blank line).
             # Marketing draft generation forces the Seller line blank: an
