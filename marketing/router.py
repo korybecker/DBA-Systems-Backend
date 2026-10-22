@@ -100,6 +100,14 @@ def _document_response(row: dict) -> MarketingEntryDocumentResponse:
         id=row["id"],
         entry_id=row["entry_id"],
         lead_id=row.get("lead_id"),
+        lead_ids=list(row.get("lead_ids") or ([row["lead_id"]] if row.get("lead_id") else [])),
+        property_addresses=list(
+            row.get("property_addresses")
+            or ([row["lead_address"]] if row.get("lead_address") else [])
+        ),
+        contract_key=row.get("contract_key")
+        or row.get("lead_id")
+        or f"manual:{row['id']}",
         lead_address=row.get("lead_address"),
         version=int(row.get("version") or 1),
         is_current=bool(row.get("is_current")),
@@ -414,9 +422,10 @@ async def generate_entry_documents(
     """
     POST /api/marketing/entries/{id}/documents/generate — 201 Created.
 
-    Renders one draft contract PDF per selected listing, persists each to R2,
-    and records it as the next version in its (entry, listing) group (marked
-    current). Regenerate to bump V2/V3; revert to restore a prior version.
+    Renders one draft contract PDF per item. An item is one listing or, for a
+    joint purchase, several listings on a single contract. Each PDF is recorded
+    as the next version in its contract group (marked current). Regenerate to
+    bump V2/V3; revert to restore a prior version.
     """
     service = MarketingService(get_db(request))
     items = [item.model_dump() for item in payload.items]

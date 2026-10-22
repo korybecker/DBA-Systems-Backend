@@ -716,6 +716,7 @@ class OfferService:
             self.generator.generate_cash_loi,
             lead_id=lead_id,
             address=lead_data.get('address', 'Property Address'),
+            property_addresses=getattr(req, "property_addresses", None),
             purchase_price=req.purchase_price,
             earnest_money_deposit=earnest_money,
             closing_date=f"{closing_days} Days from Execution",
@@ -815,7 +816,15 @@ class OfferService:
 
         now = datetime.now(timezone.utc)
         address = lead_data.get('address') or 'the subject property'
-        address_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", address).strip("_")[:60] or "Property"
+        # Joint contracts identify every covered property in the attachment name
+        # so the agent can tell the combined offer apart from single-property
+        # contracts at a glance.
+        subjects = [
+            a for a in (getattr(req, "property_addresses", None) or []) if a
+        ] or [address]
+        address_slug = "_and_".join(
+            re.sub(r"[^A-Za-z0-9_-]+", "_", a).strip("_") for a in subjects
+        )[:100] or "Property"
         prefix = "Draft_Preview" if is_draft else "Preview"
         filename = f"{prefix}_Purchase_Agreement_{address_slug}_{now.strftime('%Y%m%d')}.pdf"
 

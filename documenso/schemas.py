@@ -129,6 +129,22 @@ class DocumentCustomizationMixin(BaseModel):
         default=None,
         description="Subject property address used when no lead/agent record is selected (manual entry)",
     )
+    property_addresses: Optional[list[str]] = Field(
+        default=None,
+        description=(
+            "Multiple subject addresses for a joint-purchase contract. When "
+            "present, the agent purchase agreement renders the plural property "
+            "sentence and treats the combined set as 'Property'."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _clean_property_addresses(self):
+        if self.property_addresses is not None:
+            self.property_addresses = [
+                str(a).strip() for a in self.property_addresses if str(a).strip()
+            ] or None
+        return self
 
 
 class DraftOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, NovationTermsMixin, SubjectToTermsMixin):

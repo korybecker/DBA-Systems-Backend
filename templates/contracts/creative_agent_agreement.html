@@ -97,6 +97,10 @@
 
     <!-- SECTION I -->
     <p><b>I. PROPERTY DESCRIPTION</b><br>
+    {% if property_addresses and property_addresses|length > 1 %}
+        Seller agrees to sell and convey to Buyer, and Buyer agrees to purchase, the real properties located at:
+        <span class="underline"><b>{{ property_addresses | join(' & ') }}</b></span> (hereinafter called "Property").
+    {% else %}
     Seller agrees to sell and convey to Buyer, and Buyer agrees to purchase, the real property located at: 
     {% if property_address %}
         <span class="underline"><b>{{ property_address }}</b></span>.
@@ -104,6 +108,7 @@
         <u>_______________________________</u>.
     {% else %}
         <u>{% raw %}{{text, r1}}{% endraw %}</u>.
+    {% endif %}
     {% endif %}
     </p>
     <p><b>County:</b> 

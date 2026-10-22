@@ -117,6 +117,7 @@ class FakeDB:
         self.agents: dict[str, dict] = {}
         self.buyers: dict[str, dict] = {}
         self.entry_docs: dict[str, dict] = {}
+        self.entry_doc_links: dict[tuple[str, str], dict] = {}
 
     # ── fixtures ────────────────────────────────────────────────────────────
     def add_lead(self, lead_id, *, address="123 Main St, Nashville, TN 37201", org="org-1"):
@@ -257,8 +258,75 @@ class FakeDB:
 
     async def fetch(self, query, *params):
         q = self._normalize(query)
+        # marketing_entry_document_leads reads (contract coverage)
+        if "FROM marketing_entry_document_leads dl" in q:
+            doc_ids = {
+                d["id"] for d in self.entry_docs.values()
+                if d["entry_id"] == params[0] and d.get("deleted_at") is None
+                and (("is_current = 1" not in q) or d.get("is_current") == 1)
+            }
+            rows = [
+                {
+                    "document_id": link["document_id"],
+                    "lead_id": link["lead_id"],
+                    "position": link["position"],
+                    "address": (self.leads.get(link["lead_id"]) or {}).get("address"),
+                }
+                for link in self.entry_doc_links.values()
+                if link["document_id"] in doc_ids
+            ]
+            rows.sort(key=lambda r: (r["document_id"], r["position"]))
+            return rows
+        # _resolve_contract_addresses
+        if "SELECT id, address FROM leads WHERE id = ANY($1::text[])" in q:
+            ids = set(params[0] or [])
+            org = params[1] if len(params) > 1 else None
+            return [
+                {"id": lead["id"], "address": lead["address"]}
+                for lead in self.leads.values()
+                if lead["id"] in ids and lead.get("deleted_at") is None
+                and (org is None or lead.get("organization_id") in (None, org))
+            ]
         # marketing_entry_documents reads (single row / current-only / UI list)
         if "FROM marketing_entry_documents" in q:
+            if "covered_lead_id" in q:
+                entry_id = params[0]
+                docs = [
+                    d for d in self.entry_docs.values()
+                    if d["entry_id"] == entry_id and d.get("deleted_at") is None
+                    and d.get("is_current") == 1
+                ]
+                docs.sort(key=lambda d: d["created_at"])
+                rows = []
+                for d in docs:
+                    links = [
+                        link for link in self.entry_doc_links.values()
+                        if link["document_id"] == d["id"]
+                    ]
+                    links.sort(key=lambda link: link["position"])
+                    if links:
+                        rows.extend(
+                            {"id": d["id"], "lead_id": d["lead_id"],
+                             "covered_lead_id": link["lead_id"],
+                             "position": link["position"]}
+                            for link in links
+                        )
+                    else:
+                        rows.append({"id": d["id"], "lead_id": d["lead_id"],
+                                     "covered_lead_id": None, "position": None})
+                return rows
+            if "MAX(version) AS max_version" in q and "GROUP BY contract_key" in q:
+                entry_id = params[0]
+                keys = set(params[1] or [])
+                ceiling: dict[str, int] = {}
+                for d in self.entry_docs.values():
+                    if (d["entry_id"] == entry_id and d.get("deleted_at") is None
+                            and d.get("contract_key") in keys):
+                        key = d["contract_key"]
+                        ceiling[key] = max(ceiling.get(key, 0), int(d["version"]))
+                return [
+                    {"contract_key": k, "max_version": v} for k, v in ceiling.items()
+                ]
             if "MAX(version) AS max_version" in q and "GROUP BY lead_id" in q:
                 entry_id = params[0]
                 keys = set(params[1] or [])
@@ -288,7 +356,7 @@ class FakeDB:
                 # lead address instead of the storage fields.
                 if "lead_address" in q:
                     return [
-                        {"lead_id": d["lead_id"],
+                        {"id": d["id"], "lead_id": d["lead_id"],
                          "lead_address": (self.leads.get(d.get("lead_id") or "") or {}).get("address")}
                         for d in docs
                     ]
@@ -303,7 +371,7 @@ class FakeDB:
                 lead = self.leads.get(d.get("lead_id") or "")
                 row["lead_address"] = lead.get("address") if lead else None
                 out.append(row)
-            out.sort(key=lambda d: (d.get("lead_id") or "", -int(d["version"])))
+            out.sort(key=lambda d: (d.get("contract_key") or "", -int(d["version"])))
             return out
         # get_subscription_status -> buyer markets
         if "SELECT city, state FROM buyer_markets WHERE buyer_id = $1" in q:
@@ -445,20 +513,25 @@ class FakeDB:
         if q.startswith("INSERT INTO marketing_entry_documents"):
             self.entry_docs[params[0]] = {
                 "id": params[0], "entry_id": params[1], "lead_id": params[2],
-                "version": params[3], "is_current": 1, "pdf_storage_key": params[4],
-                "filename": params[5], "title": params[6], "source": "generated",
-                "created_by": params[7], "created_at": params[8], "updated_at": params[8],
+                "contract_key": params[3], "version": params[4], "is_current": 1,
+                "pdf_storage_key": params[5], "filename": params[6],
+                "title": params[7], "source": "generated", "created_by": params[8],
+                "created_at": params[9], "updated_at": params[9],
                 "deleted_at": None,
             }
             return "INSERT 0 1"
+        if q.startswith("INSERT INTO marketing_entry_document_leads"):
+            self.entry_doc_links[(params[0], params[1])] = {
+                "document_id": params[0], "lead_id": params[1], "position": params[2],
+            }
+            return "INSERT 0 1"
         if q.startswith("UPDATE marketing_entry_documents SET is_current = 0"):
-            now, entry_id, key_or_keys = params[0], params[1], params[2]
-            keys = key_or_keys if isinstance(key_or_keys, (list, tuple, set)) else [key_or_keys]
-            match_null = "lead_id IS NULL" in q
+            now, entry_id, contract_keys = params[0], params[1], params[2]
+            keys = set(contract_keys if isinstance(contract_keys, (list, tuple, set)) else [contract_keys])
             for d in self.entry_docs.values():
                 if d["entry_id"] != entry_id or d.get("is_current") != 1:
                     continue
-                if d.get("lead_id") in keys or (match_null and d.get("lead_id") is None):
+                if d.get("contract_key") in keys:
                     d["is_current"] = 0
                     d["updated_at"] = now
             return "UPDATE 1"
@@ -1263,13 +1336,20 @@ def _stub_render(monkeypatch, pdf=b"%PDF-1.4 generated", filename="Agent_Purchas
 
 
 def _add_entry_doc(db, doc_id, entry_id, *, lead_id=None, version=1, is_current=1,
-                   key="k", filename="contract.pdf", created_at="2026-01-01T00:00:00Z"):
+                   key="k", filename="contract.pdf", created_at="2026-01-01T00:00:00Z",
+                   contract_key=None, lead_ids=None):
     db.entry_docs[doc_id] = {
-        "id": doc_id, "entry_id": entry_id, "lead_id": lead_id, "version": version,
+        "id": doc_id, "entry_id": entry_id, "lead_id": lead_id,
+        "contract_key": contract_key or lead_id or f"manual:{doc_id}",
+        "version": version,
         "is_current": is_current, "pdf_storage_key": key, "filename": filename,
         "title": None, "source": "generated", "created_by": None,
         "created_at": created_at, "updated_at": created_at, "deleted_at": None,
     }
+    for position, covered in enumerate(lead_ids or ([lead_id] if lead_id else [])):
+        db.entry_doc_links[(doc_id, covered)] = {
+            "document_id": doc_id, "lead_id": covered, "position": position,
+        }
 
 
 def test_generate_version_and_revert_documents(monkeypatch):
@@ -1440,6 +1520,27 @@ def test_offer_subject_and_street_helpers():
     )
     assert _offer_subject([]) == "Offer: Property"
 
+    # More than three properties truncates to the number of contracts. A joint
+    # contract covering two homes counts once in that number.
+    assert (
+        _offer_subject(
+            ["1 A", "2 B", "3 C", "4 D"], property_count=4, contract_count=4
+        )
+        == "Offers: 4 contracts"
+    )
+    assert (
+        _offer_subject(
+            ["1 A", "2 B", "3 C", "4 D"], property_count=4, contract_count=3
+        )
+        == "Offers: 3 contracts"
+    )
+    assert (
+        _offer_subject(
+            ["1 A", "2 B", "3 C", "4 D"], property_count=4, contract_count=1
+        )
+        == "Offers: 1 contract"
+    )
+
 
 def test_build_email_agent_single_and_plural():
     db = FakeDB()
@@ -1458,6 +1559,23 @@ def test_build_email_agent_single_and_plural():
     subject2, body2 = svc._build_email(entry, "agent", send, "ann@x.com", ["123 Test", "246 Test W"])
     assert subject2 == "Offer: 123 Test & 246 Test W"
     assert "Please find our offers attached." in body2
+
+    # Four properties across four contracts collapse to the contract count.
+    subject3, body3 = svc._build_email(
+        entry, "agent", send, "ann@x.com",
+        ["1 A", "2 B", "3 C", "4 D"], property_count=4, contract_count=4,
+    )
+    assert subject3 == "Offers: 4 contracts"
+    assert "Please find our offers attached." in body3
+
+    # One joint contract covering two homes is a single offer.
+    subject4, body4 = svc._build_email(
+        entry, "agent", send, "ann@x.com",
+        ["1 A", "2 B", "3 C", "4 D"], property_count=4, contract_count=1,
+    )
+    assert subject4 == "Offers: 1 contract"
+    assert "Please find our offer attached." in body4
+    assert "Please find our offers attached." not in body4
 
 
 def test_build_email_buyer_text_and_html():
@@ -1489,6 +1607,138 @@ def test_contract_street_addresses_from_current_docs():
     assert _run(svc._contract_street_addresses(
         {"id": "e9", "title": "500 Oak Ave, Austin, TX"}
     )) == ["500 Oak Ave"]
+
+
+def test_contract_subject_data_counts_joint_contract_as_one():
+    db = FakeDB()
+    db.add_lead("l1", address="123 Test, Dallas, TX 75201")
+    db.add_lead("l2", address="246 Test W, Dallas, TX 75201")
+    svc = MarketingService(db)
+    entry = {"id": "e1", "kind": "agent_offer", "title": "ignored, Dallas, TX"}
+    _add_entry_doc(
+        db, "d1", "e1", lead_id="l1", version=1, is_current=1,
+        contract_key="l1|l2", lead_ids=["l1", "l2"],
+    )
+    streets, properties, contracts = _run(svc._contract_subject_data(entry))
+    assert streets == ["123 Test", "246 Test W"]
+    assert properties == 2
+    assert contracts == 1
+
+
+def test_generate_joint_contract_covers_both_listings(monkeypatch):
+    db = FakeDB()
+    db.add_agent("a1", full_name="Ann", email="ann@x.com")
+    db.add_lead("l1", address="1 A St, Dallas, TX 75201")
+    db.add_lead("l2", address="2 B St, Dallas, TX 75201")
+    db.add_lead("l3", address="3 C St, Dallas, TX 75201")
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("agent_offer", organization_id="org-1", agent_id="a1"))
+
+    captured: list[dict] = []
+
+    async def fake_render(self, entry, item, terms, organization_id):
+        captured.append(item)
+        return b"%PDF-joint", "Joint_Contract.pdf"
+
+    monkeypatch.setattr(MarketingService, "_render_listing_pdf", fake_render)
+
+    docs = _run(svc.generate_entry_documents(
+        entry["id"],
+        [
+            {"lead_ids": ["l1", "l2"], "purchase_price": 500000},
+            {"lead_id": "l3", "purchase_price": 200000},
+        ],
+        terms={}, organization_id="org-1", created_by="admin",
+    ))
+    assert len(docs) == 2
+    joint = next(d for d in docs if d["contract_key"] == "l1|l2")
+    assert joint["lead_ids"] == ["l1", "l2"]
+    assert joint["property_addresses"] == [
+        "1 A St, Dallas, TX 75201", "2 B St, Dallas, TX 75201",
+    ]
+    assert joint["version"] == 1 and joint["is_current"]
+    # Both covered listings are recorded for Draft Sent + subject counting.
+    assert db.entry_doc_links[(joint["id"], "l1")]["position"] == 0
+    assert db.entry_doc_links[(joint["id"], "l2")]["position"] == 1
+    # The render receives the joint address list and the primary address.
+    assert captured[0]["property_addresses"] == [
+        "1 A St, Dallas, TX 75201", "2 B St, Dallas, TX 75201",
+    ]
+    assert captured[0]["property_address"] == "1 A St, Dallas, TX 75201"
+
+    # Regenerating the same joint group creates V2 for that one contract.
+    docs2 = _run(svc.generate_entry_documents(
+        entry["id"],
+        [{"lead_ids": ["l1", "l2"], "purchase_price": 525000}],
+        terms={}, organization_id="org-1", created_by="admin",
+    ))
+    joint_versions = {
+        d["version"]: d["is_current"] for d in docs2 if d["contract_key"] == "l1|l2"
+    }
+    assert joint_versions == {1: False, 2: True}
+
+
+def test_generate_rejects_duplicate_listing_coverage():
+    from pydantic import ValidationError as PydanticValidationError
+
+    with pytest.raises(PydanticValidationError):
+        MarketingContractGenerateRequest(items=[
+            MarketingContractItem(lead_ids=["l1", "l2"], purchase_price=100000),
+            MarketingContractItem(lead_id="l1", purchase_price=200000),
+        ])
+
+
+def test_agent_template_renders_joint_properties():
+    """A joint contract says 'real properties' and defines the combined set as
+    'Property' so the rest of the agreement stays singular."""
+    from loi.generator import LOIGenerator
+
+    html = LOIGenerator().generate_cash_loi(
+        lead_id="l1",
+        address="1 A St, Dallas, TX 75201",
+        purchase_price=500000,
+        earnest_money_deposit=1000,
+        closing_date="30 Days from Execution",
+        due_diligence_days=14,
+        contract_type="agent",
+        property_addresses=["1 A St, Dallas, TX 75201", "2 B St, Dallas, TX 75201"],
+    )
+    assert "the real properties located at:" in html
+    assert "1 A St, Dallas, TX 75201 &amp; 2 B St, Dallas, TX 75201" in html
+    assert '(hereinafter called "Property")' in html
+
+    # The same plural definition is used by the other agent deal templates that
+    # marketing can select (Subject-To and Seller Finance).
+    subto = LOIGenerator().generate_cash_loi(
+        lead_id="l1",
+        address="1 A St, Dallas, TX 75201",
+        purchase_price=500000,
+        earnest_money_deposit=1000,
+        closing_date="30 Days from Execution",
+        due_diligence_days=14,
+        contract_type="agent",
+        property_addresses=["1 A St, Dallas, TX 75201", "2 B St, Dallas, TX 75201"],
+        subto_deal=True,
+        cash_to_seller=10000,
+        loan_balance=400000,
+        existing_interest_rate=5,
+        monthly_payment=2000,
+    )
+    assert "the real properties located at:" in subto
+    creative = LOIGenerator().generate_cash_loi(
+        lead_id="l1",
+        address="1 A St, Dallas, TX 75201",
+        purchase_price=500000,
+        earnest_money_deposit=1000,
+        closing_date="30 Days from Execution",
+        due_diligence_days=14,
+        contract_type="agent",
+        property_addresses=["1 A St, Dallas, TX 75201", "2 B St, Dallas, TX 75201"],
+        creative_deal=True,
+        down_payment=50000,
+        amortization_period=30,
+    )
+    assert "the real properties located at:" in creative
 
 
 # ─────────────────────────────────────────────────────────────────────────────
