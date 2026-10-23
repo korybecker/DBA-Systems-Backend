@@ -14,6 +14,9 @@ Rules (per Phase 5A design):
 - Deleting a list (ADMIN only) soft-deletes the list plus every member
   prospect/agent, releasing the claim in the same transaction. Seeded system
   lists are protected from deletion.
+- Any authenticated caller with the matching dialer scope may create a custom
+  list; names are unique per organization + list type (case-insensitive,
+  whitespace-collapsed) so two sidebar rows never look identical.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from typing import Optional
 import asyncpg
 
 from core.deps import ROLE_ADMIN
+from core.models import DEFAULT_ORG_ID
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +67,18 @@ class ListNotFoundError(Exception):
 
 class SystemListProtectedError(Exception):
     """Raised when deletion is attempted on a seeded system list."""
+
+
+class DuplicateListNameError(Exception):
+    """Raised when a live list with the same name already exists in scope."""
+
+    def __init__(self, name: str):
+        super().__init__("Campaign list already exists")
+        self.name = name
+
+
+class InvalidListNameError(Exception):
+    """Raised when a list name is blank after whitespace normalization."""
 
 
 class AlreadyClaimedError(Exception):
@@ -122,6 +138,76 @@ class ListClaimService:
     def _display_name(user: dict) -> str:
         full = f"{user.get('first_name') or ''} {user.get('last_name') or ''}".strip()
         return full or user.get("username") or "Unknown"
+
+    async def create_list(self, name: str, list_type: str, user: dict) -> dict:
+        """
+        Create a custom campaign list owned by the caller's organization.
+
+        Duplicate names are rejected with DuplicateListNameError (409 at the
+        HTTP layer). campaign_lists.name has no unique index, so same-name
+        creators are serialized with a transaction-scoped advisory lock — the
+        same idiom the scrape get-or-create path uses — and then checked under
+        the lock. Adding a real unique index would require merging or renaming
+        existing duplicate rows first.
+
+        Admins bypass the dialer-scope gate; everyone else needs the scope
+        matching the list type (agent vs prospect).
+        """
+        is_admin = user.get("role") == ROLE_ADMIN
+        normalized_type = (list_type or "PROSPECT").upper()
+
+        if not is_admin:
+            if normalized_type == "AGENT" and not user.get("agent_dialer_access", True):
+                raise ScopeForbiddenError("agent")
+            if normalized_type != "AGENT" and not user.get("prospect_dialer_access", True):
+                raise ScopeForbiddenError("prospect")
+
+        clean_name = " ".join(str(name or "").split())
+        if not clean_name:
+            # Schema validation rejects blanks; keep the service safe for
+            # direct callers (tests, future internal use).
+            raise InvalidListNameError()
+
+        # A caller without an organization still gets a private, non-shared
+        # list (organization_id NULL means "seeded system list, shared by all").
+        organization_id = user.get("organization_id") or DEFAULT_ORG_ID
+        list_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext($1))",
+                    f"campaign-list:{organization_id}:{normalized_type}:{clean_name.lower()}",
+                )
+                existing = await conn.fetchrow(
+                    """
+                    SELECT id FROM campaign_lists
+                    WHERE deleted_at IS NULL
+                      AND list_type = $2
+                      AND organization_id IS NOT DISTINCT FROM $3
+                      AND LOWER(TRIM(name)) = LOWER($1)
+                    LIMIT 1
+                    """,
+                    clean_name, normalized_type, organization_id,
+                )
+                if existing:
+                    raise DuplicateListNameError(clean_name)
+
+                await conn.execute(
+                    """
+                    INSERT INTO campaign_lists (id, name, list_type, created_at, organization_id)
+                    VALUES ($1, $2, $3, $4, $5)
+                    """,
+                    list_id, clean_name, normalized_type, now, organization_id,
+                )
+
+        return {
+            "id": list_id,
+            "name": clean_name,
+            "list_type": normalized_type,
+            "created_at": now,
+        }
 
     async def claim_list(self, list_id: str, user: dict) -> dict:
         """
