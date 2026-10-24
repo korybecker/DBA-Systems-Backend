@@ -129,7 +129,9 @@
     {% endif %}
     </p>
 
-    <p><b>Included Items & Seller Belongings:</b> The property is sold in <u><b>AS-IS condition</b></u>, including all attached fixtures, built-in appliances, window coverings, flooring, heating/cooling equipment, and all existing structures/improvements now on the premises. Seller shall have thirty (30) calendar days to remove their personal belongings from the Property, with this 30-day period commencing on the day of close. Any personal property remaining on the premises after the expiration of said thirty (30) days shall become the property of the Buyer.</p>
+    {% if include_included_items %}
+    <p><b>Included Items & Seller Belongings:</b> The property is sold in <u><b>AS-IS condition</b></u>, including all attached fixtures, built-in appliances, window coverings, flooring, heating/cooling equipment, and all existing structures/improvements now on the premises. Seller shall have {{ seller_belongings_days_label }} calendar days to remove their personal belongings from the Property, with this {{ seller_belongings_days }}-day period commencing on the day of close. Any personal property remaining on the premises after the expiration of said {{ seller_belongings_days_label }} days shall become the property of the Buyer.</p>
+    {% endif %}
 
     <!-- SECTION II -->
     <p><b>II. PURCHASE PRICE & FINANCING</b><br>
@@ -200,7 +202,7 @@
 
     <!-- SECTION IX -->
     <p><b>IX. PROPERTY CONDITION ("AS-IS")</b><br>
-    Seller warrants that the Property will be delivered at closing in the same physical condition as of the Effective Date, subject to Seller’s 30-day period commencing on the day of close to remove personal belongings as provided in Section I. Buyer acknowledges that they are purchasing the property in <u><b>AS-IS, WHERE-IS condition</b></u>, subject only to Buyer’s inspection rights under Section IV.</p>
+    Seller warrants that the Property will be delivered at closing in the same physical condition as of the Effective Date{% if include_included_items %}, subject to Seller’s {{ seller_belongings_days }}-day period commencing on the day of close to remove personal belongings as provided in Section I{% endif %}. Buyer acknowledges that they are purchasing the property in <u><b>AS-IS, WHERE-IS condition</b></u>, subject only to Buyer’s inspection rights under Section IV.</p>
 
     <!-- SECTION X -->
     <p><b>X. DEFAULT & REMEDIES</b><br>

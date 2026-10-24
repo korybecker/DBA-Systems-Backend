@@ -1504,11 +1504,15 @@ def test_router_generate_passes_contract_language_toggles(monkeypatch):
             items=[MarketingContractItem(lead_id="l1", purchase_price=100000)],
             include_emd=False,
             buyer_pays_agent_fees=False,
+            include_included_items=False,
+            seller_belongings_days=45,
         ),
         ADMIN,
     ))
     assert captured["include_emd"] is False
     assert captured["buyer_pays_agent_fees"] is False
+    assert captured["include_included_items"] is False
+    assert captured["seller_belongings_days"] == 45
 
 
 def test_contract_generate_schema_validation():
@@ -1826,6 +1830,8 @@ def test_render_listing_pdf_passes_contract_language_toggles(monkeypatch):
     async def fake_preview(self, req, organization_id=None):
         captured["include_emd"] = req.include_emd
         captured["buyer_pays_agent_fees"] = req.buyer_pays_agent_fees
+        captured["include_included_items"] = req.include_included_items
+        captured["seller_belongings_days"] = req.seller_belongings_days
         return {"pdf_bytes": b"%PDF", "filename": "x.pdf"}
 
     monkeypatch.setattr(OfferService, "preview_offer", fake_preview)
@@ -1836,10 +1842,20 @@ def test_render_listing_pdf_passes_contract_language_toggles(monkeypatch):
     _run(svc._render_listing_pdf(
         dict(entry, agent_name="Agent Smith", agent_email="agent@x.com"),
         {"lead_id": "l1", "purchase_price": 100000},
-        {"include_emd": False, "buyer_pays_agent_fees": False},
+        {
+            "include_emd": False,
+            "buyer_pays_agent_fees": False,
+            "include_included_items": False,
+            "seller_belongings_days": 45,
+        },
         "org-1",
     ))
-    assert captured == {"include_emd": False, "buyer_pays_agent_fees": False}
+    assert captured == {
+        "include_emd": False,
+        "buyer_pays_agent_fees": False,
+        "include_included_items": False,
+        "seller_belongings_days": 45,
+    }
 
 
 def test_contract_language_toggles_default_on_in_generate_request():
@@ -1850,11 +1866,17 @@ def test_contract_language_toggles_default_on_in_generate_request():
     )
     assert payload.include_emd is True
     assert payload.buyer_pays_agent_fees is True
+    assert payload.include_included_items is True
+    assert payload.seller_belongings_days is None
 
     toggled = MarketingContractGenerateRequest(
         items=[{"lead_id": "l1", "purchase_price": 100000}],
         include_emd=False,
         buyer_pays_agent_fees=False,
+        include_included_items=False,
+        seller_belongings_days=45,
     )
     assert toggled.include_emd is False
     assert toggled.buyer_pays_agent_fees is False
+    assert toggled.include_included_items is False
+    assert toggled.seller_belongings_days == 45

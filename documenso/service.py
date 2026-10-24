@@ -738,6 +738,8 @@ class OfferService:
             # Contract-language toggles (default true = existing wording).
             include_emd=bool(getattr(req, "include_emd", True)),
             buyer_pays_agent_fees=bool(getattr(req, "buyer_pays_agent_fees", True)),
+            include_included_items=bool(getattr(req, "include_included_items", True)),
+            seller_belongings_days=getattr(req, "seller_belongings_days", None),
             creative_deal=req.creative_deal,
             down_payment=req.down_payment,
             amortization_period=req.amortization_period,

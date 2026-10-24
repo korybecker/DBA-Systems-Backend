@@ -790,6 +790,16 @@ def test_preview_agent_fee_toggle_reaches_generator():
     asyncio.run(_run())
 
 
+def test_preview_included_items_toggle_and_days_reach_generator():
+    async def _run():
+        kwargs, _, _ = await _render_call_for(
+            _preview_body(include_included_items=False, seller_belongings_days=45)
+        )
+        assert kwargs["include_included_items"] is False
+        assert kwargs["seller_belongings_days"] == 45
+    asyncio.run(_run())
+
+
 def test_real_generator_defaults_preserve_current_emd_and_commission_language():
     from loi.generator import LOIGenerator
 
@@ -808,6 +818,41 @@ def test_real_generator_defaults_preserve_current_emd_and_commission_language():
     assert "The EMD is nonrefundable" in html
     assert "Buyer agrees to pay all real estate commissions" in html
     assert "Buyer shall not be responsible for any real estate commissions" not in html
+    assert "Included Items & Seller Belongings" in html
+    assert "thirty (30) calendar days" in html
+
+
+def test_real_generator_included_items_toggle_and_days():
+    from loi.generator import LOIGenerator
+
+    generator = LOIGenerator()
+    base = dict(
+        lead_id="lead-1",
+        address="123 Main St, Nashville, TN 37201",
+        purchase_price=150000.0,
+        earnest_money_deposit=1000.0,
+        closing_date="30 Days from Execution",
+        due_diligence_days=14,
+        lead_data={"agent_name": "Ann Agent", "brokerage": "Ann Realty"},
+        contract_type="agent",
+        is_draft=True,
+    )
+
+    off = generator.generate_cash_loi(**base, include_included_items=False)
+    assert "Included Items & Seller Belongings" not in off
+    assert "personal belongings" not in off
+    # The AS-IS section must not reference the removed Section I period.
+    assert "as provided in Section I" not in off
+    assert "AS-IS, WHERE-IS condition" in off
+
+    custom_days = generator.generate_cash_loi(
+        **base, include_included_items=True, seller_belongings_days=45
+    )
+    assert "Included Items & Seller Belongings" in custom_days
+    assert "45 calendar days" in custom_days
+    assert "45-day period" in custom_days
+    assert "said 45 days" in custom_days
+    assert "45-day period commencing on the day of close to remove personal belongings as provided in Section I" in custom_days
 
 
 def test_real_generator_emd_toggle_off_removes_all_emd_language():
