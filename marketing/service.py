@@ -966,15 +966,46 @@ class MarketingService:
         )
         return await self.list_entry_documents(entry_id, organization_id=organization_id)
 
-    async def _build_send_attachments(self, entry: dict) -> Optional[list[dict]]:
+    async def _resolve_send_documents(
+        self,
+        entry_id: str,
+        document_ids: Optional[list[str]],
+        organization_id: Optional[str],
+    ) -> Optional[list[str]]:
+        """
+        Validate and normalize the operator's contract selection.
+
+        `None` means "all current contracts" (legacy behavior). An explicit list
+        must be non-empty and contain only this entry's current, non-deleted
+        versions; otherwise the send would silently omit a contract or attach a
+        superseded draft. Returned ids follow the document list's current order.
+        """
+        if document_ids is None:
+            return None
+        selected = {str(doc_id) for doc_id in document_ids if doc_id}
+        if not selected:
+            raise MarketingValidationError("Select at least one contract to send.")
+        docs = await self.list_entry_documents(entry_id, organization_id=organization_id) or []
+        current = [doc for doc in docs if doc.get("is_current")]
+        current_ids = {doc["id"] for doc in current}
+        if selected - current_ids:
+            raise MarketingValidationError(
+                "One or more selected contracts are no longer current. Refresh and choose again."
+            )
+        return [doc["id"] for doc in current if doc["id"] in selected]
+
+    async def _build_send_attachments(
+        self, entry: dict, document_ids: Optional[list[str]] = None
+    ) -> Optional[list[dict]]:
         """
         Build the Resend attachments list for one entry's send.
 
-        When the entry has generated contract documents, every listing's current
-        version is attached, stopping before the combined raw size crosses
-        Resend's 25 MB ceiling (files that would overflow are logged and
-        skipped). Otherwise the legacy single uploaded PDF is attached when
-        present. Returns None when there is nothing to attach.
+        When the entry has generated contract documents, the selected current
+        versions are attached (all current versions when `document_ids` is
+        omitted), stopping before the combined raw size crosses Resend's 25 MB
+        ceiling (files that would overflow are logged and skipped). Otherwise
+        the legacy single uploaded PDF is attached when present. Returns None
+        when there is nothing to attach.
         """
         from core.storage import get_storage
         from resend.service import ResendService
@@ -988,9 +1019,12 @@ class MarketingService:
             """,
             entry["id"],
         )
+        if document_ids is not None:
+            selected = set(document_ids)
+            rows = [row for row in rows if row["id"] in selected]
         attachments: list[dict] = []
         total = 0
-        if rows:
+        if rows or document_ids is not None:
             for row in rows:
                 try:
                     data = await get_storage().get_object(row["pdf_storage_key"])
@@ -1169,15 +1203,19 @@ class MarketingService:
         buyer_ids: Optional[list[str]] = None,
         organization_id: Optional[str] = None,
         background_tasks: Optional[BackgroundTasks] = None,
+        document_ids: Optional[list[str]] = None,
     ) -> dict:
         """
         Queue (and dispatch) an entry's send.
 
         Buyer broadcasts may target specific `buyer_ids` or, when omitted, every
-        market-matched buyer (bulk). Agent offers target the entry's agent.
-        Rows are written to marketing_sends and the actual dispatch runs as a
-        background task. Raises MarketingValidationError when the entry lacks an
-        uploaded PDF or the audience does not match its kind.
+        market-matched buyer (bulk). Agent offers target the entry's agent and
+        may attach a subset of the entry's current contract versions via
+        `document_ids` (omitted = every current version, preserving the old
+        behavior). Rows are written to marketing_sends and the actual dispatch
+        runs as a background task. Raises MarketingValidationError when the
+        entry lacks an uploaded PDF, the audience does not match its kind, or a
+        requested contract is no longer current.
         """
         entry = await self.get_entry(entry_id, organization_id=organization_id)
         if entry is None:
@@ -1188,6 +1226,15 @@ class MarketingService:
             raise MarketingValidationError(
                 "Marketing test mode is enabled — real sends are disabled. Use Send test."
             )
+
+        selected_document_ids: Optional[list[str]] = None
+        if audience == "agent":
+            selected_document_ids = await self._resolve_send_documents(
+                entry_id, document_ids, organization_id
+            )
+        selected_document_ids_json = (
+            json.dumps(selected_document_ids) if selected_document_ids is not None else None
+        )
 
         now = _now()
         entry_org = entry.get("organization_id") or organization_id
@@ -1229,7 +1276,7 @@ class MarketingService:
                 rows_to_insert.append((
                     str(uuid.uuid4()), entry_id, entry_org, "buyer",
                     buyer["id"], None, email, buyer.get("full_name"),
-                    build_unsubscribe_token(email), now,
+                    build_unsubscribe_token(email), now, None,
                 ))
         elif audience == "agent":
             if entry.get("kind") != "agent_offer":
@@ -1249,7 +1296,7 @@ class MarketingService:
                     rows_to_insert.append((
                         str(uuid.uuid4()), entry_id, entry_org, "agent",
                         None, agent["id"], email, agent.get("full_name"),
-                        build_unsubscribe_token(email), now,
+                        build_unsubscribe_token(email), now, selected_document_ids_json,
                     ))
         else:
             raise MarketingValidationError("Unknown send audience.")
@@ -1260,8 +1307,9 @@ class MarketingService:
                 """
                 INSERT INTO marketing_sends (
                     id, entry_id, organization_id, audience, buyer_id, agent_id,
-                    recipient_email, recipient_name, unsubscribe_token, created_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                    recipient_email, recipient_name, unsubscribe_token, created_at,
+                    document_ids
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                 """,
                 rows_to_insert,
             )
@@ -1550,7 +1598,8 @@ class MarketingService:
 
         sends = await self.db.fetch(
             """
-            SELECT id, audience, recipient_email, recipient_name, unsubscribe_token
+            SELECT id, audience, recipient_email, recipient_name, unsubscribe_token,
+                   document_ids
             FROM marketing_sends
             WHERE entry_id = $1 AND status = 'queued'
             ORDER BY created_at ASC
@@ -1560,20 +1609,23 @@ class MarketingService:
         if not sends:
             return {"sent": 0, "failed": 0}
 
-        # Attach every current generated contract (or the legacy single upload,
-        # for pre-generation entries). Built once and shared across recipients.
-        attachments = await self._build_send_attachments(entry)
-        # Subject/body data: the covered streets plus the property and contract
-        # counts (a joint contract covers several properties but is one PDF).
-        streets, property_count, contract_count = await self._contract_subject_data(entry)
+        def selection_key(raw: Optional[str]) -> Optional[tuple[str, ...]]:
+            """Parse a send row's JSON selection; None means all current docs."""
+            if not raw:
+                return None
+            try:
+                ids = json.loads(raw)
+            except (TypeError, ValueError):
+                return None
+            if not isinstance(ids, list) or not ids:
+                return None
+            return tuple(str(doc_id) for doc_id in ids)
 
-        # Agent offers: the email carried a draft contract per covered listing,
-        # so those leads advance to 'Draft Sent' once the send is confirmed.
-        # Empty for buyer broadcasts and for manual (unlinked) items.
-        draft_lead_ids = (
-            await self._current_document_lead_ids(entry["id"])
-            if entry.get("kind") == "agent_offer" else []
-        )
+        # Attachments/subject/lead transitions are per selected contract subset,
+        # so build them once per distinct selection and reuse across rows.
+        attachment_cache: dict[Optional[tuple[str, ...]], Optional[list[dict]]] = {}
+        subject_cache: dict[Optional[tuple[str, ...]], tuple[list[str], int, int]] = {}
+        draft_leads_cache: dict[Optional[tuple[str, ...]], list[str]] = {}
 
         resend = ResendService()
         sent = 0
@@ -1594,7 +1646,8 @@ class MarketingService:
                  WHERE id = $1
                    AND status = 'queued'
                    AND (claimed_at IS NULL OR claimed_at < $3)
-                RETURNING id, audience, recipient_email, recipient_name, unsubscribe_token
+                RETURNING id, audience, recipient_email, recipient_name,
+                          unsubscribe_token, document_ids
                 """,
                 candidate["id"], now, stale_cutoff,
             )
@@ -1604,6 +1657,18 @@ class MarketingService:
             send = dict(claimed_row)
             email = send["recipient_email"]
             audience = send["audience"]
+            key = selection_key(send.get("document_ids"))
+            selected_ids = list(key) if key is not None else None
+            if key not in subject_cache:
+                subject_cache[key] = await self._contract_subject_data(entry, selected_ids)
+                attachment_cache[key] = await self._build_send_attachments(entry, selected_ids)
+                draft_leads_cache[key] = (
+                    await self._current_document_lead_ids(entry["id"], selected_ids)
+                    if entry.get("kind") == "agent_offer" else []
+                )
+            streets, property_count, contract_count = subject_cache[key]
+            attachments = attachment_cache[key]
+            draft_lead_ids = draft_leads_cache[key]
             subject, html_body = self._build_email(
                 entry, audience, send, email, streets, property_count, contract_count
             )
@@ -1646,12 +1711,14 @@ class MarketingService:
 
         return {"sent": sent, "failed": failed}
 
-    async def _current_document_lead_ids(self, entry_id: str) -> list[str]:
+    async def _current_document_lead_ids(
+        self, entry_id: str, document_ids: Optional[list[str]] = None
+    ) -> list[str]:
         """
         Distinct listing (lead) ids covered by the entry's current contract
         versions, in creation order. A joint contract contributes every listing
         in its group, not just the primary. Manual-entry items (no lead_id) are
-        skipped.
+        skipped. When `document_ids` is provided, only the sent subset counts.
         """
         rows = await self.db.fetch(
             """
@@ -1663,6 +1730,9 @@ class MarketingService:
             """,
             entry_id,
         )
+        if document_ids is not None:
+            selected = set(document_ids)
+            rows = [row for row in rows if row["id"] in selected]
         lead_ids: list[str] = []
         for row in rows:
             lead_id = row.get("covered_lead_id") or row.get("lead_id")
@@ -1695,19 +1765,22 @@ class MarketingService:
                 )
 
     async def _contract_subject_data(
-        self, entry: dict
+        self, entry: dict, document_ids: Optional[list[str]] = None
     ) -> tuple[list[str], int, int]:
         """
         Return (streets, property_count, contract_count) for an agent offer.
 
         - streets: street portions of every covered property, de-duplicated, in
           contract creation order.
-        - property_count: distinct full addresses covered by the current
-          contracts (a joint contract contributes all of its homes).
-        - contract_count: number of current contract PDFs being attached.
+        - property_count: distinct full addresses covered by the selected
+          current contracts (a joint contract contributes all of its homes).
+        - contract_count: number of selected current contract PDFs being
+          attached.
 
-        Falls back to the entry's own address for legacy single-upload entries
-        (no generated documents) or manual-entry items with no linked listing.
+        `document_ids` restricts the counts to the subset the operator chose to
+        send; omitted means every current contract. Falls back to the entry's
+        own address for legacy single-upload entries (no generated documents) or
+        manual-entry items with no linked listing.
         """
         rows = await self.db.fetch(
             """
@@ -1719,6 +1792,9 @@ class MarketingService:
             """,
             entry["id"],
         )
+        if document_ids is not None:
+            selected = set(document_ids)
+            rows = [row for row in rows if row["id"] in selected]
         links = await self.db.fetch(
             """
             SELECT dl.document_id, dl.lead_id, dl.position, l.address

@@ -203,11 +203,17 @@ class MarketingSendRequest(BaseModel):
 
     `audience='buyer'` (buyer_broadcast): `buyer_ids` selects specific buyers;
     omit/null to send to every market-matched buyer (bulk).
-    `audience='agent'` (agent_offer): `buyer_ids` is ignored.
+    `audience='agent'` (agent_offer): `buyer_ids` is ignored; `document_ids`
+    selects which current contract versions to attach (omit/null = all current,
+    or the legacy single upload).
     """
 
     audience: SendAudience = Field(..., description="'buyer' or 'agent'.")
     buyer_ids: Optional[list[str]] = Field(None, description="Explicit buyer selection; omit for all matching.")
+    document_ids: Optional[list[str]] = Field(
+        None,
+        description="Current marketing_entry_documents ids to attach for agent offers; omit for all current.",
+    )
 
 
 class MarketingSendResult(BaseModel):
