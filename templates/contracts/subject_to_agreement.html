@@ -189,7 +189,7 @@
         {% endif %}</li>
     </ul>
     </p>
-    <p>Seller shall provide Buyer with the most recent mortgage statement(s) and, if available, the current escrow analysis prior to or at closing. Any escrow shortage, forbearance, deferral, or arrearage balance disclosed after execution of this Agreement that materially changes the economics of the transaction shall give Buyer the option to renegotiate the terms of this Agreement or to terminate this Agreement and receive a full refund of any earnest money deposited.</p>
+    <p>Seller shall provide Buyer with the most recent mortgage statement(s) and, if available, the current escrow analysis prior to or at closing. Any escrow shortage, forbearance, deferral, or arrearage balance disclosed after execution of this Agreement that materially changes the economics of the transaction shall give Buyer the option to renegotiate the terms of this Agreement or to terminate this Agreement{% if include_emd %} and receive a full refund of any earnest money deposited{% endif %}.</p>
     <p>The Parties acknowledge that the balance, rate, payment, and arrears figures set forth above are estimates based on Seller's disclosure and that Buyer's obligations are subject to verification with the Lender / Servicer.</p>
 
     <!-- SECTION III -->
@@ -222,12 +222,16 @@
     {% else %}
         <u>{% raw %}{{text, r2}}{% endraw %}</u>
     {% endif %} ("Listing Broker"). Buyer is purchasing the property as a principal investor and is not acting as a real estate agent/broker in this transaction unless expressly disclosed in writing.</p>
+    {% if buyer_pays_agent_fees %}
     <p><u><b>Buyer agrees to pay all real estate commissions</b></u> owed to the Listing Broker (and any cooperating brokerages) associated with the sale of the Property, pursuant to any existing listing agreement between Seller and Listing Broker. Seller shall have no financial obligation for real estate commissions at closing.</p>
+    {% else %}
+    <p><u><b>Buyer shall not be responsible for any real estate commissions or agent fees</b></u> owed to the Listing Broker (and any cooperating brokerages) associated with the sale of the Property. Any such commissions or agent fees shall be paid by Seller from Seller's proceeds at closing pursuant to any existing listing agreement between Seller and Listing Broker.</p>
+    {% endif %}
 
     <!-- SECTION VIII -->
     <p><b>VIII. INSPECTION CONTINGENCY &amp; DUE DILIGENCE</b><br>
     <b>Inspection Period:</b> Buyer shall have <span class="underline"><b>{{ due_diligence_days }} calendar days</b></span> from the Effective Date ("Inspection Period") to perform any and all inspections, property approvals, title reviews, feasibility studies, contractor consultations, and verification of the Existing Mortgage with the Lender / Servicer.</p>
-    <p><b>Right to Cancel:</b> Buyer may, in Buyer’s sole and absolute discretion, terminate this Agreement by delivering written notice to Seller or Listing Broker at any time prior to the expiration of the Inspection Period, including if verification of the Existing Mortgage does not match Seller's disclosure. Upon such termination, any earnest money deposited shall be refunded to Buyer and neither party shall have further liability hereunder.</p>
+    <p><b>Right to Cancel:</b> Buyer may, in Buyer’s sole and absolute discretion, terminate this Agreement by delivering written notice to Seller or Listing Broker at any time prior to the expiration of the Inspection Period, including if verification of the Existing Mortgage does not match Seller's disclosure. Upon such termination, {% if include_emd %}any earnest money deposited shall be refunded to Buyer and neither party{% else %}neither party{% endif %} shall have further liability hereunder.</p>
 
     <!-- SECTION IX -->
     <p><b>IX. PROPERTY ACCESS</b><br>
@@ -251,8 +255,8 @@
 
     <!-- SECTION XIV -->
     <p><b>XIV. DEFAULT &amp; REMEDIES</b><br>
-    <b>Buyer Default:</b> If Buyer fails to perform under this Agreement following the expiration of the Inspection Period (and without valid legal excuse), Seller’s sole and exclusive remedy shall be to retain the Earnest Money Deposit as liquidated damages.</p>
-    <p><b>Seller Default:</b> If Seller fails or refuses to convey title as required, misrepresents the terms of the Existing Mortgage, or breaches the cooperation covenants in Section VI, Buyer shall have the right to seek specific performance, to recover any amounts advanced by Buyer to protect the Property or the Existing Mortgage, or to terminate this Agreement and receive a refund of the Earnest Money Deposit (if deposited), in addition to pursuing any legal remedies available under state law.</p>
+    <b>Buyer Default:</b> If Buyer fails to perform under this Agreement following the expiration of the Inspection Period (and without valid legal excuse), Seller’s sole and exclusive remedy shall be {% if include_emd %}to retain the Earnest Money Deposit as liquidated damages{% else %}to terminate this Agreement and pursue any legal remedies available under state law{% endif %}.</p>
+    <p><b>Seller Default:</b> If Seller fails or refuses to convey title as required, misrepresents the terms of the Existing Mortgage, or breaches the cooperation covenants in Section VI, Buyer shall have the right to seek specific performance, to recover any amounts advanced by Buyer to protect the Property or the Existing Mortgage, or to terminate this Agreement{% if include_emd %} and receive a refund of the Earnest Money Deposit (if deposited){% endif %}, in addition to pursuing any legal remedies available under state law.</p>
 
     <!-- SECTION XV -->
     <p><b>XV. ADDITIONAL TERMS &amp; SPECIAL PROVISIONS</b><br>

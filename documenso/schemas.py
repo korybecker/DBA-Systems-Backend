@@ -108,6 +108,31 @@ class SubjectToTermsMixin(BaseModel):
         return self
 
 
+class ContractTermsOptionsMixin(BaseModel):
+    """
+    Optional contract-language toggles shared by every offer path.
+
+    Both default to the long-standing contract language, so omitting them keeps
+    generated documents byte-identical to before:
+
+    - `include_emd`: when false, every earnest-money-deposit clause is omitted
+      from the rendered agreement (purchase-price EMD, deposit paragraph,
+      cancellation refund, and default remedies). Closing terms are untouched.
+    - `buyer_pays_agent_fees`: when false, the buyer is not responsible for any
+      real estate commission or agent fee. Seller pays Seller's own listing
+      agent/broker fees from Seller's proceeds; Buyer still pays its customary
+      closing costs.
+    """
+    include_emd: bool = Field(
+        default=True,
+        description="Include the current Earnest Money Deposit (EMD) language; when false all EMD references are omitted",
+    )
+    buyer_pays_agent_fees: bool = Field(
+        default=True,
+        description="When false, Buyer pays no realtor/agent fees and Seller pays Seller's own agent fees",
+    )
+
+
 class DocumentCustomizationMixin(BaseModel):
     """
     Per-generation document editing shared by all three offer paths.
@@ -147,7 +172,7 @@ class DocumentCustomizationMixin(BaseModel):
         return self
 
 
-class DraftOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, NovationTermsMixin, SubjectToTermsMixin):
+class DraftOfferRequest(DocumentCustomizationMixin, ContractTermsOptionsMixin, CreativeTermsMixin, NovationTermsMixin, SubjectToTermsMixin):
     """Draft path payload — flat PDF compiled in RAM and emailed to the
     listing agent via Resend. Never touches Documenso."""
     prospect_or_lead_id: Optional[str] = Field(default=None, description="Lead/agent id to resolve; omit for manual entry")
@@ -183,7 +208,7 @@ class DraftOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, Novation
         return self
 
 
-class SendOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, NovationTermsMixin, SubjectToTermsMixin):
+class SendOfferRequest(DocumentCustomizationMixin, ContractTermsOptionsMixin, CreativeTermsMixin, NovationTermsMixin, SubjectToTermsMixin):
     """Official path payload — Documenso e-signature envelope for Buyer (r1),
     Seller (r2), and conditionally the Listing Agent (r3)."""
     prospect_or_lead_id: Optional[str] = Field(default=None, description="Lead/agent id to resolve; omit for manual entry")
@@ -213,7 +238,7 @@ class SendOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, NovationT
         return self
 
 
-class PreviewOfferRequest(DocumentCustomizationMixin, CreativeTermsMixin, NovationTermsMixin, SubjectToTermsMixin):
+class PreviewOfferRequest(DocumentCustomizationMixin, ContractTermsOptionsMixin, CreativeTermsMixin, NovationTermsMixin, SubjectToTermsMixin):
     """
     Preview path payload — pure in-RAM render with ZERO side effects.
 

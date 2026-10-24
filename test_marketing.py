@@ -1484,6 +1484,33 @@ def test_router_generate_list_download_revert(monkeypatch):
     assert exc2.value.status_code == 422
 
 
+def test_router_generate_passes_contract_language_toggles(monkeypatch):
+    captured = {}
+
+    async def fake_render(self, entry, item, terms, organization_id):
+        captured.update(terms)
+        return b"%PDF", "x.pdf"
+
+    monkeypatch.setattr(MarketingService, "_render_listing_pdf", fake_render)
+    db = FakeDB()
+    db.add_agent("a1", email="ann@x.com")
+    db.add_lead("l1", address="1 A St, Dallas, TX 75201")
+    req = _request(db)
+    entry = _run(MarketingService(db).create_entry("agent_offer", organization_id="org-1", agent_id="a1"))
+
+    _run(router_generate_entry_documents(
+        req, entry["id"],
+        MarketingContractGenerateRequest(
+            items=[MarketingContractItem(lead_id="l1", purchase_price=100000)],
+            include_emd=False,
+            buyer_pays_agent_fees=False,
+        ),
+        ADMIN,
+    ))
+    assert captured["include_emd"] is False
+    assert captured["buyer_pays_agent_fees"] is False
+
+
 def test_contract_generate_schema_validation():
     from pydantic import ValidationError as PydanticValidationError
 
@@ -1789,3 +1816,45 @@ def test_render_listing_pdf_requests_blank_seller(monkeypatch):
     ))
     assert captured == {"blank_seller": True, "seller_name": None}
     assert pdf == b"%PDF" and filename == "x.pdf"
+
+
+def test_render_listing_pdf_passes_contract_language_toggles(monkeypatch):
+    from documenso.service import OfferService
+
+    captured = {}
+
+    async def fake_preview(self, req, organization_id=None):
+        captured["include_emd"] = req.include_emd
+        captured["buyer_pays_agent_fees"] = req.buyer_pays_agent_fees
+        return {"pdf_bytes": b"%PDF", "filename": "x.pdf"}
+
+    monkeypatch.setattr(OfferService, "preview_offer", fake_preview)
+    db = FakeDB()
+    db.add_agent("a1", full_name="Agent Smith", email="agent@x.com")
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("agent_offer", organization_id="org-1", agent_id="a1"))
+    _run(svc._render_listing_pdf(
+        dict(entry, agent_name="Agent Smith", agent_email="agent@x.com"),
+        {"lead_id": "l1", "purchase_price": 100000},
+        {"include_emd": False, "buyer_pays_agent_fees": False},
+        "org-1",
+    ))
+    assert captured == {"include_emd": False, "buyer_pays_agent_fees": False}
+
+
+def test_contract_language_toggles_default_on_in_generate_request():
+    from marketing.schemas import MarketingContractGenerateRequest
+
+    payload = MarketingContractGenerateRequest(
+        items=[{"lead_id": "l1", "purchase_price": 100000}]
+    )
+    assert payload.include_emd is True
+    assert payload.buyer_pays_agent_fees is True
+
+    toggled = MarketingContractGenerateRequest(
+        items=[{"lead_id": "l1", "purchase_price": 100000}],
+        include_emd=False,
+        buyer_pays_agent_fees=False,
+    )
+    assert toggled.include_emd is False
+    assert toggled.buyer_pays_agent_fees is False

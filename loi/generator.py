@@ -228,6 +228,14 @@ class LOIGenerator:
             "require_agent_signature": bool(kwargs.get("require_agent_signature", False)),
             "is_draft": bool(kwargs.get("is_draft", False)),
 
+            # Contract-language toggles. Both default to the historical wording
+            # so a render that omits them is unchanged. `include_emd` false
+            # removes every EMD clause; `buyer_pays_agent_fees` false shifts
+            # realtor/agent fees to Seller and leaves Buyer paying only its
+            # customary closing costs.
+            "include_emd": bool(kwargs.get("include_emd", True)),
+            "buyer_pays_agent_fees": bool(kwargs.get("buyer_pays_agent_fees", True)),
+
             # Creative (seller-financing) terms — consumed only by the
             # creative_agent_agreement template; None for every other contract.
             "down_payment": kwargs.get("down_payment"),

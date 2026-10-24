@@ -140,14 +140,14 @@
         $<u>____________________</u>
     {% else %}
         $<u>{% raw %}{{text, r1}}{% endraw %}</u>
-    {% endif %} (USD), with an Earnest Money Deposit (EMD) in the amount of 
+    {% endif %} (USD){% if include_emd %}, with an Earnest Money Deposit (EMD) in the amount of
     {% if earnest_money %}
         <span class="underline"><b>{{ earnest_money | currency }}</b></span>
     {% elif is_draft %}
         <u>____________________</u>
     {% else %}
         <u>{% raw %}{{text, r1}}{% endraw %}</u>
-    {% endif %}.</p>
+    {% endif %}{% endif %}.</p>
     <p>The balance of the Purchase Price shall be financed by the Seller under the following terms:
     <ul>
         <li><b>Down Payment:</b>
@@ -170,7 +170,7 @@
         {% endif %}
     </ul>
     </p>
-    <p>EMD shall be deposited with the Title/Escrow Company within 3 business days of the conclusion of the Inspection Period. EMD is fully refundable to Buyer. The balance of the down payment and any other required funds at closing shall be payable via certified funds or wire transfer.</p>
+    <p>{% if include_emd %}EMD shall be deposited with the Title/Escrow Company within 3 business days of the conclusion of the Inspection Period. EMD is fully refundable to Buyer. {% endif %}The balance of the down payment and any other required funds at closing shall be payable via certified funds or wire transfer.</p>
 
     <!-- SECTION III -->
     <p><b>III. REAL ESTATE COMMISSIONS & AGENCY DISCLOSURE</b><br>
@@ -185,12 +185,16 @@
     {% else %}
         <u>{% raw %}{{text, r2}}{% endraw %}</u>
     {% endif %} ("Listing Broker"). Buyer is purchasing the property as a principal investor and is not acting as a real estate agent/broker in this transaction unless expressly disclosed in writing.</p>
+    {% if buyer_pays_agent_fees %}
     <p><u><b>Buyer agrees to pay all real estate commissions</b></u> owed to the Listing Broker (and any cooperating brokerages) associated with the sale of the Property, pursuant to the existing listing agreement between Seller and Listing Broker. Seller shall have no financial obligation for real estate commissions at closing.</p>
+    {% else %}
+    <p><u><b>Buyer shall not be responsible for any real estate commissions or agent fees</b></u> owed to the Listing Broker (and any cooperating brokerages) associated with the sale of the Property. Any such commissions or agent fees shall be paid by Seller from Seller's proceeds at closing pursuant to the existing listing agreement between Seller and Listing Broker.</p>
+    {% endif %}
 
     <!-- SECTION IV -->
     <p><b>IV. INSPECTION CONTINGENCY & DUE DILIGENCE</b><br>
     <b>Inspection Period:</b> Buyer shall have <span class="underline"><b>{{ due_diligence_days }} calendar days</b></span> from the Effective Date ("Inspection Period") to perform any and all inspections, property approvals, title reviews, feasibility studies, and contractor consultations.</p>
-    <p><b>Right to Cancel:</b> Buyer may, in Buyer’s sole and absolute discretion, terminate this Agreement by delivering written notice to Seller or Listing Broker at any time. Upon such notification, the EMD shall be immediately refunded to Buyer in full without further consent required from Seller, and neither party shall have further liability hereunder.</p>
+    <p><b>Right to Cancel:</b> Buyer may, in Buyer’s sole and absolute discretion, terminate this Agreement by delivering written notice to Seller or Listing Broker at any time. Upon such notification, {% if include_emd %}the EMD shall be immediately refunded to Buyer in full without further consent required from Seller, and neither party{% else %}this Agreement shall immediately terminate, and neither party{% endif %} shall have further liability hereunder.</p>
 
     <!-- SECTION V -->
     <p><b>V. PROPERTY ACCESS</b><br>
@@ -217,7 +221,7 @@
     <!-- SECTION X -->
     <p><b>X. DEFAULT & REMEDIES</b><br>
     <b>Buyer Default:</b> If Buyer fails to perform under this Agreement following the expiration of the Inspection Period (and without valid legal excuse), Seller’s sole and exclusive remedy shall be to seek any legal remedies under state law.</p>
-    <p><b>Seller Default:</b> If Seller fails or refuses to convey title as required, Buyer shall have the right to seek specific performance or terminate this Agreement and receive an immediate refund of the Earnest Money Deposit, in addition to pursuing any legal remedies available under state law.</p>
+    <p><b>Seller Default:</b> If Seller fails or refuses to convey title as required, Buyer shall have the right to seek specific performance or terminate this Agreement{% if include_emd %} and receive an immediate refund of the Earnest Money Deposit{% endif %}, in addition to pursuing any legal remedies available under state law.</p>
 
     <!-- SECTION XI -->
     <p><b>XI. ADDITIONAL TERMS & SPECIAL PROVISIONS</b><br>
