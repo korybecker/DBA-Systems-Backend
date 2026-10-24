@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 # validates its deal economics exactly like the Documents-page offer modal
 # (single source of truth for the creative/novation/subject-to rules).
 from documenso.schemas import (
+    ContractTermsOptionsMixin,
     CreativeTermsMixin,
     NovationTermsMixin,
     SubjectToTermsMixin,
@@ -336,7 +337,7 @@ class MarketingContractItem(BaseModel):
 
 
 class MarketingContractGenerateRequest(
-    CreativeTermsMixin, NovationTermsMixin, SubjectToTermsMixin
+    ContractTermsOptionsMixin, CreativeTermsMixin, NovationTermsMixin, SubjectToTermsMixin
 ):
     """Body for POST /api/marketing/entries/{id}/documents/generate.
 

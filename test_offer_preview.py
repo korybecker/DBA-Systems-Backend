@@ -751,6 +751,153 @@ def test_non_marketing_draft_preview_keeps_seller_fallback():
     assert "John Smith" in preamble
 
 
+def test_preview_contract_toggles_default_to_current_language():
+    async def _run():
+        kwargs, _, _ = await _render_call_for(_preview_body())
+        assert kwargs["include_emd"] is True
+        assert kwargs["buyer_pays_agent_fees"] is True
+        assert kwargs["earnest_money_deposit"] == 1000.0
+    asyncio.run(_run())
+
+
+def test_preview_include_emd_false_forces_effective_emd_to_zero():
+    async def _run():
+        db = MockDB()
+        db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+        db.add_lead("lead-1", org_id="org-1")
+        db.add_contract_template("agent_purchase_agreement", {"earnest_money": 2500}, org_id="org-1")
+        generator = FakeGenerator()
+        service = OfferService(db, documenso_svc=RaisingDocumensoService(), generator=generator)
+        req = PreviewOfferRequest(
+            prospect_or_lead_id="lead-1",
+            dialer_source="agents",
+            purchase_price=150000.0,
+            include_emd=False,
+            preview_mode="official",
+        )
+        await service.preview_offer(req, organization_id="org-1")
+        # Off means no deposit in the document, so the org default must not leak
+        # into the render/audit payload.
+        assert generator.calls[0]["include_emd"] is False
+        assert generator.calls[0]["earnest_money_deposit"] == 0.0
+    asyncio.run(_run())
+
+
+def test_preview_agent_fee_toggle_reaches_generator():
+    async def _run():
+        kwargs, _, _ = await _render_call_for(_preview_body(buyer_pays_agent_fees=False))
+        assert kwargs["buyer_pays_agent_fees"] is False
+    asyncio.run(_run())
+
+
+def test_real_generator_defaults_preserve_current_emd_and_commission_language():
+    from loi.generator import LOIGenerator
+
+    html = LOIGenerator().generate_cash_loi(
+        lead_id="lead-1",
+        address="123 Main St, Nashville, TN 37201",
+        purchase_price=150000.0,
+        earnest_money_deposit=1000.0,
+        closing_date="30 Days from Execution",
+        due_diligence_days=14,
+        lead_data={"agent_name": "Ann Agent", "brokerage": "Ann Realty"},
+        contract_type="agent",
+        is_draft=True,
+    )
+    assert "Earnest Money Deposit (EMD)" in html
+    assert "The EMD is nonrefundable" in html
+    assert "Buyer agrees to pay all real estate commissions" in html
+    assert "Buyer shall not be responsible for any real estate commissions" not in html
+
+
+def test_real_generator_emd_toggle_off_removes_all_emd_language():
+    from loi.generator import LOIGenerator
+
+    html = LOIGenerator().generate_cash_loi(
+        lead_id="lead-1",
+        address="123 Main St, Nashville, TN 37201",
+        purchase_price=150000.0,
+        earnest_money_deposit=1000.0,
+        closing_date="30 Days from Execution",
+        due_diligence_days=14,
+        lead_data={"agent_name": "Ann Agent", "brokerage": "Ann Realty"},
+        contract_type="agent",
+        is_draft=True,
+        include_emd=False,
+    )
+    assert "EMD" not in html
+    assert "Earnest Money" not in html
+    assert "earnest money" not in html
+    # The rest of the terms still render.
+    assert "II. PURCHASE PRICE" in html
+    assert "Right to Cancel" in html
+    assert "Buyer Default" in html
+
+
+def test_real_generator_agent_fee_toggle_off_shifts_fees_to_seller():
+    from loi.generator import LOIGenerator
+
+    html = LOIGenerator().generate_cash_loi(
+        lead_id="lead-1",
+        address="123 Main St, Nashville, TN 37201",
+        purchase_price=150000.0,
+        earnest_money_deposit=1000.0,
+        closing_date="30 Days from Execution",
+        due_diligence_days=14,
+        lead_data={"agent_name": "Ann Agent", "brokerage": "Ann Realty"},
+        contract_type="agent",
+        is_draft=True,
+        buyer_pays_agent_fees=False,
+    )
+    assert "Buyer shall not be responsible for any real estate commissions or agent fees" in html
+    assert "Buyer agrees to pay all real estate commissions" not in html
+    assert "Buyer agrees to pay all fees, taxes, and commissions" not in html
+    assert "paid by Seller" in html
+    assert "Buyer agrees to pay all fees, taxes, and closing costs" in html
+
+
+def test_real_generator_option_toggles_apply_to_creative_and_subject_to():
+    from loi.generator import LOIGenerator
+
+    generator = LOIGenerator()
+    base = dict(
+        lead_id="lead-1",
+        address="123 Main St, Nashville, TN 37201",
+        purchase_price=150000.0,
+        earnest_money_deposit=1000.0,
+        closing_date="30 Days from Execution",
+        due_diligence_days=14,
+        lead_data={"agent_name": "Ann Agent", "brokerage": "Ann Realty"},
+        contract_type="agent",
+        is_draft=True,
+        include_emd=False,
+        buyer_pays_agent_fees=False,
+    )
+
+    creative = generator.generate_cash_loi(
+        **base,
+        creative_deal=True,
+        down_payment=20000.0,
+        amortization_period=30,
+    )
+    assert "EMD" not in creative
+    assert "Earnest Money" not in creative
+    assert "Buyer shall not be responsible for any real estate commissions or agent fees" in creative
+    assert "The balance of the down payment" in creative
+
+    subto = generator.generate_cash_loi(
+        **base,
+        subto_deal=True,
+        cash_to_seller=5000.0,
+        loan_balance=100000.0,
+        existing_interest_rate=4.5,
+        monthly_payment=1200.0,
+    )
+    assert "earnest money" not in subto.lower()
+    assert "Earnest Money Deposit" not in subto
+    assert "Buyer shall not be responsible for any real estate commissions or agent fees" in subto
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Send-path idempotency (R-5 / R-6): persist-before-send
 # ─────────────────────────────────────────────────────────────────────────────

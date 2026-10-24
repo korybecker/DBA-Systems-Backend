@@ -140,16 +140,18 @@
         $<u>____________________</u>
     {% else %}
         $<u>{% raw %}{{text, r1}}{% endraw %}</u>
-    {% endif %} (USD), which is what the Seller will net at the close of escrow, subject only to deductions at closing for the payoff and satisfaction of Seller's pre-existing mortgages, monetary liens, back taxes, and encumbrances required to convey clear and marketable title, with an Earnest Money Deposit (EMD) in the amount of
+    {% endif %} (USD), which is what the Seller will net at the close of escrow, subject only to deductions at closing for the payoff and satisfaction of Seller's pre-existing mortgages, monetary liens, back taxes, and encumbrances required to convey clear and marketable title{% if not buyer_pays_agent_fees %}, and Seller's real estate commissions and agent fees payable at closing{% endif %}{% if include_emd %}, with an Earnest Money Deposit (EMD) in the amount of
     {% if earnest_money %}
         <span class="underline"><b>{{ earnest_money | currency }}</b></span>
     {% elif is_draft %}
         <u>____________________</u>
     {% else %}
         <u>{% raw %}{{text, r1}}{% endraw %}</u>
-    {% endif %}.
+    {% endif %}{% endif %}.
     </p>
+    {% if include_emd %}
     <p>The EMD is nonrefundable (except in the event of Seller default or failure of Seller to convey clear and marketable title) and won't be issued or deposited with the Title/Escrow Company until after the conclusion and expiration of the Inspection Period as defined in Section IV. If Buyer elects to proceed with the purchase at the conclusion of the Inspection Period, Buyer shall deposit the EMD with the Title/Escrow Company within 3 business days following the expiration of the Inspection Period. Balance at closing shall be payable via certified funds or wire transfer.</p>
+    {% endif %}
 
     <!-- SECTION III -->
     <p><b>III. REAL ESTATE COMMISSIONS & AGENCY DISCLOSURE</b><br>
@@ -164,12 +166,16 @@
     {% else %}
         <u>{% raw %}{{text, r2}}{% endraw %}</u>
     {% endif %} ("Listing Broker"). Buyer is purchasing the property as a principal investor and is not acting as a real estate agent/broker in this transaction unless expressly disclosed in writing.</p>
+    {% if buyer_pays_agent_fees %}
     <p><u><b>Buyer agrees to pay all real estate commissions and administrative fees</b></u> to the Listing Broker (and any cooperating brokerages) associated with the sale of the Property, pursuant to the existing listing agreement between Seller and Listing Broker. Seller shall have no financial obligation for real estate commissions at closing.</p>
+    {% else %}
+    <p><u><b>Buyer shall not be responsible for any real estate commissions or agent fees</b></u> owed to the Listing Broker (and any cooperating brokerages) associated with the sale of the Property. Any such commissions or agent fees shall be paid by Seller from Seller's proceeds at closing pursuant to the existing listing agreement between Seller and Listing Broker.</p>
+    {% endif %}
 
     <!-- SECTION IV -->
     <p><b>IV. INSPECTION CONTINGENCY & DUE DILIGENCE</b><br>
     <b>Inspection Period:</b> Buyer shall have <span class="underline"><b>{{ due_diligence_days }} calendar days</b></span> from the Effective Date ("Inspection Period") to perform any and all inspections, property approvals, title reviews, feasibility studies, and contractor consultations.</p>
-    <p><b>Right to Cancel:</b> Buyer may, in Buyer’s sole and absolute discretion, terminate this Agreement by delivering written notice to Seller or Listing Broker at any time prior to the expiration of the Inspection Period if Buyer no longer sees the Property as a good investment. Upon such termination, Buyer shall have no obligation to issue or deposit the EMD, this Agreement shall immediately terminate, and neither party shall have further liability hereunder.</p>
+    <p><b>Right to Cancel:</b> Buyer may, in Buyer’s sole and absolute discretion, terminate this Agreement by delivering written notice to Seller or Listing Broker at any time prior to the expiration of the Inspection Period if Buyer no longer sees the Property as a good investment. Upon such termination, {% if include_emd %}Buyer shall have no obligation to issue or deposit the EMD, {% endif %}this Agreement shall immediately terminate, and neither party shall have further liability hereunder.</p>
 
     <!-- SECTION V -->
     <p><b>V. PROPERTY ACCESS</b><br>
@@ -185,7 +191,11 @@
 
     <!-- SECTION VIII -->
     <p><b>VIII. CLOSING COSTS & LIEN PAYOFFS</b><br>
+    {% if buyer_pays_agent_fees %}
     <u><b>Buyer agrees to pay all fees, taxes, and commissions related to the sale</b></u> of the Property, including 100% of all closing costs (including but not limited to title insurance, escrow fees, settlement fees, attorney fees, transfer taxes, recording fees, administrative fees, and property taxes) and all real estate commissions. Seller shall have no financial obligation for fees, taxes, or commissions related to the sale.</p>
+    {% else %}
+    <u><b>Buyer agrees to pay all fees, taxes, and closing costs related to the sale</b></u> of the Property, including 100% of all closing costs (including but not limited to title insurance, escrow fees, settlement fees, attorney fees, transfer taxes, recording fees, administrative fees, and property taxes). <u><b>Buyer shall not be responsible for any real estate commissions or agent fees</b></u>; any such commissions or agent fees shall be paid by Seller at closing. Seller shall have no financial obligation for fees, taxes, or closing costs related to the sale except for Seller's own real estate commissions and agent fees.</p>
+    {% endif %}
     <p>Seller shall be responsible for satisfying all existing monetary encumbrances attached to the Property prior to the opening of escrow or closing, including outstanding mortgages, deeds of trust, back taxes, tax liens, utility liens, municipal assessments, and HOA liens. All such payoffs, back taxes, and lien satisfactions shall be <u><b>deducted directly from the Purchase Price written in Section II</b></u> and paid in full out of the Seller’s proceeds at closing, ensuring clear and marketable title is conveyed to Buyer.</p>
 
     <!-- SECTION IX -->
@@ -194,8 +204,8 @@
 
     <!-- SECTION X -->
     <p><b>X. DEFAULT & REMEDIES</b><br>
-    <b>Buyer Default:</b> If Buyer fails to perform under this Agreement following the expiration of the Inspection Period (and without valid legal excuse), Seller’s sole and exclusive remedy shall be to retain the Earnest Money Deposit as liquidated damages.</p>
-    <p><b>Seller Default:</b> If Seller fails or refuses to convey title as required, Buyer shall have the right to seek specific performance or terminate this Agreement and receive an immediate refund and return of the Earnest Money Deposit (if deposited), in addition to pursuing any legal remedies available under state law.</p>
+    <b>Buyer Default:</b> If Buyer fails to perform under this Agreement following the expiration of the Inspection Period (and without valid legal excuse), Seller’s sole and exclusive remedy shall be {% if include_emd %}to retain the Earnest Money Deposit as liquidated damages{% else %}to terminate this Agreement and pursue any legal remedies available under state law{% endif %}.</p>
+    <p><b>Seller Default:</b> If Seller fails or refuses to convey title as required, Buyer shall have the right to seek specific performance or terminate this Agreement{% if include_emd %} and receive an immediate refund and return of the Earnest Money Deposit (if deposited){% endif %}, in addition to pursuing any legal remedies available under state law.</p>
 
     <!-- SECTION XI -->
     <p><b>XI. ADDITIONAL TERMS & SPECIAL PROVISIONS</b><br>

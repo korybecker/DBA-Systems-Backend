@@ -641,11 +641,16 @@ class OfferService:
         the org-scoped contract default (contract_templates.defaults_json) for
         the selected template key; otherwise the global fallback (EMD 1000.0,
         close 30, DD 14 for agent / 30 for dts).
+
+        When `include_emd` is false the effective EMD is forced to 0.0: the
+        rendered contract omits every EMD clause, so the audit payload must not
+        record a deposit that is not part of the document.
         """
         defaults = await self._fetch_contract_defaults(req, contract_type, organization_id)
 
-        earnest_money = req.earnest_money
-        if earnest_money is None:
+        include_emd = bool(getattr(req, "include_emd", True))
+        earnest_money = req.earnest_money if include_emd else 0.0
+        if include_emd and earnest_money is None:
             emd = defaults.get("earnest_money")
             earnest_money = float(emd) if emd is not None else 1000.0
 
@@ -730,6 +735,9 @@ class OfferService:
             agent_name=req.agent_name,
             require_agent_signature=effective_agent_signature,
             is_draft=is_draft,
+            # Contract-language toggles (default true = existing wording).
+            include_emd=bool(getattr(req, "include_emd", True)),
+            buyer_pays_agent_fees=bool(getattr(req, "buyer_pays_agent_fees", True)),
             creative_deal=req.creative_deal,
             down_payment=req.down_payment,
             amortization_period=req.amortization_period,
