@@ -602,6 +602,7 @@ async def send_entry(
             entry_id,
             audience=payload.audience,
             buyer_ids=payload.buyer_ids,
+            document_ids=payload.document_ids,
             organization_id=current_user.get("organization_id"),
             background_tasks=background_tasks,
         )

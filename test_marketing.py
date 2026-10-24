@@ -445,7 +445,7 @@ class FakeDB:
                 and (org is None or b.get("organization_id") in (None, org))
             ]
         # process_entry_sends queued rows
-        if "SELECT id, audience, recipient_email, recipient_name, unsubscribe_token FROM marketing_sends" in q:
+        if "SELECT id, audience, recipient_email, recipient_name, unsubscribe_token" in q and "status = 'queued'" in q:
             return [
                 dict(s) for s in self.sends.values()
                 if s["entry_id"] == params[0] and s["status"] == "queued"
@@ -591,6 +591,7 @@ class FakeDB:
                 "unsubscribe_token": params[8], "created_at": params[9],
                 "status": "queued", "error": None, "sent_at": None,
                 "is_test": 1 if "is_test" in q else 0,
+                "document_ids": params[10] if len(params) > 10 else None,
             }
             return "INSERT 0 1"
         if q.startswith("UPDATE marketing_sends SET status = 'sent'"):
@@ -975,6 +976,82 @@ def test_agent_offer_send_marks_covered_leads_draft_sent(monkeypatch):
     assert {c[0] for c in calls} == {"l1", "l2"}
     assert all(c[1] == "admin" for c in calls)
     assert all(c[2] == "org-1" for c in calls)
+
+
+def test_agent_offer_send_attaches_only_selected_current_contracts(monkeypatch):
+    """A subset send attaches only the chosen current versions and advances only their leads."""
+    import json as _json
+    from core.storage import get_storage
+    from leads.service import LeadService
+    from resend.service import ResendService
+
+    db = FakeDB()
+    db.add_agent("a1", full_name="Ann", email="ann@x.com")
+    db.add_lead("l1", address="1 A St, Dallas, TX 75201")
+    db.add_lead("l2", address="2 B St, Dallas, TX 75201")
+    db.add_lead("l3", address="3 C St, Dallas, TX 75201")
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("agent_offer", organization_id="org-1",
+                                  agent_id="a1", created_by="admin"))
+    _run(svc.store_document(entry["id"], "legacy.pdf", "application/pdf", b"%PDF legacy", "org-1"))
+    storage = get_storage()
+    for doc_id, lead_id, key, filename in (
+        ("d1", "l1", "k1", "one.pdf"),
+        ("d2", "l2", "k2", "two.pdf"),
+        ("d3", "l3", "k3", "three.pdf"),
+    ):
+        _run(storage.put_object(key, f"%PDF-{doc_id}".encode()))
+        _add_entry_doc(db, doc_id, entry["id"], lead_id=lead_id, key=key, filename=filename)
+
+    _run(svc.queue_send(
+        entry["id"], "agent", organization_id="org-1", document_ids=["d2"],
+    ))
+    send = next(iter(db.sends.values()))
+    assert _json.loads(send["document_ids"]) == ["d2"]
+
+    sent: list[dict] = []
+
+    async def fake_send_html(self, **kwargs):
+        sent.append(kwargs)
+        return {"mock": True}
+
+    marked: list[str] = []
+
+    async def fake_mark(self, lead_id, operator_id=None, organization_id=None):
+        marked.append(lead_id)
+        return None
+
+    monkeypatch.setattr(ResendService, "send_html", fake_send_html)
+    monkeypatch.setattr(LeadService, "mark_draft_sent", fake_mark)
+
+    result = _run(svc.process_entry_sends(entry["id"]))
+    assert result == {"sent": 1, "failed": 0}
+    assert [a["filename"] for a in sent[0]["attachments"]] == ["two.pdf"]
+    assert sent[0]["subject"] == "Offer: 2 B St"
+    # Only the selected contract's property advances to Draft Sent.
+    assert marked == ["l2"]
+
+
+def test_agent_offer_send_rejects_empty_or_non_current_selection():
+    db = FakeDB()
+    db.add_agent("a1", full_name="Ann", email="ann@x.com")
+    db.add_lead("l1", address="1 A St, Dallas, TX 75201")
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("agent_offer", organization_id="org-1", agent_id="a1"))
+    _run(svc.store_document(entry["id"], "legacy.pdf", "application/pdf", b"%PDF legacy", "org-1"))
+    _add_entry_doc(db, "cur", entry["id"], lead_id="l1", version=2, is_current=1)
+    _add_entry_doc(db, "old", entry["id"], lead_id="l1", version=1, is_current=0)
+
+    with pytest.raises(MarketingValidationError):
+        _run(svc.queue_send(entry["id"], "agent", organization_id="org-1", document_ids=[]))
+    with pytest.raises(MarketingValidationError):
+        _run(svc.queue_send(
+            entry["id"], "agent", organization_id="org-1", document_ids=["old"],
+        ))
+    with pytest.raises(MarketingValidationError):
+        _run(svc.queue_send(
+            entry["id"], "agent", organization_id="org-1", document_ids=["missing"],
+        ))
 
 
 def test_buyer_broadcast_send_does_not_mark_draft_sent(monkeypatch):
@@ -1791,6 +1868,22 @@ def test_migration_055_adds_marketing_sends_claimed_at():
     sql = " ".join(" ".join(s.split()) for s in module.get_migration_sql())
     # A claim column, not a new status value (the status CHECK is untouched).
     assert "ALTER TABLE marketing_sends ADD COLUMN IF NOT EXISTS claimed_at TEXT" in sql
+
+
+def test_migration_065_adds_marketing_sends_document_ids():
+    import importlib.util as _ilu
+
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "db", "migrations", "065_marketing_send_documents.py",
+    )
+    spec = _ilu.spec_from_file_location("migration_065", path)
+    module = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert module.MIGRATION_VERSION == 65
+    sql = " ".join(" ".join(s.split()) for s in module.get_migration_sql())
+    assert "ALTER TABLE marketing_sends ADD COLUMN IF NOT EXISTS document_ids TEXT" in sql
 
 
 # ─────────────────────────────────────────────────────────────────────────────
