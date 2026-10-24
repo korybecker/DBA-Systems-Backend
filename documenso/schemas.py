@@ -122,6 +122,11 @@ class ContractTermsOptionsMixin(BaseModel):
       real estate commission or agent fee. Seller pays Seller's own listing
       agent/broker fees from Seller's proceeds; Buyer still pays its customary
       closing costs.
+    - `include_included_items`: when false, the "Included Items & Seller
+      Belongings" section and its cross-reference in the AS-IS section are
+      omitted from the cash purchase agreement.
+    - `seller_belongings_days`: how long Seller has after closing to remove
+      personal belongings when that section renders (default 30).
     """
     include_emd: bool = Field(
         default=True,
@@ -130,6 +135,16 @@ class ContractTermsOptionsMixin(BaseModel):
     buyer_pays_agent_fees: bool = Field(
         default=True,
         description="When false, Buyer pays no realtor/agent fees and Seller pays Seller's own agent fees",
+    )
+    include_included_items: bool = Field(
+        default=True,
+        description="Include the Included Items & Seller Belongings section and its AS-IS cross-reference",
+    )
+    seller_belongings_days: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=365,
+        description="Days Seller has after closing to remove personal belongings; omitted → 30",
     )
 
 

@@ -162,6 +162,9 @@ class LOIGenerator:
         property_addresses = [
             a for a in (kwargs.get("property_addresses") or []) if a
         ]
+        # Preserve the historical "thirty (30)" wording at the default, while
+        # rendering a custom operator-entered day count as a numeral.
+        seller_belongings_days = int(kwargs.get("seller_belongings_days") or 30)
 
         state_code = lead.get("state") or self._extract_state(address)
         expiration_tz = self._get_timezone_str(state_code)
@@ -235,6 +238,13 @@ class LOIGenerator:
             # customary closing costs.
             "include_emd": bool(kwargs.get("include_emd", True)),
             "buyer_pays_agent_fees": bool(kwargs.get("buyer_pays_agent_fees", True)),
+            # Included Items & Seller Belongings section (cash agent agreement).
+            # The day count is configurable per generation; omitted → 30.
+            "include_included_items": bool(kwargs.get("include_included_items", True)),
+            "seller_belongings_days": seller_belongings_days,
+            "seller_belongings_days_label": (
+                "thirty (30)" if seller_belongings_days == 30 else str(seller_belongings_days)
+            ),
 
             # Creative (seller-financing) terms — consumed only by the
             # creative_agent_agreement template; None for every other contract.
