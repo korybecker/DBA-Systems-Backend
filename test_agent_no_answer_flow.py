@@ -158,6 +158,22 @@ def test_update_agent_prunes_emptied_market_list():
     assert "auto_prune = 1" in prune[0]
 
 
+def test_record_no_answer_prunes_emptied_market_list():
+    db = RecordingDB(agent={**AGENT_ROW, "list_id": "Nashville, TN"})
+    asyncio.run(AgentService(db).record_no_answer("a1"))
+    prune = [(q, p) for q, p in db.executed if "UPDATE campaign_lists" in q and "NOT EXISTS" in q]
+    assert prune, "expected an auto-prune after No Answer emptied a market list"
+    q, params = prune[0]
+    assert "auto_prune = 1" in q
+    assert "Nashville, TN" in params
+
+
+def test_record_no_answer_on_system_list_does_not_prune():
+    db = RecordingDB(agent={**AGENT_ROW, "list_id": AGENT_NO_ANSWER_LIST_ID, "no_answer_count": 1})
+    asyncio.run(AgentService(db).record_no_answer("a1"))
+    assert not [q for q, _ in db.executed if "UPDATE campaign_lists" in q]
+
+
 def test_update_agent_without_list_change_does_not_prune():
     db = RecordingDB(agent={**AGENT_ROW, "list_id": "Nashville, TN"})
     asyncio.run(AgentService(db).update_agent("a1", {"full_name": "Renamed"}))

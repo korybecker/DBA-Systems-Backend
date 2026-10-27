@@ -124,6 +124,7 @@ class MockDB:
         self.call_logs = {}            # call_sid -> row (recording attribution)
         self.disposition_updates = []  # call_sids flipped to 'No Answer (VM Drop)'
         self.duration_updates = []  # (duration, call_sid) talk-time captures
+        self.pruned_lists = []        # market list ids auto-pruned after a move
 
     def acquire(self):
         return MockAcquire(self)
@@ -259,9 +260,16 @@ class MockDB:
         if "SELECT organization_id FROM leads WHERE id = $1" in q:
             lead = self.leads.get(str(params[0]))
             return {"organization_id": lead.get("organization_id")} if lead else None
-        if "SELECT organization_id FROM agents WHERE id = $1" in q:
+        if "SELECT organization_id FROM agents WHERE id = $1" in q or (
+            "SELECT organization_id, list_id FROM agents WHERE id = $1" in q
+        ):
             agent = self.agents.get(str(params[0]))
-            return {"organization_id": agent.get("organization_id")} if agent else None
+            if not agent:
+                return None
+            return {
+                "organization_id": agent.get("organization_id"),
+                "list_id": agent.get("list_id"),
+            }
         # handle_recording: resolve both the browser leg and the caller's
         # username from the live session so the recording lands on the row the
         # caller's scoped call history can see.
@@ -410,6 +418,19 @@ class MockDB:
             agent["list_id"] = "agent-no-answer-list"
             agent["last_contacted_at"] = params[1]
             agent["updated_at"] = params[1]
+            return "UPDATE 1"
+        # handle_voice_fallback: known agent -> move to the Callbacks list.
+        if q.startswith("UPDATE agents SET list_id = 'agent-callbacks-list'"):
+            agent = self.agents.get(str(params[0]))
+            if agent is None or agent.get("deleted_at"):
+                return "UPDATE 0"
+            agent["list_id"] = "agent-callbacks-list"
+            agent["last_contacted_at"] = params[1]
+            agent["updated_at"] = params[1]
+            return "UPDATE 1"
+        # agents.service.prune_empty_auto_list: record the market list id.
+        if "UPDATE campaign_lists" in q and "auto_prune = 1" in q:
+            self.pruned_lists.append(str(params[1]))
             return "UPDATE 1"
         if q.startswith("INSERT INTO lead_stage_history"):
             return "INSERT 0 1"
@@ -893,6 +914,19 @@ async def _run_unknown_caller_routing_scenario():
         dial_status="no-answer",
     )
     assert db.leads["lead-known"]["list_id"] == "prospect-callbacks-list"
+
+    # A known agent missed call moves to Callbacks and prunes the market list
+    # it left when that was its last live member.
+    db.add_agent("agent-market", list_id="Nashville, TN", organization_id=DEFAULT_ORG_ID)
+    db.agents["agent-market"]["phone"] = "+15557770000"
+    await svc.handle_voice_fallback(
+        from_number="+15557770000",
+        to_number="+15005550001",
+        call_sid="CA-agent",
+        dial_status="no-answer",
+    )
+    assert db.agents["agent-market"]["list_id"] == "agent-callbacks-list"
+    assert "Nashville, TN" in db.pruned_lists
     return True
 
 
@@ -932,6 +966,13 @@ async def _run_amd_routing_scenario():
     db.add_agent("agent-1", list_id="agent-nurture-list")
     await svc.handle_amd("machine_end_silence", "CA5", None, "agent-1")
     assert db.agents["agent-1"]["list_id"] == "agent-no-answer-list"
+
+    # AMD is a dial-out too: an agent on a market list moves to No Answer and
+    # the emptied City/State list is pruned (system lists above are exempt).
+    db.add_agent("agent-market", list_id="Austin, TX")
+    await svc.handle_amd("machine_end_silence", "CA7", None, "agent-market")
+    assert db.agents["agent-market"]["list_id"] == "agent-no-answer-list"
+    assert "Austin, TX" in db.pruned_lists
 
     # 5. Human answer is a no-op — list routing untouched.
     db.add_lead("lead-human", list_id="prospect-facebook-list")

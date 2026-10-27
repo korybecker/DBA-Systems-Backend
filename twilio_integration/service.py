@@ -1258,7 +1258,7 @@ class CallService:
         async with transaction(db) as conn:
             if from_number:
                 # Check Agent
-                agent = await conn.fetchrow("SELECT id, full_name FROM agents WHERE phone = $1 AND deleted_at IS NULL", from_number)
+                agent = await conn.fetchrow("SELECT id, full_name, list_id FROM agents WHERE phone = $1 AND deleted_at IS NULL", from_number)
                 if agent:
                     agent_id = agent["id"]
                     display_name = agent.get("full_name") or "an agent"
@@ -1268,6 +1268,13 @@ class CallService:
                         "UPDATE agents SET list_id = 'agent-callbacks-list', last_contacted_at = $2, updated_at = $2 WHERE id = $1",
                         agent_id, now
                     )
+                    # Lazy import: agents.service imports this module at module
+                    # load (the Twilio singleton), so a top-level import would
+                    # be circular. Missed inbound calls are another dial-out
+                    # path that can empty a market list.
+                    from agents.service import prune_empty_auto_list
+
+                    await prune_empty_auto_list(conn, agent.get("list_id"))
                 else:
                     # Check Lead
                     lead = await conn.fetchrow(
@@ -1978,6 +1985,7 @@ class CallService:
         # carries only entity ids, so the org comes from the lead/agent row
         # (NULL org -> default org, matching the dial-time resolution).
         organization_id = None
+        previous_list_id = None
         if lead_id:
             scope_row = await self.db.fetchrow(
                 "SELECT organization_id FROM leads WHERE id = $1", lead_id
@@ -1985,9 +1993,10 @@ class CallService:
             organization_id = scope_row["organization_id"] if scope_row else None
         elif agent_id:
             scope_row = await self.db.fetchrow(
-                "SELECT organization_id FROM agents WHERE id = $1", agent_id
+                "SELECT organization_id, list_id FROM agents WHERE id = $1", agent_id
             )
             organization_id = scope_row["organization_id"] if scope_row else None
+            previous_list_id = scope_row["list_id"] if scope_row else None
 
         auto_tts_voicemail, vm_message = await self._voicemail_drop_settings(organization_id)
         if not auto_tts_voicemail:
@@ -2032,10 +2041,19 @@ class CallService:
             )
         elif agent_id:
             now = datetime.now(timezone.utc).isoformat()
-            await self.db.execute(
-                "UPDATE agents SET list_id = 'agent-no-answer-list', last_contacted_at = $2, updated_at = $2 WHERE id = $1",
-                agent_id, now
-            )
+            # Same transaction so a retried callback still sees the original
+            # market list when the prune fails mid-write.
+            async with transaction(self.db) as conn:
+                await conn.execute(
+                    "UPDATE agents SET list_id = 'agent-no-answer-list', last_contacted_at = $2, updated_at = $2 WHERE id = $1",
+                    agent_id, now
+                )
+                # Lazy import: agents.service imports this module at module load
+                # (the Twilio singleton), so a top-level import would be circular.
+                # An AMD drop is a dial-out and can empty the source market list.
+                from agents.service import prune_empty_auto_list
+
+                await prune_empty_auto_list(conn, previous_list_id)
 
         # 2. Redirect live call via Twilio REST API to speak the configured
         # TTS message and hang up. The script is org-configurable, so escape
