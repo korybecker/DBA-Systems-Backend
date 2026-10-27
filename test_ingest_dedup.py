@@ -28,6 +28,7 @@ os.environ.setdefault("TWILIO_AUTH_TOKEN", "dummy")
 
 from leads.router import ingest_lead
 from leads.schemas import WebhookIngestRequest
+from leads.service import LeadService
 
 
 def digits10(phone):
@@ -91,8 +92,16 @@ class MockDB:
         # advisory-locked AGENT campaign-list lookup (live + revive-by-name)
         if "FROM campaign_lists" in query and "name = $1" in query:
             for row in self.campaign_lists.values():
-                if row["name"] == params[0]:
-                    return {"id": row["id"]}
+                if row["name"] != params[0]:
+                    continue
+                if "deleted_at IS NOT NULL" in query:
+                    if not row.get("deleted_at"):
+                        continue
+                    if "auto_prune = 1" in query and row.get("auto_prune") != 1:
+                        continue
+                elif row.get("deleted_at"):
+                    continue
+                return {"id": row["id"], "auto_prune": row.get("auto_prune")}
             return None
         raise AssertionError(f"Unexpected fetchrow: {query}")
 
@@ -126,7 +135,10 @@ class MockDB:
             self.inserted_agent_ids.append(row["id"])
             return "INSERT 0 1"
         if query.strip().startswith("INSERT INTO campaign_lists"):
-            self.campaign_lists[params[0]] = {"id": params[0], "name": params[1], "created_at": params[2]}
+            self.campaign_lists[params[0]] = {
+                "id": params[0], "name": params[1], "created_at": params[2],
+                "auto_prune": 1, "deleted_at": None,
+            }
             return "INSERT 0 1"
         if query.strip().startswith("INSERT INTO leads"):
             self.leads[params[0]] = {"id": params[0], "agent_id": params[8]}
@@ -134,13 +146,23 @@ class MockDB:
         if "UPDATE agents SET deleted_at = NULL" in query:
             self.agents[params[1]]["deleted_at"] = None
             return "UPDATE 1"
+        # A live market list found by name is adopted into the prune lifecycle.
+        if "UPDATE campaign_lists" in query and "SET auto_prune = 1" in query:
+            if params[0] in self.campaign_lists:
+                self.campaign_lists[params[0]]["auto_prune"] = 1
+            return "UPDATE 1"
         # Restore revives the agent's auto-pruned market list (AgentService
-        # ._revive_list_for_restored_agents) so the agent is not stranded.
+        # ._revive_list_for_restored_agents) so the agent is not stranded; the
+        # ingest helper also revives one auto-pruned market list by id.
         if "UPDATE campaign_lists" in query and "SET deleted_at = NULL" in query:
-            for aid in params[0]:
-                agent_row = self.agents.get(aid)
-                if agent_row and agent_row.get("list_id") in self.campaign_lists:
-                    self.campaign_lists[agent_row["list_id"]]["deleted_at"] = None
+            target = params[0]
+            if isinstance(target, (list, tuple)):
+                for aid in target:
+                    agent_row = self.agents.get(aid)
+                    if agent_row and agent_row.get("list_id") in self.campaign_lists:
+                        self.campaign_lists[agent_row["list_id"]]["deleted_at"] = None
+            elif target in self.campaign_lists:
+                self.campaign_lists[target]["deleted_at"] = None
             return "UPDATE 1"
         raise AssertionError(f"Unexpected execute: {query}")
 
@@ -268,6 +290,60 @@ def test_trashed_agent_rescrape_restores_and_links():
 
 def test_identical_post_twice_yields_one_lead():
     asyncio.run(_identical_post_twice_yields_one_lead())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Market-list auto-prune lifecycle
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _market_list_row(list_id, name, auto_prune, deleted_at=None):
+    return {
+        "id": list_id, "name": name, "created_at": "2025-01-01T00:00:00+00:00",
+        "auto_prune": auto_prune, "deleted_at": deleted_at,
+    }
+
+
+def test_existing_market_list_is_adopted_into_auto_prune():
+    db = MockDB()
+    db.campaign_lists["legacy-city"] = _market_list_row(
+        "legacy-city", "Nashville, TN", auto_prune=0
+    )
+    list_id = asyncio.run(
+        LeadService(db).get_or_create_agent_campaign_list("Nashville, TN", "org-1")
+    )
+    assert list_id == "legacy-city"
+    assert db.campaign_lists["legacy-city"]["auto_prune"] == 1, (
+        "a pre-058 market list must be adopted into the prune lifecycle"
+    )
+
+
+def test_only_auto_prunable_market_lists_are_revived():
+    db = MockDB()
+    db.campaign_lists["hand-deleted"] = _market_list_row(
+        "hand-deleted", "Nashville, TN", auto_prune=0,
+        deleted_at="2025-02-01T00:00:00+00:00",
+    )
+    list_id = asyncio.run(
+        LeadService(db).get_or_create_agent_campaign_list("Nashville, TN", "org-1")
+    )
+    assert list_id != "hand-deleted"
+    assert db.campaign_lists["hand-deleted"]["deleted_at"] is not None, (
+        "an explicitly deleted hand-made list must not be resurrected"
+    )
+    assert db.campaign_lists[list_id]["auto_prune"] == 1
+
+
+def test_pruned_market_list_is_revived():
+    db = MockDB()
+    db.campaign_lists["pruned-city"] = _market_list_row(
+        "pruned-city", "Nashville, TN", auto_prune=1,
+        deleted_at="2025-02-01T00:00:00+00:00",
+    )
+    list_id = asyncio.run(
+        LeadService(db).get_or_create_agent_campaign_list("Nashville, TN", "org-1")
+    )
+    assert list_id == "pruned-city"
+    assert db.campaign_lists["pruned-city"]["deleted_at"] is None
 
 
 if __name__ == "__main__":

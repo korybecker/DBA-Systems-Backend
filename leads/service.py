@@ -1035,7 +1035,9 @@ class LeadService:
         silently soft-deleted) is REVIVED by name rather than duplicated, so a
         new scrape in that market lands back in the same list. Ingest-created
         lists carry auto_prune=1; hand-made lists never do and are never
-        auto-removed.
+        auto-removed. A live market list found by name is adopted into the
+        auto-prune lifecycle (its flag is upgraded), so a market list that
+        predates migration 058 cannot stay permanently exempt from pruning.
         """
         async with transaction(self.db) as conn:
             await conn.execute(
@@ -1043,18 +1045,28 @@ class LeadService:
                 f"agent-list:{list_name}",
             )
             row = await conn.fetchrow(
-                "SELECT id FROM campaign_lists WHERE name = $1 AND list_type = 'AGENT' AND deleted_at IS NULL",
+                "SELECT id, auto_prune FROM campaign_lists WHERE name = $1 AND list_type = 'AGENT' AND deleted_at IS NULL",
                 list_name,
             )
             if row:
+                # Adopt a pre-existing market list into the prune lifecycle.
+                # Without this, a list created before migration 058 (or by
+                # hand) could never be removed when it later falls empty.
+                if row.get("auto_prune") != 1:
+                    await conn.execute(
+                        "UPDATE campaign_lists SET auto_prune = 1 WHERE id = $1 AND auto_prune = 0",
+                        row["id"],
+                    )
                 return row["id"]
 
             # Revive a soft-deleted market list (most recent first) instead of
-            # creating a duplicate name.
+            # creating a duplicate name. Restricted to auto-prunable rows so an
+            # explicitly deleted hand-made list is never resurrected.
             pruned = await conn.fetchrow(
                 """
                 SELECT id FROM campaign_lists
                 WHERE name = $1 AND list_type = 'AGENT' AND deleted_at IS NOT NULL
+                  AND auto_prune = 1
                 ORDER BY created_at DESC LIMIT 1
                 """,
                 list_name,

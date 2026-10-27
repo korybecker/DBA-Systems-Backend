@@ -17,6 +17,7 @@ import asyncpg
 
 from core.models import DEFAULT_ORG_ID
 from core.phone import phone_key
+from core.db import transaction
 from db.system_lists import SYSTEM_LIST_IDS_SET
 from twilio_integration.service import get_twilio_service
 
@@ -55,6 +56,40 @@ AGENT_NO_ANSWER_COUNT_CAP = 2
 # queue is moved here (SmsService.handle_inbound_sms), leaving the dial loop
 # regardless of how many attempts remain.
 AGENT_TEXTED_BACK_LIST_ID = "agent-texted-back-list"
+
+
+async def prune_empty_auto_list(db, list_id: Optional[str]) -> None:
+    """
+    Silently soft-delete an emptied ingest-created AGENT campaign list.
+
+    A campaign list is a "not yet dialed" queue: once its last live member
+    has been dialed out (to a default list) or trashed, the list is stale
+    and must leave the sidebar. Only ingest-created lists (auto_prune=1)
+    are affected — hand-made lists and seeded system lists never are. The
+    soft-delete (never a hard delete) keeps the agents.list_id FK valid and
+    lets a restore/scrape revive the same row.
+
+    Module-level (not a method) so the Twilio inbound/AMD webhooks can prune
+    on their own connection without constructing AgentService, whose
+    constructor owns the API-level Twilio singleton.
+    """
+    if not list_id or list_id in SYSTEM_LIST_IDS_SET:
+        return
+    now = datetime.now(timezone.utc).isoformat()
+    await db.execute(
+        """
+        UPDATE campaign_lists
+        SET deleted_at = $1
+        WHERE id = $2
+          AND deleted_at IS NULL
+          AND auto_prune = 1
+          AND NOT EXISTS (
+              SELECT 1 FROM agents a
+              WHERE a.list_id = $2 AND a.deleted_at IS NULL
+          )
+        """,
+        now, list_id,
+    )
 
 
 class AgentService:
@@ -499,7 +534,7 @@ class AgentService:
         # ingest-created market list — silently soft-delete it so it leaves the
         # sidebar (revived by the next scrape of that market, or a restore).
         if "list_id" in data and existing.get("list_id") != data.get("list_id"):
-            await self._prune_list_if_empty(existing.get("list_id"))
+            await prune_empty_auto_list(self.db, existing.get("list_id"))
 
         return await self.get_agent_by_id(agent_id, organization_id=organization_id)
 
@@ -541,44 +576,23 @@ class AgentService:
         updated_at_idx = len(params)
         fields.append(f"updated_at = ${updated_at_idx}")
 
-        await self.db.execute(
-            f"""
-            UPDATE agents
-            SET {', '.join(fields)}
-            WHERE id = ${id_idx} AND deleted_at IS NULL{org_clause}
-            """,
-            *params,
-        )
+        async with transaction(self.db) as conn:
+            await conn.execute(
+                f"""
+                UPDATE agents
+                SET {', '.join(fields)}
+                WHERE id = ${id_idx} AND deleted_at IS NULL{org_clause}
+                """,
+                *params,
+            )
+            # No Answer is a dial-out: the source market list may now be empty
+            # and must leave the sidebar like any other move. Same transaction
+            # so a failed prune cannot leave the list permanently orphaned.
+            # Skipped when the agent was already on the No-Answer queue (a
+            # system list, never pruned).
+            if existing.get("list_id") != AGENT_NO_ANSWER_LIST_ID:
+                await prune_empty_auto_list(conn, existing.get("list_id"))
         return await self.get_agent_by_id(agent_id, organization_id=organization_id)
-
-    async def _prune_list_if_empty(self, list_id: Optional[str]) -> None:
-        """
-        Silently soft-delete an emptied ingest-created AGENT campaign list.
-
-        A campaign list is a "not yet dialed" queue: once its last live member
-        has been dialed out (to a default list) or trashed, the list is stale
-        and must leave the sidebar. Only ingest-created lists (auto_prune=1)
-        are affected — hand-made lists and seeded system lists never are. The
-        soft-delete (never a hard delete) keeps the agents.list_id FK valid and
-        lets a restore/scrape revive the same row.
-        """
-        if not list_id or list_id in SYSTEM_LIST_IDS_SET:
-            return
-        now = datetime.now(timezone.utc).isoformat()
-        await self.db.execute(
-            """
-            UPDATE campaign_lists
-            SET deleted_at = $1
-            WHERE id = $2
-              AND deleted_at IS NULL
-              AND auto_prune = 1
-              AND NOT EXISTS (
-                  SELECT 1 FROM agents a
-                  WHERE a.list_id = $2 AND a.deleted_at IS NULL
-              )
-            """,
-            now, list_id,
-        )
 
     async def _prune_list_if_empty_for_agent(self, agent_id: str) -> None:
         """
