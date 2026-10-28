@@ -707,15 +707,18 @@ class AnalyticsService:
         # disappear because the record was later trashed.
         #
         # Populations are mutually exclusive and evaluated in this order:
-        #   buyer    — a buyer-list contact (never sent seller offers)
+        #   buyer    — a buyer-intent lead (never sent seller offers)
         #   listing  — an agent pocket listing / on-market property
         #   seller   — everything else (off-market, inbound and prospect)
         # AGENT-type lists (sourcing destination=agent) are not any of the
         # three: they hold sourced agent contacts, not acquisition leads.
+        # buyer_intent is the durable signal; the list flag remains a fallback
+        # for rows that predate migration 067's backfill.
         population_sql = """
             CASE
                 WHEN COALESCE(cl.list_type, '') = 'AGENT' THEN 'excluded'
-                WHEN COALESCE(cl.is_buyer_list, 0) = 1 THEN 'buyer'
+                WHEN COALESCE(l.buyer_intent, 0) = 1
+                  OR COALESCE(cl.is_buyer_list, 0) = 1 THEN 'buyer'
                 WHEN l.kanban_stage = 'Agent Listing'
                   OR l.lead_source IN ('Zillow', 'Agent Listing')
                   OR l.agent_id IS NOT NULL THEN 'listing'
@@ -878,7 +881,10 @@ class AnalyticsService:
                 JOIN leads l ON l.id = b.origin_lead_id
                 LEFT JOIN campaign_lists cl ON cl.id = l.list_id
                 WHERE l.created_at >= $1 AND l.created_at < $2
-                  AND COALESCE(cl.is_buyer_list, 0) = 1{qualified_org}
+                  AND (
+                      COALESCE(l.buyer_intent, 0) = 1
+                      OR COALESCE(cl.is_buyer_list, 0) = 1
+                  ){qualified_org}
                 GROUP BY COALESCE(NULLIF(b.origin_lead_source, ''), 'Buyers')
                 """,
                 *qualified_params,

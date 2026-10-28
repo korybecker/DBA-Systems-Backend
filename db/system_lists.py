@@ -23,6 +23,12 @@ SYSTEM_LIST_IDS: tuple[tuple[str, str, str], ...] = (
     # separate from System: Callbacks so unknown callers never mix with known
     # prospects/leads; dialable AND batch-textable.
     ("prospect-callbacks-unknown-list", "Callbacks Unknown", "PROSPECT"),
+    # Prospect workflow queues that mirror the agent names. Members are moved
+    # list-only (leads have no connection_status); buyer_intent on the lead
+    # preserves buyer qualification/analytics across every move.
+    ("prospect-nurture-list", "Prospect: Nurture", "PROSPECT"),
+    ("prospect-call-again-list", "Prospect: Call Again", "PROSPECT"),
+    ("prospect-texted-back-list", "Prospect: Texted Back", "PROSPECT"),
     ("agent-no-answer-list", "Agent: No Answer", "AGENT"),
     # Engaged cohort: an agent who replies by text while sitting on the
     # No-Answer queue is moved here (SmsService.handle_inbound_sms), leaving

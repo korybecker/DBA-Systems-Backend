@@ -146,6 +146,7 @@ def test_commit_creates_a_buyer_campaign_list_with_leads():
     for lead in db.leads:
         assert lead["list_id"] == result["list_id"]
         assert lead["kanban_stage"] == "Prospect"
+        assert lead["buyer_intent"] == 1
         contacts = json.loads(lead["potential_contacts"])
         assert contacts and contacts[0]["phones"]
 

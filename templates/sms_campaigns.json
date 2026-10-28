@@ -5,5 +5,6 @@
   "meta_lead_no_pickup": "{Good morning|Good afternoon|Hi} {{homeowner_name}}, {this is|it's} Diego with Swiftly Sell Homebuyers. I was calling about a form you submitted {looking to|to} receive a cash offer for your property? Reply STOP to end.",
   "agent_missed_appointment": "{Hey|Hi} {{agent_name}}, it's Diego. I was following up about our call we planned to talk about some of your properties. {When's|When is} a good time to reconnect? Reply STOP to opt-out.",
   "agent_initial_no_answer": "{Hey|Hi} {{agent_name}}, Diego Britt here. I was calling about a listing. {Was wondering|Wondering} if you ever worked with investors before on your properties? {Would love to|Love to} connect. Reply STOP to end.",
-  "buyer_market_deal": "Diego Britt reaching out. {New deal|New property} under contract in {{city_state}}. Still buying there? Reply YES for details. Reply STOP to end."
+  "buyer_market_deal": "Diego Britt reaching out. {New deal|New property} under contract in {{city_state}}. Still buying there? Reply YES for details. Reply STOP to end.",
+  "buyer_outreach": "{Hi|Hello} {{homeowner_name}}, {this is|it's} {{operator_name}} with Driven By Assets. We're {looking for|seeking} buyers for off-market properties in {{city_state}}. {Are you currently buying|Are you actively buying} there? Reply STOP to opt out."
 }

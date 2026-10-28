@@ -151,7 +151,8 @@ async def init_database() -> None:
                 updated_at TEXT NOT NULL,
                 deleted_at TEXT,
                 agent_id TEXT REFERENCES agents(id),
-                list_id TEXT REFERENCES campaign_lists(id)
+                list_id TEXT REFERENCES campaign_lists(id),
+                buyer_intent INTEGER NOT NULL DEFAULT 0
             )
         """)
 
@@ -235,6 +236,7 @@ async def init_database() -> None:
         await conn.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS owner_email TEXT;")
         await conn.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS documenso_document_id TEXT;")
         await conn.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS draft_sent_at TEXT;")
+        await conn.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS buyer_intent INTEGER NOT NULL DEFAULT 0;")
 
         await _apply_migrations(conn)
 

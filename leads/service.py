@@ -129,7 +129,8 @@ async def insert_leads_into_list(
         INSERT INTO campaign_lists (id, name, created_at, organization_id, is_buyer_list, list_type)
         VALUES ($1, $2, $3, $4, $5, $6)
         """,
-        list_id, list_name, now, organization_id, 1 if is_buyer_list else 0, list_type,
+        list_id, list_name, now, organization_id, 1 if is_buyer_list else 0,
+        list_type or "PROSPECT",
     )
 
     address_groups: dict[str, list[dict]] = defaultdict(list)
@@ -149,9 +150,9 @@ async def insert_leads_into_list(
             beds, baths, sqft, year_built, dom,
             raw_description, kanban_stage,
             list_id, agent_id, created_at, updated_at,
-            organization_id, owner_email
+            organization_id, owner_email, buyer_intent
         )
-        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
+        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22
         WHERE NOT EXISTS (
             SELECT 1 FROM leads
              WHERE address = $3 AND deleted_at IS NULL
@@ -215,6 +216,7 @@ async def insert_leads_into_list(
             now,
             organization_id,
             merged.get("owner_email"),
+            1 if is_buyer_list else 0,
         ))
 
     inserted_ids: set[str] = set()

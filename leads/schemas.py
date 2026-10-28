@@ -158,6 +158,10 @@ class LeadResponse(BaseModel):
     lead_source: Optional[str] = None
     agent_id: Optional[str] = None
     list_id: Optional[str] = None
+    # Durable buyer-source intent set at import/sourcing time. Unlike the
+    # list-level is_buyer_list flag, it survives No Answer/Nurture/Call Again
+    # moves, so the dialer and analytics keep treating the contact as a buyer.
+    buyer_intent: bool = False
     # ── Meta/Facebook ad attribution (Ad Creative feature) ──────────────────
     # Raw provenance captured at leadgen ingest (migration 035).
     facebook_ad_id: Optional[str] = None

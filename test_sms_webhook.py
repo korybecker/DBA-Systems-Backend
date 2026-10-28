@@ -299,6 +299,42 @@ def test_stop_leaves_agent_on_no_answer_list(client, db):
     assert db.agents["agent-1"]["list_id"] == "agent-no-answer-list"
 
 
+def test_inbound_reply_moves_prospect_off_no_answer_to_texted_back(client, db):
+    db.leads["lead-1"]["list_id"] = "prospect-no-answer-list"
+    resp = _post_sms(client, "+13145550111", "Yes, call me")
+    assert resp.status_code == 200
+    assert db.leads["lead-1"]["list_id"] == "prospect-texted-back-list"
+
+
+def test_inbound_reply_moves_buyer_lead_from_source_list_to_texted_back(client, db):
+    # Buyer leads are the point of the prospect Texted Back queue: an engaged
+    # buyer leaves the sourced/buyer list even though it is not a No-Answer
+    # queue, so a caller can work the reply deliberately.
+    db.leads["lead-1"]["list_id"] = "buyer-list-1"
+    db.leads["lead-1"]["buyer_intent"] = 1
+    resp = _post_sms(client, "+13145550111", "Interested, send details")
+    assert resp.status_code == 200
+    assert db.leads["lead-1"]["list_id"] == "prospect-texted-back-list"
+    assert db.leads["lead-1"]["buyer_intent"] == 1
+
+
+def test_inbound_reply_moves_delisted_prospect_to_texted_back(client, db):
+    # Batch texting the No-Answer list delists members (list_id = NULL). A
+    # reply after that still needs a work queue; the prospect path is not
+    # guarded on the current list.
+    db.leads["lead-1"]["list_id"] = None
+    resp = _post_sms(client, "+13145550111", "Who is this?")
+    assert resp.status_code == 200
+    assert db.leads["lead-1"]["list_id"] == "prospect-texted-back-list"
+
+
+def test_stop_leaves_prospect_on_source_list(client, db):
+    db.leads["lead-1"]["list_id"] = "buyer-list-1"
+    resp = _post_sms(client, "+13145550111", "STOP")
+    assert resp.status_code == 200
+    assert db.leads["lead-1"]["list_id"] == "buyer-list-1"
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # 6. Unknown sender
 # ═════════════════════════════════════════════════════════════════════════════

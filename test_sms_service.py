@@ -356,6 +356,7 @@ def test_all_campaign_templates_resolve_fully(db):
             "meta_lead_no_pickup": ("prospect", "lead-1"),
             "buyer_deal": ("buyer", "buyer-mkt"),
             "buyer_market_deal": ("buyer", "buyer-mkt"),
+            "buyer_outreach": ("prospect", "lead-1"),
         }
         assert set(cases) == set(SMS_CAMPAIGN_TEMPLATES)
         user = {"role": "admin", "username": "alice", "first_name": "Al",
