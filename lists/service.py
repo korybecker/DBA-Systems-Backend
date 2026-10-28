@@ -30,6 +30,7 @@ import asyncpg
 
 from core.deps import ROLE_ADMIN
 from core.models import DEFAULT_ORG_ID
+from db.system_lists import SYSTEM_LIST_IDS_SET
 
 logger = logging.getLogger(__name__)
 
@@ -40,25 +41,10 @@ CLAIM_LIMIT_MESSAGE = (
     "Please unclaim or finish a list before claiming a new one."
 )
 
-# Seeded system lists are shared infrastructure and must never be deleted
-# (mirrors migration 006's SYSTEM_LIST_IDS). The retired prospect
-# 'prospect-no-answer-text-list' was removed by migration 029.
-SYSTEM_LIST_IDS = frozenset({
-    "prospect-no-answer-list",
-    "prospect-callbacks-list",
-    "prospect-callbacks-unknown-list",
-    "prospect-facebook-list",
-    "prospect-facebook-no-answer-list",
-    "agent-no-answer-list",
-    "agent-texted-back-list",
-    "agent-callbacks-list",
-    "agent-call-again-list",
-    "agent-nurture-list",
-    "agent-active-deals-list",
-    "agent-facebook-list",
-    "agent-referral-list",
-    "agent-website-list",
-})
+# Seeded system lists are shared infrastructure and must never be deleted.
+# The canonical registry is the single source, so a newly seeded list is
+# protected automatically instead of needing a second hand-maintained copy.
+SYSTEM_LIST_IDS = SYSTEM_LIST_IDS_SET
 
 
 class ListNotFoundError(Exception):

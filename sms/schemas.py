@@ -77,6 +77,7 @@ VALID_TEMPLATE_KEYS = frozenset({
     "agent_missed_appointment",
     "agent_initial_no_answer",
     "buyer_market_deal",
+    "buyer_outreach",
 })
 
 # Recipient kinds a template body is written for (mirrors VALID_ENTITY_KINDS;

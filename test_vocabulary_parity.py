@@ -89,6 +89,9 @@ def test_system_list_registry_is_single_source():
     for expected in (
         "prospect-no-answer-list",
         "prospect-callbacks-unknown-list",
+        "prospect-nurture-list",
+        "prospect-call-again-list",
+        "prospect-texted-back-list",
         "agent-no-answer-list",
         "agent-website-list",
         "agent-call-again-list",
@@ -98,6 +101,12 @@ def test_system_list_registry_is_single_source():
         assert expected in by_id, expected
     assert by_id["agent-website-list"][2] == "AGENT"
     assert by_id["prospect-facebook-list"][2] == "PROSPECT"
+    for expected in (
+        "prospect-nurture-list",
+        "prospect-call-again-list",
+        "prospect-texted-back-list",
+    ):
+        assert by_id[expected][2] == "PROSPECT"
 
     # Both bootstrap paths must iterate the canonical registry, not hardcode.
     conn_sql = _read(os.path.join(_DB, "connection.py"))

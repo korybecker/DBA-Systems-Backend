@@ -134,13 +134,14 @@ class FakeDB:
             self.campaign_lists[params[0]] = {
                 "id": params[0], "name": params[1], "created_at": params[2],
                 "organization_id": params[3], "is_buyer_list": params[4],
+                "list_type": params[5] if len(params) > 5 else "PROSPECT",
             }
             return "INSERT 0 1"
         if q.startswith("INSERT INTO leads"):
             # params: id, source_url, address, listed_price, owner_name,
             # owner_phone, potential_contacts, lead_source, beds, baths, sqft,
             # year_built, dom, raw_description, kanban_stage, list_id, agent_id,
-            # created_at, updated_at, organization_id, owner_email
+            # created_at, updated_at, organization_id, owner_email, buyer_intent
             address = params[2]
             duplicate = any(
                 r["address"] == address and r.get("deleted_at") is None
@@ -158,6 +159,7 @@ class FakeDB:
                 "list_id": params[15], "agent_id": params[16],
                 "created_at": params[17], "updated_at": params[18],
                 "organization_id": params[19], "owner_email": params[20],
+                "buyer_intent": params[21] if len(params) > 21 else 0,
                 "deleted_at": None,
             }
             return "INSERT 0 1"
@@ -306,9 +308,11 @@ def test_bulk_import_creates_buyer_list_and_leads():
         assert result["imported_count"] == 1
         assert len(result["lead_ids"]) == 1
         assert db.campaign_lists[result["list_id"]]["is_buyer_list"] == 1
+        assert db.campaign_lists[result["list_id"]]["list_type"] == "PROSPECT"
 
         lead = list(db.leads.values())[0]
         assert lead["kanban_stage"] == "Prospect"
+        assert lead["buyer_intent"] == 1
         assert lead["owner_email"] == "nora_mc1@hotmail.com"
         assert lead["lead_source"] == "Propwire Buyer"
         # Identity lives in potential_contacts (bulk_import contract).

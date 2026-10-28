@@ -731,6 +731,22 @@ class MockDB:
             row["list_id"] = params[0]
             row["updated_at"] = params[1]
             return "UPDATE 1"
+        # Prospect texted-back move: leads move from ANY current list (including
+        # NULL after a batch delist), so there is no source-list guard.
+        if (
+            q.startswith("UPDATE leads SET list_id = $1, updated_at = $2")
+            and "IS DISTINCT FROM" in q
+        ):
+            row = self.leads.get(str(params[2]))
+            if row is None or row.get("deleted_at"):
+                return "UPDATE 0"
+            if len(params) > 3 and row.get("organization_id") and row["organization_id"] != params[3]:
+                return "UPDATE 0"
+            if row.get("list_id") == params[0]:
+                return "UPDATE 0"
+            row["list_id"] = params[0]
+            row["updated_at"] = params[1]
+            return "UPDATE 1"
         for table, attr in (("agents", "agents"), ("leads", "leads"), ("buyers", "buyers")):
             if q.startswith(f"UPDATE {table} SET"):
                 row = getattr(self, attr).get(str(params[-1]))

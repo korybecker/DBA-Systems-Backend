@@ -38,6 +38,7 @@ from fastapi import BackgroundTasks
 
 from agents.service import AgentService
 from buyers.service import BuyerService
+from core.address import parse_address_market
 from core.db import transaction
 from core.deps import ROLE_ADMIN
 from core.images import extension_for, process_image
@@ -103,14 +104,13 @@ NO_ANSWER_LIST_IDS = {
     "prospect": {"prospect-no-answer-list", "prospect-facebook-no-answer-list"},
 }
 
-# A contact who REPLIES by text while sitting on a No-Answer list is engaged
-# and leaves the dial loop entirely — whatever their remaining attempt budget.
-# They land on a dedicated Texted Back list so the caller works them
-# deliberately (likely Nurture-bound). Only agents have one today; prospects
-# keep the batch-delist behavior (list_id = NULL). Mirrors the canonical
-# db/system_lists.py registry.
+# A contact who REPLIES by text is engaged and should leave the automated dial
+# loop. Agents move only off a No-Answer queue; prospects move from any list
+# (including list_id = NULL after a batch-text delist), because an engaged buyer
+# needs a deliberate follow-up regardless of where the blast left them.
 TEXTED_BACK_LIST_IDS = {
     "agent": "agent-texted-back-list",
+    "prospect": "prospect-texted-back-list",
 }
 
 # Max concurrent Twilio sends inside one batch run. Keeps the event loop
@@ -146,6 +146,7 @@ def _template_body() -> dict[str, str]:
         "agent_missed_appointment": "{Hey|Hi} {{agent_name}}, it's Diego. I was following up about our call we planned to talk about some of your properties. {When's|When is} a good time to reconnect? Reply STOP to opt-out.",
         "agent_initial_no_answer": "{Hey|Hi} {{agent_name}}, Diego Britt here. I was calling about a listing. {Was wondering|Wondering} if you ever worked with investors before on your properties? {Would love to|Love to} connect. Reply STOP to end.",
         "buyer_market_deal": "Diego Britt reaching out. {New deal|New property} under contract in {{city_state}}. Still buying there? Reply YES for details. Reply STOP to end.",
+        "buyer_outreach": "{Hi|Hello} {{homeowner_name}}, {this is|it's} {{operator_name}} with Driven By Assets. We're {looking for|seeking} buyers for off-market properties in {{city_state}}. {Are you currently buying|Are you actively buying} there? Reply STOP to opt out.",
     }
 
 
@@ -976,13 +977,20 @@ class SmsService:
 
     @staticmethod
     def _buyer_market_label(contact: dict) -> str:
-        markets = (contact.get("row") or {}).get("markets") or []
+        row = contact.get("row") or {}
+        markets = row.get("markets") or []
         if markets:
             first = markets[0]
             if first.get("city"):
                 return f"{first['city']}, {first['state']}"
             return first.get("state") or "your area"
-        return "your area"
+        # Buyer-intent prospects are still leads, so they have no buyer_markets
+        # rows yet; derive the market from the property address instead of
+        # falling back to the useless "your area".
+        city, state = parse_address_market(row.get("address"))
+        if city and state:
+            return f"{city}, {state}"
+        return state or "your area"
 
     @staticmethod
     async def _bump_last_contacted(conn, kind: str, entity_id: str, now: str) -> None:
@@ -1165,14 +1173,22 @@ class SmsService:
         # Meta/Facebook ad-lead no-pickup follow-up greets the homeowner.
         if template_key == "meta_lead_no_pickup":
             return {"homeowner_name": contact["name"] or "there"}
-        # Both buyer templates name the contract's market (buyer_deal also
-        # carries the buy-box detail slots).
+        # Buyer templates name the contract's market (buyer_deal also carries
+        # the buy-box detail slots). buyer_outreach targets buyer-intent leads
+        # before qualification, so it greets the lead by name and asks whether
+        # they are buying in that market.
         if template_key in ("buyer_deal", "buyer_market_deal"):
             return {
                 "city_state": self._buyer_market_label(contact),
                 "beds": "—",
                 "baths": "—",
                 "price": "$—",
+            }
+        if template_key == "buyer_outreach":
+            return {
+                "homeowner_name": contact["name"] or "there",
+                "operator_name": self._operator_display_name(user),
+                "city_state": self._buyer_market_label(contact),
             }
         # Custom/unknown template: expose every documented placeholder. Both
         # name aliases are supplied so an author may write either token.
@@ -1459,34 +1475,54 @@ class SmsService:
     async def _move_to_texted_back(
         self, kind: str, entity_id: Optional[str], organization_id: Optional[str]
     ) -> None:
-        """Move a contact off the No-Answer queue when they reply by text.
+        """Move an engaged contact to the Texted Back list when they reply.
 
-        An inbound reply is engagement: the contact leaves the dial loop
-        entirely (whatever their remaining attempt budget) and lands on the
-        dedicated Texted Back list for their kind. Conditional UPDATE guarded
-        on the No-Answer list id so a concurrent dialer/AMD reassignment is
-        never clobbered. Kinds without a Texted Back list (prospects) are a
-        no-op — they keep the batch-delist behavior.
+        An inbound reply is engagement: the contact leaves the automated dial
+        loop and lands on the dedicated Texted Back list for their kind.
+
+        - Agents move only off a No-Answer queue. The conditional UPDATE is
+          guarded on each source list so a concurrent dialer/AMD reassignment is
+          never clobbered.
+        - Prospects move from any list (and from list_id = NULL after a batch-
+          text delist). Buyer leads are the point: an engaged buyer must be
+          worked deliberately even if the source list already released them.
         """
         target = TEXTED_BACK_LIST_IDS.get(kind)
-        no_answer_lists = NO_ANSWER_LIST_IDS.get(kind)
-        if not target or not no_answer_lists or not entity_id:
+        if not target or not entity_id:
             return
-        # Every kind with a Texted Back list currently has exactly one
-        # No-Answer source list; the guard is an equality (extend to IN if a
-        # second source ever appears).
-        no_answer_list = sorted(no_answer_lists)[0]
-        table = "leads" if kind == "prospect" else "agents"
-        params: list = [target, _now(), entity_id, no_answer_list]
-        org_clause = ""
-        if organization_id:
-            params.append(organization_id)
-            org_clause = f" AND organization_id = ${len(params)}"
-        await self.db.execute(
-            f"UPDATE {table} SET list_id = $1, updated_at = $2"
-            f" WHERE id = $3 AND list_id = $4 AND deleted_at IS NULL{org_clause}",
-            *params,
-        )
+
+        if kind == "prospect":
+            params: list = [target, _now(), entity_id]
+            org_clause = ""
+            if organization_id:
+                params.append(organization_id)
+                org_clause = f" AND organization_id = ${len(params)}"
+            await self.db.execute(
+                "UPDATE leads SET list_id = $1, updated_at = $2"
+                " WHERE id = $3 AND list_id IS DISTINCT FROM $1"
+                f" AND deleted_at IS NULL{org_clause}",
+                *params,
+            )
+            return
+
+        no_answer_lists = NO_ANSWER_LIST_IDS.get(kind)
+        if not no_answer_lists:
+            return
+        table = "agents"
+        # Loop rather than sorted(...)[0]: a kind may have more than one
+        # No-Answer source (prospects already do — generic + Facebook). The
+        # guard stays per-list so a newer assignment is never clobbered.
+        for no_answer_list in sorted(no_answer_lists):
+            params = [target, _now(), entity_id, no_answer_list]
+            org_clause = ""
+            if organization_id:
+                params.append(organization_id)
+                org_clause = f" AND organization_id = ${len(params)}"
+            await self.db.execute(
+                f"UPDATE {table} SET list_id = $1, updated_at = $2"
+                f" WHERE id = $3 AND list_id = $4 AND deleted_at IS NULL{org_clause}",
+                *params,
+            )
 
     async def _run_batch_task(
         self,

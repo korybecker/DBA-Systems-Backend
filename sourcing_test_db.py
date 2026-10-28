@@ -365,6 +365,7 @@ class FakeSourcingDB:
             updated_at,
             organization_id,
             owner_email,
+            buyer_intent,
         ) = params
         if any(
             lead["address"] == address
@@ -396,6 +397,7 @@ class FakeSourcingDB:
                 "updated_at": updated_at,
                 "organization_id": organization_id,
                 "owner_email": owner_email,
+                "buyer_intent": buyer_intent,
                 "deleted_at": None,
             }
         )
