@@ -32,10 +32,12 @@ from typing import Any, Optional
 
 import asyncpg
 from fastapi import BackgroundTasks
+from pydantic import ValidationError
 
 from auth.service import SECRET_KEY
 from core.address import street_of
 from core.db import transaction
+from core.money import cents_to_dollars, dollars_to_cents
 from marketing.tasks import process_marketing_sends
 
 logger = logging.getLogger(__name__)
@@ -202,6 +204,105 @@ def _contract_key(lead_ids: list[str], property_address: Optional[str] = None) -
         return "|".join(ids)
     token = (property_address or "manual").strip()
     return "manual:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
+# ── Persisted contract render options ────────────────────────────────────────
+# The contract-language modifiers live on ContractTermsOptionsMixin and are
+# rendered by the offer pipeline; they are stored beside each generated PDF so a
+# later official-envelope dispatch reproduces the draft the agent received.
+CONTRACT_OPTION_KEYS = (
+    "include_emd",
+    "buyer_pays_agent_fees",
+    "include_included_items",
+    "seller_belongings_days",
+)
+
+# Deal-mode economics from CreativeTermsMixin / NovationTermsMixin /
+# SubjectToTermsMixin, stored separately from the contract-language options.
+DEAL_TERM_KEYS = (
+    "creative_deal",
+    "down_payment",
+    "amortization_period",
+    "interest_rate",
+    "balloon",
+    "novation_deal",
+    "seller_net",
+    "flip_days",
+    "subto_deal",
+    "cash_to_seller",
+    "loan_balance",
+    "existing_interest_rate",
+    "monthly_payment",
+    "arrears_amount",
+    "loan_servicer",
+    "loan_number",
+)
+
+DEFAULT_CONTRACT_OPTIONS = {
+    "include_emd": True,
+    "buyer_pays_agent_fees": True,
+    "include_included_items": True,
+    "seller_belongings_days": None,
+}
+
+
+def _contract_options_from_terms(terms: dict) -> dict:
+    """Extract the contract-language modifiers from a generate request."""
+    return {key: terms.get(key) for key in CONTRACT_OPTION_KEYS}
+
+
+def _deal_terms_from_terms(terms: dict) -> dict:
+    """Extract the deal-mode economics from a generate request.
+
+    Omit unset keys rather than storing None: booleans like `subto_deal` are
+    not Optional on the offer request models, and their own defaults (False)
+    are exactly the historical behavior.
+    """
+    return {
+        key: terms.get(key)
+        for key in DEAL_TERM_KEYS
+        if terms.get(key) is not None
+    }
+
+
+def _parse_contract_options(raw: Optional[str]) -> dict:
+    """
+    Decode contract_options_json, defaulting missing/legacy values to the
+    historical wording (all modifiers on, belongings days omitted -> 30).
+    """
+    options = dict(DEFAULT_CONTRACT_OPTIONS)
+    if not raw:
+        return options
+    try:
+        stored = json.loads(raw)
+    except (TypeError, ValueError):
+        return options
+    if not isinstance(stored, dict):
+        return options
+    for key in ("include_emd", "buyer_pays_agent_fees", "include_included_items"):
+        if isinstance(stored.get(key), bool):
+            options[key] = stored[key]
+    days = stored.get("seller_belongings_days")
+    if isinstance(days, int) and not isinstance(days, bool) and 1 <= days <= 365:
+        options["seller_belongings_days"] = days
+    return options
+
+
+def _parse_deal_terms(raw: Optional[str]) -> dict:
+    """Decode render_terms_json, returning {} for legacy/unparsable rows."""
+    if not raw:
+        return {}
+    try:
+        stored = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(stored, dict):
+        return {}
+    return {
+        key: stored.get(key)
+        for key in DEAL_TERM_KEYS
+        if key in stored and stored.get(key) is not None
+    }
 
 
 def _render_email_html(inner_html: str, footer_html: str) -> str:
@@ -598,7 +699,9 @@ class MarketingService:
             """
             SELECT d.id, d.entry_id, d.lead_id, d.contract_key, d.version,
                    d.is_current, d.filename, d.title, d.source, d.created_by,
-                   d.created_at, d.updated_at, l.address AS lead_address
+                   d.created_at, d.updated_at, l.address AS lead_address,
+                   d.contract_options_json, d.render_terms_json,
+                   d.purchase_price_cents, d.custom_html
             FROM marketing_entry_documents d
             LEFT JOIN leads l ON l.id = d.lead_id
             WHERE d.entry_id = $1 AND d.deleted_at IS NULL
@@ -635,6 +738,16 @@ class MarketingService:
                 doc["lead_ids"] = [doc["lead_id"]]
             if not doc["property_addresses"] and doc.get("lead_address"):
                 doc["property_addresses"] = [doc["lead_address"]]
+            # Parsed render inputs: the contract modifiers the operator chose for
+            # this version, plus the deal terms and price needed to reproduce the
+            # same contract as an official envelope. Legacy rows (NULL columns)
+            # fall back to the historical defaults and a NULL price.
+            doc["contract_options"] = _parse_contract_options(
+                doc.get("contract_options_json")
+            )
+            doc["render_terms"] = _parse_deal_terms(doc.get("render_terms_json"))
+            cents = doc.get("purchase_price_cents")
+            doc["purchase_price"] = cents_to_dollars(cents)
             documents.append(doc)
         return documents
 
@@ -688,6 +801,10 @@ class MarketingService:
             raise MarketingValidationError("Contracts can only be generated for agent offers.")
 
         terms = terms or {}
+        contract_options = _contract_options_from_terms(terms)
+        deal_terms = _deal_terms_from_terms(terms)
+        contract_options_json = json.dumps(contract_options, sort_keys=True)
+        render_terms_json = json.dumps(deal_terms, sort_keys=True)
         entry_org = entry.get("organization_id") or organization_id
         now = _now()
         created: list[dict] = []
@@ -799,9 +916,13 @@ class MarketingService:
 
             doc_id = str(uuid.uuid4())
             title = entry.get("title")
+            price_cents = dollars_to_cents(item.get("purchase_price"))
+            purchase_price_cents = int(price_cents) if price_cents is not None else None
             insert_params.append((
                 doc_id, entry_id, lead_id, item["contract_key"], version, key,
                 safe_name, title, created_by, now,
+                contract_options_json, render_terms_json, purchase_price_cents,
+                item.get("custom_html"),
             ))
             for position, covered_id in enumerate(item["lead_ids"]):
                 link_params.append((doc_id, covered_id, position))
@@ -813,6 +934,10 @@ class MarketingService:
                 "version": version, "is_current": 1, "filename": safe_name,
                 "title": title, "source": "generated", "created_by": created_by,
                 "created_at": now, "updated_at": now,
+                "contract_options": dict(contract_options),
+                "render_terms": dict(deal_terms),
+                "purchase_price": cents_to_dollars(purchase_price_cents),
+                "custom_html": item.get("custom_html"),
             })
             if first_key is None:
                 first_key, first_name = key, safe_name
@@ -823,8 +948,10 @@ class MarketingService:
                 INSERT INTO marketing_entry_documents (
                     id, entry_id, lead_id, contract_key, version, is_current,
                     pdf_storage_key, filename, title, source, created_by,
-                    created_at, updated_at
-                ) VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8,'generated',$9,$10,$10)
+                    created_at, updated_at, contract_options_json,
+                    render_terms_json, purchase_price_cents, custom_html
+                ) VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8,'generated',$9,$10,$10,
+                          $11,$12,$13,$14)
                 """,
                 insert_params,
             )
@@ -965,6 +1092,103 @@ class MarketingService:
             target["pdf_storage_key"], target.get("filename"), now, entry_id,
         )
         return await self.list_entry_documents(entry_id, organization_id=organization_id)
+
+    async def send_entry_document_envelope(
+        self,
+        entry_id: str,
+        document_id: str,
+        payload: Any,
+        organization_id: Optional[str] = None,
+        operator_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """
+        Dispatch an official Documenso envelope for one generated agent-offer
+        contract, reusing the exact price, deal terms and contract-language
+        modifiers that produced the draft.
+
+        The marketing draft PDF is token-free and therefore cannot be promoted
+        to a signature envelope; the same render inputs are replayed through
+        OfferService.send_offer, which renders the token-bearing contract and
+        dispatches the envelope. The caller supplies the seller identity (the
+        marketing draft intentionally leaves the Seller line blank for
+        agent-owned listings) and whether the listing agent must sign.
+
+        Returns None when the entry/document does not exist so the router can
+        404; raises MarketingValidationError for a non-current version, a
+        legacy document without a stored price/options, or a render failure.
+        """
+        entry = await self.get_entry(entry_id, organization_id=organization_id)
+        if entry is None:
+            return None
+        if entry.get("kind") != "agent_offer":
+            raise MarketingValidationError(
+                "Official envelopes can only be sent for agent-offer contracts."
+            )
+
+        docs = await self.list_entry_documents(
+            entry_id, organization_id=organization_id
+        )
+        document = next((d for d in (docs or []) if d["id"] == document_id), None)
+        if document is None:
+            return None
+        if not document.get("is_current"):
+            raise MarketingValidationError(
+                "Only the current contract version can be sent. Revert to this "
+                "version first if it is the one the agent received."
+            )
+        cents = document.get("purchase_price_cents")
+        if cents is None:
+            raise MarketingValidationError(
+                "This contract predates stored contract options. Regenerate it "
+                "before sending an official envelope."
+            )
+
+        addresses = [a for a in (document.get("property_addresses") or []) if a]
+        terms = _parse_deal_terms(document.get("render_terms_json"))
+        options = _parse_contract_options(document.get("contract_options_json"))
+
+        from documenso.schemas import SendOfferRequest
+        from documenso.service import OfferError, OfferService
+
+        try:
+            send_req = SendOfferRequest(
+                prospect_or_lead_id=document.get("lead_id"),
+                dialer_source="agents",
+                purchase_price=cents_to_dollars(cents),
+                seller_name=payload.seller_name,
+                seller_email=payload.seller_email,
+                agent_name=entry.get("agent_name"),
+                agent_email=entry.get("agent_email"),
+                require_agent_signature=payload.require_agent_signature,
+                property_address=addresses[0] if addresses else None,
+                property_addresses=addresses if len(addresses) > 1 else None,
+                custom_html=document.get("custom_html"),
+                **terms,
+                **options,
+            )
+        except ValidationError:
+            raise MarketingValidationError(
+                "The stored contract terms are incomplete. Regenerate this "
+                "contract before sending an official envelope."
+            ) from None
+
+        try:
+            result = await OfferService(self.db).send_offer(
+                send_req,
+                organization_id=organization_id,
+                operator_id=operator_id,
+            )
+        except OfferError as exc:
+            raise MarketingValidationError(exc.detail)
+
+        return {
+            "status": result.get("status", "success"),
+            "entry_id": entry_id,
+            "marketing_document_id": document_id,
+            "document_id": result.get("document_id", ""),
+            "mock": bool(result.get("mock")),
+            "contract_type": result.get("contract_type"),
+        }
 
     async def _resolve_send_documents(
         self,

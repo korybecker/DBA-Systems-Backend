@@ -1001,3 +1001,78 @@ def test_send_offer_distinct_terms_dispatch_separately():
         assert len(db.documents) == 2
 
     asyncio.run(_run())
+
+
+def test_send_offer_contract_modifiers_reach_render_and_payload():
+    """The three contract-language toggles and belongings days are rendered
+    and recorded on the documents row, so the audit trail matches the PDF."""
+    async def _run():
+        db = OfferSendDB()
+        db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+        db.add_lead("lead-1", org_id="org-1")
+        generator = FakeGenerator()
+        documenso = RecordingDocumensoService()
+        service = OfferService(db, documenso_svc=documenso, generator=generator)
+
+        req = SendOfferRequest(
+            prospect_or_lead_id="lead-1",
+            dialer_source="agents",
+            purchase_price=150000.0,
+            seller_name="John Smith",
+            seller_email="seller@example.com",
+            include_emd=False,
+            buyer_pays_agent_fees=False,
+            include_included_items=False,
+            seller_belongings_days=45,
+        )
+        await service.send_offer(req, organization_id="org-1", operator_id="op-1")
+
+        call = generator.calls[0]
+        assert call["include_emd"] is False
+        assert call["buyer_pays_agent_fees"] is False
+        assert call["include_included_items"] is False
+        assert call["seller_belongings_days"] == 45
+        assert call["earnest_money_deposit"] == 0.0
+
+        stored = next(iter(db.documents.values()))
+        payload = json.loads(stored["payload_json"])
+        assert payload["include_emd"] is False
+        assert payload["buyer_pays_agent_fees"] is False
+        assert payload["include_included_items"] is False
+        assert payload["seller_belongings_days"] == 45
+        assert payload["kind"] == "envelope"
+
+    asyncio.run(_run())
+
+
+def test_send_offer_modifier_only_change_dispatches_separately():
+    """Changing only a contract modifier is a different document: it must not
+    be swallowed by the idempotency key of the earlier envelope."""
+    async def _run():
+        db = OfferSendDB()
+        db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+        db.add_lead("lead-1", org_id="org-1")
+        generator = FakeGenerator()
+        documenso = RecordingDocumensoService()
+        service = OfferService(db, documenso_svc=documenso, generator=generator)
+
+        base = dict(
+            prospect_or_lead_id="lead-1",
+            dialer_source="agents",
+            purchase_price=150000.0,
+            seller_name="John Smith",
+            seller_email="seller@example.com",
+        )
+        await service.send_offer(
+            SendOfferRequest(include_emd=True, **base),
+            organization_id="org-1", operator_id="op-1",
+        )
+        await service.send_offer(
+            SendOfferRequest(include_emd=False, **base),
+            organization_id="org-1", operator_id="op-1",
+        )
+
+        assert len(documenso.calls) == 2
+        assert len(db.documents) == 2
+
+    asyncio.run(_run())

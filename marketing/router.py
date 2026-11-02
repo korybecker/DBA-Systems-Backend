@@ -38,6 +38,9 @@ from core.ratelimit import rate_limit
 from marketing.schemas import (
     MarketToSourceItem,
     MarketingContractGenerateRequest,
+    MarketingContractOptionsResponse,
+    MarketingEnvelopeSendRequest,
+    MarketingEnvelopeSendResponse,
     MarketingEntryCreateRequest,
     MarketingEntryDocumentListResponse,
     MarketingEntryDocumentResponse,
@@ -117,6 +120,10 @@ def _document_response(row: dict) -> MarketingEntryDocumentResponse:
         created_by=row.get("created_by"),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        contract_options=MarketingContractOptionsResponse(
+            **(row.get("contract_options") or {})
+        ),
+        purchase_price=row.get("purchase_price"),
     )
 
 
@@ -532,6 +539,48 @@ async def revert_entry_document(
     return MarketingEntryDocumentListResponse(
         items=[_document_response(d) for d in docs], total=len(docs)
     )
+
+
+@router.post(
+    "/entries/{entry_id}/documents/{document_id}/send-envelope",
+    response_model=MarketingEnvelopeSendResponse,
+    summary="Send an official Documenso envelope for a generated contract",
+)
+async def send_entry_document_envelope(
+    request: Request,
+    entry_id: str,
+    document_id: str,
+    payload: MarketingEnvelopeSendRequest,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    POST /api/marketing/entries/{id}/documents/{documentId}/send-envelope.
+
+    Replays the generated contract's stored price, deal terms and
+    contract-language modifiers through the official offer render/dispatch path,
+    so the agent receives an envelope with the same modifiers as the draft.
+    The operator supplies the seller identity and agent-signature choice.
+    """
+    service = MarketingService(get_db(request))
+    try:
+        result = await service.send_entry_document_envelope(
+            entry_id,
+            document_id,
+            payload,
+            organization_id=current_user.get("organization_id"),
+            operator_id=current_user.get("sub"),
+        )
+    except MarketingValidationError as exc:
+        raise _validation_error(
+            str(exc),
+            f"/api/marketing/entries/{entry_id}/documents/{document_id}/send-envelope",
+        )
+    if result is None:
+        raise not_found(
+            detail=f"Contract document '{document_id}' does not exist.",
+            instance=f"/api/marketing/entries/{entry_id}/documents/{document_id}/send-envelope",
+        )
+    return MarketingEnvelopeSendResponse(**result)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

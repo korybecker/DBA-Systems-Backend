@@ -41,6 +41,77 @@ def _dispatch_idempotency_key(
     raw = f"{lead_id or ''}:{template_key}:{canonical_terms_json}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
+
+def _canonical_offer_payload(
+    req: Any,
+    *,
+    kind: str,
+    effective_agent_signature: bool,
+    earnest_money: float,
+    closing_days: int,
+    due_diligence_days: int,
+) -> dict:
+    """
+    Every render-affecting input for one draft/envelope dispatch.
+
+    This dict is stored on the documents row as payload_json and hashed into the
+    idempotency key. It deliberately includes the contract-language modifiers
+    and the subject-to terms (which the first version omitted): two sends that
+    differ only by `include_emd` / `buyer_pays_agent_fees` /
+    `include_included_items` / `seller_belongings_days`, or by a subject-to
+    field, are different documents and must dispatch separately. The parties and
+    subject addresses are included because they also change the rendered PDF and
+    the recipients, while `kind` prevents a draft and an envelope for the same
+    terms from colliding on the unique idempotency key.
+
+    `custom_html` can be very large, so only its digest participates.
+    """
+    custom_html = getattr(req, "custom_html", None)
+    return {
+        "kind": kind,
+        "purchase_price": getattr(req, "purchase_price", None),
+        "earnest_money": earnest_money,
+        "closing_days": closing_days,
+        "due_diligence_days": due_diligence_days,
+        "require_agent_signature": bool(effective_agent_signature),
+        "seller_name": getattr(req, "seller_name", None),
+        "seller_email": getattr(req, "seller_email", None),
+        "agent_name": getattr(req, "agent_name", None),
+        "agent_email": getattr(req, "agent_email", None),
+        "property_address": getattr(req, "property_address", None),
+        "property_addresses": getattr(req, "property_addresses", None),
+        "custom_html_sha256": (
+            hashlib.sha256(custom_html.encode("utf-8")).hexdigest()
+            if custom_html
+            else None
+        ),
+        # Contract-language modifiers.
+        "include_emd": bool(getattr(req, "include_emd", True)),
+        "buyer_pays_agent_fees": bool(getattr(req, "buyer_pays_agent_fees", True)),
+        "include_included_items": bool(getattr(req, "include_included_items", True)),
+        "seller_belongings_days": getattr(req, "seller_belongings_days", None),
+        # Creative (seller-financing) terms.
+        "creative_deal": bool(getattr(req, "creative_deal", False)),
+        "down_payment": getattr(req, "down_payment", None),
+        "amortization_period": getattr(req, "amortization_period", None),
+        "interest_rate": getattr(req, "interest_rate", None),
+        "balloon": getattr(req, "balloon", None),
+        # Novation (flip) terms.
+        "novation_deal": bool(getattr(req, "novation_deal", False)),
+        "seller_net": getattr(req, "seller_net", None),
+        "flip_days": getattr(req, "flip_days", None),
+        # Subject-To (existing-financing) terms.
+        "subto_deal": bool(getattr(req, "subto_deal", False)),
+        "cash_to_seller": getattr(req, "cash_to_seller", None),
+        "loan_balance": getattr(req, "loan_balance", None),
+        "existing_interest_rate": getattr(req, "existing_interest_rate", None),
+        "monthly_payment": getattr(req, "monthly_payment", None),
+        "arrears_amount": getattr(req, "arrears_amount", None),
+        "loan_servicer": getattr(req, "loan_servicer", None),
+        "loan_number": getattr(req, "loan_number", None),
+    }
+
+
 BUYER_NAME = "Acquisitions Manager"
 BUYER_EMAIL = "acquisitions@drivenbyassets.com"
 
@@ -969,14 +1040,19 @@ class OfferService:
         # rendering/emailing, so a retry with identical inputs cannot send a
         # second draft email. A row already dispatched short-circuits.
         template_key = self._resolve_template_key(req, contract_type)
-        payload_json = _json.dumps({
-            "purchase_price": req.purchase_price,
-            "earnest_money": earnest_money,
-            "closing_days": closing_days,
-            "due_diligence_days": due_diligence_days,
-            "creative_deal": req.creative_deal,
-            "novation_deal": req.novation_deal,
-        })
+        payload_json = _json.dumps(
+            _canonical_offer_payload(
+                req,
+                kind="draft",
+                # Drafts never carry the agent acknowledgement; the forced
+                # False is part of the document identity.
+                effective_agent_signature=False,
+                earnest_money=earnest_money,
+                closing_days=closing_days,
+                due_diligence_days=due_diligence_days,
+            ),
+            sort_keys=True,
+        )
         recipient_json = _json.dumps({
             "to_email": recipient_email,
             "agent_name": req.agent_name,
@@ -1160,15 +1236,17 @@ class OfferService:
         # second legally binding envelope. A row already dispatched short-circuits.
         template_key = self._resolve_template_key(req, contract_type)
         title = f"Offer — {lead_data.get('address') or lead_id or 'Manual Document'} (${req.purchase_price:,.0f})"
-        payload_json = _json.dumps({
-            "purchase_price": req.purchase_price,
-            "earnest_money": earnest_money,
-            "closing_days": closing_days,
-            "due_diligence_days": due_diligence_days,
-            "require_agent_signature": effective_agent_signature,
-            "creative_deal": req.creative_deal,
-            "novation_deal": req.novation_deal,
-        })
+        payload_json = _json.dumps(
+            _canonical_offer_payload(
+                req,
+                kind="envelope",
+                effective_agent_signature=effective_agent_signature,
+                earnest_money=earnest_money,
+                closing_days=closing_days,
+                due_diligence_days=due_diligence_days,
+            ),
+            sort_keys=True,
+        )
         recipient_json = _json.dumps({
             "seller_name": req.seller_name, "seller_email": req.seller_email,
             "agent_name": req.agent_name if effective_agent_signature else None,
