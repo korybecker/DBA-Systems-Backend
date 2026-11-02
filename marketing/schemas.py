@@ -370,6 +370,44 @@ class MarketingContractGenerateRequest(
         return self
 
 
+class MarketingContractOptionsResponse(BaseModel):
+    """Contract-language modifiers persisted with a generated contract."""
+
+    include_emd: bool = True
+    buyer_pays_agent_fees: bool = True
+    include_included_items: bool = True
+    seller_belongings_days: Optional[int] = None
+
+
+class MarketingEnvelopeSendRequest(BaseModel):
+    """
+    Body for POST /api/marketing/entries/{id}/documents/{documentId}/send-envelope.
+
+    The envelope reuses the generated contract's price, deal terms and saved
+    contract modifiers; the operator supplies only the seller identity (the
+    marketing draft intentionally leaves the Seller line blank) and whether the
+    listing agent must sign.
+    """
+
+    seller_name: str = Field(..., min_length=1, max_length=200)
+    seller_email: str = Field(..., min_length=3, max_length=320)
+    require_agent_signature: bool = False
+
+    @field_validator("seller_name", "seller_email", mode="before")
+    @classmethod
+    def _strip_required(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+
+class MarketingEnvelopeSendResponse(BaseModel):
+    status: str
+    entry_id: str
+    marketing_document_id: str
+    document_id: str
+    mock: bool = False
+    contract_type: Optional[str] = None
+
+
 class MarketingEntryDocumentResponse(BaseModel):
     """One generated/attached contract PDF on a marketing entry."""
 
@@ -394,6 +432,14 @@ class MarketingEntryDocumentResponse(BaseModel):
     created_by: Optional[str] = None
     created_at: str
     updated_at: str
+    contract_options: MarketingContractOptionsResponse = Field(
+        default_factory=MarketingContractOptionsResponse,
+        description="Contract-language modifiers used to render this version.",
+    )
+    purchase_price: Optional[float] = Field(
+        None,
+        description="Contract asking price in dollars; None on legacy rows.",
+    )
 
     @field_validator("is_current", mode="before")
     @classmethod

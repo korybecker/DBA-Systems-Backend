@@ -63,6 +63,7 @@ from fastapi import BackgroundTasks, HTTPException
 from marketing.schemas import (
     MarketingContractGenerateRequest,
     MarketingContractItem,
+    MarketingEnvelopeSendRequest,
     MarketingEntryCreateRequest,
     MarketingEntryUpdateRequest,
     MarketingSendRequest,
@@ -92,6 +93,7 @@ from marketing.router import (
     resubscribe_post as router_resubscribe_post,
     revert_entry_document as router_revert_entry_document,
     send_entry as router_send_entry,
+    send_entry_document_envelope as router_send_entry_document_envelope,
     send_test as router_send_test,
     unsubscribe_get,
     unsubscribe_post,
@@ -517,6 +519,10 @@ class FakeDB:
                 "pdf_storage_key": params[5], "filename": params[6],
                 "title": params[7], "source": "generated", "created_by": params[8],
                 "created_at": params[9], "updated_at": params[9],
+                "contract_options_json": params[10] if len(params) > 10 else None,
+                "render_terms_json": params[11] if len(params) > 11 else None,
+                "purchase_price_cents": params[12] if len(params) > 12 else None,
+                "custom_html": params[13] if len(params) > 13 else None,
                 "deleted_at": None,
             }
             return "INSERT 0 1"
@@ -1590,6 +1596,181 @@ def test_router_generate_passes_contract_language_toggles(monkeypatch):
     assert captured["buyer_pays_agent_fees"] is False
     assert captured["include_included_items"] is False
     assert captured["seller_belongings_days"] == 45
+
+
+def test_generated_contract_persists_options_price_and_terms(monkeypatch):
+    async def fake_render(self, entry, item, terms, organization_id):
+        return b"%PDF", "x.pdf"
+
+    monkeypatch.setattr(MarketingService, "_render_listing_pdf", fake_render)
+    db = FakeDB()
+    db.add_agent("a1", email="ann@x.com")
+    db.add_lead("l1", address="1 A St, Dallas, TX 75201")
+    service = MarketingService(db)
+    entry = _run(service.create_entry("agent_offer", organization_id="org-1", agent_id="a1"))
+
+    _run(service.generate_entry_documents(
+        entry["id"],
+        [{"lead_id": "l1", "purchase_price": 175000}],
+        terms={
+            "include_emd": False,
+            "buyer_pays_agent_fees": False,
+            "include_included_items": False,
+            "seller_belongings_days": 45,
+            "subto_deal": True,
+            "cash_to_seller": 5000,
+            "loan_balance": 120000,
+            "existing_interest_rate": 4.5,
+            "monthly_payment": 1100,
+        },
+        organization_id="org-1",
+    ))
+
+    doc = _run(service.list_entry_documents(entry["id"], organization_id="org-1"))[0]
+    assert doc["contract_options"] == {
+        "include_emd": False,
+        "buyer_pays_agent_fees": False,
+        "include_included_items": False,
+        "seller_belongings_days": 45,
+    }
+    assert doc["purchase_price"] == 175000.0
+    assert doc["render_terms"]["subto_deal"] is True
+    assert doc["render_terms"]["cash_to_seller"] == 5000
+
+
+def test_send_entry_document_envelope_replays_stored_modifiers(monkeypatch):
+    captured: dict = {}
+
+    async def fake_render(self, entry, item, terms, organization_id):
+        return b"%PDF", "x.pdf"
+
+    async def fake_send_offer(self, req, organization_id=None, operator_id=None):
+        captured["req"] = req
+        captured["organization_id"] = organization_id
+        captured["operator_id"] = operator_id
+        return {
+            "status": "success",
+            "document_id": "env-1",
+            "mock": True,
+            "contract_type": "agent",
+        }
+
+    monkeypatch.setattr(MarketingService, "_render_listing_pdf", fake_render)
+    monkeypatch.setattr("documenso.service.OfferService.send_offer", fake_send_offer)
+
+    db = FakeDB()
+    db.add_agent("a1", email="ann@x.com")
+    db.add_lead("l1", address="1 A St, Dallas, TX 75201")
+    db.add_lead("l2", address="2 B St, Dallas, TX 75201")
+    service = MarketingService(db)
+    entry = _run(service.create_entry("agent_offer", organization_id="org-1", agent_id="a1"))
+    _run(service.generate_entry_documents(
+        entry["id"],
+        [{"lead_ids": ["l1", "l2"], "purchase_price": 210000}],
+        terms={
+            "include_emd": False,
+            "buyer_pays_agent_fees": False,
+            "include_included_items": False,
+            "seller_belongings_days": 45,
+            "creative_deal": True,
+            "down_payment": 20000,
+            "amortization_period": 30,
+        },
+        organization_id="org-1",
+    ))
+    doc = _run(service.list_entry_documents(entry["id"], organization_id="org-1"))[0]
+
+    result = _run(service.send_entry_document_envelope(
+        entry["id"],
+        doc["id"],
+        MarketingEnvelopeSendRequest(
+            seller_name="John Smith",
+            seller_email="seller@example.com",
+            require_agent_signature=True,
+        ),
+        organization_id="org-1",
+        operator_id="op-1",
+    ))
+
+    assert result == {
+        "status": "success",
+        "entry_id": entry["id"],
+        "marketing_document_id": doc["id"],
+        "document_id": "env-1",
+        "mock": True,
+        "contract_type": "agent",
+    }
+    req = captured["req"]
+    assert req.include_emd is False
+    assert req.buyer_pays_agent_fees is False
+    assert req.include_included_items is False
+    assert req.seller_belongings_days == 45
+    assert req.creative_deal is True
+    assert req.down_payment == 20000
+    assert req.amortization_period == 30
+    assert req.purchase_price == 210000
+    assert req.property_addresses == ["1 A St, Dallas, TX 75201", "2 B St, Dallas, TX 75201"]
+    assert req.prospect_or_lead_id == "l1"
+    assert req.seller_name == "John Smith"
+    assert req.require_agent_signature is True
+    assert req.agent_name == "Agent Ann"
+    assert req.agent_email == "ann@x.com"
+    assert captured["operator_id"] == "op-1"
+
+
+def test_send_entry_document_envelope_rejects_legacy_document(monkeypatch):
+    db = FakeDB()
+    db.add_agent("a1", email="ann@x.com")
+    service = MarketingService(db)
+    entry = _run(service.create_entry("agent_offer", organization_id="org-1", agent_id="a1"))
+    db.entry_docs["legacy"] = {
+        "id": "legacy", "entry_id": entry["id"], "lead_id": None,
+        "contract_key": "legacy", "version": 1, "is_current": 1,
+        "filename": "old.pdf", "source": "generated", "created_by": None,
+        "created_at": _now(), "updated_at": _now(), "deleted_at": None,
+        "pdf_storage_key": "k", "title": None, "lead_address": None,
+        "contract_options_json": None, "render_terms_json": None,
+        "purchase_price_cents": None, "custom_html": None,
+    }
+    db.entry_docs["legacy"]["is_current"] = 1
+
+    with pytest.raises(MarketingValidationError, match="Regenerate"):
+        _run(service.send_entry_document_envelope(
+            entry["id"],
+            "legacy",
+            MarketingEnvelopeSendRequest(
+                seller_name="John Smith", seller_email="seller@example.com"
+            ),
+            organization_id="org-1",
+        ))
+
+
+def test_router_send_entry_document_envelope_returns_result(monkeypatch):
+    async def fake_send(self, entry_id, document_id, payload, **kwargs):
+        return {
+            "status": "success",
+            "entry_id": entry_id,
+            "marketing_document_id": document_id,
+            "document_id": "env-1",
+            "mock": True,
+            "contract_type": "agent",
+        }
+
+    monkeypatch.setattr(MarketingService, "send_entry_document_envelope", fake_send)
+    db = FakeDB()
+    req = _request(db)
+    result = _run(router_send_entry_document_envelope(
+        req,
+        "entry-1",
+        "doc-1",
+        MarketingEnvelopeSendRequest(
+            seller_name="John Smith",
+            seller_email="seller@example.com",
+        ),
+        ADMIN,
+    ))
+    assert result.document_id == "env-1"
+    assert result.marketing_document_id == "doc-1"
 
 
 def test_contract_generate_schema_validation():
