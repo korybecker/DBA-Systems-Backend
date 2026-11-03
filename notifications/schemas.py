@@ -52,6 +52,11 @@ NOTIFICATION_CATALOG: dict[str, dict[str, str]] = {
         "label": "Blast: no matching buyers",
         "description": "A signed contract matched no buyers in its market.",
     },
+    "blast.awaiting_approval": {
+        "tier": TIER_MANDATORY,
+        "label": "Blast awaiting approval",
+        "description": "A signed contract is queued for its market's buyers and needs admin approval to send.",
+    },
     "blast.failed": {
         "tier": TIER_MANDATORY,
         "label": "Buyer blast failed",

@@ -8,10 +8,13 @@ Owns:
 - buyer_markets (multiple markets per buyer; city NULL = entire state)
 - market matching: parse a lead's free-text address into (city, state) and
   return every active buyer whose markets contain that lead
-- the blast_queue / blast_recipients task-queue pattern: enqueue_blast is the
-  idempotency gate (one pending/in_progress blast per lead unless force=true),
-  writes the queue + recipient snapshot rows, then registers the in-app
-  background task (FastAPI BackgroundTasks — was previously Celery).
+- the blast_queue / blast_recipients approval-queue pattern: enqueue_blast is
+  the idempotency gate (one awaiting/pending/in_progress blast per lead unless
+  force=true) and writes the queue + recipient snapshot rows. Nothing is sent
+  at enqueue time — an admin must approve the blast (approve_blast), which
+  claims the row and registers the in-app background task (FastAPI
+  BackgroundTasks — was previously Celery). This keeps a signed contract from
+  reaching buyers before a human confirms the distribution.
 
 Address parsing mirrors leads/service.py resolve_scraped_agent_id: split on
 commas, second-to-last token = city, last token = "STATE ZIP" -> state.
@@ -46,6 +49,10 @@ class BuyerLeadIncompleteError(Exception):
     def __init__(self, missing: list[str]):
         self.missing = missing
         super().__init__("Missing: " + ", ".join(missing))
+
+
+class BuyerBlastStateError(Exception):
+    """Raised when a blast cannot move through the approval state machine."""
 
 
 class BuyerService:
@@ -599,7 +606,7 @@ class BuyerService:
         return [dict(row) for row in rows]
 
     # ==========================================================================
-    # BLAST QUEUE (task-queue pattern: table + 202 + background task)
+    # BLAST QUEUE (approval gate + background task dispatch)
     # ==========================================================================
 
     async def enqueue_blast(
@@ -607,24 +614,23 @@ class BuyerService:
         lead_id: str,
         organization_id: Optional[str] = None,
         force: bool = False,
-        background_tasks: Optional[BackgroundTasks] = None,
     ) -> Optional[dict]:
         """
-        Queue a buyer blast for a lead and register the background task.
+        Queue a buyer blast for admin approval. Nothing is emailed here.
+
+        A signed contract (Documenso completion) or a manual stage move to
+        'Under Contract' lands the blast in `awaiting_approval` with a snapshot
+        of the matching buyers; `approve_blast` is the only path that moves it
+        to `pending` and starts the email worker. The listing-agent toggle no
+        longer implies automatic distribution to buyers.
 
         Idempotency gate (unless `force=True`): a partial unique index on
-        blast_queue enforces at most one pending/in_progress blast per lead, so
-        the insert uses ON CONFLICT DO NOTHING. When a concurrent completion (or
-        a webhook retry) loses the race, the existing active row is echoed —
-        the Documenso webhook can fire repeatedly for one completion and must
-        never double-blast. `force=True` (admin-triggered resend) first retires
-        any active blast so a fresh one can be inserted.
-
-        The blast's email sends run as a FastAPI BackgroundTask (the in-app
-        task queue — was previously Celery): `background_tasks` comes from the
-        request (router dependency) or from the service instance; when neither
-        is available (tests, direct calls) the queue rows are still written and
-        the caller can dispatch manually.
+        blast_queue enforces at most one awaiting/pending/in_progress blast per
+        lead, so the insert uses ON CONFLICT DO NOTHING. When a concurrent
+        completion (or a webhook retry) loses the race, the existing active row
+        is echoed — the Documenso webhook can fire repeatedly for one
+        completion and must never double-queue. `force=True` (admin-triggered
+        resend) first retires any active blast so a fresh one can be inserted.
 
         Returns the blast row dict, or None when the lead does not exist.
         """
@@ -648,12 +654,15 @@ class BuyerService:
         async with transaction(self.db) as conn:
             if force:
                 # Admin resend: retire any active blast so the fresh insert
-                # below does not collide with the partial unique index.
+                # below does not collide with the partial unique index. It is
+                # cancelled, not completed — no email was ever sent for it.
                 await conn.execute(
                     """
                     UPDATE blast_queue
-                    SET status = 'completed', completed_at = $2
-                    WHERE lead_id = $1 AND status IN ('pending', 'in_progress')
+                    SET status = 'cancelled', completed_at = $2,
+                        error = 'superseded by a new blast'
+                    WHERE lead_id = $1
+                      AND status IN ('awaiting_approval', 'pending', 'in_progress')
                     """,
                     lead_id, now,
                 )
@@ -662,8 +671,9 @@ class BuyerService:
                 INSERT INTO blast_queue (
                     id, lead_id, organization_id, status,
                     recipient_count, sent_count, created_at
-                ) VALUES ($1, $2, $3, 'pending', $4, 0, $5)
-                ON CONFLICT (lead_id) WHERE status IN ('pending', 'in_progress')
+                ) VALUES ($1, $2, $3, 'awaiting_approval', $4, 0, $5)
+                ON CONFLICT (lead_id) WHERE status IN
+                    ('awaiting_approval', 'pending', 'in_progress')
                     AND lead_id IS NOT NULL
                 DO NOTHING
                 RETURNING id, lead_id, organization_id, status, recipient_count, created_at
@@ -678,7 +688,8 @@ class BuyerService:
                     SELECT id, lead_id, organization_id, status, recipient_count,
                            created_at
                     FROM blast_queue
-                    WHERE lead_id = $1 AND status IN ('pending', 'in_progress')
+                    WHERE lead_id = $1
+                      AND status IN ('awaiting_approval', 'pending', 'in_progress')
                     """,
                     lead_id,
                 )
@@ -704,23 +715,32 @@ class BuyerService:
                     str(uuid.uuid4()), blast_id, buyer["id"], buyer["email"],
                 )
 
-        # Register the in-app background task: run the blast after the
-        # response is sent. Prefer the per-call handle (router dependency),
-        # falling back to the service-level one (threaded from the calling
-        # router through documenso/leads service layers).
-        bg = background_tasks or self.background_tasks
-        if bg is not None:
-            bg.add_task(process_buyer_blast, blast_id)
+        # In-app notifications (best-effort):
+        # - awaiting_approval: buyers matched, so an admin must approve the
+        #   distribution. Mandatory tier — the queue is now a human gate.
+        # - zero_recipients: nothing matched, so the queued blast can never be
+        #   approved. Emitted at enqueue so the team sees the silent failure;
+        #   the per-recipient dedupe key (lead id) keeps retries silent.
+        try:
+            from notifications.service import NotificationService
 
-        # In-app notification (best-effort): a contract went Under Contract
-        # with zero buyers subscribed to its market — the silent-failure case
-        # the team must see. Emitted whenever the recipient snapshot is empty;
-        # the per-recipient dedupe key (lead id) keeps retries silent.
-        if not buyers:
-            try:
-                from notifications.service import NotificationService
-
-                await NotificationService(self.db).emit(
+            notifier = NotificationService(self.db)
+            if buyers:
+                await notifier.emit(
+                    event_type="blast.awaiting_approval",
+                    organization_id=blast_org,
+                    title="Buyer blast awaiting approval",
+                    body=(
+                        f"The signed contract for "
+                        f"{lead['address'] or 'the property'} matched "
+                        f"{len(buyers)} buyer(s). Approve it to send."
+                    ),
+                    entity_type="lead",
+                    entity_id=lead_id,
+                    link="/admin/buyers",
+                )
+            else:
+                await notifier.emit(
                     event_type="blast.zero_recipients",
                     organization_id=blast_org,
                     title="No buyers matched this market",
@@ -732,20 +752,144 @@ class BuyerService:
                     entity_id=lead_id,
                     link="/admin/buyers",
                 )
-            except Exception:
-                logger.exception(
-                    "Zero-recipient notification emit failed for lead %s (best-effort)",
-                    lead_id,
-                )
+        except Exception:
+            logger.exception(
+                "Blast queue notification emit failed for lead %s (best-effort)",
+                lead_id,
+            )
 
         return {
             "blast_id": blast_id,
             "lead_id": lead_id,
             "organization_id": blast_org,
-            "status": "pending",
+            "status": "awaiting_approval",
             "recipient_count": len(buyers),
             "created_at": now,
         }
+
+    async def approve_blast(
+        self,
+        blast_id: str,
+        organization_id: Optional[str] = None,
+        background_tasks: Optional[BackgroundTasks] = None,
+    ) -> Optional[dict]:
+        """
+        Approve a queued blast and dispatch the email worker.
+
+        Admin-only (enforced by the router). The CAS on `status` means only one
+        approval can win, so a double-click or two admins cannot double-send.
+        A blast with zero matched buyers stays in the queue but cannot be
+        approved — the history table disables the button and this raises a
+        state error if called anyway.
+
+        Returns the blast row (status 'pending'), or None when the blast does
+        not exist / is out of the caller's organization.
+        """
+        row = await self._load_blast_row(blast_id, organization_id)
+        if row is None:
+            return None
+        self._require_awaiting_approval(row)
+        if int(row["recipient_count"] or 0) <= 0:
+            raise BuyerBlastStateError(
+                "This blast has no matching buyers — add buyer markets before "
+                "approving it."
+            )
+
+        org_clause = " AND organization_id = $2" if organization_id else ""
+        params: list = [blast_id, organization_id] if organization_id else [blast_id]
+        changed = await self.db.execute(
+            f"""
+            UPDATE blast_queue
+            SET status = 'pending'
+            WHERE id = $1 AND status = 'awaiting_approval'{org_clause}
+            """,
+            *params,
+        )
+        if int(changed.split()[-1]) == 0:
+            # Lost a concurrent approval/cancel race.
+            raise BuyerBlastStateError(
+                "This blast was already approved or cancelled."
+            )
+
+        if background_tasks is not None:
+            background_tasks.add_task(process_buyer_blast, blast_id)
+
+        return {
+            "blast_id": row["id"],
+            "lead_id": row["lead_id"],
+            "organization_id": row["organization_id"],
+            "status": "pending",
+            "recipient_count": row["recipient_count"],
+            "created_at": row["created_at"],
+        }
+
+    async def cancel_blast(
+        self,
+        blast_id: str,
+        organization_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """
+        Cancel a blast that is still awaiting approval.
+
+        Only `awaiting_approval` rows can be cancelled — a send that is already
+        pending/in_progress cannot be recalled. Returns the blast row (status
+        'cancelled'), or None when the blast does not exist / is out of org.
+        """
+        row = await self._load_blast_row(blast_id, organization_id)
+        if row is None:
+            return None
+        self._require_awaiting_approval(row)
+
+        now = datetime.now(timezone.utc).isoformat()
+        org_clause = " AND organization_id = $3" if organization_id else ""
+        params: list = [blast_id, now]
+        if organization_id:
+            params.append(organization_id)
+        changed = await self.db.execute(
+            f"""
+            UPDATE blast_queue
+            SET status = 'cancelled', completed_at = $2, error = 'cancelled by admin'
+            WHERE id = $1 AND status = 'awaiting_approval'{org_clause}
+            """,
+            *params,
+        )
+        if int(changed.split()[-1]) == 0:
+            raise BuyerBlastStateError(
+                "This blast was already approved or cancelled."
+            )
+
+        return {
+            "blast_id": row["id"],
+            "lead_id": row["lead_id"],
+            "organization_id": row["organization_id"],
+            "status": "cancelled",
+            "recipient_count": row["recipient_count"],
+            "created_at": row["created_at"],
+        }
+
+    async def _load_blast_row(
+        self, blast_id: str, organization_id: Optional[str] = None
+    ) -> Optional[dict]:
+        """Load the queue row the approval state machine acts on."""
+        org_clause = " AND organization_id = $2" if organization_id else ""
+        params: list = [blast_id, organization_id] if organization_id else [blast_id]
+        row = await self.db.fetchrow(
+            f"""
+            SELECT id, lead_id, organization_id, status, recipient_count,
+                   sent_count, created_at, started_at, completed_at
+            FROM blast_queue
+            WHERE id = $1{org_clause}
+            """,
+            *params,
+        )
+        return dict(row) if row is not None else None
+
+    @staticmethod
+    def _require_awaiting_approval(row: dict) -> None:
+        if row["status"] != "awaiting_approval":
+            raise BuyerBlastStateError(
+                "Only a blast awaiting approval can be approved or cancelled."
+            )
 
     async def advance_lead_after_blast(self, lead_id: str, changed_at: str) -> bool:
         """
