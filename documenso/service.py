@@ -1520,8 +1520,9 @@ class OfferService:
         Also mirrors status into the documents audit trail when a matching
         envelope row exists (idempotent for pre-library documents).
 
-        `background_tasks` (FastAPI BackgroundTasks from the webhook route)
-        carries the buyer-blast task registered by enqueue_blast.
+        Buyer distribution is no longer automatic: completion queues a blast
+        that stays awaiting admin approval, so `background_tasks` is accepted
+        for route compatibility and carries no send task.
         """
         # Extract event type and data payload structure from Documenso webhook
         event_type = body.get("event") or body.get("type", "")
@@ -1683,19 +1684,19 @@ class OfferService:
                             )
 
                 if claimed:
-                    # Automated buyer blast: every buyer whose markets contain
-                    # this lead's market gets emailed by the background worker.
-                    # Fires only for the winning transition. Best-effort and
-                    # idempotent — failures never fail the webhook ACK,
-                    # mirroring the archive step below. Runs AFTER the
-                    # transaction commits (enqueue_blast acquires its own
+                    # Queue a buyer blast for admin approval: every buyer whose
+                    # markets contain this lead's market is snapshotted, but
+                    # nothing is emailed until an admin approves the blast on
+                    # the Buyers page. Fires only for the winning transition.
+                    # Best-effort and idempotent — failures never fail the
+                    # webhook ACK, mirroring the archive step below. Runs AFTER
+                    # the transaction commits (enqueue_blast acquires its own
                     # connection).
                     try:
                         from buyers.service import BuyerService
                         await BuyerService(self.db).enqueue_blast(
                             lead_row["id"],
                             organization_id=lead_row["organization_id"],
-                            background_tasks=background_tasks,
                         )
                     except Exception:
                         logger.exception(

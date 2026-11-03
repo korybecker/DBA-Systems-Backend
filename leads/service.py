@@ -649,19 +649,19 @@ class LeadService:
                 """, str(uuid.uuid4()), lead_id, current_stage, kanban_stage, operator_id, now)
                 advanced_to_under_contract = kanban_stage == "Under Contract"
 
-        # Automated buyer blast: the moment a lead transitions INTO Under
-        # Contract, every buyer whose markets contain this lead's market gets
-        # emailed by the background task. Fires only on actual transitions
-        # (no-op re-sets to the same stage skip). Best-effort and idempotent —
-        # a blast failure never fails the stage update. Runs AFTER the
-        # transaction commits (enqueue_blast acquires its own connection).
+        # Buyer blast approval queue: the moment a lead transitions INTO Under
+        # Contract, every buyer whose markets contain this lead's market is
+        # snapshotted into a blast awaiting admin approval. Nothing is emailed
+        # until the blast is approved on the Buyers page. Fires only on actual
+        # transitions (no-op re-sets to the same stage skip). Best-effort and
+        # idempotent — a blast failure never fails the stage update. Runs AFTER
+        # the transaction commits (enqueue_blast acquires its own connection).
         if advanced_to_under_contract:
             try:
                 from buyers.service import BuyerService
                 await BuyerService(self.db).enqueue_blast(
                     lead_id,
                     organization_id=organization_id,
-                    background_tasks=background_tasks,
                 )
             except Exception:
                 logger.exception(

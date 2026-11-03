@@ -79,9 +79,16 @@ from buyers.schemas import (
     BuyerUpdateRequest,
     VALID_BUYER_SOURCES,
 )
-from buyers.service import BuyerEmailTakenError, BuyerService, parse_address_market
+from buyers.service import (
+    BuyerBlastStateError,
+    BuyerEmailTakenError,
+    BuyerService,
+    parse_address_market,
+)
 from buyers.tasks import process_buyer_blast
 from buyers.router import (
+    approve_blast,
+    cancel_blast,
     create_buyer as router_create_buyer,
     delete_buyer as router_delete_buyer,
     list_buyers as router_list_buyers,
@@ -245,17 +252,21 @@ class FakeDB:
         # enqueue_blast idempotency gate
         if "FROM blast_queue WHERE lead_id = $1" in q and "status IN" in q:
             for row in self.blast_queue.values():
-                if row["lead_id"] == params[0] and row["status"] in ("pending", "in_progress"):
+                if row["lead_id"] == params[0] and row["status"] in (
+                    "awaiting_approval", "pending", "in_progress"
+                ):
                     return dict(row)
             return None
         # enqueue_blast insert with the partial unique index via ON CONFLICT
         if "INSERT INTO blast_queue" in q and "ON CONFLICT" in q:
             for row in self.blast_queue.values():
-                if row["lead_id"] == params[1] and row["status"] in ("pending", "in_progress"):
+                if row["lead_id"] == params[1] and row["status"] in (
+                    "awaiting_approval", "pending", "in_progress"
+                ):
                     return None  # conflict -> DO NOTHING (no row)
             new_row = {
                 "id": params[0], "lead_id": params[1], "organization_id": params[2],
-                "status": "pending", "recipient_count": params[3], "sent_count": 0,
+                "status": "awaiting_approval", "recipient_count": params[3], "sent_count": 0,
                 "error": None, "created_at": params[4], "started_at": None,
                 "completed_at": None,
             }
@@ -271,8 +282,8 @@ class FakeDB:
             row["contract_signed_at"] = row.get("contract_signed_at") or params[1]
             row["updated_at"] = params[1]
             return {"id": row["id"]}
-        # get_blast (org-scoped optional)
-        if "SELECT * FROM blast_queue WHERE id = $1" in q:
+        # get_blast / _load_blast_row (org-scoped optional)
+        if "FROM blast_queue WHERE id = $1" in q:
             row = self.blast_queue.get(params[0])
             if not row:
                 return None
@@ -388,11 +399,11 @@ class FakeDB:
             }
             return "INSERT 0 1"
         if q.startswith("INSERT INTO blast_queue"):
-            # SQL inlines 'pending' and sent_count 0: params are
+            # SQL inlines 'awaiting_approval' and sent_count 0: params are
             # (id, lead_id, organization_id, recipient_count, created_at)
             self.blast_queue[params[0]] = {
                 "id": params[0], "lead_id": params[1], "organization_id": params[2],
-                "status": "pending", "recipient_count": params[3], "sent_count": 0,
+                "status": "awaiting_approval", "recipient_count": params[3], "sent_count": 0,
                 "error": None, "created_at": params[4], "started_at": None,
                 "completed_at": None,
             }
@@ -512,12 +523,33 @@ class FakeDB:
                 row["contract_signed_at"] = params[2]
             row["updated_at"] = params[3]
             return "UPDATE 1"
-        if "UPDATE blast_queue SET status = 'completed'" in q:
+        if "UPDATE blast_queue SET status = 'cancelled', completed_at = $2, error = 'superseded" in q:
             # force-resend: retire any active blast so a fresh one can insert
             for row in self.blast_queue.values():
-                if row["lead_id"] == params[0] and row["status"] in ("pending", "in_progress"):
-                    row["status"] = "completed"
+                if row["lead_id"] == params[0] and row["status"] in (
+                    "awaiting_approval", "pending", "in_progress"
+                ):
+                    row["status"] = "cancelled"
                     row["completed_at"] = params[1]
+                    row["error"] = "superseded by a new blast"
+            return "UPDATE 1"
+        if "UPDATE blast_queue SET status = 'pending'" in q and "status = 'awaiting_approval'" in q:
+            row = self.blast_queue.get(params[0])
+            if not row or row.get("status") != "awaiting_approval":
+                return "UPDATE 0"
+            if len(params) > 1 and row.get("organization_id") != params[1]:
+                return "UPDATE 0"
+            row["status"] = "pending"
+            return "UPDATE 1"
+        if "UPDATE blast_queue SET status = 'cancelled', completed_at = $2, error = 'cancelled by admin'" in q:
+            row = self.blast_queue.get(params[0])
+            if not row or row.get("status") != "awaiting_approval":
+                return "UPDATE 0"
+            if len(params) > 2 and row.get("organization_id") != params[2]:
+                return "UPDATE 0"
+            row["status"] = "cancelled"
+            row["completed_at"] = params[1]
+            row["error"] = "cancelled by admin"
             return "UPDATE 1"
         if "UPDATE leads SET contract_signed_at = COALESCE" in q:
             # repeated completion: refresh the signed-at ratchet only
@@ -783,10 +815,10 @@ def test_match_buyers_includes_nationwide_buyer_for_any_market():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 4. enqueue_blast: task-queue pattern (queue + 202 shape + background task)
+# 4. enqueue_blast: approval-queue pattern (queue + 202 shape, no auto-send)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def test_enqueue_blast_creates_queue_recipients_and_registers_task():
+def test_enqueue_blast_creates_queue_recipients_and_waits_for_approval():
     async def run():
         db = FakeDB()
         _seed_markets(db)
@@ -796,15 +828,13 @@ def test_enqueue_blast_creates_queue_recipients_and_registers_task():
 
         result = await service.enqueue_blast("lead-1", organization_id="org-1")
 
-        assert result["status"] == "pending"
+        assert result["status"] == "awaiting_approval"
         assert result["recipient_count"] == 2
-        # One in-app background task registered (runs after the response)
-        assert len(bg.tasks) == 1
-        assert bg.tasks[0].func is process_buyer_blast
-        assert bg.tasks[0].args == (result["blast_id"],)
+        # Nothing is dispatched at enqueue time.
+        assert bg.tasks == []
         blast = db.blast_queue[result["blast_id"]]
         assert blast["organization_id"] == "org-1"
-        assert blast["status"] == "pending"
+        assert blast["status"] == "awaiting_approval"
         recipients = [r for r in db.blast_recipients.values()]
         assert len(recipients) == 2
         assert {r["email"] for r in recipients} == {"nash@example.com", "tn@example.com"}
@@ -812,7 +842,7 @@ def test_enqueue_blast_creates_queue_recipients_and_registers_task():
     asyncio.run(run())
 
 
-def test_enqueue_blast_without_background_tasks_skips_registration():
+def test_enqueue_blast_without_background_tasks_still_queues():
     async def run():
         db = FakeDB()
         _seed_markets(db)
@@ -821,9 +851,8 @@ def test_enqueue_blast_without_background_tasks_skips_registration():
 
         result = await service.enqueue_blast("lead-1", organization_id="org-1")
 
-        assert result["status"] == "pending"
+        assert result["status"] == "awaiting_approval"
         assert result["recipient_count"] == 2
-        # Queue rows exist but no task is registered — caller dispatches manually.
         assert db.blast_queue[result["blast_id"]]["lead_id"] == "lead-1"
 
     asyncio.run(run())
@@ -834,14 +863,15 @@ def test_enqueue_blast_idempotency_gate_returns_existing():
         db = FakeDB()
         _seed_markets(db)
         db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201")
-        db.add_blast("blast-1", lead_id="lead-1", status="in_progress")
+        db.add_blast("blast-1", lead_id="lead-1", status="awaiting_approval")
         bg = BackgroundTasks()
         service = BuyerService(db, background_tasks=bg)
 
         result = await service.enqueue_blast("lead-1", organization_id="org-1")
 
         assert result["blast_id"] == "blast-1"
-        assert bg.tasks == []  # no new task registered
+        assert result["status"] == "awaiting_approval"
+        assert bg.tasks == []  # no dispatch is ever registered at enqueue
 
     asyncio.run(run())
 
@@ -858,8 +888,9 @@ def test_enqueue_blast_force_bypasses_gate():
         result = await service.enqueue_blast("lead-1", organization_id="org-1", force=True)
 
         assert result["blast_id"] != "blast-1"
-        assert len(bg.tasks) == 1
-        assert bg.tasks[0].args == (result["blast_id"],)
+        assert result["status"] == "awaiting_approval"
+        assert bg.tasks == []
+        assert db.blast_queue["blast-1"]["status"] == "cancelled"
         assert len([r for r in db.blast_recipients.values()]) == 2
 
     asyncio.run(run())
@@ -881,8 +912,7 @@ def test_enqueue_blast_two_calls_produce_one_blast_row():
 
         assert len(db.blast_queue) == 1
         assert first["blast_id"] == second["blast_id"]
-        # Only the winner registered a dispatch task.
-        assert len(bg.tasks) == 1
+        assert bg.tasks == []
 
     asyncio.run(run())
 
@@ -894,6 +924,113 @@ def test_enqueue_blast_missing_lead_returns_none():
         service = BuyerService(db)
 
         assert await service.enqueue_blast("nope", organization_id="org-1") is None
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4b. approve / cancel: the human gate before any email is sent
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_approve_blast_moves_to_pending_and_registers_task():
+    async def run():
+        db = FakeDB()
+        _seed_markets(db)
+        db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201")
+        service = BuyerService(db)
+        queued = await service.enqueue_blast("lead-1", organization_id="org-1")
+
+        bg = BackgroundTasks()
+        approved = await service.approve_blast(
+            queued["blast_id"], organization_id="org-1", background_tasks=bg,
+        )
+
+        assert approved["status"] == "pending"
+        assert db.blast_queue[queued["blast_id"]]["status"] == "pending"
+        assert len(bg.tasks) == 1
+        assert bg.tasks[0].func is process_buyer_blast
+        assert bg.tasks[0].args == (queued["blast_id"],)
+
+    asyncio.run(run())
+
+
+def test_approve_blast_rejects_zero_recipients():
+    async def run():
+        db = FakeDB()
+        # No buyers seeded for this market.
+        db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201")
+        service = BuyerService(db)
+        queued = await service.enqueue_blast("lead-1", organization_id="org-1")
+        assert queued["recipient_count"] == 0
+
+        try:
+            await service.approve_blast(queued["blast_id"], organization_id="org-1")
+        except BuyerBlastStateError:
+            pass
+        else:
+            raise AssertionError("expected BuyerBlastStateError")
+
+        # Still queued, not silently completed.
+        assert db.blast_queue[queued["blast_id"]]["status"] == "awaiting_approval"
+
+    asyncio.run(run())
+
+
+def test_approve_blast_conflicts_when_not_awaiting_approval():
+    async def run():
+        db = FakeDB()
+        db.add_blast("blast-1", lead_id="lead-1", status="completed")
+        service = BuyerService(db)
+
+        try:
+            await service.approve_blast("blast-1", organization_id="org-1")
+        except BuyerBlastStateError:
+            pass
+        else:
+            raise AssertionError("expected BuyerBlastStateError")
+
+    asyncio.run(run())
+
+
+def test_approve_blast_missing_returns_none():
+    async def run():
+        db = FakeDB()
+        service = BuyerService(db)
+        assert await service.approve_blast("nope", organization_id="org-1") is None
+
+    asyncio.run(run())
+
+
+def test_cancel_blast_marks_cancelled_without_sending():
+    async def run():
+        db = FakeDB()
+        _seed_markets(db)
+        db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201")
+        service = BuyerService(db)
+        queued = await service.enqueue_blast("lead-1", organization_id="org-1")
+
+        cancelled = await service.cancel_blast(queued["blast_id"], organization_id="org-1")
+
+        assert cancelled["status"] == "cancelled"
+        row = db.blast_queue[queued["blast_id"]]
+        assert row["status"] == "cancelled"
+        assert row["completed_at"] is not None
+
+    asyncio.run(run())
+
+
+def test_cancel_blast_rejects_already_approved():
+    async def run():
+        db = FakeDB()
+        db.add_blast("blast-1", lead_id="lead-1", status="pending")
+        service = BuyerService(db)
+
+        try:
+            await service.cancel_blast("blast-1", organization_id="org-1")
+        except BuyerBlastStateError:
+            pass
+        else:
+            raise AssertionError("expected BuyerBlastStateError")
 
     asyncio.run(run())
 
@@ -1148,26 +1285,79 @@ def test_signup_buyer_duplicate_409_rfc7807():
     asyncio.run(run())
 
 
-def test_trigger_blast_202_shape():
+def test_trigger_blast_202_shape_queues_for_approval():
     async def run():
         db = FakeDB()
         db.add_buyer("b-1", email="a@example.com")
         db.add_market("m-1", buyer_id="b-1", state="TN", city="Nashville")
         db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201")
-        bg = BackgroundTasks()
         result = await trigger_blast(
             _request(db), "lead-1", BlastTriggerRequest(force=False),
-            background_tasks=bg,
             current_user=_admin_user(),
         )
 
         assert result.blast_id
         assert result.lead_id == "lead-1"
-        assert result.status == "pending"
+        assert result.status == "awaiting_approval"
         assert result.recipient_count == 1
-        # The 202 response carries the blast; the emails run as a background task.
-        assert len(bg.tasks) == 1
-        assert bg.tasks[0].args == (result.blast_id,)
+        # No send task is registered until an admin approves the blast.
+        assert db.blast_queue[result.blast_id]["status"] == "awaiting_approval"
+
+    asyncio.run(run())
+
+
+def test_approve_blast_route_dispatches_or_409s():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="a@example.com")
+        db.add_market("m-1", buyer_id="b-1", state="TN", city="Nashville")
+        db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201")
+        queued = await trigger_blast(
+            _request(db), "lead-1", BlastTriggerRequest(),
+            current_user=_admin_user(),
+        )
+
+        bg = BackgroundTasks()
+        approved = await approve_blast(
+            _request(db), queued.blast_id,
+            background_tasks=bg,
+            current_user=_admin_user(),
+        )
+        assert approved.status == "pending"
+        assert bg.tasks[0].args == (queued.blast_id,)
+
+        # A second approval loses the CAS and surfaces RFC 7807 409.
+        try:
+            await approve_blast(
+                _request(db), queued.blast_id,
+                background_tasks=BackgroundTasks(),
+                current_user=_admin_user(),
+            )
+            raise AssertionError("expected HTTPException")
+        except HTTPException as e:
+            assert e.status_code == 409
+            assert e.detail["type"] == "https://dba-system.example.com/errors/conflict"
+            assert e.detail["status"] == 409
+
+    asyncio.run(run())
+
+
+def test_cancel_blast_route_marks_cancelled():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="a@example.com")
+        db.add_market("m-1", buyer_id="b-1", state="TN", city="Nashville")
+        db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201")
+        queued = await trigger_blast(
+            _request(db), "lead-1", BlastTriggerRequest(),
+            current_user=_admin_user(),
+        )
+
+        cancelled = await cancel_blast(
+            _request(db), queued.blast_id, current_user=_admin_user(),
+        )
+        assert cancelled.status == "cancelled"
+        assert db.blast_queue[queued.blast_id]["status"] == "cancelled"
 
     asyncio.run(run())
 
@@ -1178,7 +1368,6 @@ def test_trigger_blast_missing_lead_404_rfc7807():
         try:
             await trigger_blast(
                 _request(db), "nope", BlastTriggerRequest(),
-                background_tasks=BackgroundTasks(),
                 current_user=_admin_user(),
             )
             raise AssertionError("expected HTTPException")
@@ -1259,9 +1448,12 @@ def test_update_lead_stage_to_under_contract_enqueues_blast():
         )
 
         assert lead["kanban_stage"] == "Under Contract"
-        assert len(bg.tasks) == 1
-        blast_id = bg.tasks[0].args[0]
+        # The blast is queued for approval; nothing is dispatched automatically.
+        assert bg.tasks == []
+        assert len(db.blast_queue) == 1
+        blast_id = next(iter(db.blast_queue))
         assert db.blast_queue[blast_id]["lead_id"] == "lead-1"
+        assert db.blast_queue[blast_id]["status"] == "awaiting_approval"
         assert len([r for r in db.blast_recipients.values() if r["blast_id"] == blast_id]) == 2
 
     asyncio.run(run())
@@ -1400,11 +1592,14 @@ def test_documenso_webhook_enqueues_blast_once_across_redelivery():
         await service.handle_webhook(_webhook("doc-1"), background_tasks=bg)
 
         assert db.leads["lead-1"]["kanban_stage"] == "Under Contract"
-        assert len(bg.tasks) == 1
+        # No email is sent at webhook time: the blast waits for admin approval.
+        assert bg.tasks == []
         blob_history = [h for h in db.lead_stage_history if h.get("to_stage") == "Under Contract"]
         assert len(blob_history) == 1  # compare-and-swap: transitioned once
-        blast_id = bg.tasks[0].args[0]
+        assert len(db.blast_queue) == 1
+        blast_id = next(iter(db.blast_queue))
         assert db.blast_queue[blast_id]["lead_id"] == "lead-1"
+        assert db.blast_queue[blast_id]["status"] == "awaiting_approval"
         assert len([r for r in db.blast_recipients.values() if r["blast_id"] == blast_id]) == 2
 
     asyncio.run(run())
@@ -1417,17 +1612,19 @@ def test_documenso_webhook_blast_failure_does_not_break_ack():
                     kanban_stage="Offer Submitted", documenso_document_id="doc-1")
         db.add_document("d-1", documenso_document_id="doc-1", lead_id="lead-1")
 
-        # A BackgroundTasks whose add_task blows up simulates a broken task
-        # registration — the hook must swallow it (webhook ACK contract:
-        # blast failures never fail the ACK).
-        class ExplodingBackgroundTasks(BackgroundTasks):
-            def add_task(self, func, *args, **kwargs):
-                raise RuntimeError("worker unavailable")
+        # A failing queue write must never fail the webhook ACK (Documenso
+        # would retry forever); the lead still transitions Under Contract.
+        original = BuyerService.enqueue_blast
 
-        service = OfferService(db, documenso_svc=FakeDocumenso(), storage=FakeStorage())
-        await service.handle_webhook(
-            _webhook("doc-1"), background_tasks=ExplodingBackgroundTasks()
-        )
+        async def exploding_enqueue(self, *args, **kwargs):
+            raise RuntimeError("queue unavailable")
+
+        BuyerService.enqueue_blast = exploding_enqueue
+        try:
+            service = OfferService(db, documenso_svc=FakeDocumenso(), storage=FakeStorage())
+            await service.handle_webhook(_webhook("doc-1"), background_tasks=BackgroundTasks())
+        finally:
+            BuyerService.enqueue_blast = original
 
         assert db.leads["lead-1"]["kanban_stage"] == "Under Contract"
 
@@ -1681,3 +1878,31 @@ def test_migration_055_adds_blast_queue_unique_index():
     assert "UPDATE blast_queue SET status = 'failed'" in sql
     assert "CREATE UNIQUE INDEX IF NOT EXISTS idx_blast_queue_active_lead" in sql
     assert "WHERE status IN ('pending', 'in_progress') AND lead_id IS NOT NULL" in sql
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Migration 070 — blast approval gate
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_migration_070_widens_status_and_active_index():
+    import importlib.util as _ilu
+
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "db", "migrations", "070_blast_approval_queue.py",
+    )
+    spec = _ilu.spec_from_file_location("migration_070", path)
+    module = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert module.MIGRATION_VERSION == 70
+    assert module.MIGRATION_NAME == "blast_approval_queue"
+    sql = " ".join(" ".join(s.split()) for s in module.get_migration_sql())
+    assert "blast_queue_status_check" in sql
+    assert "'awaiting_approval'" in sql
+    assert "'cancelled'" in sql
+    assert "DROP INDEX IF EXISTS idx_blast_queue_active_lead" in sql
+    assert (
+        "WHERE status IN ('awaiting_approval', 'pending', 'in_progress')"
+        in sql
+    )

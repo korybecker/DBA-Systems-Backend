@@ -14,7 +14,9 @@ Endpoints:
 - POST   /api/buyers/from-lead/{lead_id}  PROSPECT (power-dialer upgrade)
 - PATCH  /api/buyers/{buyer_id}   ADMIN
 - DELETE /api/buyers/{buyer_id}   ADMIN (soft-delete)
-- POST   /api/buyers/blasts/{lead_id}   ADMIN -> 202 Accepted (task queue)
+- POST   /api/buyers/blasts/{lead_id}   ADMIN -> 202 Accepted (approval queue)
+- POST   /api/buyers/blasts/{blast_id}/approve  ADMIN -> 202 (dispatch)
+- POST   /api/buyers/blasts/{blast_id}/cancel   ADMIN (dismiss a queued blast)
 - GET    /api/buyers/blasts       ADMIN (blast history)
 """
 
@@ -37,7 +39,12 @@ from buyers.schemas import (
     BuyerSignupRequest,
     BuyerUpdateRequest,
 )
-from buyers.service import BuyerEmailTakenError, BuyerLeadIncompleteError, BuyerService
+from buyers.service import (
+    BuyerBlastStateError,
+    BuyerEmailTakenError,
+    BuyerLeadIncompleteError,
+    BuyerService,
+)
 from core.deps import get_db, require_admin, require_prospect_access
 from core.errors import problem as create_problem_detail
 from core.ratelimit import rate_limit
@@ -249,33 +256,32 @@ async def create_buyer_from_lead(
     "/blasts/{lead_id}",
     response_model=BlastResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Trigger a buyer blast for a lead (admin)",
+    summary="Queue a buyer blast for a lead (admin)",
     description=(
-        "Queues a buyer blast for a lead and returns 202 Accepted — the emails "
-        "are sent by the in-app BackgroundTask after the response. Default "
-        "idempotency: a lead with a pending/in_progress blast gets the existing "
-        "blast back. force=true bypasses the gate for genuine resends."
+        "Queues a buyer blast for admin approval and returns 202 Accepted — "
+        "no email is sent until POST /api/buyers/blasts/{blast_id}/approve. "
+        "Default idempotency: a lead with an active (awaiting/pending/"
+        "in_progress) blast gets the existing blast back. force=true cancels "
+        "the active blast and queues a fresh one for genuine resends."
     ),
 )
 async def trigger_blast(
     request: Request,
     lead_id: str,
     data: BlastTriggerRequest,
-    background_tasks: BackgroundTasks,
     current_user: dict = Depends(require_admin),
 ):
     """
     POST /api/buyers/blasts/{lead_id}
 
-    Admin-only manual blast trigger (task-queue pattern). Returns 202 Accepted
-    with the blast row; the background task sends the emails.
+    Admin-only manual blast queue (approval gate). Returns 202 Accepted with
+    the blast row; nothing is sent until an admin approves it.
     """
     service = BuyerService(get_db(request))
     blast = await service.enqueue_blast(
         lead_id,
         organization_id=current_user.get("organization_id"),
         force=data.force,
-        background_tasks=background_tasks,
     )
     if blast is None:
         raise HTTPException(
@@ -285,6 +291,111 @@ async def trigger_blast(
                 error_type="https://dba-system.example.com/errors/not-found",
                 title="Resource Not Found",
                 detail=f"Lead with id '{lead_id}' does not exist.",
+                instance=request.url.path,
+            ),
+        )
+    return BlastResponse(**blast)
+
+
+@router.post(
+    "/blasts/{blast_id}/approve",
+    response_model=BlastResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Approve a queued buyer blast and send it (admin)",
+    description=(
+        "Moves a blast from awaiting_approval to pending and registers the "
+        "email BackgroundTask. Returns 409 when the blast is no longer awaiting "
+        "approval or matched zero buyers."
+    ),
+)
+async def approve_blast(
+    request: Request,
+    blast_id: str,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    POST /api/buyers/blasts/{blast_id}/approve
+
+    Admin-only approval: the human checkpoint between a signed contract and the
+    buyer emails. Zero-recipient blasts stay queued but cannot be approved.
+    """
+    service = BuyerService(get_db(request))
+    try:
+        blast = await service.approve_blast(
+            blast_id,
+            organization_id=current_user.get("organization_id"),
+            background_tasks=background_tasks,
+        )
+    except BuyerBlastStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=create_problem_detail(
+                status_code=409,
+                error_type="https://dba-system.example.com/errors/conflict",
+                title="Conflict",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    if blast is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Blast with id '{blast_id}' does not exist.",
+                instance=request.url.path,
+            ),
+        )
+    return BlastResponse(**blast)
+
+
+@router.post(
+    "/blasts/{blast_id}/cancel",
+    response_model=BlastResponse,
+    summary="Cancel a buyer blast awaiting approval (admin)",
+    description=(
+        "Dismisses a queued blast without emailing anyone. Only "
+        "awaiting_approval blasts can be cancelled; 409 otherwise."
+    ),
+)
+async def cancel_blast(
+    request: Request,
+    blast_id: str,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    POST /api/buyers/blasts/{blast_id}/cancel
+
+    Admin-only dismissal of a queued blast. Returns the cancelled blast row.
+    """
+    service = BuyerService(get_db(request))
+    try:
+        blast = await service.cancel_blast(
+            blast_id,
+            organization_id=current_user.get("organization_id"),
+        )
+    except BuyerBlastStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=create_problem_detail(
+                status_code=409,
+                error_type="https://dba-system.example.com/errors/conflict",
+                title="Conflict",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    if blast is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Blast with id '{blast_id}' does not exist.",
                 instance=request.url.path,
             ),
         )
