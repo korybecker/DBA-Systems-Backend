@@ -124,6 +124,10 @@ PIPELINE_SKIP_EDGES: frozenset[tuple[str, str]] = frozenset({
 VALID_LEAD_SOURCES = frozenset({
     "Agent Listing",
     "Zillow",
+    "Realtor.com",
+    "Homes.com",
+    "Trulia",
+    "Redfin",
     "Propwire",
     "Propwire Buyer",
     "DealMachine",

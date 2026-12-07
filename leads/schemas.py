@@ -59,11 +59,15 @@ class WebhookIngestRequest(BaseModel):
     raw_description: Optional[str] = Field(None, description="Raw listing description")
     owner_name: Optional[str] = Field(None, description="Seller/owner name for Off-Market leads")
     owner_phone: Optional[str] = Field(None, description="Seller/owner phone for Off-Market leads")
-    lead_source: Optional[str] = Field(None, description="Lead origin channel (Zillow, Propwire, Referral, etc.)")
+    lead_source: Optional[str] = Field(None, description="Lead origin channel (Zillow, Realtor.com, Homes.com, Trulia, etc.)")
+    source: Optional[str] = Field(None, max_length=50, description="Scraper platform/source (Zillow, Realtor.com, Homes.com, Trulia)")
     agent_id: Optional[str] = Field(None, description="UUID of the referring agent")
     agent_name: Optional[str] = Field(None, description="Full name of the listing agent from bookmarklet")
     agent_email: Optional[str] = Field(None, description="Email of the listing agent from bookmarklet")
-    agent_phone: Optional[str] = Field(None, description="Phone of the listing agent from bookmarklet")
+    agent_phone: Optional[str] = Field(None, description="Direct phone of the listing agent from bookmarklet")
+    agent_broker_phone: Optional[str] = Field(None, description="Broker/office phone when the source only exposes the office line")
+    agent_broker: Optional[str] = Field(None, max_length=200, description="Listing brokerage/office name")
+    agent_license: Optional[str] = Field(None, max_length=50, description="Agent real-estate license number when exposed")
     kanban_stage: Optional[str] = Field(None, description="Kanban stage override; if 'Agent Listing' the lead enters that stage, otherwise defaults to 'Ingested'")
 
     @field_validator('listed_price', mode='before')
@@ -79,7 +83,16 @@ class WebhookIngestRequest(BaseModel):
 
 class WebhookIngestResponse(BaseModel):
     """Response model for POST /api/webhook/ingest."""
+
     lead_id: str
+    lead_created: bool = False
+    agent_id: Optional[str] = None
+    agent_created: bool = False
+    agent_restored: bool = False
+    agent_name: Optional[str] = None
+    phone_filled: bool = False
+    phone_type: Optional[str] = None
+    email_filled: bool = False
 
 
 class LeadSignupRequest(BaseModel):

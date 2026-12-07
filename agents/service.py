@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
 import asyncpg
+from asyncpg import exceptions as asyncpg_exceptions
 
 from core.models import DEFAULT_ORG_ID
 from core.phone import phone_key
@@ -22,6 +24,28 @@ from db.system_lists import SYSTEM_LIST_IDS_SET
 from twilio_integration.service import get_twilio_service
 
 logger = logging.getLogger(__name__)
+
+
+# Credential suffixes that vary between portals but do not change the person.
+_NAME_SUFFIX_RE = re.compile(
+    r"\b(?:pa|pllc|llc|inc|realtor|realtors|crs|gri|abr|sres|mrp|sfr|epro)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_person_name(name: Optional[str]) -> str:
+    """Lowercase, strip punctuation/credential suffixes, collapse whitespace."""
+    cleaned = (name or "").replace("&", " and ")
+    cleaned = re.sub(r"[^\w\s'-]", " ", cleaned)
+    cleaned = _NAME_SUFFIX_RE.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
+
+
+def _normalize_brokerage(brokerage: Optional[str]) -> str:
+    """Lowercase and strip common legal suffixes from an office/brokerage name."""
+    cleaned = re.sub(r"[^\w\s&'-]", " ", brokerage or "")
+    cleaned = re.sub(r"\b(?:llc|inc|corp|company|co)\b", " ", cleaned, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
 
 
 # Source-to-pipeline-list mapping for agent creation. An explicit
@@ -111,8 +135,12 @@ class AgentService:
                     id, full_name, phone, email, state_licensed,
                     license_number, licensed_city, licensed_state,
                     connection_status, last_contacted_at,
-                    created_at, updated_at, list_id, source, organization_id
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                    created_at, updated_at, list_id, source, organization_id,
+                    phone_secondary, phone_type, brokerage
+                ) VALUES (
+                    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+                    $14, $15, $16, $17, $18
+                )
             """,
                 agent_id,
                 data["full_name"],
@@ -126,12 +154,15 @@ class AgentService:
                 None,
                 now,
                 now,
-                list_id,             # $13
-                data.get("source"),  # $14
-                organization_id      # $15 (P1-5 tenant scope)
+                list_id,                       # $13
+                data.get("source"),            # $14
+                organization_id,               # $15 (P1-5 tenant scope)
+                data.get("phone_secondary"),   # $16
+                data.get("phone_type"),        # $17
+                data.get("brokerage"),         # $18
             )
             return agent_id
-        except asyncpg.IntegrityError as e:
+        except asyncpg_exceptions.IntegrityConstraintViolationError as e:
             if "duplicate key value violates unique constraint" in str(e) and "email" in str(e):
                 raise ValueError(f"An agent with email '{data['email']}' already exists.")
             raise
@@ -248,6 +279,68 @@ class AgentService:
             """,
             key
         )
+        return dict(row) if row else None
+
+    async def get_agent_by_license(self, license_number: str) -> Optional[dict]:
+        """Look up an active agent by real-estate license number."""
+        license_key = (license_number or "").strip()
+        if not license_key:
+            return None
+        row = await self.db.fetchrow(
+            """
+            SELECT * FROM agents
+            WHERE license_number = $1
+              AND deleted_at IS NULL
+            ORDER BY created_at ASC
+            LIMIT 1
+            """,
+            license_key,
+        )
+        return dict(row) if row else None
+
+    async def get_scraped_agent_by_name_and_brokerage(
+        self, full_name: str, brokerage: Optional[str] = None
+    ) -> Optional[dict]:
+        """
+        Look up a scraped agent by normalized name, optionally narrowed to a
+        normalized brokerage.
+
+        Multi-platform scrapers see the same agent with different listing
+        phones and shared brokerage numbers. Matching name + brokerage (rather
+        than phone alone) prevents merging two agents who share an office line.
+        Scoped to '@scraped.com' agents so manually-entered names are never
+        auto-merged.
+        """
+        name_key = _normalize_person_name(full_name)
+        if not name_key:
+            return None
+        brokerage_key = _normalize_brokerage(brokerage)
+        if brokerage_key:
+            row = await self.db.fetchrow(
+                """
+                SELECT * FROM agents
+                WHERE lower(btrim(full_name)) = $1
+                  AND lower(btrim(COALESCE(brokerage, ''))) LIKE '%' || $2 || '%'
+                  AND email LIKE '%@scraped.com'
+                  AND deleted_at IS NULL
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+                name_key,
+                brokerage_key,
+            )
+        else:
+            row = await self.db.fetchrow(
+                """
+                SELECT * FROM agents
+                WHERE lower(btrim(full_name)) = $1
+                  AND email LIKE '%@scraped.com'
+                  AND deleted_at IS NULL
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+                name_key,
+            )
         return dict(row) if row else None
 
     async def get_scraped_agent_by_name(self, full_name: str) -> Optional[dict]:
@@ -450,6 +543,21 @@ class AgentService:
             update_fields.append(f"phone = ${param_idx}")
             params.append(data["phone"])
             param_idx += 1
+
+        if "phone_secondary" in data:
+            update_fields.append(f"phone_secondary = ${param_idx}")
+            params.append(data["phone_secondary"])
+            param_idx += 1
+
+        if "phone_type" in data:
+            update_fields.append(f"phone_type = ${param_idx}")
+            params.append(data["phone_type"])
+            param_idx += 1
+
+        if "brokerage" in data:
+            update_fields.append(f"brokerage = ${param_idx}")
+            params.append(data["brokerage"])
+            param_idx += 1
         
         if "email" in data and data["email"] is not None:
             update_fields.append(f"email = ${param_idx}")
@@ -517,7 +625,7 @@ class AgentService:
                 """,
                 *params
             )
-        except asyncpg.IntegrityError as e:
+        except asyncpg_exceptions.IntegrityConstraintViolationError as e:
             if "duplicate key value violates unique constraint" in str(e) and "email" in str(e):
                 raise ValueError(f"An agent with email '{data['email']}' already exists.")
             raise

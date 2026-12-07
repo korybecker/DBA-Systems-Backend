@@ -79,6 +79,7 @@ async def create_market(
         state=data.state,
         median_price=data.median_price,
         is_active=data.is_active,
+        platform_config=data.platform_config,
     )
     return MarketResponse(**market)
 

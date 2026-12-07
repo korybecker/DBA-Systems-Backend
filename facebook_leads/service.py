@@ -415,7 +415,7 @@ class FacebookLeadService:
         """
 
         async with self._transaction() as conn:
-            lead_id = await LeadService(conn).create_lead(
+            lead_id, _ = await LeadService(conn).create_lead(
                 lead_data, organization_id=org_id
             )
             await conn.execute(

@@ -90,6 +90,9 @@ class AgentCreateRequest(BaseModel):
     full_name: str
     phone: str
     email: str
+    phone_secondary: Optional[str] = None
+    phone_type: Optional[str] = None
+    brokerage: Optional[str] = None
     state_licensed: bool = False
     license_number: Optional[str] = None
     connection_status: ConnectionStatus = "Cold"
@@ -119,6 +122,9 @@ class AgentUpdateRequest(BaseModel):
     full_name: Optional[str] = None
     phone: Optional[str] = None
     email: Optional[str] = None
+    phone_secondary: Optional[str] = None
+    phone_type: Optional[str] = None
+    brokerage: Optional[str] = None
     state_licensed: Optional[bool] = None
     license_number: Optional[str] = None
     connection_status: Optional[ConnectionStatus] = None
@@ -143,6 +149,9 @@ class AgentResponse(BaseModel):
     id: str
     full_name: str
     phone: str
+    phone_secondary: Optional[str] = None
+    phone_type: Optional[str] = None
+    brokerage: Optional[str] = None
     email: str
     state_licensed: bool
     license_number: Optional[str]
