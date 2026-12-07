@@ -187,7 +187,8 @@ async def add_security_headers(request: Request, call_next):
     Security response headers (P2-2, ASVS V14.4) plus the Private Network
     Access header.
 
-    PNA is scoped to the ingest webhook: it exists so the Zillow bookmarklet
+    PNA is scoped to the ingest webhook: it exists so the listing-scraper
+    bookmarklet
     (public origin) can reach a *local* dev backend (private address) during
     development. The production Render backend is a public address, where PNA
     never applies — so the header is no longer stamped on every response.
@@ -218,7 +219,7 @@ async def add_security_headers(request: Request, call_next):
 # 2. Standard CORS Middleware
 # P2-3: explicit method/header allowlists instead of wildcards, and
 # credentials disabled — the SPA is same-origin (Vercel rewrite) and the
-# bookmarklet authenticates via the X-Ingest-Secret header, so no
+# bookmarklet authenticates via the Authorization Bearer API key, so no
 # cross-origin flow uses browser credentials (cookies).
 app.add_middleware(
     CORSMiddleware,
@@ -231,10 +232,21 @@ app.add_middleware(
         # /api/agents/signup (P2-3).
         "https://www.drivenbyassets.com",
         "https://drivenbyassets.com",
+        # Listing-scraper bookmarklet origins (operator-initiated, one listing
+        # per click). Apex + www are both listed because portal redirects can
+        # land on either host.
         "https://www.zillow.com",
         "https://zillow.com",
+        "https://www.realtor.com",
+        "https://realtor.com",
+        "https://www.homes.com",
+        "https://homes.com",
+        "https://www.trulia.com",
+        "https://trulia.com",
+        "https://www.redfin.com",
+        "https://redfin.com",
     ],
-    allow_origin_regex=r"https://(.*\.zillow\.com|.*\.vercel\.app)",
+    allow_origin_regex=r"https://(.*\.zillow\.com|.*\.realtor\.com|.*\.homes\.com|.*\.trulia\.com|.*\.redfin\.com|.*\.vercel\.app)",
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-Ingest-Secret"],

@@ -24,7 +24,7 @@ class ApiKeyCreateRequest(BaseModel):
         ...,
         min_length=1,
         max_length=64,
-        description="Human-readable label for the key (e.g. 'Zillow bookmarklet')",
+        description="Human-readable label for the key (e.g. 'Listing scraper bookmarklet')",
     )
 
 

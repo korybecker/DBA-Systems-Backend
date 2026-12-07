@@ -202,6 +202,9 @@ async def _first_scrape_creates_agent_and_links_lead():
         "jane.agent.3145551234@scraped.com", "314-555-1234"))
     assert len(db.inserted_agent_ids) == 1
     assert db.leads[r.lead_id]["agent_id"] == db.inserted_agent_ids[0]
+    assert r.lead_created is True
+    assert r.agent_created is True
+    assert r.phone_type == "direct"
 
 
 async def _second_scrape_links_to_existing_agent_no_duplicate():
@@ -216,6 +219,8 @@ async def _second_scrape_links_to_existing_agent_no_duplicate():
     agent_id = db.inserted_agent_ids[0]
     assert db.leads[r1.lead_id]["agent_id"] == agent_id
     assert db.leads[r2.lead_id]["agent_id"] == agent_id, "second listing not linked to same agent"
+    assert r2.agent_created is False
+    assert r2.lead_created is True
 
 
 async def _legacy_zpid_email_matched_by_phone():
@@ -290,6 +295,49 @@ def test_trashed_agent_rescrape_restores_and_links():
 
 def test_identical_post_twice_yields_one_lead():
     asyncio.run(_identical_post_twice_yields_one_lead())
+
+
+async def _broker_only_phone_is_labelled_and_not_an_identity_key():
+    db = MockDB()
+    first = WebhookIngestRequest(
+        source_url="https://www.realtor.com/realestateandhomes-detail/a",
+        address="1 Realtor Way, Nashville, TN 37218",
+        listed_price=250000.0,
+        kanban_stage="Agent Listing",
+        source="Realtor.com",
+        lead_source="Realtor.com",
+        agent_name="Broker Phone Agent",
+        agent_broker_phone="615-425-3600",
+        agent_broker="Keller Williams Realty",
+        agent_email="broker.phone.agent.6154253600@scraped.com",
+    )
+    r1 = await ingest_lead(make_request(db), first)
+    assert r1.agent_created is True
+    assert r1.phone_type == "broker", "broker phone must be labelled, not called direct"
+    created = db.agents[db.inserted_agent_ids[0]]
+    assert created["phone"] == "615-425-3600"
+
+    # Same office line, different agent name: broker phone alone must NOT merge
+    # the two agents (shared brokerage line hazard).
+    second = WebhookIngestRequest(
+        source_url="https://www.realtor.com/realestateandhomes-detail/b",
+        address="2 Realtor Way, Nashville, TN 37218",
+        listed_price=250000.0,
+        kanban_stage="Agent Listing",
+        source="Realtor.com",
+        lead_source="Realtor.com",
+        agent_name="Second Broker Agent",
+        agent_broker_phone="615-425-3600",
+        agent_broker="Keller Williams Realty",
+        agent_email="second.broker.agent.6154253600@scraped.com",
+    )
+    r2 = await ingest_lead(make_request(db), second)
+    assert r2.agent_created is True
+    assert len(db.inserted_agent_ids) == 2
+
+
+def test_broker_only_phone_is_labelled_and_not_an_identity_key():
+    asyncio.run(_broker_only_phone_is_labelled_and_not_an_identity_key())
 
 
 # ─────────────────────────────────────────────────────────────────────────────

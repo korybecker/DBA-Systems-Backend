@@ -7,11 +7,32 @@ Handles fetching and admin CRUD for tracked markets (soft-delete only).
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 import asyncpg
+
+
+def _decode_platform_config(value: Any) -> Optional[dict]:
+    """Stored as JSON text (repo convention); validate to a dict or None."""
+    if not value:
+        return None
+    if isinstance(value, dict):
+        return value
+    try:
+        decoded = json.loads(value)
+    except (TypeError, ValueError):
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+def _row_to_market(row) -> dict:
+    market = dict(row)
+    market["platform_config"] = _decode_platform_config(market.get("platform_config"))
+    return market
+
 
 
 class MarketService:
@@ -29,25 +50,25 @@ class MarketService:
         """
         rows = await self.db.fetch(
             """
-            SELECT id, city, state, median_price, is_active
+            SELECT id, city, state, median_price, is_active, platform_config
             FROM markets
             WHERE deleted_at IS NULL
             ORDER BY state ASC, city ASC
             """
         )
-        return [dict(row) for row in rows]
+        return [_row_to_market(row) for row in rows]
 
     async def get_market_by_id(self, market_id: str) -> Optional[dict]:
         """Fetch one non-deleted market by id, or None when missing/deleted."""
         row = await self.db.fetchrow(
             """
-            SELECT id, city, state, median_price, is_active
+            SELECT id, city, state, median_price, is_active, platform_config
             FROM markets
             WHERE id = $1 AND deleted_at IS NULL
             """,
             market_id,
         )
-        return dict(row) if row else None
+        return _row_to_market(row) if row else None
 
     async def create_market(
         self,
@@ -55,20 +76,23 @@ class MarketService:
         state: str,
         median_price: int,
         is_active: bool = False,
+        platform_config: Optional[dict] = None,
     ) -> dict:
         """
         Insert a new market and return it.
 
         `is_active` is normalized to 0/1 because the column is INTEGER (the
         response schema coerces it back to a bool on the wire).
+        `platform_config` is JSON text in the DB and a dict on the wire.
         """
         market_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
+        config_text = json.dumps(platform_config) if platform_config is not None else None
         await self.db.execute(
             """
             INSERT INTO markets
-                (id, city, state, median_price, is_active, created_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+                (id, city, state, median_price, is_active, created_at, updated_at, platform_config)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             """,
             market_id,
             city,
@@ -77,6 +101,7 @@ class MarketService:
             1 if is_active else 0,
             now,
             now,
+            config_text,
         )
         return {
             "id": market_id,
@@ -84,6 +109,7 @@ class MarketService:
             "state": state,
             "median_price": median_price,
             "is_active": is_active,
+            "platform_config": platform_config,
         }
 
     async def update_market(self, market_id: str, fields: dict) -> Optional[dict]:
@@ -95,11 +121,13 @@ class MarketService:
         params: list = []
         param_idx = 1
 
-        for key in ("city", "state", "median_price", "is_active"):
+        for key in ("city", "state", "median_price", "is_active", "platform_config"):
             if key in fields:
                 value = fields[key]
                 if key == "is_active":
                     value = 1 if value else 0
+                elif key == "platform_config":
+                    value = json.dumps(value) if value is not None else None
                 set_clauses.append(f"{key} = ${param_idx}")
                 params.append(value)
                 param_idx += 1

@@ -97,6 +97,18 @@ def _normalize_address(value: Optional[str]) -> str:
     return " ".join(str(value or "").strip().lower().split())
 
 
+def _scraped_placeholder_email(name: str, phone: Optional[str]) -> str:
+    """
+    Deterministic placeholder email for scraped agents whose source exposes no
+    email address. The email column is NOT NULL UNIQUE, so every scraped agent
+    needs one; phone last-10 keeps it unique per source identity.
+    """
+    slug = "".join(ch.lower() if ch.isalnum() else "." for ch in (name or "agent"))
+    slug = ".".join(part for part in slug.split(".") if part) or "agent"
+    digits = "".join(ch for ch in (phone or "") if ch.isdigit())[-10:]
+    return f"{slug}.{digits}@scraped.com" if digits else f"{slug}@scraped.com"
+
+
 async def insert_leads_into_list(
     conn,
     *,
@@ -258,7 +270,7 @@ class LeadService:
         data: dict,
         organization_id: Optional[str] = None,
         ingest_key: Optional[str] = None,
-    ) -> str:
+    ) -> tuple[str, bool]:
         lead_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
 
@@ -311,14 +323,14 @@ class LeadService:
                     "SELECT id FROM leads WHERE ingest_key = $1", ingest_key
                 )
                 if existing:
-                    return existing["id"]
-                return lead_id
+                    return existing["id"], False
+                return lead_id, False
             # Fresh ingest: seed the lane entry (Ingested, or Agent Listing for
             # the bookmarklet's pocket-listing mode) as the funnel base.
             await record_initial_stage(
                 self.db, str(row["id"]), data.get("kanban_stage", "Ingested"), now
             )
-            return lead_id
+            return lead_id, True
 
         await self.db.execute("""
             INSERT INTO leads (
@@ -355,7 +367,7 @@ class LeadService:
         await record_initial_stage(
             self.db, lead_id, data.get("kanban_stage", "Ingested"), now
         )
-        return lead_id
+        return lead_id, True
 
     async def get_lead_by_id(self, lead_id: str, organization_id: Optional[str] = None) -> Optional[dict]:
         # P1-5: when an organization scope is supplied, rows outside it are
@@ -1095,6 +1107,207 @@ class LeadService:
             )
             return list_id
 
+    async def resolve_scraped_agent(
+        self,
+        agent_name: str,
+        agent_email: Optional[str],
+        agent_phone: Optional[str],
+        agent_broker_phone: Optional[str] = None,
+        agent_broker: Optional[str] = None,
+        agent_license: Optional[str] = None,
+        address: Optional[str] = None,
+        source: str = "Zillow",
+        organization_id: Optional[str] = None,
+    ) -> dict:
+        """
+        Resolve a scraped listing agent to one canonical agents row and return
+        the outcome the bookmarklet needs (created/existing, phone enriched).
+
+        Match order (first match wins):
+          1. exact email (placeholder emails are deterministic per scrape)
+          2. license number (strongest non-email identity)
+          3. direct phone (digit-normalized)
+          4. normalized name + brokerage (scraped agents only)
+          5. normalized name only (scraped agents, last resort)
+
+        Broker/office phones are deliberately NEVER an identity key: every
+        agent at one brokerage can share that number. They are stored as the
+        secondary phone (or the primary only when no direct number exists).
+        """
+        agent_service = AgentService(self.db)
+        direct_key = phone_key(agent_phone)
+        broker_key = phone_key(agent_broker_phone)
+        email = (agent_email or "").strip().lower()
+        if not email:
+            email = _scraped_placeholder_email(agent_name, agent_phone or agent_broker_phone)
+
+        existing_agent = await agent_service.get_agent_by_email(email, include_deleted=True)
+        matched_by = "email" if existing_agent else None
+
+        if existing_agent is None and agent_license:
+            existing_agent = await agent_service.get_agent_by_license(agent_license)
+            if existing_agent:
+                matched_by = "license"
+
+        if existing_agent is None and direct_key:
+            existing_agent = await agent_service.get_agent_by_phone(agent_phone or "")
+            if existing_agent:
+                matched_by = "phone"
+
+        if existing_agent is None:
+            existing_agent = await agent_service.get_scraped_agent_by_name_and_brokerage(
+                agent_name, agent_broker
+            )
+            if existing_agent:
+                matched_by = "name_brokerage"
+
+        if existing_agent is None:
+            existing_agent = await agent_service.get_scraped_agent_by_name(agent_name)
+            if existing_agent:
+                matched_by = "name"
+
+        if existing_agent:
+            restored = False
+            if existing_agent.get("deleted_at"):
+                restored_row = await agent_service.restore_agent(existing_agent["id"])
+                existing_agent = restored_row or existing_agent
+                restored = True
+
+            updates: dict = {}
+            phone_filled = False
+            email_filled = False
+
+            existing_phone = existing_agent.get("phone") or ""
+            existing_key = phone_key(existing_phone)
+            existing_secondary = existing_agent.get("phone_secondary") or ""
+            existing_secondary_key = phone_key(existing_secondary)
+            existing_type = (existing_agent.get("phone_type") or "").lower()
+
+            # Direct phone wins. If the primary is currently a broker/office
+            # number, replace it and preserve the old number as secondary.
+            if direct_key:
+                if not existing_key or existing_type == "broker":
+                    if existing_key and existing_phone != agent_phone and not existing_secondary_key:
+                        updates["phone_secondary"] = existing_phone
+                    updates["phone"] = agent_phone
+                    updates["phone_type"] = "direct"
+                    phone_filled = True
+                elif existing_key != direct_key and not existing_secondary_key:
+                    # Existing primary is a different direct number: keep it and
+                    # record this one as the secondary contact.
+                    updates["phone_secondary"] = agent_phone
+                    phone_filled = True
+
+            if broker_key:
+                current_primary = updates.get("phone", existing_phone)
+                current_secondary = updates.get("phone_secondary", existing_secondary)
+                current_primary_key = phone_key(current_primary)
+                current_secondary_key = phone_key(current_secondary)
+                if not current_primary_key:
+                    updates["phone"] = agent_broker_phone
+                    updates["phone_type"] = "broker"
+                    phone_filled = True
+                elif (
+                    current_primary_key != broker_key
+                    and current_secondary_key != broker_key
+                    and not current_secondary
+                ):
+                    updates["phone_secondary"] = agent_broker_phone
+
+            # Only replace a synthetic scraped email with a REAL email. Two
+            # synthetic placeholders are both disposable; rewriting one to the
+            # other is noise and can trip the UNIQUE(email) path for no benefit.
+            existing_email = (existing_agent.get("email") or "").lower()
+            if (
+                email
+                and not email.endswith("@scraped.com")
+                and email != existing_email
+                and (not existing_email or existing_email.endswith("@scraped.com"))
+            ):
+                updates["email"] = email
+                email_filled = True
+
+            if agent_license and not existing_agent.get("license_number"):
+                updates["license_number"] = agent_license
+            if agent_broker and not existing_agent.get("brokerage"):
+                updates["brokerage"] = agent_broker
+
+            if updates:
+                try:
+                    await agent_service.update_agent(
+                        existing_agent["id"], updates, organization_id=organization_id
+                    )
+                except ValueError:
+                    # Real email already belongs to another row; keep the
+                    # contact/phone enrichment and skip only the email update.
+                    updates.pop("email", None)
+                    email_filled = False
+                    if updates:
+                        await agent_service.update_agent(
+                            existing_agent["id"], updates, organization_id=organization_id
+                        )
+
+            return {
+                "agent_id": existing_agent["id"],
+                "created": False,
+                "restored": restored,
+                "phone_filled": phone_filled,
+                "email_filled": email_filled,
+                "phone_type": updates.get("phone_type", existing_agent.get("phone_type")),
+                "agent_name": existing_agent.get("full_name") or agent_name,
+                "matched_by": matched_by,
+            }
+
+        # New agent: direct phone is primary when present; otherwise the broker
+        # phone is stored as a labelled fallback so the broker-only sources
+        # (Realtor.com) are still dialable without pretending it is direct.
+        primary_phone = (
+            agent_phone if direct_key else (agent_broker_phone if broker_key else "N/A")
+        )
+        primary_type = "direct" if direct_key else ("broker" if broker_key else None)
+        secondary_phone = None
+        if direct_key and broker_key and direct_key != broker_key:
+            secondary_phone = agent_broker_phone
+
+        list_name = "Agent List - Unknown Market"
+        if address and address != "Address not available":
+            parts = [p.strip() for p in address.split(",")]
+            if len(parts) >= 3:
+                city = parts[-2].strip().title()
+                state_zip = parts[-1].strip()
+                state = state_zip.split(" ")[0].upper()
+                list_name = f"{city}, {state}"
+
+        list_id = await self.get_or_create_agent_campaign_list(list_name, organization_id)
+
+        agent_id = await agent_service.create_agent(
+            {
+                "full_name": agent_name,
+                "email": email,
+                "phone": primary_phone,
+                "phone_secondary": secondary_phone,
+                "phone_type": primary_type,
+                "brokerage": agent_broker,
+                "license_number": agent_license,
+                "connection_status": "Cold",
+                "list_id": list_id,
+                "source": source or "Zillow",
+            },
+            organization_id=organization_id or DEFAULT_ORG_ID,
+        )
+        return {
+            "agent_id": agent_id,
+            "created": True,
+            "restored": False,
+            "phone_filled": bool(primary_type),
+            "email_filled": bool(
+                agent_email and not agent_email.lower().endswith("@scraped.com")
+            ),
+            "phone_type": primary_type,
+            "agent_name": agent_name,
+            "matched_by": None,
+        }
+
     async def resolve_scraped_agent_id(
         self,
         agent_name: str,
@@ -1103,83 +1316,26 @@ class LeadService:
         address: Optional[str] = None,
         organization_id: Optional[str] = None,
     ) -> str:
-        """
-        Resolve the scraped listing agent to a single canonical agents row.
-
-        Conflict resolution chain (first match wins) — guarantees the same
-        Zillow agent is never duplicated in the agents table, so every
-        scraped listing links to ONE agent record and all of them show up
-        together in agent details and the agent power dialer:
-          1. Exact email match (bookmarklet emails are deterministic per agent)
-          2. Normalized phone match (catches legacy/variant placeholder emails)
-          3. Name match scoped to scraped agents (when no usable phone)
-
-        When no match exists, the agent is created and assigned to the
-        market's AGENT campaign list (created on demand).
-        """
-        agent_service = AgentService(self.db)
-
-        # 1. Email identity. Include soft-deleted rows: the email column is
-        #    UNIQUE across ALL rows, so a trashed agent re-scraped from a new
-        #    listing must be restored and linked — never duplicated or crashed on.
-        existing_agent = await agent_service.get_agent_by_email(agent_email, include_deleted=True)
-
-        if existing_agent and existing_agent.get("deleted_at"):
-            restored = await agent_service.restore_agent(existing_agent["id"])
-            existing_agent = restored or existing_agent
-
-        # 2. Phone identity (digit-normalized) for scrapes whose placeholder
-        #    email differs from the stored one (e.g. legacy zpid-suffixed rows).
-        if existing_agent is None:
-            existing_agent = await agent_service.get_agent_by_phone(agent_phone)
-
-        # 3. Name identity, scoped to scraped agents, when the scrape carries
-        #    no usable phone ('N/A').
-        if existing_agent is None:
-            existing_agent = await agent_service.get_scraped_agent_by_name(agent_name)
-
-        if existing_agent:
-            # STRICT 1-TO-1 RELATIONSHIP:
-            # If the agent already exists, we do nothing to their list assignment.
-            return existing_agent["id"]
-
-        # 1. Parse City and State from the address (e.g., "123 Main St, Saint Louis, MO 63111")
-        list_name = "Agent List - Unknown Market"
-        if address and address != 'Address not available':
-            parts = [p.strip() for p in address.split(',')]
-            if len(parts) >= 3:
-                city = parts[-2].strip().title()
-                state_zip = parts[-1].strip()
-                state = state_zip.split(' ')[0].upper()
-                list_name = f"{city}, {state}"
-
-        # 2. Find or create the Agent Campaign List for this market
-        list_id = await self.get_or_create_agent_campaign_list(list_name, organization_id)
-
-        # 3. Create the new agent and assign them to this list
-        # Scraped agents belong to the scraping operator's organization
-        # (API-key identity); the legacy no-identity path falls back to the
-        # default organization (formerly unconditional, P1-5).
-        # source='Zillow': this resolver only runs for bookmarklet scrapes,
-        # which exclusively target zillow.com.
-        return await agent_service.create_agent({
-            "full_name": agent_name,
-            "email": agent_email,
-            "phone": agent_phone,
-            "connection_status": "Cold",
-            "list_id": list_id,  # <--- Link the agent to the new market list!
-            "source": "Zillow",
-        }, organization_id=organization_id or DEFAULT_ORG_ID)
+        """Backward-compatible id-only wrapper around resolve_scraped_agent."""
+        result = await self.resolve_scraped_agent(
+            agent_name=agent_name,
+            agent_email=agent_email,
+            agent_phone=agent_phone,
+            address=address,
+            organization_id=organization_id,
+        )
+        return result["agent_id"]
 
     async def ingest_webhook_lead(
         self, data: WebhookIngestRequest, organization_id: Optional[str] = None
-    ) -> str:
+    ) -> dict:
         """
         Ingest a new lead from the bookmarklet webhook.
 
         Maps the request onto lead columns, resolves the scraped agent (when
         agent details are supplied without an explicit agent_id), and creates
-        the lead. Returns the new lead id.
+        the lead. Returns the lead id plus the agent/lead status flags the
+        bookmarklet uses for its "already in database" message.
 
         organization_id comes from the operator's API-key identity; the
         legacy no-identity path (deprecated shared secret) passes None and
@@ -1189,16 +1345,14 @@ class LeadService:
         # otherwise let create_lead default to "Ingested"
         kanban_stage = data.kanban_stage if data.kanban_stage == "Agent Listing" else "Ingested"
 
-        # Zillow bookmarklet scrapes arrive as 'Agent Listing' with embedded
-        # agent fields. Older bookmarklet builds did not send lead_source, so
-        # backstop the attribution here — every scraped listing must carry
-        # lead_source='Zillow' even from a stale bookmarklet install.
-        lead_source = data.lead_source
-        if kanban_stage == "Agent Listing" and not lead_source:
-            lead_source = "Zillow"
+        # New bookmarklet builds send `source`. Older builds did not send
+        # lead_source, so backstop the attribution here — every scraped listing
+        # must carry a platform source even from a stale install.
+        source = (data.source or data.lead_source or "").strip()
+        if not source:
+            source = "Zillow" if kanban_stage == "Agent Listing" else None
+        lead_source = data.lead_source or source
 
-        # Note: listed_price is already converted to cents (or None) by Pydantic
-        # validator; price_cuts is converted to a JSON string of cents here.
         lead_data = {
             "source_url": data.source_url,
             "address": data.address,
@@ -1217,14 +1371,20 @@ class LeadService:
             "kanban_stage": kanban_stage,
         }
 
-        if data.agent_id is None and data.agent_name and data.agent_email and data.agent_phone:
-            lead_data["agent_id"] = await self.resolve_scraped_agent_id(
+        agent_result = None
+        if data.agent_id is None and data.agent_name and (data.agent_phone or data.agent_broker_phone or data.agent_email):
+            agent_result = await self.resolve_scraped_agent(
                 agent_name=data.agent_name,
                 agent_email=data.agent_email,
                 agent_phone=data.agent_phone,
+                agent_broker_phone=data.agent_broker_phone,
+                agent_broker=data.agent_broker,
+                agent_license=data.agent_license,
                 address=data.address,
+                source=source or "Zillow",
                 organization_id=organization_id,
             )
+            lead_data["agent_id"] = agent_result["agent_id"]
 
         # API-key-authenticated scrapes attribute rows to the operator's
         # organization; the legacy no-identity path (P1-5) falls back to the
@@ -1234,7 +1394,7 @@ class LeadService:
         ingest_key = hashlib.sha256(
             f"{_normalize_address(data.address)}|{data.source_url or ''}".encode()
         ).hexdigest()
-        lead_id = await self.create_lead(
+        lead_id, lead_created = await self.create_lead(
             lead_data,
             organization_id=organization_id or DEFAULT_ORG_ID,
             ingest_key=ingest_key,
@@ -1246,28 +1406,39 @@ class LeadService:
         # controls it for themselves; per-recipient dedupe key (lead id)
         # keeps webhook retries silent. Batch imports do NOT emit here
         # (bulk_import is a separate path), avoiding notification spam.
-        try:
-            from notifications.service import NotificationService
+        if lead_created:
+            try:
+                from notifications.service import NotificationService
 
-            await NotificationService(self.db).emit(
-                event_type="lead.ingested",
-                organization_id=organization_id or DEFAULT_ORG_ID,
-                title=f"New {lead_source or 'inbound'} lead",
-                body=(
-                    f"{data.address or 'A new property'} was added from "
-                    f"{lead_source or 'an external source'}."
-                ),
-                entity_type="lead",
-                entity_id=lead_id,
-                link=f"/leads/{lead_id}",
-            )
-        except Exception:
-            logger.exception(
-                "lead.ingested notification emit failed for lead %s (best-effort)",
-                lead_id,
-            )
+                await NotificationService(self.db).emit(
+                    event_type="lead.ingested",
+                    organization_id=organization_id or DEFAULT_ORG_ID,
+                    title=f"New {lead_source or 'inbound'} lead",
+                    body=(
+                        f"{data.address or 'A new property'} was added from "
+                        f"{lead_source or 'an external source'}."
+                    ),
+                    entity_type="lead",
+                    entity_id=lead_id,
+                    link=f"/leads/{lead_id}",
+                )
+            except Exception:
+                logger.exception(
+                    "lead.ingested notification emit failed for lead %s (best-effort)",
+                    lead_id,
+                )
 
-        return lead_id
+        return {
+            "lead_id": lead_id,
+            "lead_created": lead_created,
+            "agent_id": agent_result["agent_id"] if agent_result else data.agent_id,
+            "agent_created": bool(agent_result and agent_result["created"]),
+            "agent_restored": bool(agent_result and agent_result["restored"]),
+            "agent_name": agent_result["agent_name"] if agent_result else None,
+            "phone_filled": bool(agent_result and agent_result["phone_filled"]),
+            "phone_type": agent_result["phone_type"] if agent_result else None,
+            "email_filled": bool(agent_result and agent_result["email_filled"]),
+        }
 
     # ==========================================================================
     # Public website cash-offer signup (two-step Meta funnel completion)
@@ -1450,7 +1621,7 @@ class LeadService:
         org_id: str,
     ) -> dict:
         """Create a new inbound seller from the website form (no phone match)."""
-        lead_id = await self.create_lead(
+        lead_id, _ = await self.create_lead(
             {
                 "address": address,
                 "owner_name": full_name,

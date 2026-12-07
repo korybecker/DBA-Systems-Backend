@@ -174,14 +174,16 @@ async def ingest_lead(
     """
     POST /api/webhook/ingest
 
-    Ingests a new lead from the Zillow bookmarklet. Authenticated by a
-    per-operator API key (`Authorization: Bearer dba_...`); the legacy
-    X-Ingest-Secret shared-secret path is deprecated but still accepted
-    during the transition. The lead is placed in 'Ingested' stage by default.
+    Ingests a new lead from the listing-scraper bookmarklet (Zillow,
+    Realtor.com, Homes.com, Trulia). Authenticated by a per-operator API key
+    (`Authorization: Bearer dba_...`); the legacy X-Ingest-Secret shared-secret
+    path is deprecated but still accepted during the transition. The lead is
+    placed in 'Ingested' stage by default; scraped listings arrive as
+    'Agent Listing'.
 
     Per SYSTEM_DESIGN.md Section 3.2:
     - Request: WebhookIngestRequest with source_url (nullable), address, listed_price (nullable), etc.
-    - Response 201 Created with lead_id
+    - Response 201 Created with lead_id + agent/lead status flags
     - Response 401 when a `dba_` API key is presented but invalid/revoked
     - Response 403 when the legacy ingest secret is configured but missing/invalid
     - Response 422 for validation errors
@@ -194,8 +196,8 @@ async def ingest_lead(
     organization_id = identity.get("organization_id") if identity else None
 
     service = LeadService(get_db(request))
-    lead_id = await service.ingest_webhook_lead(data, organization_id=organization_id)
-    return WebhookIngestResponse(lead_id=lead_id)
+    result = await service.ingest_webhook_lead(data, organization_id=organization_id)
+    return WebhookIngestResponse(**result)
 
 
 # ==============================================================================
@@ -468,7 +470,7 @@ async def create_lead(
     """
     service = LeadService(get_db(request))
 
-    lead_id = await service.create_lead(
+    lead_id, _ = await service.create_lead(
         data.to_lead_data(), organization_id=current_user.get("organization_id")
     )
     lead = await service.get_lead_by_id(lead_id, organization_id=current_user.get("organization_id"))
