@@ -774,6 +774,7 @@ class SmsService:
         client: Optional[httpx.AsyncClient] = None,
         media: Optional[list[dict]] = None,
         contact: Optional[dict] = None,
+        is_batch: bool = False,
     ) -> dict:
         """
         Full outbound pipeline for ONE recipient: resolve, DNC-guard,
@@ -797,6 +798,11 @@ class SmsService:
         `contact`, when supplied by the batch fan-out, is the already-resolved
         contact dict so this does not re-run resolve_contact per recipient
         (§5 O-5).
+
+        `is_batch` records that this message came from a batch blast. The
+        Messages rail hides outbound-only batch threads but shows outbound-only
+        1:1 threads (the cold-text visibility rule), so the origin must be
+        durable on the message itself.
         """
         contact = contact or await self.resolve_contact(
             kind, entity_id, organization_id,
@@ -881,10 +887,12 @@ class SmsService:
                     """
                     INSERT INTO sms_messages (
                         id, conversation_id, direction, body, status,
-                        message_sid, operator_id, created_at, num_media
-                    ) VALUES ($1, $2, 'outbound', $3, 'sent', $4, $5, $6, $7)
+                        message_sid, operator_id, created_at, num_media,
+                        is_batch
+                    ) VALUES ($1, $2, 'outbound', $3, 'sent', $4, $5, $6, $7, $8)
                     """,
-                    message_id, conv_id, final_body, sid, operator_id, now, len(media),
+                    message_id, conv_id, final_body, sid, operator_id, now,
+                    len(media), 1 if is_batch else 0,
                 )
                 # Link the claimed uploads to this message and drop the staging
                 # rows, so one upload can never be attached to a second message.
@@ -1572,6 +1580,7 @@ class SmsService:
                             include_all_contacts=include_all_contacts,
                             client=client,
                             contact=item.get("contact"),
+                            is_batch=True,
                         )
                     except SmsOptedOut:
                         # Contact opted out between queueing and delivery — skip.
@@ -1923,16 +1932,18 @@ class SmsService:
         """Paginated conversations, newest last_message_at first, each with
         the operator's unread count and the latest message preview.
 
-        The rail lists conversations with at least one inbound message —
-        unanswered outreach (thousands of batch texts) must never flood the
-        feed. Facebook/Meta ad-lead outreach is the one exception: it surfaces
-        as soon as we text the lead, before any reply, because speed-to-lead
-        texting must be visible immediately (matched via the conversation's
-        prospect entity_id -> leads.lead_source = 'Facebook'). Pass BOTH
-        entity_kind AND entity_id to bypass the rule entirely for an explicit
-        thread lookup: the frontend's /messages?contact= deep links resolve
-        any outbound-only thread this way (the product rule governs the feed,
-        not an explicit navigation to one thread)."""
+        The rail lists conversations with at least one inbound message, plus
+        outbound-only threads created by a 1:1 cold text — a personally sent
+        first touch must stay visible after a refresh. Batch-only outreach
+        stays hidden: a blast can create hundreds of unanswered threads and
+        must never flood the feed. Facebook/Meta ad-lead outreach is the one
+        deliberate exception (speed-to-lead texting must be visible
+        immediately, matched via the conversation's prospect entity_id ->
+        leads.lead_source = 'Facebook'). Pass BOTH entity_kind AND entity_id
+        to bypass the rule entirely for an explicit thread lookup: the
+        frontend's /messages?contact= deep links resolve any outbound-only
+        thread this way (the product rule governs the feed, not an explicit
+        navigation to one thread)."""
         per_page = min(max(1, per_page), 100)
         page = max(1, page)
         offset = (page - 1) * per_page
@@ -1969,17 +1980,20 @@ class SmsService:
             params.append(entity_id)
             param_idx += 1
         else:
-            # Reply-only rail, with one deliberate exception: Facebook/Meta
-            # ad-lead outreach surfaces as soon as we text the lead, before
-            # any reply — the speed-to-lead funnel must be visible
-            # immediately. All other unanswered outreach (batch blasts) stays
-            # out of the feed until the contact replies. A conversation is
-            # Facebook-sourced when its prospect entity_id resolves to a lead
-            # whose lead_source is 'Facebook'.
+            # Visibility rule: an inbound reply OR a 1:1 outbound cold text
+            # makes the thread part of the feed. Batch-only outreach stays
+            # out until the contact replies — a blast can create hundreds of
+            # unanswered threads and must never flood the rail. The one
+            # deliberate exception remains Facebook/Meta ad-lead outreach,
+            # which surfaces as soon as we text the lead because the
+            # speed-to-lead funnel must be visible immediately. A conversation
+            # is Facebook-sourced when its prospect entity_id resolves to a
+            # lead whose lead_source is 'Facebook'.
             where.append(
                 "("
                 "EXISTS (SELECT 1 FROM sms_messages mi WHERE mi.conversation_id = c.id"
-                " AND mi.direction = 'inbound')"
+                " AND (mi.direction = 'inbound'"
+                " OR (mi.direction = 'outbound' AND mi.is_batch = 0)))"
                 " OR (c.entity_kind = 'prospect' AND EXISTS ("
                 "SELECT 1 FROM leads l WHERE l.id = c.entity_id"
                 f" AND l.lead_source = ${param_idx} AND l.deleted_at IS NULL))"

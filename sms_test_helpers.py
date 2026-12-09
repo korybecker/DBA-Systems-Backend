@@ -130,13 +130,14 @@ class MockDB:
         return conv_id
 
     def add_message(self, conv_id, direction, body, status="sent",
-                    message_sid=None, operator_id=None, created_at=None):
+                    message_sid=None, operator_id=None, created_at=None,
+                    is_batch=0):
         mid = str(uuid.uuid4())
         self.messages.append({
             "id": mid, "conversation_id": conv_id, "direction": direction,
             "body": body, "status": status, "message_sid": message_sid,
             "operator_id": operator_id, "created_at": created_at or _now(),
-            "num_media": 0,
+            "num_media": 0, "is_batch": int(is_batch),
         })
         return mid
 
@@ -565,9 +566,10 @@ class MockDB:
         has_facebook_filter = "l.lead_source = $" in q
         if has_facebook_filter and not has_entity_lookup and start < len(where_params):
             facebook_source = where_params[start]; start += 1
-        # Inbound-reply rail filter (alias mi — distinct from the only_unread
-        # subquery's alias m).
-        has_inbound_filter = "mi.direction = 'inbound'" in q
+        # Outbound-only visibility rule: inbound OR a 1:1 outbound message.
+        # `mi.is_batch = 0` is the clause unique to the non-deep-link rail
+        # query (the only_unread subquery uses alias m).
+        has_outbound_only_rule = "mi.is_batch = 0" in q
 
         rows = []
         for conv in self.conversations.values():
@@ -581,8 +583,10 @@ class MockDB:
                 conv["entity_kind"] != entity_kind or conv["entity_id"] != entity_id
             ):
                 continue
-            if has_inbound_filter and not any(
-                m["direction"] == "inbound" for m in self._messages_for(conv["id"])
+            if has_outbound_only_rule and not any(
+                m["direction"] == "inbound"
+                or (m["direction"] == "outbound" and int(m.get("is_batch") or 0) == 0)
+                for m in self._messages_for(conv["id"])
             ):
                 is_facebook_outreach = (
                     has_facebook_filter
@@ -674,14 +678,25 @@ class MockDB:
                 sid = params[3]
                 if any(m["message_sid"] == sid for m in self.messages):
                     return "INSERT 0"
+            if direction == "outbound":
+                # (id, conversation_id, body, message_sid, operator_id,
+                #  created_at, num_media, is_batch)
+                created_at = params[-3] if len(params) >= 3 else None
+                num_media = int(params[-2]) if len(params) >= 2 else 0
+                is_batch = int(params[-1]) if len(params) >= 1 else 0
+            else:
+                # Inbound omits is_batch from the column list (DB default 0).
+                created_at = params[-2] if len(params) >= 2 else None
+                num_media = int(params[-1]) if len(params) >= 5 else 0
+                is_batch = 0
             message = {
                 "id": params[0], "conversation_id": params[1],
                 "direction": direction, "body": params[2], "status": "sent",
                 "message_sid": params[3] if len(params) > 3 else None,
                 "operator_id": params[4] if len(params) > 4 and direction == "outbound" else None,
-                # created_at is second-to-last; num_media is appended last.
-                "created_at": params[-2] if len(params) >= 2 else None,
-                "num_media": int(params[-1]) if len(params) >= 5 else 0,
+                "created_at": created_at,
+                "num_media": num_media,
+                "is_batch": is_batch,
             }
             self.messages.append(message)
             return "INSERT 0 1"
