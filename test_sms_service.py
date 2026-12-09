@@ -14,11 +14,11 @@ Tests for the SMS Messaging Service (backend/sms/):
      queued/skipped counts); DNC entities skipped with reason=dnc.
   5. Conversation reads: paginated rail (unread counts, kind filter), thread
      messages oldest-first, mark-read, unread-count aggregation.
-  6. Rail: conversations surface only after an inbound reply, EXCEPT
-     Facebook/Meta ad-lead outreach which surfaces before a reply
-     (unanswered non-Facebook outreach stays out of the feed); the
-     entity_kind+entity_id lookup still resolves any outbound-only thread
-     (deep links).
+  6. Rail: conversations surface after an inbound reply OR a 1:1 outbound
+     cold text; batch-only outreach stays out of the feed, EXCEPT
+     Facebook/Meta ad-lead outreach which surfaces before a reply (the
+     speed-to-lead exception); the entity_kind+entity_id lookup still
+     resolves any outbound-only thread (deep links).
 
 Runs against the in-memory fake DB (repo convention). Mock Twilio mode: all
 TWILIO_* env vars are blanked so no test can hit a real carrier.
@@ -143,6 +143,9 @@ def test_send_message_prospect_writes_conversation_message_and_mirror(db):
         assert len(msgs) == 1
         assert msgs[0]["operator_id"] == "alice"
         assert msgs[0]["message_sid"] == result["message_sid"]
+        # A 1:1 send is not batch outreach — the rail shows its thread even
+        # before the contact replies.
+        assert msgs[0]["is_batch"] == 0
 
         assert len(db.message_logs) == 1
         log = db.message_logs[0]
@@ -480,6 +483,7 @@ def test_batch_queues_and_background_task_delivers(db):
         assert len(db.messages) == 1
         msg = db.messages[0]
         assert msg["operator_id"] == "alice"
+        assert msg["is_batch"] == 1
         assert "{{" not in msg["body"]
         assert len(db.message_logs) == 1
 
@@ -971,12 +975,51 @@ def test_router_batch_total_sends_cap_422_rfc7807(client, db):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# 6. Inbound-reply rail + Facebook exception + deep-link thread lookup
+# 6. Visibility rail + Facebook exception + deep-link thread lookup
 # ═════════════════════════════════════════════════════════════════════════════
 
-def test_rail_excludes_outbound_only_conversations(db):
-    """The Messages rail surfaces only conversations with an inbound reply —
-    unanswered outreach (batch texts) must never flood the feed."""
+def test_rail_shows_thread_after_1to1_send_before_reply(db):
+    """Regression: a 1:1 cold text must survive a refresh — the rail includes
+    the conversation as soon as we send, before any inbound reply."""
+    async def run():
+        svc = SmsService(db)
+        await svc.send_message(
+            kind="agent", entity_id="agent-1", body="Hi Jane, quick question.",
+            operator_id="alice", organization_id="org-1",
+        )
+        items, total = await svc.list_sms_conversations("alice", "org-1")
+        assert total == 1
+        assert items[0]["entity_id"] == "agent-1"
+        assert items[0]["last_message_direction"] == "outbound"
+
+    asyncio.run(run())
+
+
+def test_rail_hides_thread_after_batch_send_before_reply(db):
+    """Batch blasts stay out of the feed until the contact replies."""
+    async def run():
+        from fastapi import BackgroundTasks
+        svc = SmsService(db)
+        user = {"role": "admin", "username": "alice", "organization_id": "org-1"}
+        bg = BackgroundTasks()
+        result = await svc.send_batch(
+            template_key="agent_missed_call", body=None,
+            recipients=[{"kind": "agent", "entity_id": "agent-1"}],
+            user=user, background_tasks=bg,
+        )
+        assert result.queued_count == 1
+        await bg()
+        items, total = await svc.list_sms_conversations("alice", "org-1")
+        assert total == 0
+        assert items == []
+
+    asyncio.run(run())
+
+
+def test_rail_shows_1to1_cold_texts_and_hides_batch_outreach(db):
+    """The Messages rail shows a thread once it has an inbound reply OR a 1:1
+    outbound cold text. Batch-only threads stay out until the contact replies
+    (a blast must never flood the feed)."""
     async def run():
         db.add_conversation("conv-replied", "org-1", "prospect", "lead-1",
                             "+13145550111", name="John Smith")
@@ -984,24 +1027,27 @@ def test_rail_excludes_outbound_only_conversations(db):
                        created_at="2026-08-20T10:00:00")
         db.add_message("conv-replied", "inbound", "Yes, still interested.",
                        created_at="2026-08-20T10:05:00")
-        db.add_conversation("conv-outbound-only", "org-1", "agent", "agent-1",
+        db.add_conversation("conv-1to1", "org-1", "agent", "agent-1",
                             "+13145550222", name="Jane Broker")
-        db.add_message("conv-outbound-only", "outbound", "Hi Jane, missed-call follow-up.",
-                       created_at="2026-08-20T09:00:00")
+        db.add_message("conv-1to1", "outbound", "Hi Jane, quick question.",
+                       created_at="2026-08-20T09:30:00")
+        db.add_conversation("conv-batch", "org-1", "agent", "agent-2",
+                            "+13145550333", name="Bob Broker")
+        db.add_message("conv-batch", "outbound", "Hi Bob, batch outreach.",
+                       created_at="2026-08-20T09:00:00", is_batch=1)
 
         svc = SmsService(db)
         items, total = await svc.list_sms_conversations("alice", "org-1")
-        assert total == 1
-        assert items[0]["id"] == "conv-replied"
-        assert items[0]["last_message_direction"] == "inbound"
+        assert total == 2
+        assert {item["id"] for item in items} == {"conv-replied", "conv-1to1"}
 
-        # An explicit entity lookup still resolves the outbound-only thread
+        # An explicit entity lookup still resolves the batch-only thread
         # (the /messages?contact= deep-link contract).
         items2, total2 = await svc.list_sms_conversations(
-            "alice", "org-1", entity_kind="agent", entity_id="agent-1"
+            "alice", "org-1", entity_kind="agent", entity_id="agent-2"
         )
         assert total2 == 1
-        assert items2[0]["id"] == "conv-outbound-only"
+        assert items2[0]["id"] == "conv-batch"
 
     asyncio.run(run())
 
@@ -1009,7 +1055,7 @@ def test_rail_excludes_outbound_only_conversations(db):
 def test_rail_includes_facebook_outbound_only_conversations(db):
     """Facebook/Meta ad-lead outreach surfaces before any reply — the
     speed-to-lead funnel must be visible as soon as the lead is texted.
-    Non-Facebook outbound-only outreach stays hidden."""
+    Non-Facebook batch-only outreach stays hidden."""
     async def run():
         db.add_lead("lead-fb", "Maria Diaz", "+13145550444", org="org-1",
                     lead_source="Facebook")
@@ -1018,11 +1064,11 @@ def test_rail_includes_facebook_outbound_only_conversations(db):
         db.add_conversation("conv-fb", "org-1", "prospect", "lead-fb",
                             "+13145550444", name="Maria Diaz")
         db.add_message("conv-fb", "outbound", "Hi Maria, about your offer.",
-                       created_at="2026-08-20T09:00:00")
+                       created_at="2026-08-20T09:00:00", is_batch=1)
         db.add_conversation("conv-zillow", "org-1", "prospect", "lead-zillow",
                             "+13145550555", name="Sam Reed")
         db.add_message("conv-zillow", "outbound", "Hi Sam, batch outreach.",
-                       created_at="2026-08-20T09:05:00")
+                       created_at="2026-08-20T09:05:00", is_batch=1)
 
         svc = SmsService(db)
         items, total = await svc.list_sms_conversations("alice", "org-1")
@@ -1034,30 +1080,33 @@ def test_rail_includes_facebook_outbound_only_conversations(db):
     asyncio.run(run())
 
 
-def test_router_rail_reply_only_and_entity_lookup(client, db):
+def test_router_rail_visibility_and_entity_lookup(client, db):
     db.add_conversation("conv-replied", "org-1", "prospect", "lead-1",
                         "+13145550111", name="John Smith")
     db.add_message("conv-replied", "outbound", "Hi John!")
     db.add_message("conv-replied", "inbound", "Still interested.")
-    db.add_conversation("conv-outbound-only", "org-1", "agent", "agent-1",
+    db.add_conversation("conv-1to1", "org-1", "agent", "agent-1",
                         "+13145550222", name="Jane Broker")
-    db.add_message("conv-outbound-only", "outbound", "Hi Jane!")
+    db.add_message("conv-1to1", "outbound", "Hi Jane!")
+    db.add_conversation("conv-batch", "org-1", "agent", "agent-2",
+                        "+13145550333", name="Bob Broker")
+    db.add_message("conv-batch", "outbound", "Hi Bob!", is_batch=1)
     headers = _login(client, "alice")
 
     resp = client.get("/api/sms/conversations", headers=headers)
     assert resp.status_code == 200
     body = resp.json()
-    assert body["total"] == 1
-    assert body["items"][0]["id"] == "conv-replied"
+    assert body["total"] == 2
+    assert {item["id"] for item in body["items"]} == {"conv-replied", "conv-1to1"}
 
-    # Entity lookup bypasses the reply-only rule (deep-link resolution).
+    # Entity lookup bypasses the visibility rule (deep-link resolution).
     resp2 = client.get(
-        "/api/sms/conversations?entity_kind=agent&entity_id=agent-1",
+        "/api/sms/conversations?entity_kind=agent&entity_id=agent-2",
         headers=headers,
     )
     assert resp2.status_code == 200
     assert resp2.json()["total"] == 1
-    assert resp2.json()["items"][0]["id"] == "conv-outbound-only"
+    assert resp2.json()["items"][0]["id"] == "conv-batch"
 
     # entity_kind / entity_id must be paired — half-supplied is invalid.
     resp3 = client.get("/api/sms/conversations?entity_kind=agent", headers=headers)
@@ -1071,7 +1120,7 @@ def test_router_rail_includes_facebook_outbound_only(client, db):
                 lead_source="Facebook")
     db.add_conversation("conv-fb", "org-1", "prospect", "lead-fb",
                         "+13145550444", name="Maria Diaz")
-    db.add_message("conv-fb", "outbound", "Hi Maria!")
+    db.add_message("conv-fb", "outbound", "Hi Maria!", is_batch=1)
     headers = _login(client, "alice")
 
     resp = client.get("/api/sms/conversations", headers=headers)
