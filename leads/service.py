@@ -434,6 +434,7 @@ class LeadService:
         assigned_operator_id: Optional[str] = None,
         search: Optional[str] = None,
         lead_source: Optional[str] = None,
+        market: Optional[str] = None,
         pipeline_only: bool = False,
         buyer_intent: Optional[bool] = None,
         sort_by: Optional[str] = None,
@@ -466,6 +467,25 @@ class LeadService:
             where_clauses.append(f"leads.lead_source = ${param_idx}")
             params.append(lead_source)
             param_idx += 1
+
+        if market:
+            # Prospect market filter: "City, STATE" (e.g. "Nashville, TN")
+            # matched against the persisted city/state (migration 073). The
+            # same defensive shape as the agents market filter — a malformed
+            # value matches nothing instead of returning every lead.
+            city, sep, state = market.rpartition(",")
+            city = city.strip()
+            state = state.strip().upper()
+            if not sep or not city or len(state) != 2 or not state.isalpha():
+                where_clauses.append("1 = 0")
+            else:
+                where_clauses.append(
+                    f"(lower(leads.city) = lower(${param_idx}) "
+                    f"AND upper(leads.state) = ${param_idx + 1})"
+                )
+                params.append(city)
+                params.append(state)
+                param_idx += 2
 
         # Buyer/seller domain separation (migration 073): buyer imports create
         # buyer rows, so seller surfaces pass buyer_intent=False as a hard

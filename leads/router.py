@@ -313,6 +313,10 @@ async def list_leads(
     agent_id: Optional[str] = None,
     search: Optional[str] = None,
     lead_source: Optional[str] = None,
+    market: Optional[str] = Query(
+        None,
+        description="Market filter as 'City, ST' matched against persisted lead city/state.",
+    ),
     pipeline_only: bool = Query(
         False,
         description="Restrict to active pipeline stages (BOARD_KANBAN_STAGES) — the Leads list view.",
@@ -337,7 +341,8 @@ async def list_leads(
     Per SYSTEM_DESIGN.md Section 3.4:
     - Query params: stage (filter), list_id (filter), agent_id (filter),
       search (free-text across address/owner identity fields), lead_source
-      (filter), pipeline_only (active pipeline stages only), sort_by/sort_dir
+      (filter), market ('City, ST' persisted lead market), pipeline_only
+      (active pipeline stages only), sort_by/sort_dir
       (whitelisted column sort), operator_id (assigned operator filter),
       page (default 1), per_page (default 50, max 100)
     - Response 200 OK with paginated list
@@ -370,7 +375,7 @@ async def list_leads(
 
     leads, total = await service.get_leads(
         stage=stage, list_id=list_id, agent_id=agent_id, search=search,
-        lead_source=lead_source, pipeline_only=pipeline_only,
+        lead_source=lead_source, market=market, pipeline_only=pipeline_only,
         buyer_intent=buyer_intent,
         sort_by=sort_by, sort_dir=sort_dir,
         page=page, per_page=per_page,

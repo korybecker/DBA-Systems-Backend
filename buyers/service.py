@@ -404,6 +404,7 @@ class BuyerService:
         source: Optional[str] = None,
         market: Optional[str] = None,
         list_id: Optional[str] = None,
+        queue_order: bool = False,
     ) -> tuple[list[dict], int]:
         """Paginated active buyers, each with markets and call stats.
 
@@ -522,11 +523,17 @@ class BuyerService:
             f"SELECT COUNT(*) FROM buyers WHERE {where_sql}", *params
         )
 
-        order_clause = (
-            "last_contacted_at ASC NULLS LAST"
-            if list_id == BUYER_NO_ANSWER_LIST_ID
-            else "last_contacted_at DESC NULLS LAST, created_at DESC"
-        )
+        # Ad-hoc global queues ask for queue_order=True: dial attempts stamp
+        # last_contacted_at, so the default order would reshuffle the offset
+        # window between pages. A created_at/id order is stable for paging.
+        if queue_order:
+            order_clause = "created_at ASC, id ASC"
+        else:
+            order_clause = (
+                "last_contacted_at ASC NULLS LAST"
+                if list_id == BUYER_NO_ANSWER_LIST_ID
+                else "last_contacted_at DESC NULLS LAST, created_at DESC"
+            )
         params.extend([per_page, offset])
         rows = await self.db.fetch(
             f"SELECT * FROM buyers WHERE {where_sql} "

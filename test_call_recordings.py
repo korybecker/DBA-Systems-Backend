@@ -993,6 +993,45 @@ def test_amd_routing():
     asyncio.run(_run_amd_routing_scenario())
 
 
+async def _run_amd_adhoc_preserves_lists_scenario():
+    """
+    Ad-hoc filtered queues pass dial_mode='adhoc' in the AMD callback. The
+    voicemail drop and disposition must still happen, but list membership is
+    left alone so a machine answer cannot pull a contact out of Active Deals,
+    Nurture, or any other existing list.
+    """
+    db = MockDB()
+    db.add_org(DEFAULT_ORG_ID, record_calls=1)
+    svc = CallService(db, twilio=FakeTwilioService())
+
+    db.add_lead("lead-adhoc", list_id="prospect-callbacks-list")
+    db.add_active_call_session(
+        "call-adhoc", agent_call_sid="CA-browser-adhoc", customer_call_sid="CA-adhoc",
+    )
+    await svc.handle_amd(
+        "machine_end_beep", "CA-adhoc", "lead-adhoc", None, dial_mode="adhoc",
+    )
+    assert db.leads["lead-adhoc"]["list_id"] == "prospect-callbacks-list"
+    assert db.disposition_updates == ["CA-browser-adhoc"]
+    assert svc.twilio.client.call_updates, "expected the voicemail drop to still play"
+
+    # Agent path is normally AMD-off, but the guard is domain-agnostic.
+    db.add_agent("agent-adhoc", list_id="agent-active-deals-list")
+    db.add_active_call_session(
+        "call-adhoc-agent", agent_call_sid="CA-browser-adhoc-2", customer_call_sid="CA-adhoc-2",
+    )
+    await svc.handle_amd(
+        "machine_end_beep", "CA-adhoc-2", None, "agent-adhoc", dial_mode="adhoc",
+    )
+    assert db.agents["agent-adhoc"]["list_id"] == "agent-active-deals-list"
+    assert "agent-active-deals-list" not in db.pruned_lists
+    return True
+
+
+def test_amd_adhoc_preserves_list_membership():
+    asyncio.run(_run_amd_adhoc_preserves_lists_scenario())
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Voicemail-drop toggle — auto-TTS on/off + configurable script
 # ─────────────────────────────────────────────────────────────────────────────

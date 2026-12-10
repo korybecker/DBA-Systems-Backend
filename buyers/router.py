@@ -125,10 +125,18 @@ async def list_buyers(
     search: Optional[str] = None,
     buyer_type: Optional[str] = None,
     source: Optional[str] = None,
-    market: Optional[str] = None,
-    list_id: Optional[str] = None,
-    current_user: dict = Depends(require_prospect_access),
-):
+      market: Optional[str] = None,
+      list_id: Optional[str] = None,
+      queue_order: bool = Query(
+          False,
+          description=(
+              "Stable created_at/id order for paged dialer queues. Dialing "
+              "mutates last_contacted_at, so the default order would reshuffle "
+              "offset pages mid-session."
+          ),
+      ),
+      current_user: dict = Depends(require_prospect_access),
+  ):
     """
     GET /api/buyers
 
@@ -146,9 +154,10 @@ async def list_buyers(
         search=search,
         buyer_type=buyer_type,
         source=source,
-        market=market,
-        list_id=list_id,
-    )
+          market=market,
+          list_id=list_id,
+          queue_order=queue_order,
+      )
     pages = math.ceil(total / per_page) if total > 0 else 0
     return BuyerListResponse(
         items=[BuyerResponse(**b) for b in buyers],
