@@ -117,6 +117,40 @@ def test_list_id_filter_is_applied():
     assert params[0] == "agent-no-answer-list"
 
 
+# ────────────────────────────────────────────────────────────────────────────
+# Ad-hoc queue: exclude ingest-created City/State market lists
+# ────────────────────────────────────────────────────────────────────────────
+
+def test_exclude_market_lists_filter_is_applied():
+    db = StubDB()
+    asyncio.run(AgentService(db).get_agents(exclude_market_lists=True))
+    query, _ = db.fetchval_calls[0]
+    assert "NOT EXISTS" in query
+    assert "cl.auto_prune = 1" in query
+    assert "cl.list_type = 'AGENT'" in query
+
+
+def test_exclude_market_lists_is_opt_in():
+    db = StubDB()
+    asyncio.run(AgentService(db).get_agents())
+    query, _ = db.fetchval_calls[0]
+    assert "auto_prune" not in query
+
+
+def test_queue_order_uses_stable_created_at_for_paging():
+    db = StubDB()
+    asyncio.run(AgentService(db).get_agents(queue_order=True))
+    query, _ = db.fetch_calls[0]
+    assert "ORDER BY a.created_at ASC, a.id ASC" in query
+
+
+def test_queue_order_is_opt_in():
+    db = StubDB()
+    asyncio.run(AgentService(db).get_agents())
+    query, _ = db.fetch_calls[0]
+    assert "ORDER BY a.last_contacted_at DESC NULLS LAST" in query
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Router-level clamping
 # ─────────────────────────────────────────────────────────────────────────────

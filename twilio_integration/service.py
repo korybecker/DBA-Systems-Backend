@@ -716,6 +716,7 @@ class CallService:
         operator_id: str | None,
         call_sid: str | None,
         buyer_id: str | None = None,
+        dial_mode: str = "queue",
     ) -> str:
         """
         Resolve (or assign) the Sticky Caller ID for an outbound WebRTC call,
@@ -866,6 +867,11 @@ class CallService:
             query_params.append(f"agent_id={agent_id}")
         if buyer_id:
             query_params.append(f"buyer_id={buyer_id}")
+        # Only ad-hoc calls need the marker. The AMD handler defaults to normal
+        # queue semantics when it is absent, so list-queue callbacks stay
+        # byte-identical to the pre-ad-hoc behavior.
+        if dial_mode == "adhoc":
+            query_params.append("dial_mode=adhoc")
 
         query_str = f"?{'&'.join(query_params)}" if query_params else ""
         recording_callback = f"/api/twilio/webhooks/recording{query_str}"
@@ -2093,6 +2099,7 @@ class CallService:
         lead_id: str | None,
         agent_id: str | None,
         buyer_id: str | None = None,
+        dial_mode: str | None = None,
     ) -> None:
         """
         Answering Machine Detection callback.
@@ -2102,6 +2109,11 @@ class CallService:
         the live call to a scripted TTS drop, then hangs up. With it disabled,
         AMD is not armed at dial time; a stale callback is left alone so the
         operator stays bridged and leaves the voicemail themselves.
+
+        Ad-hoc power-dial sessions pass dial_mode='adhoc': the voicemail drop
+        and disposition still happen, but list membership (and the buyer
+        no-answer counter) is left untouched — those contacts were dialed from
+        a filtered global view, not from a queue.
         """
         # 'machine_start' is deliberately excluded: it fires during the
         # greeting and produces false positives on fast human answers. Only
@@ -2148,58 +2160,61 @@ class CallService:
             call_sid, answered_by,
         )
 
-        # 1. Update contact list in DB to 'No Answer'
-        if lead_id:
-            # Single atomic, read-free CASE: a Facebook-retained lead
-            # (inbound queue or already on the Facebook redial queue) lands
-            # on the dialable Facebook no-answer list; any other prospect
-            # list keeps the generic No Answer list. Idempotent when the
-            # lead is already on the Facebook no-answer list.
-            await self.db.execute(
-                """
-                UPDATE leads
-                SET list_id = CASE
-                        WHEN list_id = $3 THEN $4
-                        WHEN list_id = $4 THEN $4
-                        ELSE $5
-                    END,
-                    updated_at = $2
-                WHERE id = $1
-                """,
-                lead_id,
-                datetime.now(timezone.utc).isoformat(),
-                FACEBOOK_LIST_ID,
-                FACEBOOK_NO_ANSWER_LIST_ID,
-                PROSPECT_NO_ANSWER_LIST_ID,
-            )
-        elif agent_id:
-            now = datetime.now(timezone.utc).isoformat()
-            # Same transaction so a retried callback still sees the original
-            # market list when the prune fails mid-write.
-            async with transaction(self.db) as conn:
-                await conn.execute(
-                    "UPDATE agents SET list_id = 'agent-no-answer-list', last_contacted_at = $2, updated_at = $2 WHERE id = $1",
-                    agent_id, now
+        # 1. Update contact list in DB to 'No Answer'. Ad-hoc sessions skip
+        # this entirely: they are global views, so a machine answer must not
+        # pull a contact out of Active Deals/Nurture or bump the buyer counter.
+        if dial_mode != "adhoc":
+            if lead_id:
+                # Single atomic, read-free CASE: a Facebook-retained lead
+                # (inbound queue or already on the Facebook redial queue) lands
+                # on the dialable Facebook no-answer list; any other prospect
+                # list keeps the generic No Answer list. Idempotent when the
+                # lead is already on the Facebook no-answer list.
+                await self.db.execute(
+                    """
+                    UPDATE leads
+                    SET list_id = CASE
+                            WHEN list_id = $3 THEN $4
+                            WHEN list_id = $4 THEN $4
+                            ELSE $5
+                        END,
+                        updated_at = $2
+                    WHERE id = $1
+                    """,
+                    lead_id,
+                    datetime.now(timezone.utc).isoformat(),
+                    FACEBOOK_LIST_ID,
+                    FACEBOOK_NO_ANSWER_LIST_ID,
+                    PROSPECT_NO_ANSWER_LIST_ID,
                 )
-                # Lazy import: agents.service imports this module at module load
-                # (the Twilio singleton), so a top-level import would be circular.
-                # An AMD drop is a dial-out and can empty the source market list.
-                from agents.service import prune_empty_auto_list
+            elif agent_id:
+                now = datetime.now(timezone.utc).isoformat()
+                # Same transaction so a retried callback still sees the original
+                # market list when the prune fails mid-write.
+                async with transaction(self.db) as conn:
+                    await conn.execute(
+                        "UPDATE agents SET list_id = 'agent-no-answer-list', last_contacted_at = $2, updated_at = $2 WHERE id = $1",
+                        agent_id, now
+                    )
+                    # Lazy import: agents.service imports this module at module load
+                    # (the Twilio singleton), so a top-level import would be circular.
+                    # An AMD drop is a dial-out and can empty the source market list.
+                    from agents.service import prune_empty_auto_list
 
-                await prune_empty_auto_list(conn, previous_list_id)
-        elif buyer_id:
-            now = datetime.now(timezone.utc).isoformat()
-            await self.db.execute(
-                """
-                UPDATE buyers
-                SET list_id = $2,
-                    no_answer_count = no_answer_count + 1,
-                    last_contacted_at = $3,
-                    updated_at = $3
-                WHERE id = $1
-                """,
-                buyer_id, BUYER_NO_ANSWER_LIST_ID, now,
-            )
+                    await prune_empty_auto_list(conn, previous_list_id)
+            elif buyer_id:
+                now = datetime.now(timezone.utc).isoformat()
+                await self.db.execute(
+                    """
+                    UPDATE buyers
+                    SET list_id = $2,
+                        no_answer_count = no_answer_count + 1,
+                        last_contacted_at = $3,
+                        updated_at = $3
+                    WHERE id = $1
+                    """,
+                    buyer_id, BUYER_NO_ANSWER_LIST_ID, now,
+                )
 
         # 2. Redirect live call via Twilio REST API to speak the configured
         # TTS message and hang up. The script is org-configurable, so escape

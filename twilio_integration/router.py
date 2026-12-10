@@ -235,6 +235,12 @@ async def outbound_voice_webhook(
     # Operator attribution for analytics (passed from the WebRTC frontend)
     operator_id = form_data.get("operator") or form_data.get("operator_id")
     call_sid = form_data.get("CallSid")
+    # Ad-hoc queue context. Only the AMD callback consumes it: ad-hoc calls
+    # must still perform the voicemail drop but must not rewrite list
+    # membership. Untrusted form value -> whitelist, default to normal queues.
+    dial_mode = form_data.get("dial_mode") or form_data.get("dialMode")
+    if dial_mode not in ("queue", "adhoc"):
+        dial_mode = "queue"
 
     xml_response = await service.prepare_outbound_call(
         lead_id=lead_id,
@@ -243,6 +249,7 @@ async def outbound_voice_webhook(
         to_number=to_number,
         operator_id=operator_id,
         call_sid=call_sid,
+        dial_mode=dial_mode,
     )
 
     return Response(content=xml_response, media_type="application/xml")
@@ -658,6 +665,7 @@ async def amd_webhook(
     lead_id = request.query_params.get("lead_id")
     agent_id = request.query_params.get("agent_id")
     buyer_id = request.query_params.get("buyer_id")
+    dial_mode = request.query_params.get("dial_mode")
 
     service = CallService(get_db(request))
     await service.handle_amd(
@@ -666,6 +674,7 @@ async def amd_webhook(
         lead_id=lead_id,
         agent_id=agent_id,
         buyer_id=buyer_id,
+        dial_mode=dial_mode,
     )
 
     return Response(content="<Response></Response>", media_type="application/xml")

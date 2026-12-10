@@ -374,6 +374,8 @@ class AgentService:
         list_id: Optional[str] = None,
         search: Optional[str] = None,
         market: Optional[str] = None,
+        exclude_market_lists: bool = False,
+        queue_order: bool = False,
         page: int = 1,
         per_page: int = 50,
         organization_id: Optional[str] = None,
@@ -442,6 +444,23 @@ class AgentService:
                 params.append(state)
                 param_idx += 2
 
+        if exclude_market_lists:
+            # Ad-hoc dialing must not re-dial the newly scraped City/State
+            # queues: those lists are the "not yet dialed" pipeline and are
+            # drained deliberately from their own tab. auto_prune=1 is the
+            # ingest/market-list marker (migration 058/066); hand-made lists
+            # never carry it, and seeded system lists are excluded by the
+            # list_type check. The filter is opt-in so the Agents page itself
+            # still shows every row.
+            conditions.append(
+                "NOT EXISTS ("
+                "SELECT 1 FROM campaign_lists cl "
+                "WHERE cl.id = a.list_id "
+                "AND cl.list_type = 'AGENT' "
+                "AND cl.auto_prune = 1"
+                ")"
+            )
+
         # P1-5: tenant scope
         if organization_id:
             conditions.append(f"a.organization_id = ${param_idx}")
@@ -474,11 +493,17 @@ class AgentService:
         # Rotation order for the agent No-Answer list (AGENT_NO_ANSWER_LIST_ID):
         # oldest contact first so a freshly no-answered agent lands at the
         # bottom of the redial queue instead of the top.
-        order_clause = (
-            "a.last_contacted_at ASC NULLS LAST"
-            if list_id == AGENT_NO_ANSWER_LIST_ID
-            else "a.last_contacted_at DESC NULLS LAST"
-        )
+        # Ad-hoc global queues ask for queue_order=True: dial attempts stamp
+        # last_contacted_at, so the default order would reshuffle the offset
+        # window between pages. A created_at/id order is stable for paging.
+        if queue_order:
+            order_clause = "a.created_at ASC, a.id ASC"
+        else:
+            order_clause = (
+                "a.last_contacted_at ASC NULLS LAST"
+                if list_id == AGENT_NO_ANSWER_LIST_ID
+                else "a.last_contacted_at DESC NULLS LAST"
+            )
 
         params.extend([per_page, offset])
         rows = await self.db.fetch(

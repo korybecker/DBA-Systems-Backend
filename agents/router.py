@@ -160,6 +160,22 @@ async def list_agents(
     list_id: Optional[str] = None,
     search: Optional[str] = None,
     market: Optional[str] = None,
+    exclude_market_lists: bool = Query(
+        False,
+        description=(
+            "Exclude agents whose list is an ingest-created City/State market "
+            "queue (auto_prune=1). Used by ad-hoc power dialing so freshly "
+            "scraped market lists are not re-dialed from the global view."
+        ),
+    ),
+    queue_order: bool = Query(
+        False,
+        description=(
+            "Stable created_at/id order for paged dialer queues. Dialing "
+            "mutates last_contacted_at, so the default order would reshuffle "
+            "offset pages mid-session."
+        ),
+    ),
     page: int = 1,
     per_page: int = 50,
     current_user: dict = Depends(require_agent_access)
@@ -184,6 +200,8 @@ async def list_agents(
         list_id=list_id,
         search=search,
         market=market,
+        exclude_market_lists=exclude_market_lists,
+        queue_order=queue_order,
         page=page,
         per_page=per_page,
         organization_id=current_user.get("organization_id"),
