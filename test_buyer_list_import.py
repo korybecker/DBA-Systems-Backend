@@ -571,3 +571,40 @@ def test_campaign_list_response_coerces_buyer_flag():
     assert resp.is_buyer_list is True
     resp2 = CampaignListResponse(id="l-2", name="Sellers", created_at="t")
     assert resp2.is_buyer_list is False
+
+def test_propwire_buyer_csv_import_creates_buyers_not_leads():
+    """The Buyers-page import path: raw Propwire cash-buyers columns in,
+    first-class buyer rows + buyer list out (never seller leads)."""
+
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        req = BulkImportRequest(
+            list_name="Propwire Cash Buyers",
+            is_buyer_list=True,
+            leads=[dict(BUYER_ROW)],
+        )
+
+        result = await svc.bulk_import(
+            req.list_name,
+            req.leads,
+            organization_id="org-1",
+            is_buyer_list=req.is_buyer_list,
+        )
+
+        assert result["imported_count"] == 1
+        assert result["lead_ids"] == []
+        assert db.leads == {}
+        assert db.campaign_lists[result["list_id"]]["list_type"] == "BUYER"
+
+        buyer = list(db.buyers.values())[0]
+        assert buyer["full_name"] == "MOHAMMED NASER"
+        assert buyer["phone"] == "6153060659"
+        assert buyer["email"] == "nora_mc1@hotmail.com"
+        assert buyer["origin_lead_source"] == "Propwire Buyer"
+        assert buyer["list_id"] == result["list_id"]
+        market = list(db.buyer_markets.values())[0]
+        assert market["city"] == "Madison"
+        assert market["state"] == "TN"
+
+    asyncio.run(run())
