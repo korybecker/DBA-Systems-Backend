@@ -281,8 +281,10 @@ def test_schema_rejects_blank_name():
 
 
 def test_schema_rejects_unknown_list_type():
+    # BUYER is valid since migration 073; anything else is not.
+    assert CreateListRequest(name="Buyer List", list_type="BUYER").list_type == "BUYER"
     with pytest.raises(ValidationError):
-        CreateListRequest(name="List", list_type="BUYER")
+        CreateListRequest(name="List", list_type="SELLER")
 
 
 if __name__ == "__main__":

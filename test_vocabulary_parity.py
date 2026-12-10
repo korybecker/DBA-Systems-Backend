@@ -107,6 +107,15 @@ def test_system_list_registry_is_single_source():
         "prospect-texted-back-list",
     ):
         assert by_id[expected][2] == "PROSPECT"
+    for expected in (
+        "buyer-active-deals-list",
+        "buyer-nurture-list",
+        "buyer-no-answer-list",
+        "buyer-call-again-list",
+        "buyer-texted-back-list",
+        "buyer-callbacks-list",
+    ):
+        assert by_id[expected][2] == "BUYER"
 
     # Both bootstrap paths must iterate the canonical registry, not hardcode.
     conn_sql = _read(os.path.join(_DB, "connection.py"))
@@ -165,16 +174,21 @@ def test_buyer_type_and_source_match_checks():
     from buyers.schemas import VALID_BUYER_SOURCES, VALID_BUYER_TYPES
 
     assert set(VALID_BUYER_TYPES) == {"buyer", "developer"}
-    assert set(VALID_BUYER_SOURCES) == {"manual", "public_form", "dialer", "facebook"}
+    assert set(VALID_BUYER_SOURCES) == {
+        "manual", "public_form", "dialer", "facebook", "import"
+    }
 
     m042 = _load_migration("042_buyer_type_nationwide.py")
     m046 = _load_migration("046_buyer_facebook_source.py")
+    m073 = _load_migration("073_buyer_dialer_lists.py")
     sql042 = " ".join(m042.get_migration_sql())
     sql046 = " ".join(m046.get_migration_sql())
+    sql073 = " ".join(m073.get_migration_sql())
     for t in VALID_BUYER_TYPES:
         assert f"'{t}'" in sql042
-    for s in VALID_BUYER_SOURCES:
+    for s in ("manual", "public_form", "dialer", "facebook"):
         assert f"'{s}'" in sql046
+    assert "'import'" in sql073
 
 
 # ─────────────────────────────────────────────────────────────────────────────

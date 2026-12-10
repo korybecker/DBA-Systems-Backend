@@ -580,31 +580,62 @@ class SourcingService:
             destination = job.get("destination") or "buyer"
             if destination == "agent":
                 list_type, is_buyer_list = "AGENT", False
+            elif destination == "buyer":
+                # Buyer lists are BUYER campaign lists owned by the Buyers page
+                # (migration 073); seller sourcing stays PROSPECT.
+                list_type, is_buyer_list = "BUYER", True
             else:
-                # Buyer lists stay list_type='PROSPECT' (they render on the
-                # Prospects page and dial with Qualify to Buyer), exactly like
-                # migration 037's buyer lists.
-                list_type, is_buyer_list = "PROSPECT", destination == "buyer"
+                list_type, is_buyer_list = "PROSPECT", False
 
-            leads_data = [
-                {
-                    "address": item["address"],
-                    "owner_name": item["business_name"] or item["owner_name"],
-                    "owner_phone": item["phone"],
-                    "lead_source": item["lead_source"],
-                    "source_url": item["source_url"],
-                }
-                for item in candidates
-            ]
+            if destination == "buyer":
+                from buyers.service import BuyerService
 
-            list_id, inserted_ids = await insert_leads_into_list(
-                conn,
-                list_name=list_name,
-                organization_id=job.get("organization_id"),
-                is_buyer_list=is_buyer_list,
-                list_type=list_type,
-                leads_data=leads_data,
-            )
+                buyer_rows = [
+                    {
+                        "full_name": item["business_name"] or item["owner_name"],
+                        "phone": item["phone"],
+                        "email": item.get("email"),
+                        "address": item["address"],
+                        "city": item.get("city"),
+                        "state": item.get("state"),
+                        "lead_source": item["lead_source"],
+                    }
+                    for item in candidates
+                ]
+                list_id, imported_count = await BuyerService(
+                    self.db
+                )._import_buyers_with_conn(
+                    conn,
+                    list_name,
+                    buyer_rows,
+                    organization_id=job.get("organization_id"),
+                    market_city=job.get("market_city"),
+                    market_state=job.get("market_state"),
+                )
+                inserted_ids = []
+            else:
+                leads_data = [
+                    {
+                        "address": item["address"],
+                        "owner_name": item["business_name"] or item["owner_name"],
+                        "owner_phone": item["phone"],
+                        "lead_source": item["lead_source"],
+                        "source_url": item["source_url"],
+                        "city": item.get("city") or job.get("market_city"),
+                        "state": item.get("state") or job.get("market_state"),
+                    }
+                    for item in candidates
+                ]
+
+                list_id, inserted_ids = await insert_leads_into_list(
+                    conn,
+                    list_name=list_name,
+                    organization_id=job.get("organization_id"),
+                    is_buyer_list=is_buyer_list,
+                    list_type=list_type,
+                    leads_data=leads_data,
+                )
+                imported_count = len(inserted_ids)
 
             now = _now()
             await conn.execute(
@@ -627,7 +658,7 @@ class SourcingService:
             return {
                 "list_id": list_id,
                 "list_name": list_name,
-                "imported_count": len(inserted_ids),
+                "imported_count": imported_count,
             }
 
     async def _existing_commit(self, conn, job: dict) -> dict:
@@ -641,7 +672,13 @@ class SourcingService:
             "SELECT name FROM campaign_lists WHERE id = $1", list_id
         )
         count_row = await conn.fetchrow(
-            "SELECT COUNT(*) AS total FROM leads WHERE list_id = $1 AND deleted_at IS NULL",
+            (
+                "SELECT COUNT(*) AS total FROM buyers "
+                "WHERE list_id = $1 AND deleted_at IS NULL"
+                if job.get("destination") == "buyer"
+                else "SELECT COUNT(*) AS total FROM leads "
+                "WHERE list_id = $1 AND deleted_at IS NULL"
+            ),
             list_id,
         )
         return {

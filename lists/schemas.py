@@ -20,9 +20,9 @@ class CreateListRequest(BaseModel):
         max_length=200,
         description="Display name for the campaign list",
     )
-    list_type: Literal["AGENT", "PROSPECT"] = Field(
+    list_type: Literal["AGENT", "PROSPECT", "BUYER"] = Field(
         "AGENT",
-        description="Entity family the list holds (AGENT for agent dialing)",
+        description="Entity family the list holds (AGENT, PROSPECT, BUYER)",
     )
 
     @field_validator("name")

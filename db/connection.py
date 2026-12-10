@@ -71,21 +71,12 @@ async def init_database() -> None:
         # then only backfills existing rows).
         await conn.execute("ALTER TABLE campaign_lists ADD COLUMN IF NOT EXISTS list_type TEXT;")
 
-        # Buyer-list flag (migration 037). A buyer list stays list_type
-        # 'PROSPECT' (so it shows on the Prospects page and dialer) but tells
-        # the dialer to offer "Qualify to Buyer" instead of "Qualify to Lead".
+        # Buyer-list flag (migration 037; buyer lists became list_type 'BUYER'
+        # in migration 073). Retained for analytics/backfill and SMS template
+        # selection; the Buyers page now owns these lists.
         await conn.execute(
             "ALTER TABLE campaign_lists ADD COLUMN IF NOT EXISTS is_buyer_list INTEGER NOT NULL DEFAULT 0;"
         )
-
-        # Seed system campaign lists from the ONE canonical registry
-        # (db/system_lists.py) that db/seed.py also iterates.
-        for list_id, list_name, list_type in SYSTEM_LIST_IDS:
-            await conn.execute("""
-                INSERT INTO campaign_lists (id, name, list_type, created_at)
-                VALUES ($1, $2, $3, NOW())
-                ON CONFLICT (id) DO NOTHING
-            """, list_id, list_name, list_type)
 
         # Create agents table
         await conn.execute("""
@@ -239,6 +230,16 @@ async def init_database() -> None:
         await conn.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS buyer_intent INTEGER NOT NULL DEFAULT 0;")
 
         await _apply_migrations(conn)
+
+        # Seed system campaign lists after migrations: the BUYER list_type
+        # needs migration 067/073's CHECK before those rows can be inserted.
+        for list_id, list_name, list_type in SYSTEM_LIST_IDS:
+            await conn.execute("""
+                INSERT INTO campaign_lists (id, name, list_type, created_at)
+                VALUES ($1, $2, $3, NOW())
+                ON CONFLICT (id) DO NOTHING
+            """, list_id, list_name, list_type)
+
 
 async def _apply_migrations(conn: asyncpg.Connection) -> None:
     # Ensure migration tracking table exists

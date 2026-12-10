@@ -317,6 +317,10 @@ async def list_leads(
         False,
         description="Restrict to active pipeline stages (BOARD_KANBAN_STAGES) — the Leads list view.",
     ),
+    buyer_intent: Optional[bool] = Query(
+        None,
+        description="Filter by durable buyer-intent flag (seller surfaces pass false).",
+    ),
     sort_by: Optional[str] = Query(
         None, description="Sort column: address|listed_price|lead_source|kanban_stage|created_at."
     ),
@@ -367,6 +371,7 @@ async def list_leads(
     leads, total = await service.get_leads(
         stage=stage, list_id=list_id, agent_id=agent_id, search=search,
         lead_source=lead_source, pipeline_only=pipeline_only,
+        buyer_intent=buyer_intent,
         sort_by=sort_by, sort_dir=sort_dir,
         page=page, per_page=per_page,
         organization_id=current_user.get("organization_id"),

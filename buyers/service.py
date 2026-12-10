@@ -5,6 +5,8 @@ BuyerService: all SQL and business rules for the buyer-blaster module.
 
 Owns:
 - buyer CRUD (admin-managed + public self-signup with restore-on-resign)
+- buyer dialer queues (migration 073): list membership, market-scoped
+  No-Answer floor/cap, attempt counters, call stats, buyer list imports
 - buyer_markets (multiple markets per buyer; city NULL = entire state)
 - market matching: parse a lead's free-text address into (city, state) and
   return every active buyer whose markets contain that lead
@@ -35,8 +37,17 @@ from buyers.tasks import process_buyer_blast
 from core.address import parse_address_market  # re-exported canonical helper
 from core.db import transaction
 from core.phone import phone_key
+from db.system_lists import (
+    BUYER_ACTIVE_DEALS_LIST_ID,
+    BUYER_NO_ANSWER_LIST_ID,
+)
 
 logger = logging.getLogger(__name__)
+
+# The buyer No-Answer queue mirrors the agent cap: the dialer hides the No
+# Answer action after two No-Answer dispositions. Floor/cap scoping by market
+# happens in list_buyers (floor) and the UI (cap).
+BUYER_NO_ANSWER_COUNT_CAP = 2
 
 
 class BuyerEmailTakenError(Exception):
@@ -53,6 +64,10 @@ class BuyerLeadIncompleteError(Exception):
 
 class BuyerBlastStateError(Exception):
     """Raised when a blast cannot move through the approval state machine."""
+
+
+class BuyerListInvalidError(Exception):
+    """Raised when a dialer disposition targets a non-buyer list."""
 
 
 class BuyerService:
@@ -81,6 +96,7 @@ class BuyerService:
         facebook_url: Optional[str] = None,
         origin_lead_id: Optional[str] = None,
         origin_lead_source: Optional[str] = None,
+        list_id: Optional[str] = None,
     ) -> Optional[dict]:
         """
         Insert a buyer plus their markets in one transaction.
@@ -105,6 +121,7 @@ class BuyerService:
         email = (email or "").strip() or None
         facebook_url = (facebook_url or "").strip() or None
         nationwide_flag = 1 if is_nationwide else 0
+        list_id = list_id or BUYER_ACTIVE_DEALS_LIST_ID
         # A manual buyer with a Facebook profile is a distinct 'facebook'
         # source; every other source (signup/dialer) is left untouched.
         if source == "manual" and facebook_url:
@@ -129,13 +146,15 @@ class BuyerService:
                 SET full_name = $1, phone = $2, email = $3,
                     source = $4, buyer_type = $5, is_nationwide = $6,
                     updated_at = $7, facebook_url = $8,
-                    origin_lead_id = COALESCE($9, origin_lead_id),
-                    origin_lead_source = COALESCE($10, origin_lead_source),
+                    list_id = $9,
+                    origin_lead_id = COALESCE($10, origin_lead_id),
+                    origin_lead_source = COALESCE($11, origin_lead_source),
                     deleted_at = NULL
-                WHERE id = $11
+                WHERE id = $12
                 """,
                 full_name, phone, email, source, buyer_type, nationwide_flag,
-                now, facebook_url, origin_lead_id, origin_lead_source, buyer_id,
+                now, facebook_url, list_id,
+                origin_lead_id, origin_lead_source, buyer_id,
             )
             await self.db.execute(
                 "DELETE FROM buyer_markets WHERE buyer_id = $1", buyer_id
@@ -161,13 +180,14 @@ class BuyerService:
                         """
                         INSERT INTO buyers (
                             id, organization_id, full_name, phone, email,
-                            source, buyer_type, is_nationwide,
+                            source, buyer_type, is_nationwide, list_id,
                             created_at, updated_at, facebook_url,
                             origin_lead_id, origin_lead_source
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11, $12)
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13)
                         """,
-                        buyer_id, organization_id, full_name, phone, email,
-                        source, buyer_type, nationwide_flag, now, facebook_url,
+                        buyer_id, organization_id, full_name, phone,
+                        email, source, buyer_type,
+                        nationwide_flag, list_id, now, facebook_url,
                         origin_lead_id, origin_lead_source,
                     )
                     if markets:
@@ -240,13 +260,18 @@ class BuyerService:
             raise BuyerLeadIncompleteError(missing)
 
         lead_org = lead.get("organization_id") or organization_id
-        city, state = parse_address_market(lead.get("address"))
+        city = (lead.get("city") or "").strip() or None
+        state = (lead.get("state") or "").strip().upper() or None
+        if not city or not state:
+            city, state = parse_address_market(lead.get("address"))
         markets = [{"city": city, "state": state}] if state else []
 
         try:
             buyer = await self.create_buyer(
                 full_name, phone, email, markets,
                 source="dialer", organization_id=lead_org,
+                # Qualified buyers always land on Active Deals.
+                list_id=BUYER_ACTIVE_DEALS_LIST_ID,
                 # Preserve the acquisition source through the upgrade: the lead
                 # row is soft-deleted below, so Analytics can only attribute the
                 # qualified buyer if the origin is copied here (migration 061).
@@ -302,7 +327,26 @@ class BuyerService:
             org_clause = " AND (organization_id IS NULL OR organization_id = $2)"
             params.append(organization_id)
         row = await self.db.fetchrow(
-            f"SELECT * FROM buyers WHERE id = $1 AND deleted_at IS NULL{org_clause}",
+            f"""
+            WITH call_stats AS (
+                SELECT buyer_id,
+                       MAX(created_at) FILTER (WHERE direction = 'inbound') AS last_inbound_call_at,
+                       COUNT(*) FILTER (WHERE direction = 'outbound') AS call_count,
+                       COUNT(*) FILTER (
+                           WHERE direction = 'outbound' AND disposition = 'Answered'
+                       ) AS answered_count
+                FROM call_logs
+                WHERE buyer_id IS NOT NULL
+                GROUP BY buyer_id
+            )
+            SELECT b.*,
+                   cs.last_inbound_call_at,
+                   COALESCE(cs.call_count, 0) AS call_count,
+                   COALESCE(cs.answered_count, 0) AS answered_count
+            FROM buyers b
+            LEFT JOIN call_stats cs ON cs.buyer_id = b.id
+            WHERE b.id = $1 AND b.deleted_at IS NULL{org_clause.replace('organization_id', 'b.organization_id')}
+            """,
             *params,
         )
         if row is None:
@@ -359,25 +403,48 @@ class BuyerService:
         buyer_type: Optional[str] = None,
         source: Optional[str] = None,
         market: Optional[str] = None,
+        list_id: Optional[str] = None,
     ) -> tuple[list[dict], int]:
-        """Paginated active buyers, each with their markets.
+        """Paginated active buyers, each with markets and call stats.
 
         Optional filters (all ANDed):
+        - `list_id`: campaign-list membership (Buyer dialer queues)
         - `search`: case-insensitive substring over name/phone/email
         - `buyer_type` / `source`: exact match
         - `market` ('City, STATE'): buyers whose markets contain that market.
           Whole-state markets (city NULL) match every city in the state, and
           nationwide buyers always match.
+
+        The No-Answer queue uses the agent-style min-count floor so repeated
+        passes terminate. The floor is computed inside the same market scope as
+        the outer query: a market-filtered redial must not wait for other
+        markets to drain their lower tiers.
         """
+        page = max(1, page)
         per_page = min(max(1, per_page), 100)
         offset = (page - 1) * per_page
 
         where_clauses = ["deleted_at IS NULL"]
         params: list = []
         param_idx = 1
+        list_param_idx: Optional[int] = None
+        org_param_idx: Optional[int] = None
+        market_city_idx: Optional[int] = None
+        market_state_idx: Optional[int] = None
+
         if organization_id:
-            where_clauses.append(f"(${param_idx}::TEXT IS NULL OR organization_id IS NULL OR organization_id = ${param_idx})")
+            where_clauses.append(
+                f"(${param_idx}::TEXT IS NULL OR organization_id IS NULL "
+                f"OR organization_id = ${param_idx})"
+            )
+            org_param_idx = param_idx
             params.append(organization_id)
+            param_idx += 1
+
+        if list_id:
+            where_clauses.append(f"list_id = ${param_idx}")
+            list_param_idx = param_idx
+            params.append(list_id)
             param_idx += 1
 
         if search:
@@ -408,6 +475,8 @@ class BuyerService:
             if not sep or not city or len(state) != 2 or not state.isalpha():
                 where_clauses.append("1 = 0")
             else:
+                market_city_idx = param_idx
+                market_state_idx = param_idx + 1
                 where_clauses.append(
                     f"""(
                         is_nationwide = 1 OR EXISTS (
@@ -422,20 +491,74 @@ class BuyerService:
                 params.append(state)
                 param_idx += 2
 
-        where_sql = " AND ".join(where_clauses)
-        total = await self.db.fetchval(f"SELECT COUNT(*) FROM buyers WHERE {where_sql}", *params)
+        # Min-count gate for the buyer No-Answer redial queue. Mirrors
+        # AGENT_NO_ANSWER_LIST_ID, but the floor is scoped by market so a
+        # market-filtered queue can drain and reopen independently.
+        if (
+            list_id == BUYER_NO_ANSWER_LIST_ID
+            and list_param_idx is not None
+        ):
+            floor = (
+                "SELECT MIN(b2.no_answer_count) FROM buyers b2 "
+                f"WHERE b2.list_id = ${list_param_idx} AND b2.deleted_at IS NULL"
+            )
+            if org_param_idx is not None:
+                floor += (
+                    f" AND (b2.organization_id IS NULL OR b2.organization_id = ${org_param_idx})"
+                )
+            if market_city_idx is not None and market_state_idx is not None:
+                floor += (
+                    " AND (b2.is_nationwide = 1 OR EXISTS ("
+                    " SELECT 1 FROM buyer_markets bm2"
+                    " WHERE bm2.buyer_id = b2.id"
+                    f" AND bm2.state = ${market_state_idx}"
+                    f" AND (bm2.city IS NULL OR LOWER(bm2.city) = LOWER(${market_city_idx}))"
+                    "))"
+                )
+            where_clauses.append(f"no_answer_count = ({floor})")
 
+        where_sql = " AND ".join(where_clauses)
+        total = await self.db.fetchval(
+            f"SELECT COUNT(*) FROM buyers WHERE {where_sql}", *params
+        )
+
+        order_clause = (
+            "last_contacted_at ASC NULLS LAST"
+            if list_id == BUYER_NO_ANSWER_LIST_ID
+            else "last_contacted_at DESC NULLS LAST, created_at DESC"
+        )
         params.extend([per_page, offset])
         rows = await self.db.fetch(
             f"SELECT * FROM buyers WHERE {where_sql} "
-            f"ORDER BY created_at DESC LIMIT ${param_idx} OFFSET ${param_idx + 1}",
+            f"ORDER BY {order_clause} LIMIT ${param_idx} OFFSET ${param_idx + 1}",
             *params,
         )
 
         buyers = [dict(row) for row in rows]
-        markets = await self._get_markets_for_buyers([b["id"] for b in buyers])
-        for buyer in buyers:
-            buyer["markets"] = markets.get(buyer["id"], [])
+        if buyers:
+            buyer_ids = [b["id"] for b in buyers]
+            markets = await self._get_markets_for_buyers(buyer_ids)
+            stats_rows = await self.db.fetch(
+                """
+                SELECT buyer_id,
+                       MAX(created_at) FILTER (WHERE direction = 'inbound') AS last_inbound_call_at,
+                       COUNT(*) FILTER (WHERE direction = 'outbound') AS call_count,
+                       COUNT(*) FILTER (
+                           WHERE direction = 'outbound' AND disposition = 'Answered'
+                       ) AS answered_count
+                FROM call_logs
+                WHERE buyer_id = ANY($1::TEXT[])
+                GROUP BY buyer_id
+                """,
+                buyer_ids,
+            )
+            stats = {row["buyer_id"]: dict(row) for row in stats_rows}
+            for buyer in buyers:
+                buyer["markets"] = markets.get(buyer["id"], [])
+                buyer_stats = stats.get(buyer["id"], {})
+                buyer["last_inbound_call_at"] = buyer_stats.get("last_inbound_call_at")
+                buyer["call_count"] = buyer_stats.get("call_count", 0)
+                buyer["answered_count"] = buyer_stats.get("answered_count", 0)
         return buyers, total or 0
 
     async def update_buyer(
@@ -525,6 +648,242 @@ class BuyerService:
                         )
 
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+
+    async def list_buyer_markets(
+        self,
+        organization_id: Optional[str] = None,
+    ) -> list[dict]:
+        """Distinct markets present on active buyers (filter picker)."""
+        params: list = []
+        org_clause = ""
+        if organization_id:
+            params.append(organization_id)
+            org_clause = " AND (b.organization_id IS NULL OR b.organization_id = $1)"
+        rows = await self.db.fetch(
+            f"""
+            SELECT DISTINCT INITCAP(BTRIM(bm.city)) AS city, UPPER(BTRIM(bm.state)) AS state
+            FROM buyer_markets bm
+            JOIN buyers b ON b.id = bm.buyer_id
+            WHERE b.deleted_at IS NULL{org_clause}
+            ORDER BY state, city NULLS FIRST
+            """,
+            *params,
+        )
+        return [dict(row) for row in rows]
+
+    async def move_buyer(
+        self,
+        buyer_id: str,
+        list_id: str,
+        organization_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Move a buyer to another buyer list (dialer disposition)."""
+        target = await self.db.fetchrow(
+            """
+            SELECT id FROM campaign_lists
+            WHERE id = $1 AND deleted_at IS NULL AND list_type = 'BUYER'
+              AND (organization_id IS NULL OR organization_id = $2)
+            """,
+            list_id,
+            organization_id,
+        )
+        if target is None:
+            raise BuyerListInvalidError(list_id)
+
+        now = datetime.now(timezone.utc).isoformat()
+        org_clause = ""
+        params = [list_id, now, buyer_id]
+        if organization_id:
+            org_clause = " AND (organization_id IS NULL OR organization_id = $4)"
+            params.append(organization_id)
+        status = await self.db.execute(
+            f"""
+            UPDATE buyers
+            SET list_id = $1, updated_at = $2
+            WHERE id = $3 AND deleted_at IS NULL{org_clause}
+            """,
+            *params,
+        )
+        if int(status.split()[-1]) == 0:
+            return None
+        return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+
+    async def record_no_answer(
+        self,
+        buyer_id: str,
+        organization_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Increment the buyer's No Answer count and park them in No Answer.
+
+        Mirrors AgentService.record_no_answer. The count is per buyer (the
+        market floor/cap is applied when the queue is read), and the event is
+        also stamped as `last_contacted_at` so the queue rotates fairly.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        org_clause = ""
+        params = [BUYER_NO_ANSWER_LIST_ID, now, buyer_id]
+        if organization_id:
+            org_clause = " AND (organization_id IS NULL OR organization_id = $4)"
+            params.append(organization_id)
+        status = await self.db.execute(
+            f"""
+            UPDATE buyers
+            SET list_id = $1,
+                no_answer_count = no_answer_count + 1,
+                last_contacted_at = $2,
+                updated_at = $2
+            WHERE id = $3 AND deleted_at IS NULL{org_clause}
+            """,
+            *params,
+        )
+        if int(status.split()[-1]) == 0:
+            return None
+        return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+
+    async def import_buyers_into_list(
+        self,
+        list_name: str,
+        buyers: list[dict],
+        organization_id: Optional[str] = None,
+        market_city: Optional[str] = None,
+        market_state: Optional[str] = None,
+    ) -> tuple[str, int]:
+        """Create a BUYER campaign list and insert buyer rows into it."""
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                return await self._import_buyers_with_conn(
+                    conn,
+                    list_name,
+                    buyers,
+                    organization_id=organization_id,
+                    market_city=market_city,
+                    market_state=market_state,
+                )
+
+    async def _import_buyers_with_conn(
+        self,
+        conn: asyncpg.Connection,
+        list_name: str,
+        buyers: list[dict],
+        organization_id: Optional[str] = None,
+        market_city: Optional[str] = None,
+        market_state: Optional[str] = None,
+    ) -> tuple[str, int]:
+        """Import buyers inside an existing transaction (sourcing reuse).
+
+        Buyer list imports used to create leads with buyer_intent=1. Buyers are
+        now first-class dialer entities, so an import lands directly in
+        `buyers` (source='import') and inherits the list's single market. Rows
+        with no name/phone are skipped; duplicate phones/emails are skipped so
+        re-importing the same spreadsheet is safe.
+        """
+        list_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        created = 0
+        seen_phones: set[str] = set()
+        known_emails: set[str] = set()
+        inferred_city = market_city
+        inferred_state = (market_state or "").strip().upper() or None
+
+        await conn.execute(
+            """
+            INSERT INTO campaign_lists (
+                id, name, list_type, is_buyer_list,
+                organization_id, market_city, market_state, created_at
+            ) VALUES ($1, $2, 'BUYER', 1, $3, $4, $5, $6)
+            """,
+            list_id,
+            list_name,
+            organization_id,
+            market_city,
+            inferred_state,
+            now,
+        )
+
+        for row in buyers:
+            full_name = str(row.get("full_name") or row.get("owner_name") or "").strip()
+            phone = str(row.get("phone") or row.get("owner_phone") or "").strip()
+            email = str(row.get("email") or row.get("owner_email") or "").strip().lower() or None
+            if not full_name or not phone:
+                continue
+
+            key = phone_key(phone)
+            if key is not None:
+                if key in seen_phones:
+                    continue
+                if await conn.fetchval(
+                    "SELECT 1 FROM buyers WHERE phone_key = $1 AND deleted_at IS NULL "
+                    "AND ($2::TEXT IS NULL OR organization_id = $2)",
+                    key,
+                    organization_id,
+                ):
+                    continue
+                seen_phones.add(key)
+
+            if email:
+                if email in known_emails or await conn.fetchval(
+                    "SELECT 1 FROM buyers WHERE LOWER(email) = LOWER($1)",
+                    email,
+                ):
+                    email = None
+                else:
+                    known_emails.add(email)
+
+            city = (row.get("city") or "").strip() or None
+            state = (row.get("state") or "").strip().upper() or None
+            if not city or not state:
+                parsed_city, parsed_state = parse_address_market(row.get("address"))
+                city = city or parsed_city
+                state = state or parsed_state
+            if state and len(state) != 2:
+                state = None
+            if inferred_city is None and city:
+                inferred_city = city
+            if inferred_state is None and state:
+                inferred_state = state
+
+            buyer_id = str(uuid.uuid4())
+            await conn.execute(
+                """
+                INSERT INTO buyers (
+                    id, organization_id, full_name, phone,
+                    email, source, buyer_type, is_nationwide, list_id,
+                    origin_lead_source, created_at, updated_at
+                ) VALUES ($1, $2, $3, $4, $5, 'import', 'buyer', 0, $6, $7, $8, $8)
+                """,
+                buyer_id,
+                organization_id,
+                full_name,
+                phone,
+                email,
+                list_id,
+                row.get("lead_source"),
+                now,
+            )
+            if state:
+                await conn.execute(
+                    """
+                    INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
+                    VALUES ($1, $2, $3, $4, $5)
+                    """,
+                    str(uuid.uuid4()),
+                    buyer_id,
+                    city,
+                    state,
+                    now,
+                )
+            created += 1
+
+        if inferred_city or inferred_state:
+            await conn.execute(
+                "UPDATE campaign_lists SET market_city = $1, market_state = $2 "
+                "WHERE id = $3",
+                inferred_city,
+                inferred_state,
+                list_id,
+            )
+
+        return list_id, created
 
     async def soft_delete_buyer(
         self, buyer_id: str, organization_id: Optional[str] = None
@@ -737,7 +1096,7 @@ class BuyerService:
                     ),
                     entity_type="lead",
                     entity_id=lead_id,
-                    link="/admin/buyers",
+                    link="/buyers",
                 )
             else:
                 await notifier.emit(
@@ -750,7 +1109,7 @@ class BuyerService:
                     ),
                     entity_type="lead",
                     entity_id=lead_id,
-                    link="/admin/buyers",
+                    link="/buyers",
                 )
         except Exception:
             logger.exception(

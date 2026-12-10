@@ -247,7 +247,8 @@ class AnalyticsService:
                     operator_id IN (SELECT username FROM operators WHERE organization_id = $3)
                  OR lead_id IN (SELECT id FROM leads WHERE organization_id = $3)
                  OR agent_id IN (SELECT id FROM agents WHERE organization_id = $3)
-                 OR (operator_id IS NULL AND lead_id IS NULL AND agent_id IS NULL)
+                 OR buyer_id IN (SELECT id FROM buyers WHERE organization_id = $3)
+                 OR (operator_id IS NULL AND lead_id IS NULL AND agent_id IS NULL AND buyer_id IS NULL)
               )"""
             calls_params.append(organization_id)
 
@@ -260,8 +261,11 @@ class AnalyticsService:
         calls = await self.db.fetchrow(
             f"""
             SELECT
-                COUNT(*) FILTER (WHERE direction = 'outbound' AND agent_id IS NULL) AS prospect_dials,
+                COUNT(*) FILTER (
+                    WHERE direction = 'outbound' AND agent_id IS NULL AND buyer_id IS NULL
+                ) AS prospect_dials,
                 COUNT(*) FILTER (WHERE direction = 'outbound' AND agent_id IS NOT NULL) AS agent_dials,
+                COUNT(*) FILTER (WHERE direction = 'outbound' AND buyer_id IS NOT NULL) AS buyer_dials,
                 COUNT(*) FILTER (WHERE direction = 'outbound') AS total_dials,
                 COUNT(*) FILTER (
                     WHERE direction IN ('outbound', 'inbound')

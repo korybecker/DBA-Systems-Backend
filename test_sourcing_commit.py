@@ -125,7 +125,7 @@ def _user(org: str = "org-1") -> dict:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_commit_creates_a_buyer_campaign_list_with_leads():
+def test_commit_creates_a_buyer_campaign_list_with_buyers():
     db = _completed_job(FakeSourcingDB())
 
     result = _commit(db)
@@ -138,17 +138,16 @@ def test_commit_creates_a_buyer_campaign_list_with_leads():
     assert campaign_list["name"] == "Nashville Sourced"
     assert campaign_list["organization_id"] == "org-1"
     assert campaign_list["is_buyer_list"] == 1
-    assert campaign_list["list_type"] == "PROSPECT"
+    assert campaign_list["list_type"] == "BUYER"
 
-    assert len(db.leads) == 2
-    addresses = {lead["address"] for lead in db.leads}
-    assert addresses == {"1 Main St, Nashville, TN 37201", "2 Main St, Nashville, TN 37201"}
-    for lead in db.leads:
-        assert lead["list_id"] == result["list_id"]
-        assert lead["kanban_stage"] == "Prospect"
-        assert lead["buyer_intent"] == 1
-        contacts = json.loads(lead["potential_contacts"])
-        assert contacts and contacts[0]["phones"]
+    assert db.leads == []
+    assert len(db.buyers) == 2
+    by_name = {buyer["full_name"]: buyer for buyer in db.buyers}
+    assert set(by_name) == {"ACME LLC", "BETA LLC"}
+    for buyer in db.buyers:
+        assert buyer["list_id"] == result["list_id"]
+        assert buyer["source"] == "import"
+        assert buyer["organization_id"] == "org-1"
 
     job = db.jobs["job-1"]
     assert job["status"] == "committed"
@@ -168,7 +167,7 @@ def test_commit_is_idempotent_on_double_click():
     assert second["list_name"] == first["list_name"]
     assert second["imported_count"] == 2
     assert len(db.lists) == 1
-    assert len(db.leads) == 2
+    assert len(db.buyers) == 2
 
 
 def test_commit_requires_a_completed_job():
@@ -209,26 +208,36 @@ def test_agent_destination_creates_an_agent_list():
     assert db.lists[result["list_id"]]["is_buyer_list"] == 0
 
 
-def test_commit_dedupes_against_the_same_org_lead():
+def test_commit_dedupes_against_the_same_org_buyer():
     db = _completed_job(FakeSourcingDB())
-    db.add_lead(address="1 Main St, Nashville, TN 37201", organization_id="org-1")
+    db.add_buyer(
+        id="existing-buyer",
+        organization_id="org-1",
+        phone_key="6155550101",
+        deleted_at=None,
+    )
 
     result = _commit(db)
 
     assert result is not None
     assert result["imported_count"] == 1
-    assert len(db.leads) == 2  # the pre-existing lead plus one inserted
+    assert len(db.buyers) == 2  # the pre-existing buyer plus one inserted
 
 
-def test_commit_does_not_dedupe_against_another_orgs_lead():
+def test_commit_does_not_dedupe_against_another_orgs_buyer():
     db = _completed_job(FakeSourcingDB())
-    db.add_lead(address="1 Main St, Nashville, TN 37201", organization_id="org-2")
+    db.add_buyer(
+        id="other-org-buyer",
+        organization_id="org-2",
+        phone_key="6155550101",
+        deleted_at=None,
+    )
 
     result = _commit(db)
 
     assert result is not None
     assert result["imported_count"] == 2
-    assert len(db.leads) == 3  # the other org's lead is untouched, both inserted
+    assert len(db.buyers) == 3  # the other org's buyer is untouched
 
 
 def test_commit_cross_org_returns_none():

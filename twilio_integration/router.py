@@ -14,7 +14,13 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from auth.service import AuthService
 from core.deps import ROLE_ADMIN, get_db, get_current_user, get_scoped_operator_ids
 from core.errors import problem as create_problem_detail, not_found
-from .schemas import MockCallRequest, DispositionCleanupRequest, AttributeCallRequest, PresenceRequest
+from .schemas import (
+    MockCallRequest,
+    DispositionCleanupRequest,
+    AttributeCallRequest,
+    PresenceRequest,
+    VALID_DISPOSITIONS,
+)
 from .security import verify_twilio_signature
 from .service import CallService, get_twilio_service, get_voice_token_ttl_seconds
 
@@ -225,6 +231,7 @@ async def outbound_voice_webhook(
 
     lead_id = form_data.get("leadId") or form_data.get("lead_id")
     agent_id = form_data.get("agentId") or form_data.get("agent_id")
+    buyer_id = form_data.get("buyerId") or form_data.get("buyer_id")
     # Operator attribution for analytics (passed from the WebRTC frontend)
     operator_id = form_data.get("operator") or form_data.get("operator_id")
     call_sid = form_data.get("CallSid")
@@ -232,6 +239,7 @@ async def outbound_voice_webhook(
     xml_response = await service.prepare_outbound_call(
         lead_id=lead_id,
         agent_id=agent_id,
+        buyer_id=buyer_id,
         to_number=to_number,
         operator_id=operator_id,
         call_sid=call_sid,
@@ -357,12 +365,15 @@ async def recording_webhook(
     # Read fallback query parameters passed back from TwiML callback URL
     lead_id = request.query_params.get("lead_id")
     agent_id = request.query_params.get("agent_id")
+    buyer_id = request.query_params.get("buyer_id")
 
     # Sanitize stringified nulls
     if lead_id in ("", "None", "undefined", "null"):
         lead_id = None
     if agent_id in ("", "None", "undefined", "null"):
         agent_id = None
+    if buyer_id in ("", "None", "undefined", "null"):
+        buyer_id = None
 
     service = CallService(get_db(request))
     await service.handle_recording(
@@ -372,6 +383,7 @@ async def recording_webhook(
         duration=duration,
         lead_id=lead_id,
         agent_id=agent_id,
+        buyer_id=buyer_id,
     )
 
     return Response(content="<Response></Response>", media_type="application/xml")
@@ -412,19 +424,20 @@ async def get_call_logs(
     request: Request,
     lead_id: str = None,
     agent_id: str = None,
+    buyer_id: str = None,
     current_user: dict = Depends(get_current_user),
 ):
     """
-    Fetches call logs for a specific Lead or Agent.
+    Fetches call logs for a specific Lead, Agent, or Buyer.
     Protected: logs carry recording SIDs/URLs and dispositions (P0-2).
-    Domain scope: lead logs need prospect access, agent logs need agent
+    Domain scope: lead/buyer logs need prospect access, agent logs need agent
     access (admins bypass) — the scope gate matches the record's domain.
     Data scope: non-admins only see calls made by operators in their
     allowed ID list (self for employees, self + direct reports for
     managers) — get_scoped_operator_ids.
     """
     is_admin = current_user.get("role") == ROLE_ADMIN
-    if lead_id and not is_admin and not current_user.get("prospect_dialer_access", False):
+    if (lead_id or buyer_id) and not is_admin and not current_user.get("prospect_dialer_access", False):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=create_problem_detail(
@@ -451,7 +464,8 @@ async def get_call_logs(
     operator_ids = await get_scoped_operator_ids(current_user, db)
     service = CallService(db)
     return await service.get_call_logs(
-        lead_id=lead_id, agent_id=agent_id, operator_ids=operator_ids
+        lead_id=lead_id, agent_id=agent_id, buyer_id=buyer_id,
+        operator_ids=operator_ids,
     )
 
 
@@ -471,6 +485,7 @@ async def initiate_mock_call(
     return await service.initiate_mock_call(
         lead_id=req.lead_id,
         agent_id=req.agent_id,
+        buyer_id=req.buyer_id,
         # The mock row must credit the calling operator (JWT sub = username)
         # just like the real Twilio bridge does, or dev calls never appear
         # on the analytics operator leaderboard.
@@ -642,6 +657,7 @@ async def amd_webhook(
 
     lead_id = request.query_params.get("lead_id")
     agent_id = request.query_params.get("agent_id")
+    buyer_id = request.query_params.get("buyer_id")
 
     service = CallService(get_db(request))
     await service.handle_amd(
@@ -649,6 +665,7 @@ async def amd_webhook(
         call_sid=call_sid,
         lead_id=lead_id,
         agent_id=agent_id,
+        buyer_id=buyer_id,
     )
 
     return Response(content="<Response></Response>", media_type="application/xml")

@@ -160,14 +160,15 @@ class MockDB:
         }
 
     def add_session(self, call_id, operator_id, org_id="org-1", agent_call_sid=None,
-                    lead_id=None, agent_id=None, lead_type="prospect",
+                    lead_id=None, agent_id=None, buyer_id=None, lead_type="prospect",
                     status="active", conference_sid=None, customer_call_sid=None,
                     started_at=None):
         self.active_sessions[call_id] = {
             "id": call_id, "conference_sid": conference_sid,
             "operator_id": operator_id, "organization_id": org_id,
             "agent_call_sid": agent_call_sid, "customer_call_sid": customer_call_sid,
-            "lead_id": lead_id, "agent_id": agent_id, "lead_type": lead_type,
+            "lead_id": lead_id, "agent_id": agent_id, "buyer_id": buyer_id,
+            "lead_type": lead_type,
             "status": status, "started_at": started_at or _ts(),
             "ended_at": None, "deleted_at": None,
         }
@@ -285,11 +286,12 @@ class MockDB:
             return "INSERT 0 1"
         if q.startswith("INSERT INTO active_call_sessions"):
             # params: call_id, operator_id, org, agent_call_sid, lead_id,
-            # agent_id, lead_type, started_at
+            # agent_id, buyer_id, lead_type, started_at
             self.add_session(
                 call_id=params[0], operator_id=params[1], org_id=params[2],
                 agent_call_sid=params[3], lead_id=params[4], agent_id=params[5],
-                lead_type=params[6], started_at=params[7],
+                buyer_id=params[6],
+                lead_type=params[7], started_at=params[8],
             )
             return "INSERT 0 1"
         if q.startswith("UPDATE active_call_sessions SET conference_sid"):

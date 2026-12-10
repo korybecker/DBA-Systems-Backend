@@ -33,9 +33,10 @@ class AttributeCallRequest(BaseModel):
 
 
 class MockCallRequest(BaseModel):
-    """Simulated call bootstrap (dev only) - optional lead/agent attribution."""
+    """Simulated call bootstrap (dev only) - optional lead/agent/buyer attribution."""
     lead_id: str | None = None
     agent_id: str | None = None
+    buyer_id: str | None = None
 
 
 class PresenceRequest(BaseModel):

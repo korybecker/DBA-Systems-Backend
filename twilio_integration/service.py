@@ -38,6 +38,7 @@ from core.models import DEFAULT_VOICEMAIL_TTS_MESSAGE
 from core.phone import phone_key
 from core.time import parse_iso_utc
 from db.seed import DEFAULT_ORG_ID
+from db.system_lists import BUYER_CALLBACKS_LIST_ID, BUYER_NO_ANSWER_LIST_ID
 from auth.service import SECRET_KEY, ALGORITHM
 from core.lead_events import record_initial_stage
 
@@ -714,6 +715,7 @@ class CallService:
         to_number: str | None,
         operator_id: str | None,
         call_sid: str | None,
+        buyer_id: str | None = None,
     ) -> str:
         """
         Resolve (or assign) the Sticky Caller ID for an outbound WebRTC call,
@@ -741,6 +743,15 @@ class CallService:
                 caller_id = self.twilio.get_next_caller_id()
                 await db.execute("UPDATE agents SET assigned_caller_id = $1 WHERE id = $2", caller_id, str(agent_id))
 
+        # 2b. Resolve Buyer Sticky Caller ID
+        elif buyer_id:
+            row = await db.fetchrow("SELECT assigned_caller_id FROM buyers WHERE id = $1", str(buyer_id))
+            if row and row["assigned_caller_id"] in active_numbers:
+                caller_id = row["assigned_caller_id"]
+            else:
+                caller_id = self.twilio.get_next_caller_id()
+                await db.execute("UPDATE buyers SET assigned_caller_id = $1 WHERE id = $2", caller_id, str(buyer_id))
+
         # 3. Fallback: Lookup entity by phone number if metadata IDs weren't passed
         elif to_number:
             lead_row = await db.fetchrow("SELECT id, assigned_caller_id FROM leads WHERE owner_phone = $1", to_number)
@@ -760,6 +771,26 @@ class CallService:
                     else:
                         caller_id = self.twilio.get_next_caller_id()
                         await db.execute("UPDATE agents SET assigned_caller_id = $1 WHERE id = $2", caller_id, agent_row["id"])
+                else:
+                    key = phone_key(to_number) if to_number else None
+                    buyer_row = (
+                        await db.fetchrow(
+                            "SELECT id, assigned_caller_id FROM buyers "
+                            "WHERE phone_key = $1 AND deleted_at IS NULL",
+                            key,
+                        )
+                        if key else None
+                    )
+                    if buyer_row:
+                        buyer_id = buyer_row["id"]
+                        if buyer_row["assigned_caller_id"] in active_numbers:
+                            caller_id = buyer_row["assigned_caller_id"]
+                        else:
+                            caller_id = self.twilio.get_next_caller_id()
+                            await db.execute(
+                                "UPDATE buyers SET assigned_caller_id = $1 WHERE id = $2",
+                                caller_id, buyer_row["id"],
+                            )
 
         # 3b. DNC fail-closed backstop (SMS opt-out also blocks CALLING): when
         # the resolved entity (by id, or by phone when no id was passed) has
@@ -776,6 +807,11 @@ class CallService:
                 "SELECT do_not_contact FROM agents WHERE id = $1 AND deleted_at IS NULL",
                 str(agent_id),
             )
+        elif buyer_id:
+            dnc_row = await db.fetchrow(
+                "SELECT do_not_contact FROM buyers WHERE id = $1 AND deleted_at IS NULL",
+                str(buyer_id),
+            )
         else:
             dnc_row = await self._dnc_by_phone(to_number)
         if dnc_row and dnc_row.get("do_not_contact"):
@@ -789,7 +825,7 @@ class CallService:
         # `operator_id` carries the WebRTC identity (the token's username), so
         # accept username or id. Unresolvable/absent identities fall through
         # (legacy behavior) — scoping applies only when the operator resolves.
-        if operator_id and (lead_id or agent_id):
+        if operator_id and (lead_id or agent_id or buyer_id):
             scope_row = await db.fetchrow(
                 """
                 SELECT role, prospect_dialer_access, agent_dialer_access
@@ -805,7 +841,7 @@ class CallService:
                     else bool(scope_row["prospect_dialer_access"])
                 )
                 if not has_scope:
-                    domain = "agent" if agent_id else "prospect"
+                    domain = "agent" if agent_id else ("buyer" if buyer_id else "prospect")
                     # P2-7: no entity ids or phone numbers in logs (PII).
                     # [BLOCKED] tag is ASCII-only: emoji bytes are undecodable
                     # under the Windows cp1252 locale and break Semgrep MCP.
@@ -828,6 +864,8 @@ class CallService:
             query_params.append(f"lead_id={lead_id}")
         if agent_id:
             query_params.append(f"agent_id={agent_id}")
+        if buyer_id:
+            query_params.append(f"buyer_id={buyer_id}")
 
         query_str = f"?{'&'.join(query_params)}" if query_params else ""
         recording_callback = f"/api/twilio/webhooks/recording{query_str}"
@@ -854,12 +892,13 @@ class CallService:
             # attempt that did connect).
             async with transaction(db) as conn:
                 await conn.execute("""
-                    INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, operator_id, created_at)
-                    VALUES ($1, $2, $3, $4, 'outbound', $5, $6)
+                    INSERT INTO call_logs (id, call_sid, lead_id, agent_id, buyer_id, direction, operator_id, created_at)
+                    VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7)
                     ON CONFLICT (call_sid) DO UPDATE
                     SET lead_id = EXCLUDED.lead_id, agent_id = EXCLUDED.agent_id,
+                        buyer_id = EXCLUDED.buyer_id,
                         operator_id = COALESCE(EXCLUDED.operator_id, call_logs.operator_id)
-                """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, operator_id, now)
+                """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, str(buyer_id) if buyer_id else None, operator_id, now)
 
                 # Stamp the agent's "Last Contacted" on every outbound attempt —
                 # the agents list and details modal surface this timestamp.
@@ -867,6 +906,11 @@ class CallService:
                     await conn.execute(
                         "UPDATE agents SET last_contacted_at = $2, updated_at = $2 WHERE id = $1",
                         agent_id, now
+                    )
+                elif buyer_id:
+                    await conn.execute(
+                        "UPDATE buyers SET last_contacted_at = $2, updated_at = $2 WHERE id = $1",
+                        buyer_id, now
                     )
 
         # 2. Start tracking the conference for the browser leg
@@ -891,13 +935,14 @@ class CallService:
                 """
                 INSERT INTO active_call_sessions (
                     id, operator_id, organization_id, agent_call_sid,
-                    lead_id, agent_id, lead_type, status, started_at, deleted_at
+                    lead_id, agent_id, buyer_id, lead_type, status, started_at, deleted_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8, NULL)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, NULL)
                 """,
                 call_id, operator_row["id"], operator_row["organization_id"],
                 call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None,
-                "agent" if agent_id else "prospect", datetime.now(timezone.utc).isoformat(),
+                str(buyer_id) if buyer_id else None,
+                "agent" if agent_id else ("buyer" if buyer_id else "prospect"), datetime.now(timezone.utc).isoformat(),
             )
 
             # In-app notification (best-effort): managers/admins learn a team
@@ -918,7 +963,7 @@ class CallService:
                     title=f"{caller_display} is on a live call",
                     body=(
                         f"{caller_display} started a live "
-                        f"{'agent' if agent_id else 'prospect'} call."
+                        f"{'agent' if agent_id else ('buyer' if buyer_id else 'prospect')} call."
                     ),
                     entity_type="call",
                     entity_id=call_id,
@@ -1048,6 +1093,7 @@ class CallService:
         db = self.db
         lead_id = None
         agent_id = None
+        buyer_id = None
 
         # Resolve entity by phone number
         if from_number:
@@ -1055,9 +1101,22 @@ class CallService:
             if agent:
                 agent_id = agent["id"]
             else:
-                lead = await db.fetchrow("SELECT id FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL", from_number)
-                if lead:
-                    lead_id = lead["id"]
+                # Buyers are checked before prospects: a known buyer must never
+                # be attributed to the seller pipeline (migration 073).
+                key = phone_key(from_number)
+                buyer = (
+                    await db.fetchrow(
+                        "SELECT id FROM buyers WHERE phone_key = $1 AND deleted_at IS NULL",
+                        key,
+                    )
+                    if key else None
+                )
+                if buyer:
+                    buyer_id = buyer["id"]
+                else:
+                    lead = await db.fetchrow("SELECT id FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL", from_number)
+                    if lead:
+                        lead_id = lead["id"]
 
         # 1. Lock Sticky Caller ID on inbound match if not already set
         if from_number and to_number:
@@ -1071,6 +1130,10 @@ class CallService:
                     row = await db.fetchrow("SELECT assigned_caller_id FROM agents WHERE id = $1", agent_id)
                     if row and not row["assigned_caller_id"]:
                         await db.execute("UPDATE agents SET assigned_caller_id = $1 WHERE id = $2", to_number, agent_id)
+                elif buyer_id:
+                    row = await db.fetchrow("SELECT assigned_caller_id FROM buyers WHERE id = $1", buyer_id)
+                    if row and not row["assigned_caller_id"]:
+                        await db.execute("UPDATE buyers SET assigned_caller_id = $1 WHERE id = $2", to_number, buyer_id)
 
         # Resolve tenant for inbound ring targets (never cross-org).
         organization_id = None
@@ -1086,16 +1149,22 @@ class CallService:
             )
             if org_row:
                 organization_id = org_row["organization_id"]
+        elif buyer_id:
+            org_row = await db.fetchrow(
+                "SELECT organization_id FROM buyers WHERE id = $1", buyer_id
+            )
+            if org_row:
+                organization_id = org_row["organization_id"]
 
         # 2. Log initial call entry in call_logs
         if call_sid:
             log_id = str(uuid.uuid4())
             now = datetime.now(timezone.utc).isoformat()
             await db.execute("""
-                INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, created_at)
-                VALUES ($1, $2, $3, $4, 'inbound', $5)
+                INSERT INTO call_logs (id, call_sid, lead_id, agent_id, buyer_id, direction, created_at)
+                VALUES ($1, $2, $3, $4, $5, 'inbound', $6)
                 ON CONFLICT (call_sid) DO NOTHING
-            """, log_id, call_sid, lead_id, agent_id, now)
+            """, log_id, call_sid, lead_id, agent_id, buyer_id, now)
 
         # 2b. Offline overflow: when no inbound-call-eligible operator in the
         # caller's org has a live WebRTC device, ring the configured
@@ -1123,6 +1192,8 @@ class CallService:
             query_params.append(f"lead_id={lead_id}")
         if agent_id:
             query_params.append(f"agent_id={agent_id}")
+        if buyer_id:
+            query_params.append(f"buyer_id={buyer_id}")
 
         query_str = f"?{'&'.join(query_params)}" if query_params else ""
         base_url = os.getenv("BACKEND_URL", "https://dba-systems-backend.onrender.com").rstrip("/")
@@ -1221,6 +1292,7 @@ class CallService:
         db = self.db
         lead_id = None
         agent_id = None
+        buyer_id = None
 
         # Normalize Twilio DialCallStatus → canonical disposition
         status_norm = (dial_status or "").strip().lower()
@@ -1276,57 +1348,80 @@ class CallService:
 
                     await prune_empty_auto_list(conn, agent.get("list_id"))
                 else:
-                    # Check Lead
-                    lead = await conn.fetchrow(
-                        "SELECT id, owner_name, address, list_id FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL",
-                        from_number,
+                    # Check Buyer before creating/attributing a Prospect: buyer
+                    # callers must never leak into the seller pipeline.
+                    key = phone_key(from_number)
+                    buyer = (
+                        await conn.fetchrow(
+                            "SELECT id, full_name FROM buyers "
+                            "WHERE phone_key = $1 AND deleted_at IS NULL",
+                            key,
+                        )
+                        if key else None
                     )
-                    if lead:
-                        lead_id = lead["id"]
-                        display_name = lead.get("owner_name") or "a prospect"
-                        display_detail = lead.get("address") or None
-                        # A lead the system auto-created for an unknown caller
-                        # stays on the Callbacks Unknown queue across repeat calls;
-                        # a genuine prospect/lead moves to the standard Callbacks
-                        # list.
-                        callback_list_id = (
-                            PROSPECT_CALLBACKS_UNKNOWN_LIST_ID
-                            if lead.get("list_id") == PROSPECT_CALLBACKS_UNKNOWN_LIST_ID
-                            else PROSPECT_CALLBACKS_LIST_ID
-                        )
-                        destination_label = (
-                            "the Callbacks Unknown list"
-                            if callback_list_id == PROSPECT_CALLBACKS_UNKNOWN_LIST_ID
-                            else "the callbacks list"
-                        )
+                    if buyer:
+                        buyer_id = buyer["id"]
+                        display_name = buyer.get("full_name") or "a buyer"
+                        display_detail = "buyer"
+                        destination_label = "the buyer callbacks list"
                         await conn.execute(
-                            "UPDATE leads SET list_id = $2, updated_at = $3 WHERE id = $1",
-                            lead_id, callback_list_id, datetime.now(timezone.utc).isoformat()
+                            "UPDATE buyers SET list_id = $2, updated_at = $3 WHERE id = $1",
+                            buyer_id,
+                            BUYER_CALLBACKS_LIST_ID,
+                            datetime.now(timezone.utc).isoformat(),
                         )
                     else:
-                        # Fallback: create a new Prospect on the Callbacks Unknown
-                        # queue so zero calls are lost. organization_id MUST be set
-                        # or tenant-scoped reads (GET /api/leads/{id}) hide the row
-                        # — the old INSERT omitted it, which is why the lead never
-                        # appeared in any callbacks list and the notification link
-                        # 404'd.
-                        lead_id = str(uuid.uuid4())
-                        now = datetime.now(timezone.utc).isoformat()
-                        await conn.execute("""
-                            INSERT INTO leads (
-                                id, address, owner_phone, lead_source, kanban_stage, list_id,
-                                assigned_caller_id, organization_id, created_at, updated_at
+                        # Check Lead
+                        lead = await conn.fetchrow(
+                            "SELECT id, owner_name, address, list_id FROM leads WHERE owner_phone = $1 AND deleted_at IS NULL",
+                            from_number,
+                        )
+                        if lead:
+                            lead_id = lead["id"]
+                            display_name = lead.get("owner_name") or "a prospect"
+                            display_detail = lead.get("address") or None
+                            # A lead the system auto-created for an unknown caller
+                            # stays on the Callbacks Unknown queue across repeat calls;
+                            # a genuine prospect/lead moves to the standard Callbacks
+                            # list.
+                            callback_list_id = (
+                                PROSPECT_CALLBACKS_UNKNOWN_LIST_ID
+                                if lead.get("list_id") == PROSPECT_CALLBACKS_UNKNOWN_LIST_ID
+                                else PROSPECT_CALLBACKS_LIST_ID
                             )
-                            VALUES ($1, $2, $3, 'Other', 'Prospect', $4, $5, $6, $7, $7)
-                        """, lead_id, f"Inbound Call ({from_number})", from_number,
-                            PROSPECT_CALLBACKS_UNKNOWN_LIST_ID, to_number,
-                            DEFAULT_ORG_ID, now)
-                        # Inbound callers enter the direct lane; seed the entry
-                        # stage so they are not invisible to Stage-to-Stage.
-                        await record_initial_stage(conn, lead_id, "Prospect", now)
-                        display_name = from_number
-                        display_detail = "unknown caller"
-                        destination_label = "the Callbacks Unknown list"
+                            destination_label = (
+                                "the Callbacks Unknown list"
+                                if callback_list_id == PROSPECT_CALLBACKS_UNKNOWN_LIST_ID
+                                else "the callbacks list"
+                            )
+                            await conn.execute(
+                                "UPDATE leads SET list_id = $2, updated_at = $3 WHERE id = $1",
+                                lead_id, callback_list_id, datetime.now(timezone.utc).isoformat()
+                            )
+                        else:
+                            # Fallback: create a new Prospect on the Callbacks Unknown
+                            # queue so zero calls are lost. organization_id MUST be set
+                            # or tenant-scoped reads (GET /api/leads/{id}) hide the row
+                            # — the old INSERT omitted it, which is why the lead never
+                            # appeared in any callbacks list and the notification link
+                            # 404'd.
+                            lead_id = str(uuid.uuid4())
+                            now = datetime.now(timezone.utc).isoformat()
+                            await conn.execute("""
+                                INSERT INTO leads (
+                                    id, address, owner_phone, lead_source, kanban_stage, list_id,
+                                    assigned_caller_id, organization_id, created_at, updated_at
+                                )
+                                VALUES ($1, $2, $3, 'Other', 'Prospect', $4, $5, $6, $7, $7)
+                            """, lead_id, f"Inbound Call ({from_number})", from_number,
+                                PROSPECT_CALLBACKS_UNKNOWN_LIST_ID, to_number,
+                                DEFAULT_ORG_ID, now)
+                            # Inbound callers enter the direct lane; seed the entry
+                            # stage so they are not invisible to Stage-to-Stage.
+                            await record_initial_stage(conn, lead_id, "Prospect", now)
+                            display_name = from_number
+                            display_detail = "unknown caller"
+                            destination_label = "the Callbacks Unknown list"
             else:
                 display_name = None
                 display_detail = None
@@ -1370,6 +1465,12 @@ class CallService:
         elif agent_id:
             org_row = await db.fetchrow(
                 "SELECT organization_id FROM agents WHERE id = $1", agent_id
+            )
+            if org_row:
+                organization_id = org_row["organization_id"]
+        elif buyer_id:
+            org_row = await db.fetchrow(
+                "SELECT organization_id FROM buyers WHERE id = $1", buyer_id
             )
             if org_row:
                 organization_id = org_row["organization_id"]
@@ -1469,6 +1570,7 @@ class CallService:
         duration: int,
         lead_id: str | None,
         agent_id: str | None,
+        buyer_id: str | None = None,
     ) -> None:
         """Persist an outbound call recording onto its call_logs entry."""
         if call_sid and recording_url:
@@ -1506,9 +1608,10 @@ class CallService:
                     recording_url = $2,
                     duration = CASE WHEN $3 > 0 THEN $3 ELSE COALESCE(call_logs.duration, 0) END,
                     lead_id = COALESCE(call_logs.lead_id, $4),
-                    agent_id = COALESCE(call_logs.agent_id, $5)
-                WHERE call_sid = $6
-            """, recording_sid, mp3_url, duration, lead_id, agent_id, target_sid)
+                    agent_id = COALESCE(call_logs.agent_id, $5),
+                    buyer_id = COALESCE(call_logs.buyer_id, $6)
+                WHERE call_sid = $7
+            """, recording_sid, mp3_url, duration, lead_id, agent_id, buyer_id, target_sid)
 
             # 2. Fallback: If no call log row existed yet for the browser leg,
             # insert one. Carry the operator attribution from the live session
@@ -1517,8 +1620,8 @@ class CallService:
                 log_id = str(uuid.uuid4())
                 now = datetime.now(timezone.utc).isoformat()
                 await self.db.execute("""
-                    INSERT INTO call_logs (id, call_sid, recording_sid, lead_id, agent_id, direction, duration, recording_url, operator_id, created_at)
-                    VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, $8, $9)
+                    INSERT INTO call_logs (id, call_sid, recording_sid, lead_id, agent_id, buyer_id, direction, duration, recording_url, operator_id, created_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, 'outbound', $7, $8, $9, $10)
                     ON CONFLICT (call_sid) DO UPDATE
                     SET recording_sid = EXCLUDED.recording_sid,
                         recording_url = EXCLUDED.recording_url,
@@ -1526,8 +1629,9 @@ class CallService:
                                         ELSE COALESCE(call_logs.duration, 0) END,
                         lead_id = COALESCE(call_logs.lead_id, EXCLUDED.lead_id),
                         agent_id = COALESCE(call_logs.agent_id, EXCLUDED.agent_id),
+                        buyer_id = COALESCE(call_logs.buyer_id, EXCLUDED.buyer_id),
                         operator_id = COALESCE(call_logs.operator_id, EXCLUDED.operator_id)
-                """, log_id, target_sid, recording_sid, lead_id, agent_id, duration, mp3_url, operator_username, now)
+                """, log_id, target_sid, recording_sid, lead_id, agent_id, buyer_id, duration, mp3_url, operator_username, now)
 
     async def handle_voicemail(
         self,
@@ -1545,9 +1649,15 @@ class CallService:
                 WHERE call_sid = $4
             """, recording_sid, mp3_url, duration, call_sid)
 
-    async def get_call_logs(self, lead_id: str | None, agent_id: str | None, operator_ids: list[str] | None = None) -> list[dict]:
+    async def get_call_logs(
+        self,
+        lead_id: str | None,
+        agent_id: str | None,
+        buyer_id: str | None = None,
+        operator_ids: list[str] | None = None,
+    ) -> list[dict]:
         """
-        Fetch call logs for a specific Lead or Agent (newest first).
+        Fetch call logs for a specific Lead, Agent, or Buyer (newest first).
 
         operator_ids (operators.id list from get_scoped_operator_ids, None
         for admins) restricts the returned rows to calls made by allowed
@@ -1564,6 +1674,9 @@ class CallService:
         elif agent_id:
             where.append("agent_id = $1")
             params.append(str(agent_id))
+        elif buyer_id:
+            where.append("buyer_id = $1")
+            params.append(str(buyer_id))
         else:
             return []
         if operator_ids:
@@ -1773,15 +1886,25 @@ class CallService:
         rows = await self.db.fetch(
             f"""
             SELECT
-                a.id AS call_id, a.operator_id, a.lead_id, a.agent_id, a.lead_type,
+                a.id AS call_id, a.operator_id, a.lead_id, a.agent_id, a.buyer_id,
+                a.lead_type,
                 a.agent_call_sid, a.customer_call_sid, a.conference_sid, a.started_at,
                 o.username, o.first_name, o.last_name,
-                CASE WHEN a.lead_type = 'agent' THEN ag.full_name ELSE l.owner_name END AS lead_name,
-                CASE WHEN a.lead_type = 'agent' THEN ag.phone ELSE l.owner_phone END AS lead_phone
+                CASE
+                    WHEN a.lead_type = 'agent' THEN ag.full_name
+                    WHEN a.lead_type = 'buyer' THEN b.full_name
+                    ELSE l.owner_name
+                END AS lead_name,
+                CASE
+                    WHEN a.lead_type = 'agent' THEN ag.phone
+                    WHEN a.lead_type = 'buyer' THEN b.phone
+                    ELSE l.owner_phone
+                END AS lead_phone
             FROM active_call_sessions a
             LEFT JOIN operators o ON o.id = a.operator_id
             LEFT JOIN leads l ON l.id = a.lead_id
             LEFT JOIN agents ag ON ag.id = a.agent_id
+            LEFT JOIN buyers b ON b.id = a.buyer_id
             WHERE {" AND ".join(where)}
             ORDER BY a.started_at DESC
             """,
@@ -1795,6 +1918,9 @@ class CallService:
             calls.append({
                 "call_id": r["call_id"],
                 "operator_id": r["operator_id"],
+                "lead_id": r.get("lead_id"),
+                "agent_id": r.get("agent_id"),
+                "buyer_id": r.get("buyer_id"),
                 "operator_name": _display_name(r),
                 "lead_name": r.get("lead_name"),
                 "lead_phone": r.get("lead_phone"),
@@ -1854,6 +1980,7 @@ class CallService:
         self,
         lead_id: str | None = None,
         agent_id: str | None = None,
+        buyer_id: str | None = None,
         operator_id: str | None = None,
     ) -> dict:
         """
@@ -1873,10 +2000,10 @@ class CallService:
         now = datetime.now(timezone.utc).isoformat()
         await self.db.execute(
             """
-            INSERT INTO call_logs (id, call_sid, lead_id, agent_id, direction, operator_id, duration, created_at)
-            VALUES ($1, $2, $3, $4, 'outbound', $5, 0, $6)
+            INSERT INTO call_logs (id, call_sid, lead_id, agent_id, buyer_id, direction, operator_id, duration, created_at)
+            VALUES ($1, $2, $3, $4, $5, 'outbound', $6, 0, $7)
             """,
-            call_id, call_sid, lead_id, agent_id, operator_id, now,
+            call_id, call_sid, lead_id, agent_id, buyer_id, operator_id, now,
         )
         return {"call_sid": call_sid, "id": call_id, "created_at": now}
 
@@ -1965,6 +2092,7 @@ class CallService:
         call_sid: str | None,
         lead_id: str | None,
         agent_id: str | None,
+        buyer_id: str | None = None,
     ) -> None:
         """
         Answering Machine Detection callback.
@@ -1997,6 +2125,11 @@ class CallService:
             )
             organization_id = scope_row["organization_id"] if scope_row else None
             previous_list_id = scope_row["list_id"] if scope_row else None
+        elif buyer_id:
+            scope_row = await self.db.fetchrow(
+                "SELECT organization_id FROM buyers WHERE id = $1", buyer_id
+            )
+            organization_id = scope_row["organization_id"] if scope_row else None
 
         auto_tts_voicemail, vm_message = await self._voicemail_drop_settings(organization_id)
         if not auto_tts_voicemail:
@@ -2054,6 +2187,19 @@ class CallService:
                 from agents.service import prune_empty_auto_list
 
                 await prune_empty_auto_list(conn, previous_list_id)
+        elif buyer_id:
+            now = datetime.now(timezone.utc).isoformat()
+            await self.db.execute(
+                """
+                UPDATE buyers
+                SET list_id = $2,
+                    no_answer_count = no_answer_count + 1,
+                    last_contacted_at = $3,
+                    updated_at = $3
+                WHERE id = $1
+                """,
+                buyer_id, BUYER_NO_ANSWER_LIST_ID, now,
+            )
 
         # 2. Redirect live call via Twilio REST API to speak the configured
         # TTS message and hang up. The script is org-configurable, so escape
