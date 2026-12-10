@@ -25,6 +25,7 @@ from typing import Optional
 import asyncpg
 
 from agents.service import AgentService
+from core.address import parse_address_market
 from core.db import transaction
 from core.models import ADDRESS_FALLBACK, DEFAULT_ORG_ID
 from core.phone import phone_key
@@ -162,9 +163,9 @@ async def insert_leads_into_list(
             beds, baths, sqft, year_built, dom,
             raw_description, kanban_stage,
             list_id, agent_id, created_at, updated_at,
-            organization_id, owner_email, buyer_intent
+            organization_id, owner_email, buyer_intent, city, state
         )
-        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22
+        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24
         WHERE NOT EXISTS (
             SELECT 1 FROM leads
              WHERE address = $3 AND deleted_at IS NULL
@@ -195,7 +196,7 @@ async def insert_leads_into_list(
         scalar_keys = (
             "source_url", "listed_price", "lead_source",
             "beds", "baths", "sqft", "year_built", "dom",
-            "raw_description", "agent_id", "owner_email",
+            "raw_description", "agent_id", "owner_email", "city", "state",
         )
         for key in scalar_keys:
             for row in rows:
@@ -206,6 +207,14 @@ async def insert_leads_into_list(
 
         lead_id = str(uuid.uuid4())
         candidate_ids.append(lead_id)
+        # Persist market at import/sourcing (decision 3): explicit values from
+        # the source win; otherwise parse the address as a backup.
+        city = merged.get("city")
+        state = merged.get("state")
+        if not city or not state:
+            parsed_city, parsed_state = parse_address_market(address)
+            city = city or parsed_city
+            state = state or parsed_state
         insert_params.append((
             lead_id,
             merged.get("source_url"),
@@ -229,6 +238,8 @@ async def insert_leads_into_list(
             organization_id,
             merged.get("owner_email"),
             1 if is_buyer_list else 0,
+            city,
+            state,
         ))
 
     inserted_ids: set[str] = set()
@@ -424,6 +435,7 @@ class LeadService:
         search: Optional[str] = None,
         lead_source: Optional[str] = None,
         pipeline_only: bool = False,
+        buyer_intent: Optional[bool] = None,
         sort_by: Optional[str] = None,
         sort_dir: Optional[str] = None,
     ) -> tuple[list[dict], int]:
@@ -453,6 +465,14 @@ class LeadService:
         if lead_source:
             where_clauses.append(f"leads.lead_source = ${param_idx}")
             params.append(lead_source)
+            param_idx += 1
+
+        # Buyer/seller domain separation (migration 073): buyer imports create
+        # buyer rows, so seller surfaces pass buyer_intent=False as a hard
+        # backstop against any historical buyer-intent row leaking in.
+        if buyer_intent is not None:
+            where_clauses.append(f"leads.buyer_intent = ${param_idx}")
+            params.append(1 if buyer_intent else 0)
             param_idx += 1
 
         if list_id:
@@ -1004,6 +1024,35 @@ class LeadService:
         ]
 
         try:
+            if is_buyer_list:
+                # Buyer lists are first-class buyer dialer queues now
+                # (migration 073): rows land in `buyers`, not `leads`.
+                from buyers.service import BuyerService
+
+                buyer_rows = [
+                    {
+                        "full_name": item.owner_name,
+                        "phone": item.owner_phone,
+                        "email": item.owner_email,
+                        "address": item.address,
+                        "lead_source": item.lead_source,
+                    }
+                    for item in leads
+                ]
+                list_id, imported_count = await BuyerService(
+                    self.db
+                ).import_buyers_into_list(
+                    list_name,
+                    buyer_rows,
+                    organization_id=organization_id,
+                )
+                return {
+                    "list_id": list_id,
+                    "list_name": list_name,
+                    "imported_count": imported_count,
+                    "lead_ids": [],
+                }
+
             # Acquire a dedicated connection from the pool for the transaction;
             # the list + guarded lead inserts live in insert_leads_into_list so
             # the sourcing commit path reuses the exact bulk-import semantics.

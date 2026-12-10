@@ -160,6 +160,10 @@ class MockDB:
                 if lead.get("deleted_at") is None and lead.get("owner_phone") == str(params[0]):
                     return {"id": lead["id"]}
             return None
+        # Buyer resolution (migration 073); this fixture has no buyers, so the
+        # caller continues down the prospect/agent/forward path.
+        if "FROM buyers WHERE phone_key = $1" in q:
+            return None
         # handle_inbound_voice org resolution
         if "SELECT organization_id FROM leads WHERE id = $1" in q:
             lead = self.leads.get(str(params[0]))

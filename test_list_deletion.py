@@ -77,6 +77,14 @@ class MockConnection:
                     agent["deleted_at"] = now
                     count += 1
             return f"UPDATE {count}"
+        if "UPDATE buyers" in query and "SET deleted_at = $1, updated_at = $1" in query:
+            now, list_id = params[0], params[1]
+            count = 0
+            for buyer in self.db.buyers.values():
+                if buyer["list_id"] == list_id and buyer["deleted_at"] is None:
+                    buyer["deleted_at"] = now
+                    count += 1
+            return f"UPDATE {count}"
         if "SET deleted_at = $1, claimed_by_user_id = NULL, claimed_at = NULL" in query:
             lst = self.db.lists[params[1]]
             lst["deleted_at"] = params[0]
@@ -102,6 +110,7 @@ class MockDB:
         self.lists = {}
         self.leads = {}
         self.agents = {}
+        self.buyers = {}
         self.operators = {}
 
     def acquire(self):
@@ -128,6 +137,13 @@ class MockDB:
     def add_agent(self, agent_id, list_id, deleted_at=None):
         self.agents[agent_id] = {
             "id": agent_id,
+            "list_id": list_id,
+            "deleted_at": deleted_at,
+        }
+
+    def add_buyer(self, buyer_id, list_id, deleted_at=None):
+        self.buyers[buyer_id] = {
+            "id": buyer_id,
             "list_id": list_id,
             "deleted_at": deleted_at,
         }
@@ -164,6 +180,7 @@ async def _delete_trashes_members_and_list():
     db.add_lead("lead-other", "list-b")
     db.add_agent("agent-1", "list-a")
     db.add_agent("agent-2", "list-a")
+    db.add_buyer("buyer-1", "list-a")
     service = ListClaimService(db)
 
     result = await service.delete_list("list-a", admin())
@@ -171,11 +188,13 @@ async def _delete_trashes_members_and_list():
     assert result["list_id"] == "list-a"
     assert result["trashed_prospects"] == 2
     assert result["trashed_agents"] == 2
+    assert result["trashed_buyers"] == 1
     # Members moved to trash (restorable from the Trash pages)...
     assert db.leads["lead-1"]["deleted_at"] is not None
     assert db.leads["lead-2"]["deleted_at"] is not None
     assert db.agents["agent-1"]["deleted_at"] is not None
     assert db.agents["agent-2"]["deleted_at"] is not None
+    assert db.buyers["buyer-1"]["deleted_at"] is not None
     # ...while members of other lists are untouched.
     assert db.leads["lead-other"]["deleted_at"] is None
     # The list itself is soft-deleted and its claim released.

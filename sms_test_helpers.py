@@ -211,6 +211,17 @@ class MockDB:
             if len(params) > 1 and row.get("organization_id") != params[1]:
                 return None
             return dict(row)
+        if "WITH call_stats AS" in q:
+            row = self.buyers.get(str(params[0]))
+            if row is None or row.get("deleted_at"):
+                return None
+            if len(params) > 1 and row.get("organization_id") not in (None, params[1]):
+                return None
+            merged = dict(row)
+            merged.setdefault("call_count", 0)
+            merged.setdefault("answered_count", 0)
+            merged.setdefault("last_inbound_call_at", None)
+            return merged
         if q.startswith("SELECT * FROM buyers WHERE id = $1"):
             row = self.buyers.get(str(params[0]))
             if row is None or row.get("deleted_at"):

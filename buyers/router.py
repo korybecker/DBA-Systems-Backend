@@ -9,9 +9,13 @@ live in buyers/service.py; the background email task lives in buyers/tasks.py.
 
 Endpoints:
 - POST   /api/buyers/signup        PUBLIC (main-website form), rate-limited
-- GET    /api/buyers              ADMIN
+- GET    /api/buyers              PROSPECT (buyer dialer queue)
+- GET    /api/buyers/markets      PROSPECT (market filter options)
+- GET    /api/buyers/{buyer_id}   PROSPECT (buyer details)
 - POST   /api/buyers              ADMIN
 - POST   /api/buyers/from-lead/{lead_id}  PROSPECT (power-dialer upgrade)
+- POST   /api/buyers/{buyer_id}/list      PROSPECT (dialer list move)
+- POST   /api/buyers/{buyer_id}/no-answer PROSPECT (attempt + queue move)
 - PATCH  /api/buyers/{buyer_id}   ADMIN
 - DELETE /api/buyers/{buyer_id}   ADMIN (soft-delete)
 - POST   /api/buyers/blasts/{lead_id}   ADMIN -> 202 Accepted (approval queue)
@@ -34,7 +38,10 @@ from buyers.schemas import (
     BlastResponse,
     BlastTriggerRequest,
     BuyerCreateRequest,
+    BuyerListMoveRequest,
     BuyerListResponse,
+    BuyerMarketOption,
+    BuyerNoAnswerRequest,
     BuyerResponse,
     BuyerSignupRequest,
     BuyerUpdateRequest,
@@ -43,6 +50,7 @@ from buyers.service import (
     BuyerBlastStateError,
     BuyerEmailTakenError,
     BuyerLeadIncompleteError,
+    BuyerListInvalidError,
     BuyerService,
 )
 from core.deps import get_db, require_admin, require_prospect_access
@@ -108,7 +116,7 @@ async def signup_buyer(
 @router.get(
     "",
     response_model=BuyerListResponse,
-    summary="List buyers (admin)",
+    summary="List buyers (prospect scope)",
 )
 async def list_buyers(
     request: Request,
@@ -118,14 +126,17 @@ async def list_buyers(
     buyer_type: Optional[str] = None,
     source: Optional[str] = None,
     market: Optional[str] = None,
-    current_user: dict = Depends(require_admin),
+    list_id: Optional[str] = None,
+    current_user: dict = Depends(require_prospect_access),
 ):
     """
     GET /api/buyers
 
-    Admin-only paginated list of active buyers, each with their markets.
-    Optional filters: `search` (name/phone/email substring), `buyer_type`,
-    `source`, and `market` ('City, STATE').
+    Prospect-scoped paginated list of active buyers, each with their markets
+    and call stats. Optional filters: `search` (name/phone/email substring),
+    `buyer_type`, `source`, `market` ('City, STATE'), and `list_id` (buyer
+    dialer queue). The buyer No-Answer queue applies the market-scoped
+    min-count floor server-side.
     """
     service = BuyerService(get_db(request))
     buyers, total = await service.list_buyers(
@@ -136,6 +147,7 @@ async def list_buyers(
         buyer_type=buyer_type,
         source=source,
         market=market,
+        list_id=list_id,
     )
     pages = math.ceil(total / per_page) if total > 0 else 0
     return BuyerListResponse(
@@ -433,6 +445,128 @@ async def list_blasts(
         per_page=per_page,
         pages=pages,
     )
+
+
+@router.get(
+    "/markets",
+    response_model=list[BuyerMarketOption],
+    summary="Distinct buyer markets (prospect scope)",
+)
+async def list_buyer_markets(
+    request: Request,
+    current_user: dict = Depends(require_prospect_access),
+):
+    """GET /api/buyers/markets — options for the buyer market filter.
+
+    Declared before /{buyer_id} so the static path is not captured as an id.
+    """
+    service = BuyerService(get_db(request))
+    return await service.list_buyer_markets(
+        organization_id=current_user.get("organization_id")
+    )
+
+
+@router.get(
+    "/{buyer_id}",
+    response_model=BuyerResponse,
+    summary="Get a buyer (prospect scope)",
+)
+async def get_buyer(
+    request: Request,
+    buyer_id: str,
+    current_user: dict = Depends(require_prospect_access),
+):
+    """GET /api/buyers/{buyer_id} — buyer details for the dialer drawer/modal."""
+    service = BuyerService(get_db(request))
+    buyer = await service.get_buyer_by_id(
+        buyer_id, organization_id=current_user.get("organization_id")
+    )
+    if buyer is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Buyer with id '{buyer_id}' does not exist.",
+                instance=request.url.path,
+            ),
+        )
+    return BuyerResponse(**buyer)
+
+
+@router.post(
+    "/{buyer_id}/list",
+    response_model=BuyerResponse,
+    summary="Move a buyer to another buyer list (power dialer)",
+)
+async def move_buyer(
+    request: Request,
+    buyer_id: str,
+    data: BuyerListMoveRequest,
+    current_user: dict = Depends(require_prospect_access),
+):
+    """POST /api/buyers/{buyer_id}/list — Nurture / Call Again / custom list moves."""
+    service = BuyerService(get_db(request))
+    try:
+        buyer = await service.move_buyer(
+            buyer_id,
+            data.list_id,
+            organization_id=current_user.get("organization_id"),
+        )
+    except BuyerListInvalidError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Input Validation Failed",
+                detail="The target list is not a buyer list.",
+                instance=request.url.path,
+            ),
+        )
+    if buyer is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Buyer with id '{buyer_id}' does not exist.",
+                instance=request.url.path,
+            ),
+        )
+    return BuyerResponse(**buyer)
+
+
+@router.post(
+    "/{buyer_id}/no-answer",
+    response_model=BuyerResponse,
+    summary="Record a buyer No Answer and park them in No Answer (power dialer)",
+)
+async def record_buyer_no_answer(
+    request: Request,
+    buyer_id: str,
+    data: BuyerNoAnswerRequest,
+    current_user: dict = Depends(require_prospect_access),
+):
+    """POST /api/buyers/{buyer_id}/no-answer — increments the attempt counter."""
+    service = BuyerService(get_db(request))
+    buyer = await service.record_no_answer(
+        buyer_id, organization_id=current_user.get("organization_id")
+    )
+    if buyer is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Buyer with id '{buyer_id}' does not exist.",
+                instance=request.url.path,
+            ),
+        )
+    return BuyerResponse(**buyer)
 
 
 @router.patch(

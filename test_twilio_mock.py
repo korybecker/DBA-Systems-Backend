@@ -126,16 +126,18 @@ class MockDB:
     async def execute(self, query, *params):
         q = " ".join(query.split())
         if q.startswith("INSERT INTO call_logs"):
-            # params: id, call_sid, lead_id, agent_id, operator_id, created_at
+            # params: id, call_sid, lead_id, agent_id, buyer_id, operator_id,
+            # created_at
             self.call_logs[params[1]] = {
                 "id": params[0],
                 "call_sid": params[1],
                 "lead_id": params[2],
                 "agent_id": params[3],
+                "buyer_id": params[4],
                 "direction": "outbound",
-                "operator_id": params[4],
+                "operator_id": params[5],
                 "duration": 0,
-                "created_at": params[5],
+                "created_at": params[6],
             }
         elif q.startswith("UPDATE call_logs SET operator_id"):
             row = self.call_logs.get(params[1])

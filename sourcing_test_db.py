@@ -147,9 +147,38 @@ class FakeSourcingDB:
         if q.startswith("INSERT INTO sourcing_jobs"):
             return self._insert_job(params)
         if q.startswith("INSERT INTO campaign_lists"):
-            return self._insert_list(params)
+            return self._insert_list(params, buyer_shape="'BUYER'" in q)
         if q.startswith("INSERT INTO leads"):
             self._insert_lead(params)
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO buyers"):
+            # Buyer sourcing/imports (migration 073): id, org, name, phone,
+            # email, list_id, origin_source, now.
+            buyer_id, org_id, full_name, phone, email, list_id, origin_source, now = params
+            self.buyers.append({
+                "id": buyer_id, "organization_id": org_id,
+                "full_name": full_name, "phone": phone, "email": email,
+                "phone_key": re.sub(r"\D", "", phone or "")[-10:] or None,
+                "source": "import", "buyer_type": "buyer",
+                "is_nationwide": 0, "list_id": list_id,
+                "origin_lead_source": origin_source,
+                "no_answer_count": 0, "last_contacted_at": None,
+                "created_at": now, "updated_at": now, "deleted_at": None,
+            })
+            return "INSERT 0 1"
+        if q.startswith("UPDATE campaign_lists SET market_city"):
+            campaign_list = self.lists.get(params[2])
+            if campaign_list is not None:
+                campaign_list["market_city"] = params[0]
+                campaign_list["market_state"] = params[1]
+                return "UPDATE 1"
+            return "UPDATE 0"
+        if q.startswith("INSERT INTO buyer_markets"):
+            self.buyer_markets = getattr(self, "buyer_markets", [])
+            self.buyer_markets.append({
+                "id": params[0], "buyer_id": params[1],
+                "city": params[2], "state": params[3], "created_at": params[4],
+            })
             return "INSERT 0 1"
         if q.startswith("INSERT INTO lead_stage_history"):
             self.stage_history.append(params)
@@ -228,6 +257,26 @@ class FakeSourcingDB:
 
         raise AssertionError(f"FakeSourcingDB: unhandled fetch SQL: {q}")
 
+    async def fetchval(self, sql: str, *params):
+        q = _norm(sql)
+        self.sql_log.append(q)
+        if "SELECT 1 FROM buyers WHERE phone_key = $1" in q:
+            org = params[1] if len(params) > 1 else None
+            for buyer in self.buyers:
+                if (
+                    buyer.get("phone_key") == params[0]
+                    and buyer.get("deleted_at") is None
+                    and (org is None or buyer.get("organization_id") == org)
+                ):
+                    return 1
+            return None
+        if "SELECT 1 FROM buyers WHERE LOWER(email) = LOWER($1)" in q:
+            for buyer in self.buyers:
+                if (buyer.get("email") or "").lower() == (params[0] or "").lower():
+                    return 1
+            return None
+        raise AssertionError(f"FakeSourcingDB: unhandled fetchval SQL: {q}")
+
     async def fetchrow(self, sql: str, *params):
         q = _norm(sql)
         self.sql_log.append(q)
@@ -252,6 +301,15 @@ class FakeSourcingDB:
                     1
                     for lead in self.leads
                     if lead.get("list_id") == list_id and lead.get("deleted_at") is None
+                )
+            }
+        if q.startswith("SELECT COUNT(*) AS total FROM buyers"):
+            list_id = params[0]
+            return {
+                "total": sum(
+                    1
+                    for buyer in self.buyers
+                    if buyer.get("list_id") == list_id and buyer.get("deleted_at") is None
                 )
             }
         if q.startswith("UPDATE sourcing_jobs") and "RETURNING id" in q:
@@ -313,7 +371,20 @@ class FakeSourcingDB:
         }
         return "INSERT 0 1"
 
-    def _insert_list(self, params) -> str:
+    def _insert_list(self, params, buyer_shape: bool = False) -> str:
+        if buyer_shape:
+            list_id, name, organization_id, market_city, market_state, now = params
+            self.lists[list_id] = {
+                "id": list_id,
+                "name": name,
+                "created_at": now,
+                "organization_id": organization_id,
+                "is_buyer_list": 1,
+                "list_type": "BUYER",
+                "market_city": market_city,
+                "market_state": market_state,
+            }
+            return "INSERT 0 1"
         list_id, name, now, organization_id, is_buyer_list, list_type = params
         self.lists[list_id] = {
             "id": list_id,
@@ -366,6 +437,8 @@ class FakeSourcingDB:
             organization_id,
             owner_email,
             buyer_intent,
+            city,
+            state,
         ) = params
         if any(
             lead["address"] == address
@@ -398,6 +471,8 @@ class FakeSourcingDB:
                 "organization_id": organization_id,
                 "owner_email": owner_email,
                 "buyer_intent": buyer_intent,
+                "city": city,
+                "state": state,
                 "deleted_at": None,
             }
         )

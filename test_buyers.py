@@ -82,6 +82,7 @@ from buyers.schemas import (
 from buyers.service import (
     BuyerBlastStateError,
     BuyerEmailTakenError,
+    BuyerListInvalidError,
     BuyerService,
     parse_address_market,
 )
@@ -117,18 +118,26 @@ class FakeDB:
         self.leads = {}             # id -> row
         self.blast_queue = {}       # id -> row
         self.blast_recipients = {}  # id -> row
+        self.call_logs = {}         # id -> row
         self.lead_stage_history = []
 
     # ── fixtures ────────────────────────────────────────────────────────────
 
     def add_buyer(self, buyer_id, *, email, org_id="org-1", full_name="Jane Buyer",
                   phone="555-0100", source="manual", buyer_type="buyer",
-                  is_nationwide=0, facebook_url=None, deleted_at=None):
+                  is_nationwide=0, facebook_url=None, deleted_at=None,
+                  list_id="buyer-active-deals-list", no_answer_count=0,
+                  last_contacted_at=None):
         self.buyers[buyer_id] = {
             "id": buyer_id, "organization_id": org_id, "full_name": full_name,
             "phone": phone, "email": email, "source": source,
             "buyer_type": buyer_type, "is_nationwide": is_nationwide,
             "facebook_url": facebook_url,
+            "list_id": list_id, "no_answer_count": no_answer_count,
+            "last_contacted_at": last_contacted_at,
+            "assigned_caller_id": None,
+            "origin_lead_id": None, "origin_lead_source": None,
+            "call_count": 0, "answered_count": 0, "last_inbound_call_at": None,
             "created_at": _now(), "updated_at": _now(), "deleted_at": deleted_at,
         }
 
@@ -171,15 +180,21 @@ class FakeDB:
         if "1 = 0" in q:
             return []
         has_org = "organization_id IS NULL OR organization_id = " in q
+        has_list = "list_id = $" in q
         has_search = "full_name ILIKE" in q
         has_type = "buyer_type = " in q
         has_source = "source = " in q
         has_market = "buyer_markets bm" in q
+        has_floor = "no_answer_count = (" in q
 
         idx = 0
         org_id = None
         if has_org:
             org_id = params[idx]
+            idx += 1
+        list_filter = None
+        if has_list:
+            list_filter = params[idx]
             idx += 1
         search_term = None
         if has_search:
@@ -203,6 +218,8 @@ class FakeDB:
                 continue
             if org_id is not None and b.get("organization_id") not in (None, org_id):
                 continue
+            if list_filter and b.get("list_id") != list_filter:
+                continue
             if search_term:
                 hay = " ".join(
                     str(b.get(k) or "") for k in ("full_name", "phone", "email")
@@ -223,10 +240,40 @@ class FakeDB:
                 if not matches:
                     continue
             rows.append(dict(b))
+        if has_floor and rows:
+            floor = min(row.get("no_answer_count", 0) for row in rows)
+            rows = [row for row in rows if row.get("no_answer_count", 0) == floor]
         return rows
 
     async def fetchrow(self, query, *params):
         q = self._normalize(query)
+        if "FROM campaign_lists" in q and "list_type = 'BUYER'" in q:
+            list_id = str(params[0])
+            if list_id.startswith("buyer-") or list_id.startswith("custom-buyer-"):
+                return {"id": list_id}
+            return None
+        # get_buyer_by_id with call stats (migration 073 shape)
+        if "WITH call_stats AS" in q:
+            row = self.buyers.get(params[0])
+            if not row or row.get("deleted_at") is not None:
+                return None
+            if len(params) > 1 and row.get("organization_id") not in (None, params[1]):
+                return None
+            merged = dict(row)
+            rows = [
+                r for r in self.call_logs.values()
+                if r.get("buyer_id") == params[0]
+            ]
+            outbound = [r for r in rows if r.get("direction") == "outbound"]
+            merged["call_count"] = len(outbound)
+            merged["answered_count"] = sum(
+                1 for r in outbound if r.get("disposition") == "Answered"
+            )
+            inbound = [r for r in rows if r.get("direction") == "inbound"]
+            merged["last_inbound_call_at"] = (
+                max((r.get("created_at") for r in inbound), default=None)
+            )
+            return merged
         # get_buyer_by_id (org-scoped optional)
         if "SELECT * FROM buyers WHERE id = $1" in q and "deleted_at IS NULL" in q:
             row = self.buyers.get(params[0])
@@ -333,13 +380,38 @@ class FakeDB:
                 if r["blast_id"] == params[0]
             ]
         # list_buyers page fetch
-        if "SELECT * FROM buyers WHERE" in q and "ORDER BY created_at DESC" in q:
+        if "SELECT * FROM buyers WHERE" in q and "ORDER BY" in q:
             rows = self._filtered_buyer_rows(q, params[:-2])
-            rows.sort(key=lambda r: r["created_at"], reverse=True)
+            if "last_contacted_at ASC NULLS LAST" in q:
+                rows.sort(key=lambda r: (r.get("last_contacted_at") is None, r.get("last_contacted_at") or ""))
+            else:
+                rows.sort(key=lambda r: (r.get("last_contacted_at") or "", r["created_at"]), reverse=True)
             # params: (...where..., per_page, offset) — LIMIT $n OFFSET $n+1
             offset = params[-1]
             per_page = params[-2]
             return rows[offset:offset + per_page]
+        # list_buyers call stats
+        if "FROM call_logs" in q and "GROUP BY buyer_id" in q:
+            wanted = set(params[0])
+            result = []
+            for buyer_id in wanted:
+                rows = [
+                    r for r in self.call_logs.values()
+                    if r.get("buyer_id") == buyer_id
+                ]
+                outbound = [r for r in rows if r.get("direction") == "outbound"]
+                inbound = [r for r in rows if r.get("direction") == "inbound"]
+                result.append({
+                    "buyer_id": buyer_id,
+                    "last_inbound_call_at": max(
+                        (r.get("created_at") for r in inbound), default=None
+                    ),
+                    "call_count": len(outbound),
+                    "answered_count": sum(
+                        1 for r in outbound if r.get("disposition") == "Answered"
+                    ),
+                })
+            return result
         # list_blasts (history join)
         if "FROM blast_queue bq LEFT JOIN leads l" in q:
             org_id = params[0] if len(params) == 3 else None
@@ -386,9 +458,14 @@ class FakeDB:
                 "id": params[0], "organization_id": params[1],
                 "full_name": params[2], "phone": params[3], "email": params[4],
                 "source": params[5], "buyer_type": params[6],
-                "is_nationwide": params[7],
-                "created_at": params[8], "updated_at": params[8],
-                "facebook_url": params[9] if len(params) > 9 else None,
+                "is_nationwide": params[7], "list_id": params[8],
+                "no_answer_count": 0, "last_contacted_at": None,
+                "assigned_caller_id": None,
+                "created_at": params[9], "updated_at": params[9],
+                "facebook_url": params[10] if len(params) > 10 else None,
+                "origin_lead_id": params[11] if len(params) > 11 else None,
+                "origin_lead_source": params[12] if len(params) > 12 else None,
+                "call_count": 0, "answered_count": 0, "last_inbound_call_at": None,
                 "deleted_at": None,
             }
             return "INSERT 0 1"
@@ -441,20 +518,22 @@ class FakeDB:
         if q.startswith("UPDATE buyers SET full_name") and "deleted_at = NULL" in q:
             # restore-on-resubscription: params
             # (full_name, phone, email, source, buyer_type, is_nationwide,
-            #  now, facebook_url, origin_lead_id, origin_lead_source, buyer_id)
-            row = self.buyers.get(params[10])
+            #  now, facebook_url, list_id, origin_lead_id, origin_lead_source,
+            #  buyer_id)
+            row = self.buyers.get(params[11])
             if not row:
                 return "UPDATE 0"
             row.update({
                 "full_name": params[0], "phone": params[1], "email": params[2],
                 "source": params[3], "buyer_type": params[4],
                 "is_nationwide": params[5], "updated_at": params[6],
-                "facebook_url": params[7], "deleted_at": None,
+                "facebook_url": params[7], "list_id": params[8],
+                "deleted_at": None,
             })
-            if params[8] is not None:
-                row["origin_lead_id"] = params[8]
             if params[9] is not None:
-                row["origin_lead_source"] = params[9]
+                row["origin_lead_id"] = params[9]
+            if params[10] is not None:
+                row["origin_lead_source"] = params[10]
             return "UPDATE 1"
         if q.startswith("UPDATE buyers SET deleted_at"):
             # soft delete: params (now, buyer_id[, org])
@@ -465,6 +544,19 @@ class FakeDB:
                 return "UPDATE 0"
             row["deleted_at"] = params[0]
             row["updated_at"] = params[0]
+            return "UPDATE 1"
+        if "no_answer_count = no_answer_count + 1" in q:
+            # record_no_answer: params (no_answer_list_id, now, buyer_id[, org])
+            has_org = "organization_id =" in q
+            row = self.buyers.get(params[2])
+            if not row or row.get("deleted_at") is not None:
+                return "UPDATE 0"
+            if has_org and row.get("organization_id") not in (None, params[3]):
+                return "UPDATE 0"
+            row["list_id"] = params[0]
+            row["no_answer_count"] = int(row.get("no_answer_count") or 0) + 1
+            row["last_contacted_at"] = params[1]
+            row["updated_at"] = params[1]
             return "UPDATE 1"
         if q.startswith("UPDATE buyers SET"):
             # update_buyer: params ordered exactly like the SET clauses
@@ -1692,7 +1784,7 @@ def test_advance_lead_after_blast_noop_when_lead_deleted():
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_valid_buyer_sources_includes_facebook():
-    assert set(VALID_BUYER_SOURCES) == {"manual", "public_form", "dialer", "facebook"}
+    assert set(VALID_BUYER_SOURCES) == {"manual", "public_form", "dialer", "facebook", "import"}
 
 
 def test_buyer_create_request_normalizes_facebook_url():
@@ -1906,3 +1998,69 @@ def test_migration_070_widens_status_and_active_index():
         "WHERE status IN ('awaiting_approval', 'pending', 'in_progress')"
         in sql
     )
+
+# -----------------------------------------------------------------------------
+# Buyer dialer queues (migration 073)
+# -----------------------------------------------------------------------------
+
+def test_buyer_no_answer_floor_is_scoped_by_market():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("n1", email="n1@example.com", list_id="buyer-no-answer-list",
+                     no_answer_count=1)
+        db.add_market("m1", buyer_id="n1", city="Nashville", state="TN")
+        db.add_buyer("n2", email="n2@example.com", list_id="buyer-no-answer-list",
+                     no_answer_count=2)
+        db.add_market("m2", buyer_id="n2", city="Nashville", state="TN")
+        db.add_buyer("h1", email="h1@example.com", list_id="buyer-no-answer-list",
+                     no_answer_count=0)
+        db.add_market("m3", buyer_id="h1", city="Hendersonville", state="TN")
+
+        service = BuyerService(db)
+
+        # Market-filtered floor: Nashville's floor is 1, so count-2 and the
+        # other market's count-0 never block the redial.
+        nashville, total = await service.list_buyers(
+            list_id="buyer-no-answer-list", market="Nashville, TN", organization_id="org-1"
+        )
+        assert total == 1
+        assert [b["id"] for b in nashville] == ["n1"]
+
+        # Global floor still drains the lowest tier first (Hendersonville 0).
+        everything, total_all = await service.list_buyers(
+            list_id="buyer-no-answer-list", organization_id="org-1"
+        )
+        assert total_all == 1
+        assert [b["id"] for b in everything] == ["h1"]
+
+    asyncio.run(run())
+
+
+def test_record_buyer_no_answer_increments_and_moves():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="a@example.com")
+        service = BuyerService(db)
+
+        buyer = await service.record_no_answer("b-1", organization_id="org-1")
+
+        assert buyer["list_id"] == "buyer-no-answer-list"
+        assert buyer["no_answer_count"] == 1
+        assert buyer["last_contacted_at"] is not None
+
+    asyncio.run(run())
+
+
+def test_move_buyer_rejects_non_buyer_list():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="a@example.com")
+        service = BuyerService(db)
+
+        with pytest.raises(BuyerListInvalidError):
+            await service.move_buyer("b-1", "agent-active-deals-list", organization_id="org-1")
+
+        moved = await service.move_buyer("b-1", "buyer-nurture-list", organization_id="org-1")
+        assert moved["list_id"] == "buyer-nurture-list"
+
+    asyncio.run(run())

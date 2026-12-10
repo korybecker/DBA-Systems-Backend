@@ -15,6 +15,24 @@ Each entry is (id, name, list_type). IDs are stable well-known slugs
 
 from __future__ import annotations
 
+PROSPECT_NO_ANSWER_LIST_ID = "prospect-no-answer-list"
+PROSPECT_CALLBACKS_LIST_ID = "prospect-callbacks-list"
+PROSPECT_CALLBACKS_UNKNOWN_LIST_ID = "prospect-callbacks-unknown-list"
+PROSPECT_NURTURE_LIST_ID = "prospect-nurture-list"
+PROSPECT_CALL_AGAIN_LIST_ID = "prospect-call-again-list"
+PROSPECT_TEXTED_BACK_LIST_ID = "prospect-texted-back-list"
+FACEBOOK_LIST_ID = "prospect-facebook-list"
+FACEBOOK_NO_ANSWER_LIST_ID = "prospect-facebook-no-answer-list"
+
+# Buyer dialer queues (migration 073). Buyers are first-class dialer entities;
+# this family replaces the old PROSPECT + is_buyer_list arrangement.
+BUYER_ACTIVE_DEALS_LIST_ID = "buyer-active-deals-list"
+BUYER_NURTURE_LIST_ID = "buyer-nurture-list"
+BUYER_NO_ANSWER_LIST_ID = "buyer-no-answer-list"
+BUYER_CALL_AGAIN_LIST_ID = "buyer-call-again-list"
+BUYER_TEXTED_BACK_LIST_ID = "buyer-texted-back-list"
+BUYER_CALLBACKS_LIST_ID = "buyer-callbacks-list"
+
 # (id, name, list_type)
 SYSTEM_LIST_IDS: tuple[tuple[str, str, str], ...] = (
     ("prospect-no-answer-list", "System: No Answer", "PROSPECT"),
@@ -53,6 +71,15 @@ SYSTEM_LIST_IDS: tuple[tuple[str, str, str], ...] = (
     # default drop point and the dialable no-answer redial list.
     ("prospect-facebook-list", "Facebook Inbound Leads", "PROSPECT"),
     ("prospect-facebook-no-answer-list", "Facebook: No Answer", "PROSPECT"),
+    # Buyer dialer queues (migration 073). Buyers are first-class dialer
+    # entities: the old PROSPECT + is_buyer_list arrangement is converted to
+    # these lists so buyers never share a queue with sellers.
+    ("buyer-active-deals-list", "Buyer: Active Deals", "BUYER"),
+    ("buyer-nurture-list", "Buyer: Nurture", "BUYER"),
+    ("buyer-no-answer-list", "Buyer: No Answer", "BUYER"),
+    ("buyer-call-again-list", "Buyer: Call Again", "BUYER"),
+    ("buyer-texted-back-list", "Buyer: Texted Back", "BUYER"),
+    ("buyer-callbacks-list", "Buyer: Callbacks", "BUYER"),
 )
 
 # Convenience: the ID set, for membership checks / tests.

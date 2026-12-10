@@ -28,7 +28,7 @@ VALID_BUYER_TYPES = ("buyer", "developer")
 # 'facebook' (admin add carrying a Facebook profile URL). Mirrors the
 # buyers_source_check DB CHECK and the frontend BUYER_SOURCES constant —
 # change all copies together.
-VALID_BUYER_SOURCES = ("manual", "public_form", "dialer", "facebook")
+VALID_BUYER_SOURCES = ("manual", "public_form", "dialer", "facebook", "import")
 
 
 def normalize_facebook_url(value: Optional[str]) -> Optional[str]:
@@ -149,7 +149,7 @@ class BuyerMarketResponse(BaseModel):
 
 
 class BuyerResponse(BaseModel):
-    """Single buyer record with their markets."""
+    """Single buyer record with their markets and dialer state."""
 
     id: str
     organization_id: Optional[str] = None
@@ -160,6 +160,12 @@ class BuyerResponse(BaseModel):
     buyer_type: str = "buyer"
     is_nationwide: bool = False
     facebook_url: Optional[str] = None
+    list_id: Optional[str] = None
+    no_answer_count: int = 0
+    last_contacted_at: Optional[str] = None
+    last_inbound_call_at: Optional[str] = None
+    call_count: int = 0
+    answered_count: int = 0
     markets: list[BuyerMarketResponse] = Field(default_factory=list)
     created_at: str
     updated_at: str
@@ -220,6 +226,29 @@ class BuyerUpdateRequest(BaseModel):
         if cleaned not in VALID_BUYER_TYPES:
             raise ValueError(f"buyer_type must be one of {', '.join(VALID_BUYER_TYPES)}")
         return cleaned
+
+
+class BuyerListMoveRequest(BaseModel):
+    """Power-dialer disposition: move a buyer to another buyer list."""
+
+    list_id: str = Field(..., min_length=1, max_length=200, description="Target campaign list ID")
+
+
+class BuyerNoAnswerRequest(BaseModel):
+    """Power-dialer No Answer disposition.
+
+    `market` is optional and only used by the API/UI to scope the redial
+    floor; the counter itself is always global to the buyer.
+    """
+
+    market: Optional[str] = Field(None, max_length=120, description="'City, ST' scope")
+
+
+class BuyerMarketOption(BaseModel):
+    """Distinct buyer market used by the filter picker."""
+
+    city: Optional[str] = None
+    state: str
 
 
 class BlastTriggerRequest(BaseModel):

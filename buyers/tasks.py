@@ -275,7 +275,7 @@ async def _process(blast_id: str, database_url: str) -> None:
                     body=f"The contract for {address} was emailed to {sent_count} buyer(s).",
                     entity_type="lead",
                     entity_id=blast["lead_id"],
-                    link="/admin/buyers",
+                    link="/buyers",
                 )
             elif len(recipients) > 0:
                 await notifier.emit(
@@ -285,7 +285,7 @@ async def _process(blast_id: str, database_url: str) -> None:
                     body=f"The buyer blast emails for {address} could not be delivered.",
                     entity_type="lead",
                     entity_id=blast["lead_id"],
-                    link="/admin/buyers",
+                    link="/buyers",
                 )
         except Exception:
             logger.exception(

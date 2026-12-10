@@ -358,11 +358,12 @@ class ListClaimService:
         Soft-delete a campaign list together with every member it contains.
 
         Transactional cascade (one unit of work — a crash never leaves the
-        list gone with its prospects/agents live, or vice versa):
+        list gone with its prospects/agents/buyers live, or vice versa):
         1. Trash all leads assigned to the list (they surface on the Trash
            page's Leads/Prospects sections).
         2. Trash all agents assigned to the list (Trash page's Agents section).
-        3. Clear the list's claim and soft-delete the list itself.
+        3. Trash all buyers assigned to the list (buyer dialer queues).
+        4. Clear the list's claim and soft-delete the list itself.
 
         Seeded system lists are protected: raising SystemListProtectedError
         keeps shared dialer infrastructure intact.
@@ -397,6 +398,14 @@ class ListClaimService:
                     """,
                     now, list_id,
                 )
+                buyers = await conn.execute(
+                    """
+                    UPDATE buyers
+                    SET deleted_at = $1, updated_at = $1
+                    WHERE list_id = $2 AND deleted_at IS NULL
+                    """,
+                    now, list_id,
+                )
 
                 # Release the claim (callers must never keep a deleted list
                 # locked) and hide the list from every read path.
@@ -414,9 +423,11 @@ class ListClaimService:
             "list_name": lst["name"],
             "trashed_prospects": int(prospects.split()[-1]),
             "trashed_agents": int(agents.split()[-1]),
+            "trashed_buyers": int(buyers.split()[-1]),
             "message": (
                 f"Deleted list \"{lst['name']}\" and moved "
-                f"{int(prospects.split()[-1])} prospect(s) and "
-                f"{int(agents.split()[-1])} agent(s) to trash."
+                f"{int(prospects.split()[-1])} prospect(s), "
+                f"{int(agents.split()[-1])} agent(s), and "
+                f"{int(buyers.split()[-1])} buyer(s) to trash."
             ),
         }

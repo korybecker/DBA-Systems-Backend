@@ -315,6 +315,10 @@ class MockDB:
                 if lead.get("deleted_at") is None and lead.get("owner_phone") == str(params[0]):
                     return dict(lead)
             return None
+        # handle_voice_fallback / prepare_outbound_call: buyer lookup. This
+        # fixture has no buyers; returning None keeps the seller/agent routes.
+        if "FROM buyers WHERE phone_key = $1" in q or "FROM buyers WHERE phone = $1" in q:
+            return None
         # prepare_outbound_call: agent sticky caller id (by metadata id).
         if "SELECT assigned_caller_id FROM agents WHERE id = $1" in q:
             agent = self.agents.get(str(params[0]))
@@ -461,7 +465,7 @@ class MockDB:
             return "UPDATE 1"
         # handle_recording: attach the recording to the resolved browser leg.
         if q.startswith("UPDATE call_logs SET recording_sid = $1"):
-            target = str(params[5])
+            target = str(params[6])
             row = self.call_logs.get(target)
             if row is None:
                 return "UPDATE 0"
@@ -473,6 +477,8 @@ class MockDB:
                 row["lead_id"] = params[3]
             if row.get("agent_id") is None:
                 row["agent_id"] = params[4]
+            if row.get("buyer_id") is None:
+                row["buyer_id"] = params[5]
             return "UPDATE 1"
         # handle_recording fallback insert (browser row was missing).
         if q.startswith("INSERT INTO call_logs"):
@@ -482,7 +488,7 @@ class MockDB:
                 row = {
                     "call_sid": sid, "recording_sid": None,
                     "recording_url": None, "duration": 0,
-                    "lead_id": None, "agent_id": None,
+                    "lead_id": None, "agent_id": None, "buyer_id": None,
                     "direction": "outbound", "operator_id": None,
                     "disposition": None,
                 }
@@ -490,10 +496,12 @@ class MockDB:
             row["recording_sid"] = params[2]
             row["lead_id"] = row.get("lead_id") or params[3]
             row["agent_id"] = row.get("agent_id") or params[4]
-            if int(params[5]) > 0:
-                row["duration"] = int(params[5])
-            row["recording_url"] = params[6]
-            row["operator_id"] = row.get("operator_id") or params[7]
+            row["buyer_id"] = row.get("buyer_id") or params[5]
+            if int(params[6]) > 0:
+                row["duration"] = int(params[6])
+            row["recording_url"] = params[7]
+            if row.get("operator_id") is None:
+                row["operator_id"] = params[8]
             return "INSERT 0 1"
         # Real talk-time capture (handle_customer_call_status for outbound,
         # handle_voice_fallback for an answered inbound call): record the

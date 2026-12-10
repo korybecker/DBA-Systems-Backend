@@ -79,6 +79,10 @@ class FakeDB:
             "id": buyer_id, "organization_id": org_id, "full_name": full_name,
             "phone": phone, "email": email, "source": source,
             "buyer_type": buyer_type, "is_nationwide": is_nationwide,
+            "list_id": "buyer-active-deals-list", "no_answer_count": 0,
+            "last_contacted_at": None, "assigned_caller_id": None,
+            "origin_lead_id": None, "origin_lead_source": None,
+            "call_count": 0, "answered_count": 0, "last_inbound_call_at": None,
             "created_at": _now(), "updated_at": _now(), "deleted_at": deleted_at,
         }
 
@@ -87,6 +91,17 @@ class FakeDB:
 
     async def fetchrow(self, query, *params):
         q = self._normalize(query)
+        if "WITH call_stats AS" in q:
+            row = self.buyers.get(params[0])
+            if not row or row.get("deleted_at") is not None:
+                return None
+            if len(params) > 1 and row.get("organization_id") not in (None, params[1]):
+                return None
+            merged = dict(row)
+            merged.setdefault("call_count", 0)
+            merged.setdefault("answered_count", 0)
+            merged.setdefault("last_inbound_call_at", None)
+            return merged
         if "SELECT * FROM leads WHERE id = $1" in q and "deleted_at IS NULL" in q:
             row = self.leads.get(params[0])
             if not row or row.get("deleted_at") is not None:
@@ -107,6 +122,14 @@ class FakeDB:
                     return dict(row)
             return None
         raise AssertionError(f"Unexpected fetchrow: {q}")
+
+    async def fetchval(self, query, *params):
+        q = self._normalize(query)
+        if "phone_key = $1" in q:
+            return None
+        if "LOWER(email) = LOWER($1)" in q:
+            return None
+        raise AssertionError(f"Unexpected fetchval: {q}")
 
     async def fetch(self, query, *params):
         q = self._normalize(query)
@@ -131,11 +154,22 @@ class FakeDB:
         if "INSERT INTO lead_stage_history" in q:
             return "INSERT 0 1"
         if q.startswith("INSERT INTO campaign_lists"):
-            self.campaign_lists[params[0]] = {
-                "id": params[0], "name": params[1], "created_at": params[2],
-                "organization_id": params[3], "is_buyer_list": params[4],
-                "list_type": params[5] if len(params) > 5 else "PROSPECT",
-            }
+            if "'BUYER'" in q:
+                # _import_buyers_with_conn: id, name, org, market_city,
+                # market_state, created_at (list_type/is_buyer_list inlined).
+                self.campaign_lists[params[0]] = {
+                    "id": params[0], "name": params[1],
+                    "organization_id": params[2],
+                    "market_city": params[3], "market_state": params[4],
+                    "created_at": params[5], "is_buyer_list": 1,
+                    "list_type": "BUYER",
+                }
+            else:
+                self.campaign_lists[params[0]] = {
+                    "id": params[0], "name": params[1], "created_at": params[2],
+                    "organization_id": params[3], "is_buyer_list": params[4],
+                    "list_type": params[5] if len(params) > 5 else "PROSPECT",
+                }
             return "INSERT 0 1"
         if q.startswith("INSERT INTO leads"):
             # params: id, source_url, address, listed_price, owner_name,
@@ -160,19 +194,43 @@ class FakeDB:
                 "created_at": params[17], "updated_at": params[18],
                 "organization_id": params[19], "owner_email": params[20],
                 "buyer_intent": params[21] if len(params) > 21 else 0,
+                "city": params[22] if len(params) > 22 else None,
+                "state": params[23] if len(params) > 23 else None,
                 "deleted_at": None,
             }
             return "INSERT 0 1"
         if q.startswith("INSERT INTO buyers"):
-            self.buyers[params[0]] = {
-                "id": params[0], "organization_id": params[1],
-                "full_name": params[2], "phone": params[3], "email": params[4],
-                "source": params[5], "buyer_type": params[6],
-                "is_nationwide": params[7],
-                "created_at": params[8], "updated_at": params[8],
-                "facebook_url": params[9] if len(params) > 9 else None,
-                "deleted_at": None,
-            }
+            if "'import'" in q:
+                self.buyers[params[0]] = {
+                    "id": params[0], "organization_id": params[1],
+                    "full_name": params[2], "phone": params[3], "email": params[4],
+                    "source": "import", "buyer_type": "buyer",
+                    "is_nationwide": 0, "list_id": params[5],
+                    "origin_lead_source": params[6],
+                    "no_answer_count": 0, "last_contacted_at": None,
+                    "assigned_caller_id": None,
+                    "origin_lead_id": None,
+                    "call_count": 0, "answered_count": 0,
+                    "last_inbound_call_at": None,
+                    "created_at": params[7], "updated_at": params[7],
+                    "deleted_at": None,
+                }
+            else:
+                self.buyers[params[0]] = {
+                    "id": params[0], "organization_id": params[1],
+                    "full_name": params[2], "phone": params[3], "email": params[4],
+                    "source": params[5], "buyer_type": params[6],
+                    "is_nationwide": params[7], "list_id": params[8],
+                    "no_answer_count": 0, "last_contacted_at": None,
+                    "assigned_caller_id": None,
+                    "created_at": params[9], "updated_at": params[9],
+                    "facebook_url": params[10] if len(params) > 10 else None,
+                    "origin_lead_id": params[11] if len(params) > 11 else None,
+                    "origin_lead_source": params[12] if len(params) > 12 else None,
+                    "call_count": 0, "answered_count": 0,
+                    "last_inbound_call_at": None,
+                    "deleted_at": None,
+                }
             return "INSERT 0 1"
         if q.startswith("INSERT INTO buyer_markets"):
             self.buyer_markets[params[0]] = {
@@ -180,6 +238,13 @@ class FakeDB:
                 "state": params[3], "created_at": params[4],
             }
             return "INSERT 0 1"
+        if q.startswith("UPDATE campaign_lists SET market_city"):
+            row = self.campaign_lists.get(params[2])
+            if row is not None:
+                row["market_city"] = params[0]
+                row["market_state"] = params[1]
+                return "UPDATE 1"
+            return "UPDATE 0"
         if q.startswith("UPDATE buyers SET origin_lead_id"):
             # Attribution backfill when the same buyer already existed.
             row = self.buyers.get(params[2])
@@ -287,7 +352,7 @@ def test_buyer_csv_adapter_falls_back_to_name_1():
 # 2. bulk_import
 # ─────────────────────────────────────────────────────────────────────────────
 
-def test_bulk_import_creates_buyer_list_and_leads():
+def test_bulk_import_creates_buyer_list_and_buyers():
     async def run():
         db = FakeDB()
         svc = LeadService(db)
@@ -306,19 +371,22 @@ def test_bulk_import_creates_buyer_list_and_leads():
         )
 
         assert result["imported_count"] == 1
-        assert len(result["lead_ids"]) == 1
+        assert result["lead_ids"] == []
+        # Buyer imports now create a BUYER campaign list, not a PROSPECT list.
         assert db.campaign_lists[result["list_id"]]["is_buyer_list"] == 1
-        assert db.campaign_lists[result["list_id"]]["list_type"] == "PROSPECT"
+        assert db.campaign_lists[result["list_id"]]["list_type"] == "BUYER"
+        assert not db.leads, "buyer imports must not create seller leads"
 
-        lead = list(db.leads.values())[0]
-        assert lead["kanban_stage"] == "Prospect"
-        assert lead["buyer_intent"] == 1
-        assert lead["owner_email"] == "nora_mc1@hotmail.com"
-        assert lead["lead_source"] == "Propwire Buyer"
-        # Identity lives in potential_contacts (bulk_import contract).
-        assert json.loads(lead["potential_contacts"]) == [
-            {"name": "MOHAMMED NASER", "phones": ["6153060659"]}
-        ]
+        buyer = list(db.buyers.values())[0]
+        assert buyer["full_name"] == "MOHAMMED NASER"
+        assert buyer["phone"] == "6153060659"
+        assert buyer["email"] == "nora_mc1@hotmail.com"
+        assert buyer["source"] == "import"
+        assert buyer["list_id"] == result["list_id"]
+        assert buyer["origin_lead_source"] == "Propwire Buyer"
+        market = list(db.buyer_markets.values())[0]
+        assert market["city"] == "Madison"
+        assert market["state"] == "TN"
 
     asyncio.run(run())
 
