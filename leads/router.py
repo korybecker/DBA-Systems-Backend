@@ -45,6 +45,8 @@ from facebook_leads.schemas import FACEBOOK_SOURCE
 from leads.schemas import (
     WebhookIngestRequest,
     WebhookIngestResponse,
+    DirectoryAgentsIngestRequest,
+    DirectoryAgentsIngestResponse,
     LeadSignupRequest,
     LeadSignupResponse,
     LeadResponse,
@@ -198,6 +200,33 @@ async def ingest_lead(
     service = LeadService(get_db(request))
     result = await service.ingest_webhook_lead(data, organization_id=organization_id)
     return WebhookIngestResponse(**result)
+
+
+@router.post(
+    "/webhook/ingest/directory-agents",
+    response_model=DirectoryAgentsIngestResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Ingest a page of Homes.com directory agents",
+    description=(
+        "API-key authenticated batch ingest for the Homes.com agent directory "
+        "bookmarklet. Agents land in a dedicated Directory campaign list and "
+        "are power-dialable like any other AGENT list."
+    ),
+)
+async def ingest_directory_agents(
+    request: Request,
+    data: DirectoryAgentsIngestRequest,
+    identity: Optional[dict] = Depends(ingest_identity),
+    _limited: None = Depends(rate_limit("directory-agent-ingest", 20, 60)),
+):
+    if not isinstance(identity, dict):
+        identity = None
+    organization_id = identity.get("organization_id") if identity else None
+    service = LeadService(get_db(request))
+    result = await service.ingest_directory_agents(
+        data, organization_id=organization_id
+    )
+    return DirectoryAgentsIngestResponse(**result)
 
 
 # ==============================================================================

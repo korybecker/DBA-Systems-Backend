@@ -29,6 +29,10 @@ class CampaignListResponse(BaseModel):
     # Buyer list (migration 037): a prospect list whose members are prospective
     # buyers; the dialer offers "Qualify to Buyer" for these lists.
     is_buyer_list: bool = False
+    # Directory list (migration 074): an AGENT list holding unconfirmed agents
+    # scraped from a directory (no listing / not confirmed active). Kept
+    # separate in the Agents sidebar but still claimable and power-dialable.
+    is_directory: bool = False
     claimed_by_user_id: Optional[str] = None
     claimed_by_name: Optional[str] = None
     claimed_at: Optional[str] = None

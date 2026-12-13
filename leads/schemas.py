@@ -12,8 +12,8 @@ Updated for Off-Market & Campaign List architecture:
 
 from __future__ import annotations
 
+from typing import Optional, Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
-from typing import Optional, Any
 import json
 
 from facebook_leads.ad_creatives import resolve_ad_creative
@@ -93,6 +93,51 @@ class WebhookIngestResponse(BaseModel):
     phone_filled: bool = False
     phone_type: Optional[str] = None
     email_filled: bool = False
+
+
+class DirectoryAgentItem(BaseModel):
+    """One agent card scraped from a Homes.com directory page."""
+
+    name: str = Field(..., min_length=1, max_length=200, description="Agent display name")
+    phone: Optional[str] = Field(None, max_length=50, description="Dialable phone from the directory card")
+    phone_secondary: Optional[str] = Field(None, max_length=50, description="Optional second phone")
+    email: Optional[str] = Field(None, max_length=254, description="Agent email when the directory/profile exposes it")
+    brokerage: Optional[str] = Field(None, max_length=250, description="Brokerage/office name")
+    license: Optional[str] = Field(None, max_length=60, description="License number when exposed")
+    profile_url: Optional[str] = Field(None, max_length=1000, description="Agent profile URL used for idempotency")
+
+    @field_validator("name", "phone", "phone_secondary", "email", "brokerage", "license", "profile_url", mode="before")
+    @classmethod
+    def strip_directory_text(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return str(v).strip() or None
+
+
+class DirectoryAgentsIngestRequest(BaseModel):
+    """Batch payload for POST /api/webhook/ingest/directory-agents."""
+
+    source: str = Field("Homes.com", min_length=1, max_length=50)
+    source_url: str = Field(..., min_length=1, max_length=1000, description="Directory page URL")
+    market_city: str = Field(..., min_length=1, max_length=120)
+    market_state: str = Field(..., min_length=2, max_length=2)
+    agents: list[DirectoryAgentItem] = Field(..., min_length=1, max_length=100)
+
+
+class DirectoryAgentResult(BaseModel):
+    name: str
+    status: Literal["created", "existing", "skipped"]
+    agent_id: Optional[str] = None
+    reason: Optional[str] = None
+
+
+class DirectoryAgentsIngestResponse(BaseModel):
+    list_id: Optional[str] = None
+    list_name: str
+    created: int
+    existing: int
+    skipped: int
+    results: list[DirectoryAgentResult]
 
 
 class LeadSignupRequest(BaseModel):

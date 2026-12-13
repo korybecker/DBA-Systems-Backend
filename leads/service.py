@@ -35,6 +35,7 @@ from leads.schemas import (
     BOARD_KANBAN_STAGES,
     SORTABLE_LEAD_COLUMNS,
     BulkLeadItem,
+    DirectoryAgentsIngestRequest,
     WebhookIngestRequest,
 )
 from twilio_integration.service import get_twilio_service
@@ -1128,7 +1129,8 @@ class LeadService:
                 f"agent-list:{list_name}",
             )
             row = await conn.fetchrow(
-                "SELECT id, auto_prune FROM campaign_lists WHERE name = $1 AND list_type = 'AGENT' AND deleted_at IS NULL",
+                "SELECT id, auto_prune FROM campaign_lists WHERE name = $1 AND list_type = 'AGENT' "
+                "AND is_directory = 0 AND deleted_at IS NULL",
                 list_name,
             )
             if row:
@@ -1149,6 +1151,7 @@ class LeadService:
                 """
                 SELECT id FROM campaign_lists
                 WHERE name = $1 AND list_type = 'AGENT' AND deleted_at IS NOT NULL
+                  AND is_directory = 0
                   AND auto_prune = 1
                 ORDER BY created_at DESC LIMIT 1
                 """,
@@ -1175,6 +1178,199 @@ class LeadService:
                 list_id, list_name, now, organization_id or DEFAULT_ORG_ID
             )
             return list_id
+
+    async def get_or_create_agent_directory_list(
+        self, list_name: str, organization_id: Optional[str] = None
+    ) -> str:
+        """
+        Find or create the Homes.com Directory list for a market.
+
+        Directory lists are AGENT lists operationally (claimable, dialable,
+        auto-pruned) but carry is_directory=1 so the sidebar can render them in
+        their own section. A market can therefore have both an active-agent
+        list and a directory list with the same "City, ST" name.
+        """
+        async with transaction(self.db) as conn:
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1))",
+                f"agent-directory-list:{list_name}",
+            )
+            row = await conn.fetchrow(
+                """
+                SELECT id, auto_prune FROM campaign_lists
+                WHERE name = $1 AND list_type = 'AGENT'
+                  AND is_directory = 1 AND deleted_at IS NULL
+                """,
+                list_name,
+            )
+            if row:
+                if row.get("auto_prune") != 1:
+                    await conn.execute(
+                        "UPDATE campaign_lists SET auto_prune = 1 "
+                        "WHERE id = $1 AND auto_prune = 0",
+                        row["id"],
+                    )
+                return row["id"]
+
+            pruned = await conn.fetchrow(
+                """
+                SELECT id FROM campaign_lists
+                WHERE name = $1 AND list_type = 'AGENT' AND is_directory = 1
+                  AND deleted_at IS NOT NULL AND auto_prune = 1
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                list_name,
+            )
+            if pruned:
+                await conn.execute(
+                    "UPDATE campaign_lists SET deleted_at = NULL WHERE id = $1",
+                    pruned["id"],
+                )
+                return pruned["id"]
+
+            list_id = str(uuid.uuid4())
+            now = datetime.now(timezone.utc).isoformat()
+            await conn.execute(
+                """
+                INSERT INTO campaign_lists
+                    (id, name, list_type, created_at, organization_id, auto_prune, is_directory)
+                VALUES ($1, $2, 'AGENT', $3, $4, 1, 1)
+                """,
+                list_id,
+                list_name,
+                now,
+                organization_id or DEFAULT_ORG_ID,
+            )
+            return list_id
+
+    async def ingest_directory_agents(
+        self,
+        data: DirectoryAgentsIngestRequest,
+        organization_id: Optional[str] = None,
+    ) -> dict:
+        """
+        Import one page of directory agents (Homes.com agent directory).
+
+        Directory agents have no listing and are not confirmed active, so they
+        are placed in a dedicated is_directory AGENT list. Existing agents are
+        reported, not moved or duplicated. No synthetic listing/lead is
+        created: the agent details accurately show no listings, and the
+        Directory list remains a pure power-dial queue.
+
+        The bookmarklet posts one batch per directory page (48 agents); this is
+        deliberately separate from the one-listing ingest endpoint so it does
+        not create a listing lead per card or hit the 30/min listing limit.
+        """
+        agent_service = AgentService(self.db)
+        org_id = organization_id or DEFAULT_ORG_ID
+        source = (data.source or "Homes.com").strip()
+        market_city = " ".join((data.market_city or "").split())
+        market_state = (data.market_state or "").strip().upper()
+        list_name = f"{market_city}, {market_state}"
+
+        pending: list[tuple[object, str]] = []
+        results: list[dict] = []
+        existing_count = 0
+        skipped_count = 0
+
+        for item in data.agents:
+            name = (item.name or "").strip()
+            phone = phone_key(item.phone or "")
+            if not name:
+                skipped_count += 1
+                results.append({"name": name or "Unknown", "status": "skipped", "reason": "missing name"})
+                continue
+            if not phone:
+                skipped_count += 1
+                results.append({"name": name, "status": "skipped", "reason": "no dialable phone"})
+                continue
+
+            # Existing agents stay where they are: a directory import must not
+            # move a confirmed active agent into the unconfirmed queue.
+            existing = await agent_service.get_agent_by_email(
+                (item.email or "").lower(), include_deleted=True
+            ) if item.email else None
+            if not existing:
+                existing = await agent_service.get_agent_by_phone(item.phone or "")
+            if not existing:
+                existing = await agent_service.get_scraped_agent_by_name_and_brokerage(
+                    name, item.brokerage
+                )
+
+            if existing:
+                if existing.get("deleted_at"):
+                    skipped_count += 1
+                    results.append({
+                        "name": name,
+                        "status": "skipped",
+                        "reason": "agent is in trash",
+                    })
+                    continue
+                existing_count += 1
+                results.append({
+                    "name": existing.get("full_name") or name,
+                    "status": "existing",
+                    "agent_id": existing["id"],
+                })
+                continue
+
+            pending.append((item, name))
+
+        if not pending:
+            return {
+                "list_id": None,
+                "list_name": list_name,
+                "created": 0,
+                "existing": existing_count,
+                "skipped": skipped_count,
+                "results": results,
+            }
+
+        list_id = await self.get_or_create_agent_directory_list(list_name, org_id)
+
+        for item, name in pending:
+            email = (item.email or "").lower() or _scraped_placeholder_email(
+                name, item.phone
+            )
+            try:
+                agent_id = await agent_service.create_agent(
+                    {
+                        "full_name": name,
+                        "email": email,
+                        "phone": item.phone,
+                        "phone_secondary": item.phone_secondary,
+                        "phone_type": "directory",
+                        "brokerage": item.brokerage,
+                        "license_number": item.license,
+                        "connection_status": "Cold",
+                        "list_id": list_id,
+                        "source": source,
+                    },
+                    organization_id=org_id,
+                )
+            except ValueError:
+                skipped_count += 1
+                results.append({
+                    "name": name,
+                    "status": "skipped",
+                    "reason": "email already belongs to another agent",
+                })
+                continue
+
+            results.append({
+                "name": name,
+                "status": "created",
+                "agent_id": agent_id,
+            })
+
+        return {
+            "list_id": list_id,
+            "list_name": list_name,
+            "created": sum(1 for r in results if r.get("status") == "created"),
+            "existing": existing_count,
+            "skipped": skipped_count,
+            "results": results,
+        }
 
     async def resolve_scraped_agent(
         self,
