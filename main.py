@@ -211,7 +211,7 @@ async def add_security_headers(request: Request, call_next):
     ) and path != "/api/documenso/preview-offer":
         response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
 
-    if request.url.path == "/api/webhook/ingest":
+    if request.url.path.startswith("/api/webhook/ingest"):
         response.headers["Access-Control-Allow-Private-Network"] = "true"
 
     return response

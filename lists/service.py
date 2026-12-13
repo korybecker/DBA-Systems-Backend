@@ -97,6 +97,7 @@ class ListClaimService:
         row = await conn.fetchrow(
             """
             SELECT cl.id, cl.name, cl.list_type,
+                   cl.is_directory,
                    cl.claimed_by_user_id, cl.claimed_at, cl.organization_id,
                    TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')) AS claimed_by_name,
                    op.username AS claimed_by_username
@@ -192,6 +193,7 @@ class ListClaimService:
             "id": list_id,
             "name": clean_name,
             "list_type": normalized_type,
+            "is_directory": False,
             "created_at": now,
         }
 
