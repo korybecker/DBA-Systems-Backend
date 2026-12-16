@@ -598,6 +598,16 @@ class AgentService:
             update_fields.append(f"license_number = ${param_idx}")
             params.append(data["license_number"])
             param_idx += 1
+
+        if "licensed_city" in data:
+            update_fields.append(f"licensed_city = ${param_idx}")
+            params.append(data["licensed_city"])
+            param_idx += 1
+
+        if "licensed_state" in data:
+            update_fields.append(f"licensed_state = ${param_idx}")
+            params.append(data["licensed_state"])
+            param_idx += 1
         
         if "connection_status" in data and data["connection_status"] is not None:
             update_fields.append(f"connection_status = ${param_idx}")

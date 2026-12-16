@@ -127,6 +127,8 @@ class AgentUpdateRequest(BaseModel):
     brokerage: Optional[str] = None
     state_licensed: Optional[bool] = None
     license_number: Optional[str] = None
+    licensed_city: Optional[str] = Field(None, max_length=100)
+    licensed_state: Optional[str] = Field(None, max_length=2)
     connection_status: Optional[ConnectionStatus] = None
     last_contacted_at: Optional[str] = None  # ISO 8601 UTC
     list_id: Optional[str] = None
@@ -139,6 +141,23 @@ class AgentUpdateRequest(BaseModel):
         if v is not None:
             return v.lower().strip()
         return v
+
+    @field_validator("licensed_state", mode="before")
+    @classmethod
+    def normalize_state(cls, v: Optional[str]) -> Optional[str]:
+        """Match AgentSignupRequest: strip + uppercase; blank clears the field."""
+        if v is None:
+            return None
+        return str(v).strip().upper() or None
+
+    @field_validator("licensed_city", mode="before")
+    @classmethod
+    def normalize_city(cls, v: Optional[str]) -> Optional[str]:
+        """Match AgentSignupRequest: trim + title-case; blank clears the field."""
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned.title() if cleaned else None
 
 
 class AgentResponse(BaseModel):

@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 import asyncpg
+from asyncpg import exceptions as asyncpg_exceptions
 from fastapi import BackgroundTasks
 
 from buyers.tasks import process_buyer_blast
@@ -582,6 +583,22 @@ class BuyerService:
         if buyer is None:
             return None
 
+        # Active buyers must keep unique emails when edited (create_buyer
+        # enforces the same rule). The DB UNIQUE constraint is the backstop.
+        if fields.get("email"):
+            conflict = await self.db.fetchrow(
+                """
+                SELECT id FROM buyers
+                WHERE LOWER(email) = LOWER($1)
+                  AND deleted_at IS NULL
+                  AND id <> $2
+                """,
+                fields["email"],
+                buyer_id,
+            )
+            if conflict is not None:
+                raise BuyerEmailTakenError(fields["email"])
+
         now = datetime.now(timezone.utc).isoformat()
         set_clauses = []
         params: list = []
@@ -623,14 +640,17 @@ class BuyerService:
             org_clause = f" AND (organization_id IS NULL OR organization_id = ${param_idx})"
             params.append(organization_id)
 
-        status = await self.db.execute(
-            f"""
-            UPDATE buyers
-            SET {', '.join(set_clauses)}
-            WHERE id = ${id_idx} AND deleted_at IS NULL{org_clause}
-            """,
-            *params,
-        )
+        try:
+            status = await self.db.execute(
+                f"""
+                UPDATE buyers
+                SET {', '.join(set_clauses)}
+                WHERE id = ${id_idx} AND deleted_at IS NULL{org_clause}
+                """,
+                *params,
+            )
+        except asyncpg_exceptions.UniqueViolationError:
+            raise BuyerEmailTakenError(fields.get("email"))
         if int(status.split()[-1]) == 0:
             return None
 

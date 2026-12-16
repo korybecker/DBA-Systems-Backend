@@ -282,6 +282,16 @@ class FakeDB:
             if len(params) > 1 and row.get("organization_id") not in (None, params[1]):
                 return None
             return dict(row)
+        # update_buyer duplicate-email check (excludes the buyer being edited)
+        if "SELECT id FROM buyers WHERE LOWER(email) = LOWER($1)" in q:
+            for row in self.buyers.values():
+                if (
+                    row["id"] != params[1]
+                    and row.get("deleted_at") is None
+                    and (row.get("email") or "").lower() == (params[0] or "").lower()
+                ):
+                    return {"id": row["id"]}
+            return None
         # create_buyer email identity lookup (includes soft-deleted rows)
         if "SELECT * FROM buyers WHERE LOWER(email) = LOWER($1)" in q:
             for row in self.buyers.values():
@@ -1214,6 +1224,49 @@ def test_update_buyer_type_and_nationwide():
 
         assert buyer["buyer_type"] == "developer"
         assert buyer["is_nationwide"] == 1
+
+    asyncio.run(run())
+
+
+def test_update_buyer_rejects_duplicate_email():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="one@example.com")
+        db.add_buyer("b-2", email="two@example.com")
+        service = BuyerService(db)
+
+        try:
+            await service.update_buyer(
+                "b-1", {"email": "two@example.com"}, organization_id="org-1"
+            )
+            raise AssertionError("expected BuyerEmailTakenError")
+        except BuyerEmailTakenError:
+            pass
+
+        # Keeping the same buyer's own email is allowed (self excluded).
+        buyer = await service.update_buyer(
+            "b-1", {"email": "one@example.com"}, organization_id="org-1"
+        )
+        assert buyer["email"] == "one@example.com"
+
+    asyncio.run(run())
+
+
+def test_router_update_buyer_duplicate_email_returns_409():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="one@example.com")
+        db.add_buyer("b-2", email="two@example.com")
+        try:
+            await router_update_buyer(
+                _request(db), "b-1",
+                BuyerUpdateRequest(email="two@example.com"),
+                current_user=_admin_user(),
+            )
+            raise AssertionError("expected HTTPException")
+        except HTTPException as e:
+            assert e.status_code == 409
+            assert e.detail["type"] == "https://dba-system.example.com/errors/duplicate-email"
 
     asyncio.run(run())
 
