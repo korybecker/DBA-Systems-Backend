@@ -601,11 +601,23 @@ async def update_buyer(
     if "markets" in fields:
         fields["markets"] = [m.model_dump() for m in data.markets]
 
-    buyer = await service.update_buyer(
-        buyer_id,
-        fields,
-        organization_id=current_user.get("organization_id"),
-    )
+    try:
+        buyer = await service.update_buyer(
+            buyer_id,
+            fields,
+            organization_id=current_user.get("organization_id"),
+        )
+    except BuyerEmailTakenError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=create_problem_detail(
+                status_code=409,
+                error_type="https://dba-system.example.com/errors/duplicate-email",
+                title="Duplicate Resource",
+                detail="A buyer with this email already exists.",
+                instance=request.url.path,
+            ),
+        )
     if buyer is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

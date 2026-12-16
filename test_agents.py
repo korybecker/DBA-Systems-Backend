@@ -31,6 +31,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from agents.router import router as agents_router
+from agents.schemas import AgentUpdateRequest
 from agents.service import AgentService
 from core.deps import require_agent_access
 
@@ -149,6 +150,76 @@ def test_queue_order_is_opt_in():
     asyncio.run(AgentService(db).get_agents())
     query, _ = db.fetch_calls[0]
     assert "ORDER BY a.last_contacted_at DESC NULLS LAST" in query
+
+
+class UpdateDB:
+    """Records UPDATE statements; serves one agent row for id lookups."""
+
+    def __init__(self):
+        self.executed: list[tuple[str, tuple]] = []
+
+    async def fetchrow(self, query, *params):
+        return {
+            "id": "a1",
+            "full_name": "Jane Broker",
+            "phone": "555-0100",
+            "email": "jane@example.com",
+            "state_licensed": 0,
+            "license_number": None,
+            "licensed_city": None,
+            "licensed_state": None,
+            "connection_status": "Cold",
+            "last_contacted_at": None,
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "list_id": None,
+            "source": None,
+        }
+
+    async def execute(self, query, *params):
+        self.executed.append((" ".join(query.split()), params))
+        return "UPDATE 1"
+
+
+def test_update_agent_request_normalizes_license_location():
+    req = AgentUpdateRequest(
+        licensed_city="  nashville ",
+        licensed_state=" tn ",
+        license_number=" LIC-1 ",
+    )
+    assert req.licensed_city == "Nashville"
+    assert req.licensed_state == "TN"
+    assert req.license_number == "LIC-1"
+
+    cleared = AgentUpdateRequest(licensed_city="", licensed_state="")
+    assert cleared.licensed_city is None
+    assert cleared.licensed_state is None
+
+
+def test_update_agent_persists_license_location():
+    db = UpdateDB()
+    asyncio.run(
+        AgentService(db).update_agent(
+            "a1", {"licensed_city": "Nashville", "licensed_state": "TN"}
+        )
+    )
+    query, params = db.executed[0]
+    assert "licensed_city = $1" in query
+    assert "licensed_state = $2" in query
+    assert params[0] == "Nashville"
+    assert params[1] == "TN"
+
+
+def test_update_agent_clears_license_location_with_null():
+    db = UpdateDB()
+    asyncio.run(
+        AgentService(db).update_agent("a1", {"licensed_city": None, "licensed_state": None})
+    )
+    query, params = db.executed[0]
+    assert "licensed_city = $1" in query
+    assert "licensed_state = $2" in query
+    assert params[0] is None
+    assert params[1] is None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
