@@ -161,6 +161,7 @@ class BuyerResponse(BaseModel):
     is_nationwide: bool = False
     facebook_url: Optional[str] = None
     list_id: Optional[str] = None
+    notes: Optional[str] = None
     no_answer_count: int = 0
     last_contacted_at: Optional[str] = None
     last_inbound_call_at: Optional[str] = None
@@ -201,6 +202,9 @@ class BuyerUpdateRequest(BaseModel):
     markets: Optional[list[BuyerMarketInput]] = Field(
         None, description="Replace markets; empty clears them (nationwide buyers)"
     )
+    notes: Optional[str] = Field(
+        None, max_length=4000, description="Operator notes (migration 075)"
+    )
 
     @field_validator("facebook_url", mode="before")
     @classmethod
@@ -232,6 +236,9 @@ class BuyerListMoveRequest(BaseModel):
     """Power-dialer disposition: move a buyer to another buyer list."""
 
     list_id: str = Field(..., min_length=1, max_length=200, description="Target campaign list ID")
+    notes: Optional[str] = Field(
+        None, max_length=4000, description="Optional dialer notes draft to persist"
+    )
 
 
 class BuyerNoAnswerRequest(BaseModel):
@@ -242,6 +249,9 @@ class BuyerNoAnswerRequest(BaseModel):
     """
 
     market: Optional[str] = Field(None, max_length=120, description="'City, ST' scope")
+    notes: Optional[str] = Field(
+        None, max_length=4000, description="Optional dialer notes draft to persist"
+    )
 
 
 class BuyerMarketOption(BaseModel):

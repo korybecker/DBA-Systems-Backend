@@ -604,7 +604,7 @@ class BuyerService:
         params: list = []
         param_idx = 1
 
-        for key in ("full_name", "phone", "email", "buyer_type", "is_nationwide", "facebook_url"):
+        for key in ("full_name", "phone", "email", "buyer_type", "is_nationwide", "facebook_url", "notes"):
             if key in fields:
                 value = fields[key]
                 # is_nationwide is INTEGER 0/1 in the DB; asyncpg binds Python
@@ -641,6 +641,10 @@ class BuyerService:
             params.append(organization_id)
 
         try:
+            # Column names come from the hardcoded whitelist above and every
+            # value is bound through $n placeholders — no user input reaches
+            # the SQL text.
+            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
             status = await self.db.execute(
                 f"""
                 UPDATE buyers
@@ -681,21 +685,28 @@ class BuyerService:
         organization_id: Optional[str] = None,
     ) -> list[dict]:
         """Distinct markets present on active buyers (filter picker)."""
-        params: list = []
-        org_clause = ""
         if organization_id:
-            params.append(organization_id)
-            org_clause = " AND (b.organization_id IS NULL OR b.organization_id = $1)"
-        rows = await self.db.fetch(
-            f"""
-            SELECT DISTINCT INITCAP(BTRIM(bm.city)) AS city, UPPER(BTRIM(bm.state)) AS state
-            FROM buyer_markets bm
-            JOIN buyers b ON b.id = bm.buyer_id
-            WHERE b.deleted_at IS NULL{org_clause}
-            ORDER BY state, city NULLS FIRST
-            """,
-            *params,
-        )
+            rows = await self.db.fetch(
+                """
+                SELECT DISTINCT INITCAP(BTRIM(bm.city)) AS city, UPPER(BTRIM(bm.state)) AS state
+                FROM buyer_markets bm
+                JOIN buyers b ON b.id = bm.buyer_id
+                WHERE b.deleted_at IS NULL
+                  AND (b.organization_id IS NULL OR b.organization_id = $1)
+                ORDER BY state, city NULLS FIRST
+                """,
+                organization_id,
+            )
+        else:
+            rows = await self.db.fetch(
+                """
+                SELECT DISTINCT INITCAP(BTRIM(bm.city)) AS city, UPPER(BTRIM(bm.state)) AS state
+                FROM buyer_markets bm
+                JOIN buyers b ON b.id = bm.buyer_id
+                WHERE b.deleted_at IS NULL
+                ORDER BY state, city NULLS FIRST
+                """
+            )
         return [dict(row) for row in rows]
 
     async def move_buyer(
@@ -703,8 +714,13 @@ class BuyerService:
         buyer_id: str,
         list_id: str,
         organization_id: Optional[str] = None,
+        notes: Optional[str] = None,
     ) -> Optional[dict]:
-        """Move a buyer to another buyer list (dialer disposition)."""
+        """Move a buyer to another buyer list (dialer disposition).
+
+        When `notes` is provided (not None) the dialer notes draft is persisted
+        in the same UPDATE; omitted notes leave the stored notes untouched.
+        """
         target = await self.db.fetchrow(
             """
             SELECT id FROM campaign_lists
@@ -718,19 +734,44 @@ class BuyerService:
             raise BuyerListInvalidError(list_id)
 
         now = datetime.now(timezone.utc).isoformat()
-        org_clause = ""
-        params = [list_id, now, buyer_id]
-        if organization_id:
-            org_clause = " AND (organization_id IS NULL OR organization_id = $4)"
-            params.append(organization_id)
-        status = await self.db.execute(
-            f"""
-            UPDATE buyers
-            SET list_id = $1, updated_at = $2
-            WHERE id = $3 AND deleted_at IS NULL{org_clause}
-            """,
-            *params,
-        )
+        if notes is not None and organization_id:
+            status = await self.db.execute(
+                """
+                UPDATE buyers
+                SET list_id = $1, updated_at = $2, notes = $3
+                WHERE id = $4 AND deleted_at IS NULL
+                  AND (organization_id IS NULL OR organization_id = $5)
+                """,
+                list_id, now, notes, buyer_id, organization_id,
+            )
+        elif notes is not None:
+            status = await self.db.execute(
+                """
+                UPDATE buyers
+                SET list_id = $1, updated_at = $2, notes = $3
+                WHERE id = $4 AND deleted_at IS NULL
+                """,
+                list_id, now, notes, buyer_id,
+            )
+        elif organization_id:
+            status = await self.db.execute(
+                """
+                UPDATE buyers
+                SET list_id = $1, updated_at = $2
+                WHERE id = $3 AND deleted_at IS NULL
+                  AND (organization_id IS NULL OR organization_id = $4)
+                """,
+                list_id, now, buyer_id, organization_id,
+            )
+        else:
+            status = await self.db.execute(
+                """
+                UPDATE buyers
+                SET list_id = $1, updated_at = $2
+                WHERE id = $3 AND deleted_at IS NULL
+                """,
+                list_id, now, buyer_id,
+            )
         if int(status.split()[-1]) == 0:
             return None
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
@@ -739,30 +780,62 @@ class BuyerService:
         self,
         buyer_id: str,
         organization_id: Optional[str] = None,
+        notes: Optional[str] = None,
     ) -> Optional[dict]:
         """Increment the buyer's No Answer count and park them in No Answer.
 
         Mirrors AgentService.record_no_answer. The count is per buyer (the
         market floor/cap is applied when the queue is read), and the event is
         also stamped as `last_contacted_at` so the queue rotates fairly.
+        Optional `notes` persists the dialer notes draft alongside the attempt.
         """
         now = datetime.now(timezone.utc).isoformat()
-        org_clause = ""
-        params = [BUYER_NO_ANSWER_LIST_ID, now, buyer_id]
-        if organization_id:
-            org_clause = " AND (organization_id IS NULL OR organization_id = $4)"
-            params.append(organization_id)
-        status = await self.db.execute(
-            f"""
-            UPDATE buyers
-            SET list_id = $1,
-                no_answer_count = no_answer_count + 1,
-                last_contacted_at = $2,
-                updated_at = $2
-            WHERE id = $3 AND deleted_at IS NULL{org_clause}
-            """,
-            *params,
-        )
+        if notes is not None and organization_id:
+            status = await self.db.execute(
+                """
+                UPDATE buyers
+                SET list_id = $1,
+                    no_answer_count = no_answer_count + 1,
+                    last_contacted_at = $2, updated_at = $2, notes = $3
+                WHERE id = $4 AND deleted_at IS NULL
+                  AND (organization_id IS NULL OR organization_id = $5)
+                """,
+                BUYER_NO_ANSWER_LIST_ID, now, notes, buyer_id, organization_id,
+            )
+        elif notes is not None:
+            status = await self.db.execute(
+                """
+                UPDATE buyers
+                SET list_id = $1,
+                    no_answer_count = no_answer_count + 1,
+                    last_contacted_at = $2, updated_at = $2, notes = $3
+                WHERE id = $4 AND deleted_at IS NULL
+                """,
+                BUYER_NO_ANSWER_LIST_ID, now, notes, buyer_id,
+            )
+        elif organization_id:
+            status = await self.db.execute(
+                """
+                UPDATE buyers
+                SET list_id = $1,
+                    no_answer_count = no_answer_count + 1,
+                    last_contacted_at = $2, updated_at = $2
+                WHERE id = $3 AND deleted_at IS NULL
+                  AND (organization_id IS NULL OR organization_id = $4)
+                """,
+                BUYER_NO_ANSWER_LIST_ID, now, buyer_id, organization_id,
+            )
+        else:
+            status = await self.db.execute(
+                """
+                UPDATE buyers
+                SET list_id = $1,
+                    no_answer_count = no_answer_count + 1,
+                    last_contacted_at = $2, updated_at = $2
+                WHERE id = $3 AND deleted_at IS NULL
+                """,
+                BUYER_NO_ANSWER_LIST_ID, now, buyer_id,
+            )
         if int(status.split()[-1]) == 0:
             return None
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
@@ -774,8 +847,15 @@ class BuyerService:
         organization_id: Optional[str] = None,
         market_city: Optional[str] = None,
         market_state: Optional[str] = None,
+        import_request_id: Optional[str] = None,
+        stats: Optional[dict] = None,
     ) -> tuple[str, int]:
-        """Create a BUYER campaign list and insert buyer rows into it."""
+        """Create a BUYER campaign list and insert buyer rows into it.
+
+        `stats` (optional mutable dict) is populated with `skipped_count` so
+        callers can report rows dropped for missing name/phone or duplicate
+        phone numbers without changing the (list_id, created) return contract.
+        """
         async with self.db.acquire() as conn:
             async with conn.transaction():
                 return await self._import_buyers_with_conn(
@@ -785,6 +865,8 @@ class BuyerService:
                     organization_id=organization_id,
                     market_city=market_city,
                     market_state=market_state,
+                    import_request_id=import_request_id,
+                    stats=stats,
                 )
 
     async def _import_buyers_with_conn(
@@ -795,6 +877,8 @@ class BuyerService:
         organization_id: Optional[str] = None,
         market_city: Optional[str] = None,
         market_state: Optional[str] = None,
+        import_request_id: Optional[str] = None,
+        stats: Optional[dict] = None,
     ) -> tuple[str, int]:
         """Import buyers inside an existing transaction (sourcing reuse).
 
@@ -803,55 +887,145 @@ class BuyerService:
         `buyers` (source='import') and inherits the list's single market. Rows
         with no name/phone are skipped; duplicate phones/emails are skipped so
         re-importing the same spreadsheet is safe.
+
+        Performance: conflict checks are two batched SELECTs and the inserts
+        are two `executemany` pipelines — a constant number of round trips for
+        the whole batch instead of ~4 sequential queries per buyer. That old
+        N+1 loop pinned a 400-row Propwire export to tens of seconds over a
+        WAN link and timed out the Vercel proxy while the backend kept working.
+
+        `import_request_id` makes the import idempotent: a replay (client retry
+        after an ambiguous timeout, or the status endpoint) returns the
+        already-created list/count instead of inserting a duplicate list.
         """
+        if import_request_id:
+            # Serialize concurrent retries for the same client request id, then
+            # check whether an earlier attempt already committed.
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('import:' || $1))",
+                import_request_id,
+            )
+            existing = await conn.fetchrow(
+                "SELECT id FROM campaign_lists WHERE import_request_id = $1 "
+                "AND deleted_at IS NULL",
+                import_request_id,
+            )
+            if existing is not None:
+                existing_id = existing["id"]
+                count = await conn.fetchval(
+                    "SELECT COUNT(*) FROM buyers WHERE list_id = $1 AND deleted_at IS NULL",
+                    existing_id,
+                )
+                if stats is not None:
+                    stats["skipped_count"] = 0
+                return existing_id, int(count or 0)
+
         list_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
-        created = 0
-        seen_phones: set[str] = set()
-        known_emails: set[str] = set()
         inferred_city = market_city
         inferred_state = (market_state or "").strip().upper() or None
 
-        await conn.execute(
-            """
-            INSERT INTO campaign_lists (
-                id, name, list_type, is_buyer_list,
-                organization_id, market_city, market_state, created_at
-            ) VALUES ($1, $2, 'BUYER', 1, $3, $4, $5, $6)
-            """,
-            list_id,
-            list_name,
-            organization_id,
-            market_city,
-            inferred_state,
-            now,
-        )
+        if import_request_id:
+            await conn.execute(
+                """
+                INSERT INTO campaign_lists (
+                    id, name, list_type, is_buyer_list,
+                    organization_id, market_city, market_state, created_at,
+                    import_request_id
+                ) VALUES ($1, $2, 'BUYER', 1, $3, $4, $5, $6, $7)
+                """,
+                list_id,
+                list_name,
+                organization_id,
+                market_city,
+                inferred_state,
+                now,
+                import_request_id,
+            )
+        else:
+            await conn.execute(
+                """
+                INSERT INTO campaign_lists (
+                    id, name, list_type, is_buyer_list,
+                    organization_id, market_city, market_state, created_at
+                ) VALUES ($1, $2, 'BUYER', 1, $3, $4, $5, $6)
+                """,
+                list_id,
+                list_name,
+                organization_id,
+                market_city,
+                inferred_state,
+                now,
+            )
 
-        for row in buyers:
+        # ── Pass 1: in-batch sanitization + dedupe ────────────────────────────
+        skipped = 0
+        seen_phones: set[str] = set()
+        candidates: list[dict] = []
+        for row in buyers or []:
             full_name = str(row.get("full_name") or row.get("owner_name") or "").strip()
             phone = str(row.get("phone") or row.get("owner_phone") or "").strip()
             email = str(row.get("email") or row.get("owner_email") or "").strip().lower() or None
             if not full_name or not phone:
+                skipped += 1
                 continue
 
             key = phone_key(phone)
             if key is not None:
                 if key in seen_phones:
-                    continue
-                if await conn.fetchval(
-                    "SELECT 1 FROM buyers WHERE phone_key = $1 AND deleted_at IS NULL "
-                    "AND ($2::TEXT IS NULL OR organization_id = $2)",
-                    key,
-                    organization_id,
-                ):
+                    skipped += 1
                     continue
                 seen_phones.add(key)
+            candidates.append({
+                "full_name": full_name,
+                "phone": phone,
+                "email": email,
+                "phone_key": key,
+                "row": row,
+            })
 
+        # ── Pass 2: batched conflict lookups against existing buyers ──────────
+        existing_phone_keys: set[str] = set()
+        candidate_keys = [c["phone_key"] for c in candidates if c["phone_key"] is not None]
+        if candidate_keys:
+            phone_rows = await conn.fetch(
+                "SELECT phone_key FROM buyers "
+                "WHERE phone_key = ANY($1::TEXT[]) AND deleted_at IS NULL "
+                "AND ($2::TEXT IS NULL OR organization_id = $2)",
+                candidate_keys,
+                organization_id,
+            )
+            existing_phone_keys = {
+                r["phone_key"] for r in phone_rows if r.get("phone_key")
+            }
+
+        eligible: list[dict] = []
+        for candidate in candidates:
+            if candidate["phone_key"] is not None and candidate["phone_key"] in existing_phone_keys:
+                skipped += 1
+                continue
+            eligible.append(candidate)
+
+        candidate_emails = sorted({c["email"] for c in eligible if c["email"]})
+        existing_emails: set[str] = set()
+        if candidate_emails:
+            email_rows = await conn.fetch(
+                "SELECT LOWER(email) AS email FROM buyers "
+                "WHERE LOWER(email) = ANY($1::TEXT[])",
+                candidate_emails,
+            )
+            existing_emails = {
+                (r["email"] or "").lower() for r in email_rows if r.get("email")
+            }
+
+        known_emails: set[str] = set()
+        buyer_params: list[tuple] = []
+        market_params: list[tuple] = []
+        for candidate in eligible:
+            row = candidate["row"]
+            email = candidate["email"]
             if email:
-                if email in known_emails or await conn.fetchval(
-                    "SELECT 1 FROM buyers WHERE LOWER(email) = LOWER($1)",
-                    email,
-                ):
+                if email in known_emails or email in existing_emails:
                     email = None
                 else:
                     known_emails.add(email)
@@ -870,7 +1044,24 @@ class BuyerService:
                 inferred_state = state
 
             buyer_id = str(uuid.uuid4())
-            await conn.execute(
+            buyer_params.append((
+                buyer_id,
+                organization_id,
+                candidate["full_name"],
+                candidate["phone"],
+                email,
+                list_id,
+                row.get("lead_source"),
+                now,
+            ))
+            if state:
+                market_params.append((
+                    str(uuid.uuid4()), buyer_id, city, state, now,
+                ))
+
+        # ── Pass 3: pipelined batch inserts ───────────────────────────────────
+        if buyer_params:
+            await conn.executemany(
                 """
                 INSERT INTO buyers (
                     id, organization_id, full_name, phone,
@@ -878,28 +1069,16 @@ class BuyerService:
                     origin_lead_source, created_at, updated_at
                 ) VALUES ($1, $2, $3, $4, $5, 'import', 'buyer', 0, $6, $7, $8, $8)
                 """,
-                buyer_id,
-                organization_id,
-                full_name,
-                phone,
-                email,
-                list_id,
-                row.get("lead_source"),
-                now,
+                buyer_params,
             )
-            if state:
-                await conn.execute(
-                    """
-                    INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
-                    VALUES ($1, $2, $3, $4, $5)
-                    """,
-                    str(uuid.uuid4()),
-                    buyer_id,
-                    city,
-                    state,
-                    now,
-                )
-            created += 1
+        if market_params:
+            await conn.executemany(
+                """
+                INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
+                VALUES ($1, $2, $3, $4, $5)
+                """,
+                market_params,
+            )
 
         if inferred_city or inferred_state:
             await conn.execute(
@@ -910,26 +1089,34 @@ class BuyerService:
                 list_id,
             )
 
-        return list_id, created
+        if stats is not None:
+            stats["skipped_count"] = skipped
+        return list_id, len(buyer_params)
 
     async def soft_delete_buyer(
         self, buyer_id: str, organization_id: Optional[str] = None
     ) -> bool:
         """Soft-delete a buyer by stamping deleted_at (never hard-delete)."""
         now = datetime.now(timezone.utc).isoformat()
-        org_clause = ""
-        params = [now, buyer_id]
         if organization_id:
-            org_clause = " AND (organization_id IS NULL OR organization_id = $3)"
-            params.append(organization_id)
-        status = await self.db.execute(
-            f"""
-            UPDATE buyers
-            SET deleted_at = $1, updated_at = $1
-            WHERE id = $2 AND deleted_at IS NULL{org_clause}
-            """,
-            *params,
-        )
+            status = await self.db.execute(
+                """
+                UPDATE buyers
+                SET deleted_at = $1, updated_at = $1
+                WHERE id = $2 AND deleted_at IS NULL
+                  AND (organization_id IS NULL OR organization_id = $3)
+                """,
+                now, buyer_id, organization_id,
+            )
+        else:
+            status = await self.db.execute(
+                """
+                UPDATE buyers
+                SET deleted_at = $1, updated_at = $1
+                WHERE id = $2 AND deleted_at IS NULL
+                """,
+                now, buyer_id,
+            )
         return int(status.split()[-1]) > 0
 
     # ==========================================================================
@@ -1181,16 +1368,25 @@ class BuyerService:
                 "approving it."
             )
 
-        org_clause = " AND organization_id = $2" if organization_id else ""
-        params: list = [blast_id, organization_id] if organization_id else [blast_id]
-        changed = await self.db.execute(
-            f"""
-            UPDATE blast_queue
-            SET status = 'pending'
-            WHERE id = $1 AND status = 'awaiting_approval'{org_clause}
-            """,
-            *params,
-        )
+        if organization_id:
+            changed = await self.db.execute(
+                """
+                UPDATE blast_queue
+                SET status = 'pending'
+                WHERE id = $1 AND status = 'awaiting_approval'
+                  AND organization_id = $2
+                """,
+                blast_id, organization_id,
+            )
+        else:
+            changed = await self.db.execute(
+                """
+                UPDATE blast_queue
+                SET status = 'pending'
+                WHERE id = $1 AND status = 'awaiting_approval'
+                """,
+                blast_id,
+            )
         if int(changed.split()[-1]) == 0:
             # Lost a concurrent approval/cancel race.
             raise BuyerBlastStateError(
@@ -1227,18 +1423,25 @@ class BuyerService:
         self._require_awaiting_approval(row)
 
         now = datetime.now(timezone.utc).isoformat()
-        org_clause = " AND organization_id = $3" if organization_id else ""
-        params: list = [blast_id, now]
         if organization_id:
-            params.append(organization_id)
-        changed = await self.db.execute(
-            f"""
-            UPDATE blast_queue
-            SET status = 'cancelled', completed_at = $2, error = 'cancelled by admin'
-            WHERE id = $1 AND status = 'awaiting_approval'{org_clause}
-            """,
-            *params,
-        )
+            changed = await self.db.execute(
+                """
+                UPDATE blast_queue
+                SET status = 'cancelled', completed_at = $2, error = 'cancelled by admin'
+                WHERE id = $1 AND status = 'awaiting_approval'
+                  AND organization_id = $3
+                """,
+                blast_id, now, organization_id,
+            )
+        else:
+            changed = await self.db.execute(
+                """
+                UPDATE blast_queue
+                SET status = 'cancelled', completed_at = $2, error = 'cancelled by admin'
+                WHERE id = $1 AND status = 'awaiting_approval'
+                """,
+                blast_id, now,
+            )
         if int(changed.split()[-1]) == 0:
             raise BuyerBlastStateError(
                 "This blast was already approved or cancelled."

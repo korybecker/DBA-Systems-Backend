@@ -19,6 +19,7 @@ import json
 from facebook_leads.ad_creatives import resolve_ad_creative
 from core.money import cents_to_dollars, dollars_to_cents
 from leads.constants import BOARD_KANBAN_STAGES, VALID_KANBAN_STAGES
+from leads.importer import adapt_csv_rows
 
 # Re-exported from leads/constants.py (the canonical vocabulary) so existing
 # importers of `leads.schemas.VALID_KANBAN_STAGES` keep working. See that
@@ -561,6 +562,14 @@ class BulkImportRequest(BaseModel):
     `is_buyer_list` flags the created campaign list as a buyer list
     (migration 037): its members are prospective buyers, so the power dialer
     offers "Qualify to Buyer" instead of "Qualify to Lead".
+
+    Raw CSV rows are normalized onto BulkLeadItem fields by leads/importer.py
+    (header-alias registry, Propwire/DealMachine/generic format detection,
+    owner x phone expansion, per-row sanitization).
+
+    `request_id` is an optional client-generated idempotency key (migration
+    075). A retried request or status reconciliation after a gateway timeout
+    reuses the already-created list instead of duplicating it.
     """
     list_name: str = Field(..., min_length=1, description="Name for the campaign list")
     is_buyer_list: bool = Field(
@@ -568,240 +577,24 @@ class BulkImportRequest(BaseModel):
         description="Flag the created list as a buyer list (dialer offers Qualify to Buyer)",
     )
     leads: list[BulkLeadItem] = Field(..., min_length=1, description="Array of lead records to import")
+    request_id: Optional[str] = Field(
+        None,
+        max_length=64,
+        description="Optional client-generated idempotency key for retry/reconciliation",
+    )
 
     @model_validator(mode='before')
     @classmethod
     def adapter_csv_expansion(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return data
-
         raw_leads = data.get('leads', [])
-        expanded_leads = []
-
-        # All valid fields defined in BulkLeadItem
-        VALID_KEYS = {
-            "source_url", "address", "listed_price", "arv_override",
-            "owner_name", "owner_phone", "owner_email", "lead_source", "agent_id", "list_id",
-            "beds", "baths", "sqft", "year_built", "dom", "price_cuts", "raw_description"
-        }
-
-        # Propwire export columns that map 1:1 onto canonical fields.
-        # Values arrive as CSV strings; Pydantic coerces the numeric fields.
-        PROPWIRE_RENAMES = {
-            "Living Square Feet": "sqft",
-            "Year Built": "year_built",
-            "Bedrooms": "beds",
-            "Bathrooms": "baths",
-            "Property URL": "source_url",
-        }
-
-        def compose_address(addr: Any, city: Any, state: Any, zip_code: Any) -> str:
-            """Compose "Street, City, ST ZIP" (blank street -> '')."""
-            addr = str(addr or "").strip()
-            city = str(city or "").strip()
-            state = str(state or "").strip()
-            zip_code = str(zip_code or "").strip()
-            if not addr:
-                return ""
-            city_state = f"{city}, {state}".strip(", ") if (city or state) else ""
-            if city_state and zip_code:
-                return f"{addr}, {city_state} {zip_code}"
-            if city_state:
-                return f"{addr}, {city_state}"
-            if zip_code:
-                return f"{addr}, {zip_code}"
-            return addr
-
-        for raw_row in raw_leads:
-            row = dict(raw_row)
-
-            # ── Propwire seller format detection & normalization ──
-            is_propwire = any(
-                key in row for key in ("Owner 1 First Name", "Living Square Feet", "Property URL")
-            )
-
-            # ── Propwire cash-buyers format detection ──
-            # The cash-buyers export names buyers ("Buyer First/Last Name",
-            # "Mailing Address") instead of owners; kept separate so the seller
-            # branches below never run for it.
-            is_propwire_buyer = (not is_propwire) and (
-                "Buyer First Name" in row
-                or "Buyer Last Name" in row
-                or ("Mailing Address" in row and any(k.startswith("Phone ") for k in row))
-            )
-
-            if is_propwire:
-                # 1:1 column renames (only when the canonical field is empty
-                # and the Propwire cell itself is non-empty — blank export
-                # cells must not clobber the canonical None with '').
-                for pw_key, canonical in PROPWIRE_RENAMES.items():
-                    if pw_key in row and not row.get(canonical):
-                        pw_value = str(row[pw_key] or '').strip()
-                        if pw_value:
-                            row[canonical] = pw_value
-
-                # Estimated Value → listed_price (dollars float; cents validator runs later)
-                if not row.get("listed_price"):
-                    estimated = str(row.get("Estimated Value", "") or "").strip()
-                    if estimated:
-                        try:
-                            value = float(estimated)
-                            if value > 0:
-                                row["listed_price"] = value
-                        except (TypeError, ValueError):
-                            pass
-
-                # Compose full address: "Address, City, State Zip"
-                if not row.get("address"):
-                    row["address"] = compose_address(
-                        row.get("Address"), row.get("City"),
-                        row.get("State"), row.get("Zip"),
-                    )
-
-                # Collect owners (up to 4) and non-DNC phones (up to 3).
-                # Propwire flags blocked numbers with "dnc" (Do Not Call) or
-                # "tcpa" (TCPA-restricted) — both mean "do not import".
-                pw_owners = []
-                for i in range(1, 5):
-                    first = str(row.get(f"Owner {i} First Name", "") or "").strip()
-                    last = str(row.get(f"Owner {i} Last Name", "") or "").strip()
-                    name = f"{first} {last}".strip()
-                    if name:
-                        pw_owners.append(name)
-
-                pw_phones = []
-                for i in range(1, 4):
-                    dnc = str(row.get(f"Do Not {i} Call", "") or "").strip().lower()
-                    if dnc in ("dnc", "tcpa"):
-                        continue
-                    phone = str(row.get(f"Phone {i}", "") or "").strip()
-                    if phone:
-                        pw_phones.append(phone)
-
-            elif is_propwire_buyer:
-                # Profile URL → source_url (the buyer's Propwire profile).
-                if not row.get("source_url"):
-                    purl = str(row.get("Profile URL", "") or "").strip()
-                    if purl:
-                        row["source_url"] = purl
-
-                # The buyer's Mailing Address doubles as the lead address
-                # (leads.address is NOT NULL and buyers are dialed off it).
-                if not row.get("address"):
-                    row["address"] = compose_address(
-                        row.get("Mailing Address"), row.get("City"),
-                        row.get("State"), row.get("Zip"),
-                    )
-
-                # Buyer identity is the dialed owner; fall back to the
-                # secondary "Name 1" contact when the buyer cells are blank
-                # (e.g. LLC rows that only carry a contact name).
-                first = str(row.get("Buyer First Name", "") or "").strip()
-                last = str(row.get("Buyer Last Name", "") or "").strip()
-                buyer_name = f"{first} {last}".strip() or str(row.get("Name 1", "") or "").strip()
-
-                if not row.get("owner_email"):
-                    email = str(row.get("Email", "") or "").strip()
-                    if email:
-                        row["owner_email"] = email.lower()
-
-                if not row.get("lead_source"):
-                    row["lead_source"] = "Propwire Buyer"
-
-                # Preserve buy-box attributes that have no canonical column in
-                # the human-readable listing-description field.
-                summary_parts = []
-                buyer_type = str(row.get("Buyer Type", "") or "").strip()
-                if buyer_type:
-                    summary_parts.append(f"Buyer Type: {buyer_type}")
-                transactions = str(row.get("Total Transactions #", "") or "").strip()
-                if transactions:
-                    summary_parts.append(f"{transactions} transactions")
-                avg_sale = str(row.get("Avg Sale $", "") or "").strip()
-                if avg_sale:
-                    summary_parts.append(f"Avg Sale ${avg_sale}")
-                owned = str(row.get("Properties Owned", "") or "").strip()
-                if owned:
-                    summary_parts.append(f"{owned} properties owned")
-                county = str(row.get("County", "") or "").strip()
-                if county:
-                    summary_parts.append(f"County: {county}")
-                if summary_parts and not row.get("raw_description"):
-                    row["raw_description"] = " · ".join(summary_parts)
-
-                # Same DNC rule as the seller export: "dnc"/"tcpa" means skip.
-                pw_owners = [buyer_name] if buyer_name else []
-                pw_phones = []
-                for i in range(1, 4):
-                    dnc = str(row.get(f"Do Not {i} Call", "") or "").strip().lower()
-                    if dnc in ("dnc", "tcpa"):
-                        continue
-                    phone = str(row.get(f"Phone {i}", "") or "").strip()
-                    if phone:
-                        pw_phones.append(phone)
-
-            # ── DealMachine address resolution ──
-            address = row.get('address')
-            if not address:
-                address = row.get('associated_property_address_full')
-                if not address:
-                    addr1 = row.get('associated_property_address_line_1', '')
-                    city = row.get('associated_property_address_city', '')
-                    state = row.get('associated_property_address_state', '')
-                    if addr1:
-                        address = f"{addr1}, {city}, {state}".strip(", ")
-
-            # ── DealMachine owner name resolution ──
-            owner_name = row.get('owner_name')
-            if not owner_name:
-                first = row.get('first_name', '')
-                last = row.get('last_name', '')
-                if first or last:
-                    owner_name = f"{first} {last}".strip()
-
-            # ── DealMachine phone collection ──
-            dm_phones = []
-            for p_key in ['phone_1', 'phone_2', 'phone_3']:
-                val = row.get(p_key)
-                if val and str(val).strip():
-                    dm_phones.append(str(val).strip())
-
-            # ── Strip extra garbage columns to prevent 422 Extra Input errors ──
-            clean_row = {k: v for k, v in row.items() if k in VALID_KEYS}
-            clean_row['address'] = address or ''
-
-            # ── Expand owners × phones into separate rows ──
-            if is_propwire or is_propwire_buyer:
-                owners = pw_owners
-                phones = pw_phones
-            else:
-                owners = [owner_name] if owner_name else []
-                phones = dm_phones
-
-            if owners and phones:
-                for owner in owners:
-                    for phone in phones:
-                        cloned_row = dict(clean_row)
-                        cloned_row['owner_name'] = owner
-                        cloned_row['owner_phone'] = phone
-                        expanded_leads.append(cloned_row)
-            elif owners:
-                for owner in owners:
-                    cloned_row = dict(clean_row)
-                    cloned_row['owner_name'] = owner
-                    expanded_leads.append(cloned_row)
-            elif phones:
-                for phone in phones:
-                    cloned_row = dict(clean_row)
-                    cloned_row['owner_phone'] = phone
-                    expanded_leads.append(cloned_row)
-            else:
-                if not (is_propwire or is_propwire_buyer):
-                    clean_row['owner_name'] = owner_name
-                expanded_leads.append(clean_row)
-
-        data['leads'] = expanded_leads
+        data['leads'] = adapt_csv_rows(list(raw_leads) if raw_leads else [])
+        if isinstance(data.get('request_id'), str):
+            cleaned = data['request_id'].strip()
+            data['request_id'] = cleaned or None
         return data
+
 
 class BulkImportResponse(BaseModel):
     """
@@ -810,10 +603,31 @@ class BulkImportResponse(BaseModel):
     Per SYSTEM_DESIGN.md Section 3.3:
     - list_id: ID of the created campaign list
     - list_name: name of the campaign list
-    - imported_count: number of leads imported
-    - lead_ids: array of created lead UUIDs
+    - imported_count: number of leads/buyers imported
+    - lead_ids: array of created lead UUIDs (empty for buyer imports)
+    - request_id: echoed idempotency key when the client supplied one
+    - skipped_count: rows skipped (invalid / duplicate / DNC) — reporting only
     """
     list_id: str
     list_name: str
     imported_count: int
     lead_ids: list[str]
+    request_id: Optional[str] = None
+    skipped_count: int = 0
+
+
+class ImportStatusResponse(BaseModel):
+    """
+    Response model for GET /api/leads/import/status?request_id=...
+
+    Lets the frontend reconcile an ambiguous failure (gateway timeout / network
+    abort) against the server: `completed` means the transaction committed and
+    carries the same shape as a successful import; `pending` means no list with
+    that request_id exists yet (the request never started or is still running).
+    """
+    status: Literal["completed", "pending"]
+    request_id: str
+    list_id: Optional[str] = None
+    list_name: Optional[str] = None
+    imported_count: int = 0
+    is_buyer_list: bool = False

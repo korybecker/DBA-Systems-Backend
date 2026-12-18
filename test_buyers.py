@@ -127,13 +127,14 @@ class FakeDB:
                   phone="555-0100", source="manual", buyer_type="buyer",
                   is_nationwide=0, facebook_url=None, deleted_at=None,
                   list_id="buyer-active-deals-list", no_answer_count=0,
-                  last_contacted_at=None):
+                  last_contacted_at=None, notes=None):
         self.buyers[buyer_id] = {
             "id": buyer_id, "organization_id": org_id, "full_name": full_name,
             "phone": phone, "email": email, "source": source,
             "buyer_type": buyer_type, "is_nationwide": is_nationwide,
             "facebook_url": facebook_url,
             "list_id": list_id, "no_answer_count": no_answer_count,
+            "notes": notes,
             "last_contacted_at": last_contacted_at,
             "assigned_caller_id": None,
             "origin_lead_id": None, "origin_lead_source": None,
@@ -556,17 +557,22 @@ class FakeDB:
             row["updated_at"] = params[0]
             return "UPDATE 1"
         if "no_answer_count = no_answer_count + 1" in q:
-            # record_no_answer: params (no_answer_list_id, now, buyer_id[, org])
+            # record_no_answer: params (no_answer_list_id, now[, notes],
+            # buyer_id[, org])
             has_org = "organization_id =" in q
-            row = self.buyers.get(params[2])
+            has_notes = "notes =" in q
+            buyer_idx = 3 if has_notes else 2
+            row = self.buyers.get(params[buyer_idx])
             if not row or row.get("deleted_at") is not None:
                 return "UPDATE 0"
-            if has_org and row.get("organization_id") not in (None, params[3]):
+            if has_org and row.get("organization_id") not in (None, params[buyer_idx + 1]):
                 return "UPDATE 0"
             row["list_id"] = params[0]
             row["no_answer_count"] = int(row.get("no_answer_count") or 0) + 1
             row["last_contacted_at"] = params[1]
             row["updated_at"] = params[1]
+            if has_notes:
+                row["notes"] = params[2]
             return "UPDATE 1"
         if q.startswith("UPDATE buyers SET"):
             # update_buyer: params ordered exactly like the SET clauses
@@ -2117,3 +2123,108 @@ def test_move_buyer_rejects_non_buyer_list():
         assert moved["list_id"] == "buyer-nurture-list"
 
     asyncio.run(run())
+
+
+def test_move_buyer_persists_notes_and_preserves_when_omitted():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="a@example.com")
+        service = BuyerService(db)
+
+        moved = await service.move_buyer(
+            "b-1", "buyer-nurture-list", organization_id="org-1",
+            notes="Call back Tuesday",
+        )
+        assert moved["notes"] == "Call back Tuesday"
+        assert moved["list_id"] == "buyer-nurture-list"
+
+        # Omitting notes leaves stored notes untouched.
+        again = await service.move_buyer(
+            "b-1", "buyer-call-again-list", organization_id="org-1"
+        )
+        assert again["notes"] == "Call back Tuesday"
+
+        # Explicit empty string clears notes.
+        cleared = await service.move_buyer(
+            "b-1", "buyer-active-deals-list", organization_id="org-1", notes=""
+        )
+        assert cleared["notes"] == ""
+
+    asyncio.run(run())
+
+
+def test_record_buyer_no_answer_persists_notes():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="a@example.com")
+        service = BuyerService(db)
+
+        buyer = await service.record_no_answer(
+            "b-1", organization_id="org-1", notes="No answer — try evening"
+        )
+
+        assert buyer["no_answer_count"] == 1
+        assert buyer["notes"] == "No answer — try evening"
+
+    asyncio.run(run())
+
+
+def test_update_buyer_persists_notes():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="a@example.com")
+        service = BuyerService(db)
+
+        buyer = await service.update_buyer(
+            "b-1", {"notes": "Prefers text first"}, organization_id="org-1"
+        )
+
+        assert buyer["notes"] == "Prefers text first"
+
+    asyncio.run(run())
+
+
+def test_buyer_dialer_router_forwards_notes():
+    async def run():
+        from buyers.router import (
+            move_buyer as router_move_buyer,
+            record_buyer_no_answer as router_record_no_answer,
+        )
+        from buyers.schemas import BuyerListMoveRequest, BuyerNoAnswerRequest
+
+        db = FakeDB()
+        db.add_buyer("b-1", email="a@example.com")
+
+        moved = await router_move_buyer(
+            _request(db), "b-1",
+            BuyerListMoveRequest(
+                list_id="buyer-active-deals-list", notes="Qualified buyer"
+            ),
+            current_user=_admin_user(),
+        )
+        assert moved.notes == "Qualified buyer"
+        assert moved.list_id == "buyer-active-deals-list"
+
+        no_answer = await router_record_no_answer(
+            _request(db), "b-1",
+            BuyerNoAnswerRequest(notes="Try tomorrow"),
+            current_user=_admin_user(),
+        )
+        assert no_answer.notes == "Try tomorrow"
+        assert no_answer.no_answer_count == 1
+
+    asyncio.run(run())
+
+
+def test_buyer_notes_schema_fields_validate():
+    from buyers.schemas import BuyerListMoveRequest, BuyerNoAnswerRequest
+
+    assert BuyerListMoveRequest(
+        list_id="buyer-active-deals-list", notes="x" * 4000
+    ).notes == "x" * 4000
+    assert BuyerNoAnswerRequest(notes="left voicemail").notes == "left voicemail"
+    try:
+        BuyerListMoveRequest(list_id="buyer-active-deals-list", notes="x" * 4001)
+        raise AssertionError("expected ValidationError")
+    except ValidationError:
+        pass

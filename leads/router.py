@@ -59,6 +59,7 @@ from leads.schemas import (
     LeadCreateRequest,
     BulkImportRequest,
     BulkImportResponse,
+    ImportStatusResponse,
     VALID_KANBAN_STAGES,
 )
 from leads.service import LeadService
@@ -283,7 +284,8 @@ async def signup_lead(
     summary="Bulk-import leads from CSV data",
     description=(
         "Creates a campaign list and bulk-inserts leads as 'Prospect' in "
-        "a single transaction. Rolls back entirely if any lead fails validation."
+        "a single transaction. Rolls back entirely on an unexpected database "
+        "failure. An optional client request_id makes retries idempotent."
     )
 )
 async def bulk_import_leads(
@@ -300,29 +302,64 @@ async def bulk_import_leads(
     - Creates a campaign_lists record with the supplied list_name
     - Bulk-inserts all leads in a single transaction
     - Each lead enters 'Prospect' Kanban stage
-    - If any lead fails validation, the entire batch is rolled back
     - Returns 201 Created with list_id, list_name, imported_count, lead_ids
+    - Replaying the same client request_id returns the original list/count
+      instead of inserting a duplicate list
     """
     service = LeadService(get_db(request))
-    result = await service.bulk_import(
-        data.list_name, data.leads,
-        organization_id=current_user.get("organization_id"),
-        is_buyer_list=data.is_buyer_list,
-    )
-
-    if result is None:
+    try:
+        result = await service.bulk_import(
+            data.list_name, data.leads,
+            organization_id=current_user.get("organization_id"),
+            is_buyer_list=data.is_buyer_list,
+            request_id=data.request_id,
+        )
+    except Exception:
+        # Log the real cause server-side; never leak str(e) to the client
+        # (ASVS V7.4.1). The old service-level `return None` produced an
+        # opaque 422 for every failure and hid production diagnoses.
+        logger.exception("Bulk import failed for list '%s'", data.list_name)
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=create_problem_detail(
-                status_code=422,
-                error_type="https://dba-system.example.com/errors/validation",
-                title="Input Validation Failed",
-                detail="Bulk import failed. The transaction has been rolled back. No leads were created.",
+                status_code=500,
+                error_type="https://dba-system.example.com/errors/internal",
+                title="Bulk Import Failed",
+                detail=(
+                    "Bulk import failed. The transaction was rolled back and no "
+                    "records were created. Please try again."
+                ),
                 instance="/api/leads/import",
             ),
         )
 
     return BulkImportResponse(**result)
+
+
+@router.get(
+    "/leads/import/status",
+    response_model=ImportStatusResponse,
+    summary="Check whether a bulk import with a given request_id committed",
+    description=(
+        "Reconciles an ambiguous client-side failure (gateway timeout / network "
+        "abort) against the server. 'completed' returns the created list and "
+        "imported count; 'pending' means no list exists for that request_id yet."
+    ),
+)
+async def bulk_import_status(
+    request: Request,
+    request_id: str = Query(..., min_length=1, max_length=64),
+    current_user: dict = Depends(require_prospect_access),
+):
+    """GET /api/leads/import/status?request_id=... (prospect-scope)."""
+    service = LeadService(get_db(request))
+    result = await service.get_import_status(
+        request_id,
+        organization_id=current_user.get("organization_id"),
+    )
+    if result.get("status") == "completed":
+        return ImportStatusResponse(**result)
+    return ImportStatusResponse(status="pending", request_id=request_id.strip())
 
 
 # ==============================================================================
