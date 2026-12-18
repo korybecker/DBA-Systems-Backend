@@ -522,6 +522,7 @@ async def move_buyer(
             buyer_id,
             data.list_id,
             organization_id=current_user.get("organization_id"),
+            notes=data.notes,
         )
     except BuyerListInvalidError:
         raise HTTPException(
@@ -562,7 +563,9 @@ async def record_buyer_no_answer(
     """POST /api/buyers/{buyer_id}/no-answer — increments the attempt counter."""
     service = BuyerService(get_db(request))
     buyer = await service.record_no_answer(
-        buyer_id, organization_id=current_user.get("organization_id")
+        buyer_id,
+        organization_id=current_user.get("organization_id"),
+        notes=data.notes,
     )
     if buyer is None:
         raise HTTPException(

@@ -1,0 +1,535 @@
+"""
+backend/leads/importer.py
+
+CSV import adapter for POST /api/leads/import (SYSTEM_DESIGN.md §3.3).
+
+Normalizes third-party CSV exports onto the canonical BulkLeadItem fields
+before Pydantic validation. Header names are matched after normalization
+(BOM/case/punctuation-insensitive) against an alias registry instead of exact
+string equality, so casing/spacing variants and new columns do not silently
+break a format.
+
+Supported shapes:
+- Propwire seller export (Owner N First/Last Name, Do Not N Call, Phone N,
+  Living Square Feet, Property URL, Estimated Value)
+- Propwire cash-buyers export (Buyer First/Last Name, Mailing Address,
+  Phone 1-3, Email, Profile URL) — also the "People Leads" saved-search export
+- DealMachine export (associated_property_address_*, first_name/last_name,
+  phone_1..3)
+- Generic CSVs carrying canonical snake_case columns or common aliases
+
+Rows expand owners x non-DNC phones into separate canonical items (the leads
+import path then merges same-address items into potential_contacts). Every
+candidate is sanitized (numeric coercion, phone digits, empty-address rows
+dropped for CSV input) so one malformed row can never fail the whole batch
+with a 422 validation error.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from typing import Any, Optional
+
+# Canonical BulkLeadItem fields carried through the adapter.
+VALID_IMPORT_KEYS = frozenset({
+    "source_url", "address", "listed_price", "arv_override",
+    "owner_name", "owner_phone", "owner_email", "lead_source", "agent_id",
+    "list_id", "beds", "baths", "sqft", "year_built", "dom", "price_cuts",
+    "raw_description",
+})
+
+PROPWIRE_BUYER_DEFAULT_SOURCE = "Propwire Buyer"
+
+# Header aliases (normalized: lowercase, punctuation collapsed to spaces).
+FIELD_ALIASES: dict[str, tuple[str, ...]] = {
+    "source_url": (
+        "source url", "property url", "profile url", "listing url", "url",
+    ),
+    "address": (
+        "address", "property address", "street address", "full address",
+        "mailing address", "address line 1", "property address full",
+        "associated property address full", "associated property address line 1",
+    ),
+    "city": (
+        "city", "property city", "associated property address city",
+    ),
+    "state": (
+        "state", "property state", "associated property address state",
+    ),
+    "zip": (
+        "zip", "zip code", "postal code", "property zip",
+        "associated property address zip",
+    ),
+    "owner_name": (
+        "owner name", "full name", "contact name", "seller name", "name",
+    ),
+    "owner_phone": (
+        "owner phone", "phone", "phone number", "primary phone", "mobile phone",
+        "mobile", "cell", "cell phone",
+    ),
+    "owner_email": (
+        "owner email", "email", "email 1", "email address", "e mail",
+    ),
+    "listed_price": (
+        "listed price", "list price", "price", "estimated value", "est value",
+        "estimated value usd",
+    ),
+    "beds": ("beds", "bedrooms", "bedroom"),
+    "baths": ("baths", "bathrooms", "bathroom"),
+    "sqft": (
+        "sqft", "square feet", "living square feet", "living sqft", "sq ft",
+        "building sqft",
+    ),
+    "year_built": ("year built", "yearbuilt"),
+    "dom": ("dom", "days on market"),
+    "raw_description": ("raw description", "description", "listing description"),
+}
+
+# Values that mean "do not dial" for a Do Not N Call / DNC flag column.
+_BLOCKED_FLAG_VALUES = frozenset({
+    "dnc", "tcpa", "do not call", "do not dial", "blocked", "litigator",
+    "yes", "true", "1", "y",
+})
+
+# Propwire's row-level Litigator column: "tcpa" marks a litigator; suppress
+# every number on that row (the per-phone Do Not N Call cells are often blank).
+_LITIGATOR_BLOCKED = frozenset({
+    "tcpa", "litigator", "dnc", "yes", "true", "1", "y", "blocked",
+})
+
+# Phone slot columns: "Phone 1", "phone_1", "Phone1", "Phone Number 2".
+_PHONE_SLOT_RE = re.compile(r"^(?:phone(?: number)? (\d+)|phone(\d+))$")
+
+_EMPTY_DNC_VALUES = frozenset({"", "no", "false", "0", "n", "ok", "clear", "allowed", "none"})
+
+_PROPWIRE_SELLER_HEADERS = frozenset({
+    "owner 1 first name", "living square feet", "property url",
+})
+_PROPWIRE_BUYER_HEADERS = frozenset({"buyer first name", "buyer last name"})
+
+
+def normalize_header(value: Any) -> str:
+    """Normalize a CSV header / flag value for alias matching."""
+    text = str(value or "").replace("\ufeff", "")
+    text = text.strip().lower()
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return " ".join(text.split())
+
+
+def _clean_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and math.isnan(value):
+        return ""
+    return str(value).strip()
+
+
+def _to_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    text = _clean_text(value)
+    if not text:
+        return None
+    text = text.replace(",", "").replace("$", "").replace("%", "").strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _to_positive_float(value: Any) -> Optional[float]:
+    num = _to_float(value)
+    return num if num is not None and num > 0 else None
+
+
+def _to_nonneg_int(value: Any) -> Optional[int]:
+    num = _to_float(value)
+    if num is None or num < 0:
+        return None
+    return int(num)
+
+
+def _to_nonneg_float(value: Any) -> Optional[float]:
+    num = _to_float(value)
+    if num is None or num < 0:
+        return None
+    return num
+
+
+def clean_phone(value: Any) -> Optional[str]:
+    """
+    Normalize a dialable phone to 10 digits (US/CA). Returns None for values
+    that do not carry a 10-digit number, so junk/placeholder numbers are not
+    imported as dialable.
+    """
+    raw = _clean_text(value)
+    if not raw:
+        return None
+    digits = re.sub(r"\D", "", raw)
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
+    if len(digits) != 10:
+        return None
+    return digits
+
+
+def normalize_email(value: Any) -> Optional[str]:
+    email = _clean_text(value).lower()
+    return email or None
+
+
+def compose_address(addr: Any, city: Any, state: Any, zip_code: Any) -> str:
+    """Compose "Street, City, ST ZIP" (blank street -> '')."""
+    street = _clean_text(addr)
+    city_s = _clean_text(city)
+    state_s = _clean_text(state)
+    zip_s = _clean_text(zip_code)
+    if not street:
+        return ""
+    city_state = f"{city_s}, {state_s}".strip(", ") if (city_s or state_s) else ""
+    if city_state and zip_s:
+        return f"{street}, {city_state} {zip_s}"
+    if city_state:
+        return f"{street}, {city_state}"
+    if zip_s:
+        return f"{street}, {zip_s}"
+    return street
+
+
+def _compose_market_address(city: Any, state: Any, zip_code: Any) -> str:
+    """Fallback address when only city/state/zip are present (buyer rows)."""
+    city_s = _clean_text(city)
+    state_s = _clean_text(state)
+    zip_s = _clean_text(zip_code)
+    city_state = f"{city_s}, {state_s}".strip(", ")
+    if not city_state:
+        return ""
+    return f"{city_state} {zip_s}".strip() if zip_s else city_state
+
+
+def _index_row(raw_row: dict) -> dict[str, str]:
+    """
+    Normalized header -> trimmed string value. Canonical snake_case keys win
+    over raw CSV columns that normalize to the same name.
+    """
+    norm: dict[str, str] = {}
+    for key, value in raw_row.items():
+        if key in VALID_IMPORT_KEYS:
+            continue
+        nk = normalize_header(key)
+        if not nk:
+            continue
+        text = _clean_text(value)
+        if nk not in norm or (not norm[nk] and text):
+            norm[nk] = text
+    for key in VALID_IMPORT_KEYS:
+        if key in raw_row and raw_row[key] is not None:
+            nk = normalize_header(key)
+            text = _clean_text(raw_row[key])
+            if text or nk not in norm:
+                norm[nk] = text
+    return norm
+
+
+def _lookup(norm: dict[str, str], aliases: tuple[str, ...]) -> str:
+    for alias in aliases:
+        value = norm.get(alias, "")
+        if value:
+            return value
+    return ""
+
+
+def _is_blocked_flag(value: Any) -> bool:
+    text = normalize_header(value)
+    if not text or text in _EMPTY_DNC_VALUES:
+        return False
+    return text in _BLOCKED_FLAG_VALUES
+
+
+def _is_litigator_blocked(value: Any) -> bool:
+    text = normalize_header(value)
+    return bool(text) and text in _LITIGATOR_BLOCKED
+
+
+def _discover_phone_slots(norm: dict[str, str]) -> list[str]:
+    """
+    Collect non-DNC phones from slot columns (Phone 1, phone_1, ...), ordered
+    by slot number. A slot is skipped when its matching DNC flag column
+    (Do Not N Call, DNC N, Phone N DNC, ...) carries a blocking value.
+    """
+    slots: list[tuple[int, str]] = []
+    header_keys = list(norm.keys())
+    for key in header_keys:
+        match = _PHONE_SLOT_RE.match(key)
+        if not match:
+            continue
+        slot = int(match.group(1) or match.group(2))
+        value = norm.get(key, "")
+        if not value:
+            continue
+        flag_keys = (
+            f"do not {slot} call", f"do not call {slot}", f"do not dial {slot}",
+            f"dnc {slot}", f"dnc phone {slot}", f"phone {slot} dnc",
+            f"phone {slot} do not call",
+        )
+        if any(_is_blocked_flag(norm.get(flag_key, "")) for flag_key in flag_keys):
+            continue
+        phone = clean_phone(value)
+        if phone:
+            slots.append((slot, phone))
+    slots.sort(key=lambda pair: pair[0])
+    phones: list[str] = []
+    seen: set[str] = set()
+    for _, phone in slots:
+        if phone not in seen:
+            seen.add(phone)
+            phones.append(phone)
+    return phones
+
+
+def _collect_seller_owners(norm: dict[str, str]) -> list[str]:
+    owners: list[str] = []
+    seen: set[str] = set()
+    for i in range(1, 7):
+        first = norm.get(f"owner {i} first name", "")
+        last = norm.get(f"owner {i} last name", "")
+        direct = norm.get(f"owner {i} name", "")
+        name = f"{first} {last}".strip() or direct.strip()
+        if name and name not in seen:
+            seen.add(name)
+            owners.append(name)
+    return owners
+
+
+def _buyer_raw_description(norm: dict[str, str]) -> str:
+    parts: list[str] = []
+    buyer_type = norm.get("buyer type", "")
+    if buyer_type:
+        parts.append(f"Buyer Type: {buyer_type}")
+    transactions = norm.get("total transactions", "")
+    if transactions:
+        parts.append(f"{transactions} transactions")
+    avg_sale = norm.get("avg sale", "")
+    if avg_sale:
+        parts.append(f"Avg Sale ${avg_sale}")
+    owned = norm.get("properties owned", "")
+    if owned:
+        parts.append(f"{owned} properties owned")
+    county = norm.get("county", "")
+    if county:
+        parts.append(f"County: {county}")
+    return " · ".join(parts)
+
+
+def _is_csv_row(raw_row: dict) -> bool:
+    """True when the row carries any non-canonical CSV columns."""
+    return any(key not in VALID_IMPORT_KEYS for key in raw_row)
+
+
+def adapt_csv_rows(raw_leads: list[Any]) -> list[dict]:
+    """
+    Expand raw CSV rows into canonical BulkLeadItem dicts.
+
+    Owners x phones are expanded into separate items. CSV rows that cannot
+    produce a non-empty address are dropped rather than failing the request.
+    """
+    expanded: list[dict] = []
+
+    for raw_row in raw_leads or []:
+        if hasattr(raw_row, "model_dump"):
+            row = raw_row.model_dump()
+        elif isinstance(raw_row, dict):
+            row = dict(raw_row)
+        else:
+            continue
+
+        norm = _index_row(row)
+        headers = set(norm.keys())
+        csv_row = _is_csv_row(row)
+
+        is_propwire_seller = bool(headers & _PROPWIRE_SELLER_HEADERS)
+        is_propwire_buyer = (not is_propwire_seller) and (
+            bool(headers & _PROPWIRE_BUYER_HEADERS)
+            or (
+                "mailing address" in headers
+                and any(_PHONE_SLOT_RE.match(h) for h in headers)
+            )
+        )
+
+        # ── Shared alias-driven canonical values ──────────────────────
+        canonical_address = _clean_text(row.get("address"))
+        address = ""
+        city = norm.get("city") or _lookup(norm, FIELD_ALIASES["city"])
+        state = norm.get("state") or _lookup(norm, FIELD_ALIASES["state"])
+        zip_code = norm.get("zip") or _lookup(norm, FIELD_ALIASES["zip"])
+        source_url = _clean_text(row.get("source_url")) or _lookup(norm, FIELD_ALIASES["source_url"])
+        owner_email = (
+            _clean_text(row.get("owner_email"))
+            or _lookup(norm, FIELD_ALIASES["owner_email"])
+        )
+        listed_price = _to_positive_float(
+            row.get("listed_price") if row.get("listed_price") not in (None, "") else _lookup(norm, FIELD_ALIASES["listed_price"])
+        )
+        beds = _to_nonneg_int(row.get("beds") if row.get("beds") not in (None, "") else _lookup(norm, FIELD_ALIASES["beds"]))
+        baths = _to_nonneg_float(row.get("baths") if row.get("baths") not in (None, "") else _lookup(norm, FIELD_ALIASES["baths"]))
+        sqft = _to_nonneg_int(row.get("sqft") if row.get("sqft") not in (None, "") else _lookup(norm, FIELD_ALIASES["sqft"]))
+        year_built = _to_nonneg_int(row.get("year_built") if row.get("year_built") not in (None, "") else _lookup(norm, FIELD_ALIASES["year_built"]))
+        dom = _to_nonneg_int(row.get("dom") if row.get("dom") not in (None, "") else _lookup(norm, FIELD_ALIASES["dom"]))
+        raw_description = _clean_text(row.get("raw_description")) or _lookup(norm, FIELD_ALIASES["raw_description"])
+        lead_source = _clean_text(row.get("lead_source"))
+        agent_id = _clean_text(row.get("agent_id"))
+
+        owners: list[str] = []
+        phones: list[str] = []
+
+        if is_propwire_seller:
+            street = norm.get("address") or norm.get("property address") or ""
+            address = canonical_address or compose_address(street, city, state, zip_code)
+            owners = _collect_seller_owners(norm)
+            phones = [] if _is_litigator_blocked(norm.get("litigator", "")) else _discover_phone_slots(norm)
+
+        elif is_propwire_buyer:
+            if not source_url:
+                source_url = norm.get("profile url", "") or source_url
+            street = norm.get("mailing address") or norm.get("address") or ""
+            address = (
+                canonical_address
+                or compose_address(street, city, state, zip_code)
+                or _compose_market_address(city, state, zip_code)
+            )
+            first = norm.get("buyer first name", "")
+            last = norm.get("buyer last name", "")
+            buyer_name = (
+                f"{first} {last}".strip()
+                or norm.get("name 1", "")
+                or norm.get("buyer name", "")
+            ).strip()
+            owner_email = owner_email or norm.get("email", "")
+            if not lead_source:
+                lead_source = PROPWIRE_BUYER_DEFAULT_SOURCE
+            if not raw_description:
+                raw_description = _buyer_raw_description(norm)
+            owners = [buyer_name] if buyer_name else []
+            phones = [] if _is_litigator_blocked(norm.get("litigator", "")) else _discover_phone_slots(norm)
+
+        else:
+            # DealMachine / generic CSV rows.
+            address = canonical_address
+            if not address:
+                full_address = (
+                    norm.get("full address", "")
+                    or norm.get("property address full", "")
+                    or norm.get("associated property address full", "")
+                )
+                if full_address:
+                    address = full_address
+            if not address:
+                street = (
+                    norm.get("address", "")
+                    or norm.get("property address", "")
+                    or norm.get("street address", "")
+                    or norm.get("address line 1", "")
+                    or norm.get("associated property address line 1", "")
+                )
+                address = compose_address(street, city, state, zip_code)
+            generic_owner = (
+                _clean_text(row.get("owner_name"))
+                or f"{norm.get('first name', '')} {norm.get('last name', '')}".strip()
+                or _lookup(norm, FIELD_ALIASES["owner_name"])
+            ).strip()
+            owners = [generic_owner] if generic_owner else []
+            phones = _discover_phone_slots(norm)
+            if not phones:
+                fallback_phone = clean_phone(
+                    _clean_text(row.get("owner_phone"))
+                    or _lookup(norm, FIELD_ALIASES["owner_phone"])
+                )
+                if fallback_phone:
+                    phones = [fallback_phone]
+            if not lead_source and norm.get("lead source"):
+                lead_source = norm.get("lead source", "")
+
+        clean_row: dict[str, Any] = {
+            "source_url": source_url or None,
+            "address": address or "",
+            "listed_price": listed_price,
+            "owner_name": None,
+            "owner_phone": None,
+            "owner_email": normalize_email(owner_email),
+            "lead_source": lead_source or None,
+            "agent_id": agent_id or None,
+            "beds": beds,
+            "baths": baths,
+            "sqft": sqft,
+            "year_built": year_built,
+            "dom": dom,
+            "raw_description": raw_description or None,
+        }
+
+        # Preserve pass-through canonical extras if present.
+        for extra_key in ("arv_override", "list_id", "price_cuts"):
+            if extra_key in row and row[extra_key] is not None:
+                clean_row[extra_key] = row[extra_key]
+
+        def _append(item: dict) -> None:
+            if not _clean_text(item.get("address")):
+                # CSV row without any address cannot become a lead/buyer row;
+                # drop it instead of failing the whole batch with a 422.
+                if csv_row:
+                    return
+            expanded.append(item)
+
+        if is_propwire_seller or is_propwire_buyer:
+            if owners and phones:
+                for owner in owners:
+                    for phone in phones:
+                        cloned = dict(clean_row)
+                        cloned["owner_name"] = owner
+                        cloned["owner_phone"] = phone
+                        _append(cloned)
+            elif owners:
+                # Owner-only rows are kept for seller skip-tracing; the buyer
+                # import counts them as skipped (no dialable phone) instead of
+                # silently dropping them during adaptation.
+                for owner in owners:
+                    cloned = dict(clean_row)
+                    cloned["owner_name"] = owner
+                    _append(cloned)
+            elif phones:
+                for phone in phones:
+                    cloned = dict(clean_row)
+                    cloned["owner_phone"] = phone
+                    _append(cloned)
+            # Propwire rows with neither owner nor dialable phone carry no
+            # contact at all; existing behavior drops them.
+        else:
+            if owners and phones:
+                for owner in owners:
+                    for phone in phones:
+                        cloned = dict(clean_row)
+                        cloned["owner_name"] = owner
+                        cloned["owner_phone"] = phone
+                        _append(cloned)
+            elif owners:
+                for owner in owners:
+                    cloned = dict(clean_row)
+                    cloned["owner_name"] = owner
+                    _append(cloned)
+            elif phones:
+                for phone in phones:
+                    cloned = dict(clean_row)
+                    cloned["owner_phone"] = phone
+                    _append(cloned)
+            else:
+                cloned = dict(clean_row)
+                cloned["owner_name"] = owners[0] if owners else None
+                _append(cloned)
+
+    return expanded

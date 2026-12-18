@@ -119,6 +119,7 @@ async def insert_leads_into_list(
     is_buyer_list: bool,
     list_type: Optional[str],
     leads_data: list[dict],
+    import_request_id: Optional[str] = None,
 ) -> tuple[str, list[str]]:
     """
     Create a campaign_list plus its leads with the guarded NOT EXISTS(address)
@@ -135,17 +136,50 @@ async def insert_leads_into_list(
     """
     from collections import defaultdict
 
+    if import_request_id:
+        # Serialize retries of the same client request id and replay a prior
+        # committed import instead of creating a duplicate list.
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('import:' || $1))",
+            import_request_id,
+        )
+        existing = await conn.fetchrow(
+            "SELECT id FROM campaign_lists WHERE import_request_id = $1 "
+            "AND deleted_at IS NULL",
+            import_request_id,
+        )
+        if existing is not None:
+            existing_id = existing["id"]
+            id_rows = await conn.fetch(
+                "SELECT id FROM leads WHERE list_id = $1 AND deleted_at IS NULL",
+                existing_id,
+            )
+            return existing_id, [r["id"] for r in id_rows]
+
     list_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc).isoformat()
 
-    await conn.execute(
-        """
-        INSERT INTO campaign_lists (id, name, created_at, organization_id, is_buyer_list, list_type)
-        VALUES ($1, $2, $3, $4, $5, $6)
-        """,
-        list_id, list_name, now, organization_id, 1 if is_buyer_list else 0,
-        list_type or "PROSPECT",
-    )
+    if import_request_id:
+        await conn.execute(
+            """
+            INSERT INTO campaign_lists (
+                id, name, created_at, organization_id, is_buyer_list, list_type,
+                import_request_id
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            """,
+            list_id, list_name, now, organization_id, 1 if is_buyer_list else 0,
+            list_type or "PROSPECT", import_request_id,
+        )
+    else:
+        await conn.execute(
+            """
+            INSERT INTO campaign_lists (id, name, created_at, organization_id, is_buyer_list, list_type)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            """,
+            list_id, list_name, now, organization_id, 1 if is_buyer_list else 0,
+            list_type or "PROSPECT",
+        )
 
     address_groups: dict[str, list[dict]] = defaultdict(list)
     for lead_data in leads_data:
@@ -1015,13 +1049,102 @@ class LeadService:
             )
         return [dict(row) for row in rows], total or 0
 
+    async def get_import_status(
+        self,
+        request_id: str,
+        organization_id: Optional[str] = None,
+    ) -> dict:
+        """
+        Resolve a client import request_id against campaign_lists.
+
+        Returns {"status": "completed", list_id, list_name, imported_count,
+        is_buyer_list} when the import committed, or {"status": "pending"}
+        when no list exists for that request id yet. Org-scoped so one org can
+        never probe another org's import.
+        """
+        clean_id = str(request_id or "").strip()
+        if not clean_id:
+            return {"status": "pending"}
+        org_clause = ""
+        params: list = [clean_id]
+        if organization_id:
+            org_clause = " AND (organization_id IS NULL OR organization_id = $2)"
+            params.append(organization_id)
+        row = await self.db.fetchrow(
+            "SELECT id, name, list_type, is_buyer_list FROM campaign_lists "
+            f"WHERE import_request_id = $1 AND deleted_at IS NULL{org_clause}",
+            *params,
+        )
+        if row is None:
+            return {"status": "pending"}
+        is_buyer = row.get("list_type") == "BUYER" or bool(row.get("is_buyer_list"))
+        if is_buyer:
+            count = await self.db.fetchval(
+                "SELECT COUNT(*) FROM buyers WHERE list_id = $1 AND deleted_at IS NULL",
+                row["id"],
+            )
+        else:
+            count = await self.db.fetchval(
+                "SELECT COUNT(*) FROM leads WHERE list_id = $1 AND deleted_at IS NULL",
+                row["id"],
+            )
+        return {
+            "status": "completed",
+            "request_id": clean_id,
+            "list_id": row["id"],
+            "list_name": row["name"],
+            "imported_count": int(count or 0),
+            "is_buyer_list": is_buyer,
+        }
+
+    async def _replay_import_result(
+        self,
+        request_id: str,
+        organization_id: Optional[str],
+    ) -> Optional[dict]:
+        """Return a completed import result for an already-seen request id."""
+        status = await self.get_import_status(request_id, organization_id=organization_id)
+        if status.get("status") != "completed":
+            return None
+        lead_ids: list[str] = []
+        if not status["is_buyer_list"]:
+            rows = await self.db.fetch(
+                "SELECT id FROM leads WHERE list_id = $1 AND deleted_at IS NULL",
+                status["list_id"],
+            )
+            lead_ids = [r["id"] for r in rows]
+        return {
+            "list_id": status["list_id"],
+            "list_name": status["list_name"],
+            "imported_count": status["imported_count"],
+            "lead_ids": lead_ids,
+            "request_id": request_id,
+            "skipped_count": 0,
+        }
+
     async def bulk_import(
         self,
         list_name: str,
         leads: list[BulkLeadItem],
         organization_id: Optional[str] = None,
         is_buyer_list: bool = False,
-    ) -> Optional[dict]:
+        request_id: Optional[str] = None,
+    ) -> dict:
+        """
+        Create a campaign list and import validated lead/buyer rows.
+
+        `request_id` is an optional idempotency key (migration 075): replaying
+        the request returns the list created by the first successful attempt
+        instead of duplicating it. Errors are NOT swallowed here — the router
+        maps them to a logged RFC 7807 500 so a real failure is diagnosable
+        (the old `except Exception: return None` produced an opaque 422).
+        """
+        request_id = (str(request_id).strip() or None) if request_id else None
+        if request_id:
+            replay = await self._replay_import_result(request_id, organization_id)
+            if replay is not None:
+                return replay
+
         # Map validated request items onto lead column dicts.
         # Note: listed_price is already converted to cents (or None) by Pydantic.
         leads_data = [
@@ -1044,60 +1167,63 @@ class LeadService:
             for item in leads
         ]
 
-        try:
-            if is_buyer_list:
-                # Buyer lists are first-class buyer dialer queues now
-                # (migration 073): rows land in `buyers`, not `leads`.
-                from buyers.service import BuyerService
+        if is_buyer_list:
+            # Buyer lists are first-class buyer dialer queues now
+            # (migration 073): rows land in `buyers`, not `leads`.
+            from buyers.service import BuyerService
 
-                buyer_rows = [
-                    {
-                        "full_name": item.owner_name,
-                        "phone": item.owner_phone,
-                        "email": item.owner_email,
-                        "address": item.address,
-                        "lead_source": item.lead_source,
-                    }
-                    for item in leads
-                ]
-                list_id, imported_count = await BuyerService(
-                    self.db
-                ).import_buyers_into_list(
-                    list_name,
-                    buyer_rows,
-                    organization_id=organization_id,
-                )
-                return {
-                    "list_id": list_id,
-                    "list_name": list_name,
-                    "imported_count": imported_count,
-                    "lead_ids": [],
+            buyer_rows = [
+                {
+                    "full_name": item.owner_name,
+                    "phone": item.owner_phone,
+                    "email": item.owner_email,
+                    "address": item.address,
+                    "lead_source": item.lead_source,
                 }
-
-            # Acquire a dedicated connection from the pool for the transaction;
-            # the list + guarded lead inserts live in insert_leads_into_list so
-            # the sourcing commit path reuses the exact bulk-import semantics.
-            async with self.db.acquire() as conn:
-                async with conn.transaction():
-                    list_id, lead_ids = await insert_leads_into_list(
-                        conn,
-                        list_name=list_name,
-                        organization_id=organization_id,
-                        is_buyer_list=is_buyer_list,
-                        list_type=None,
-                        leads_data=leads_data,
-                    )
-
+                for item in leads
+            ]
+            stats: dict = {}
+            list_id, imported_count = await BuyerService(
+                self.db
+            ).import_buyers_into_list(
+                list_name,
+                buyer_rows,
+                organization_id=organization_id,
+                import_request_id=request_id,
+                stats=stats,
+            )
             return {
                 "list_id": list_id,
                 "list_name": list_name,
-                "imported_count": len(lead_ids),
-                "lead_ids": lead_ids,
+                "imported_count": imported_count,
+                "lead_ids": [],
+                "request_id": request_id,
+                "skipped_count": int(stats.get("skipped_count", 0)),
             }
 
-        except Exception:
-            logger.exception("Bulk import failed for list '%s'", list_name)
-            return None
+        # Acquire a dedicated connection from the pool for the transaction;
+        # the list + guarded lead inserts live in insert_leads_into_list so
+        # the sourcing commit path reuses the exact bulk-import semantics.
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                list_id, lead_ids = await insert_leads_into_list(
+                    conn,
+                    list_name=list_name,
+                    organization_id=organization_id,
+                    is_buyer_list=is_buyer_list,
+                    list_type=None,
+                    leads_data=leads_data,
+                    import_request_id=request_id,
+                )
+
+        return {
+            "list_id": list_id,
+            "list_name": list_name,
+            "imported_count": len(lead_ids),
+            "lead_ids": lead_ids,
+            "request_id": request_id,
+            "skipped_count": 0,
+        }
 
     # ==========================================================================
     # Webhook ingestion

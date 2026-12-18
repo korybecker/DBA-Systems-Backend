@@ -23,6 +23,7 @@ Run: pytest backend/test_buyer_list_import.py
 import asyncio
 import json
 import os
+import re
 import sys
 from types import SimpleNamespace
 
@@ -74,7 +75,7 @@ class FakeDB:
 
     def add_buyer(self, buyer_id, *, email, org_id="org-1", full_name="Existing Buyer",
                   phone="555-0199", source="manual", buyer_type="buyer",
-                  is_nationwide=0, deleted_at=None):
+                  is_nationwide=0, deleted_at=None, notes=None):
         self.buyers[buyer_id] = {
             "id": buyer_id, "organization_id": org_id, "full_name": full_name,
             "phone": phone, "email": email, "source": source,
@@ -82,6 +83,8 @@ class FakeDB:
             "list_id": "buyer-active-deals-list", "no_answer_count": 0,
             "last_contacted_at": None, "assigned_caller_id": None,
             "origin_lead_id": None, "origin_lead_source": None,
+            "phone_key": re.sub(r"\D", "", phone or "")[-10:] or None,
+            "notes": notes,
             "call_count": 0, "answered_count": 0, "last_inbound_call_at": None,
             "created_at": _now(), "updated_at": _now(), "deleted_at": deleted_at,
         }
@@ -121,10 +124,36 @@ class FakeDB:
                 if (row["email"] or "").lower() == (params[0] or "").lower():
                     return dict(row)
             return None
+        if q.startswith("SELECT id FROM campaign_lists WHERE import_request_id"):
+            for row in self.campaign_lists.values():
+                if row.get("import_request_id") == params[0] and row.get("deleted_at") is None:
+                    return {"id": row["id"]}
+            return None
+        if q.startswith("SELECT id, name, list_type, is_buyer_list FROM campaign_lists WHERE import_request_id"):
+            for row in self.campaign_lists.values():
+                if row.get("import_request_id") == params[0] and row.get("deleted_at") is None:
+                    if len(params) > 1 and row.get("organization_id") not in (None, params[1]):
+                        return None
+                    return {
+                        "id": row["id"], "name": row["name"],
+                        "list_type": row.get("list_type"),
+                        "is_buyer_list": row.get("is_buyer_list"),
+                    }
+            return None
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetchval(self, query, *params):
         q = self._normalize(query)
+        if q.startswith("SELECT COUNT(*) FROM buyers WHERE list_id = $1"):
+            return sum(
+                1 for r in self.buyers.values()
+                if r.get("list_id") == params[0] and r.get("deleted_at") is None
+            )
+        if q.startswith("SELECT COUNT(*) FROM leads WHERE list_id = $1"):
+            return sum(
+                1 for r in self.leads.values()
+                if r.get("list_id") == params[0] and r.get("deleted_at") is None
+            )
         if "phone_key = $1" in q:
             return None
         if "LOWER(email) = LOWER($1)" in q:
@@ -136,6 +165,29 @@ class FakeDB:
         if "SELECT id FROM leads WHERE id = ANY" in q:
             wanted = params[0]
             return [{"id": i} for i in wanted if i in self.leads]
+        if q.startswith("SELECT id FROM leads WHERE list_id = $1"):
+            return [
+                {"id": r["id"]} for r in self.leads.values()
+                if r.get("list_id") == params[0] and r.get("deleted_at") is None
+            ]
+        if q.startswith("SELECT phone_key FROM buyers"):
+            wanted = set(params[0] or [])
+            org = params[1] if len(params) > 1 else None
+            return [
+                {"phone_key": r["phone_key"]}
+                for r in self.buyers.values()
+                if r.get("phone_key") in wanted
+                and r.get("deleted_at") is None
+                and (org is None or r.get("organization_id") == org)
+            ]
+        if q.startswith("SELECT LOWER(email) AS email FROM buyers"):
+            wanted = {e.lower() for e in (params[0] or []) if e}
+            out = []
+            for r in self.buyers.values():
+                email = (r.get("email") or "").lower()
+                if email and email in wanted:
+                    out.append({"email": email})
+            return out
         if "FROM buyer_markets WHERE buyer_id = ANY" in q:
             wanted = set(params[0])
             return [
@@ -153,22 +205,28 @@ class FakeDB:
         q = self._normalize(query)
         if "INSERT INTO lead_stage_history" in q:
             return "INSERT 0 1"
+        if q.startswith("SELECT pg_advisory_xact_lock"):
+            return "SELECT 1"
         if q.startswith("INSERT INTO campaign_lists"):
             if "'BUYER'" in q:
                 # _import_buyers_with_conn: id, name, org, market_city,
-                # market_state, created_at (list_type/is_buyer_list inlined).
+                # market_state, created_at[, import_request_id]
                 self.campaign_lists[params[0]] = {
                     "id": params[0], "name": params[1],
                     "organization_id": params[2],
                     "market_city": params[3], "market_state": params[4],
                     "created_at": params[5], "is_buyer_list": 1,
                     "list_type": "BUYER",
+                    "import_request_id": params[6] if len(params) > 6 else None,
+                    "deleted_at": None,
                 }
             else:
                 self.campaign_lists[params[0]] = {
                     "id": params[0], "name": params[1], "created_at": params[2],
                     "organization_id": params[3], "is_buyer_list": params[4],
                     "list_type": params[5] if len(params) > 5 else "PROSPECT",
+                    "import_request_id": params[6] if len(params) > 6 else None,
+                    "deleted_at": None,
                 }
             return "INSERT 0 1"
         if q.startswith("INSERT INTO leads"):
@@ -207,6 +265,7 @@ class FakeDB:
                     "source": "import", "buyer_type": "buyer",
                     "is_nationwide": 0, "list_id": params[5],
                     "origin_lead_source": params[6],
+                    "notes": None,
                     "no_answer_count": 0, "last_contacted_at": None,
                     "assigned_caller_id": None,
                     "origin_lead_id": None,
@@ -227,6 +286,7 @@ class FakeDB:
                     "facebook_url": params[10] if len(params) > 10 else None,
                     "origin_lead_id": params[11] if len(params) > 11 else None,
                     "origin_lead_source": params[12] if len(params) > 12 else None,
+                    "notes": None,
                     "call_count": 0, "answered_count": 0,
                     "last_inbound_call_at": None,
                     "deleted_at": None,
@@ -606,5 +666,208 @@ def test_propwire_buyer_csv_import_creates_buyers_not_leads():
         market = list(db.buyer_markets.values())[0]
         assert market["city"] == "Madison"
         assert market["state"] == "TN"
+
+    asyncio.run(run())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 6. Import hardening: batch dedupe, skipped counts, idempotency, error surfacing
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_bulk_import_buyer_batch_dedupes_and_reports_skipped():
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        leads = [
+            BulkLeadItem(
+                address="1 A St, Nashville, TN 37201", owner_name="A",
+                owner_phone="6155550001", owner_email="a@x.com",
+            ),
+            BulkLeadItem(
+                address="2 B St, Nashville, TN 37201", owner_name="B",
+                owner_phone="(615) 555-0001", owner_email="b@x.com",
+            ),
+            BulkLeadItem(
+                address="3 C St, Nashville, TN 37201", owner_name="C",
+                owner_phone=None, owner_email="c@x.com",
+            ),
+            BulkLeadItem(
+                address="4 D St, Nashville, TN 37201", owner_name="D",
+                owner_phone="6155550004", owner_email="a@x.com",
+            ),
+        ]
+
+        result = await svc.bulk_import(
+            "Batch Buyers", leads, organization_id="org-1", is_buyer_list=True
+        )
+
+        assert result["imported_count"] == 2
+        assert result["skipped_count"] == 2
+        by_name = {b["full_name"]: b for b in db.buyers.values()}
+        assert set(by_name) == {"A", "D"}
+        assert by_name["A"]["email"] == "a@x.com"
+        # In-batch duplicate email: row is kept, email dropped so UNIQUE holds.
+        assert by_name["D"]["email"] is None
+
+    asyncio.run(run())
+
+
+def test_bulk_import_buyer_skips_existing_phone_and_clears_existing_email():
+    async def run():
+        db = FakeDB()
+        db.add_buyer(
+            "existing", email="taken@x.com", phone="6155551111", org_id="org-1"
+        )
+        svc = LeadService(db)
+        leads = [
+            BulkLeadItem(
+                address="1 A St, Nashville, TN 37201", owner_name="A",
+                owner_phone="6155551111", owner_email="new@x.com",
+            ),
+            BulkLeadItem(
+                address="2 B St, Nashville, TN 37201", owner_name="B",
+                owner_phone="6155552222", owner_email="TAKEN@x.com",
+            ),
+        ]
+
+        result = await svc.bulk_import(
+            "Batch Buyers", leads, organization_id="org-1", is_buyer_list=True
+        )
+
+        assert result["imported_count"] == 1
+        assert result["skipped_count"] == 1
+        imported = [b for b in db.buyers.values() if b["source"] == "import"]
+        assert len(imported) == 1
+        assert imported[0]["full_name"] == "B"
+        assert imported[0]["email"] is None
+
+    asyncio.run(run())
+
+
+def test_bulk_import_idempotent_with_request_id_and_status_lookup():
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        leads = [
+            BulkLeadItem(
+                address="1 A St, Nashville, TN 37201", owner_name="A",
+                owner_phone="6155550001",
+            )
+        ]
+
+        first = await svc.bulk_import(
+            "Buyers", leads, organization_id="org-1",
+            is_buyer_list=True, request_id="req-123",
+        )
+        assert first["request_id"] == "req-123"
+        assert db.campaign_lists[first["list_id"]]["import_request_id"] == "req-123"
+
+        second = await svc.bulk_import(
+            "Buyers", leads, organization_id="org-1",
+            is_buyer_list=True, request_id="req-123",
+        )
+        assert second["list_id"] == first["list_id"]
+        assert second["imported_count"] == first["imported_count"] == 1
+        assert len(db.campaign_lists) == 1
+        assert len(db.buyers) == 1
+
+        status = await svc.get_import_status("req-123", organization_id="org-1")
+        assert status["status"] == "completed"
+        assert status["list_id"] == first["list_id"]
+        assert status["imported_count"] == 1
+        assert status["is_buyer_list"] is True
+
+        assert await svc.get_import_status("req-missing", organization_id="org-1") == {
+            "status": "pending"
+        }
+        # Org isolation: another org cannot observe this import.
+        assert await svc.get_import_status("req-123", organization_id="org-2") == {
+            "status": "pending"
+        }
+
+    asyncio.run(run())
+
+
+def test_bulk_import_lead_request_id_is_idempotent():
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        leads = [BulkLeadItem(address="1 A St, Nashville, TN 37201", owner_name="A")]
+
+        first = await svc.bulk_import(
+            "Leads", leads, organization_id="org-1", request_id="req-leads"
+        )
+        assert first["imported_count"] == 1
+        assert db.campaign_lists[first["list_id"]]["import_request_id"] == "req-leads"
+
+        second = await svc.bulk_import(
+            "Leads", leads, organization_id="org-1", request_id="req-leads"
+        )
+        assert second["list_id"] == first["list_id"]
+        assert second["lead_ids"] == first["lead_ids"]
+        assert len(db.campaign_lists) == 1
+
+        status = await svc.get_import_status("req-leads", organization_id="org-1")
+        assert status["status"] == "completed"
+        assert status["is_buyer_list"] is False
+        assert status["imported_count"] == 1
+
+    asyncio.run(run())
+
+
+def test_router_bulk_import_failure_is_rfc7807_500_without_leaking():
+    async def run():
+        from leads.router import bulk_import_leads
+
+        class BoomDB(FakeDB):
+            def acquire(self):
+                raise RuntimeError("pg: relation secret_detail does not exist")
+
+        data = BulkImportRequest(
+            list_name="L",
+            leads=[{"address": "1 A St, Nashville, TN 37201"}],
+        )
+        try:
+            await bulk_import_leads(_request(BoomDB()), data, _user())
+            raise AssertionError("expected HTTPException")
+        except HTTPException as e:
+            assert e.status_code == 500
+            assert e.detail["type"] == "https://dba-system.example.com/errors/internal"
+            assert e.detail["status"] == 500
+            assert "secret_detail" not in e.detail["detail"]
+
+    asyncio.run(run())
+
+
+def test_router_bulk_import_status_completed_and_pending():
+    async def run():
+        from leads.router import bulk_import_status
+
+        db = FakeDB()
+        svc = LeadService(db)
+        leads = [
+            BulkLeadItem(
+                address="1 A St, Nashville, TN 37201", owner_name="A",
+                owner_phone="6155550001",
+            )
+        ]
+        result = await svc.bulk_import(
+            "Buyers", leads, organization_id="org-1",
+            is_buyer_list=True, request_id="req-status",
+        )
+
+        completed = await bulk_import_status(
+            _request(db), request_id="req-status", current_user=_user()
+        )
+        assert completed.status == "completed"
+        assert completed.list_id == result["list_id"]
+        assert completed.imported_count == 1
+        assert completed.is_buyer_list is True
+
+        pending = await bulk_import_status(
+            _request(db), request_id="req-other", current_user=_user()
+        )
+        assert pending.status == "pending"
+        assert pending.list_id is None
 
     asyncio.run(run())

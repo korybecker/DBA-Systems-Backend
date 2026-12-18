@@ -207,6 +207,10 @@ class FakeSourcingDB:
         if q.startswith("INSERT INTO lead_stage_history"):
             self.stage_history.extend(params_list)
             return None
+        if q.startswith("INSERT INTO buyers") or q.startswith("INSERT INTO buyer_markets"):
+            for params in params_list:
+                await self.execute(sql, *params)
+            return None
 
         raise AssertionError(f"FakeSourcingDB: unhandled executemany SQL: {q}")
 
@@ -229,14 +233,22 @@ class FakeSourcingDB:
             ]
         if q.startswith("SELECT phone_key FROM buyers"):
             wanted = set(params[0] or [])
-            org = params[1]
+            org = params[1] if len(params) > 1 else None
             return [
                 {"phone_key": buyer["phone_key"]}
                 for buyer in self.buyers
-                if buyer["phone_key"] in wanted
+                if buyer.get("phone_key") in wanted
                 and buyer.get("deleted_at") is None
-                and buyer.get("organization_id") == org
+                and (org is None or buyer.get("organization_id") == org)
             ]
+        if q.startswith("SELECT LOWER(email) AS email FROM buyers"):
+            wanted = {e.lower() for e in (params[0] or []) if e}
+            out = []
+            for buyer in self.buyers:
+                email = (buyer.get("email") or "").lower()
+                if email and email in wanted:
+                    out.append({"email": email})
+            return out
         if q.startswith("SELECT id FROM leads WHERE id = ANY"):
             wanted = set(params[0] or [])
             return [{"id": lead["id"]} for lead in self.leads if lead["id"] in wanted]
