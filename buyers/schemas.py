@@ -14,7 +14,8 @@ Covers:
 
 from __future__ import annotations
 
-from typing import Optional
+import json
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -192,8 +193,67 @@ class BuyerMarketResponse(BaseModel):
     state: str
 
 
+class BuyerIntelligenceResponse(BaseModel):
+    """One vendor source observation attached to a buyer (migration 078).
+
+    This is vendor-provided data, not manually verified buyer information:
+    `source_buyer_type` is the vendor's original classification and never
+    drives buyers.buyer_type. Missing vendor values stay None (unknown).
+    """
+
+    id: str
+    provider: str
+    source_buyer_type: Optional[str] = None
+    total_transactions: Optional[int] = None
+    avg_sale_price: Optional[float] = Field(
+        None, description="Vendor average sale price in dollars (stored as cents)"
+    )
+    properties_owned: Optional[int] = None
+    county: Optional[str] = None
+    last_transaction_date: Optional[str] = None
+    contact_name: Optional[str] = None
+    source_profile_url: Optional[str] = None
+    source_metadata: Optional[dict[str, Any]] = None
+    first_imported_at: Optional[str] = None
+    last_imported_at: Optional[str] = None
+    import_count: int = 1
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_cents_alias(cls, data: Any) -> Any:
+        """Accept service-layer rows keyed avg_sale_price_cents."""
+        if (
+            isinstance(data, dict)
+            and "avg_sale_price" not in data
+            and "avg_sale_price_cents" in data
+        ):
+            data = dict(data)
+            data["avg_sale_price"] = data.get("avg_sale_price_cents")
+        return data
+
+    @field_validator("avg_sale_price", mode="before")
+    @classmethod
+    def convert_avg_sale_to_dollars(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        return cents_to_dollars(v)
+
+    @field_validator("source_metadata", mode="before")
+    @classmethod
+    def parse_source_metadata(cls, v: Any) -> Optional[dict[str, Any]]:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            try:
+                parsed = json.loads(v)
+            except (TypeError, ValueError):
+                return None
+            return parsed if isinstance(parsed, dict) else None
+        return v if isinstance(v, dict) else None
+
+
 class BuyerResponse(BaseModel):
-    """Single buyer record with their markets and dialer state."""
+    """Single buyer record with markets, vendor intelligence and dialer state."""
 
     id: str
     organization_id: Optional[str] = None
@@ -212,6 +272,7 @@ class BuyerResponse(BaseModel):
     call_count: int = 0
     answered_count: int = 0
     markets: list[BuyerMarketResponse] = Field(default_factory=list)
+    intelligence: list[BuyerIntelligenceResponse] = Field(default_factory=list)
     created_at: str
     updated_at: str
 

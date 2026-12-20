@@ -1120,6 +1120,10 @@ class LeadService:
             "lead_ids": lead_ids,
             "request_id": request_id,
             "skipped_count": 0,
+            "created_count": status["imported_count"],
+            "enriched_count": 0,
+            "duplicate_count": 0,
+            "invalid_count": 0,
         }
 
     async def bulk_import(
@@ -1169,19 +1173,28 @@ class LeadService:
 
         if is_buyer_list:
             # Buyer lists are first-class buyer dialer queues now
-            # (migration 073): rows land in `buyers`, not `leads`.
+            # (migration 073): rows land in `buyers`, not `leads`. Structured
+            # vendor observations (migration 078) ride along as intelligence.
             from buyers.service import BuyerService
 
-            buyer_rows = [
-                {
+            buyer_rows = []
+            for item in leads:
+                intelligence = None
+                if item.intelligence is not None:
+                    intelligence = item.intelligence.model_dump()
+                    avg_cents = intelligence.pop("avg_sale_price", None)
+                    intelligence["avg_sale_price_cents"] = (
+                        int(round(avg_cents)) if avg_cents is not None else None
+                    )
+                buyer_rows.append({
                     "full_name": item.owner_name,
                     "phone": item.owner_phone,
                     "email": item.owner_email,
                     "address": item.address,
                     "lead_source": item.lead_source,
-                }
-                for item in leads
-            ]
+                    "source_url": item.source_url,
+                    "intelligence": intelligence,
+                })
             stats: dict = {}
             list_id, imported_count = await BuyerService(
                 self.db
@@ -1192,13 +1205,21 @@ class LeadService:
                 import_request_id=request_id,
                 stats=stats,
             )
+            invalid_count = int(stats.get("invalid_count", 0))
+            duplicate_count = int(stats.get("duplicate_count", 0))
             return {
                 "list_id": list_id,
                 "list_name": list_name,
                 "imported_count": imported_count,
                 "lead_ids": [],
                 "request_id": request_id,
-                "skipped_count": int(stats.get("skipped_count", 0)),
+                "skipped_count": int(
+                    stats.get("skipped_count", invalid_count + duplicate_count)
+                ),
+                "created_count": int(stats.get("created_count", imported_count)),
+                "enriched_count": int(stats.get("enriched_count", 0)),
+                "duplicate_count": duplicate_count,
+                "invalid_count": invalid_count,
             }
 
         # Acquire a dedicated connection from the pool for the transaction;
@@ -1223,6 +1244,10 @@ class LeadService:
             "lead_ids": lead_ids,
             "request_id": request_id,
             "skipped_count": 0,
+            "created_count": len(lead_ids),
+            "enriched_count": 0,
+            "duplicate_count": 0,
+            "invalid_count": 0,
         }
 
     # ==========================================================================

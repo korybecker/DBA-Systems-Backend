@@ -115,6 +115,7 @@ class FakeDB:
     def __init__(self):
         self.buyers = {}            # id -> row
         self.buyer_markets = {}     # id -> row
+        self.buyer_intelligence = {}  # id -> row (migration 078)
         self.leads = {}             # id -> row
         self.blast_queue = {}       # id -> row
         self.blast_recipients = {}  # id -> row
@@ -156,6 +157,31 @@ class FakeDB:
         self.buyer_markets[market_id] = {
             "id": market_id, "buyer_id": buyer_id, "city": city, "state": state,
             "created_at": _now(),
+        }
+
+    def add_intelligence(
+        self, intel_id, *, buyer_id, provider="propwire", org_id="org-1",
+        source_buyer_type="Flipper", total_transactions=None,
+        avg_sale_price_cents=None, properties_owned=None, county=None,
+        last_transaction_date=None, contact_name=None, source_profile_url=None,
+        source_metadata=None, first_imported_at=None, last_imported_at=None,
+        import_count=1,
+    ):
+        now = _now()
+        self.buyer_intelligence[intel_id] = {
+            "id": intel_id, "buyer_id": buyer_id, "organization_id": org_id,
+            "provider": provider, "source_buyer_type": source_buyer_type,
+            "total_transactions": total_transactions,
+            "avg_sale_price_cents": avg_sale_price_cents,
+            "properties_owned": properties_owned,
+            "county": county, "last_transaction_date": last_transaction_date,
+            "contact_name": contact_name,
+            "source_profile_url": source_profile_url,
+            "source_metadata": source_metadata,
+            "first_imported_at": first_imported_at or now,
+            "last_imported_at": last_imported_at or now,
+            "import_count": import_count,
+            "created_at": now, "updated_at": now, "deleted_at": None,
         }
 
     def add_lead(self, lead_id, *, org_id="org-1", address="123 Main St, Nashville, TN 37201",
@@ -254,6 +280,12 @@ class FakeDB:
         has_source = "source = " in q
         has_market = "buyer_markets bm" in q
         has_floor = "no_answer_count = (" in q
+        intel_min_tx = "li.total_transactions >=" in q
+        intel_max_tx = "li.total_transactions <=" in q
+        intel_min_props = "li.properties_owned >=" in q
+        intel_max_props = "li.properties_owned <=" in q
+        intel_min_avg = "li.avg_sale_price_cents >=" in q
+        intel_max_avg = "li.avg_sale_price_cents <=" in q
 
         idx = 0
         org_id = None
@@ -279,6 +311,32 @@ class FakeDB:
         market_city = market_state = None
         if has_market:
             market_city, market_state = params[idx], params[idx + 1]
+            idx += 2
+        intel_bounds = {}
+        for flag, key, field in (
+            (intel_min_tx, "min_tx", "total_transactions"),
+            (intel_max_tx, "max_tx", "total_transactions"),
+            (intel_min_props, "min_props", "properties_owned"),
+            (intel_max_props, "max_props", "properties_owned"),
+            (intel_min_avg, "min_avg", "avg_sale_price_cents"),
+            (intel_max_avg, "max_avg", "avg_sale_price_cents"),
+        ):
+            if flag:
+                intel_bounds[key] = (field, params[idx])
+                idx += 1
+
+        def latest_intel(buyer_id):
+            rows = [
+                r for r in self.buyer_intelligence.values()
+                if r.get("buyer_id") == buyer_id and r.get("deleted_at") is None
+            ]
+            if not rows:
+                return None
+            rows.sort(
+                key=lambda r: (r.get("last_imported_at") or "", r.get("id") or ""),
+                reverse=True,
+            )
+            return rows[0]
 
         rows: list[dict] = []
         for b in self.buyers.values():
@@ -306,6 +364,22 @@ class FakeDB:
                     if m["buyer_id"] == b["id"]
                 )
                 if not matches:
+                    continue
+            if intel_bounds:
+                intel = latest_intel(b["id"]) or {}
+                matched = True
+                for key, (field, bound) in intel_bounds.items():
+                    value = intel.get(field)
+                    if value is None:
+                        matched = False
+                        break
+                    if key.startswith("min") and value < bound:
+                        matched = False
+                        break
+                    if key.startswith("max") and value > bound:
+                        matched = False
+                        break
+                if not matched:
                     continue
             rows.append(dict(b))
         if has_floor and rows:
@@ -570,6 +644,18 @@ class FakeDB:
                 for m in self.buyer_markets.values()
                 if m["buyer_id"] in wanted
             ]
+        # _get_intelligence_for_buyers (migration 078)
+        if "FROM buyer_intelligence" in q and "buyer_id = ANY($1::TEXT[])" in q:
+            wanted = set(params[0])
+            rows = [
+                dict(r) for r in self.buyer_intelligence.values()
+                if r.get("buyer_id") in wanted and r.get("deleted_at") is None
+            ]
+            rows.sort(
+                key=lambda r: (r.get("last_imported_at") or "", r.get("id") or ""),
+                reverse=True,
+            )
+            return rows
         # match_buyers_for_lead
         if "SELECT DISTINCT b.id" in q:
             state, city, org_id = params[0], params[1], params[2]
@@ -601,10 +687,36 @@ class FakeDB:
                 if r["blast_id"] == params[0]
             ]
         # list_buyers page fetch
-        if "SELECT * FROM buyers WHERE" in q and "ORDER BY" in q:
+        if (
+            "SELECT * FROM buyers WHERE" in q
+            or "SELECT buyers.* FROM buyers LEFT JOIN LATERAL" in q
+        ) and "LIMIT $" in q:
             rows = self._filtered_buyer_rows(q, params[:-2])
-            if "last_contacted_at ASC NULLS LAST" in q:
+            if "ORDER BY last_contacted_at ASC NULLS LAST" in q:
                 rows.sort(key=lambda r: (r.get("last_contacted_at") is None, r.get("last_contacted_at") or ""))
+            elif "ORDER BY li." in q:
+                import re as _re
+                match = _re.search(r"ORDER BY (li\.\w+) (ASC|DESC) NULLS LAST", q)
+                sort_col = match.group(1).split(".")[-1] if match else None
+                descending = bool(match and match.group(2) == "DESC")
+
+                def _intel_val(row):
+                    intel_rows = [
+                        r for r in self.buyer_intelligence.values()
+                        if r.get("buyer_id") == row["id"] and r.get("deleted_at") is None
+                    ]
+                    if not intel_rows:
+                        return None
+                    intel_rows.sort(
+                        key=lambda r: (r.get("last_imported_at") or "", r.get("id") or ""),
+                        reverse=True,
+                    )
+                    return intel_rows[0].get(sort_col)
+
+                non_null = [r for r in rows if _intel_val(r) is not None]
+                nulls = [r for r in rows if _intel_val(r) is None]
+                non_null.sort(key=_intel_val, reverse=descending)
+                rows = non_null + nulls
             else:
                 rows.sort(key=lambda r: (r.get("last_contacted_at") or "", r["created_at"]), reverse=True)
             # params: (...where..., per_page, offset) — LIMIT $n OFFSET $n+1
@@ -803,6 +915,46 @@ class FakeDB:
                 "id": params[0], "buyer_id": params[1], "city": params[2],
                 "state": params[3], "created_at": params[4],
             }
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO buyer_intelligence"):
+            incoming = {
+                "source_buyer_type": params[4],
+                "total_transactions": params[5],
+                "avg_sale_price_cents": params[6],
+                "properties_owned": params[7],
+                "county": params[8],
+                "last_transaction_date": params[9],
+                "contact_name": params[10],
+                "source_profile_url": params[11],
+                "source_metadata": params[12],
+            }
+            existing = next(
+                (
+                    r for r in self.buyer_intelligence.values()
+                    if r["buyer_id"] == params[1]
+                    and r["provider"] == params[3]
+                    and r.get("deleted_at") is None
+                ),
+                None,
+            )
+            if existing is not None:
+                for key, value in incoming.items():
+                    if value is not None:
+                        existing[key] = value
+                existing["last_imported_at"] = params[13]
+                existing["updated_at"] = params[13]
+                existing["import_count"] = int(existing.get("import_count") or 1) + 1
+            else:
+                self.buyer_intelligence[params[0]] = {
+                    "id": params[0], "buyer_id": params[1],
+                    "organization_id": params[2], "provider": params[3],
+                    **incoming,
+                    "first_imported_at": params[13],
+                    "last_imported_at": params[13],
+                    "import_count": 1,
+                    "created_at": params[13], "updated_at": params[13],
+                    "deleted_at": None,
+                }
             return "INSERT 0 1"
         if q.startswith("INSERT INTO blast_queue"):
             # SQL inlines 'awaiting_approval' and sent_count 0: params are
@@ -2676,3 +2828,147 @@ def test_buyer_notes_schema_fields_validate():
         raise AssertionError("expected ValidationError")
     except ValidationError:
         pass
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 13. Buyer investment intelligence (migration 078 / Task 0.3)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_buyer_response_serializes_intelligence_and_missing_stays_unknown():
+    resp = BuyerResponse(
+        id="b-1", full_name="Jane", phone="555-0100", source="import",
+        created_at="t", updated_at="t",
+        intelligence=[{
+            "id": "i-1", "provider": "propwire",
+            "source_buyer_type": "Flipper",
+            "total_transactions": 12,
+            "avg_sale_price_cents": 16500000,
+            "properties_owned": 8,
+            "county": "DAVIDSON",
+            "source_profile_url": "https://propwire.com/x",
+            "source_metadata": '{"phone_slots": []}',
+            "first_imported_at": "t1", "last_imported_at": "t2",
+            "import_count": 2,
+        }, {
+            "id": "i-2", "provider": "propwire",
+            "total_transactions": None,
+            "avg_sale_price_cents": None,
+            "properties_owned": None,
+        }],
+    )
+    first = resp.intelligence[0]
+    assert first.avg_sale_price == 165000.0
+    assert first.total_transactions == 12
+    assert first.properties_owned == 8
+    assert first.source_metadata == {"phone_slots": []}
+    assert resp.intelligence[1].total_transactions is None
+    assert resp.intelligence[1].avg_sale_price is None
+    assert resp.intelligence[1].properties_owned is None
+    # Old records with no intelligence still serialize.
+    bare = BuyerResponse(
+        id="b-2", full_name="Old", phone="555-0101", source="manual",
+        created_at="t", updated_at="t",
+    )
+    assert bare.intelligence == []
+
+
+def test_list_buyers_filters_and_sorts_by_numeric_intelligence():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="one@example.com", full_name="One")
+        db.add_buyer("b-2", email="two@example.com", full_name="Two")
+        db.add_buyer("b-3", email="three@example.com", full_name="Three")
+        db.add_intelligence(
+            "i-1", buyer_id="b-1", total_transactions=12,
+            properties_owned=8, avg_sale_price_cents=16500000,
+        )
+        db.add_intelligence(
+            "i-2", buyer_id="b-2", total_transactions=5,
+            properties_owned=10, avg_sale_price_cents=30000000,
+        )
+        service = BuyerService(db)
+
+        rows, total = await service.list_buyers(
+            min_transactions=10, organization_id="org-1"
+        )
+        assert total == 1 and [r["id"] for r in rows] == ["b-1"]
+
+        rows, _ = await service.list_buyers(
+            max_transactions=6, organization_id="org-1"
+        )
+        assert [r["id"] for r in rows] == ["b-2"]
+
+        rows, _ = await service.list_buyers(
+            min_properties_owned=9, organization_id="org-1"
+        )
+        assert [r["id"] for r in rows] == ["b-2"]
+
+        rows, _ = await service.list_buyers(
+            min_avg_sale_price=200000, organization_id="org-1"
+        )
+        assert [r["id"] for r in rows] == ["b-2"]
+
+        rows, _ = await service.list_buyers(
+            max_avg_sale_price=170000, organization_id="org-1"
+        )
+        assert [r["id"] for r in rows] == ["b-1"]
+
+        # Unknown (NULL) intelligence is excluded from numeric bounds and
+        # sorts last rather than being treated as zero.
+        rows, _ = await service.list_buyers(
+            max_properties_owned=100, organization_id="org-1"
+        )
+        assert {r["id"] for r in rows} == {"b-1", "b-2"}
+
+        rows, _ = await service.list_buyers(
+            sort_by="total_transactions", sort_dir="desc",
+            organization_id="org-1",
+        )
+        assert [r["id"] for r in rows] == ["b-1", "b-2", "b-3"]
+
+        rows, _ = await service.list_buyers(
+            sort_by="total_transactions", sort_dir="asc",
+            organization_id="org-1",
+        )
+        assert [r["id"] for r in rows] == ["b-2", "b-1", "b-3"]
+
+        rows, _ = await service.list_buyers(
+            sort_by="avg_sale_price", sort_dir="desc",
+            organization_id="org-1",
+        )
+        assert [r["id"] for r in rows] == ["b-2", "b-1", "b-3"]
+        # Filtered page rows carry their intelligence payload.
+        assert rows[0]["intelligence"][0]["avg_sale_price_cents"] == 30000000
+
+        # Invalid sort_by is ignored safely (whitelist).
+        rows, _ = await service.list_buyers(
+            sort_by="evil; DROP TABLE buyers", organization_id="org-1"
+        )
+        assert len(rows) == 3
+
+    asyncio.run(run())
+
+
+def test_investment_metadata_survives_campaign_list_movement():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="one@example.com")
+        db.add_intelligence(
+            "i-1", buyer_id="b-1", total_transactions=12,
+            properties_owned=8, avg_sale_price_cents=16500000,
+            source_metadata='{"phone_slots": []}',
+        )
+        service = BuyerService(db)
+
+        moved = await service.move_buyer(
+            "b-1", "buyer-nurture-list", organization_id="org-1"
+        )
+        assert moved["list_id"] == "buyer-nurture-list"
+        assert len(moved["intelligence"]) == 1
+        intel = moved["intelligence"][0]
+        assert intel["total_transactions"] == 12
+        assert intel["properties_owned"] == 8
+        assert intel["avg_sale_price_cents"] == 16500000
+        # The observation is keyed by buyer, not list.
+        assert db.buyer_intelligence["i-1"]["buyer_id"] == "b-1"
+
+    asyncio.run(run())
