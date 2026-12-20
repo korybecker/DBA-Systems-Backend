@@ -3,16 +3,29 @@ backend/agents/schemas.py
 
 Pydantic models for Agent / Birddog Ledger endpoints.
 Based on SYSTEM_DESIGN.md Section 3.6.
+
+Task 0.7: agents may have no known email address. Synthetic @scraped.com
+placeholders are rejected on explicit operator/admin writes; webhook ingest
+accepts legacy bookmarklet payloads and ignores the placeholder there.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Optional, Literal
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from typing import Optional, Literal, Any
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from core.email import (
+    AGENT_EMAIL_STATUS_UNKNOWN,
+    AGENT_EMAIL_STATUS_UNVERIFIED,
+    assert_not_synthetic_email,
+    normalize_email_value,
+    validate_email_status_pair,
+)
 
 
 ConnectionStatus = Literal["Cold", "Nurture", "Active Deals"]
+EmailStatus = Literal["unknown", "unverified", "verified", "bounced"]
 
 
 class AgentSignupRequest(BaseModel):
@@ -43,9 +56,11 @@ class AgentSignupRequest(BaseModel):
     @classmethod
     def normalize_email(cls, v: Optional[str]) -> Optional[str]:
         """Lowercase emails so dedup is case-insensitive (matches operators.email)."""
-        if v is None:
-            return None
-        return str(v).strip().lower()
+        cleaned = normalize_email_value(v)
+        if cleaned is None:
+            raise ValueError("A real email address is required.")
+        assert_not_synthetic_email(cleaned)
+        return cleaned
 
     @field_validator("full_name", "phone", mode="before")
     @classmethod
@@ -89,7 +104,8 @@ class AgentCreateRequest(BaseModel):
     
     full_name: str
     phone: str
-    email: str
+    email: Optional[str] = None
+    email_status: Optional[EmailStatus] = None
     phone_secondary: Optional[str] = None
     phone_type: Optional[str] = None
     brokerage: Optional[str] = None
@@ -101,8 +117,20 @@ class AgentCreateRequest(BaseModel):
     
     @field_validator("email", mode="before")
     @classmethod
-    def lowercase_email(cls, v: str) -> str:
-        return v.lower().strip()
+    def lowercase_email(cls, v: Optional[str]) -> Optional[str]:
+        cleaned = normalize_email_value(v)
+        if cleaned is None:
+            return None
+        assert_not_synthetic_email(cleaned)
+        return cleaned
+
+    @model_validator(mode="after")
+    def validate_email_state(self):
+        try:
+            self.email_status = validate_email_status_pair(self.email, self.email_status)
+        except ValueError as exc:
+            raise ValueError(str(exc))
+        return self
     
     @field_validator("full_name", "phone", mode="before")
     @classmethod
@@ -122,6 +150,7 @@ class AgentUpdateRequest(BaseModel):
     full_name: Optional[str] = None
     phone: Optional[str] = None
     email: Optional[str] = None
+    email_status: Optional[EmailStatus] = None
     phone_secondary: Optional[str] = None
     phone_type: Optional[str] = None
     brokerage: Optional[str] = None
@@ -138,9 +167,21 @@ class AgentUpdateRequest(BaseModel):
     @field_validator("email", mode="before")
     @classmethod
     def lowercase_email(cls, v: Optional[str]) -> Optional[str]:
-        if v is not None:
-            return v.lower().strip()
-        return v
+        cleaned = normalize_email_value(v)
+        if cleaned is None:
+            return None
+        assert_not_synthetic_email(cleaned)
+        return cleaned
+
+    @model_validator(mode="after")
+    def validate_explicit_email_pair(self):
+        fields_set = getattr(self, "model_fields_set", set())
+        if "email" in fields_set and self.email_status is not None:
+            try:
+                validate_email_status_pair(self.email, self.email_status)
+            except ValueError as exc:
+                raise ValueError(str(exc))
+        return self
 
     @field_validator("licensed_state", mode="before")
     @classmethod
@@ -171,7 +212,8 @@ class AgentResponse(BaseModel):
     phone_secondary: Optional[str] = None
     phone_type: Optional[str] = None
     brokerage: Optional[str] = None
-    email: str
+    email: Optional[str] = None
+    email_status: str = AGENT_EMAIL_STATUS_UNKNOWN
     state_licensed: bool
     license_number: Optional[str]
     licensed_city: Optional[str] = None
@@ -201,6 +243,21 @@ class AgentResponse(BaseModel):
     # The Agent No-Answer list is a min-count rotation queue and the dialer
     # hides the No Answer action once this reaches AGENT_NO_ANSWER_COUNT_CAP.
     no_answer_count: int = 0
+
+    @model_validator(mode="before")
+    @classmethod
+    def infer_missing_email_status(cls, data: Any) -> Any:
+        """Backfill a sensible status for rows from fakes/older writers."""
+        if isinstance(data, dict):
+            values = dict(data)
+            if values.get("email_status") is None:
+                values["email_status"] = (
+                    AGENT_EMAIL_STATUS_UNVERIFIED
+                    if normalize_email_value(values.get("email"))
+                    else AGENT_EMAIL_STATUS_UNKNOWN
+                )
+            return values
+        return data
 
 
 class AgentNoAnswerRequest(BaseModel):

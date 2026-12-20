@@ -46,26 +46,47 @@ class MockDB:
         self.inserted_agent_ids = []
 
     async def fetchrow(self, query, *params):
+        include_deleted = "deleted_at IS NULL" not in query
         if "FROM agents WHERE email = $1" in query:
             email = params[0]
-            include_deleted = "deleted_at IS NULL" not in query
             for row in self.agents.values():
-                if row["email"] == email and (include_deleted or row["deleted_at"] is None):
+                if (row.get("email") == email
+                        and (include_deleted or row["deleted_at"] is None)):
                     return row
             return None
         if "phone_key = $1" in query and "FROM agents" in query:
             key = params[0]
+            exclude_broker = "COALESCE(phone_type, '') <> 'broker'" in query
             for row in sorted(self.agents.values(), key=lambda r: r["created_at"]):
-                if row["deleted_at"] is None and digits10(row["phone"]) == key:
+                if row["deleted_at"] is not None and not include_deleted:
+                    continue
+                if exclude_broker and (row.get("phone_type") or "") == "broker":
+                    continue
+                if digits10(row["phone"]) == key:
+                    return row
+            return None
+        if "license_number = $1" in query and "FROM agents" in query:
+            lic = params[0]
+            for row in sorted(self.agents.values(), key=lambda r: r["created_at"]):
+                if row["deleted_at"] is not None and not include_deleted:
+                    continue
+                if (row.get("license_number") or "") == lic:
                     return row
             return None
         if "lower(btrim(full_name)) = $1" in query:
             name = params[0]
+            brokerage = params[1] if "LIKE '%' || $2 || '%'" in query else None
             for row in sorted(self.agents.values(), key=lambda r: r["created_at"]):
-                if (row["deleted_at"] is None
-                        and row["email"].endswith("@scraped.com")
-                        and row["full_name"].strip().lower() == name):
-                    return row
+                if row["deleted_at"] is not None and not include_deleted:
+                    continue
+                if not (row.get("is_scraped") == 1
+                        or (row.get("email") or "").endswith("@scraped.com")):
+                    continue
+                if row["full_name"].strip().lower() != name:
+                    continue
+                if brokerage is not None and brokerage not in (row.get("brokerage") or "").lower():
+                    continue
+                return row
             return None
         if "FROM agents WHERE id = $1" in query:
             row = self.agents.get(params[0])
@@ -125,12 +146,20 @@ class MockDB:
                 "license_number": params[5], "connection_status": params[6],
                 "last_contacted_at": params[7], "created_at": params[8],
                 "updated_at": params[9], "list_id": params[10],
+                "source": params[13],
+                "phone_key": digits10(params[2]),
+                "phone_type": params[16],
+                "brokerage": params[17],
+                "email_status": params[18],
+                "is_scraped": params[19],
                 "deleted_at": None,
             }
-            # Emulate UNIQUE(email) across ALL rows incl. soft-deleted
-            for existing in self.agents.values():
-                if existing["email"] == row["email"]:
-                    raise Exception("duplicate key value violates unique constraint (email)")
+            # Emulate UNIQUE(email) across ALL rows incl. soft-deleted; NULLs
+            # are distinct in Postgres and must not collide.
+            if row["email"] is not None:
+                for existing in self.agents.values():
+                    if existing.get("email") == row["email"]:
+                        raise Exception("duplicate key value violates unique constraint (email)")
             self.agents[row["id"]] = row
             self.inserted_agent_ids.append(row["id"])
             return "INSERT 0 1"
@@ -145,6 +174,17 @@ class MockDB:
             return "INSERT 0 1"
         if "UPDATE agents SET deleted_at = NULL" in query:
             self.agents[params[1]]["deleted_at"] = None
+            return "UPDATE 1"
+        if query.strip().startswith("UPDATE agents") and "WHERE id =" in query:
+            import re
+            id_match = re.search(r"WHERE id = \$(\d+)", query)
+            set_part = query.split("WHERE", 1)[0]
+            agent_id = params[int(id_match.group(1)) - 1]
+            row = self.agents[agent_id]
+            for field, idx in re.findall(r"(\w+)\s*=\s*\$(\d+)", set_part):
+                row[field] = params[int(idx) - 1]
+            if "phone" in row:
+                row["phone_key"] = digits10(row["phone"])
             return "UPDATE 1"
         # A live market list found by name is adopted into the prune lifecycle.
         if "UPDATE campaign_lists" in query and "SET auto_prune = 1" in query:
@@ -186,12 +226,20 @@ def payload(address, name, email, phone):
     )
 
 
-def make_agent_row(agent_id, name, email, phone, deleted_at=None, created_at="2020-01-01"):
+def make_agent_row(agent_id, name, email, phone, deleted_at=None, created_at="2020-01-01",
+                   is_scraped=None, license_number=None, brokerage=None, phone_type=None,
+                   email_status="unverified"):
     return {
         "id": agent_id, "full_name": name, "phone": phone, "email": email,
-        "state_licensed": 0, "license_number": None, "connection_status": "Cold",
+        "email_status": email_status,
+        "state_licensed": 0, "license_number": license_number, "connection_status": "Cold",
         "last_contacted_at": None, "created_at": created_at, "updated_at": created_at,
         "list_id": None, "deleted_at": deleted_at,
+        # Legacy rows with placeholder emails are scraped by definition unless
+        # the test says otherwise.
+        "is_scraped": (1 if is_scraped is None and (email or "").endswith("@scraped.com")
+                       else int(bool(is_scraped))),
+        "phone_key": digits10(phone), "phone_type": phone_type, "brokerage": brokerage,
     }
 
 

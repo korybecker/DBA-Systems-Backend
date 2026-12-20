@@ -214,7 +214,7 @@ class MockDB:
             }
         if q.startswith(
             "SELECT id, organization_id, do_not_contact, deleted_at, "
-            "email, phone FROM agents WHERE id = $1"
+            "email, phone, email_status FROM agents WHERE id = $1"
         ):
             row = self.agents.get(str(params[0]))
             if row is None:

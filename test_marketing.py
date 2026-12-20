@@ -145,9 +145,11 @@ class FakeDB:
         self.leads[lead_id] = {"id": lead_id, "address": address, "organization_id": org, "deleted_at": None}
 
     def add_agent(self, agent_id, *, full_name="Agent Ann", email="ann@example.com",
-                  do_not_contact=0, org="org-1", deleted_at=None):
+                  do_not_contact=0, org="org-1", deleted_at=None,
+                  email_status="unverified"):
         self.agents[agent_id] = {
             "id": agent_id, "full_name": full_name, "email": email,
+            "email_status": email_status,
             "do_not_contact": do_not_contact, "organization_id": org, "deleted_at": deleted_at,
         }
 
@@ -205,7 +207,7 @@ class FakeDB:
         # central communication eligibility
         if q.startswith(
             "SELECT id, organization_id, do_not_contact, deleted_at, "
-            "email, phone FROM agents WHERE id = $1"
+            "email, phone, email_status FROM agents WHERE id = $1"
         ):
             row = self.agents.get(params[0])
             if not row:

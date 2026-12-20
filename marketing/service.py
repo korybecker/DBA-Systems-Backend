@@ -39,14 +39,17 @@ from communications.eligibility import (
     CHANNEL_EMAIL,
     PURPOSE_INTERNAL,
     PURPOSE_PROMOTIONAL,
+    REASON_BOUNCED,
     REASON_CONSENT_REVOKED,
     REASON_DO_NOT_CONTACT,
+    REASON_SYNTHETIC_EMAIL,
     REASON_UNSUBSCRIBED,
     SCOPE_MARKETING,
     CommunicationEligibilityService,
 )
 from core.address import street_of
 from core.db import transaction
+from core.email import is_synthetic_placeholder_email
 from core.money import cents_to_dollars, dollars_to_cents
 from marketing.tasks import process_marketing_sends
 
@@ -370,6 +373,9 @@ class MarketingService:
         entry = dict(row)
         entry["params"] = _parse_params(entry.get("params_json"))
         entry["has_document"] = bool(entry.get("document_storage_key"))
+        # Never expose legacy generated placeholders through the API.
+        if is_synthetic_placeholder_email(entry.get("agent_email")):
+            entry["agent_email"] = None
         return entry
 
     async def create_entry(
@@ -1575,6 +1581,8 @@ class MarketingService:
                 email = (agent.get("email") or "").strip()
                 if not email:
                     skipped.append({"email": agent.get("full_name") or agent["id"], "reason": "no_email"})
+                elif is_synthetic_placeholder_email(email):
+                    skipped.append({"email": email, "reason": "invalid_email"})
                 elif agent.get("do_not_contact"):
                     skipped.append({"email": email, "reason": "do_not_contact"})
                 elif email.lower() in await self._unsubscribed_emails([email]):
@@ -1643,6 +1651,10 @@ class MarketingService:
             return "do_not_contact"
         if reason in (REASON_UNSUBSCRIBED, REASON_CONSENT_REVOKED):
             return "unsubscribed"
+        if reason == REASON_SYNTHETIC_EMAIL:
+            return "invalid_email"
+        if reason == REASON_BOUNCED:
+            return "bounced"
         if reason == "campaign_restricted":
             return "campaign_restricted"
         return "suppressed"
@@ -1686,6 +1698,10 @@ class MarketingService:
         if not _looks_like_email(recipient):
             raise MarketingValidationError(
                 "Enter a valid test recipient email — a test send only emails that one address."
+            )
+        if is_synthetic_placeholder_email(recipient):
+            raise MarketingValidationError(
+                "Generated placeholder email addresses cannot receive email — enter a real test recipient."
             )
 
         name = await self._name_for_email(audience, recipient)
@@ -1763,7 +1779,7 @@ class MarketingService:
             params.append(organization_id)
         row = await self.db.fetchrow(
             f"""
-            SELECT id, full_name, email,
+            SELECT id, full_name, email, email_status,
                    COALESCE(do_not_contact, 0) AS do_not_contact, organization_id
             FROM agents
             WHERE id = $1 AND deleted_at IS NULL{org_clause}

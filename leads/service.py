@@ -27,6 +27,12 @@ import asyncpg
 from agents.service import AgentService
 from core.address import parse_address_market
 from core.db import transaction
+from core.email import (
+    AGENT_EMAIL_STATUS_UNKNOWN,
+    AGENT_EMAIL_STATUS_UNVERIFIED,
+    is_synthetic_placeholder_email,
+    normalize_email_value,
+)
 from core.models import ADDRESS_FALLBACK, DEFAULT_ORG_ID
 from core.phone import phone_key
 from core.lead_events import record_initial_stage
@@ -99,16 +105,16 @@ def _normalize_address(value: Optional[str]) -> str:
     return " ".join(str(value or "").strip().lower().split())
 
 
-def _scraped_placeholder_email(name: str, phone: Optional[str]) -> str:
+def _real_email_or_none(value: Optional[str]) -> Optional[str]:
+    """Normalize an incoming email, treating legacy @scraped.com placeholders as absent.
+
+    Backward compatibility for older installed bookmarklets that still submit
+    generated placeholder addresses: they are ignored rather than stored.
     """
-    Deterministic placeholder email for scraped agents whose source exposes no
-    email address. The email column is NOT NULL UNIQUE, so every scraped agent
-    needs one; phone last-10 keeps it unique per source identity.
-    """
-    slug = "".join(ch.lower() if ch.isalnum() else "." for ch in (name or "agent"))
-    slug = ".".join(part for part in slug.split(".") if part) or "agent"
-    digits = "".join(ch for ch in (phone or "") if ch.isdigit())[-10:]
-    return f"{slug}.{digits}@scraped.com" if digits else f"{slug}@scraped.com"
+    cleaned = normalize_email_value(value)
+    if cleaned is None or is_synthetic_placeholder_email(cleaned):
+        return None
+    return cleaned
 
 
 async def insert_leads_into_list(
@@ -1452,9 +1458,12 @@ class LeadService:
 
             # Existing agents stay where they are: a directory import must not
             # move a confirmed active agent into the unconfirmed queue.
+            real_email = _real_email_or_none(item.email)
             existing = await agent_service.get_agent_by_email(
-                (item.email or "").lower(), include_deleted=True
-            ) if item.email else None
+                real_email, include_deleted=True
+            ) if real_email else None
+            if not existing and item.license:
+                existing = await agent_service.get_agent_by_license(item.license)
             if not existing:
                 existing = await agent_service.get_agent_by_phone(item.phone or "")
             if not existing:
@@ -1479,7 +1488,7 @@ class LeadService:
                 })
                 continue
 
-            pending.append((item, name))
+            pending.append((item, name, real_email))
 
         if not pending:
             return {
@@ -1493,15 +1502,17 @@ class LeadService:
 
         list_id = await self.get_or_create_agent_directory_list(list_name, org_id)
 
-        for item, name in pending:
-            email = (item.email or "").lower() or _scraped_placeholder_email(
-                name, item.phone
-            )
+        for item, name, real_email in pending:
             try:
                 agent_id = await agent_service.create_agent(
                     {
                         "full_name": name,
-                        "email": email,
+                        "email": real_email,
+                        "email_status": (
+                            AGENT_EMAIL_STATUS_UNVERIFIED
+                            if real_email
+                            else AGENT_EMAIL_STATUS_UNKNOWN
+                        ),
                         "phone": item.phone,
                         "phone_secondary": item.phone_secondary,
                         "phone_type": "directory",
@@ -1510,6 +1521,7 @@ class LeadService:
                         "connection_status": "Cold",
                         "list_id": list_id,
                         "source": source,
+                        "is_scraped": 1,
                     },
                     organization_id=org_id,
                 )
@@ -1554,25 +1566,32 @@ class LeadService:
         the outcome the bookmarklet needs (created/existing, phone enriched).
 
         Match order (first match wins):
-          1. exact email (placeholder emails are deterministic per scrape)
+          1. exact email (real addresses only; legacy @scraped.com placeholders
+             from older bookmarklets are ignored and treated as absent)
           2. license number (strongest non-email identity)
-          3. direct phone (digit-normalized)
+          3. direct phone (digit-normalized; broker-phone primary rows excluded)
           4. normalized name + brokerage (scraped agents only)
           5. normalized name only (scraped agents, last resort)
 
         Broker/office phones are deliberately NEVER an identity key: every
         agent at one brokerage can share that number. They are stored as the
         secondary phone (or the primary only when no direct number exists).
+
+        New scraped agents without a real email are stored with email=NULL and
+        email_status='unknown' — no synthetic placeholder is fabricated.
         """
         agent_service = AgentService(self.db)
         direct_key = phone_key(agent_phone)
         broker_key = phone_key(agent_broker_phone)
-        email = (agent_email or "").strip().lower()
-        if not email:
-            email = _scraped_placeholder_email(agent_name, agent_phone or agent_broker_phone)
+        incoming_email = _real_email_or_none(agent_email)
 
-        existing_agent = await agent_service.get_agent_by_email(email, include_deleted=True)
-        matched_by = "email" if existing_agent else None
+        existing_agent = None
+        matched_by = None
+        if incoming_email:
+            existing_agent = await agent_service.get_agent_by_email(
+                incoming_email, include_deleted=True
+            )
+            matched_by = "email" if existing_agent else None
 
         if existing_agent is None and agent_license:
             existing_agent = await agent_service.get_agent_by_license(agent_license)
@@ -1595,6 +1614,29 @@ class LeadService:
             existing_agent = await agent_service.get_scraped_agent_by_name(agent_name)
             if existing_agent:
                 matched_by = "name"
+
+        # Trashed agents have no placeholder email to match anymore; fall back
+        # to the same strong identifiers (license, direct phone, name+brokerage)
+        # including soft-deleted rows so re-scraping restores them in place
+        # instead of creating a duplicate.
+        if existing_agent is None and agent_license:
+            existing_agent = await agent_service.get_agent_by_license(
+                agent_license, include_deleted=True
+            )
+            if existing_agent:
+                matched_by = "license_restore"
+        if existing_agent is None and direct_key:
+            existing_agent = await agent_service.get_agent_by_phone(
+                agent_phone or "", include_deleted=True
+            )
+            if existing_agent:
+                matched_by = "phone_restore"
+        if existing_agent is None:
+            existing_agent = await agent_service.get_scraped_agent_by_name_and_brokerage(
+                agent_name, agent_broker, include_deleted=True
+            )
+            if existing_agent:
+                matched_by = "name_brokerage_restore"
 
         if existing_agent:
             restored = False
@@ -1644,17 +1686,13 @@ class LeadService:
                 ):
                     updates["phone_secondary"] = agent_broker_phone
 
-            # Only replace a synthetic scraped email with a REAL email. Two
-            # synthetic placeholders are both disposable; rewriting one to the
-            # other is noise and can trip the UNIQUE(email) path for no benefit.
-            existing_email = (existing_agent.get("email") or "").lower()
-            if (
-                email
-                and not email.endswith("@scraped.com")
-                and email != existing_email
-                and (not existing_email or existing_email.endswith("@scraped.com"))
-            ):
-                updates["email"] = email
+            # Only fill a missing email (or replace a legacy synthetic
+            # placeholder) with a REAL email. Never overwrite an existing real
+            # address with a different scraped one.
+            existing_email = _real_email_or_none(existing_agent.get("email"))
+            if incoming_email and not existing_email:
+                updates["email"] = incoming_email
+                updates["email_status"] = AGENT_EMAIL_STATUS_UNVERIFIED
                 email_filled = True
 
             if agent_license and not existing_agent.get("license_number"):
@@ -1671,6 +1709,7 @@ class LeadService:
                     # Real email already belongs to another row; keep the
                     # contact/phone enrichment and skip only the email update.
                     updates.pop("email", None)
+                    updates.pop("email_status", None)
                     email_filled = False
                     if updates:
                         await agent_service.update_agent(
@@ -1713,7 +1752,12 @@ class LeadService:
         agent_id = await agent_service.create_agent(
             {
                 "full_name": agent_name,
-                "email": email,
+                "email": incoming_email,
+                "email_status": (
+                    AGENT_EMAIL_STATUS_UNVERIFIED
+                    if incoming_email
+                    else AGENT_EMAIL_STATUS_UNKNOWN
+                ),
                 "phone": primary_phone,
                 "phone_secondary": secondary_phone,
                 "phone_type": primary_type,
@@ -1722,6 +1766,7 @@ class LeadService:
                 "connection_status": "Cold",
                 "list_id": list_id,
                 "source": source or "Zillow",
+                "is_scraped": 1,
             },
             organization_id=organization_id or DEFAULT_ORG_ID,
         )
@@ -1730,9 +1775,7 @@ class LeadService:
             "created": True,
             "restored": False,
             "phone_filled": bool(primary_type),
-            "email_filled": bool(
-                agent_email and not agent_email.lower().endswith("@scraped.com")
-            ),
+            "email_filled": bool(incoming_email),
             "phone_type": primary_type,
             "agent_name": agent_name,
             "matched_by": None,
@@ -1802,7 +1845,12 @@ class LeadService:
         }
 
         agent_result = None
-        if data.agent_id is None and data.agent_name and (data.agent_phone or data.agent_broker_phone or data.agent_email):
+        if data.agent_id is None and data.agent_name and (
+            data.agent_phone
+            or data.agent_broker_phone
+            or data.agent_email
+            or data.agent_license
+        ):
             agent_result = await self.resolve_scraped_agent(
                 agent_name=data.agent_name,
                 agent_email=data.agent_email,

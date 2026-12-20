@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncpg
 
+from core.email import is_synthetic_placeholder_email
 from events.service import EventService
 
 
@@ -102,7 +103,11 @@ class CalendarService:
                 "listed_price": listed_price_dollars,
                 "lead_source": row["lead_source"], "lead_notes": row["lead_notes"],
                 "agent_name": row["agent_name"], "agent_phone": row["agent_phone"],
-                "agent_email": row["agent_email"],
+                "agent_email": (
+                    None
+                    if is_synthetic_placeholder_email(row["agent_email"])
+                    else row["agent_email"]
+                ),
                 "buyer_name": row.get("buyer_name"), "buyer_phone": row.get("buyer_phone"),
                 "buyer_email": row.get("buyer_email"),
                 "recurrence_id": row["recurrence_id"], "recurrence_start": row["recurrence_start"],

@@ -20,7 +20,19 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from core.email import assert_not_synthetic_email
+
+
+def _reject_synthetic_recipient(value: Optional[str]) -> Optional[str]:
+    """Normalize a party email and reject known @scraped.com placeholders."""
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if cleaned:
+        assert_not_synthetic_email(cleaned, field="Email")
+    return cleaned
 
 
 class CreativeTermsMixin(BaseModel):
@@ -211,6 +223,11 @@ class DraftOfferRequest(DocumentCustomizationMixin, ContractTermsOptionsMixin, C
         ),
     )
 
+    @field_validator("seller_email", "agent_email", mode="before")
+    @classmethod
+    def _reject_synthetic_party_emails(cls, value: Optional[str]) -> Optional[str]:
+        return _reject_synthetic_recipient(value)
+
     @model_validator(mode="after")
     def _recipient_required(self):
         """A draft is an email: at least one address must be supplied. The
@@ -240,6 +257,11 @@ class SendOfferRequest(DocumentCustomizationMixin, ContractTermsOptionsMixin, Cr
     agent_name: Optional[str] = None
     agent_email: Optional[str] = None
     require_agent_signature: bool = False
+
+    @field_validator("seller_email", "agent_email", mode="before")
+    @classmethod
+    def _reject_synthetic_party_emails(cls, value: Optional[str]) -> Optional[str]:
+        return _reject_synthetic_recipient(value)
 
     @model_validator(mode="after")
     def _agent_fields_required_when_signature_requested(self):
