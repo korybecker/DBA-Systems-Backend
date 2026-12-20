@@ -687,3 +687,25 @@ async def test_dispatch_unknown_report_type_is_noop():
     summary = await reports_tasks.dispatch_report("made_up_report", db)
     assert summary["orgs_processed"] == 0
     assert summary["emails_sent"] == 0
+
+
+@pytest.mark.asyncio
+async def test_weekly_team_performance_includes_buyer_dial_breakdown():
+    class TeamReportDB:
+        async def fetch(self, query, *params):
+            q = " ".join(query.split())
+            if "SELECT id, username, first_name, last_name FROM operators" in q:
+                return [{"id": "op-1", "username": "rep",
+                         "first_name": "Riley", "last_name": "Rep"}]
+            if "COUNT(*) AS dials_count" in q:
+                return [{"operator_id": "rep", "dials_count": 5,
+                         "buyer_dials_count": 2, "talk_time_seconds": 130}]
+            return []
+
+    subject, html_body = await reports_tasks._build_weekly_team_performance(
+        TeamReportDB(), "org-1", "Test Org"
+    )
+    assert "Team Performance" in subject
+    assert "<th>Buyer Dials</th>" in html_body
+    assert ">2</td>" in html_body
+    assert "2:10" in html_body

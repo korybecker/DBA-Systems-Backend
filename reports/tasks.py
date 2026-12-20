@@ -295,6 +295,7 @@ async def _build_weekly_team_performance(
                 f"<tr>"
                 f"<td style='padding:8px;'><strong>{html.escape(op.get('operator_name') or 'Unknown')}</strong></td>"
                 f"<td style='padding:8px; text-align:center;'>{op.get('dials_count') or 0}</td>"
+                f"<td style='padding:8px; text-align:center;'>{op.get('buyer_dials_count') or 0}</td>"
                 f"<td style='padding:8px; text-align:center;'>{talk_display}</td>"
                 f"<td style='padding:8px; text-align:center;'>{op.get('leads_claimed') or 0}</td>"
                 f"<td style='padding:8px; text-align:center;'>{op.get('leads_converted') or 0}</td>"
@@ -304,7 +305,7 @@ async def _build_weekly_team_performance(
         <table border="1" cellpadding="8" cellspacing="0" style="border-collapse:collapse; border: 1px solid #ddd; width: 100%;">
         <thead>
         <tr style="background-color: #f4f4f4;">
-        <th>Operator</th><th>Dials</th><th>Talk Time</th><th>Leads Claimed</th><th>Converted</th>
+        <th>Operator</th><th>Dials</th><th>Buyer Dials</th><th>Talk Time</th><th>Leads Claimed</th><th>Converted</th>
         </tr>
         </thead>
         <tbody>

@@ -43,6 +43,8 @@ from asyncpg import exceptions as asyncpg_exceptions
 from fastapi import BackgroundTasks
 
 from buyers.schemas import (
+    BUYER_QUALIFICATION_ACTIVE_DEALS,
+    BUYER_QUALIFYING_SOURCES,
     MISSING_BUYER_ASKING_PRICE,
     MISSING_RECIPIENTS,
     SALE_BASIS_ASSIGNABLE_CONTRACT,
@@ -505,6 +507,21 @@ class BuyerService:
     # BUYER CRUD
     # ==========================================================================
 
+    async def _mark_qualified(
+        self, buyer_id: str, qualification_source: str, now: str
+    ) -> None:
+        """Stamp the first explicit qualification event; never overwrite it."""
+        await self.db.execute(
+            """
+            UPDATE buyers
+            SET qualified_at = COALESCE(NULLIF(qualified_at, ''), $1),
+                qualification_source = COALESCE(qualification_source, $2)
+            WHERE id = $3 AND deleted_at IS NULL
+              AND NULLIF(qualified_at, '') IS NULL
+            """,
+            now, qualification_source, buyer_id,
+        )
+
     async def create_buyer(
         self,
         full_name: str,
@@ -556,6 +573,13 @@ class BuyerService:
             mailing_address, mailing_city, mailing_state, mailing_zip
         )
         market_provenance = _default_market_provenance(source)
+        # Explicit qualification paths stamp qualified_at at creation. CSV
+        # imports never come through create_buyer (they use
+        # _import_buyers_with_conn) and stay unqualified; this guard keeps any
+        # direct caller that passes source='import' unqualified too.
+        qualifies_now = source in BUYER_QUALIFYING_SOURCES
+        qualified_at = now if qualifies_now else None
+        qualification_source = source if qualifies_now else None
 
         existing = None
         if email:
@@ -579,14 +603,17 @@ class BuyerService:
                     list_id = $9,
                     origin_lead_id = COALESCE($10, origin_lead_id),
                     origin_lead_source = COALESCE($11, origin_lead_source),
-                    mailing_address = $12, mailing_city = $13,
-                    mailing_state = $14, mailing_zip = $15,
+                    qualified_at = COALESCE(NULLIF(qualified_at, ''), $12),
+                    qualification_source = COALESCE(qualification_source, $13),
+                    mailing_address = $14, mailing_city = $15,
+                    mailing_state = $16, mailing_zip = $17,
                     deleted_at = NULL
-                WHERE id = $16
+                WHERE id = $18
                 """,
                 full_name, phone, email, source, buyer_type, nationwide_flag,
                 now, facebook_url, list_id,
                 origin_lead_id, origin_lead_source,
+                qualified_at, qualification_source,
                 mailing_address, mailing_city, mailing_state, mailing_zip,
                 buyer_id,
             )
@@ -611,10 +638,12 @@ class BuyerService:
                             source, buyer_type, is_nationwide, list_id,
                             created_at, updated_at, facebook_url,
                             origin_lead_id, origin_lead_source,
-                            mailing_address, mailing_city, mailing_state, mailing_zip
+                            mailing_address, mailing_city, mailing_state, mailing_zip,
+                            qualified_at, qualification_source
                         ) VALUES (
                             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10,
-                            $11, $12, $13, $14, $15, $16, $17
+                            $11, $12, $13, $14, $15, $16, $17,
+                            $18, $19
                         )
                         """,
                         buyer_id, organization_id, full_name, phone,
@@ -622,6 +651,7 @@ class BuyerService:
                         nationwide_flag, list_id, now, facebook_url,
                         origin_lead_id, origin_lead_source,
                         mailing_address, mailing_city, mailing_state, mailing_zip,
+                        qualified_at, qualification_source,
                     )
                     market_rows = _market_insert_rows(
                         buyer_id, markets, now, default_provenance=market_provenance
@@ -747,6 +777,19 @@ class BuyerService:
                 """,
                 lead_id, lead.get("lead_source"), buyer["id"],
             )
+            # Explicit "Qualify to Buyer" is a durable qualification event even
+            # when the upgrade lands on an existing unqualified contact.
+            if not buyer.get("qualified_at"):
+                await self._mark_qualified(
+                    buyer["id"],
+                    "dialer",
+                    datetime.now(timezone.utc).isoformat(),
+                )
+            refreshed = await self.get_buyer_by_id(
+                buyer["id"], organization_id=lead_org
+            )
+            if refreshed is not None:
+                buyer = refreshed
 
         # The upgrade moves the prospect out of the prospect pool (soft-delete;
         # the row is restorable from the trash page).
@@ -1424,6 +1467,12 @@ class BuyerService:
             )
         if int(status.split()[-1]) == 0:
             return None
+        # Moving into Active Deals is the explicit qualification action for a
+        # buyer contact. First qualification is preserved across later queue
+        # moves (Nurture / No Answer / back to Active Deals) because the
+        # helper only stamps rows whose qualified_at is still empty.
+        if list_id == BUYER_ACTIVE_DEALS_LIST_ID:
+            await self._mark_qualified(buyer_id, BUYER_QUALIFICATION_ACTIVE_DEALS, now)
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
 
     async def record_no_answer(

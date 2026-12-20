@@ -202,14 +202,6 @@ class FakeSourcesDB:
                     "dials": 0, "inbound_calls": 0, "conversations": 0,
                 },
                 {
-                    "population": "buyer", "lead_source": "Propwire Buyer",
-                    "leads": 8, "drafts": 0, "drafts_converted": 0,
-                    "offers": 0, "contracts": 0, "avg_days_to_offer": None,
-                    "avg_days_listing_to_draft": None,
-                    "avg_days_draft_to_offer": None,
-                    "dials": 20, "inbound_calls": 0, "conversations": 5,
-                },
-                {
                     "population": "excluded", "lead_source": "Permit",
                     "leads": 2, "drafts": 0, "drafts_converted": 0,
                     "offers": 0, "contracts": 0, "avg_days_to_offer": None,
@@ -218,8 +210,23 @@ class FakeSourcesDB:
                     "dials": 0, "inbound_calls": 0, "conversations": 0,
                 },
             ]
-        if q.startswith("SELECT") and "qualified_buyers" in q:
-            return [{"lead_source": "Propwire Buyer", "qualified_buyers": 2}]
+        if q.startswith("SELECT") and "AS buyer_contacts" in q and "LEFT JOIN call_logs c ON c.buyer_id" in q:
+            return [
+                {
+                    "lead_source": "Propwire Buyer", "buyer_contacts": 8,
+                    "qualified_buyers": 2, "dials": 20, "inbound_calls": 0,
+                    "conversations": 5,
+                },
+            ]
+        if q.startswith("SELECT") and "NOT EXISTS" in q and "FROM leads l" in q:
+            return [
+                {
+                    "lead_source": "Buyers", "buyer_contacts": 1,
+                    "dials": 0, "inbound_calls": 0, "conversations": 0,
+                },
+            ]
+        if q.startswith("SELECT") and "AS qualified_in_period" in q and "FROM buyers b" in q:
+            return [{"lead_source": "Propwire Buyer", "qualified_in_period": 1}]
         if q.startswith("SELECT") and "COALESCE(a.source, 'Unknown')" in q:
             return [
                 {
@@ -229,6 +236,16 @@ class FakeSourcesDB:
                 },
             ]
         raise AssertionError(f"Unexpected fetch: {q}")
+
+    async def fetchrow(self, query, *params):
+        q = " ".join(query.split())
+        if q.startswith("SELECT COUNT(*) FILTER (WHERE deleted_at IS NULL) AS total_buyers"):
+            return {
+                "total_buyers": 10,
+                "qualified_buyers": 2,
+                "qualified_in_period": 1,
+            }
+        raise AssertionError(f"Unexpected fetchrow: {q}")
 
 
 def test_sources_are_split_by_population():
@@ -249,9 +266,24 @@ def test_sources_are_split_by_population():
     assert listing[0]["draft_rate"] == 0.5
     assert listing[0]["draft_to_offer_rate"] == 1 / 3
 
-    assert [r["lead_source"] for r in buyer] == ["Propwire Buyer"]
-    assert buyer[0]["qualified_buyers"] == 2
-    assert buyer[0]["qualification_rate"] == 0.25
+    by_source = {r["lead_source"]: r for r in buyer}
+    propwire = by_source["Propwire Buyer"]
+    assert propwire["buyer_contacts"] == 8
+    assert propwire["qualified_buyers"] == 2
+    assert propwire["qualified_in_period"] == 1
+    assert propwire["qualification_rate"] == 0.25
+    assert propwire["contact_rate"] == 0.25
+    # Unmigrated buyer-intent leads remain contacts only (never qualified).
+    assert by_source["Buyers"]["buyer_contacts"] == 1
+    assert by_source["Buyers"]["qualified_buyers"] == 0
+
+    # Current inventory vs events in the selected period are explicit.
+    assert result["buyer_pipeline"] == {
+        "total_buyers": 10,
+        "qualified_buyers": 2,
+        "unqualified_buyers": 8,
+        "qualified_in_period": 1,
+    }
 
     # AGENT-type lists (sourcing destination=agent) are excluded entirely.
     all_sources = {r["lead_source"] for r in seller + listing + buyer}
