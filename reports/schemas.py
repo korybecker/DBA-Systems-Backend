@@ -52,7 +52,7 @@ REPORT_CATALOG: dict[str, dict[str, object]] = {
     },
     "weekly_team_performance": {
         "label": "Team Performance",
-        "description": "Per-operator dials, talk time, leads claimed, and conversions.",
+        "description": "Per-operator dials (including buyer-dial breakdown), talk time, leads claimed, and conversions.",
         "default_schedule": "weekly",
         "allowed_schedules": ("weekly", "monthly"),
     },

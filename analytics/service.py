@@ -86,7 +86,7 @@ class AnalyticsService:
         return {"period": period, "period_start": start, "period_end": end, **data}
 
     async def get_sources_by_period(self, period: Period, organization_id: Optional[str] = None) -> dict:
-        """Source ROI for the leads/agents/buyers acquired in `period`."""
+        """Source performance for the leads/agents/buyers acquired in `period`."""
         start, end = period_bounds(period)
         data = await self.get_sources(start, end, organization_id=organization_id)
         return {"period": period, "period_start": start, "period_end": end, **data}
@@ -163,11 +163,12 @@ class AnalyticsService:
         usernames = [o["username"] for o in ops]
         op_ids = [o["id"] for o in ops]
 
-        # Dials + talk time (outbound calls only).
+        # Dials + talk time (outbound calls only) and buyer dial breakdown.
         call_rows = await self.db.fetch(
             """
             SELECT operator_id,
                    COUNT(*) AS dials_count,
+                   COUNT(*) FILTER (WHERE buyer_id IS NOT NULL) AS buyer_dials_count,
                    COALESCE(SUM(COALESCE(duration, 0)), 0) AS talk_time_seconds
             FROM call_logs
             WHERE direction = 'outbound'
@@ -221,6 +222,7 @@ class AnalyticsService:
                 "operator_id": op["id"],
                 "operator_name": _display_name(op),
                 "dials_count": dials["dials_count"] if dials else 0,
+                "buyer_dials_count": (dials.get("buyer_dials_count") or 0) if dials else 0,
                 "talk_time_seconds": dials["talk_time_seconds"] if dials else 0,
                 "leads_claimed": claimed_by_id.get(op["id"], 0),
                 "leads_converted": conv_by_username.get(op["username"], 0),
@@ -261,17 +263,36 @@ class AnalyticsService:
         calls = await self.db.fetchrow(
             f"""
             SELECT
+                -- Outbound categories are mutually exclusive and sum to
+                -- total_dials: buyer takes precedence over agent, then prospect.
                 COUNT(*) FILTER (
-                    WHERE direction = 'outbound' AND agent_id IS NULL AND buyer_id IS NULL
+                    WHERE direction = 'outbound' AND buyer_id IS NULL AND agent_id IS NULL
                 ) AS prospect_dials,
-                COUNT(*) FILTER (WHERE direction = 'outbound' AND agent_id IS NOT NULL) AS agent_dials,
+                COUNT(*) FILTER (
+                    WHERE direction = 'outbound' AND buyer_id IS NULL AND agent_id IS NOT NULL
+                ) AS agent_dials,
                 COUNT(*) FILTER (WHERE direction = 'outbound' AND buyer_id IS NOT NULL) AS buyer_dials,
                 COUNT(*) FILTER (WHERE direction = 'outbound') AS total_dials,
+                COUNT(*) FILTER (
+                    WHERE direction = 'outbound'
+                      AND COALESCE(duration, 0) > 30
+                      AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                ) AS outbound_conversations,
+                COUNT(*) FILTER (
+                    WHERE direction = 'inbound'
+                      AND COALESCE(duration, 0) > 30
+                      AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                ) AS inbound_conversations,
                 COUNT(*) FILTER (
                     WHERE direction IN ('outbound', 'inbound')
                       AND COALESCE(duration, 0) > 30
                       AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
                 ) AS conversations,
+                COUNT(*) FILTER (
+                    WHERE direction = 'inbound'
+                      AND COALESCE(duration, 0) > 0
+                      AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                ) AS inbound_answered,
                 COALESCE(AVG(duration) FILTER (
                     WHERE direction IN ('outbound', 'inbound')
                       AND COALESCE(duration, 0) > 30
@@ -378,21 +399,43 @@ class AnalyticsService:
         total_dials = calls["total_dials"] or 0
         conversations = calls["conversations"] or 0
         inbound_calls = calls["inbound_calls"] or 0
-        total_calls = total_dials + inbound_calls
+        combined_calls = total_dials + inbound_calls
+        outbound_conversations = calls.get("outbound_conversations") or 0
+        inbound_conversations = calls.get("inbound_conversations") or 0
+        inbound_answered = calls.get("inbound_answered") or 0
+        combined_conversation_rate = (
+            (conversations / combined_calls) if combined_calls else 0.0
+        )
 
         return {
             "calls": {
                 "prospect_dials": calls["prospect_dials"] or 0,
                 "agent_dials": calls["agent_dials"] or 0,
+                "buyer_dials": calls.get("buyer_dials") or 0,
                 "total_dials": total_dials,
-                "conversations": conversations,
-                # Share of ALL calls (outbound dials + inbound) that became a
-                # conversation. Inbound conversations sit in the numerator, so
-                # the denominator must include inbound calls or the rate could
-                # exceed 100%.
-                "contact_rate": (conversations / total_calls) if total_calls else 0.0,
-                "avg_conversation_seconds": float(calls["avg_conversation_seconds"] or 0),
+                "total_outbound_dials": total_dials,
                 "inbound_calls": inbound_calls,
+                "combined_calls": combined_calls,
+                "outbound_conversations": outbound_conversations,
+                "inbound_conversations": inbound_conversations,
+                "conversations": conversations,
+                "inbound_answered": inbound_answered,
+                # Legacy combined rate: share of ALL calls (outbound dials +
+                # inbound) that became a qualifying conversation. Kept for API
+                # compatibility; new callers should read the explicit rates.
+                "contact_rate": combined_conversation_rate,
+                "outbound_contact_rate": (
+                    outbound_conversations / total_dials if total_dials else 0.0
+                ),
+                "inbound_answer_rate": (
+                    inbound_answered / inbound_calls if inbound_calls else 0.0
+                ),
+                "combined_conversation_rate": combined_conversation_rate,
+                "avg_conversation_seconds": float(calls["avg_conversation_seconds"] or 0),
+                # Call duration is recorded by Twilio callbacks; the >30s +
+                # disposition rule is a labelled estimate, not a human-confirmed
+                # conversation flag.
+                "conversation_metric_basis": "duration_and_disposition_estimate",
                 "missed_inbound": calls["missed_inbound"] or 0,
                 "vm_drops": calls["vm_drops"] or 0,
             },
@@ -718,11 +761,16 @@ class AnalyticsService:
         # three: they hold sourced agent contacts, not acquisition leads.
         # buyer_intent is the durable signal; the list flag remains a fallback
         # for rows that predate migration 067's backfill.
+        # Buyer-intent leads / buyer lists are NOT reported from `leads`:
+        # buyers are first-class rows in `buyers` (migration 073). Migrated
+        # buyer-intent leads have a soft-deleted lead row plus a buyer row, so
+        # excluding them here (and using the dedicated buyer queries below)
+        # prevents double-counting. Buyers are reported in their own cohort.
         population_sql = """
             CASE
                 WHEN COALESCE(cl.list_type, '') = 'AGENT' THEN 'excluded'
                 WHEN COALESCE(l.buyer_intent, 0) = 1
-                  OR COALESCE(cl.is_buyer_list, 0) = 1 THEN 'buyer'
+                  OR COALESCE(cl.is_buyer_list, 0) = 1 THEN 'excluded'
                 WHEN l.kanban_stage = 'Agent Listing'
                   OR l.lead_source IN ('Zillow', 'Agent Listing')
                   OR l.agent_id IS NOT NULL THEN 'listing'
@@ -791,18 +839,16 @@ class AnalyticsService:
 
         seller_sources: list[dict] = []
         listing_sources: list[dict] = []
-        buyer_rows: list[dict] = []
 
         for r in rows:
             population = r["population"]
             # Legacy rows predate required attribution. Report them with a
             # bucket that names the population instead of a meaningless
-            # "Unknown": a list-less seller is a sourced prospect, a pocket
-            # listing is an agent listing, and a buyer-list contact is a buyer.
+            # "Unknown": a list-less seller is a sourced prospect and a pocket
+            # listing is an agent listing.
             fallback_source = {
                 "seller": "Prospects",
                 "listing": "Agent Listing",
-                "buyer": "Buyers",
             }.get(population, "Prospects")
             source = r["lead_source"] or fallback_source
             leads = r["leads"] or 0
@@ -820,6 +866,7 @@ class AnalyticsService:
                     "lead_source": source,
                     "leads": leads,
                     "dials": dials,
+                    "inbound_calls": inbound_calls,
                     "conversations": conversations,
                     # Both-direction contact rate, mirroring the activity card.
                     "contact_rate": (conversations / total_calls) if total_calls else 0.0,
@@ -857,57 +904,196 @@ class AnalyticsService:
                         if r["avg_days_draft_to_offer"] is not None else None
                     ),
                 })
-            elif population == "buyer":
-                buyer_rows.append({
-                    "lead_source": source,
-                    "buyer_contacts": leads,
-                    "dials": dials,
-                    "conversations": conversations,
-                    "contact_rate": (conversations / total_calls) if total_calls else 0.0,
-                })
+            # 'buyer' rows are no longer produced from leads (handled below).
 
-        # Buyer qualification: the origin lead is copied onto the buyer at
-        # upgrade time (migration 061), so this survives the lead soft-delete
-        # that the "Qualify to Buyer" flow performs.
-        qualified_by_source: dict[str, int] = {}
-        if buyer_rows:
-            qualified_org = ""
-            qualified_params: list = [start, end]
-            if organization_id:
-                qualified_org = " AND l.organization_id = $3"
-                qualified_params.append(organization_id)
-            qualified_rows = await self.db.fetch(
-                f"""
-                SELECT
-                    COALESCE(NULLIF(b.origin_lead_source, ''), 'Buyers') AS lead_source,
-                    COUNT(DISTINCT b.id) AS qualified_buyers
-                FROM buyers b
-                JOIN leads l ON l.id = b.origin_lead_id
-                LEFT JOIN campaign_lists cl ON cl.id = l.list_id
-                WHERE l.created_at >= $1 AND l.created_at < $2
-                  AND (
-                      COALESCE(l.buyer_intent, 0) = 1
-                      OR COALESCE(cl.is_buyer_list, 0) = 1
-                  ){qualified_org}
-                GROUP BY COALESCE(NULLIF(b.origin_lead_source, ''), 'Buyers')
-                """,
-                *qualified_params,
+        # ── Buyer acquisition sources ───────────────────────────────────────
+        # Direct buyer CSV imports, migrated historical buyer-intent leads,
+        # prospect→buyer conversions, website registrations, manual adds and
+        # Facebook adds all live in `buyers`. Source bucket prefers the
+        # originating lead/vendor source (origin_lead_source) so imported
+        # vendor lists and conversions keep their acquisition attribution;
+        # otherwise the buyer source itself labels the bucket.
+        buyer_org = ""
+        buyer_params: list = [start, end]
+        if organization_id:
+            buyer_org = " AND b.organization_id = $3"
+            buyer_params.append(organization_id)
+
+        buyer_source_expr = """
+            COALESCE(
+                NULLIF(BTRIM(b.origin_lead_source), ''),
+                CASE b.source
+                    WHEN 'public_form' THEN 'Website Signup'
+                    WHEN 'manual' THEN 'Manual'
+                    WHEN 'facebook' THEN 'Facebook'
+                    WHEN 'dialer' THEN 'Prospect Conversion'
+                    WHEN 'import' THEN 'Buyer Import'
+                    ELSE 'Other'
+                END
             )
-            qualified_by_source = {
-                r["lead_source"]: r["qualified_buyers"] for r in qualified_rows
-            }
+        """
 
-        buyer_sources = [
-            {
-                **r,
-                "qualified_buyers": qualified_by_source.get(r["lead_source"], 0),
-                "qualification_rate": (
-                    qualified_by_source.get(r["lead_source"], 0) / r["buyer_contacts"]
-                    if r["buyer_contacts"] else 0.0
-                ),
-            }
-            for r in buyer_rows
-        ]
+        buyer_cohort_rows = await self.db.fetch(
+            f"""
+            SELECT
+                b.source_bucket AS lead_source,
+                COUNT(DISTINCT b.id) AS buyer_contacts,
+                COUNT(DISTINCT b.id) FILTER (
+                    WHERE NULLIF(b.qualified_at, '') IS NOT NULL
+                ) AS qualified_buyers,
+                COUNT(c.id) FILTER (WHERE c.direction = 'outbound') AS dials,
+                COUNT(c.id) FILTER (WHERE c.direction = 'inbound') AS inbound_calls,
+                COUNT(c.id) FILTER (
+                    WHERE c.direction IN ('outbound', 'inbound')
+                      AND COALESCE(c.duration, 0) > 30
+                      AND COALESCE(c.disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                ) AS conversations
+            FROM (
+                SELECT b.*,
+                       {buyer_source_expr} AS source_bucket
+                FROM buyers b
+                WHERE b.created_at >= $1 AND b.created_at < $2{buyer_org}
+            ) b
+            LEFT JOIN call_logs c
+                ON c.buyer_id = b.id
+               AND c.created_at >= $1 AND c.created_at < $2
+            GROUP BY b.source_bucket
+            """,
+            *buyer_params,
+        )
+
+        # Unmigrated buyer-intent leads (created post-073 or not yet converted):
+        # contacts only, never qualified until they become a buyer. Excludes any
+        # lead already linked to a buyer row so migration 073 records are never
+        # counted twice.
+        buyer_lead_rows = await self.db.fetch(
+            f"""
+            SELECT
+                COALESCE(NULLIF(BTRIM(l.lead_source), ''), 'Buyers') AS lead_source,
+                COUNT(DISTINCT l.id) AS buyer_contacts,
+                COUNT(c.id) FILTER (WHERE c.direction = 'outbound') AS dials,
+                COUNT(c.id) FILTER (WHERE c.direction = 'inbound') AS inbound_calls,
+                COUNT(c.id) FILTER (
+                    WHERE c.direction IN ('outbound', 'inbound')
+                      AND COALESCE(c.duration, 0) > 30
+                      AND COALESCE(c.disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                ) AS conversations
+            FROM leads l
+            LEFT JOIN campaign_lists cl ON cl.id = l.list_id
+            LEFT JOIN call_logs c
+                ON c.lead_id = l.id
+               AND c.created_at >= $1 AND c.created_at < $2
+            WHERE l.created_at >= $1 AND l.created_at < $2
+              AND l.deleted_at IS NULL
+              AND (
+                  COALESCE(l.buyer_intent, 0) = 1
+                  OR COALESCE(cl.is_buyer_list, 0) = 1
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM buyers bx WHERE bx.origin_lead_id = l.id
+              ){buyer_org.replace('b.organization_id', 'l.organization_id')}
+            GROUP BY COALESCE(NULLIF(BTRIM(l.lead_source), ''), 'Buyers')
+            """,
+            *buyer_params,
+        )
+
+        # Qualification events occurring in the selected period, regardless of
+        # when the buyer was acquired (events-of-period vs cohort status).
+        qualified_in_period_rows = await self.db.fetch(
+            f"""
+            SELECT
+                {buyer_source_expr} AS lead_source,
+                COUNT(DISTINCT b.id) AS qualified_in_period
+            FROM buyers b
+            WHERE b.qualified_at >= $1 AND b.qualified_at < $2{buyer_org}
+            GROUP BY 1
+            """,
+            *buyer_params,
+        )
+
+        buyer_map: dict[str, dict] = {}
+
+        def _buyer_bucket(source: str) -> dict:
+            return buyer_map.setdefault(source, {
+                "lead_source": source,
+                "buyer_contacts": 0,
+                "dials": 0,
+                "inbound_calls": 0,
+                "conversations": 0,
+                "qualified_buyers": 0,
+                "qualified_in_period": 0,
+            })
+
+        for r in buyer_cohort_rows:
+            bucket = _buyer_bucket(r["lead_source"])
+            bucket["buyer_contacts"] += r["buyer_contacts"] or 0
+            bucket["qualified_buyers"] += r["qualified_buyers"] or 0
+            bucket["dials"] += r["dials"] or 0
+            bucket["inbound_calls"] += r["inbound_calls"] or 0
+            bucket["conversations"] += r["conversations"] or 0
+
+        for r in buyer_lead_rows:
+            bucket = _buyer_bucket(r["lead_source"])
+            bucket["buyer_contacts"] += r["buyer_contacts"] or 0
+            bucket["dials"] += r["dials"] or 0
+            bucket["inbound_calls"] += r["inbound_calls"] or 0
+            bucket["conversations"] += r["conversations"] or 0
+
+        for r in qualified_in_period_rows:
+            bucket = _buyer_bucket(r["lead_source"])
+            bucket["qualified_in_period"] += r["qualified_in_period"] or 0
+
+        buyer_sources = []
+        for bucket in buyer_map.values():
+            contacts = bucket["buyer_contacts"]
+            dials = bucket["dials"]
+            inbound_calls = bucket["inbound_calls"]
+            conversations = bucket["conversations"]
+            total_calls = dials + inbound_calls
+            qualified = bucket["qualified_buyers"]
+            buyer_sources.append({
+                "lead_source": bucket["lead_source"],
+                "buyer_contacts": contacts,
+                "dials": dials,
+                "inbound_calls": inbound_calls,
+                "conversations": conversations,
+                "contact_rate": (conversations / total_calls) if total_calls else 0.0,
+                "qualified_buyers": qualified,
+                "qualified_in_period": bucket["qualified_in_period"],
+                "qualification_rate": (qualified / contacts) if contacts else 0.0,
+            })
+        buyer_sources.sort(key=lambda r: (-r["buyer_contacts"], r["lead_source"]))
+
+        # Current pipeline inventory vs qualification events in the period.
+        pipeline_org = ""
+        pipeline_params: list = [start, end]
+        if organization_id:
+            pipeline_org = " AND organization_id = $3"
+            pipeline_params.append(organization_id)
+        pipeline_row = await self.db.fetchrow(
+            f"""
+            SELECT
+                COUNT(*) FILTER (WHERE deleted_at IS NULL) AS total_buyers,
+                COUNT(*) FILTER (
+                    WHERE deleted_at IS NULL AND NULLIF(qualified_at, '') IS NOT NULL
+                ) AS qualified_buyers,
+                COUNT(*) FILTER (
+                    WHERE NULLIF(qualified_at, '') IS NOT NULL
+                      AND qualified_at >= $1 AND qualified_at < $2
+                ) AS qualified_in_period
+            FROM buyers
+            WHERE 1 = 1{pipeline_org}
+            """,
+            *pipeline_params,
+        )
+        total_buyers = pipeline_row["total_buyers"] or 0
+        qualified_inventory = pipeline_row["qualified_buyers"] or 0
+        buyer_pipeline = {
+            "total_buyers": total_buyers,
+            "qualified_buyers": qualified_inventory,
+            "unqualified_buyers": max(total_buyers - qualified_inventory, 0),
+            "qualified_in_period": pipeline_row["qualified_in_period"] or 0,
+        }
 
         # Agent branch: agents.source (migration 004) mirrors leads.lead_source;
         # dials/conversations attribute via call_logs.agent_id.
@@ -960,12 +1146,12 @@ class AnalyticsService:
                 "active_deals": active_deals,
                 "conversion_rate": (active_deals / agents) if agents else 0.0,
             })
-
         return {
             "seller_sources": seller_sources,
             "listing_sources": listing_sources,
             "buyer_sources": buyer_sources,
             "agent_sources": agent_sources,
+            "buyer_pipeline": buyer_pipeline,
         }
 
     # ==========================================================================
@@ -987,13 +1173,37 @@ class AnalyticsService:
             WITH call_stats AS (
                 SELECT
                     operator_id,
+                    COUNT(*) FILTER (
+                        WHERE direction = 'outbound' AND buyer_id IS NULL AND agent_id IS NULL
+                    ) AS prospect_dials,
+                    COUNT(*) FILTER (
+                        WHERE direction = 'outbound' AND buyer_id IS NULL AND agent_id IS NOT NULL
+                    ) AS agent_dials,
+                    COUNT(*) FILTER (
+                        WHERE direction = 'outbound' AND buyer_id IS NOT NULL
+                    ) AS buyer_dials,
                     COUNT(*) FILTER (WHERE direction = 'outbound') AS dials,
                     COUNT(*) FILTER (WHERE direction = 'inbound') AS inbound_calls,
+                    COUNT(*) FILTER (
+                        WHERE direction = 'outbound'
+                          AND COALESCE(duration, 0) > 30
+                          AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                    ) AS outbound_conversations,
+                    COUNT(*) FILTER (
+                        WHERE direction = 'inbound'
+                          AND COALESCE(duration, 0) > 30
+                          AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                    ) AS inbound_conversations,
                     COUNT(*) FILTER (
                         WHERE direction IN ('outbound', 'inbound')
                           AND COALESCE(duration, 0) > 30
                           AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
                     ) AS conversations,
+                    COUNT(*) FILTER (
+                        WHERE direction = 'inbound'
+                          AND COALESCE(duration, 0) > 0
+                          AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                    ) AS inbound_answered,
                     COALESCE(AVG(duration) FILTER (
                         WHERE direction IN ('outbound', 'inbound')
                           AND COALESCE(duration, 0) > 30
@@ -1020,9 +1230,15 @@ class AnalyticsService:
             )
             SELECT
                 COALESCE(c.operator_id, f.operator_id, o.operator_id) AS operator_id,
+                COALESCE(c.prospect_dials, 0) AS prospect_dials,
+                COALESCE(c.agent_dials, 0) AS agent_dials,
+                COALESCE(c.buyer_dials, 0) AS buyer_dials,
                 COALESCE(c.dials, 0) AS dials,
                 COALESCE(c.inbound_calls, 0) AS inbound_calls,
+                COALESCE(c.outbound_conversations, 0) AS outbound_conversations,
+                COALESCE(c.inbound_conversations, 0) AS inbound_conversations,
                 COALESCE(c.conversations, 0) AS conversations,
+                COALESCE(c.inbound_answered, 0) AS inbound_answered,
                 COALESCE(c.avg_conversation_seconds, 0) AS avg_conversation_seconds,
                 COALESCE(f.followups_scheduled, 0) AS followups_scheduled,
                 COALESCE(o.offers_submitted, 0) AS offers_submitted,
@@ -1040,14 +1256,31 @@ class AnalyticsService:
             dials = r["dials"] or 0
             conversations = r["conversations"] or 0
             inbound_calls = r["inbound_calls"] or 0
+            outbound_conversations = r.get("outbound_conversations") or 0
+            inbound_conversations = r.get("inbound_conversations") or 0
+            inbound_answered = r.get("inbound_answered") or 0
             total_calls = dials + inbound_calls
+            combined_rate = (conversations / total_calls) if total_calls else 0.0
             operators.append({
                 "operator_id": r["operator_id"],
                 "dials": dials,
+                "prospect_dials": r.get("prospect_dials") or 0,
+                "agent_dials": r.get("agent_dials") or 0,
+                "buyer_dials": r.get("buyer_dials") or 0,
+                "inbound_calls": inbound_calls,
                 "conversations": conversations,
+                "outbound_conversations": outbound_conversations,
+                "inbound_conversations": inbound_conversations,
                 # Same both-direction contact-rate definition as the activity
-                # card: conversations over dials + inbound calls (0-1).
-                "contact_rate": (conversations / total_calls) if total_calls else 0.0,
+                # card: combined conversations over dials + inbound calls (0-1).
+                "contact_rate": combined_rate,
+                "outbound_contact_rate": (
+                    outbound_conversations / dials if dials else 0.0
+                ),
+                "inbound_answer_rate": (
+                    inbound_answered / inbound_calls if inbound_calls else 0.0
+                ),
+                "combined_conversation_rate": combined_rate,
                 "avg_conversation_seconds": float(r["avg_conversation_seconds"] or 0),
                 "followups_scheduled": r["followups_scheduled"] or 0,
                 "offers_submitted": r["offers_submitted"] or 0,

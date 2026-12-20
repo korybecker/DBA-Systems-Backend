@@ -69,7 +69,7 @@ async def get_sources(
     period: Period = Query("monthly"),
     current_user: dict = Depends(get_current_user),
 ):
-    """Source ROI split by population: sellers, listings, and buyers, plus the
+    """Source performance split by population: sellers, listings, and buyers, plus the
     agent-source table."""
     service = AnalyticsService(get_db(request))
     data = await service.get_sources_by_period(

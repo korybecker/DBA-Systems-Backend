@@ -128,10 +128,12 @@ class MockDB:
                 return None
             return dict(lead)
         # analytics: call activity aggregate (canned zeros)
-        if q.startswith("SELECT COUNT(*) FILTER") and "FROM call_logs" in q:
+        if "FROM call_logs" in q and "AS prospect_dials" in q:
             return {
-                "prospect_dials": 0, "agent_dials": 0, "total_dials": 0,
-                "conversations": 0, "avg_conversation_seconds": None,
+                "prospect_dials": 0, "agent_dials": 0, "buyer_dials": 0,
+                "total_dials": 0, "outbound_conversations": 0,
+                "inbound_conversations": 0, "conversations": 0,
+                "inbound_answered": 0, "avg_conversation_seconds": None,
                 "inbound_calls": 0, "missed_inbound": 0, "vm_drops": 0,
             }
         # analytics: sms aggregate (canned zeros) — checked BEFORE the leads

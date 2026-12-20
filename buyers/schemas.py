@@ -43,6 +43,16 @@ VALID_BUYER_TYPES = ("buyer", "developer")
 # change all copies together.
 VALID_BUYER_SOURCES = ("manual", "public_form", "dialer", "facebook", "import")
 
+# Sources that represent an explicit buyer qualification at creation time.
+# CSV imports ('import') are contacts only until an operator explicitly moves
+# them into the Active Deals qualified pool (qualification_source
+# 'active_deals_move'). Mirrors migration 080's buyers_qualification_source_check.
+BUYER_QUALIFYING_SOURCES = ("manual", "public_form", "dialer", "facebook")
+BUYER_QUALIFICATION_ACTIVE_DEALS = "active_deals_move"
+VALID_QUALIFICATION_SOURCES = BUYER_QUALIFYING_SOURCES + (
+    BUYER_QUALIFICATION_ACTIVE_DEALS,
+)
+
 # Buyer-facing sale basis (migration 076): marketing an assignable contractual
 # interest (A-B assignment) vs. selling a property owned by the company. Drives
 # the default disclosure; mirrors the buyer_distributions.sale_basis DB CHECK
@@ -341,6 +351,10 @@ class BuyerResponse(BaseModel):
     mailing_city: Optional[str] = None
     mailing_state: Optional[str] = None
     mailing_zip: Optional[str] = None
+    # Durable first-qualification event (migration 080). NULL means the buyer
+    # is a contact record (e.g. a CSV import) that has not been qualified yet.
+    qualified_at: Optional[str] = None
+    qualification_source: Optional[str] = None
     markets: list[BuyerMarketResponse] = Field(default_factory=list)
     market_observations: list[BuyerMarketObservationResponse] = Field(default_factory=list)
     observed_markets: list[BuyerMarketOption] = Field(default_factory=list)

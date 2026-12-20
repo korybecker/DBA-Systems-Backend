@@ -66,6 +66,7 @@ class MockDB:
         self.organizations = {}   # id -> row
         self.operators = {}       # id -> row
         self.calls = []           # call_logs rows
+        self.buyers = {}          # id -> row
 
     # ── seed helpers ────────────────────────────────────────────────────────
     def add_org(self, org_id, name, approved=1):
@@ -85,15 +86,19 @@ class MockDB:
             "agent_dialer_access": 1, "manager_id": None,
         }
 
+    def add_buyer(self, buyer_id, org_id="org-1"):
+        self.buyers[buyer_id] = {"id": buyer_id, "organization_id": org_id}
+
     def add_call(self, direction, duration, operator_id=None,
-                 disposition=None, agent_id=None, lead_id=None):
+                 disposition=None, agent_id=None, lead_id=None, buyer_id=None,
+                 created_at=None):
         self.calls.append({
             "id": f"call-{len(self.calls)}",
             "call_sid": f"CA-test-{len(self.calls)}",
-            "lead_id": lead_id, "agent_id": agent_id,
+            "lead_id": lead_id, "agent_id": agent_id, "buyer_id": buyer_id,
             "direction": direction, "operator_id": operator_id,
             "duration": duration, "disposition": disposition,
-            "created_at": _now(),
+            "created_at": created_at or _now(),
         })
 
     def _op_with_org(self, op):
@@ -117,6 +122,9 @@ class MockDB:
                      if not o.get("deleted_at") and o.get("organization_id") == org}
         if c.get("operator_id") in usernames:
             return True
+        if c.get("buyer_id") is not None:
+            buyer = self.buyers.get(c["buyer_id"]) or {}
+            return buyer.get("organization_id") == org
         if c.get("lead_id") is not None or c.get("agent_id") is not None:
             return True  # seeded rows carry no cross-org entity links
         return c.get("operator_id") is None and c.get("lead_id") is None and c.get("agent_id") is None
@@ -140,7 +148,7 @@ class MockDB:
                     return dict(op)
             return None
         # analytics: call activity aggregate — real counts from in-memory rows
-        if q.startswith("SELECT COUNT(*) FILTER") and "FROM call_logs" in q:
+        if "FROM call_logs" in q and "AS prospect_dials" in q:
             start, end = params[0], params[1]
             org = params[2] if len(params) > 2 else None
             rows = [c for c in self.calls
@@ -148,11 +156,28 @@ class MockDB:
             outbound = [c for c in rows if c["direction"] == "outbound"]
             inbound = [c for c in rows if c["direction"] == "inbound"]
             conv = [c for c in rows if self._is_conversation(c)]
+            outbound_conv = [c for c in outbound if self._is_conversation(c)]
+            inbound_conv = [c for c in inbound if self._is_conversation(c)]
+            inbound_answered = [
+                c for c in inbound
+                if (c.get("duration") or 0) > 0
+                and (c.get("disposition") or "") not in NON_CONVERSATION_DISPOSITIONS
+            ]
             return {
-                "prospect_dials": sum(1 for c in outbound if not c.get("agent_id")),
-                "agent_dials": sum(1 for c in outbound if c.get("agent_id")),
+                "prospect_dials": sum(
+                    1 for c in outbound
+                    if not c.get("buyer_id") and not c.get("agent_id")
+                ),
+                "agent_dials": sum(
+                    1 for c in outbound
+                    if not c.get("buyer_id") and c.get("agent_id")
+                ),
+                "buyer_dials": sum(1 for c in outbound if c.get("buyer_id")),
                 "total_dials": len(outbound),
+                "outbound_conversations": len(outbound_conv),
+                "inbound_conversations": len(inbound_conv),
                 "conversations": len(conv),
+                "inbound_answered": len(inbound_answered),
                 "avg_conversation_seconds": (
                     sum(c["duration"] or 0 for c in conv) / len(conv) if conv else 0
                 ),
@@ -195,13 +220,29 @@ class MockDB:
             agg = {}
             for c in rows:
                 entry = agg.setdefault(c["operator_id"], {
-                    "dials": 0, "inbound_calls": 0, "conversations": 0,
+                    "dials": 0, "prospect_dials": 0, "agent_dials": 0,
+                    "buyer_dials": 0, "inbound_calls": 0,
+                    "outbound_conversations": 0, "inbound_conversations": 0,
+                    "inbound_answered": 0, "conversations": 0,
                     "conversation_durations": [],
                 })
                 if c["direction"] == "outbound":
                     entry["dials"] += 1
+                    if c.get("buyer_id"):
+                        entry["buyer_dials"] += 1
+                    elif c.get("agent_id"):
+                        entry["agent_dials"] += 1
+                    else:
+                        entry["prospect_dials"] += 1
+                    if self._is_conversation(c):
+                        entry["outbound_conversations"] += 1
                 else:
                     entry["inbound_calls"] += 1
+                    if self._is_conversation(c):
+                        entry["inbound_conversations"] += 1
+                    if ((c.get("duration") or 0) > 0
+                            and (c.get("disposition") or "") not in NON_CONVERSATION_DISPOSITIONS):
+                        entry["inbound_answered"] += 1
                 if self._is_conversation(c):
                     entry["conversations"] += 1
                     entry["conversation_durations"].append(c.get("duration") or 0)
@@ -209,7 +250,13 @@ class MockDB:
                 {
                     "operator_id": op,
                     "dials": e["dials"],
+                    "prospect_dials": e["prospect_dials"],
+                    "agent_dials": e["agent_dials"],
+                    "buyer_dials": e["buyer_dials"],
                     "inbound_calls": e["inbound_calls"],
+                    "outbound_conversations": e["outbound_conversations"],
+                    "inbound_conversations": e["inbound_conversations"],
+                    "inbound_answered": e["inbound_answered"],
                     "conversations": e["conversations"],
                     "avg_conversation_seconds": (
                         sum(e["conversation_durations"]) / len(e["conversation_durations"])
@@ -297,7 +344,85 @@ def test_activity_zero_calls_is_zero_contact_rate(client, db, auth_headers):
     calls = resp.json()["calls"]
     assert calls["conversations"] == 0
     assert calls["contact_rate"] == 0.0
+    assert calls["outbound_contact_rate"] == 0.0
+    assert calls["inbound_answer_rate"] == 0.0
+    assert calls["combined_conversation_rate"] == 0.0
+    assert calls["buyer_dials"] == 0
+    assert calls["combined_calls"] == 0
     assert calls["avg_conversation_seconds"] == 0.0
+
+
+# ── Synthetic reconciliation dataset (Task 0.5 acceptance criteria) ──────────
+def test_activity_reconciles_synthetic_three_way_outbound_breakdown(
+    client, db, auth_headers
+):
+    db.add_buyer("buyer-1", org_id="org-1")
+    # 281 agent dials: 170 qualifying conversations, 111 no answers.
+    for _ in range(170):
+        db.add_call("outbound", 60, operator_id="admin", agent_id="agent-1",
+                    disposition="Answered")
+    for _ in range(111):
+        db.add_call("outbound", 0, operator_id="admin", agent_id="agent-1",
+                    disposition="No Answer")
+    # 52 buyer dials: 30 qualifying conversations, 22 no answers.
+    for _ in range(30):
+        db.add_call("outbound", 60, operator_id="admin", buyer_id="buyer-1",
+                    disposition="Answered")
+    for _ in range(22):
+        db.add_call("outbound", 0, operator_id="admin", buyer_id="buyer-1",
+                    disposition="No Answer")
+    # 2 prospect dials: 2 qualifying conversations.
+    for _ in range(2):
+        db.add_call("outbound", 60, operator_id="admin", disposition="Answered")
+    # 72 inbound calls: 9 answered conversations, 63 missed.
+    for _ in range(9):
+        db.add_call("inbound", 120, operator_id="admin", disposition="Answered")
+    for _ in range(63):
+        db.add_call("inbound", 0, disposition="missed")
+
+    resp = client.get("/api/analytics/activity?period=daily", headers=auth_headers)
+    assert resp.status_code == 200
+    calls = resp.json()["calls"]
+
+    assert calls["prospect_dials"] == 2
+    assert calls["agent_dials"] == 281
+    assert calls["buyer_dials"] == 52
+    assert calls["total_dials"] == 335
+    assert calls["total_outbound_dials"] == 335
+    assert calls["prospect_dials"] + calls["agent_dials"] + calls["buyer_dials"] == calls["total_dials"]
+    assert calls["inbound_calls"] == 72
+    assert calls["combined_calls"] == 407
+    assert calls["conversations"] == 211
+    assert calls["outbound_conversations"] == 202
+    assert calls["inbound_conversations"] == 9
+    assert calls["inbound_answered"] == 9
+    assert calls["contact_rate"] == pytest.approx(211 / 407)
+    assert calls["combined_conversation_rate"] == pytest.approx(211 / 407)
+    assert round(calls["combined_conversation_rate"] * 100, 1) == 51.8
+    assert calls["outbound_contact_rate"] == pytest.approx(202 / 335)
+    assert calls["inbound_answer_rate"] == pytest.approx(9 / 72)
+    assert calls["avg_conversation_seconds"] == pytest.approx((202 * 60 + 9 * 120) / 211)
+    assert calls["conversation_metric_basis"] == "duration_and_disposition_estimate"
+
+
+def test_outbound_categories_are_mutually_exclusive(client, db, auth_headers):
+    db.add_buyer("buyer-1", org_id="org-1")
+    # A call carrying both agent_id and buyer_id belongs to the buyer bucket
+    # only — categories must reconcile with the outbound total.
+    db.add_call("outbound", 45, operator_id="admin", agent_id="agent-1",
+                buyer_id="buyer-1", disposition="Answered")
+    db.add_call("outbound", 45, operator_id="admin", agent_id="agent-1",
+                disposition="Answered")
+    db.add_call("outbound", 45, operator_id="admin", disposition="Answered")
+    resp = client.get("/api/analytics/activity?period=daily", headers=auth_headers)
+    calls = resp.json()["calls"]
+    assert calls["buyer_dials"] == 1
+    assert calls["agent_dials"] == 1
+    assert calls["prospect_dials"] == 1
+    assert calls["total_dials"] == 3
+    assert calls["total_dials"] == (
+        calls["buyer_dials"] + calls["agent_dials"] + calls["prospect_dials"]
+    )
 
 
 # ── 2. leaderboard: operator credited for both directions ────────────────────
@@ -311,9 +436,28 @@ def test_leaderboard_credits_operator_inbound_conversations(client, db, auth_hea
     row = ops[0]
     assert row["operator_id"] == "admin"
     assert row["dials"] == 1
+    assert row["buyer_dials"] == 0
+    assert row["prospect_dials"] == 1
     assert row["conversations"] == 2
     assert row["contact_rate"] == 1.0
+    assert row["combined_conversation_rate"] == 1.0
+    assert row["inbound_answer_rate"] == 1.0
     assert row["avg_conversation_seconds"] == 612.5
+
+
+def test_leaderboard_reports_buyer_dials_breakdown(client, db, auth_headers):
+    db.add_buyer("buyer-1", org_id="org-1")
+    db.add_call("outbound", 60, operator_id="admin", buyer_id="buyer-1",
+                disposition="Answered")
+    db.add_call("outbound", 60, operator_id="admin", agent_id="agent-1",
+                disposition="Answered")
+    resp = client.get("/api/analytics/operators?period=daily", headers=auth_headers)
+    row = resp.json()["operators"][0]
+    assert row["dials"] == 2
+    assert row["buyer_dials"] == 1
+    assert row["agent_dials"] == 1
+    assert row["prospect_dials"] == 0
+    assert row["outbound_contact_rate"] == 1.0
 
 
 def test_leaderboard_unattributed_calls_credit_no_one(client, db, auth_headers):

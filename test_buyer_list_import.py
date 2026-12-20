@@ -78,7 +78,8 @@ class FakeDB:
 
     def add_buyer(self, buyer_id, *, email, org_id="org-1", full_name="Existing Buyer",
                   phone="555-0199", source="manual", buyer_type="buyer",
-                  is_nationwide=0, deleted_at=None, notes=None):
+                  is_nationwide=0, deleted_at=None, notes=None,
+                  qualified_at=None, qualification_source=None):
         self.buyers[buyer_id] = {
             "id": buyer_id, "organization_id": org_id, "full_name": full_name,
             "phone": phone, "email": email, "source": source,
@@ -90,6 +91,8 @@ class FakeDB:
             "notes": notes,
             "mailing_address": None, "mailing_city": None,
             "mailing_state": None, "mailing_zip": None,
+            "qualified_at": qualified_at,
+            "qualification_source": qualification_source,
             "call_count": 0, "answered_count": 0, "last_inbound_call_at": None,
             "created_at": _now(), "updated_at": _now(), "deleted_at": deleted_at,
         }
@@ -358,6 +361,8 @@ class FakeDB:
                     "mailing_city": params[14] if len(params) > 14 else None,
                     "mailing_state": params[15] if len(params) > 15 else None,
                     "mailing_zip": params[16] if len(params) > 16 else None,
+                    "qualified_at": params[17] if len(params) > 17 else None,
+                    "qualification_source": params[18] if len(params) > 18 else None,
                     "notes": None,
                     "call_count": 0, "answered_count": 0,
                     "last_inbound_call_at": None,
@@ -429,6 +434,13 @@ class FakeDB:
             if row is not None:
                 row["origin_lead_id"] = row.get("origin_lead_id") or params[0]
                 row["origin_lead_source"] = row.get("origin_lead_source") or params[1]
+                return "UPDATE 1"
+            return "UPDATE 0"
+        if q.startswith("UPDATE buyers SET qualified_at = COALESCE"):
+            row = self.buyers.get(params[2])
+            if row is not None and not row.get("qualified_at"):
+                row["qualified_at"] = params[0]
+                row["qualification_source"] = params[1]
                 return "UPDATE 1"
             return "UPDATE 0"
         if q.startswith("UPDATE leads SET deleted_at"):
@@ -605,6 +617,9 @@ def test_create_buyer_from_lead_creates_buyer_and_trashes_lead():
 
         assert buyer["full_name"] == "Jane Buyer"
         assert buyer["source"] == "dialer"
+        # Prospect→buyer conversion is an explicit qualification event.
+        assert buyer["qualified_at"]
+        assert buyer["qualification_source"] == "dialer"
         # Task 0.4: the lead address becomes the mailing address only; no
         # investment market is inferred from it.
         assert buyer["mailing_city"] == "Nashville"
@@ -787,6 +802,9 @@ def test_propwire_buyer_csv_import_creates_buyers_not_leads():
         assert buyer["email"] == "nora_mc1@hotmail.com"
         assert buyer["origin_lead_source"] == "Propwire Buyer"
         assert buyer["list_id"] == result["list_id"]
+        # A newly imported buyer is a contact, NOT a qualified buyer.
+        assert buyer.get("qualified_at") is None
+        assert buyer.get("qualification_source") is None
         # Mailing location is preserved on the buyer, not inferred as a market.
         assert buyer["mailing_city"] == "Madison"
         assert buyer["mailing_state"] == "TN"

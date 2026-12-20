@@ -2,6 +2,26 @@
 backend/analytics/schemas.py
 
 Pydantic response models for the analytics endpoints.
+
+Metric dictionary (Task 0.5 — numerator / denominator / qualification):
+- Outbound dials: call_logs.direction = 'outbound'; split into three mutually
+  exclusive categories: buyer_dials (buyer_id set), agent_dials (buyer_id NULL,
+  agent_id set), prospect_dials (both NULL). Their sum equals total_dials.
+- Inbound calls: call_logs.direction = 'inbound'.
+- Combined calls: total_dials + inbound_calls.
+- Qualifying conversation: call in either direction with duration > 30s AND
+  disposition NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy').
+  This is a duration-and-disposition based estimate (call duration is recorded
+  by Twilio callbacks and is not a perfect proxy for a live conversation).
+- Outbound contact rate: outbound qualifying conversations / total_dials.
+- Inbound answer rate: inbound calls with duration > 0 and not missed/busy /
+  inbound_calls.
+- Combined conversation rate: qualifying conversations / combined_calls.
+  `contact_rate` is kept as the legacy alias of this combined rate.
+- Average conversation duration: mean duration of qualifying conversations.
+- Qualified buyer: buyers.qualified_at IS NOT NULL (first explicit
+  qualification event, migration 080). CSV imports and migrated buyer-intent
+  leads start unqualified; moving into the Active Deals pool qualifies them.
 """
 
 from __future__ import annotations
@@ -15,13 +35,24 @@ from pydantic import BaseModel
 # ==============================================================================
 
 class CallActivity(BaseModel):
-    prospect_dials: int
-    agent_dials: int
-    total_dials: int
-    conversations: int
-    contact_rate: float                    # conversations / (total_dials + inbound_calls) (0-1)
-    avg_conversation_seconds: float
+    prospect_dials: int                    # outbound to leads (no agent, no buyer)
+    agent_dials: int                       # outbound to agents (buyer_id NULL)
+    buyer_dials: int                       # outbound to buyers (buyer_id set)
+    total_dials: int                       # all outbound dials (sum of the 3 above)
+    total_outbound_dials: int              # explicit alias of total_dials
     inbound_calls: int
+    combined_calls: int                    # total_dials + inbound_calls
+    outbound_conversations: int
+    inbound_conversations: int
+    conversations: int                     # combined qualifying conversations
+    inbound_answered: int                  # inbound calls with duration > 0, not missed/busy
+    # Legacy combined rate: conversations / (total_dials + inbound_calls) (0-1)
+    contact_rate: float
+    outbound_contact_rate: float           # outbound_conversations / total_dials (0-1)
+    inbound_answer_rate: float             # inbound_answered / inbound_calls (0-1)
+    combined_conversation_rate: float      # conversations / combined_calls (0-1)
+    avg_conversation_seconds: float        # duration-based estimate over qualifying calls
+    conversation_metric_basis: str         # "duration_and_disposition_estimate"
     missed_inbound: int
     vm_drops: int
 
@@ -64,9 +95,9 @@ class ActivityResponse(BaseModel):
 
 class FunnelStage(BaseModel):
     stage: str
-    entries: int                           # cohort leads that reached this stage
-    unique_leads: int
-    current_count: int                     # leads currently sitting in this stage
+    entries: int                           # cohort leads (created in period) that reached this stage
+    unique_leads: int                      # distinct cohort leads that reached this stage
+    current_count: int                     # CURRENT INVENTORY: all leads sitting in this stage now
 
 
 class FunnelTransition(BaseModel):
@@ -81,8 +112,8 @@ class FunnelTransition(BaseModel):
 
 class AgentFunnelStage(BaseModel):
     status: str
-    current_count: int
-    transitions_in: int
+    current_count: int                     # current inventory snapshot
+    transitions_in: int                    # events during the selected period
 
 
 class SpeedMetrics(BaseModel):
@@ -113,7 +144,8 @@ class SellerSourceRow(BaseModel):
     offers without a listing agent. Dial metrics are meaningful here."""
     lead_source: str
     leads: int
-    dials: int
+    dials: int                             # outbound dials in period to cohort leads
+    inbound_calls: int = 0
     conversations: int
     contact_rate: float                    # conversations / (dials + inbound_calls) (0-1)
     drafts: int
@@ -140,14 +172,34 @@ class ListingSourceRow(BaseModel):
 
 
 class BuyerSourceRow(BaseModel):
-    """Buyer-list sources. These contacts never receive seller offers."""
+    """Buyer acquisition sources (period cohort + qualification events).
+
+    buyer_contacts = buyer records acquired during the period (buyers.created_at
+    in period, including direct CSV imports, migrated buyer-intent leads,
+    prospect→buyer conversions, website signups and manual adds, plus any
+    unmigrated buyer-intent leads created in period and not linked to a buyer).
+    qualified_buyers = cohort contacts with qualified_at IS NOT NULL.
+    qualified_in_period = first-qualification events whose qualified_at falls
+    inside the selected period (across all contacts from this source, even if
+    acquired earlier). qualification_rate = qualified_buyers / buyer_contacts.
+    """
     lead_source: str
     buyer_contacts: int
-    dials: int
+    dials: int                             # outbound dials in period to cohort contacts
+    inbound_calls: int = 0
     conversations: int
     contact_rate: float                    # conversations / (dials + inbound_calls) (0-1)
     qualified_buyers: int
+    qualified_in_period: int = 0
     qualification_rate: float              # qualified_buyers / buyer_contacts
+
+
+class BuyerPipelineSnapshot(BaseModel):
+    """Current buyer inventory vs qualifications occurring in the period."""
+    total_buyers: int                      # active buyers (deleted_at IS NULL), all-time inventory
+    qualified_buyers: int                  # active buyers with qualified_at set
+    unqualified_buyers: int                # active contacts not yet explicitly qualified
+    qualified_in_period: int               # qualifications (qualified_at) inside the selected period
 
 
 class AgentSourceRow(BaseModel):
@@ -169,6 +221,7 @@ class SourcesResponse(BaseModel):
     listing_sources: list[ListingSourceRow]
     buyer_sources: list[BuyerSourceRow]
     agent_sources: list[AgentSourceRow] = []   # default keeps older clients valid
+    buyer_pipeline: Optional[BuyerPipelineSnapshot] = None
 
 
 # ==============================================================================
@@ -177,9 +230,18 @@ class SourcesResponse(BaseModel):
 
 class OperatorRow(BaseModel):
     operator_id: str
-    dials: int
-    conversations: int
-    contact_rate: float                    # conversations / (dials + inbound_calls) (0-1)
+    dials: int                             # total outbound dials
+    prospect_dials: int = 0
+    agent_dials: int = 0
+    buyer_dials: int = 0
+    inbound_calls: int = 0
+    conversations: int                     # combined qualifying conversations
+    outbound_conversations: int = 0
+    inbound_conversations: int = 0
+    contact_rate: float                    # legacy alias = combined_conversation_rate
+    outbound_contact_rate: float = 0.0
+    inbound_answer_rate: float = 0.0
+    combined_conversation_rate: float = 0.0
     avg_conversation_seconds: float
     followups_scheduled: int
     offers_submitted: int
@@ -200,7 +262,8 @@ class OperatorsResponse(BaseModel):
 class TeamOperatorRow(BaseModel):
     operator_id: str
     operator_name: str
-    dials_count: int
+    dials_count: int                       # all outbound dials
+    buyer_dials_count: int = 0             # outbound dials where buyer_id is set
     talk_time_seconds: int
     leads_claimed: int
     leads_converted: int

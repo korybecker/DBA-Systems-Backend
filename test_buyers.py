@@ -137,7 +137,8 @@ class FakeDB:
                   is_nationwide=0, facebook_url=None, deleted_at=None,
                   list_id="buyer-active-deals-list", no_answer_count=0,
                   last_contacted_at=None, notes=None,
-                  do_not_contact=0, email_subscribed=1):
+                  do_not_contact=0, email_subscribed=1,
+                  qualified_at=None, qualification_source=None):
         self.buyers[buyer_id] = {
             "id": buyer_id, "organization_id": org_id, "full_name": full_name,
             "phone": phone, "email": email, "source": source,
@@ -150,6 +151,8 @@ class FakeDB:
             "origin_lead_id": None, "origin_lead_source": None,
             "mailing_address": None, "mailing_city": None,
             "mailing_state": None, "mailing_zip": None,
+            "qualified_at": qualified_at,
+            "qualification_source": qualification_source,
             "call_count": 0, "answered_count": 0, "last_inbound_call_at": None,
             "created_at": _now(), "updated_at": _now(), "deleted_at": deleted_at,
             "do_not_contact": do_not_contact,
@@ -974,6 +977,8 @@ class FakeDB:
                 "mailing_city": params[14] if len(params) > 14 else None,
                 "mailing_state": params[15] if len(params) > 15 else None,
                 "mailing_zip": params[16] if len(params) > 16 else None,
+                "qualified_at": params[17] if len(params) > 17 else None,
+                "qualification_source": params[18] if len(params) > 18 else None,
                 "call_count": 0, "answered_count": 0, "last_inbound_call_at": None,
                 "deleted_at": None,
             }
@@ -1086,9 +1091,12 @@ class FakeDB:
             # restore-on-resubscription: params
             # (full_name, phone, email, source, buyer_type, is_nationwide,
             #  now, facebook_url, list_id, origin_lead_id, origin_lead_source,
+            #  qualified_at, qualification_source,
             #  mailing_address, mailing_city, mailing_state, mailing_zip,
             #  buyer_id)
-            buyer_idx = params[15] if len(params) > 15 else params[11]
+            buyer_idx = params[17] if len(params) > 17 else (
+                params[15] if len(params) > 15 else params[11]
+            )
             row = self.buyers.get(buyer_idx)
             if not row:
                 return "UPDATE 0"
@@ -1103,10 +1111,14 @@ class FakeDB:
                 row["origin_lead_id"] = params[9]
             if params[10] is not None:
                 row["origin_lead_source"] = params[10]
-            if len(params) > 15:
+            if len(params) > 17:
+                if params[11] is not None and not row.get("qualified_at"):
+                    row["qualified_at"] = params[11]
+                if params[12] is not None and not row.get("qualification_source"):
+                    row["qualification_source"] = params[12]
                 row.update({
-                    "mailing_address": params[11], "mailing_city": params[12],
-                    "mailing_state": params[13], "mailing_zip": params[14],
+                    "mailing_address": params[13], "mailing_city": params[14],
+                    "mailing_state": params[15], "mailing_zip": params[16],
                 })
             return "UPDATE 1"
         if q.startswith("UPDATE buyers SET deleted_at"):
@@ -1137,6 +1149,13 @@ class FakeDB:
             if has_notes:
                 row["notes"] = params[2]
             return "UPDATE 1"
+        if q.startswith("UPDATE buyers SET qualified_at = COALESCE"):
+            row = self.buyers.get(params[2])
+            if row is not None and not row.get("qualified_at"):
+                row["qualified_at"] = params[0]
+                row["qualification_source"] = params[1]
+                return "UPDATE 1"
+            return "UPDATE 0"
         if q.startswith("UPDATE buyers SET"):
             # update_buyer: params ordered exactly like the SET clauses
             # (set_values..., now, buyer_id[, org])
@@ -2793,6 +2812,89 @@ def test_buyer_no_answer_floor_is_scoped_by_market():
         )
         assert total_all == 1
         assert [b["id"] for b in everything] == ["h1"]
+
+    asyncio.run(run())
+
+
+def test_explicit_buyer_creation_paths_stamp_first_qualification():
+    async def run():
+        db = FakeDB()
+        service = BuyerService(db)
+
+        manual = await service.create_buyer(
+            "Manual Buyer", "555-0001", "manual@example.com", [], source="manual"
+        )
+        assert manual["qualified_at"]
+        assert manual["qualification_source"] == "manual"
+
+        signup = await service.create_buyer(
+            "Website Buyer", "555-0002", "site@example.com", [],
+            source="public_form",
+        )
+        assert signup["qualified_at"]
+        assert signup["qualification_source"] == "public_form"
+
+        dialer = await service.create_buyer(
+            "Dialer Buyer", "555-0003", "dialer@example.com", [],
+            source="dialer",
+        )
+        assert dialer["qualified_at"]
+        assert dialer["qualification_source"] == "dialer"
+
+        facebook = await service.create_buyer(
+            "FB Buyer", "555-0004", "fb@example.com", [], source="manual",
+            facebook_url="https://facebook.com/profile/123",
+        )
+        assert facebook["source"] == "facebook"
+        assert facebook["qualified_at"]
+        assert facebook["qualification_source"] == "facebook"
+
+        # A direct caller passing source='import' is still a contact only.
+        imported = await service.create_buyer(
+            "Imported Buyer", "555-0005", "imp@example.com", [], source="import"
+        )
+        assert imported["qualified_at"] is None
+        assert imported["qualification_source"] is None
+
+    asyncio.run(run())
+
+
+def test_active_deals_move_qualifies_once_and_survives_queue_changes():
+    async def run():
+        db = FakeDB()
+        db.add_buyer(
+            "b-1", email="a@example.com", source="import",
+            list_id="custom-buyer-list", qualified_at=None,
+        )
+        service = BuyerService(db)
+
+        # Queue moves that are not Active Deals never qualify a contact.
+        moved = await service.move_buyer(
+            "b-1", "buyer-nurture-list", organization_id="org-1"
+        )
+        assert moved["qualified_at"] is None
+
+        qualified = await service.move_buyer(
+            "b-1", "buyer-active-deals-list", organization_id="org-1"
+        )
+        first_qualified_at = qualified["qualified_at"]
+        assert first_qualified_at
+        assert qualified["qualification_source"] == "active_deals_move"
+
+        # Moving away and back preserves the first qualification event.
+        await service.move_buyer("b-1", "buyer-nurture-list", organization_id="org-1")
+        await service.move_buyer("b-1", "buyer-no-answer-list", organization_id="org-1")
+        back = await service.move_buyer(
+            "b-1", "buyer-active-deals-list", organization_id="org-1"
+        )
+        assert back["qualified_at"] == first_qualified_at
+        assert back["qualification_source"] == "active_deals_move"
+
+        # Other queues keep the qualification timestamp too.
+        nurtured = await service.move_buyer(
+            "b-1", "buyer-nurture-list", organization_id="org-1"
+        )
+        assert nurtured["qualified_at"] == first_qualified_at
 
     asyncio.run(run())
 
