@@ -61,6 +61,7 @@ class FakeDB:
         self.leads = {}
         self.buyers = {}
         self.buyer_markets = {}
+        self.buyer_intelligence = {}
 
     def add_lead(self, lead_id, *, org_id="org-1", address="123 Main St, Nashville, TN 37201",
                  owner_name="Jane Buyer", owner_phone="555-0100", owner_email="jane@example.com",
@@ -170,15 +171,28 @@ class FakeDB:
                 {"id": r["id"]} for r in self.leads.values()
                 if r.get("list_id") == params[0] and r.get("deleted_at") is None
             ]
-        if q.startswith("SELECT phone_key FROM buyers"):
+        if q.startswith("SELECT id, phone_key, organization_id FROM buyers"):
             wanted = set(params[0] or [])
             org = params[1] if len(params) > 1 else None
-            return [
-                {"phone_key": r["phone_key"]}
+            rows = [
+                {
+                    "id": r["id"],
+                    "phone_key": r["phone_key"],
+                    "organization_id": r.get("organization_id"),
+                    "created_at": r.get("created_at"),
+                }
                 for r in self.buyers.values()
                 if r.get("phone_key") in wanted
                 and r.get("deleted_at") is None
                 and (org is None or r.get("organization_id") == org)
+            ]
+            rows.sort(key=lambda r: (r.get("created_at") or "", r["id"]))
+            return rows
+        if q.startswith("SELECT * FROM buyer_intelligence WHERE buyer_id = ANY"):
+            wanted = set(params[0] or [])
+            return [
+                dict(r) for r in self.buyer_intelligence.values()
+                if r.get("buyer_id") in wanted and r.get("deleted_at") is None
             ]
         if q.startswith("SELECT LOWER(email) AS email FROM buyers"):
             wanted = {e.lower() for e in (params[0] or []) if e}
@@ -195,6 +209,17 @@ class FakeDB:
                 for m in self.buyer_markets.values()
                 if m["buyer_id"] in wanted
             ]
+        if "FROM buyer_intelligence WHERE buyer_id = ANY" in q:
+            wanted = set(params[0])
+            rows = [
+                dict(r) for r in self.buyer_intelligence.values()
+                if r.get("buyer_id") in wanted and r.get("deleted_at") is None
+            ]
+            rows.sort(
+                key=lambda r: (r.get("last_imported_at") or "", r.get("id") or ""),
+                reverse=True,
+            )
+            return rows
         raise AssertionError(f"Unexpected fetch: {q}")
 
     async def executemany(self, query, args_list):
@@ -262,6 +287,7 @@ class FakeDB:
                 self.buyers[params[0]] = {
                     "id": params[0], "organization_id": params[1],
                     "full_name": params[2], "phone": params[3], "email": params[4],
+                    "phone_key": re.sub(r"\D", "", params[3] or "")[-10:] or None,
                     "source": "import", "buyer_type": "buyer",
                     "is_nationwide": 0, "list_id": params[5],
                     "origin_lead_source": params[6],
@@ -278,6 +304,7 @@ class FakeDB:
                 self.buyers[params[0]] = {
                     "id": params[0], "organization_id": params[1],
                     "full_name": params[2], "phone": params[3], "email": params[4],
+                    "phone_key": re.sub(r"\D", "", params[3] or "")[-10:] or None,
                     "source": params[5], "buyer_type": params[6],
                     "is_nationwide": params[7], "list_id": params[8],
                     "no_answer_count": 0, "last_contacted_at": None,
@@ -289,6 +316,50 @@ class FakeDB:
                     "notes": None,
                     "call_count": 0, "answered_count": 0,
                     "last_inbound_call_at": None,
+                    "deleted_at": None,
+                }
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO buyer_intelligence"):
+            # params: id, buyer_id, organization_id, provider, source_buyer_type,
+            # total_transactions, avg_sale_price_cents, properties_owned, county,
+            # last_transaction_date, contact_name, source_profile_url,
+            # source_metadata, now
+            incoming = {
+                "source_buyer_type": params[4],
+                "total_transactions": params[5],
+                "avg_sale_price_cents": params[6],
+                "properties_owned": params[7],
+                "county": params[8],
+                "last_transaction_date": params[9],
+                "contact_name": params[10],
+                "source_profile_url": params[11],
+                "source_metadata": params[12],
+            }
+            existing = next(
+                (
+                    r for r in self.buyer_intelligence.values()
+                    if r["buyer_id"] == params[1]
+                    and r["provider"] == params[3]
+                    and r.get("deleted_at") is None
+                ),
+                None,
+            )
+            if existing is not None:
+                for key, value in incoming.items():
+                    if value is not None:
+                        existing[key] = value
+                existing["last_imported_at"] = params[13]
+                existing["updated_at"] = params[13]
+                existing["import_count"] = int(existing.get("import_count") or 1) + 1
+            else:
+                self.buyer_intelligence[params[0]] = {
+                    "id": params[0], "buyer_id": params[1],
+                    "organization_id": params[2], "provider": params[3],
+                    **incoming,
+                    "first_imported_at": params[13],
+                    "last_imported_at": params[13],
+                    "import_count": 1,
+                    "created_at": params[13], "updated_at": params[13],
                     "deleted_at": None,
                 }
             return "INSERT 0 1"
@@ -869,5 +940,307 @@ def test_router_bulk_import_status_completed_and_pending():
         )
         assert pending.status == "pending"
         assert pending.list_id is None
+
+    asyncio.run(run())
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 7. Structured vendor buyer intelligence (migration 078 / Task 0.3)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _propwire_row(**overrides):
+    row = dict(BUYER_ROW)
+    row.update({
+        "Total Transactions #": "12",
+        "Properties Owned": "8",
+        "Avg Sale $": "165000",
+    })
+    row.update(overrides)
+    return row
+
+
+def test_buyer_csv_adapter_preserves_structured_intelligence():
+    req = BulkImportRequest(
+        list_name="Propwire Buyers", is_buyer_list=True, leads=[_propwire_row()]
+    )
+
+    assert len(req.leads) == 1
+    intel = req.leads[0].intelligence
+    assert intel is not None
+    assert intel.provider == "propwire"
+    assert intel.source_buyer_type == "Flipper"
+    assert intel.total_transactions == 12
+    assert intel.properties_owned == 8
+    # dollars on input -> integer cents in the canonical model
+    assert int(round(intel.avg_sale_price)) == 16500000
+    assert intel.county == "DAVIDSON"
+    assert intel.source_profile_url == "https://propwire.com/cash-buyers/abc123"
+    assert intel.last_transaction_date == "2026-02-12"
+    assert intel.contact_name == "Fayzeh Mahmoud"
+
+    metadata = intel.source_metadata or {}
+    slots = metadata.get("phone_slots") or []
+    assert [s["slot"] for s in slots] == [1, 2, 3]
+    assert slots[0]["dialable"] is True and slots[0]["phone_type"] == "Mobile"
+    assert slots[1]["dnc"] is True and slots[1]["dialable"] is False
+    assert slots[2]["dnc"] is True and slots[2]["dialable"] is False
+
+
+def test_buyer_csv_adapter_missing_intelligence_stays_unknown_not_zero():
+    row = _propwire_row(**{
+        "Total Transactions #": "",
+        "Properties Owned": "",
+        "Avg Sale $": "",
+        "County": "",
+        "Profile URL": "",
+    })
+    req = BulkImportRequest(list_name="Buyers", is_buyer_list=True, leads=[row])
+
+    intel = req.leads[0].intelligence
+    assert intel is not None
+    assert intel.total_transactions is None
+    assert intel.properties_owned is None
+    assert intel.avg_sale_price is None
+    assert intel.county is None
+    assert intel.source_profile_url is None
+
+
+def test_propwire_buyer_import_persists_structured_intelligence():
+    from buyers.schemas import BuyerResponse
+
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        req = BulkImportRequest(
+            list_name="Propwire Buyers", is_buyer_list=True, leads=[_propwire_row()]
+        )
+
+        result = await svc.bulk_import(
+            req.list_name, req.leads,
+            organization_id="org-1", is_buyer_list=True,
+        )
+
+        assert result["imported_count"] == 1
+        assert result["created_count"] == 1
+        assert result["enriched_count"] == 0
+        assert result["duplicate_count"] == 0
+        buyer = list(db.buyers.values())[0]
+        # Vendor classification must NOT leak into verified buyer_type.
+        assert buyer["buyer_type"] == "buyer"
+        assert buyer["origin_lead_source"] == "Propwire Buyer"
+
+        intel_rows = list(db.buyer_intelligence.values())
+        assert len(intel_rows) == 1
+        intel = intel_rows[0]
+        assert intel["buyer_id"] == buyer["id"]
+        assert intel["provider"] == "propwire"
+        assert intel["source_buyer_type"] == "Flipper"
+        assert intel["total_transactions"] == 12
+        assert intel["properties_owned"] == 8
+        assert intel["avg_sale_price_cents"] == 16500000
+        assert intel["county"] == "DAVIDSON"
+        assert intel["source_profile_url"] == "https://propwire.com/cash-buyers/abc123"
+        assert intel["first_imported_at"] and intel["last_imported_at"]
+        metadata = json.loads(intel["source_metadata"])
+        assert len(metadata["phone_slots"]) == 3
+
+        # Reopening the buyer profile returns the preserved values in dollars.
+        buyer_record = await BuyerService(db).get_buyer_by_id(
+            buyer["id"], organization_id="org-1"
+        )
+        response = BuyerResponse(**buyer_record)
+        assert len(response.intelligence) == 1
+        wire = response.intelligence[0]
+        assert wire.total_transactions == 12
+        assert wire.properties_owned == 8
+        assert wire.avg_sale_price == 165000.0
+        assert wire.source_buyer_type == "Flipper"
+        assert wire.county == "DAVIDSON"
+
+    asyncio.run(run())
+
+
+def test_propwire_reimport_skips_duplicate_then_enriches_confident_match():
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        first_req = BulkImportRequest(
+            list_name="Propwire Buyers", is_buyer_list=True, leads=[_propwire_row()]
+        )
+        first = await svc.bulk_import(
+            first_req.list_name, first_req.leads,
+            organization_id="org-1", is_buyer_list=True,
+        )
+        assert first["created_count"] == 1
+        buyer = list(db.buyers.values())[0]
+        intel = list(db.buyer_intelligence.values())[0]
+        assert intel["import_count"] == 1
+        first_imported_at = intel["first_imported_at"]
+
+        # Exact repeat -> no new contact, no intelligence change -> duplicate.
+        second_req = BulkImportRequest(
+            list_name="Propwire Buyers Copy", is_buyer_list=True, leads=[_propwire_row()]
+        )
+        second = await svc.bulk_import(
+            second_req.list_name, second_req.leads,
+            organization_id="org-1", is_buyer_list=True,
+        )
+        assert second["imported_count"] == 0
+        assert second["created_count"] == 0
+        assert second["enriched_count"] == 0
+        assert second["duplicate_count"] == 1
+        assert len(db.buyers) == 1
+        assert list(db.buyer_intelligence.values())[0]["total_transactions"] == 12
+
+        # Updated vendor counts on the same phone -> enrich existing buyer in place.
+        third_req = BulkImportRequest(
+            list_name="Propwire Buyers Updated",
+            is_buyer_list=True,
+            leads=[_propwire_row(**{
+                "Total Transactions #": "15",
+                "Properties Owned": "",
+                "Avg Sale $": "",
+            })],
+        )
+        third = await svc.bulk_import(
+            third_req.list_name, third_req.leads,
+            organization_id="org-1", is_buyer_list=True,
+        )
+        assert third["created_count"] == 0
+        assert third["enriched_count"] == 1
+        assert third["duplicate_count"] == 0
+        assert len(db.buyers) == 1
+        enriched = list(db.buyer_intelligence.values())[0]
+        assert enriched["buyer_id"] == buyer["id"]
+        assert enriched["total_transactions"] == 15
+        # Blank incoming cells never wipe previously stored vendor values.
+        assert enriched["properties_owned"] == 8
+        assert enriched["avg_sale_price_cents"] == 16500000
+        assert enriched["import_count"] == 2
+        assert enriched["first_imported_at"] == first_imported_at
+
+    asyncio.run(run())
+
+
+def test_propwire_reimport_enriches_existing_manual_buyer_without_overwriting():
+    async def run():
+        db = FakeDB()
+        db.add_buyer(
+            "manual-1", email="manual@x.com", phone="(615) 306-0659",
+            full_name="Manually Verified Name", buyer_type="developer",
+            notes="Call only after 5pm", source="manual", org_id="org-1",
+        )
+        svc = LeadService(db)
+        req = BulkImportRequest(
+            list_name="Propwire Buyers", is_buyer_list=True, leads=[_propwire_row()]
+        )
+
+        result = await svc.bulk_import(
+            req.list_name, req.leads,
+            organization_id="org-1", is_buyer_list=True,
+        )
+
+        assert result["created_count"] == 0
+        assert result["enriched_count"] == 1
+        assert result["duplicate_count"] == 0
+        assert list(db.buyers) == ["manual-1"]
+        buyer = db.buyers["manual-1"]
+        assert buyer["full_name"] == "Manually Verified Name"
+        assert buyer["buyer_type"] == "developer"
+        assert buyer["notes"] == "Call only after 5pm"
+        assert buyer["email"] == "manual@x.com"
+        intel_rows = list(db.buyer_intelligence.values())
+        assert len(intel_rows) == 1
+        assert intel_rows[0]["buyer_id"] == "manual-1"
+        assert intel_rows[0]["total_transactions"] == 12
+
+    asyncio.run(run())
+
+
+def test_propwire_multi_phone_csv_keeps_contact_handling_and_attribution():
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        row = _propwire_row(**{
+            "Do Not 2 Call": "",
+            "Do Not 3 Call": "",
+        })
+        req = BulkImportRequest(
+            list_name="Propwire Buyers", is_buyer_list=True, leads=[row]
+        )
+        assert {lead.owner_phone for lead in req.leads} == {
+            "6153060659", "6156123878", "6152484949",
+        }
+        assert all(lead.lead_source == "Propwire Buyer" for lead in req.leads)
+        assert all(lead.intelligence is not None for lead in req.leads)
+
+        result = await svc.bulk_import(
+            req.list_name, req.leads,
+            organization_id="org-1", is_buyer_list=True,
+        )
+        assert result["created_count"] == 3
+        assert result["enriched_count"] == 0
+        assert len(db.buyers) == 3
+        assert all(b["origin_lead_source"] == "Propwire Buyer" for b in db.buyers.values())
+        # Each created contact carries the vendor observation; the full CSV
+        # phone-slot context (including DNC slots) is attributed on each.
+        assert len(db.buyer_intelligence) == 3
+        for intel in db.buyer_intelligence.values():
+            assert intel["provider"] == "propwire"
+            assert intel["total_transactions"] == 12
+            metadata = json.loads(intel["source_metadata"])
+            assert len(metadata["phone_slots"]) == 3
+
+    asyncio.run(run())
+
+
+def test_legacy_buyer_csv_without_propwire_columns_imports_unchanged():
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        req = BulkImportRequest(
+            list_name="Legacy Buyers",
+            is_buyer_list=True,
+            leads=[{
+                "Buyer First Name": "LEGACY",
+                "Buyer Last Name": "BUYER",
+                "Mailing Address": "1 Main St",
+                "City": "Nashville",
+                "State": "TN",
+                "Zip": "37201",
+                "Phone 1": "6155550100",
+                "Email": "legacy@x.com",
+            }],
+        )
+        result = await svc.bulk_import(
+            req.list_name, req.leads,
+            organization_id="org-1", is_buyer_list=True,
+        )
+        assert result["created_count"] == 1
+        assert len(db.buyers) == 1
+        assert db.buyer_intelligence == {}
+
+    asyncio.run(run())
+
+
+def test_seller_import_unaffected_and_reports_new_counts():
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        leads = [BulkLeadItem(
+            address="1 Main St, Nashville, TN 37201",
+            owner_name="Seller", owner_phone="6155559999",
+            lead_source="Propwire",
+        )]
+        result = await svc.bulk_import(
+            "Sellers", leads, organization_id="org-1", is_buyer_list=False
+        )
+        assert result["imported_count"] == 1
+        assert result["created_count"] == 1
+        assert result["enriched_count"] == 0
+        assert result["duplicate_count"] == 0
+        assert result["invalid_count"] == 0
+        assert len(db.leads) == 1
+        assert db.buyers == {}
+        assert db.buyer_intelligence == {}
 
     asyncio.run(run())

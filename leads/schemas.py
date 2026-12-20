@@ -522,6 +522,77 @@ class LeadCreateRequest(BaseModel):
         }
 
 
+class BuyerIntelligenceInput(BaseModel):
+    """
+    Structured vendor observation carried through a buyer CSV import.
+
+    Vendor-provided attributes are intentionally separate from the manually
+    verified buyer fields (buyer_type, contact details, notes): a vendor
+    classification such as "Flipper" never sets buyer_type or marks the buyer
+    as verified. Numeric counts are nullable integers and avg_sale_price is a
+    nullable dollar amount converted to integer cents for storage, so missing
+    vendor data stays unknown instead of becoming zero.
+    """
+
+    provider: str = Field(
+        "propwire", min_length=1, max_length=64,
+        description="Original data provider key (e.g. 'propwire')",
+    )
+    source_buyer_type: Optional[str] = Field(
+        None, max_length=120,
+        description="Vendor's original buyer classification (unverified)",
+    )
+    total_transactions: Optional[int] = Field(
+        None, ge=0, description="Vendor-reported total transactions",
+    )
+    avg_sale_price: Optional[float] = Field(
+        None, ge=0, description="Vendor-reported average sale price in dollars (converted to cents)",
+    )
+    properties_owned: Optional[int] = Field(
+        None, ge=0, description="Vendor-reported properties owned",
+    )
+    county: Optional[str] = Field(None, max_length=120, description="Property county")
+    last_transaction_date: Optional[str] = Field(
+        None, max_length=40, description="Vendor-reported last transaction date",
+    )
+    contact_name: Optional[str] = Field(
+        None, max_length=200, description="Vendor contact/principal name (PropWire Name 1)",
+    )
+    source_profile_url: Optional[str] = Field(
+        None, max_length=1000, description="Source profile URL for this observation",
+    )
+    source_metadata: Optional[dict[str, Any]] = Field(
+        None, description="Recognized raw vendor context (phone slots, DNC flags, litigator)",
+    )
+
+    @field_validator(
+        "source_buyer_type", "county", "last_transaction_date",
+        "contact_name", "source_profile_url", mode="before",
+    )
+    @classmethod
+    def blank_text_to_none(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned or None
+
+    @field_validator("provider", mode="before")
+    @classmethod
+    def normalize_provider(cls, v: Optional[str]) -> str:
+        cleaned = str(v or "").strip().lower()
+        return cleaned or "propwire"
+
+    @field_validator("avg_sale_price", mode="before")
+    @classmethod
+    def convert_avg_sale_to_cents(cls, v: Any) -> Any:
+        """Dollar input -> integer cents (nullable), shared core helper."""
+        if v is None or v == "":
+            return None
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return dollars_to_cents(v)
+        return v
+
+
 class BulkLeadItem(BaseModel):
     """
     A single lead record within a bulk import request.
@@ -543,6 +614,10 @@ class BulkLeadItem(BaseModel):
     lead_source: Optional[str] = Field(None, description="Lead origin channel")
     agent_id: Optional[str] = Field(None, description="UUID of the referring agent")
     raw_description: Optional[str] = Field(None, description="Raw listing description")
+    intelligence: Optional[BuyerIntelligenceInput] = Field(
+        None,
+        description="Structured vendor buyer intelligence observation (PropWire cash-buyer imports)",
+    )
 
     @field_validator('listed_price', mode='before')
     @classmethod
@@ -614,6 +689,10 @@ class BulkImportResponse(BaseModel):
     lead_ids: list[str]
     request_id: Optional[str] = None
     skipped_count: int = 0
+    created_count: int = 0
+    enriched_count: int = 0
+    duplicate_count: int = 0
+    invalid_count: int = 0
 
 
 class ImportStatusResponse(BaseModel):

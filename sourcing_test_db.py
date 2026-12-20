@@ -38,6 +38,7 @@ class FakeSourcingDB:
         self.candidates: dict[str, dict] = {}
         self.leads: list[dict] = []
         self.buyers: list[dict] = []
+        self.buyer_intelligence: list[dict] = []
         self.lists: dict[str, dict] = {}
         self.stage_history: list = []
         self.sql_log: list[str] = []
@@ -180,6 +181,46 @@ class FakeSourcingDB:
                 "city": params[2], "state": params[3], "created_at": params[4],
             })
             return "INSERT 0 1"
+        if q.startswith("INSERT INTO buyer_intelligence"):
+            # id, buyer_id, org, provider, source_buyer_type, total_transactions,
+            # avg_sale_price_cents, properties_owned, county, last_transaction_date,
+            # contact_name, source_profile_url, source_metadata, now
+            existing = next(
+                (r for r in self.buyer_intelligence
+                 if r["buyer_id"] == params[1] and r["provider"] == params[3]
+                 and r.get("deleted_at") is None),
+                None,
+            )
+            incoming = {
+                "source_buyer_type": params[4],
+                "total_transactions": params[5],
+                "avg_sale_price_cents": params[6],
+                "properties_owned": params[7],
+                "county": params[8],
+                "last_transaction_date": params[9],
+                "contact_name": params[10],
+                "source_profile_url": params[11],
+                "source_metadata": params[12],
+            }
+            if existing is not None:
+                for key, value in incoming.items():
+                    if value is not None:
+                        existing[key] = value
+                existing["last_imported_at"] = params[13]
+                existing["updated_at"] = params[13]
+                existing["import_count"] = int(existing.get("import_count") or 1) + 1
+            else:
+                self.buyer_intelligence.append({
+                    "id": params[0], "buyer_id": params[1],
+                    "organization_id": params[2], "provider": params[3],
+                    **incoming,
+                    "first_imported_at": params[13],
+                    "last_imported_at": params[13],
+                    "import_count": 1,
+                    "created_at": params[13], "updated_at": params[13],
+                    "deleted_at": None,
+                })
+            return "INSERT 0 1"
         if q.startswith("INSERT INTO lead_stage_history"):
             self.stage_history.append(params)
             return "INSERT 0 1"
@@ -207,7 +248,7 @@ class FakeSourcingDB:
         if q.startswith("INSERT INTO lead_stage_history"):
             self.stage_history.extend(params_list)
             return None
-        if q.startswith("INSERT INTO buyers") or q.startswith("INSERT INTO buyer_markets"):
+        if q.startswith("INSERT INTO buyers") or q.startswith("INSERT INTO buyer_markets") or q.startswith("INSERT INTO buyer_intelligence"):
             for params in params_list:
                 await self.execute(sql, *params)
             return None
@@ -231,6 +272,20 @@ class FakeSourcingDB:
                 and lead.get("deleted_at") is None
                 and lead.get("organization_id") == org
             ]
+        if q.startswith("SELECT id, phone_key, organization_id FROM buyers"):
+            wanted = set(params[0] or [])
+            org = params[1] if len(params) > 1 else None
+            return [
+                {
+                    "id": buyer["id"],
+                    "phone_key": buyer["phone_key"],
+                    "organization_id": buyer.get("organization_id"),
+                }
+                for buyer in self.buyers
+                if buyer.get("phone_key") in wanted
+                and buyer.get("deleted_at") is None
+                and (org is None or buyer.get("organization_id") == org)
+            ]
         if q.startswith("SELECT phone_key FROM buyers"):
             wanted = set(params[0] or [])
             org = params[1] if len(params) > 1 else None
@@ -240,6 +295,12 @@ class FakeSourcingDB:
                 if buyer.get("phone_key") in wanted
                 and buyer.get("deleted_at") is None
                 and (org is None or buyer.get("organization_id") == org)
+            ]
+        if q.startswith("SELECT * FROM buyer_intelligence WHERE buyer_id = ANY"):
+            wanted = set(params[0] or [])
+            return [
+                dict(row) for row in self.buyer_intelligence
+                if row.get("buyer_id") in wanted and row.get("deleted_at") is None
             ]
         if q.startswith("SELECT LOWER(email) AS email FROM buyers"):
             wanted = {e.lower() for e in (params[0] or []) if e}

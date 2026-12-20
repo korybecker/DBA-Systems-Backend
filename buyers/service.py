@@ -58,7 +58,7 @@ from buyers.tasks import (
 )
 from core.address import parse_address_market  # re-exported canonical helper
 from core.db import transaction
-from core.money import cents_to_dollars
+from core.money import cents_to_dollars, dollars_to_cents
 from core.phone import phone_key
 from db.system_lists import (
     BUYER_ACTIVE_DEALS_LIST_ID,
@@ -71,6 +71,180 @@ logger = logging.getLogger(__name__)
 # Answer action after two No-Answer dispositions. Floor/cap scoping by market
 # happens in list_buyers (floor) and the UI (cap).
 BUYER_NO_ANSWER_COUNT_CAP = 2
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Buyer intelligence (migration 078)
+# ─────────────────────────────────────────────────────────────────────────────
+# Vendor-provided observations (PropWire etc.) live in their own table keyed
+# by (buyer_id, provider) so they never overwrite manually verified buyer
+# fields. Missing vendor cells are stored as NULL (unknown), never zero.
+
+INTELLIGENCE_DATA_FIELDS = (
+    "source_buyer_type",
+    "total_transactions",
+    "avg_sale_price_cents",
+    "properties_owned",
+    "county",
+    "last_transaction_date",
+    "contact_name",
+    "source_profile_url",
+    "source_metadata",
+)
+
+INTELLIGENCE_SORT_COLUMNS = {
+    "total_transactions": "li.total_transactions",
+    "properties_owned": "li.properties_owned",
+    "avg_sale_price": "li.avg_sale_price_cents",
+}
+
+INTELLIGENCE_UPSERT_SQL = """
+INSERT INTO buyer_intelligence (
+    id, buyer_id, organization_id, provider, source_buyer_type,
+    total_transactions, avg_sale_price_cents, properties_owned, county,
+    last_transaction_date, contact_name, source_profile_url,
+    source_metadata, first_imported_at, last_imported_at,
+    import_count, created_at, updated_at
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+    $14, $14, 1, $14, $14
+)
+ON CONFLICT (buyer_id, provider) DO UPDATE SET
+    source_buyer_type = COALESCE(EXCLUDED.source_buyer_type, buyer_intelligence.source_buyer_type),
+    total_transactions = COALESCE(EXCLUDED.total_transactions, buyer_intelligence.total_transactions),
+    avg_sale_price_cents = COALESCE(EXCLUDED.avg_sale_price_cents, buyer_intelligence.avg_sale_price_cents),
+    properties_owned = COALESCE(EXCLUDED.properties_owned, buyer_intelligence.properties_owned),
+    county = COALESCE(EXCLUDED.county, buyer_intelligence.county),
+    last_transaction_date = COALESCE(EXCLUDED.last_transaction_date, buyer_intelligence.last_transaction_date),
+    contact_name = COALESCE(EXCLUDED.contact_name, buyer_intelligence.contact_name),
+    source_profile_url = COALESCE(EXCLUDED.source_profile_url, buyer_intelligence.source_profile_url),
+    source_metadata = COALESCE(EXCLUDED.source_metadata, buyer_intelligence.source_metadata),
+    organization_id = COALESCE(buyer_intelligence.organization_id, EXCLUDED.organization_id),
+    last_imported_at = EXCLUDED.last_imported_at,
+    import_count = buyer_intelligence.import_count + 1,
+    updated_at = EXCLUDED.updated_at
+"""
+
+
+def _clean_optional_text(value: object, max_length: Optional[int] = None) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    if max_length is not None and len(cleaned) > max_length:
+        cleaned = cleaned[:max_length]
+    return cleaned
+
+
+def _clean_optional_int(value: object) -> Optional[int]:
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        try:
+            parsed = int(float(str(value)))
+        except (TypeError, ValueError):
+            return None
+    return parsed if parsed >= 0 else None
+
+
+def _metadata_dict(value: object) -> Optional[dict]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _normalize_intelligence_input(raw: object) -> Optional[dict]:
+    """Normalize a row's intelligence payload; None when no vendor data."""
+    if not isinstance(raw, dict):
+        return None
+    provider = str(raw.get("provider") or "propwire").strip().lower() or "propwire"
+    avg_cents = raw.get("avg_sale_price_cents")
+    if avg_cents is None and raw.get("avg_sale_price") is not None:
+        converted = dollars_to_cents(raw.get("avg_sale_price"))
+        avg_cents = int(round(converted)) if isinstance(converted, (int, float)) else None
+    elif avg_cents is not None:
+        avg_cents = _clean_optional_int(avg_cents)
+    metadata = _metadata_dict(raw.get("source_metadata"))
+    normalized = {
+        "provider": provider,
+        "source_buyer_type": _clean_optional_text(raw.get("source_buyer_type"), 120),
+        "total_transactions": _clean_optional_int(raw.get("total_transactions")),
+        "avg_sale_price_cents": avg_cents,
+        "properties_owned": _clean_optional_int(raw.get("properties_owned")),
+        "county": _clean_optional_text(raw.get("county"), 120),
+        "last_transaction_date": _clean_optional_text(raw.get("last_transaction_date"), 40),
+        "contact_name": _clean_optional_text(raw.get("contact_name"), 200),
+        "source_profile_url": _clean_optional_text(raw.get("source_profile_url"), 1000),
+        "source_metadata": metadata,
+    }
+    if not any(normalized[field] is not None for field in INTELLIGENCE_DATA_FIELDS):
+        return None
+    return normalized
+
+
+def _intelligence_upsert_params(
+    buyer_id: str,
+    organization_id: Optional[str],
+    intelligence: dict,
+    now: str,
+    intelligence_id: Optional[str] = None,
+) -> tuple:
+    metadata = intelligence.get("source_metadata")
+    metadata_json = json.dumps(metadata, sort_keys=True) if isinstance(metadata, dict) else None
+    return (
+        intelligence_id or str(uuid.uuid4()),
+        buyer_id,
+        organization_id,
+        intelligence.get("provider") or "propwire",
+        intelligence.get("source_buyer_type"),
+        intelligence.get("total_transactions"),
+        intelligence.get("avg_sale_price_cents"),
+        intelligence.get("properties_owned"),
+        intelligence.get("county"),
+        intelligence.get("last_transaction_date"),
+        intelligence.get("contact_name"),
+        intelligence.get("source_profile_url"),
+        metadata_json,
+        now,
+    )
+
+
+def _intelligence_changed(existing: dict, incoming: dict) -> bool:
+    """True when an incoming observation adds or changes a non-null field."""
+    for field in INTELLIGENCE_DATA_FIELDS:
+        value = incoming.get(field)
+        if value is None:
+            continue
+        if field == "source_metadata":
+            if _metadata_dict(existing.get(field)) != value:
+                return True
+        elif existing.get(field) != value:
+            return True
+    return False
+
+
+def _attach_intelligence_rows(buyers: list[dict], rows: list) -> None:
+    by_buyer: dict[str, list[dict]] = {}
+    for row in rows or []:
+        record = dict(row)
+        metadata = _metadata_dict(record.get("source_metadata"))
+        record["source_metadata"] = metadata
+        by_buyer.setdefault(record.get("buyer_id"), []).append(record)
+    for buyer in buyers:
+        records = by_buyer.get(buyer.get("id"), [])
+        records.sort(
+            key=lambda r: (r.get("last_imported_at") or "", r.get("id") or ""),
+            reverse=True,
+        )
+        buyer["intelligence"] = records
 
 
 class BuyerEmailTakenError(Exception):
@@ -380,6 +554,9 @@ class BuyerService:
             return None
         result = dict(row)
         result["markets"] = (await self._get_markets_for_buyers([buyer_id])).get(buyer_id, [])
+        result["intelligence"] = (
+            await self._get_intelligence_for_buyers([buyer_id])
+        ).get(buyer_id, [])
         return result
 
     async def get_buyer_by_phone(self, phone: str) -> Optional[dict]:
@@ -421,6 +598,31 @@ class BuyerService:
             grouped.setdefault(row["buyer_id"], []).append(dict(row))
         return grouped
 
+    async def _get_intelligence_for_buyers(
+        self, buyer_ids: list[str]
+    ) -> dict[str, list[dict]]:
+        """Load vendor intelligence rows for many buyers in one query."""
+        if not buyer_ids:
+            return {}
+        rows = await self.db.fetch(
+            """
+            SELECT id, buyer_id, organization_id, provider, source_buyer_type,
+                   total_transactions, avg_sale_price_cents, properties_owned,
+                   county, last_transaction_date, contact_name, source_profile_url,
+                   source_metadata, first_imported_at, last_imported_at, import_count
+            FROM buyer_intelligence
+            WHERE buyer_id = ANY($1::TEXT[]) AND deleted_at IS NULL
+            ORDER BY last_imported_at DESC, id DESC
+            """,
+            buyer_ids,
+        )
+        grouped: dict[str, list[dict]] = {}
+        for row in rows:
+            record = dict(row)
+            record["source_metadata"] = _metadata_dict(record.get("source_metadata"))
+            grouped.setdefault(record["buyer_id"], []).append(record)
+        return grouped
+
     async def list_buyers(
         self,
         page: int = 1,
@@ -432,8 +634,16 @@ class BuyerService:
         market: Optional[str] = None,
         list_id: Optional[str] = None,
         queue_order: bool = False,
+        min_transactions: Optional[int] = None,
+        max_transactions: Optional[int] = None,
+        min_properties_owned: Optional[int] = None,
+        max_properties_owned: Optional[int] = None,
+        min_avg_sale_price: Optional[float] = None,
+        max_avg_sale_price: Optional[float] = None,
+        sort_by: Optional[str] = None,
+        sort_dir: Optional[str] = None,
     ) -> tuple[list[dict], int]:
-        """Paginated active buyers, each with markets and call stats.
+        """Paginated active buyers, each with markets, intelligence and call stats.
 
         Optional filters (all ANDed):
         - `list_id`: campaign-list membership (Buyer dialer queues)
@@ -442,6 +652,12 @@ class BuyerService:
         - `market` ('City, STATE'): buyers whose markets contain that market.
           Whole-state markets (city NULL) match every city in the state, and
           nationwide buyers always match.
+        - Investment intelligence bounds (`min_transactions`, `max_transactions`,
+          `min_properties_owned`, `max_properties_owned`, `min_avg_sale_price`,
+          `max_avg_sale_price`) match against the buyer's latest vendor
+          observation; buyers with unknown (NULL) values do not match a bound.
+        - `sort_by` whitelist: total_transactions | properties_owned |
+          avg_sale_price, with `sort_dir` asc/desc (default desc, NULLS LAST).
 
         The No-Answer queue uses the agent-style min-count floor so repeated
         passes terminate. The floor is computed inside the same market scope as
@@ -451,6 +667,25 @@ class BuyerService:
         page = max(1, page)
         per_page = min(max(1, per_page), 100)
         offset = (page - 1) * per_page
+
+        sort_column = INTELLIGENCE_SORT_COLUMNS.get(sort_by or "")
+        intelligence_join_needed = sort_column is not None or any(
+            value is not None for value in (
+                min_transactions, max_transactions,
+                min_properties_owned, max_properties_owned,
+                min_avg_sale_price, max_avg_sale_price,
+            )
+        )
+        from_sql = "FROM buyers"
+        if intelligence_join_needed:
+            from_sql += (
+                " LEFT JOIN LATERAL ("
+                "SELECT total_transactions, avg_sale_price_cents, properties_owned, "
+                "last_imported_at FROM buyer_intelligence bi "
+                "WHERE bi.buyer_id = buyers.id AND bi.deleted_at IS NULL "
+                "ORDER BY bi.last_imported_at DESC, bi.id DESC LIMIT 1"
+                ") li ON TRUE"
+            )
 
         where_clauses = ["deleted_at IS NULL"]
         params: list = []
@@ -519,6 +754,34 @@ class BuyerService:
                 params.append(state)
                 param_idx += 2
 
+        # ── Investment intelligence numeric filters (latest observation) ─────
+        if min_transactions is not None:
+            where_clauses.append(f"li.total_transactions >= ${param_idx}")
+            params.append(int(min_transactions))
+            param_idx += 1
+        if max_transactions is not None:
+            where_clauses.append(f"li.total_transactions <= ${param_idx}")
+            params.append(int(max_transactions))
+            param_idx += 1
+        if min_properties_owned is not None:
+            where_clauses.append(f"li.properties_owned >= ${param_idx}")
+            params.append(int(min_properties_owned))
+            param_idx += 1
+        if max_properties_owned is not None:
+            where_clauses.append(f"li.properties_owned <= ${param_idx}")
+            params.append(int(max_properties_owned))
+            param_idx += 1
+        if min_avg_sale_price is not None:
+            min_cents = dollars_to_cents(min_avg_sale_price)
+            where_clauses.append(f"li.avg_sale_price_cents >= ${param_idx}")
+            params.append(int(round(min_cents)) if isinstance(min_cents, (int, float)) else 0)
+            param_idx += 1
+        if max_avg_sale_price is not None:
+            max_cents = dollars_to_cents(max_avg_sale_price)
+            where_clauses.append(f"li.avg_sale_price_cents <= ${param_idx}")
+            params.append(int(round(max_cents)) if isinstance(max_cents, (int, float)) else 0)
+            param_idx += 1
+
         # Min-count gate for the buyer No-Answer redial queue. Mirrors
         # AGENT_NO_ANSWER_LIST_ID, but the floor is scoped by market so a
         # market-filtered queue can drain and reopen independently.
@@ -547,13 +810,16 @@ class BuyerService:
 
         where_sql = " AND ".join(where_clauses)
         total = await self.db.fetchval(
-            f"SELECT COUNT(*) FROM buyers WHERE {where_sql}", *params
+            f"SELECT COUNT(*) {from_sql} WHERE {where_sql}", *params
         )
 
         # Ad-hoc global queues ask for queue_order=True: dial attempts stamp
         # last_contacted_at, so the default order would reshuffle the offset
         # window between pages. A created_at/id order is stable for paging.
-        if queue_order:
+        if sort_column:
+            direction = "ASC" if (sort_dir or "").lower() == "asc" else "DESC"
+            order_clause = f"{sort_column} {direction} NULLS LAST, created_at DESC, id ASC"
+        elif queue_order:
             order_clause = "created_at ASC, id ASC"
         else:
             order_clause = (
@@ -562,8 +828,9 @@ class BuyerService:
                 else "last_contacted_at DESC NULLS LAST, created_at DESC"
             )
         params.extend([per_page, offset])
+        select_clause = "SELECT *" if not intelligence_join_needed else "SELECT buyers.*"
         rows = await self.db.fetch(
-            f"SELECT * FROM buyers WHERE {where_sql} "
+            f"{select_clause} {from_sql} WHERE {where_sql} "
             f"ORDER BY {order_clause} LIMIT ${param_idx} OFFSET ${param_idx + 1}",
             *params,
         )
@@ -572,6 +839,7 @@ class BuyerService:
         if buyers:
             buyer_ids = [b["id"] for b in buyers]
             markets = await self._get_markets_for_buyers(buyer_ids)
+            intelligence = await self._get_intelligence_for_buyers(buyer_ids)
             stats_rows = await self.db.fetch(
                 """
                 SELECT buyer_id,
@@ -589,6 +857,7 @@ class BuyerService:
             stats = {row["buyer_id"]: dict(row) for row in stats_rows}
             for buyer in buyers:
                 buyer["markets"] = markets.get(buyer["id"], [])
+                buyer["intelligence"] = intelligence.get(buyer["id"], [])
                 buyer_stats = stats.get(buyer["id"], {})
                 buyer["last_inbound_call_at"] = buyer_stats.get("last_inbound_call_at")
                 buyer["call_count"] = buyer_stats.get("call_count", 0)
@@ -914,11 +1183,20 @@ class BuyerService:
         with no name/phone are skipped; duplicate phones/emails are skipped so
         re-importing the same spreadsheet is safe.
 
-        Performance: conflict checks are two batched SELECTs and the inserts
-        are two `executemany` pipelines — a constant number of round trips for
-        the whole batch instead of ~4 sequential queries per buyer. That old
-        N+1 loop pinned a 400-row Propwire export to tens of seconds over a
-        WAN link and timed out the Vercel proxy while the backend kept working.
+        Structured vendor intelligence (migration 078) rides along: a new
+        buyer gets a buyer_intelligence row, and a confidently matched existing
+        buyer (same normalized phone) is enriched in place without duplicating
+        the contact. Existing buyer fields are never overwritten; incoming
+        nulls never replace stored values. Counts are written into `stats`:
+        created_count, enriched_count, duplicate_count, invalid_count and the
+        legacy skipped_count (= invalid + duplicate).
+
+        Performance: conflict checks are batched SELECTs (buyers by phone,
+        their intelligence rows, candidate emails) and every write is an
+        `executemany` pipeline — a constant number of round trips for the whole
+        batch instead of ~4 sequential queries per buyer. That old N+1 loop
+        pinned a 400-row Propwire export to tens of seconds over a WAN link and
+        timed out the Vercel proxy while the backend kept working.
 
         `import_request_id` makes the import idempotent: a replay (client retry
         after an ambiguous timeout, or the status endpoint) returns the
@@ -944,6 +1222,10 @@ class BuyerService:
                 )
                 if stats is not None:
                     stats["skipped_count"] = 0
+                    stats["created_count"] = int(count or 0)
+                    stats["enriched_count"] = 0
+                    stats["duplicate_count"] = 0
+                    stats["invalid_count"] = 0
                 return existing_id, int(count or 0)
 
         list_id = str(uuid.uuid4())
@@ -985,7 +1267,8 @@ class BuyerService:
             )
 
         # ── Pass 1: in-batch sanitization + dedupe ────────────────────────────
-        skipped = 0
+        invalid_count = 0
+        duplicate_count = 0
         seen_phones: set[str] = set()
         candidates: list[dict] = []
         for row in buyers or []:
@@ -993,46 +1276,121 @@ class BuyerService:
             phone = str(row.get("phone") or row.get("owner_phone") or "").strip()
             email = str(row.get("email") or row.get("owner_email") or "").strip().lower() or None
             if not full_name or not phone:
-                skipped += 1
+                invalid_count += 1
                 continue
 
             key = phone_key(phone)
             if key is not None:
                 if key in seen_phones:
-                    skipped += 1
+                    duplicate_count += 1
                     continue
                 seen_phones.add(key)
+            intelligence = _normalize_intelligence_input(row.get("intelligence"))
+            if intelligence is not None and not intelligence.get("source_profile_url"):
+                intelligence["source_profile_url"] = (
+                    str(row.get("source_url") or "").strip() or None
+                )
             candidates.append({
                 "full_name": full_name,
                 "phone": phone,
                 "email": email,
                 "phone_key": key,
                 "row": row,
+                "intelligence": intelligence,
             })
 
         # ── Pass 2: batched conflict lookups against existing buyers ──────────
-        existing_phone_keys: set[str] = set()
+        existing_by_phone: dict[str, dict] = {}
         candidate_keys = [c["phone_key"] for c in candidates if c["phone_key"] is not None]
         if candidate_keys:
             phone_rows = await conn.fetch(
-                "SELECT phone_key FROM buyers "
+                "SELECT id, phone_key, organization_id FROM buyers "
                 "WHERE phone_key = ANY($1::TEXT[]) AND deleted_at IS NULL "
-                "AND ($2::TEXT IS NULL OR organization_id = $2)",
+                "AND ($2::TEXT IS NULL OR organization_id = $2) "
+                "ORDER BY created_at ASC, id ASC",
                 candidate_keys,
                 organization_id,
             )
-            existing_phone_keys = {
-                r["phone_key"] for r in phone_rows if r.get("phone_key")
-            }
+            for result_row in phone_rows:
+                result_phone_key = result_row.get("phone_key")
+                if result_phone_key and result_phone_key not in existing_by_phone:
+                    existing_by_phone[result_phone_key] = dict(result_row)
 
-        eligible: list[dict] = []
+        matched_candidates: list[dict] = []
+        new_candidates: list[dict] = []
         for candidate in candidates:
-            if candidate["phone_key"] is not None and candidate["phone_key"] in existing_phone_keys:
-                skipped += 1
-                continue
-            eligible.append(candidate)
+            matched = (
+                existing_by_phone.get(candidate["phone_key"])
+                if candidate["phone_key"] is not None
+                else None
+            )
+            if matched is not None:
+                candidate["matched_buyer_id"] = matched["id"]
+                candidate["matched_org_id"] = matched.get("organization_id")
+                matched_candidates.append(candidate)
+            else:
+                new_candidates.append(candidate)
 
-        candidate_emails = sorted({c["email"] for c in eligible if c["email"]})
+        # Batch load existing vendor observations for all confidently matched
+        # buyers in one query, then compare/enrich entirely in memory.
+        intelligence_params: list[tuple] = []
+        matched_buyer_ids = sorted({
+            c["matched_buyer_id"] for c in matched_candidates
+            if c.get("matched_buyer_id") and c.get("intelligence") is not None
+        })
+        existing_intelligence: dict[tuple[str, str], dict] = {}
+        if matched_buyer_ids:
+            intelligence_rows = await conn.fetch(
+                "SELECT * FROM buyer_intelligence "
+                "WHERE buyer_id = ANY($1::TEXT[]) AND deleted_at IS NULL",
+                matched_buyer_ids,
+            )
+            for intel_row in intelligence_rows:
+                record = dict(intel_row)
+                provider_key = str(record.get("provider") or "").strip().lower()
+                existing_intelligence[(record.get("buyer_id"), provider_key)] = record
+
+        enriched_count = 0
+        for candidate in matched_candidates:
+            intelligence = candidate.get("intelligence")
+            buyer_id = candidate["matched_buyer_id"]
+            if intelligence is None:
+                duplicate_count += 1
+                continue
+            provider = intelligence["provider"]
+            existing_intel = existing_intelligence.get((buyer_id, provider))
+            if existing_intel is None:
+                intelligence_params.append(_intelligence_upsert_params(
+                    buyer_id,
+                    candidate.get("matched_org_id"),
+                    intelligence,
+                    now,
+                ))
+                existing_intelligence[(buyer_id, provider)] = {
+                    **intelligence,
+                    "buyer_id": buyer_id,
+                }
+                enriched_count += 1
+                continue
+            if not _intelligence_changed(existing_intel, intelligence):
+                duplicate_count += 1
+                continue
+            # Incoming non-null values win for vendor observations; the SQL
+            # COALESCE keeps existing values wherever the new row is null.
+            intelligence_params.append(_intelligence_upsert_params(
+                buyer_id,
+                existing_intel.get("organization_id") or candidate.get("matched_org_id"),
+                intelligence,
+                now,
+                intelligence_id=existing_intel.get("id"),
+            ))
+            existing_intelligence[(buyer_id, provider)] = {
+                **existing_intel,
+                **intelligence,
+            }
+            enriched_count += 1
+
+        candidate_emails = sorted({c["email"] for c in new_candidates if c["email"]})
         existing_emails: set[str] = set()
         if candidate_emails:
             email_rows = await conn.fetch(
@@ -1047,7 +1405,7 @@ class BuyerService:
         known_emails: set[str] = set()
         buyer_params: list[tuple] = []
         market_params: list[tuple] = []
-        for candidate in eligible:
+        for candidate in new_candidates:
             row = candidate["row"]
             email = candidate["email"]
             if email:
@@ -1084,6 +1442,11 @@ class BuyerService:
                 market_params.append((
                     str(uuid.uuid4()), buyer_id, city, state, now,
                 ))
+            intelligence = candidate.get("intelligence")
+            if intelligence is not None:
+                intelligence_params.append(
+                    _intelligence_upsert_params(buyer_id, organization_id, intelligence, now)
+                )
 
         # ── Pass 3: pipelined batch inserts ───────────────────────────────────
         if buyer_params:
@@ -1105,6 +1468,8 @@ class BuyerService:
                 """,
                 market_params,
             )
+        if intelligence_params:
+            await conn.executemany(INTELLIGENCE_UPSERT_SQL, intelligence_params)
 
         if inferred_city or inferred_state:
             await conn.execute(
@@ -1116,7 +1481,11 @@ class BuyerService:
             )
 
         if stats is not None:
-            stats["skipped_count"] = skipped
+            stats["created_count"] = len(buyer_params)
+            stats["enriched_count"] = enriched_count
+            stats["duplicate_count"] = duplicate_count
+            stats["invalid_count"] = invalid_count
+            stats["skipped_count"] = invalid_count + duplicate_count
         return list_id, len(buyer_params)
 
     async def soft_delete_buyer(

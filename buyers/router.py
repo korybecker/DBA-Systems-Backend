@@ -30,7 +30,7 @@ Endpoints:
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from fastapi.responses import Response
@@ -133,26 +133,43 @@ async def list_buyers(
     search: Optional[str] = None,
     buyer_type: Optional[str] = None,
     source: Optional[str] = None,
-      market: Optional[str] = None,
-      list_id: Optional[str] = None,
-      queue_order: bool = Query(
-          False,
-          description=(
-              "Stable created_at/id order for paged dialer queues. Dialing "
-              "mutates last_contacted_at, so the default order would reshuffle "
-              "offset pages mid-session."
-          ),
-      ),
-      current_user: dict = Depends(require_prospect_access),
-  ):
+    market: Optional[str] = None,
+    list_id: Optional[str] = None,
+    queue_order: bool = Query(
+        False,
+        description=(
+            "Stable created_at/id order for paged dialer queues. Dialing "
+            "mutates last_contacted_at, so the default order would reshuffle "
+            "offset pages mid-session."
+        ),
+    ),
+    min_transactions: Annotated[Optional[int], Query(ge=0)] = None,
+    max_transactions: Annotated[Optional[int], Query(ge=0)] = None,
+    min_properties_owned: Annotated[Optional[int], Query(ge=0)] = None,
+    max_properties_owned: Annotated[Optional[int], Query(ge=0)] = None,
+    min_avg_sale_price: Annotated[Optional[float], Query(ge=0)] = None,
+    max_avg_sale_price: Annotated[Optional[float], Query(ge=0)] = None,
+    sort_by: Annotated[Optional[str], Query(description=(
+        "Investment intelligence sort whitelist: total_transactions, "
+        "properties_owned, avg_sale_price."
+    ))] = None,
+    sort_dir: Annotated[Optional[str], Query(description=(
+        "Sort direction for sort_by: asc or desc (default desc)."
+    ))] = None,
+    current_user: dict = Depends(require_prospect_access),
+):
     """
     GET /api/buyers
 
-    Prospect-scoped paginated list of active buyers, each with their markets
-    and call stats. Optional filters: `search` (name/phone/email substring),
-    `buyer_type`, `source`, `market` ('City, STATE'), and `list_id` (buyer
-    dialer queue). The buyer No-Answer queue applies the market-scoped
-    min-count floor server-side.
+    Prospect-scoped paginated list of active buyers, each with their markets,
+    vendor intelligence and call stats. Optional filters: `search` (name/phone/
+    email substring), `buyer_type`, `source`, `market` ('City, STATE'),
+    `list_id` (buyer dialer queue), and investment intelligence numeric bounds
+    (`min_transactions`, `max_transactions`, `min_properties_owned`,
+    `max_properties_owned`, `min_avg_sale_price`, `max_avg_sale_price` in
+    dollars). `sort_by` sorts by total_transactions, properties_owned or
+    avg_sale_price with NULLS LAST. The buyer No-Answer queue applies the
+    market-scoped min-count floor server-side.
     """
     service = BuyerService(get_db(request))
     buyers, total = await service.list_buyers(
@@ -162,10 +179,18 @@ async def list_buyers(
         search=search,
         buyer_type=buyer_type,
         source=source,
-          market=market,
-          list_id=list_id,
-          queue_order=queue_order,
-      )
+        market=market,
+        list_id=list_id,
+        queue_order=queue_order,
+        min_transactions=min_transactions,
+        max_transactions=max_transactions,
+        min_properties_owned=min_properties_owned,
+        max_properties_owned=max_properties_owned,
+        min_avg_sale_price=min_avg_sale_price,
+        max_avg_sale_price=max_avg_sale_price,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
+    )
     pages = math.ceil(total / per_page) if total > 0 else 0
     return BuyerListResponse(
         items=[BuyerResponse(**b) for b in buyers],

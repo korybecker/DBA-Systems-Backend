@@ -13,7 +13,11 @@ Supported shapes:
 - Propwire seller export (Owner N First/Last Name, Do Not N Call, Phone N,
   Living Square Feet, Property URL, Estimated Value)
 - Propwire cash-buyers export (Buyer First/Last Name, Mailing Address,
-  Phone 1-3, Email, Profile URL) — also the "People Leads" saved-search export
+  Phone 1-3, Email, Profile URL) — also the "People Leads" saved-search export.
+  Vendor intelligence attributes (Buyer Type, Total Transactions #, Avg Sale $,
+  Properties Owned, County, Last Transaction Date, Name 1, Profile URL, phone
+  slot metadata) are carried as a structured `intelligence` observation in
+  addition to the legacy raw_description summary, and never touch buyer_type.
 - DealMachine export (associated_property_address_*, first_name/last_name,
   phone_1..3)
 - Generic CSVs carrying canonical snake_case columns or common aliases
@@ -36,10 +40,11 @@ VALID_IMPORT_KEYS = frozenset({
     "source_url", "address", "listed_price", "arv_override",
     "owner_name", "owner_phone", "owner_email", "lead_source", "agent_id",
     "list_id", "beds", "baths", "sqft", "year_built", "dom", "price_cuts",
-    "raw_description",
+    "raw_description", "intelligence",
 })
 
 PROPWIRE_BUYER_DEFAULT_SOURCE = "Propwire Buyer"
+PROPWIRE_BUYER_PROVIDER = "propwire"
 
 # Header aliases (normalized: lowercase, punctuation collapsed to spaces).
 FIELD_ALIASES: dict[str, tuple[str, ...]] = {
@@ -258,15 +263,14 @@ def _is_litigator_blocked(value: Any) -> bool:
     return bool(text) and text in _LITIGATOR_BLOCKED
 
 
-def _discover_phone_slots(norm: dict[str, str]) -> list[str]:
+def _collect_phone_slots(norm: dict[str, str]) -> list[dict[str, Any]]:
     """
-    Collect non-DNC phones from slot columns (Phone 1, phone_1, ...), ordered
-    by slot number. A slot is skipped when its matching DNC flag column
-    (Do Not N Call, DNC N, Phone N DNC, ...) carries a blocking value.
+    Inspect every Phone N slot column and capture its normalized value, type
+    hint, DNC flag, and whether it is dialable. Shared by phone expansion and
+    the buyer intelligence metadata so both agree on what each slot contained.
     """
-    slots: list[tuple[int, str]] = []
-    header_keys = list(norm.keys())
-    for key in header_keys:
+    slots: list[dict[str, Any]] = []
+    for key in list(norm.keys()):
         match = _PHONE_SLOT_RE.match(key)
         if not match:
             continue
@@ -279,18 +283,34 @@ def _discover_phone_slots(norm: dict[str, str]) -> list[str]:
             f"dnc {slot}", f"dnc phone {slot}", f"phone {slot} dnc",
             f"phone {slot} do not call",
         )
-        if any(_is_blocked_flag(norm.get(flag_key, "")) for flag_key in flag_keys):
-            continue
+        dnc = any(_is_blocked_flag(norm.get(flag_key, "")) for flag_key in flag_keys)
         phone = clean_phone(value)
-        if phone:
-            slots.append((slot, phone))
-    slots.sort(key=lambda pair: pair[0])
+        phone_type = norm.get(f"phone {slot} type", "") or None
+        slots.append({
+            "slot": slot,
+            "phone": phone,
+            "phone_type": phone_type,
+            "dnc": dnc,
+            "dialable": bool(phone and not dnc),
+        })
+    slots.sort(key=lambda entry: entry["slot"])
+    return slots
+
+
+def _discover_phone_slots(norm: dict[str, str]) -> list[str]:
+    """
+    Collect non-DNC phones from slot columns (Phone 1, phone_1, ...), ordered
+    by slot number. A slot is skipped when its matching DNC flag column
+    (Do Not N Call, DNC N, Phone N DNC, ...) carries a blocking value.
+    """
     phones: list[str] = []
     seen: set[str] = set()
-    for _, phone in slots:
-        if phone not in seen:
-            seen.add(phone)
-            phones.append(phone)
+    for slot in _collect_phone_slots(norm):
+        phone = slot.get("phone")
+        if not slot.get("dialable") or not phone or phone in seen:
+            continue
+        seen.add(phone)
+        phones.append(phone)
     return phones
 
 
@@ -326,6 +346,55 @@ def _buyer_raw_description(norm: dict[str, str]) -> str:
     if county:
         parts.append(f"County: {county}")
     return " · ".join(parts)
+
+
+def _buyer_intelligence(norm: dict[str, str], source_url: str) -> Optional[dict[str, Any]]:
+    """
+    Build the structured vendor observation for a PropWire cash-buyers row.
+
+    Missing cells stay None (unknown), never 0. Vendor classification is kept
+    in its own field — it never flows into the manually-curated buyer_type.
+    Phone slot metadata preserves DNC/type context for multi-phone rows.
+    """
+    buyer_type = norm.get("buyer type", "").strip() or None
+    last_transaction_date = norm.get("last transaction date", "").strip() or None
+    total_transactions = _to_nonneg_int(norm.get("total transactions"))
+    avg_sale_price = _to_nonneg_float(norm.get("avg sale"))
+    properties_owned = _to_nonneg_int(norm.get("properties owned"))
+    county = norm.get("county", "").strip() or None
+    contact_name = norm.get("name 1", "").strip() or None
+    profile_url = (source_url or norm.get("profile url", "")).strip() or None
+
+    metadata: dict[str, Any] = {}
+    phone_slots = _collect_phone_slots(norm)
+    if phone_slots and any(
+        slot.get("phone_type") or slot.get("dnc") for slot in phone_slots
+    ):
+        metadata["phone_slots"] = phone_slots
+    if _is_litigator_blocked(norm.get("litigator", "")):
+        metadata["litigator_blocked"] = True
+    age = norm.get("age", "").strip()
+    if age and metadata:
+        metadata["age"] = age
+
+    observation: dict[str, Any] = {
+        "provider": PROPWIRE_BUYER_PROVIDER,
+        "source_buyer_type": buyer_type,
+        "total_transactions": total_transactions,
+        "avg_sale_price": avg_sale_price,
+        "properties_owned": properties_owned,
+        "county": county,
+        "last_transaction_date": last_transaction_date,
+        "contact_name": contact_name,
+        "source_profile_url": profile_url,
+        "source_metadata": metadata or None,
+    }
+    has_value = any(
+        value is not None
+        for key, value in observation.items()
+        if key != "provider"
+    )
+    return observation if has_value else None
 
 
 def _is_csv_row(raw_row: dict) -> bool:
@@ -385,6 +454,10 @@ def adapt_csv_rows(raw_leads: list[Any]) -> list[dict]:
         raw_description = _clean_text(row.get("raw_description")) or _lookup(norm, FIELD_ALIASES["raw_description"])
         lead_source = _clean_text(row.get("lead_source"))
         agent_id = _clean_text(row.get("agent_id"))
+        raw_intelligence = row.get("intelligence")
+        intelligence: Optional[dict[str, Any]] = (
+            raw_intelligence if isinstance(raw_intelligence, dict) else None
+        )
 
         owners: list[str] = []
         phones: list[str] = []
@@ -416,6 +489,8 @@ def adapt_csv_rows(raw_leads: list[Any]) -> list[dict]:
                 lead_source = PROPWIRE_BUYER_DEFAULT_SOURCE
             if not raw_description:
                 raw_description = _buyer_raw_description(norm)
+            if intelligence is None:
+                intelligence = _buyer_intelligence(norm, source_url or "")
             owners = [buyer_name] if buyer_name else []
             phones = [] if _is_litigator_blocked(norm.get("litigator", "")) else _discover_phone_slots(norm)
 
@@ -472,6 +547,8 @@ def adapt_csv_rows(raw_leads: list[Any]) -> list[dict]:
             "dom": dom,
             "raw_description": raw_description or None,
         }
+        if intelligence is not None:
+            clean_row["intelligence"] = intelligence
 
         # Preserve pass-through canonical extras if present.
         for extra_key in ("arv_override", "list_id", "price_cuts"):

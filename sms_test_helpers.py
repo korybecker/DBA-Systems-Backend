@@ -706,6 +706,14 @@ class MockDB:
                         "city": m.get("city"), "state": m["state"],
                     })
             return out
+        # Buyer vendor intelligence (migration 078) — the SMS mock keeps no
+        # buyer_intelligence fixtures, so pages return an empty list.
+        if "FROM buyer_intelligence" in q and "buyer_id = ANY($1::TEXT[])" in q:
+            ids = set(params[0] or [])
+            return [
+                dict(row) for row in getattr(self, "buyer_intelligence", {}).values()
+                if row.get("buyer_id") in ids and row.get("deleted_at") is None
+            ]
         raise AssertionError(f"MockDB.fetch unhandled: {q}")
 
     def _list_conversations(self, q: str, params: list) -> list[dict]:
