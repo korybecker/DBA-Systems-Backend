@@ -41,6 +41,13 @@ VALID_IMPORT_KEYS = frozenset({
     "owner_name", "owner_phone", "owner_email", "lead_source", "agent_id",
     "list_id", "beds", "baths", "sqft", "year_built", "dom", "price_cuts",
     "raw_description", "intelligence",
+    # Task 0.4: buyer mailing location (never an investment market)
+    "mailing_address", "mailing_city", "mailing_state", "mailing_zip",
+    # Task 0.4: confirmed transaction/property location -> observed activity
+    "property_address", "property_city", "property_state", "property_zip",
+    "transaction_address", "transaction_city", "transaction_state", "transaction_zip",
+    "last_transaction_address", "last_transaction_city", "last_transaction_state",
+    "last_transaction_zip",
 })
 
 PROPWIRE_BUYER_DEFAULT_SOURCE = "Propwire Buyer"
@@ -96,6 +103,31 @@ _BLOCKED_FLAG_VALUES = frozenset({
     "dnc", "tcpa", "do not call", "do not dial", "blocked", "litigator",
     "yes", "true", "1", "y",
 })
+
+# Dedicated transaction/property location columns. Deliberately disjoint from
+# mailing address columns so a buyer CSV cannot conflate the two (Task 0.4).
+_TRANSACTION_ADDRESS_ALIASES = (
+    "property address", "property address full", "transaction address",
+    "transaction property address", "last transaction address",
+    "last transaction property address", "property address line 1",
+    "last transaction address line 1", "property street address",
+)
+_TRANSACTION_CITY_ALIASES = (
+    "property city", "transaction city", "transaction property city",
+    "last transaction city", "last transaction property city",
+    "property address city",
+)
+_TRANSACTION_STATE_ALIASES = (
+    "property state", "transaction state", "transaction property state",
+    "last transaction state", "last transaction property state",
+    "property address state",
+)
+_TRANSACTION_ZIP_ALIASES = (
+    "property zip", "property zip code", "transaction zip",
+    "transaction zip code", "transaction property zip",
+    "last transaction zip", "last transaction property zip",
+    "property address zip",
+)
 
 # Propwire's row-level Litigator column: "tcpa" marks a litigator; suppress
 # every number on that row (the per-phone Do Not N Call cells are often blank).
@@ -402,12 +434,14 @@ def _is_csv_row(raw_row: dict) -> bool:
     return any(key not in VALID_IMPORT_KEYS for key in raw_row)
 
 
-def adapt_csv_rows(raw_leads: list[Any]) -> list[dict]:
+def adapt_csv_rows(raw_leads: list[Any], *, allow_missing_address: bool = False) -> list[dict]:
     """
     Expand raw CSV rows into canonical BulkLeadItem dicts.
 
     Owners x phones are expanded into separate items. CSV rows that cannot
-    produce a non-empty address are dropped rather than failing the request.
+    produce a non-empty address are dropped for lead imports; buyer-list
+    imports set `allow_missing_address=True` because a buyer with only a name
+    and phone is valid and must simply remain geographically unclassified.
     """
     expanded: list[dict] = []
 
@@ -547,6 +581,94 @@ def adapt_csv_rows(raw_leads: list[Any]) -> list[dict]:
             "dom": dom,
             "raw_description": raw_description or None,
         }
+
+        # ── Mailing location (never used to infer investment markets) ──
+        explicit_mailing = _clean_text(row.get("mailing_address"))
+        header_mailing = norm.get("mailing address", "")
+        mailing_address = ""
+        mailing_city = ""
+        mailing_state = ""
+        mailing_zip = ""
+        if is_propwire_buyer:
+            address_for_mailing = address or _compose_market_address(city, state, zip_code)
+            mailing_address = address_for_mailing
+            mailing_city = city
+            mailing_state = state
+            mailing_zip = zip_code
+        elif explicit_mailing or header_mailing:
+            street_mailing = explicit_mailing or header_mailing
+            # Use the plain City/State/Zip columns paired with the mailing
+            # address column, never property/transaction aliases.
+            mailing_city = (
+                norm.get("mailing city", "")
+                or norm.get("buyer city", "")
+                or norm.get("city", "")
+            )
+            mailing_state = (
+                norm.get("mailing state", "")
+                or norm.get("buyer state", "")
+                or norm.get("state", "")
+            )
+            mailing_zip = (
+                norm.get("mailing zip", "")
+                or norm.get("buyer zip", "")
+                or norm.get("zip", "")
+            )
+            mailing_address = compose_address(
+                street_mailing, mailing_city, mailing_state, mailing_zip
+            ) or street_mailing
+        elif any(norm.get(k) for k in (
+            "mailing city", "mailing state", "mailing zip",
+            "buyer city", "buyer state", "buyer zip",
+        )):
+            mailing_city = norm.get("mailing city", "") or norm.get("buyer city", "")
+            mailing_state = norm.get("mailing state", "") or norm.get("buyer state", "")
+            mailing_zip = norm.get("mailing zip", "") or norm.get("buyer zip", "")
+        if mailing_address or mailing_city or mailing_state or mailing_zip:
+            clean_row["mailing_address"] = mailing_address or None
+            clean_row["mailing_city"] = mailing_city or None
+            clean_row["mailing_state"] = mailing_state or None
+            clean_row["mailing_zip"] = mailing_zip or None
+
+        # ── Confirmed transaction/property location -> observed activity ──
+        # Canonical snake_case values win; otherwise dedicated CSV aliases.
+        tx_address = (
+            _clean_text(row.get("transaction_address"))
+            or _clean_text(row.get("property_address"))
+            or _clean_text(row.get("last_transaction_address"))
+            or _lookup(norm, _TRANSACTION_ADDRESS_ALIASES)
+        )
+        tx_city = (
+            _clean_text(row.get("transaction_city"))
+            or _clean_text(row.get("property_city"))
+            or _clean_text(row.get("last_transaction_city"))
+            or _lookup(norm, _TRANSACTION_CITY_ALIASES)
+        )
+        tx_state = (
+            _clean_text(row.get("transaction_state"))
+            or _clean_text(row.get("property_state"))
+            or _clean_text(row.get("last_transaction_state"))
+            or _lookup(norm, _TRANSACTION_STATE_ALIASES)
+        )
+        tx_zip = (
+            _clean_text(row.get("transaction_zip"))
+            or _clean_text(row.get("property_zip"))
+            or _clean_text(row.get("last_transaction_zip"))
+            or _lookup(norm, _TRANSACTION_ZIP_ALIASES)
+        )
+        # Avoid treating the seller/generic primary `address` as transaction
+        # evidence when it came from the mailing column of a buyer row.
+        if is_propwire_buyer and not tx_state and not tx_city:
+            tx_address = _clean_text(row.get("transaction_address")) or _clean_text(row.get("property_address")) or _clean_text(row.get("last_transaction_address")) or ""
+        if any((tx_address, tx_city, tx_state, tx_zip)):
+            if tx_address:
+                clean_row["property_address"] = tx_address
+            if tx_city:
+                clean_row["property_city"] = tx_city
+            if tx_state:
+                clean_row["property_state"] = tx_state
+            if tx_zip:
+                clean_row["property_zip"] = tx_zip
         if intelligence is not None:
             clean_row["intelligence"] = intelligence
 
@@ -556,9 +678,9 @@ def adapt_csv_rows(raw_leads: list[Any]) -> list[dict]:
                 clean_row[extra_key] = row[extra_key]
 
         def _append(item: dict) -> None:
-            if not _clean_text(item.get("address")):
-                # CSV row without any address cannot become a lead/buyer row;
-                # drop it instead of failing the whole batch with a 422.
+            if not _clean_text(item.get("address")) and not allow_missing_address:
+                # CSV row without any address cannot become a lead row; drop
+                # it instead of failing the whole batch with a 422.
                 if csv_row:
                     return
             expanded.append(item)

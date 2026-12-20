@@ -1133,6 +1133,9 @@ class LeadService:
         organization_id: Optional[str] = None,
         is_buyer_list: bool = False,
         request_id: Optional[str] = None,
+        investment_markets: Optional[list] = None,
+        market_city: Optional[str] = None,
+        market_state: Optional[str] = None,
     ) -> dict:
         """
         Create a campaign list and import validated lead/buyer rows.
@@ -1191,6 +1194,14 @@ class LeadService:
                     "phone": item.owner_phone,
                     "email": item.owner_email,
                     "address": item.address,
+                    "mailing_address": item.mailing_address,
+                    "mailing_city": item.mailing_city,
+                    "mailing_state": item.mailing_state,
+                    "mailing_zip": item.mailing_zip,
+                    "property_address": item.property_address,
+                    "property_city": item.property_city,
+                    "property_state": item.property_state,
+                    "property_zip": item.property_zip,
                     "lead_source": item.lead_source,
                     "source_url": item.source_url,
                     "intelligence": intelligence,
@@ -1204,6 +1215,9 @@ class LeadService:
                 organization_id=organization_id,
                 import_request_id=request_id,
                 stats=stats,
+                investment_markets=investment_markets,
+                market_city=market_city,
+                market_state=market_state,
             )
             invalid_count = int(stats.get("invalid_count", 0))
             duplicate_count = int(stats.get("duplicate_count", 0))

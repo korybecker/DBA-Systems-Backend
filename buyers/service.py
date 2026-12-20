@@ -64,6 +64,25 @@ from db.system_lists import (
     BUYER_ACTIVE_DEALS_LIST_ID,
     BUYER_NO_ANSWER_LIST_ID,
 )
+from markets.geography import (
+    MARKET_PROVENANCE_CAMPAIGN_IMPORT,
+    MARKET_PROVENANCE_HISTORICAL_TRANSACTION,
+    MARKET_PROVENANCE_LEGACY_INFERENCE,
+    MARKET_PROVENANCE_MANUAL_CONFIRMATION,
+    MARKET_PROVENANCE_SELF_REGISTRATION,
+    VALID_MARKET_PROVENANCES,
+    buyer_market_exists_condition,
+    buyer_market_match_condition,
+    buyer_sendable_condition,
+    market_key,
+    normalize_city,
+    normalize_market_pair,
+    normalize_market_selections,
+    normalize_state,
+    parse_location,
+    parse_mailing_address,
+    parse_market_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -247,6 +266,208 @@ def _attach_intelligence_rows(buyers: list[dict], rows: list) -> None:
         buyer["intelligence"] = records
 
 
+def _attach_market_observations(buyers: list[dict], rows: list) -> None:
+    """Attach historical observations and a deduped observed-market summary."""
+    by_buyer: dict[str, list[dict]] = {}
+    for row in rows or []:
+        record = dict(row)
+        record.setdefault("provenance", MARKET_PROVENANCE_HISTORICAL_TRANSACTION)
+        by_buyer.setdefault(record.get("buyer_id"), []).append(record)
+    for buyer in buyers:
+        records = by_buyer.get(buyer.get("id"), [])
+        buyer["market_observations"] = records
+        seen: set[tuple[str, str]] = set()
+        observed: list[dict] = []
+        for record in records:
+            state = (record.get("state") or "").strip().upper()
+            city = (record.get("city") or "").strip() or None
+            if not state:
+                continue
+            key = (city or "", state)
+            if key in seen:
+                continue
+            seen.add(key)
+            observed.append({"city": city, "state": state})
+        buyer["observed_markets"] = observed
+
+
+def _default_market_provenance(source: Optional[str]) -> str:
+    """Public self-registration is self-attested; every other path is manual."""
+    if (source or "").strip().lower() == "public_form":
+        return MARKET_PROVENANCE_SELF_REGISTRATION
+    return MARKET_PROVENANCE_MANUAL_CONFIRMATION
+
+
+def _market_insert_rows(
+    buyer_id: str,
+    markets: Optional[list],
+    now: str,
+    *,
+    default_provenance: str,
+    campaign_list_id: Optional[str] = None,
+    existing_keys: Optional[set[tuple[str, str]]] = None,
+) -> list[tuple]:
+    """Build deduped buyer_markets INSERT rows with attribution provenance.
+
+    Column order keeps the legacy 5 params first so older fakes/serializers
+    can still read (id, buyer_id, city, state, created_at); provenance and
+    campaign_list_id follow.
+    """
+    rows: list[tuple] = []
+    seen = set(existing_keys or set())
+    for market in markets or []:
+        if isinstance(market, dict):
+            city_raw = market.get("city")
+            state_raw = market.get("state")
+            provenance = market.get("provenance") or default_provenance
+            linked_campaign = market.get("campaign_list_id", campaign_list_id)
+        elif isinstance(market, (tuple, list)) and len(market) == 2:
+            city_raw, state_raw = market[0], market[1]
+            provenance = default_provenance
+            linked_campaign = campaign_list_id
+        else:
+            continue
+        pair = normalize_market_pair(city_raw, state_raw)
+        if pair is None:
+            continue
+        city, state = pair
+        key = (city or "", state)
+        if key in seen:
+            continue
+        seen.add(key)
+        if provenance not in VALID_MARKET_PROVENANCES:
+            provenance = default_provenance
+        rows.append((
+            str(uuid.uuid4()), buyer_id, city, state, now,
+            provenance, linked_campaign,
+        ))
+    return rows
+
+
+def _import_mailing_fields(row: dict) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """Resolve a buyer CSV row's mailing location without ever matching on it."""
+    explicit_mailing = row.get("mailing_address")
+    raw_address = explicit_mailing if explicit_mailing is not None else row.get("address")
+    city_in = row.get("mailing_city")
+    if city_in is None:
+        city_in = row.get("city")
+    state_in = row.get("mailing_state")
+    if state_in is None:
+        state_in = row.get("state")
+    zip_in = row.get("mailing_zip")
+    if zip_in is None:
+        zip_in = row.get("zip") or row.get("zip_code")
+    return parse_mailing_address(raw_address, city_in, state_in, zip_in)
+
+
+def _import_observed_location(
+    row: dict,
+    organization_id: Optional[str],
+    intelligence: Optional[dict],
+    now: str,
+) -> Optional[dict]:
+    """Extract an explicitly confirmed transaction/property location from a CSV row.
+
+    Only dedicated transaction/property columns are considered; mailing
+    columns are deliberately ignored so an out-of-state mailing address can
+    never masquerade as observed investment activity.
+    """
+    obs_address = (
+        row.get("property_address")
+        or row.get("transaction_address")
+        or row.get("last_transaction_address")
+    )
+    obs_city_in = (
+        row.get("property_city")
+        or row.get("transaction_city")
+        or row.get("last_transaction_city")
+    )
+    obs_state_in = (
+        row.get("property_state")
+        or row.get("transaction_state")
+        or row.get("last_transaction_state")
+    )
+    obs_zip_in = (
+        row.get("property_zip")
+        or row.get("transaction_zip")
+        or row.get("last_transaction_zip")
+    )
+    if not any((obs_address, obs_city_in, obs_state_in, obs_zip_in)):
+        return None
+    city, state, postal = parse_location(
+        address=obs_address, city=obs_city_in, state=obs_state_in, zip_code=obs_zip_in
+    )
+    if not state:
+        return None
+    county = (intelligence or {}).get("county") or row.get("county") or row.get("property_county")
+    observed_at = (
+        (intelligence or {}).get("last_transaction_date")
+        or row.get("last_transaction_date")
+        or row.get("transaction_date")
+    )
+    source = (intelligence or {}).get("provider") or row.get("lead_source") or "import"
+    address_text = str(obs_address).strip() if obs_address is not None and str(obs_address).strip() else None
+    return {
+        "city": city,
+        "state": state,
+        "postal_code": postal,
+        "address": address_text,
+        "county": str(county).strip() if county else None,
+        "observed_at": str(observed_at).strip() if observed_at else None,
+        "source": str(source).strip().lower() or "import",
+        "source_detail": "buyer_import_transaction_location",
+        "provenance": MARKET_PROVENANCE_HISTORICAL_TRANSACTION,
+    }
+
+
+def _observation_insert_row(
+    buyer_id: str,
+    organization_id: Optional[str],
+    observation: dict,
+    now: str,
+) -> tuple:
+    return (
+        str(uuid.uuid4()),
+        buyer_id,
+        organization_id,
+        observation.get("city"),
+        observation["state"],
+        observation.get("postal_code"),
+        observation.get("address"),
+        observation.get("county"),
+        observation.get("observed_at"),
+        observation.get("source") or "import",
+        observation.get("source_detail"),
+        observation.get("provenance") or MARKET_PROVENANCE_HISTORICAL_TRANSACTION,
+        now,
+    )
+
+
+def _observation_key(observation: dict) -> tuple:
+    return (
+        (observation.get("city") or "").lower(),
+        (observation.get("state") or "").upper(),
+        (observation.get("address") or "").strip().lower(),
+        (observation.get("observed_at") or "").strip(),
+    )
+
+
+BUYER_MARKET_INSERT_SQL = """
+INSERT INTO buyer_markets (
+    id, buyer_id, city, state, created_at, provenance, campaign_list_id
+) VALUES ($1, $2, $3, $4, $5, $6, $7)
+"""
+
+MARKET_OBSERVATION_INSERT_SQL = """
+INSERT INTO buyer_market_observations (
+    id, buyer_id, organization_id, city, state, postal_code, address,
+    county, observed_at, source, source_detail, provenance, created_at, updated_at
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13
+)
+"""
+
+
 class BuyerEmailTakenError(Exception):
     """Raised when creating/restoring a buyer whose email is already active."""
 
@@ -298,6 +519,10 @@ class BuyerService:
         origin_lead_id: Optional[str] = None,
         origin_lead_source: Optional[str] = None,
         list_id: Optional[str] = None,
+        mailing_address: Optional[str] = None,
+        mailing_city: Optional[str] = None,
+        mailing_state: Optional[str] = None,
+        mailing_zip: Optional[str] = None,
     ) -> Optional[dict]:
         """
         Insert a buyer plus their markets in one transaction.
@@ -327,6 +552,10 @@ class BuyerService:
         # source; every other source (signup/dialer) is left untouched.
         if source == "manual" and facebook_url:
             source = "facebook"
+        mailing_address, mailing_city, mailing_state, mailing_zip = parse_mailing_address(
+            mailing_address, mailing_city, mailing_state, mailing_zip
+        )
+        market_provenance = _default_market_provenance(source)
 
         existing = None
         if email:
@@ -350,28 +579,26 @@ class BuyerService:
                     list_id = $9,
                     origin_lead_id = COALESCE($10, origin_lead_id),
                     origin_lead_source = COALESCE($11, origin_lead_source),
+                    mailing_address = $12, mailing_city = $13,
+                    mailing_state = $14, mailing_zip = $15,
                     deleted_at = NULL
-                WHERE id = $12
+                WHERE id = $16
                 """,
                 full_name, phone, email, source, buyer_type, nationwide_flag,
                 now, facebook_url, list_id,
-                origin_lead_id, origin_lead_source, buyer_id,
+                origin_lead_id, origin_lead_source,
+                mailing_address, mailing_city, mailing_state, mailing_zip,
+                buyer_id,
             )
             await self.db.execute(
                 "DELETE FROM buyer_markets WHERE buyer_id = $1", buyer_id
             )
-            if markets:
+            market_rows = _market_insert_rows(
+                buyer_id, markets, now, default_provenance=market_provenance
+            )
+            if market_rows:
                 # O-20: one executemany for the whole market set.
-                await self.db.executemany(
-                    """
-                    INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
-                    VALUES ($1, $2, $3, $4, $5)
-                    """,
-                    [
-                        (str(uuid.uuid4()), buyer_id, m.get("city"), m["state"], now)
-                        for m in markets
-                    ],
-                )
+                await self.db.executemany(BUYER_MARKET_INSERT_SQL, market_rows)
         else:
             buyer_id = str(uuid.uuid4())
             # Acquire a connection from the pool
@@ -383,31 +610,33 @@ class BuyerService:
                             id, organization_id, full_name, phone, email,
                             source, buyer_type, is_nationwide, list_id,
                             created_at, updated_at, facebook_url,
-                            origin_lead_id, origin_lead_source
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13)
+                            origin_lead_id, origin_lead_source,
+                            mailing_address, mailing_city, mailing_state, mailing_zip
+                        ) VALUES (
+                            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10,
+                            $11, $12, $13, $14, $15, $16, $17
+                        )
                         """,
                         buyer_id, organization_id, full_name, phone,
                         email, source, buyer_type,
                         nationwide_flag, list_id, now, facebook_url,
                         origin_lead_id, origin_lead_source,
+                        mailing_address, mailing_city, mailing_state, mailing_zip,
                     )
-                    if markets:
+                    market_rows = _market_insert_rows(
+                        buyer_id, markets, now, default_provenance=market_provenance
+                    )
+                    if market_rows:
                         # O-20: one executemany for the whole market set.
-                        await conn.executemany(
-                            """
-                            INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
-                            VALUES ($1, $2, $3, $4, $5)
-                            """,
-                            [
-                                (str(uuid.uuid4()), buyer_id, m.get("city"), m["state"], now)
-                                for m in markets
-                            ],
-                        )
+                        await conn.executemany(BUYER_MARKET_INSERT_SQL, market_rows)
 
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
 
     async def create_buyer_from_lead(
-        self, lead_id: str, organization_id: Optional[str] = None
+        self,
+        lead_id: str,
+        organization_id: Optional[str] = None,
+        markets: Optional[list[dict]] = None,
     ) -> Optional[dict]:
         """
         Upgrade a prospect lead into a buyer ("Qualify to Buyer").
@@ -417,9 +646,11 @@ class BuyerService:
         called), then fall back to the first potential_contacts entry (bulk
         imports store identity there). owner_email comes from the CSV Email
         column and is optional — a buyer-list prospect frequently has only a
-        name and phone, and the upgrade must still succeed. The lead's address
-        yields the (city, state) market so the new buyer can receive blasts for
-        that market.
+        name and phone, and the upgrade must still succeed. Task 0.4: the lead
+        address is stored as the buyer's mailing address only; it is NEVER
+        promoted to an investment market from the address alone. Buyers without
+        explicit investment-market evidence stay unclassified until markets are
+        selected explicitly.
 
         Idempotent: qualifying a lead whose email is already an active buyer
         returns that buyer instead of raising a duplicate-email error. On
@@ -461,15 +692,21 @@ class BuyerService:
             raise BuyerLeadIncompleteError(missing)
 
         lead_org = lead.get("organization_id") or organization_id
-        city = (lead.get("city") or "").strip() or None
-        state = (lead.get("state") or "").strip().upper() or None
-        if not city or not state:
-            city, state = parse_address_market(lead.get("address"))
-        markets = [{"city": city, "state": state}] if state else []
+        lead_city = (lead.get("city") or "").strip() or None
+        lead_state = (lead.get("state") or "").strip().upper() or None
+        if not lead_city or not lead_state:
+            lead_city, lead_state = parse_address_market(lead.get("address"))
+        mailing_address, mailing_city, mailing_state, mailing_zip = parse_mailing_address(
+            lead.get("address"), lead_city, lead_state, lead.get("zip") or lead.get("zip_code")
+        )
+        explicit_markets = normalize_market_selections(markets) if markets else []
+        market_inputs = [
+            {"city": city, "state": state} for city, state in explicit_markets
+        ]
 
         try:
             buyer = await self.create_buyer(
-                full_name, phone, email, markets,
+                full_name, phone, email, market_inputs,
                 source="dialer", organization_id=lead_org,
                 # Qualified buyers always land on Active Deals.
                 list_id=BUYER_ACTIVE_DEALS_LIST_ID,
@@ -478,6 +715,10 @@ class BuyerService:
                 # qualified buyer if the origin is copied here (migration 061).
                 origin_lead_id=lead_id,
                 origin_lead_source=lead.get("lead_source"),
+                mailing_address=mailing_address,
+                mailing_city=mailing_city,
+                mailing_state=mailing_state,
+                mailing_zip=mailing_zip,
             )
         except BuyerEmailTakenError:
             # Already a buyer (e.g. a retry after a partial upgrade) — treat the
@@ -557,6 +798,8 @@ class BuyerService:
         result["intelligence"] = (
             await self._get_intelligence_for_buyers([buyer_id])
         ).get(buyer_id, [])
+        observations = await self._get_market_observations_for_buyers([buyer_id])
+        _attach_market_observations([result], observations.get(buyer_id, []))
         return result
 
     async def get_buyer_by_phone(self, phone: str) -> Optional[dict]:
@@ -585,17 +828,48 @@ class BuyerService:
         return dict(row) if row else None
 
     async def _get_markets_for_buyers(self, buyer_ids: list[str]) -> dict[str, list[dict]]:
-        """Load markets for many buyer ids in one query, keyed by buyer_id."""
+        """Load confirmed markets for many buyer ids in one query, keyed by buyer_id."""
         if not buyer_ids:
             return {}
         rows = await self.db.fetch(
-            "SELECT id, buyer_id, city, state FROM buyer_markets "
+            "SELECT id, buyer_id, city, state, provenance, campaign_list_id, "
+            "created_at FROM buyer_markets "
             "WHERE buyer_id = ANY($1::TEXT[]) ORDER BY state, city",
             buyer_ids,
         )
         grouped: dict[str, list[dict]] = {}
         for row in rows:
-            grouped.setdefault(row["buyer_id"], []).append(dict(row))
+            record = dict(row)
+            provenance = str(record.get("provenance") or "").strip().lower()
+            if provenance not in VALID_MARKET_PROVENANCES:
+                provenance = MARKET_PROVENANCE_LEGACY_INFERENCE
+            record["provenance"] = provenance
+            record.setdefault("campaign_list_id", None)
+            record.setdefault("created_at", None)
+            grouped.setdefault(record["buyer_id"], []).append(record)
+        return grouped
+
+    async def _get_market_observations_for_buyers(
+        self, buyer_ids: list[str]
+    ) -> dict[str, list[dict]]:
+        """Load historically observed transaction locations, keyed by buyer_id."""
+        if not buyer_ids:
+            return {}
+        rows = await self.db.fetch(
+            """
+            SELECT id, buyer_id, organization_id, city, state, postal_code,
+                   address, county, observed_at, source, source_detail, provenance
+            FROM buyer_market_observations
+            WHERE buyer_id = ANY($1::TEXT[]) AND deleted_at IS NULL
+            ORDER BY observed_at DESC NULLS LAST, created_at DESC
+            """,
+            buyer_ids,
+        )
+        grouped: dict[str, list[dict]] = {}
+        for row in rows:
+            record = dict(row)
+            record.setdefault("provenance", MARKET_PROVENANCE_HISTORICAL_TRANSACTION)
+            grouped.setdefault(record["buyer_id"], []).append(record)
         return grouped
 
     async def _get_intelligence_for_buyers(
@@ -729,26 +1003,24 @@ class BuyerService:
             param_idx += 1
 
         if market:
-            # Market filter mirrors the agents page: "City, STATE" matched
-            # against the buyer's markets. A malformed value matches nothing
-            # rather than silently returning every row.
-            city, sep, state = market.rpartition(",")
-            city = city.strip()
-            state = state.strip().upper()
-            if not sep or not city or len(state) != 2 or not state.isalpha():
+            # Shared geographic filter: "City, STATE" matches the buyer's
+            # confirmed markets; whole-state markets (city NULL) match every
+            # city in the state and nationwide buyers always match. Malformed
+            # values match nothing rather than returning every row.
+            parsed = parse_market_text(market)
+            if not parsed or not parsed[0]:
                 where_clauses.append("1 = 0")
             else:
+                city, state = parsed
                 market_city_idx = param_idx
                 market_state_idx = param_idx + 1
                 where_clauses.append(
-                    f"""(
-                        is_nationwide = 1 OR EXISTS (
-                            SELECT 1 FROM buyer_markets bm
-                            WHERE bm.buyer_id = buyers.id
-                              AND bm.state = ${param_idx + 1}
-                              AND (bm.city IS NULL OR LOWER(bm.city) = LOWER(${param_idx}))
-                        )
-                    )"""
+                    buyer_market_exists_condition(
+                        buyer_table="buyers",
+                        market_alias="bm",
+                        state_param=f"${market_state_idx}",
+                        city_param=f"${market_city_idx}",
+                    )
                 )
                 params.append(city)
                 params.append(state)
@@ -798,13 +1070,11 @@ class BuyerService:
                     f" AND (b2.organization_id IS NULL OR b2.organization_id = ${org_param_idx})"
                 )
             if market_city_idx is not None and market_state_idx is not None:
-                floor += (
-                    " AND (b2.is_nationwide = 1 OR EXISTS ("
-                    " SELECT 1 FROM buyer_markets bm2"
-                    " WHERE bm2.buyer_id = b2.id"
-                    f" AND bm2.state = ${market_state_idx}"
-                    f" AND (bm2.city IS NULL OR LOWER(bm2.city) = LOWER(${market_city_idx}))"
-                    "))"
+                floor += " AND " + buyer_market_exists_condition(
+                    buyer_table="b2",
+                    market_alias="bm2",
+                    state_param=f"${market_state_idx}",
+                    city_param=f"${market_city_idx}",
                 )
             where_clauses.append(f"no_answer_count = ({floor})")
 
@@ -840,6 +1110,7 @@ class BuyerService:
             buyer_ids = [b["id"] for b in buyers]
             markets = await self._get_markets_for_buyers(buyer_ids)
             intelligence = await self._get_intelligence_for_buyers(buyer_ids)
+            observations = await self._get_market_observations_for_buyers(buyer_ids)
             stats_rows = await self.db.fetch(
                 """
                 SELECT buyer_id,
@@ -855,6 +1126,14 @@ class BuyerService:
                 buyer_ids,
             )
             stats = {row["buyer_id"]: dict(row) for row in stats_rows}
+            _attach_market_observations(
+                buyers,
+                [
+                    {**obs, "buyer_id": buyer_id}
+                    for buyer_id, obs_list in observations.items()
+                    for obs in obs_list
+                ],
+            )
             for buyer in buyers:
                 buyer["markets"] = markets.get(buyer["id"], [])
                 buyer["intelligence"] = intelligence.get(buyer["id"], [])
@@ -899,13 +1178,23 @@ class BuyerService:
         params: list = []
         param_idx = 1
 
-        for key in ("full_name", "phone", "email", "buyer_type", "is_nationwide", "facebook_url", "notes"):
+        for key in (
+            "full_name", "phone", "email", "buyer_type", "is_nationwide",
+            "facebook_url", "notes", "mailing_address", "mailing_city",
+            "mailing_state", "mailing_zip",
+        ):
             if key in fields:
                 value = fields[key]
                 # is_nationwide is INTEGER 0/1 in the DB; asyncpg binds Python
                 # bool as boolean, so coerce explicitly.
                 if key == "is_nationwide":
                     value = 1 if value else 0
+                elif key in ("mailing_address", "mailing_zip"):
+                    value = _clean_optional_text(value, 500)
+                elif key == "mailing_city":
+                    value = normalize_city(value)
+                elif key == "mailing_state":
+                    value = normalize_state(value)
                 set_clauses.append(f"{key} = ${param_idx}")
                 params.append(value)
                 param_idx += 1
@@ -960,18 +1249,15 @@ class BuyerService:
                     await conn.execute(
                         "DELETE FROM buyer_markets WHERE buyer_id = $1", buyer_id
                     )
-                    if fields["markets"]:
+                    market_rows = _market_insert_rows(
+                        buyer_id,
+                        fields["markets"],
+                        now,
+                        default_provenance=MARKET_PROVENANCE_MANUAL_CONFIRMATION,
+                    )
+                    if market_rows:
                         # O-20: one executemany for the whole market set.
-                        await conn.executemany(
-                            """
-                            INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
-                            VALUES ($1, $2, $3, $4, $5)
-                            """,
-                            [
-                                (str(uuid.uuid4()), buyer_id, m.get("city"), m["state"], now)
-                                for m in fields["markets"]
-                            ],
-                        )
+                        await conn.executemany(BUYER_MARKET_INSERT_SQL, market_rows)
 
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
 
@@ -1003,6 +1289,75 @@ class BuyerService:
                 """
             )
         return [dict(row) for row in rows]
+
+    async def list_legacy_market_review(
+        self, organization_id: Optional[str] = None
+    ) -> list[dict]:
+        """Report buyer_markets rows whose attribution cannot be established.
+
+        These are existing markets preserved through migration 079 with
+        provenance='legacy_inference'. The report lets an admin confirm each
+        one as manual_confirmation or remove the unreliable inference.
+        """
+        org_clause = ""
+        params: list = []
+        if organization_id:
+            org_clause = " AND (b.organization_id IS NULL OR b.organization_id = $1)"
+            params.append(organization_id)
+        rows = await self.db.fetch(
+            f"""
+            SELECT bm.id, bm.buyer_id, b.full_name AS buyer_name,
+                   b.phone AS buyer_phone, b.email AS buyer_email,
+                   bm.city, bm.state, bm.provenance, bm.campaign_list_id,
+                   bm.created_at
+            FROM buyer_markets bm
+            JOIN buyers b ON b.id = bm.buyer_id
+            WHERE b.deleted_at IS NULL
+              AND bm.provenance = '{MARKET_PROVENANCE_LEGACY_INFERENCE}'{org_clause}
+            ORDER BY bm.state ASC, bm.city ASC NULLS FIRST, b.full_name ASC
+            """,
+            *params,
+        )
+        return [dict(row) for row in rows]
+
+    async def resolve_legacy_market(
+        self,
+        market_id: str,
+        action: str,
+        organization_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Confirm a legacy market as manual_confirmation or remove the row."""
+        org_clause = ""
+        params: list = [market_id]
+        if organization_id:
+            org_clause = " AND (b.organization_id IS NULL OR b.organization_id = $2)"
+            params.append(organization_id)
+        row = await self.db.fetchrow(
+            f"""
+            SELECT bm.id, bm.provenance
+            FROM buyer_markets bm
+            JOIN buyers b ON b.id = bm.buyer_id
+            WHERE bm.id = $1
+              AND b.deleted_at IS NULL
+              AND bm.provenance = '{MARKET_PROVENANCE_LEGACY_INFERENCE}'{org_clause}
+            """,
+            *params,
+        )
+        if row is None:
+            return None
+        if action == "confirm":
+            await self.db.execute(
+                "UPDATE buyer_markets SET provenance = $1 WHERE id = $2",
+                MARKET_PROVENANCE_MANUAL_CONFIRMATION,
+                market_id,
+            )
+            return {
+                "id": market_id,
+                "action": "confirm",
+                "provenance": MARKET_PROVENANCE_MANUAL_CONFIRMATION,
+            }
+        await self.db.execute("DELETE FROM buyer_markets WHERE id = $1", market_id)
+        return {"id": market_id, "action": "remove", "provenance": None}
 
     async def move_buyer(
         self,
@@ -1144,12 +1499,19 @@ class BuyerService:
         market_state: Optional[str] = None,
         import_request_id: Optional[str] = None,
         stats: Optional[dict] = None,
+        investment_markets: Optional[list] = None,
     ) -> tuple[str, int]:
         """Create a BUYER campaign list and insert buyer rows into it.
 
         `stats` (optional mutable dict) is populated with `skipped_count` so
         callers can report rows dropped for missing name/phone or duplicate
         phone numbers without changing the (list_id, created) return contract.
+
+        `market_city`/`market_state` remain accepted as an explicit single
+        campaign market (sourcing jobs); `investment_markets` carries one or
+        more explicit selections from the buyer CSV import UI. Both are
+        explicit operator input and are the only source of campaign-import
+        market attribution - the mailing address is never used.
         """
         async with self.db.acquire() as conn:
             async with conn.transaction():
@@ -1162,6 +1524,7 @@ class BuyerService:
                     market_state=market_state,
                     import_request_id=import_request_id,
                     stats=stats,
+                    investment_markets=investment_markets,
                 )
 
     async def _import_buyers_with_conn(
@@ -1174,6 +1537,7 @@ class BuyerService:
         market_state: Optional[str] = None,
         import_request_id: Optional[str] = None,
         stats: Optional[dict] = None,
+        investment_markets: Optional[list] = None,
     ) -> tuple[str, int]:
         """Import buyers inside an existing transaction (sourcing reuse).
 
@@ -1230,8 +1594,17 @@ class BuyerService:
 
         list_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
-        inferred_city = market_city
-        inferred_state = (market_state or "").strip().upper() or None
+
+        # Explicit campaign investment markets only: legacy single-market args
+        # (sourcing jobs) plus zero-or-more selections from the buyer import.
+        explicit_inputs: list = []
+        if market_city or market_state:
+            explicit_inputs.append((market_city, market_state))
+        if investment_markets:
+            explicit_inputs.extend(list(investment_markets))
+        campaign_markets = normalize_market_selections(explicit_inputs)
+        primary_city = campaign_markets[0][0] if campaign_markets else None
+        primary_state = campaign_markets[0][1] if campaign_markets else None
 
         if import_request_id:
             await conn.execute(
@@ -1245,8 +1618,8 @@ class BuyerService:
                 list_id,
                 list_name,
                 organization_id,
-                market_city,
-                inferred_state,
+                primary_city,
+                primary_state,
                 now,
                 import_request_id,
             )
@@ -1261,9 +1634,21 @@ class BuyerService:
                 list_id,
                 list_name,
                 organization_id,
-                market_city,
-                inferred_state,
+                primary_city,
+                primary_state,
                 now,
+            )
+        if campaign_markets:
+            await conn.executemany(
+                """
+                INSERT INTO campaign_list_markets (
+                    id, campaign_list_id, city, state, created_at
+                ) VALUES ($1, $2, $3, $4, $5)
+                """,
+                [
+                    (str(uuid.uuid4()), list_id, city, state, now)
+                    for city, state in campaign_markets
+                ],
             )
 
         # ── Pass 1: in-batch sanitization + dedupe ────────────────────────────
@@ -1297,6 +1682,10 @@ class BuyerService:
                 "phone_key": key,
                 "row": row,
                 "intelligence": intelligence,
+                "mailing": _import_mailing_fields(row),
+                "observation": _import_observed_location(
+                    row, organization_id, intelligence, now
+                ),
             })
 
         # ── Pass 2: batched conflict lookups against existing buyers ──────────
@@ -1350,45 +1739,107 @@ class BuyerService:
                 provider_key = str(record.get("provider") or "").strip().lower()
                 existing_intelligence[(record.get("buyer_id"), provider_key)] = record
 
+        # Batch load existing campaign-import inputs for matched buyers so new
+        # campaign markets/observations are additive without touching manually
+        # confirmed or self-registered preferences.
+        matched_market_params: list[tuple] = []
+        observation_params: list[tuple] = []
+        matched_all_ids = sorted({
+            c["matched_buyer_id"] for c in matched_candidates
+            if c.get("matched_buyer_id")
+        })
+        existing_markets_by_buyer: dict[str, set[tuple[str, str]]] = {}
+        existing_obs_by_buyer: dict[str, set[tuple]] = {}
+        has_matched_observation = any(c.get("observation") for c in matched_candidates)
+        if matched_all_ids and (campaign_markets or has_matched_observation):
+            market_rows_existing = await conn.fetch(
+                "SELECT id, buyer_id, city, state FROM buyer_markets "
+                "WHERE buyer_id = ANY($1::TEXT[])",
+                matched_all_ids,
+            )
+            for existing_market in market_rows_existing:
+                existing_markets_by_buyer.setdefault(
+                    existing_market["buyer_id"], set()
+                ).add(market_key(
+                    existing_market.get("city"), existing_market.get("state")
+                ))
+            if has_matched_observation:
+                obs_rows_existing = await conn.fetch(
+                    "SELECT buyer_id, city, state, address, observed_at "
+                    "FROM buyer_market_observations "
+                    "WHERE buyer_id = ANY($1::TEXT[]) AND deleted_at IS NULL",
+                    matched_all_ids,
+                )
+                for existing_obs in obs_rows_existing:
+                    existing_obs_by_buyer.setdefault(
+                        existing_obs["buyer_id"], set()
+                    ).add(_observation_key(dict(existing_obs)))
+
         enriched_count = 0
         for candidate in matched_candidates:
             intelligence = candidate.get("intelligence")
             buyer_id = candidate["matched_buyer_id"]
-            if intelligence is None:
-                duplicate_count += 1
-                continue
-            provider = intelligence["provider"]
-            existing_intel = existing_intelligence.get((buyer_id, provider))
-            if existing_intel is None:
-                intelligence_params.append(_intelligence_upsert_params(
-                    buyer_id,
-                    candidate.get("matched_org_id"),
-                    intelligence,
-                    now,
-                ))
-                existing_intelligence[(buyer_id, provider)] = {
-                    **intelligence,
-                    "buyer_id": buyer_id,
-                }
-                enriched_count += 1
-                continue
-            if not _intelligence_changed(existing_intel, intelligence):
-                duplicate_count += 1
-                continue
-            # Incoming non-null values win for vendor observations; the SQL
-            # COALESCE keeps existing values wherever the new row is null.
-            intelligence_params.append(_intelligence_upsert_params(
+            changed = False
+            if intelligence is not None:
+                provider = intelligence["provider"]
+                existing_intel = existing_intelligence.get((buyer_id, provider))
+                if existing_intel is None:
+                    intelligence_params.append(_intelligence_upsert_params(
+                        buyer_id,
+                        candidate.get("matched_org_id"),
+                        intelligence,
+                        now,
+                    ))
+                    existing_intelligence[(buyer_id, provider)] = {
+                        **intelligence,
+                        "buyer_id": buyer_id,
+                    }
+                    changed = True
+                elif _intelligence_changed(existing_intel, intelligence):
+                    # Incoming non-null values win for vendor observations; the SQL
+                    # COALESCE keeps existing values wherever the new row is null.
+                    intelligence_params.append(_intelligence_upsert_params(
+                        buyer_id,
+                        existing_intel.get("organization_id") or candidate.get("matched_org_id"),
+                        intelligence,
+                        now,
+                        intelligence_id=existing_intel.get("id"),
+                    ))
+                    existing_intelligence[(buyer_id, provider)] = {
+                        **existing_intel,
+                        **intelligence,
+                    }
+                    changed = True
+
+            known_keys = existing_markets_by_buyer.setdefault(buyer_id, set())
+            new_market_rows = _market_insert_rows(
                 buyer_id,
-                existing_intel.get("organization_id") or candidate.get("matched_org_id"),
-                intelligence,
+                [{"city": city, "state": state} for city, state in campaign_markets],
                 now,
-                intelligence_id=existing_intel.get("id"),
-            ))
-            existing_intelligence[(buyer_id, provider)] = {
-                **existing_intel,
-                **intelligence,
-            }
-            enriched_count += 1
+                default_provenance=MARKET_PROVENANCE_CAMPAIGN_IMPORT,
+                campaign_list_id=list_id,
+                existing_keys=known_keys,
+            )
+            if new_market_rows:
+                matched_market_params.extend(new_market_rows)
+                for inserted in new_market_rows:
+                    known_keys.add((inserted[2] or "", inserted[3]))
+
+            observation = candidate.get("observation")
+            if observation is not None:
+                obs_key = _observation_key(observation)
+                known_obs = existing_obs_by_buyer.setdefault(buyer_id, set())
+                if obs_key not in known_obs:
+                    known_obs.add(obs_key)
+                    observation_params.append(_observation_insert_row(
+                        buyer_id, candidate.get("matched_org_id"), observation, now
+                    ))
+                    changed = True
+
+            if changed:
+                enriched_count += 1
+            else:
+                duplicate_count += 1
 
         candidate_emails = sorted({c["email"] for c in new_candidates if c["email"]})
         existing_emails: set[str] = set()
@@ -1414,19 +1865,7 @@ class BuyerService:
                 else:
                     known_emails.add(email)
 
-            city = (row.get("city") or "").strip() or None
-            state = (row.get("state") or "").strip().upper() or None
-            if not city or not state:
-                parsed_city, parsed_state = parse_address_market(row.get("address"))
-                city = city or parsed_city
-                state = state or parsed_state
-            if state and len(state) != 2:
-                state = None
-            if inferred_city is None and city:
-                inferred_city = city
-            if inferred_state is None and state:
-                inferred_state = state
-
+            mailing_address, mailing_city, mailing_state, mailing_zip = candidate["mailing"]
             buyer_id = str(uuid.uuid4())
             buyer_params.append((
                 buyer_id,
@@ -1437,11 +1876,25 @@ class BuyerService:
                 list_id,
                 row.get("lead_source"),
                 now,
+                mailing_address,
+                mailing_city,
+                mailing_state,
+                mailing_zip,
             ))
-            if state:
-                market_params.append((
-                    str(uuid.uuid4()), buyer_id, city, state, now,
-                ))
+            # Explicit campaign selections attach to every imported buyer.
+            # Mailing location is never turned into a market.
+            market_params.extend(_market_insert_rows(
+                buyer_id,
+                [{"city": city, "state": state} for city, state in campaign_markets],
+                now,
+                default_provenance=MARKET_PROVENANCE_CAMPAIGN_IMPORT,
+                campaign_list_id=list_id,
+            ))
+            observation = candidate.get("observation")
+            if observation is not None:
+                observation_params.append(
+                    _observation_insert_row(buyer_id, organization_id, observation, now)
+                )
             intelligence = candidate.get("intelligence")
             if intelligence is not None:
                 intelligence_params.append(
@@ -1455,30 +1908,23 @@ class BuyerService:
                 INSERT INTO buyers (
                     id, organization_id, full_name, phone,
                     email, source, buyer_type, is_nationwide, list_id,
-                    origin_lead_source, created_at, updated_at
-                ) VALUES ($1, $2, $3, $4, $5, 'import', 'buyer', 0, $6, $7, $8, $8)
+                    origin_lead_source, created_at, updated_at,
+                    mailing_address, mailing_city, mailing_state, mailing_zip
+                ) VALUES (
+                    $1, $2, $3, $4, $5, 'import', 'buyer', 0, $6, $7, $8, $8,
+                    $9, $10, $11, $12
+                )
                 """,
                 buyer_params,
             )
         if market_params:
-            await conn.executemany(
-                """
-                INSERT INTO buyer_markets (id, buyer_id, city, state, created_at)
-                VALUES ($1, $2, $3, $4, $5)
-                """,
-                market_params,
-            )
+            await conn.executemany(BUYER_MARKET_INSERT_SQL, market_params)
+        if matched_market_params:
+            await conn.executemany(BUYER_MARKET_INSERT_SQL, matched_market_params)
+        if observation_params:
+            await conn.executemany(MARKET_OBSERVATION_INSERT_SQL, observation_params)
         if intelligence_params:
             await conn.executemany(INTELLIGENCE_UPSERT_SQL, intelligence_params)
-
-        if inferred_city or inferred_state:
-            await conn.execute(
-                "UPDATE campaign_lists SET market_city = $1, market_state = $2 "
-                "WHERE id = $3",
-                inferred_city,
-                inferred_state,
-                list_id,
-            )
 
         if stats is not None:
             stats["created_count"] = len(buyer_params)
@@ -1540,32 +1986,34 @@ class BuyerService:
           email-unsubscribe suppression list are skipped — mirrors
           MarketingService.match_buyers_for_market so the automatic Under
           Contract blast honors the same compliance rules
+
+        Geography is centralized in markets/geography.py: this property-
+        specific matcher uses allow_statewide_trigger=False, meaning a lead's
+        city only reaches exact-city or whole-state buyer preferences (the
+        statewide-campaign trigger lives in the marketing matcher).
         """
-        city, state = parse_address_market(address)
+        parsed_city, parsed_state = parse_address_market(address)
+        city = normalize_city(parsed_city)
+        state = normalize_state(parsed_state)
         if not state:
             return []
 
+        market_condition = buyer_market_match_condition(
+            buyer_alias="b",
+            market_alias="bm",
+            state_param="$1",
+            city_param="$2",
+            allow_statewide_trigger=False,
+        )
         rows = await self.db.fetch(
-            """
+            f"""
             SELECT DISTINCT b.id, b.full_name, b.phone, b.email,
                    b.organization_id, b.created_at, b.updated_at, b.source,
                    b.buyer_type, b.is_nationwide
             FROM buyers b
             LEFT JOIN buyer_markets bm ON bm.buyer_id = b.id
-            WHERE b.deleted_at IS NULL
-              AND b.email IS NOT NULL AND b.email <> ''
-              AND COALESCE(b.do_not_contact, 0) = 0
-              AND COALESCE(b.email_subscribed, 1) = 1
-              AND LOWER(b.email) NOT IN (
-                  SELECT LOWER(email) FROM email_unsubscribes
-              )
-              AND (
-                    b.is_nationwide = 1
-                    OR (
-                      bm.state = $1
-                      AND (bm.city IS NULL OR LOWER(bm.city) = LOWER($2::TEXT))
-                    )
-                  )
+            WHERE {buyer_sendable_condition("b")}
+              AND {market_condition}
               AND ($3::TEXT IS NULL OR b.organization_id IS NULL OR b.organization_id = $3)
             ORDER BY b.created_at ASC
             """,

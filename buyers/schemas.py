@@ -20,6 +20,13 @@ from typing import Any, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from core.money import cents_to_dollars, dollars_to_cents
+from markets.geography import (
+    MARKET_PROVENANCE_HISTORICAL_TRANSACTION,
+    MARKET_PROVENANCE_LEGACY_INFERENCE,
+    VALID_MARKET_PROVENANCES,
+    normalize_city,
+    normalize_state,
+)
 
 # 2-letter US state abbreviations, normalized to uppercase on write.
 VALID_STATE_PATTERN = r"^[A-Z]{2}$"
@@ -104,18 +111,16 @@ class BuyerMarketInput(BaseModel):
     @classmethod
     def normalize_state(cls, v: Optional[str]) -> Optional[str]:
         """Strip whitespace and uppercase so 'tn' / 'TN' / ' Tn ' all become 'TN'."""
-        if v is None:
-            return None
-        return str(v).strip().upper()
+        normalized = normalize_state(v)
+        if normalized is None:
+            raise ValueError("state must be a 2-letter US abbreviation")
+        return normalized
 
     @field_validator("city", mode="before")
     @classmethod
     def normalize_city(cls, v: Optional[str]) -> Optional[str]:
         """Trim whitespace; blank strings collapse to None (entire state)."""
-        if v is None:
-            return None
-        cleaned = str(v).strip()
-        return cleaned.title() if cleaned else None
+        return normalize_city(v)
 
 
 class BuyerSignupRequest(BaseModel):
@@ -136,6 +141,34 @@ class BuyerSignupRequest(BaseModel):
     is_nationwide: bool = Field(
         False, description="Receive every blast regardless of market"
     )
+    # Mailing location is stored for display/reference only — it is never
+    # interpreted as the buyer's investment market (Task 0.4).
+    mailing_address: Optional[str] = Field(
+        None, max_length=500, description="Mailing street address"
+    )
+    mailing_city: Optional[str] = Field(None, max_length=120)
+    mailing_state: Optional[str] = Field(None, max_length=32)
+    mailing_zip: Optional[str] = Field(None, max_length=20)
+
+    @field_validator("mailing_address", "mailing_zip", mode="before")
+    @classmethod
+    def blank_mailing_text_to_none(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned or None
+
+    @field_validator("mailing_city", mode="before")
+    @classmethod
+    def normalize_mailing_city(cls, v: Optional[str]) -> Optional[str]:
+        return normalize_city(v)
+
+    @field_validator("mailing_state", mode="before")
+    @classmethod
+    def normalize_mailing_state(cls, v: Optional[str]) -> Optional[str]:
+        # Malformed mailing states are preserved as unknown rather than
+        # rejecting an entire buyer import/profile save.
+        return normalize_state(v)
 
     @field_validator("email", mode="before")
     @classmethod
@@ -186,11 +219,37 @@ class BuyerCreateRequest(BuyerSignupRequest):
 
 
 class BuyerMarketResponse(BaseModel):
-    """One market entry on the wire."""
+    """One market entry on the wire, including attribution provenance."""
 
     id: str
     city: Optional[str] = None
     state: str
+    provenance: str = MARKET_PROVENANCE_LEGACY_INFERENCE
+    campaign_list_id: Optional[str] = None
+    created_at: Optional[str] = None
+
+    @field_validator("provenance", mode="before")
+    @classmethod
+    def normalize_provenance(cls, v: Optional[str]) -> str:
+        value = str(v or "").strip().lower()
+        if value in VALID_MARKET_PROVENANCES:
+            return value
+        return MARKET_PROVENANCE_LEGACY_INFERENCE
+
+
+class BuyerMarketObservationResponse(BaseModel):
+    """Historically observed transaction location (evidence, not consent)."""
+
+    id: str
+    city: Optional[str] = None
+    state: str
+    postal_code: Optional[str] = None
+    address: Optional[str] = None
+    county: Optional[str] = None
+    observed_at: Optional[str] = None
+    source: str = "import"
+    source_detail: Optional[str] = None
+    provenance: str = MARKET_PROVENANCE_HISTORICAL_TRANSACTION
 
 
 class BuyerIntelligenceResponse(BaseModel):
@@ -252,6 +311,13 @@ class BuyerIntelligenceResponse(BaseModel):
         return v if isinstance(v, dict) else None
 
 
+class BuyerMarketOption(BaseModel):
+    """Distinct buyer market used by the filter picker / observed-market list."""
+
+    city: Optional[str] = None
+    state: str
+
+
 class BuyerResponse(BaseModel):
     """Single buyer record with markets, vendor intelligence and dialer state."""
 
@@ -271,7 +337,13 @@ class BuyerResponse(BaseModel):
     last_inbound_call_at: Optional[str] = None
     call_count: int = 0
     answered_count: int = 0
+    mailing_address: Optional[str] = None
+    mailing_city: Optional[str] = None
+    mailing_state: Optional[str] = None
+    mailing_zip: Optional[str] = None
     markets: list[BuyerMarketResponse] = Field(default_factory=list)
+    market_observations: list[BuyerMarketObservationResponse] = Field(default_factory=list)
+    observed_markets: list[BuyerMarketOption] = Field(default_factory=list)
     intelligence: list[BuyerIntelligenceResponse] = Field(default_factory=list)
     created_at: str
     updated_at: str
@@ -304,12 +376,38 @@ class BuyerUpdateRequest(BaseModel):
     facebook_url: Optional[str] = Field(
         None, max_length=500, description="Facebook profile URL ('' clears it)"
     )
+    mailing_address: Optional[str] = Field(None, max_length=500)
+    mailing_city: Optional[str] = Field(None, max_length=120)
+    mailing_state: Optional[str] = Field(None, max_length=32)
+    mailing_zip: Optional[str] = Field(None, max_length=20)
     markets: Optional[list[BuyerMarketInput]] = Field(
-        None, description="Replace markets; empty clears them (nationwide buyers)"
+        None,
+        description=(
+            "Replace confirmed markets (provenance=manual_confirmation); "
+            "empty clears them (nationwide buyers)"
+        ),
     )
     notes: Optional[str] = Field(
         None, max_length=4000, description="Operator notes (migration 075)"
     )
+
+    @field_validator("mailing_address", "mailing_zip", mode="before")
+    @classmethod
+    def blank_mailing_text_to_none(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned or None
+
+    @field_validator("mailing_city", mode="before")
+    @classmethod
+    def normalize_mailing_city(cls, v: Optional[str]) -> Optional[str]:
+        return normalize_city(v)
+
+    @field_validator("mailing_state", mode="before")
+    @classmethod
+    def normalize_mailing_state(cls, v: Optional[str]) -> Optional[str]:
+        return normalize_state(v)
 
     @field_validator("facebook_url", mode="before")
     @classmethod
@@ -359,11 +457,50 @@ class BuyerNoAnswerRequest(BaseModel):
     )
 
 
-class BuyerMarketOption(BaseModel):
-    """Distinct buyer market used by the filter picker."""
+# ── Legacy market attribution review (Task 0.4) ──────────────────────────────
 
+class LegacyMarketReviewItem(BaseModel):
+    """A legacy buyer_markets row whose attribution cannot be established."""
+
+    id: str
+    buyer_id: str
+    buyer_name: str
+    buyer_phone: Optional[str] = None
+    buyer_email: Optional[str] = None
     city: Optional[str] = None
     state: str
+    provenance: str = MARKET_PROVENANCE_LEGACY_INFERENCE
+    campaign_list_id: Optional[str] = None
+    created_at: Optional[str] = None
+
+
+class LegacyMarketReviewResponse(BaseModel):
+    """Report of legacy inferred markets for admin review."""
+
+    items: list[LegacyMarketReviewItem] = Field(default_factory=list)
+    total: int = 0
+
+
+class LegacyMarketResolveRequest(BaseModel):
+    """Resolve a legacy market row: confirm it or remove the inferred row."""
+
+    action: str = Field(..., description="'confirm' or 'remove'")
+
+    @field_validator("action", mode="before")
+    @classmethod
+    def normalize_action(cls, v: Optional[str]) -> str:
+        cleaned = str(v or "").strip().lower()
+        if cleaned not in ("confirm", "remove"):
+            raise ValueError("action must be 'confirm' or 'remove'")
+        return cleaned
+
+
+class LegacyMarketResolveResponse(BaseModel):
+    """Outcome of confirming/removing a legacy market row."""
+
+    id: str
+    action: str
+    provenance: Optional[str] = None
 
 
 # ── Buyer-facing distribution (migration 076) ─────────────────────────────────

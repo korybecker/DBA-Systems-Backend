@@ -14,8 +14,31 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from markets.geography import normalize_city as _normalize_city
+from markets.geography import normalize_state as _normalize_state
+
 # 2-letter US state abbreviations, normalized to uppercase on write.
 VALID_STATE_PATTERN = r"^[A-Z]{2}$"
+
+
+class MarketSelection(BaseModel):
+    """An explicit investment-market selection (city may be NULL = whole state)."""
+
+    city: Optional[str] = Field(None, max_length=120, description="City name; omit for whole-state coverage")
+    state: str = Field(..., min_length=2, max_length=2, description="2-letter US state abbreviation")
+
+    @field_validator("state", mode="before")
+    @classmethod
+    def normalize_state(cls, v: Optional[str]) -> Optional[str]:
+        normalized = _normalize_state(v)
+        if normalized is None:
+            raise ValueError("state must be a 2-letter US abbreviation")
+        return normalized
+
+    @field_validator("city", mode="before")
+    @classmethod
+    def normalize_city(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_city(v)
 
 
 class MarketResponse(BaseModel):

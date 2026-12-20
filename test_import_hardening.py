@@ -284,8 +284,14 @@ def test_rows_without_address_are_dropped_not_422():
 
     req = BulkImportRequest(list_name="Buyers", is_buyer_list=True, leads=rows)
 
-    assert len(req.leads) == 1
-    assert req.leads[0].owner_name == "Has Address LLC"
+    # Buyer-list rows without location are still valid buyers (unclassified);
+    # only non-buyer lead imports require an address.
+    assert len(req.leads) == 2
+    no_addr = next(item for item in req.leads if item.owner_name == "No Address LLC")
+    assert no_addr.address == ""
+    assert no_addr.mailing_state is None
+    assert req.leads[1].mailing_city == "Nashville"
+    assert req.leads[1].mailing_state == "TN"
 
 
 def test_canonical_snake_case_row_passes_through():

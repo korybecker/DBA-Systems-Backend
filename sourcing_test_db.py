@@ -38,6 +38,9 @@ class FakeSourcingDB:
         self.candidates: dict[str, dict] = {}
         self.leads: list[dict] = []
         self.buyers: list[dict] = []
+        self.buyer_markets: list[dict] = []
+        self.buyer_market_observations: list[dict] = []
+        self.campaign_list_markets: list[dict] = []
         self.buyer_intelligence: list[dict] = []
         self.lists: dict[str, dict] = {}
         self.stage_history: list = []
@@ -155,7 +158,11 @@ class FakeSourcingDB:
         if q.startswith("INSERT INTO buyers"):
             # Buyer sourcing/imports (migration 073): id, org, name, phone,
             # email, list_id, origin_source, now.
-            buyer_id, org_id, full_name, phone, email, list_id, origin_source, now = params
+            buyer_id, org_id, full_name, phone, email, list_id, origin_source, now = params[:8]
+            mailing_address = params[8] if len(params) > 8 else None
+            mailing_city = params[9] if len(params) > 9 else None
+            mailing_state = params[10] if len(params) > 10 else None
+            mailing_zip = params[11] if len(params) > 11 else None
             self.buyers.append({
                 "id": buyer_id, "organization_id": org_id,
                 "full_name": full_name, "phone": phone, "email": email,
@@ -163,6 +170,10 @@ class FakeSourcingDB:
                 "source": "import", "buyer_type": "buyer",
                 "is_nationwide": 0, "list_id": list_id,
                 "origin_lead_source": origin_source,
+                "mailing_address": mailing_address,
+                "mailing_city": mailing_city,
+                "mailing_state": mailing_state,
+                "mailing_zip": mailing_zip,
                 "no_answer_count": 0, "last_contacted_at": None,
                 "created_at": now, "updated_at": now, "deleted_at": None,
             })
@@ -174,11 +185,31 @@ class FakeSourcingDB:
                 campaign_list["market_state"] = params[1]
                 return "UPDATE 1"
             return "UPDATE 0"
+        if q.startswith("INSERT INTO campaign_list_markets"):
+            self.campaign_list_markets.append({
+                "id": params[0], "campaign_list_id": params[1],
+                "city": params[2], "state": params[3], "created_at": params[4],
+                "deleted_at": None,
+            })
+            return "INSERT 0 1"
         if q.startswith("INSERT INTO buyer_markets"):
-            self.buyer_markets = getattr(self, "buyer_markets", [])
             self.buyer_markets.append({
                 "id": params[0], "buyer_id": params[1],
                 "city": params[2], "state": params[3], "created_at": params[4],
+                "provenance": params[5] if len(params) > 5 else "legacy_inference",
+                "campaign_list_id": params[6] if len(params) > 6 else None,
+            })
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO buyer_market_observations"):
+            self.buyer_market_observations.append({
+                "id": params[0], "buyer_id": params[1],
+                "organization_id": params[2], "city": params[3],
+                "state": params[4], "postal_code": params[5],
+                "address": params[6], "county": params[7],
+                "observed_at": params[8], "source": params[9],
+                "source_detail": params[10], "provenance": params[11],
+                "created_at": params[12], "updated_at": params[12],
+                "deleted_at": None,
             })
             return "INSERT 0 1"
         if q.startswith("INSERT INTO buyer_intelligence"):
@@ -248,7 +279,13 @@ class FakeSourcingDB:
         if q.startswith("INSERT INTO lead_stage_history"):
             self.stage_history.extend(params_list)
             return None
-        if q.startswith("INSERT INTO buyers") or q.startswith("INSERT INTO buyer_markets") or q.startswith("INSERT INTO buyer_intelligence"):
+        if (
+            q.startswith("INSERT INTO buyers")
+            or q.startswith("INSERT INTO buyer_markets")
+            or q.startswith("INSERT INTO buyer_market_observations")
+            or q.startswith("INSERT INTO campaign_list_markets")
+            or q.startswith("INSERT INTO buyer_intelligence")
+        ):
             for params in params_list:
                 await self.execute(sql, *params)
             return None
@@ -327,6 +364,25 @@ class FakeSourcingDB:
             ]
         if q.startswith("SELECT * FROM sourcing_candidates"):
             return [dict(row) for row in self._candidate_rows(q, params)]
+        if "FROM buyer_markets WHERE buyer_id = ANY" in q:
+            wanted = set(params[0] or [])
+            return [
+                {
+                    "id": m["id"], "buyer_id": m["buyer_id"],
+                    "city": m["city"], "state": m["state"],
+                    "provenance": m.get("provenance"),
+                    "campaign_list_id": m.get("campaign_list_id"),
+                    "created_at": m.get("created_at"),
+                }
+                for m in self.buyer_markets
+                if m["buyer_id"] in wanted
+            ]
+        if "FROM buyer_market_observations WHERE buyer_id = ANY" in q:
+            wanted = set(params[0] or [])
+            return [
+                dict(o) for o in self.buyer_market_observations
+                if o["buyer_id"] in wanted and o.get("deleted_at") is None
+            ]
 
         raise AssertionError(f"FakeSourcingDB: unhandled fetch SQL: {q}")
 
