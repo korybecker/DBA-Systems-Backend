@@ -60,6 +60,8 @@ class MockDB:
         self.sms_templates: dict[str, dict] = {}
         self.sms_message_media: list[dict] = []
         self.sms_media_uploads: dict[str, dict] = {}
+        self.communication_suppressions: list[dict] = []
+        self.communication_consents: list[dict] = []
 
     # ── seed helpers ────────────────────────────────────────────────────────
 
@@ -196,7 +198,103 @@ class MockDB:
 
     async def fetchrow(self, query, *params):
         q = _norm(query)
-        # ── entity lookups ─────────────────────────────────────────────
+        # ── central communication eligibility ────────────────────────────
+        if q.startswith(
+            "SELECT id, organization_id, do_not_contact, deleted_at, "
+            "owner_email AS email, owner_phone AS phone FROM leads WHERE id = $1"
+        ):
+            row = self.leads.get(str(params[0]))
+            if row is None:
+                return None
+            return {
+                "id": row["id"], "organization_id": row.get("organization_id"),
+                "do_not_contact": row.get("do_not_contact", 0),
+                "deleted_at": row.get("deleted_at"),
+                "email": row.get("owner_email"), "phone": row.get("owner_phone"),
+            }
+        if q.startswith(
+            "SELECT id, organization_id, do_not_contact, deleted_at, "
+            "email, phone FROM agents WHERE id = $1"
+        ):
+            row = self.agents.get(str(params[0]))
+            if row is None:
+                return None
+            return {
+                "id": row["id"], "organization_id": row.get("organization_id"),
+                "do_not_contact": row.get("do_not_contact", 0),
+                "deleted_at": row.get("deleted_at"),
+                "email": row.get("email"), "phone": row.get("phone"),
+            }
+        if q.startswith(
+            "SELECT id, organization_id, do_not_contact, email_subscribed, "
+            "deleted_at, email, phone FROM buyers WHERE id = $1"
+        ):
+            row = self.buyers.get(str(params[0]))
+            if row is None:
+                return None
+            return {
+                "id": row["id"], "organization_id": row.get("organization_id"),
+                "do_not_contact": row.get("do_not_contact", 0),
+                "email_subscribed": row.get("email_subscribed", 1),
+                "deleted_at": row.get("deleted_at"),
+                "email": row.get("email"), "phone": row.get("phone"),
+            }
+        if q.startswith(
+            "SELECT id, created_at FROM communication_suppressions "
+            "WHERE channel = $1 AND address_key = $2 AND organization_scope = $3"
+        ):
+            channel, address_key, org_scope = params[0], params[1], params[2]
+            for row in self.communication_suppressions:
+                if (row["channel"] == channel and row["address_key"] == address_key
+                        and row.get("organization_scope", "") == org_scope
+                        and not row.get("revoked_at")):
+                    return dict(row)
+            return None
+        if q.startswith(
+            "SELECT id, organization_id, revoked_at FROM communication_suppressions WHERE id = $1"
+        ):
+            for row in self.communication_suppressions:
+                if row["id"] == str(params[0]):
+                    return dict(row)
+            return None
+        if "FROM communication_consents" in q and q.startswith("SELECT id, status"):
+            address_key, channel = params[0], params[1]
+            org = params[2] if len(params) > 2 else None
+            matches = [
+                dict(r) for r in self.communication_consents
+                if r["address_key"] == address_key and r["channel"] == channel
+                and ((org is None and r.get("organization_id") is None)
+                     or (org is not None and (r.get("organization_id") is None
+                                              or r.get("organization_id") == org)))
+            ]
+            matches.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+            return matches[0] if matches else None
+        if q.startswith("SELECT do_not_contact FROM leads WHERE id = $1"):
+            row = self.leads.get(str(params[0]))
+            if row is None or row.get("deleted_at"):
+                return None
+            return {"do_not_contact": row.get("do_not_contact", 0)}
+        if q.startswith("SELECT do_not_contact FROM agents WHERE id = $1"):
+            row = self.agents.get(str(params[0]))
+            if row is None or row.get("deleted_at"):
+                return None
+            return {"do_not_contact": row.get("do_not_contact", 0)}
+        if q.startswith("SELECT do_not_contact FROM buyers WHERE id = $1"):
+            row = self.buyers.get(str(params[0]))
+            if row is None or row.get("deleted_at"):
+                return None
+            return {"do_not_contact": row.get("do_not_contact", 0)}
+        if "SELECT do_not_contact FROM" in q and "phone_key = $1" in q:
+            table = q.split("FROM ")[1].split(" ")[0]
+            rows = {"leads": self.leads, "agents": self.agents, "buyers": self.buyers}[table]
+            for row in rows.values():
+                if row.get("deleted_at"):
+                    continue
+                phone = row.get("phone") or row.get("owner_phone")
+                if _digits_key(phone or "") == params[0] and row.get("do_not_contact"):
+                    return {"do_not_contact": row.get("do_not_contact")}
+            return None
+        # ── entity lookups ───────────────────────────────────────────────
         if q.startswith("SELECT * FROM agents WHERE id = $1"):
             row = self.agents.get(str(params[0]))
             if row is None or row.get("deleted_at"):
@@ -442,6 +540,94 @@ class MockDB:
 
     async def fetch(self, query, *params):
         q = _norm(query)
+        # ── central communication eligibility ────────────────────────────
+        if q.startswith("SELECT id, organization_id, channel, scope, reason, source,") and "FROM communication_suppressions" in q:
+            address_key, channel = params[0], params[1]
+            org = params[2] if len(params) > 2 else None
+            rows = []
+            for row in self.communication_suppressions:
+                if row["address_key"] != address_key:
+                    continue
+                if row.get("revoked_at"):
+                    continue
+                if row["channel"] not in ("all", channel):
+                    continue
+                row_org = row.get("organization_id")
+                if org is None:
+                    if row_org is not None:
+                        continue
+                elif row_org is not None and row_org != org:
+                    continue
+                rows.append(dict(row))
+            rows.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+            return rows
+        if q.startswith("SELECT id, organization_id, do_not_contact") and "WHERE owner_phone_key = $1" in q:
+            rows = []
+            for row in self.leads.values():
+                if row.get("deleted_at"):
+                    continue
+                if _digits_key(row.get("owner_phone") or "") == params[0]:
+                    rows.append({
+                        "id": row["id"], "organization_id": row.get("organization_id"),
+                        "do_not_contact": row.get("do_not_contact", 0),
+                    })
+            return rows
+        if q.startswith("SELECT id, organization_id, do_not_contact") and "FROM agents WHERE phone_key = $1" in q:
+            rows = []
+            for row in self.agents.values():
+                if row.get("deleted_at"):
+                    continue
+                if _digits_key(row.get("phone") or "") == params[0]:
+                    rows.append({
+                        "id": row["id"], "organization_id": row.get("organization_id"),
+                        "do_not_contact": row.get("do_not_contact", 0),
+                    })
+            return rows
+        if q.startswith("SELECT id, organization_id, do_not_contact") and "FROM buyers WHERE phone_key = $1" in q:
+            rows = []
+            for row in self.buyers.values():
+                if row.get("deleted_at"):
+                    continue
+                if _digits_key(row.get("phone") or "") == params[0]:
+                    rows.append({
+                        "id": row["id"], "organization_id": row.get("organization_id"),
+                        "do_not_contact": row.get("do_not_contact", 0),
+                    })
+            return rows
+        if "FROM leads WHERE LOWER(owner_email) = LOWER($1)" in q:
+            rows = []
+            for row in self.leads.values():
+                if row.get("deleted_at"):
+                    continue
+                if (row.get("owner_email") or "").strip().lower() == str(params[0]).strip().lower():
+                    rows.append({
+                        "id": row["id"], "organization_id": row.get("organization_id"),
+                        "do_not_contact": row.get("do_not_contact", 0),
+                    })
+            return rows
+        if "FROM agents WHERE LOWER(email) = LOWER($1)" in q:
+            rows = []
+            for row in self.agents.values():
+                if row.get("deleted_at"):
+                    continue
+                if (row.get("email") or "").strip().lower() == str(params[0]).strip().lower():
+                    rows.append({
+                        "id": row["id"], "organization_id": row.get("organization_id"),
+                        "do_not_contact": row.get("do_not_contact", 0),
+                    })
+            return rows
+        if "FROM buyers WHERE LOWER(email) = LOWER($1)" in q:
+            rows = []
+            for row in self.buyers.values():
+                if row.get("deleted_at"):
+                    continue
+                if (row.get("email") or "").strip().lower() == str(params[0]).strip().lower():
+                    rows.append({
+                        "id": row["id"], "organization_id": row.get("organization_id"),
+                        "do_not_contact": row.get("do_not_contact", 0),
+                        "email_subscribed": row.get("email_subscribed", 1),
+                    })
+            return rows
         # sms_templates list (org overrides shadow globals; service dedups per
         # key with NULLS LAST, so return org rows first).
         if q.startswith("SELECT * FROM sms_templates"):
@@ -636,6 +822,8 @@ class MockDB:
             return len(self._list_conversations(q, list(params)))
         if q.startswith("SELECT COUNT(*) FROM sms_messages WHERE conversation_id = $1"):
             return len(self._messages_for(params[0]))
+        if q.startswith("SELECT 1 FROM email_unsubscribes"):
+            return None
         # conversation org lookup for media auth (get_sms_media)
         if q.startswith("SELECT c.organization_id FROM sms_messages m JOIN sms_conversations c"):
             msg = next((m for m in self.messages if m["id"] == str(params[0])), None)
@@ -648,6 +836,80 @@ class MockDB:
     async def execute(self, query, *params):
         q = _norm(query)
         # ── conversations ────────────────────────────────────────────────
+        if q.startswith("UPDATE communication_suppressions SET scope = 'all'"):
+            for row in self.communication_suppressions:
+                if row["id"] == str(params[0]) and row.get("scope") != "all":
+                    row["scope"] = "all"
+                    row["reason"] = params[1]
+                    row["source"] = params[2]
+                    row["created_by"] = params[3]
+                    return "UPDATE 1"
+            return "UPDATE 0"
+        if q.startswith("INSERT INTO communication_suppressions"):
+            row = {
+                "id": params[0], "organization_id": params[1],
+                "organization_scope": params[2], "channel": params[3],
+                "scope": params[4], "address_key": params[5],
+                "reason": params[6], "source": params[7],
+                "source_entity_type": params[8], "source_entity_id": params[9],
+                "created_by": params[10], "created_at": params[11],
+                "expires_at": params[12], "revoked_at": None, "revoked_by": None,
+            }
+            if not any(
+                r["channel"] == row["channel"]
+                and r["address_key"] == row["address_key"]
+                and r.get("organization_scope", "") == row["organization_scope"]
+                and not r.get("revoked_at")
+                for r in self.communication_suppressions
+            ):
+                self.communication_suppressions.append(row)
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO communication_consents"):
+            self.communication_consents.append({
+                "id": params[0], "organization_id": params[1],
+                "channel": params[2], "address_key": params[3],
+                "status": params[4], "source": params[5], "evidence": params[6],
+                "entity_type": params[7], "entity_id": params[8],
+                "granted_at": params[9], "revoked_at": params[10],
+                "created_by": params[11], "created_at": params[12],
+            })
+            return "INSERT 0 1"
+        if q.startswith("UPDATE communication_suppressions SET revoked_at = $1, revoked_by = $2 WHERE address_key = $3"):
+            rev_now, revoked_by, address_key = params[0], params[1], params[2]
+            rest = list(params[3:])
+            org_clause_idx = None
+            m = re.search(r"organization_id = \$(\d+)", q)
+            if m:
+                org_clause_idx = int(m.group(1)) - 1 - 3
+            if org_clause_idx is not None and 0 <= org_clause_idx <= len(rest):
+                org_value = rest[org_clause_idx]
+                channels = rest[:org_clause_idx]
+            else:
+                org_value = None
+                channels = rest
+            updated = 0
+            for row in self.communication_suppressions:
+                if row["address_key"] != address_key or row.get("revoked_at"):
+                    continue
+                if row["channel"] not in channels:
+                    continue
+                row_org = row.get("organization_id")
+                if "organization_id IS NULL" in q and org_clause_idx is None:
+                    if row_org is not None:
+                        continue
+                elif org_value is not None and row_org is not None and row_org != org_value:
+                    continue
+                row["revoked_at"] = rev_now
+                row["revoked_by"] = revoked_by
+                updated += 1
+            return f"UPDATE {updated}"
+        if q.startswith("UPDATE communication_suppressions SET revoked_at = $1, revoked_by = $2 WHERE id = $3"):
+            for row in self.communication_suppressions:
+                if row["id"] == str(params[2]) and not row.get("revoked_at"):
+                    row["revoked_at"] = params[0]
+                    row["revoked_by"] = params[1]
+                    return "UPDATE 1"
+            return "UPDATE 0"
         if q.startswith("INSERT INTO sms_conversations"):
             conv = {
                 "id": params[0], "organization_id": params[1],

@@ -124,6 +124,9 @@ class FakeDB:
         self.buyer_distribution_leads = {}     # (dist_id, lead_id) -> row
         self.buyer_distribution_documents = {} # id -> row
         self.documents = {}                    # id -> row
+        self.communication_suppressions = {}
+        self.communication_consents = []
+        self.email_unsubscribes = {}
 
     # ── fixtures ────────────────────────────────────────────────────────────
 
@@ -131,7 +134,8 @@ class FakeDB:
                   phone="555-0100", source="manual", buyer_type="buyer",
                   is_nationwide=0, facebook_url=None, deleted_at=None,
                   list_id="buyer-active-deals-list", no_answer_count=0,
-                  last_contacted_at=None, notes=None):
+                  last_contacted_at=None, notes=None,
+                  do_not_contact=0, email_subscribed=1):
         self.buyers[buyer_id] = {
             "id": buyer_id, "organization_id": org_id, "full_name": full_name,
             "phone": phone, "email": email, "source": source,
@@ -144,6 +148,8 @@ class FakeDB:
             "origin_lead_id": None, "origin_lead_source": None,
             "call_count": 0, "answered_count": 0, "last_inbound_call_at": None,
             "created_at": _now(), "updated_at": _now(), "deleted_at": deleted_at,
+            "do_not_contact": do_not_contact,
+            "email_subscribed": email_subscribed,
         }
 
     def add_market(self, market_id, *, buyer_id, state, city=None):
@@ -166,6 +172,7 @@ class FakeDB:
         self.blast_queue[blast_id] = {
             "id": blast_id, "lead_id": lead_id, "organization_id": org_id,
             "status": status, "recipient_count": 0, "sent_count": 0,
+            "failed_count": 0, "suppressed_count": 0,
             "error": None, "created_at": _now(), "started_at": None,
             "completed_at": None,
             "distribution_id": None, "subject": None, "html_body": None,
@@ -308,6 +315,61 @@ class FakeDB:
 
     async def fetchrow(self, query, *params):
         q = self._normalize(query)
+        # central communication eligibility
+        if q.startswith(
+            "SELECT id, organization_id, do_not_contact, email_subscribed, "
+            "deleted_at, email, phone FROM buyers WHERE id = $1"
+        ):
+            row = self.buyers.get(params[0])
+            if not row:
+                return None
+            return {
+                "id": row["id"], "organization_id": row.get("organization_id"),
+                "do_not_contact": row.get("do_not_contact", 0),
+                "email_subscribed": row.get("email_subscribed", 1),
+                "deleted_at": row.get("deleted_at"),
+                "email": row.get("email"), "phone": row.get("phone"),
+            }
+        if q.startswith(
+            "SELECT id, organization_id, do_not_contact, deleted_at, "
+            "owner_email AS email, owner_phone AS phone FROM leads WHERE id = $1"
+        ):
+            row = self.leads.get(params[0])
+            if not row:
+                return None
+            return {
+                "id": row["id"], "organization_id": row.get("organization_id"),
+                "do_not_contact": row.get("do_not_contact", 0),
+                "deleted_at": row.get("deleted_at"),
+                "email": row.get("owner_email"), "phone": row.get("owner_phone"),
+            }
+        if q.startswith(
+            "SELECT id, created_at FROM communication_suppressions "
+            "WHERE channel = $1 AND address_key = $2 AND organization_scope = $3"
+        ):
+            for row in self.communication_suppressions.values():
+                if (row["channel"] == params[0] and row["address_key"] == params[1]
+                        and row.get("organization_scope", "") == params[2]
+                        and not row.get("revoked_at")):
+                    return dict(row)
+            return None
+        if q.startswith(
+            "SELECT id, organization_id, revoked_at FROM communication_suppressions WHERE id = $1"
+        ):
+            row = self.communication_suppressions.get(params[0])
+            return dict(row) if row else None
+        if "FROM communication_consents" in q and q.startswith("SELECT id, status"):
+            address_key, channel = params[0], params[1]
+            org = params[2] if len(params) > 2 else None
+            matches = [
+                dict(r) for r in self.communication_consents
+                if r["address_key"] == address_key and r["channel"] == channel
+                and ((org is None and r.get("organization_id") is None)
+                     or (org is not None and (r.get("organization_id") is None
+                                              or r.get("organization_id") == org)))
+            ]
+            matches.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+            return matches[0] if matches else None
         if "FROM campaign_lists" in q and "list_type = 'BUYER'" in q:
             list_id = str(params[0])
             if list_id.startswith("buyer-") or list_id.startswith("custom-buyer-"):
@@ -463,6 +525,43 @@ class FakeDB:
 
     async def fetch(self, query, *params):
         q = self._normalize(query)
+        # central communication eligibility reads
+        if (q.startswith("SELECT id, organization_id, channel, scope, reason, source,")
+                and "FROM communication_suppressions" in q):
+            address_key, channel = params[0], params[1]
+            org = params[2] if len(params) > 2 else None
+            rows = []
+            for row in self.communication_suppressions.values():
+                if row["address_key"] != address_key or row.get("revoked_at"):
+                    continue
+                if row["channel"] not in ("all", channel):
+                    continue
+                row_org = row.get("organization_id")
+                if org is None:
+                    if row_org is not None:
+                        continue
+                elif row_org is not None and row_org != org:
+                    continue
+                rows.append(dict(row))
+            rows.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+            return rows
+        if "FROM leads WHERE LOWER(owner_email) = LOWER($1)" in q:
+            return []
+        if "FROM agents WHERE LOWER(email) = LOWER($1)" in q:
+            return []
+        if "FROM buyers WHERE LOWER(email) = LOWER($1) AND deleted_at IS NULL" in q:
+            return [
+                {
+                    "id": b["id"], "organization_id": b.get("organization_id"),
+                    "do_not_contact": b.get("do_not_contact", 0),
+                    "email_subscribed": b.get("email_subscribed", 1),
+                }
+                for b in self.buyers.values()
+                if b.get("deleted_at") is None
+                and (b.get("email") or "").lower() == str(params[0]).lower()
+            ]
+        if "owner_phone_key = $1" in q or "FROM agents WHERE phone_key = $1" in q or "FROM buyers WHERE phone_key = $1" in q:
+            return []
         # _get_markets_for_buyers
         if "FROM buyer_markets WHERE buyer_id = ANY" in q:
             wanted = set(params[0])
@@ -618,6 +717,8 @@ class FakeDB:
                 1 for r in self.blast_queue.values()
                 if org_id is None or r.get("organization_id") == org_id
             )
+        if "SELECT 1 FROM email_unsubscribes WHERE LOWER(email) = LOWER($1)" in q:
+            return 1 if str(params[0]).lower() in self.email_unsubscribes else None
         raise AssertionError(f"Unexpected fetchval: {q}")
 
     async def executemany(self, query, args_list):
@@ -626,6 +727,61 @@ class FakeDB:
 
     async def execute(self, query, *params):
         q = self._normalize(query)
+        if q.startswith("UPDATE communication_suppressions SET scope = 'all'"):
+            row = self.communication_suppressions.get(params[0])
+            if row and row.get("scope") != "all":
+                row["scope"] = "all"
+                row["reason"] = params[1]
+                row["source"] = params[2]
+                row["created_by"] = params[3]
+                return "UPDATE 1"
+            return "UPDATE 0"
+        if q.startswith("INSERT INTO communication_suppressions"):
+            row = {
+                "id": params[0], "organization_id": params[1],
+                "organization_scope": params[2], "channel": params[3],
+                "scope": params[4], "address_key": params[5],
+                "reason": params[6], "source": params[7],
+                "source_entity_type": params[8], "source_entity_id": params[9],
+                "created_by": params[10], "created_at": params[11],
+                "expires_at": params[12], "revoked_at": None, "revoked_by": None,
+            }
+            if not any(
+                r["channel"] == row["channel"]
+                and r["address_key"] == row["address_key"]
+                and r.get("organization_scope", "") == row["organization_scope"]
+                and not r.get("revoked_at")
+                for r in self.communication_suppressions.values()
+            ):
+                self.communication_suppressions[row["id"]] = row
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO communication_consents"):
+            self.communication_consents.append({
+                "id": params[0], "organization_id": params[1],
+                "channel": params[2], "address_key": params[3],
+                "status": params[4], "source": params[5], "evidence": params[6],
+                "entity_type": params[7], "entity_id": params[8],
+                "granted_at": params[9], "revoked_at": params[10],
+                "created_by": params[11], "created_at": params[12],
+            })
+            return "INSERT 0 1"
+        if q.startswith("UPDATE communication_suppressions SET revoked_at = $1, revoked_by = $2 WHERE id = $3"):
+            row = self.communication_suppressions.get(params[2])
+            if row and not row.get("revoked_at"):
+                row["revoked_at"] = params[0]
+                row["revoked_by"] = params[1]
+                return "UPDATE 1"
+            return "UPDATE 0"
+        if q.startswith("UPDATE communication_suppressions SET revoked_at = $1, revoked_by = $2 WHERE address_key = $3"):
+            rev_now, revoked_by, address_key = params[0], params[1], params[2]
+            updated = 0
+            for row in self.communication_suppressions.values():
+                if row["address_key"] != address_key or row.get("revoked_at"):
+                    continue
+                row["revoked_at"] = rev_now
+                row["revoked_by"] = revoked_by
+                updated += 1
+            return f"UPDATE {updated}"
         if q.startswith("INSERT INTO buyers"):
             self.buyers[params[0]] = {
                 "id": params[0], "organization_id": params[1],

@@ -38,6 +38,20 @@ from fastapi import BackgroundTasks
 
 from agents.service import AgentService
 from buyers.service import BuyerService
+from communications.eligibility import (
+    CHANNEL_CALL,
+    CHANNEL_SMS,
+    PURPOSE_PROMOTIONAL,
+    REASON_CAMPAIGN_RESTRICTED,
+    REASON_CONSENT_REQUIRED,
+    REASON_CONSENT_REVOKED,
+    REASON_DO_NOT_CONTACT,
+    REASON_INACTIVE,
+    REASON_SUPPRESSED,
+    REASON_UNSUBSCRIBED,
+    SCOPE_ALL,
+    CommunicationEligibilityService,
+)
 from core.address import parse_address_market
 from core.db import transaction
 from core.deps import ROLE_ADMIN
@@ -827,6 +841,31 @@ class SmsService:
         # contact is DNC/closed; the conversation only reopens when the
         # contact replies the keyword (webhook path).
         is_opt_in_nudge = body.strip().upper() in OPT_IN_KEYWORDS
+        if not is_opt_in_nudge:
+            # Central eligibility re-evaluated immediately before dispatch:
+            # catches opt-outs/suppressions that arrived after batch queueing
+            # or after the recipient was otherwise selected.
+            decision = await CommunicationEligibilityService(self.db).evaluate(
+                channel=CHANNEL_SMS,
+                purpose=PURPOSE_PROMOTIONAL,
+                organization_id=organization_id,
+                entity_type=kind,
+                entity_id=entity_id,
+                phone=target_phone,
+                entity=contact.get("row"),
+            )
+            if not decision.eligible:
+                if decision.reason in (
+                    REASON_DO_NOT_CONTACT,
+                    REASON_SUPPRESSED,
+                    REASON_UNSUBSCRIBED,
+                    REASON_CONSENT_REVOKED,
+                    REASON_CONSENT_REQUIRED,
+                    REASON_INACTIVE,
+                    REASON_CAMPAIGN_RESTRICTED,
+                ):
+                    raise SmsOptedOut(decision.detail)
+                raise SmsContactUnavailable(decision.detail)
         if contact["do_not_contact"] or (conversation and conversation.get("status") == "closed"):
             if not is_opt_in_nudge:
                 raise SmsOptedOut(
@@ -1310,6 +1349,7 @@ class SmsService:
         # recipients whose numbers were deduped against another recipient's —
         # so No Answer delisting treats them as contacted.
         covered: list[tuple[str, dict]] = []
+        eligibility = CommunicationEligibilityService(self.db)
 
         # §5 O-5: only the agent_missed_call template needs the recipient
         # agent's latest listing address — fetch them all in ONE query rather
@@ -1346,7 +1386,30 @@ class SmsService:
             if not phone_entries:
                 skipped.append({"entity_id": entity_id, "kind": kind, "reason": "no_phone"})
                 continue
+            eligible_entries: list[dict] = []
+            skip_reason: Optional[str] = None
             for entry in phone_entries:
+                decision = await eligibility.evaluate(
+                    channel=CHANNEL_SMS,
+                    purpose=PURPOSE_PROMOTIONAL,
+                    organization_id=user.get("organization_id"),
+                    entity_type=kind,
+                    entity_id=entity_id,
+                    phone=entry["phone"],
+                    entity=contact.get("row"),
+                )
+                if not decision.eligible:
+                    if skip_reason is None:
+                        skip_reason = self._batch_skip_reason(decision.reason)
+                    continue
+                eligible_entries.append(entry)
+            if not eligible_entries:
+                skipped.append({
+                    "entity_id": entity_id, "kind": kind,
+                    "reason": skip_reason or "suppressed",
+                })
+                continue
+            for entry in eligible_entries:
                 phone_key = _digits(entry["phone"])
                 if phone_key is not None:
                     if phone_key in seen_phones:
@@ -1411,8 +1474,29 @@ class SmsService:
         return SmsBatchResponse(
             queued_count=len(queued),
             skipped_count=len(skipped),
+            suppressed_count=sum(
+                1 for item in skipped if item.get("reason") in ("dnc", "suppressed")
+            ),
             skipped=skipped,
         )
+
+    @staticmethod
+    def _batch_skip_reason(reason: str) -> str:
+        """Map a central eligibility reason onto the SMS batch skip vocabulary."""
+        if reason == REASON_DO_NOT_CONTACT:
+            return "dnc"
+        if reason in (
+            REASON_SUPPRESSED,
+            REASON_UNSUBSCRIBED,
+            REASON_CONSENT_REVOKED,
+            REASON_CONSENT_REQUIRED,
+            REASON_INACTIVE,
+            REASON_CAMPAIGN_RESTRICTED,
+        ):
+            return "suppressed"
+        if reason in ("deleted", "not_found", "org_mismatch"):
+            return "not_found"
+        return "no_phone"
 
     async def _mark_lists_texted(
         self, list_ids: list[str], organization_id: Optional[str]
@@ -1672,7 +1756,12 @@ class SmsService:
         # auto-reply and the sms.received emit run only on the first delivery
         # (message_id is not None) so a retry never double-sends or re-emits.
         if keyword in OPT_OUT_KEYWORDS:
-            await self._apply_opt_out(entity_kind, entity_id, conversation["id"], now)
+            await self._apply_opt_out(
+                entity_kind, entity_id, conversation["id"], now,
+                from_number=from_number,
+                organization_id=org_id,
+                keyword=keyword,
+            )
             if message_id is not None:
                 await self._best_effort_reply(from_number, OPT_OUT_CONFIRMATION)
                 await self._emit(
@@ -1690,7 +1779,12 @@ class SmsService:
             return
 
         if keyword in OPT_IN_KEYWORDS:
-            await self._apply_opt_in(entity_kind, entity_id, conversation["id"], now)
+            await self._apply_opt_in(
+                entity_kind, entity_id, conversation["id"], now,
+                from_number=from_number,
+                organization_id=org_id,
+                keyword=keyword,
+            )
             if message_id is not None:
                 await self._best_effort_reply(from_number, OPT_IN_CONFIRMATION)
             await self._move_to_texted_back(entity_kind, entity_id, org_id)
@@ -1861,7 +1955,17 @@ class SmsService:
             )
         return message_id
 
-    async def _apply_opt_out(self, entity_kind: str, entity_id: Optional[str], conversation_id: str, now: str) -> None:
+    async def _apply_opt_out(
+        self,
+        entity_kind: str,
+        entity_id: Optional[str],
+        conversation_id: str,
+        now: str,
+        *,
+        from_number: Optional[str] = None,
+        organization_id: Optional[str] = None,
+        keyword: Optional[str] = None,
+    ) -> None:
         # The entity do_not_contact flag and the conversation close are one
         # compliance unit: never close a thread while the entity is still
         # textable (or vice versa).
@@ -1880,8 +1984,49 @@ class SmsService:
                 "UPDATE sms_conversations SET status = 'closed', opted_out_at = $1, last_message_at = $1 WHERE id = $2",
                 now, conversation_id,
             )
+        # Central suppression: STOP/SMS opt-out blocks SMS *and* calls for the
+        # normalized phone across duplicate records, even if the entity flag is
+        # reset by a later reimport or a duplicate row is used. Unknown senders
+        # are suppressed globally so any future record for that number inherits
+        # the opt-out.
+        if from_number:
+            eligibility = CommunicationEligibilityService(self.db)
+            scope_org = organization_id if (entity_id and entity_kind in VALID_ENTITY_KINDS) else None
+            for channel in (CHANNEL_SMS, CHANNEL_CALL):
+                await eligibility.record_suppression(
+                    channel=channel,
+                    address=from_number,
+                    reason="sms_opt_out",
+                    source="sms_inbound",
+                    scope=SCOPE_ALL,
+                    organization_id=scope_org,
+                    entity_type=entity_kind if entity_kind in VALID_ENTITY_KINDS else None,
+                    entity_id=entity_id,
+                    created_by="twilio_inbound",
+                )
+            await eligibility.record_consent(
+                channel=CHANNEL_SMS,
+                address=from_number,
+                status="revoked",
+                source="sms_stop_keyword",
+                evidence=keyword or "STOP",
+                organization_id=scope_org if entity_id else None,
+                entity_type=entity_kind if entity_kind in VALID_ENTITY_KINDS else None,
+                entity_id=entity_id,
+                created_by="twilio_inbound",
+            )
 
-    async def _apply_opt_in(self, entity_kind: str, entity_id: Optional[str], conversation_id: str, now: str) -> None:
+    async def _apply_opt_in(
+        self,
+        entity_kind: str,
+        entity_id: Optional[str],
+        conversation_id: str,
+        now: str,
+        *,
+        from_number: Optional[str] = None,
+        organization_id: Optional[str] = None,
+        keyword: Optional[str] = None,
+    ) -> None:
         async with transaction(self.db) as conn:
             if entity_id and entity_kind in VALID_ENTITY_KINDS:
                 table = {
@@ -1896,6 +2041,28 @@ class SmsService:
             await conn.execute(
                 "UPDATE sms_conversations SET status = 'open', opted_in_at = $1, last_message_at = $1 WHERE id = $2",
                 now, conversation_id,
+            )
+        # Explicit START/YES/UNSTOP is a new consent event: revoke historical
+        # phone suppressions (rows are kept for audit) and record the granted
+        # consent evidence separately from contact data.
+        if from_number:
+            eligibility = CommunicationEligibilityService(self.db)
+            await eligibility.revoke_suppression_by_address(
+                address=from_number,
+                channels=(CHANNEL_SMS, CHANNEL_CALL),
+                organization_id=organization_id,
+                revoked_by="twilio_inbound",
+            )
+            await eligibility.record_consent(
+                channel=CHANNEL_SMS,
+                address=from_number,
+                status="granted",
+                source="sms_start_keyword",
+                evidence=keyword or "START",
+                organization_id=organization_id,
+                entity_type=entity_kind if entity_kind in VALID_ENTITY_KINDS else None,
+                entity_id=entity_id,
+                created_by="twilio_inbound",
             )
 
     async def _best_effort_reply(self, to_number: str, body: str) -> None:

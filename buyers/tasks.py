@@ -40,6 +40,11 @@ from buyers.schemas import (
     SALE_BASIS_OWNED_PROPERTY,
     effective_sale_disclosure,
 )
+from communications.eligibility import (
+    CHANNEL_EMAIL,
+    PURPOSE_PROMOTIONAL,
+    CommunicationEligibilityService,
+)
 from core.address import parse_address_parts
 from core.storage import R2Storage, KeyNotFoundError
 from resend.service import ResendService
@@ -297,13 +302,19 @@ async def _process(blast_id: str, database_url: Optional[str] = None, conn=None)
 
         recipients = await conn.fetch(
             """
-            SELECT r.id, r.buyer_id, r.email
+            SELECT r.id, r.buyer_id, r.email, r.name,
+                   b.full_name AS buyer_full_name,
+                   b.organization_id AS buyer_organization_id,
+                   b.do_not_contact AS buyer_do_not_contact,
+                   COALESCE(b.email_subscribed, 1) AS buyer_email_subscribed,
+                   b.deleted_at AS buyer_deleted_at
             FROM blast_recipients r
-            JOIN buyers b ON b.id = r.buyer_id
-            WHERE r.blast_id = $1 AND b.deleted_at IS NULL
+            LEFT JOIN buyers b ON b.id = r.buyer_id
+            WHERE r.blast_id = $1
             """,
             blast_id,
         )
+        blast_org = blast.get("organization_id") if isinstance(blast, dict) else blast["organization_id"]
 
         # ── Fetch ONLY explicitly approved buyer-facing attachments ────────
         # The approved content must dispatch exactly: if any approved
@@ -349,8 +360,56 @@ async def _process(blast_id: str, database_url: Optional[str] = None, conn=None)
                 attachments = built
 
         resend = _resend()
+        eligibility = CommunicationEligibilityService(conn)
         sent_count = 0
+        failed_count = 0
+        suppressed_count = 0
         for idx, recipient in enumerate(recipients):
+            buyer_id = recipient.get("buyer_id")
+            entity = {
+                "id": buyer_id,
+                "organization_id": recipient.get("buyer_organization_id"),
+                "do_not_contact": recipient.get("buyer_do_not_contact"),
+                "email_subscribed": recipient.get("buyer_email_subscribed"),
+                "deleted_at": recipient.get("buyer_deleted_at") or (
+                    "deleted" if not buyer_id else None
+                ),
+                "email": recipient.get("email"),
+            }
+            # Re-evaluate eligibility immediately before dispatch: a buyer who
+            # unsubscribed or was suppressed after queueing/approval must be
+            # excluded from the actual send and reported as suppressed rather
+            # than a successful delivery or provider failure.
+            decision = await eligibility.evaluate(
+                channel=CHANNEL_EMAIL,
+                purpose=PURPOSE_PROMOTIONAL,
+                organization_id=blast_org,
+                entity_type="buyer",
+                entity_id=buyer_id,
+                email=recipient.get("email"),
+                entity=entity,
+                campaign={
+                    "organization_id": blast_org,
+                    "allowed_entity_types": ["buyer"],
+                },
+            )
+            if not decision.eligible:
+                suppressed_count += 1
+                await conn.execute(
+                    """
+                    UPDATE blast_recipients
+                       SET status = 'suppressed', suppressed_at = $2,
+                           suppressed_reason = $3, suppressed_source = $4,
+                           error = $5
+                     WHERE id = $1
+                    """,
+                    recipient["id"],
+                    now,
+                    decision.suppression_reason or decision.reason,
+                    decision.source,
+                    decision.reason,
+                )
+                continue
             try:
                 await resend.send_html(
                     to_email=recipient["email"],
@@ -366,6 +425,7 @@ async def _process(blast_id: str, database_url: Optional[str] = None, conn=None)
                     recipient["id"], now,
                 )
             except Exception as e:
+                failed_count += 1
                 # PII: never log the recipient email — blast id + index suffice.
                 logger.warning(
                     "Buyer blast %s: send failed for recipient #%d: %s",
@@ -394,18 +454,23 @@ async def _process(blast_id: str, database_url: Optional[str] = None, conn=None)
                     blast_id,
                 )
 
-        final_status = "completed" if sent_count > 0 else "failed"
+        if sent_count > 0 or (suppressed_count > 0 and failed_count == 0):
+            final_status = "completed"
+        else:
+            final_status = "failed"
         await conn.execute(
             """
             UPDATE blast_queue
-            SET status = $2, sent_count = $3, completed_at = $4
+            SET status = $2, sent_count = $3, failed_count = $4,
+                suppressed_count = $5, completed_at = $6
             WHERE id = $1
             """,
-            blast_id, final_status, sent_count, datetime.now(timezone.utc).isoformat(),
+            blast_id, final_status, sent_count, failed_count, suppressed_count,
+            datetime.now(timezone.utc).isoformat(),
         )
         logger.info(
-            "Buyer blast %s: %s (%d/%d sent)",
-            blast_id, final_status, sent_count, len(recipients),
+            "Buyer blast %s: %s (%d/%d sent, %d suppressed)",
+            blast_id, final_status, sent_count, len(recipients), suppressed_count,
         )
 
         # In-app notifications (best-effort — NotificationService.emit never
@@ -422,11 +487,25 @@ async def _process(blast_id: str, database_url: Optional[str] = None, conn=None)
 
             notifier = NotificationService(conn)
             if final_status == "completed":
+                if sent_count > 0:
+                    title = f"Buyer blast sent ({sent_count} buyers)"
+                    body = (
+                        f"The buyer-facing deal for {address} was emailed to "
+                        f"{sent_count} buyer(s)."
+                    )
+                    if suppressed_count:
+                        body += f" {suppressed_count} recipient(s) were suppressed."
+                else:
+                    title = "Buyer blast completed — all recipients suppressed"
+                    body = (
+                        f"No eligible buyers remained for {address}; "
+                        f"{suppressed_count} recipient(s) were suppressed before dispatch."
+                    )
                 await notifier.emit(
                     event_type="blast.completed",
                     organization_id=lead_row.get("organization_id"),
-                    title=f"Buyer blast sent ({sent_count} buyers)",
-                    body=f"The buyer-facing deal for {address} was emailed to {sent_count} buyer(s).",
+                    title=title,
+                    body=body,
                     entity_type="lead",
                     entity_id=blast["lead_id"],
                     link="/buyers",

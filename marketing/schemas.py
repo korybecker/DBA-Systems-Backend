@@ -221,6 +221,7 @@ class MarketingSendResult(BaseModel):
     audience: str
     queued_count: int
     skipped_count: int
+    suppressed_count: int = 0
     skipped: list[dict[str, str]] = Field(default_factory=list)
 
 
@@ -235,6 +236,8 @@ class MarketingSendLogItem(BaseModel):
     is_test: bool = False
     created_at: str
     sent_at: Optional[str] = None
+    suppressed_at: Optional[str] = None
+    suppressed_reason: Optional[str] = None
 
 
 class MarketingSendLogResponse(BaseModel):

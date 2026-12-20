@@ -40,6 +40,22 @@ from core.time import parse_iso_utc
 from db.seed import DEFAULT_ORG_ID
 from db.system_lists import BUYER_CALLBACKS_LIST_ID, BUYER_NO_ANSWER_LIST_ID
 from auth.service import SECRET_KEY, ALGORITHM
+from communications.eligibility import (
+    CHANNEL_CALL,
+    PURPOSE_PROMOTIONAL,
+    REASON_CAMPAIGN_RESTRICTED,
+    REASON_CONSENT_REQUIRED,
+    REASON_CONSENT_REVOKED,
+    REASON_DELETED,
+    REASON_DO_NOT_CONTACT,
+    REASON_INACTIVE,
+    REASON_NOT_FOUND,
+    REASON_ORG_MISMATCH,
+    REASON_SUPPRESSED,
+    REASON_UNSUBSCRIBED,
+    CommunicationEligibilityService,
+    CommunicationSuppressed,
+)
 from core.lead_events import record_initial_stage
 
 logger = logging.getLogger(__name__)
@@ -697,6 +713,19 @@ class CallService:
             "UPDATE leads SET do_not_contact = 1 WHERE owner_phone = $1",
             from_number
         )
+        # Persist canonical phone suppression so duplicate records and
+        # reimports stay suppressed even if no lead row matched.
+        eligibility = CommunicationEligibilityService(self.db)
+        for channel in (CHANNEL_CALL, "sms"):
+            await eligibility.record_suppression(
+                channel=channel,
+                address=from_number,
+                reason="sms_opt_out",
+                source="twilio_inbound",
+                scope="all",
+                organization_id=None,
+                created_by="twilio_inbound",
+            )
         # P2-7: phone numbers are PII — log the event without the number.
         logger.info("Opt-out processed for inbound SMS sender")
 
@@ -793,31 +822,85 @@ class CallService:
                                 caller_id, buyer_row["id"],
                             )
 
-        # 3b. DNC fail-closed backstop (SMS opt-out also blocks CALLING): when
-        # the resolved entity (by id, or by phone when no id was passed) has
-        # do_not_contact=1, return the DNC-blocked TwiML instead of bridging —
-        # the same pattern as SCOPE_REJECT_TWIML. do_not_contact=0 or unknown
-        # rows fall through to the normal bridge. PII rule: log CallSid only.
+        # 3b. Central outbound eligibility (SMS opt-out also blocks CALLING).
+        # Re-evaluated at dial time against fresh suppression/consent state and
+        # keyed on the dialed number, not the rotating outbound caller ID, so
+        # caller-ID rotation can never bypass a suppression. Missing entities
+        # with no dialable number fall through (legacy unlinked bridge).
+        sender_org = None
+        scope_row = None
+        if operator_id and (lead_id or agent_id or buyer_id or to_number):
+            scope_row = await db.fetchrow(
+                """
+                SELECT role, prospect_dialer_access, agent_dialer_access, organization_id
+                FROM operators
+                WHERE (id = $1 OR LOWER(username) = LOWER($1))
+                  AND deleted_at IS NULL
+                """,
+                str(operator_id),
+            )
+
+        entity_kind = None
+        entity_id = None
+        entity_row = None
         if lead_id:
-            dnc_row = await db.fetchrow(
-                "SELECT do_not_contact FROM leads WHERE id = $1 AND deleted_at IS NULL",
-                str(lead_id),
-            )
+            entity_kind, entity_id = "prospect", str(lead_id)
         elif agent_id:
-            dnc_row = await db.fetchrow(
-                "SELECT do_not_contact FROM agents WHERE id = $1 AND deleted_at IS NULL",
-                str(agent_id),
-            )
+            entity_kind, entity_id = "agent", str(agent_id)
         elif buyer_id:
-            dnc_row = await db.fetchrow(
-                "SELECT do_not_contact FROM buyers WHERE id = $1 AND deleted_at IS NULL",
-                str(buyer_id),
+            entity_kind, entity_id = "buyer", str(buyer_id)
+
+        eligibility = CommunicationEligibilityService(db)
+        if entity_kind and entity_id:
+            entity_row = await eligibility.load_entity(entity_kind, entity_id)
+        dial_phone = to_number or (entity_row or {}).get("phone")
+        if (entity_row is not None and dial_phone) or (entity_row is None and to_number):
+            if scope_row:
+                sender_org = scope_row.get("organization_id")
+            decision = await eligibility.evaluate(
+                channel=CHANNEL_CALL,
+                purpose=PURPOSE_PROMOTIONAL,
+                organization_id=sender_org,
+                entity_type=entity_kind,
+                entity_id=entity_id,
+                phone=dial_phone,
+                entity=entity_row,
+                sender_identity=operator_id,
             )
-        else:
-            dnc_row = await self._dnc_by_phone(to_number)
-        if dnc_row and dnc_row.get("do_not_contact"):
-            logger.info("[BLOCKED] DNC (CallSid: %s)", call_sid)
-            return DNC_BLOCKED_TWIML
+            if not decision.eligible:
+                if decision.reason == REASON_ORG_MISMATCH:
+                    logger.warning(
+                        "[BLOCKED] Outbound call rejected: organization mismatch (CallSid: %s)",
+                        call_sid,
+                    )
+                    return SCOPE_REJECT_TWIML
+                if entity_row is None and not to_number:
+                    pass  # legacy unlinked fall-through
+                elif decision.reason == REASON_NOT_FOUND and entity_kind is None:
+                    pass  # unknown caller number: unlinked bridge remains allowed
+                elif decision.reason in (
+                    REASON_DO_NOT_CONTACT,
+                    REASON_SUPPRESSED,
+                    REASON_UNSUBSCRIBED,
+                    REASON_CONSENT_REVOKED,
+                    REASON_CONSENT_REQUIRED,
+                    REASON_INACTIVE,
+                    REASON_DELETED,
+                    REASON_CAMPAIGN_RESTRICTED,
+                ):
+                    logger.info("[BLOCKED] DNC/suppressed (CallSid: %s)", call_sid)
+                    return DNC_BLOCKED_TWIML
+                elif decision.reason != REASON_NOT_FOUND:
+                    logger.info("[BLOCKED] Ineligible call target (CallSid: %s)", call_sid)
+                    return DNC_BLOCKED_TWIML
+        elif entity_row is not None:
+            # No dialable number on the resolved row: still honor hard flags.
+            if entity_row.get("deleted_at"):
+                logger.info("[BLOCKED] Deleted call target (CallSid: %s)", call_sid)
+                return DNC_BLOCKED_TWIML
+            if entity_row.get("do_not_contact"):
+                logger.info("[BLOCKED] DNC (CallSid: %s)", call_sid)
+                return DNC_BLOCKED_TWIML
 
         # Domain-scope backstop at dial time: list claiming and the dialer
         # queue fetches are scope-gated upstream, but a crafted WebRTC request
@@ -827,15 +910,6 @@ class CallService:
         # accept username or id. Unresolvable/absent identities fall through
         # (legacy behavior) — scoping applies only when the operator resolves.
         if operator_id and (lead_id or agent_id or buyer_id):
-            scope_row = await db.fetchrow(
-                """
-                SELECT role, prospect_dialer_access, agent_dialer_access
-                FROM operators
-                WHERE (id = $1 OR LOWER(username) = LOWER($1))
-                  AND deleted_at IS NULL
-                """,
-                str(operator_id),
-            )
             if scope_row and scope_row["role"] != ROLE_ADMIN:
                 has_scope = (
                     bool(scope_row["agent_dialer_access"]) if agent_id
@@ -2004,6 +2078,31 @@ class CallService:
         call_id = str(uuid.uuid4())
         call_sid = f"mock_{call_id}"
         now = datetime.now(timezone.utc).isoformat()
+        # Simulated calls are still outbound dispatch: apply the same central
+        # eligibility gate when the entity row resolves. Unknown/mock-only
+        # fixtures without a stored entity keep the legacy dev behavior.
+        entity_kind = "prospect" if lead_id else ("agent" if agent_id else ("buyer" if buyer_id else None))
+        entity_id = str(lead_id or agent_id or buyer_id) if entity_kind else None
+        if entity_kind and entity_id:
+            eligibility = CommunicationEligibilityService(self.db)
+            row = await eligibility.load_entity(entity_kind, entity_id)
+            if row is not None:
+                decision = await eligibility.evaluate(
+                    channel=CHANNEL_CALL,
+                    purpose=PURPOSE_PROMOTIONAL,
+                    entity_type=entity_kind,
+                    entity_id=entity_id,
+                    phone=row.get("phone"),
+                    entity=row,
+                    sender_identity=operator_id,
+                )
+                if not decision.eligible:
+                    raise CommunicationSuppressed(
+                        decision.reason,
+                        decision.detail,
+                        source=decision.source,
+                        suppression_reason=decision.suppression_reason,
+                    )
         await self.db.execute(
             """
             INSERT INTO call_logs (id, call_sid, lead_id, agent_id, buyer_id, direction, operator_id, duration, created_at)

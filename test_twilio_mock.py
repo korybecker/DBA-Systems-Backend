@@ -115,6 +115,13 @@ class MockDB:
         # org-guard lookup for the attribution tenant check (no org on test rows)
         if "SELECT organization_id FROM" in q:
             return None
+        # central eligibility lookups: no entity/contact rows in this fixture
+        if (
+            "SELECT id, organization_id, do_not_contact" in q
+            or "FROM communication_consents" in q
+            or "communication_suppressions" in q
+        ):
+            return None
         raise NotImplementedError(f"MockDB.fetchrow: {q[:100]}")
 
     async def fetch(self, query, *params):

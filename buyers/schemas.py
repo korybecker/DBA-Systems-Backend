@@ -571,6 +571,9 @@ class BlastRecipientResponse(BaseModel):
     status: str
     error: Optional[str] = None
     sent_at: Optional[str] = None
+    suppressed_at: Optional[str] = None
+    suppressed_reason: Optional[str] = None
+    suppressed_source: Optional[str] = None
 
 
 class BlastHistoryItem(BaseModel):
@@ -582,6 +585,8 @@ class BlastHistoryItem(BaseModel):
     status: str
     recipient_count: int
     sent_count: int
+    failed_count: int = 0
+    suppressed_count: int = 0
     error: Optional[str] = None
     created_at: str
     started_at: Optional[str] = None
