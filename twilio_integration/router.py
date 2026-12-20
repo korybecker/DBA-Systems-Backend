@@ -23,6 +23,7 @@ from .schemas import (
 )
 from .security import verify_twilio_signature
 from .service import CallService, get_twilio_service, get_voice_token_ttl_seconds
+from communications.eligibility import CommunicationSuppressed
 
 logger = logging.getLogger(__name__)
 
@@ -489,15 +490,27 @@ async def initiate_mock_call(
     Protected: a valid operator JWT is required (P0-4).
     """
     service = CallService(get_db(request))
-    return await service.initiate_mock_call(
-        lead_id=req.lead_id,
-        agent_id=req.agent_id,
-        buyer_id=req.buyer_id,
-        # The mock row must credit the calling operator (JWT sub = username)
-        # just like the real Twilio bridge does, or dev calls never appear
-        # on the analytics operator leaderboard.
-        operator_id=current_user.get("username"),
-    )
+    try:
+        return await service.initiate_mock_call(
+            lead_id=req.lead_id,
+            agent_id=req.agent_id,
+            buyer_id=req.buyer_id,
+            # The mock row must credit the calling operator (JWT sub = username)
+            # just like the real Twilio bridge does, or dev calls never appear
+            # on the analytics operator leaderboard.
+            operator_id=current_user.get("username"),
+        )
+    except CommunicationSuppressed as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                403,
+                "https://dba-system.example.com/errors/communication-suppressed",
+                "Communication Suppressed",
+                exc.detail,
+                request.url.path,
+            ),
+        )
 
 
 @router.post("/calls/attribute")

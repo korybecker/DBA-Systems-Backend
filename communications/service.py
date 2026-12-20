@@ -1,9 +1,11 @@
 """
 backend/communications/service.py
 
-Communications service for Outbound Communications.
-Owns all SQL and template-context assembly; the router only maps results
-onto response schemas.
+Communications service for Outbound Communications and centralized
+communication eligibility/suppression/consent governance.
+
+Owns all SQL and eligibility/template-context assembly; the router only maps
+results onto response schemas.
 
 Based on SYSTEM_DESIGN.md Section 3.7.
 """
@@ -14,7 +16,86 @@ from typing import Optional
 
 import asyncpg
 
+from communications.eligibility import (
+    CommunicationEligibilityService,
+    get_policy,
+    mask_address,
+    normalize_channel,
+    normalize_entity_type,
+    normalize_scope,
+    normalize_suppression_channel,
+)
 from communications.templates import get_email_links, get_sms_links
+
+ERROR_BASE = "https://dba-system.example.com/errors"
+
+# Documented outstanding legal / provider-policy decisions surfaced by
+# GET /api/communications/policy rather than silently baked in.
+OUTSTANDING_DECISIONS = [
+    {
+        "key": "express_consent_requirement",
+        "question": (
+            "Which channels require stored, explicit consent evidence for "
+            "promotional outreach (vs. the current opt-out suppression model)?"
+        ),
+        "current_default": (
+            "No express-consent gate; opt-outs/suppressions are enforced. "
+            "Enable per channel with COMMUNICATION_CONSENT_REQUIRED_CHANNELS."
+        ),
+    },
+    {
+        "key": "quiet_hours",
+        "question": (
+            "Are time-of-day quiet-hour restrictions required by company "
+            "policy or the operating jurisdictions?"
+        ),
+        "current_default": "Not enforced; needs policy + timezone rules before enabling.",
+    },
+    {
+        "key": "provider_complaint_suppression",
+        "question": (
+            "Should provider hard bounces / spam complaints automatically "
+            "create hard suppressions?"
+        ),
+        "current_default": (
+            "Not wired; provider webhook events are not auto-suppressed. "
+            "Record manual suppressions until provider policy is confirmed."
+        ),
+    },
+    {
+        "key": "transactional_after_unsubscribe",
+        "question": (
+            "May transactional email still reach a recipient who unsubscribed "
+            "from marketing email?"
+        ),
+        "current_default": (
+            "Yes - marketing-scope email unsubscribes do not block transactional "
+            "sends. Set COMMUNICATION_ENFORCE_MARKETING_SUPPRESSION_ON_TRANSACTIONAL=1 "
+            "to block regardless."
+        ),
+    },
+    {
+        "key": "shared_pool_suppression_governance",
+        "question": (
+            "Who may revoke a global/shared-pool suppression (organization_id NULL)?"
+        ),
+        "current_default": (
+            "Only platform-scope administrators (organization_id NULL) may revoke "
+            "global suppressions; organization admins manage their own scope."
+        ),
+    },
+]
+
+
+class CommunicationGovernanceError(Exception):
+    """Domain error for suppression/consent governance endpoints."""
+
+    def __init__(self, status_code: int, error_type: str, title: str, detail: str):
+        self.status_code = status_code
+        self.error_type = error_type
+        self.title = title
+        self.detail = detail
+        super().__init__(detail)
 
 
 class CommunicationService:
@@ -61,4 +142,281 @@ class CommunicationService:
         return {
             "email_links": get_email_links(lead_data),
             "sms_links": get_sms_links(lead_data),
+        }
+
+    # ── Eligibility / suppression / consent governance ─────────────────────
+
+    async def evaluate_for_user(
+        self,
+        user: dict,
+        *,
+        channel: str,
+        purpose: str = "promotional",
+        entity_type: Optional[str] = None,
+        entity_id: Optional[str] = None,
+        email: Optional[str] = None,
+        phone: Optional[str] = None,
+        is_test: bool = False,
+    ) -> dict:
+        """Safe eligibility answer for the calling operator's organization."""
+        result = await CommunicationEligibilityService(self.db).evaluate(
+            channel=channel,
+            purpose=purpose,
+            organization_id=user.get("organization_id"),
+            entity_type=entity_type,
+            entity_id=entity_id,
+            email=email,
+            phone=phone,
+            is_test=is_test,
+            sender_identity=user.get("username"),
+        )
+        return result.to_public_dict()
+
+    async def list_suppressions(self, organization_id: Optional[str]) -> list[dict]:
+        """List active suppressions visible to an organization (masked)."""
+        if organization_id is None:
+            rows = await self.db.fetch(
+                "SELECT id, organization_id, channel, scope, address_key, reason, "
+                "source, source_entity_type, source_entity_id, created_at, expires_at "
+                "FROM communication_suppressions "
+                "WHERE revoked_at IS NULL AND organization_id IS NULL "
+                "ORDER BY created_at DESC LIMIT 500"
+            )
+        else:
+            rows = await self.db.fetch(
+                "SELECT id, organization_id, channel, scope, address_key, reason, "
+                "source, source_entity_type, source_entity_id, created_at, expires_at "
+                "FROM communication_suppressions "
+                "WHERE revoked_at IS NULL "
+                "AND (organization_id IS NULL OR organization_id = $1) "
+                "ORDER BY created_at DESC LIMIT 500",
+                organization_id,
+            )
+        items = []
+        for row in rows or []:
+            item = dict(row)
+            items.append({
+                "id": item["id"],
+                "channel": item.get("channel") or "all",
+                "scope": item.get("scope") or "all",
+                "masked_address": mask_address(item.get("address_key")),
+                "reason": item.get("reason") or "suppressed",
+                "source": item.get("source"),
+                "entity_type": item.get("source_entity_type"),
+                "entity_id": item.get("source_entity_id"),
+                "created_at": item.get("created_at") or "",
+                "expires_at": item.get("expires_at"),
+            })
+        return items
+
+    async def _resolve_scope_address(
+        self,
+        actor: dict,
+        *,
+        channel: str,
+        entity_type: Optional[str],
+        entity_id: Optional[str],
+        email: Optional[str],
+        phone: Optional[str],
+        address: Optional[str],
+        allow_derived_channel: bool = False,
+    ) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+        """Resolve (scope_org, address, canonical entity type, entity id).
+
+        Organization isolation: an actor may only reference entities in its
+        own organization or the shared pool (organization_id NULL). Shared-pool
+        targets produce global suppressions (organization_id NULL) so every
+        tenant observing the shared buyer honors the opt-out.
+        """
+        actor_org = actor.get("organization_id")
+        kind = normalize_entity_type(entity_type)
+        target_id = str(entity_id) if entity_id else None
+        entity_row = None
+        if kind and target_id:
+            entity_row = await CommunicationEligibilityService(self.db).load_entity(kind, target_id)
+            if entity_row is None:
+                raise CommunicationGovernanceError(
+                    404, f"{ERROR_BASE}/not-found", "Resource Not Found",
+                    "The referenced contact was not found.",
+                )
+            entity_org = entity_row.get("organization_id")
+            if (
+                entity_org is not None
+                and actor_org is not None
+                and entity_org != actor_org
+            ):
+                raise CommunicationGovernanceError(
+                    404, f"{ERROR_BASE}/not-found", "Resource Not Found",
+                    "The referenced contact was not found.",
+                )
+
+        raw_address = email or phone or address
+        if not raw_address and entity_row is not None:
+            if channel == "email" or (allow_derived_channel and normalize_channel(channel) == "email"):
+                raw_address = entity_row.get("email")
+            else:
+                raw_address = entity_row.get("phone")
+
+        if not raw_address:
+            raise CommunicationGovernanceError(
+                422, f"{ERROR_BASE}/validation", "Validation Error",
+                "A usable contact address is required for this operation.",
+            )
+
+        if entity_row is not None:
+            entity_org = entity_row.get("organization_id")
+            if entity_org is None:
+                scope_org = None
+            else:
+                scope_org = actor_org if actor_org is not None else entity_org
+        else:
+            scope_org = actor_org
+
+        return scope_org, str(raw_address), kind, target_id
+
+    async def create_suppression(self, actor: dict, data: dict) -> dict:
+        """Record a manual suppression, scoped to the actor's organization."""
+        eligibility = CommunicationEligibilityService(self.db)
+        scope_org, raw_address, kind, target_id = await self._resolve_scope_address(
+            actor,
+            channel=data.get("channel") or "all",
+            entity_type=data.get("entity_type"),
+            entity_id=data.get("entity_id"),
+            email=data.get("email"),
+            phone=data.get("phone"),
+            address=data.get("address"),
+        )
+        norm_channel = normalize_suppression_channel(data.get("channel"))
+        scope = normalize_scope(data.get("scope"))
+        reason = str(data.get("reason") or "").strip()
+        if not reason:
+            raise CommunicationGovernanceError(
+                422, f"{ERROR_BASE}/validation", "Validation Error",
+                "A suppression reason is required.",
+            )
+        source = str(data.get("source") or "").strip() or "admin_manual"
+        stored = await eligibility.record_suppression(
+            channel=norm_channel or "all",
+            address=raw_address,
+            reason=reason,
+            source=source,
+            scope=scope,
+            organization_id=scope_org,
+            entity_type=kind,
+            entity_id=target_id,
+            created_by=actor.get("username"),
+            expires_at=data.get("expires_at"),
+        )
+        if stored is None:
+            raise CommunicationGovernanceError(
+                422, f"{ERROR_BASE}/validation", "Validation Error",
+                "The contact address could not be normalized for this suppression.",
+            )
+        return {
+            "id": stored["id"],
+            "channel": norm_channel or "all",
+            "scope": scope,
+            "masked_address": mask_address(stored["address_key"]),
+            "reason": reason,
+            "source": source,
+            "entity_type": kind,
+            "entity_id": target_id,
+            "created_at": stored["created_at"],
+            "expires_at": data.get("expires_at"),
+        }
+
+    async def revoke_suppression(self, actor: dict, suppression_id: str) -> dict:
+        """Revoke a suppression row while enforcing organization ownership."""
+        row = await self.db.fetchrow(
+            "SELECT id, organization_id, revoked_at FROM communication_suppressions WHERE id = $1",
+            suppression_id,
+        )
+        if row is None:
+            raise CommunicationGovernanceError(
+                404, f"{ERROR_BASE}/not-found", "Resource Not Found",
+                "Suppression not found.",
+            )
+        row = dict(row)
+        actor_org = actor.get("organization_id")
+        row_org = row.get("organization_id")
+        if row_org is None:
+            if actor_org is not None:
+                raise CommunicationGovernanceError(
+                    403, f"{ERROR_BASE}/forbidden", "Forbidden",
+                    "Global suppressions can only be managed by a platform administrator.",
+                )
+        elif actor_org != row_org and actor_org is not None:
+            raise CommunicationGovernanceError(
+                404, f"{ERROR_BASE}/not-found", "Resource Not Found",
+                "Suppression not found.",
+            )
+        if row.get("revoked_at"):
+            return {"id": suppression_id, "revoked": True}
+        revoked = await CommunicationEligibilityService(self.db).revoke_suppression_by_id(
+            suppression_id,
+            organization_id=row_org,
+            revoked_by=actor.get("username"),
+        )
+        if not revoked:
+            raise CommunicationGovernanceError(
+                404, f"{ERROR_BASE}/not-found", "Resource Not Found",
+                "Suppression not found.",
+            )
+        return {"id": suppression_id, "revoked": True}
+
+    async def record_consent(self, actor: dict, data: dict) -> dict:
+        """Record explicit consent evidence for the actor's organization."""
+        channel = normalize_channel(data.get("channel"))
+        scope_org, raw_address, kind, target_id = await self._resolve_scope_address(
+            actor,
+            channel=channel or "email",
+            entity_type=data.get("entity_type"),
+            entity_id=data.get("entity_id"),
+            email=data.get("email"),
+            phone=data.get("phone"),
+            address=data.get("address"),
+            allow_derived_channel=True,
+        )
+        source = str(data.get("source") or "").strip()
+        if not source:
+            raise CommunicationGovernanceError(
+                422, f"{ERROR_BASE}/validation", "Validation Error",
+                "A consent source is required.",
+            )
+        stored = await CommunicationEligibilityService(self.db).record_consent(
+            channel=channel or "email",
+            address=raw_address,
+            status=data.get("status") or "granted",
+            source=source,
+            evidence=data.get("evidence"),
+            organization_id=scope_org,
+            entity_type=kind,
+            entity_id=target_id,
+            created_by=actor.get("username"),
+        )
+        if stored is None:
+            raise CommunicationGovernanceError(
+                422, f"{ERROR_BASE}/validation", "Validation Error",
+                "The consent record could not be stored for this channel/address.",
+            )
+        return {
+            "id": stored["id"],
+            "channel": stored["channel"],
+            "status": stored["status"],
+            "source": stored["source"],
+            "granted_at": stored["granted_at"],
+            "revoked_at": stored["revoked_at"],
+        }
+
+    @staticmethod
+    def policy_info() -> dict:
+        """Return configurable policy flags + documented outstanding decisions."""
+        policy = get_policy()
+        return {
+            "consent_required_channels": sorted(policy.consent_required_channels),
+            "enforce_marketing_suppression_on_transactional": (
+                policy.enforce_marketing_suppression_on_transactional
+            ),
+            "block_transactional_on_do_not_contact": policy.block_transactional_on_do_not_contact,
+            "outstanding_decisions": OUTSTANDING_DECISIONS,
         }

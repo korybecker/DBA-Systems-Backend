@@ -104,7 +104,25 @@ async def send_facebook_lead_sms(
             return
         # §4: shared singleton — no per-alert SDK Client construction.
         twilio = get_twilio_service()
+        from communications.eligibility import (
+            CHANNEL_SMS,
+            PURPOSE_INTERNAL,
+            CommunicationEligibilityService,
+        )
+
+        eligibility = CommunicationEligibilityService(db)
         for number in numbers:
+            # Internal operational alert to the org's own configured numbers:
+            # validate the number, no marketing suppression applies.
+            decision = await eligibility.evaluate(
+                channel=CHANNEL_SMS,
+                purpose=PURPOSE_INTERNAL,
+                organization_id=organization_id,
+                phone=number,
+            )
+            if not decision.eligible:
+                logger.info("Facebook lead SMS alert skipped: invalid configured number.")
+                continue
             try:
                 await twilio.send_sms_async(to=number, body=text)
             except Exception:

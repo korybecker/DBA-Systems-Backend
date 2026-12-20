@@ -90,7 +90,9 @@ VALID_TEMPLATE_AUDIENCES = frozenset({"agent", "prospect", "buyer"})
 TEMPLATE_KEY_PATTERN = re.compile(r"^[a-z0-9_]{2,64}$")
 
 # Skip reasons for the batch result payload.
-VALID_SKIP_REASONS = frozenset({"no_phone", "dnc", "scope", "not_found"})
+VALID_SKIP_REASONS = frozenset({
+    "no_phone", "dnc", "scope", "not_found", "suppressed",
+})
 
 # Conversation/message status vocabularies (mirror migration 027 CHECKs).
 VALID_CONVERSATION_STATUSES = frozenset({"open", "closed"})
@@ -414,7 +416,7 @@ class SmsBatchSkippedItem(TypedDict):
 
     entity_id: str
     kind: str
-    reason: str  # no_phone | dnc | scope | not_found
+    reason: str  # no_phone | dnc | scope | not_found | suppressed
 
 
 class SmsBatchResponse(BaseModel):
@@ -422,6 +424,7 @@ class SmsBatchResponse(BaseModel):
 
     queued_count: int
     skipped_count: int
+    suppressed_count: int = 0
     skipped: list[SmsBatchSkippedItem] = Field(default_factory=list)
 
 

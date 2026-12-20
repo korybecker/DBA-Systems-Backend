@@ -454,6 +454,24 @@ class WorkerDB(FakeDB):
                 row["status"] = "failed"
                 row["error"] = params[1]
             return "UPDATE 1"
+        if "UPDATE blast_recipients SET status = 'suppressed'" in q:
+            row = self.blast_recipients.get(params[0])
+            if row:
+                row["status"] = "suppressed"
+                row["suppressed_at"] = params[1]
+                row["suppressed_reason"] = params[2]
+                row["suppressed_source"] = params[3]
+                row["error"] = params[4]
+            return "UPDATE 1"
+        if "SET status = $2, sent_count = $3, failed_count = $4" in q:
+            row = self.blast_queue.get(params[0])
+            if row:
+                row["status"] = params[1]
+                row["sent_count"] = params[2]
+                row["failed_count"] = params[3]
+                row["suppressed_count"] = params[4]
+                row["completed_at"] = params[5]
+            return "UPDATE 1"
         if "SET status = $2, sent_count = $3, completed_at = $4" in q:
             row = self.blast_queue.get(params[0])
             if row:
@@ -478,10 +496,13 @@ class WorkerDB(FakeDB):
                 if r["blast_id"] != params[0]:
                     continue
                 buyer = self.buyers.get(r["buyer_id"])
-                if not buyer or buyer.get("deleted_at") is not None:
-                    continue
                 out.append({
                     "id": r["id"], "buyer_id": r["buyer_id"], "email": r["email"],
+                    "name": r.get("name"),
+                    "buyer_organization_id": (buyer or {}).get("organization_id"),
+                    "buyer_do_not_contact": (buyer or {}).get("do_not_contact", 0),
+                    "buyer_email_subscribed": (buyer or {}).get("email_subscribed", 1),
+                    "buyer_deleted_at": (buyer or {}).get("deleted_at"),
                 })
             return out
         return await super().fetch(query, *params)

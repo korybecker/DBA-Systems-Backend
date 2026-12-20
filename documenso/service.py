@@ -1036,6 +1036,27 @@ class OfferService:
             req, contract_type, organization_id
         )
 
+        # Transactional contract draft: enforce hard do-not-contact /
+        # suppression restrictions but preserve legitimate transactional
+        # workflows (marketing email unsubscribes do not block contract drafts).
+        from communications.eligibility import (
+            CHANNEL_EMAIL,
+            PURPOSE_TRANSACTIONAL,
+            CommunicationEligibilityService,
+        )
+
+        decision = await CommunicationEligibilityService(self.db).evaluate(
+            channel=CHANNEL_EMAIL,
+            purpose=PURPOSE_TRANSACTIONAL,
+            organization_id=organization_id,
+            entity_type="prospect" if lead_id else None,
+            entity_id=lead_id,
+            email=recipient_email,
+            entity=lead_data if lead_id else None,
+        )
+        if not decision.eligible:
+            raise OfferError(status_code=403, detail=decision.detail)
+
         # Persist-before-send: reserve the documents row (idempotency key) BEFORE
         # rendering/emailing, so a retry with identical inputs cannot send a
         # second draft email. A row already dispatched short-circuits.

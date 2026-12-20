@@ -35,6 +35,16 @@ from fastapi import BackgroundTasks
 from pydantic import ValidationError
 
 from auth.service import SECRET_KEY
+from communications.eligibility import (
+    CHANNEL_EMAIL,
+    PURPOSE_INTERNAL,
+    PURPOSE_PROMOTIONAL,
+    REASON_CONSENT_REVOKED,
+    REASON_DO_NOT_CONTACT,
+    REASON_UNSUBSCRIBED,
+    SCOPE_MARKETING,
+    CommunicationEligibilityService,
+)
 from core.address import street_of
 from core.db import transaction
 from core.money import cents_to_dollars, dollars_to_cents
@@ -1489,6 +1499,12 @@ class MarketingService:
         entry_org = entry.get("organization_id") or organization_id
         skipped: list[dict[str, str]] = []
         rows_to_insert: list[tuple] = []
+        eligibility = CommunicationEligibilityService(self.db)
+        campaign_ctx = {
+            "status": entry.get("status"),
+            "deleted_at": entry.get("deleted_at"),
+            "organization_id": entry.get("organization_id"),
+        }
 
         if audience == "buyer":
             if entry.get("kind") != "buyer_broadcast":
@@ -1522,6 +1538,22 @@ class MarketingService:
                 if buyer.get("email_subscribed") == 0 or email.lower() in unsubscribed:
                     skipped.append({"email": email, "reason": "unsubscribed"})
                     continue
+                decision = await eligibility.evaluate(
+                    channel=CHANNEL_EMAIL,
+                    purpose=PURPOSE_PROMOTIONAL,
+                    organization_id=entry_org,
+                    entity_type="buyer",
+                    entity_id=buyer["id"],
+                    email=email,
+                    entity=buyer,
+                    campaign=campaign_ctx,
+                )
+                if not decision.eligible:
+                    skipped.append({
+                        "email": email,
+                        "reason": self._eligibility_skip_reason(decision.reason),
+                    })
+                    continue
                 rows_to_insert.append((
                     str(uuid.uuid4()), entry_id, entry_org, "buyer",
                     buyer["id"], None, email, buyer.get("full_name"),
@@ -1542,11 +1574,27 @@ class MarketingService:
                 elif email.lower() in await self._unsubscribed_emails([email]):
                     skipped.append({"email": email, "reason": "unsubscribed"})
                 else:
-                    rows_to_insert.append((
-                        str(uuid.uuid4()), entry_id, entry_org, "agent",
-                        None, agent["id"], email, agent.get("full_name"),
-                        build_unsubscribe_token(email), now, selected_document_ids_json,
-                    ))
+                    decision = await eligibility.evaluate(
+                        channel=CHANNEL_EMAIL,
+                        purpose=PURPOSE_PROMOTIONAL,
+                        organization_id=entry_org,
+                        entity_type="agent",
+                        entity_id=agent["id"],
+                        email=email,
+                        entity=agent,
+                        campaign=campaign_ctx,
+                    )
+                    if not decision.eligible:
+                        skipped.append({
+                            "email": email,
+                            "reason": self._eligibility_skip_reason(decision.reason),
+                        })
+                    else:
+                        rows_to_insert.append((
+                            str(uuid.uuid4()), entry_id, entry_org, "agent",
+                            None, agent["id"], email, agent.get("full_name"),
+                            build_unsubscribe_token(email), now, selected_document_ids_json,
+                        ))
         else:
             raise MarketingValidationError("Unknown send audience.")
 
@@ -1573,8 +1621,25 @@ class MarketingService:
             "audience": audience,
             "queued_count": len(rows_to_insert),
             "skipped_count": len(skipped),
+            "suppressed_count": sum(
+                1 for item in skipped
+                if item.get("reason") in (
+                    "do_not_contact", "unsubscribed", "suppressed", "campaign_restricted",
+                )
+            ),
             "skipped": skipped,
         }
+
+    @staticmethod
+    def _eligibility_skip_reason(reason: str) -> str:
+        """Map central eligibility reasons onto the marketing skip vocabulary."""
+        if reason == REASON_DO_NOT_CONTACT:
+            return "do_not_contact"
+        if reason in (REASON_UNSUBSCRIBED, REASON_CONSENT_REVOKED):
+            return "unsubscribed"
+        if reason == "campaign_restricted":
+            return "campaign_restricted"
+        return "suppressed"
 
     async def queue_test_send(
         self,
@@ -1751,6 +1816,18 @@ class MarketingService:
                 """,
                 now, normalized,
             )
+        # Central suppression record (global CAN-SPAM scope, marketing-only) so
+        # the opt-out survives duplicate buyer records, reimports, and alternate
+        # campaign lists. Reason/source/timestamp are retained for audit.
+        await CommunicationEligibilityService(self.db).record_suppression(
+            channel=CHANNEL_EMAIL,
+            address=normalized,
+            reason=reason or "email_unsubscribe",
+            source="email_unsubscribe",
+            scope=SCOPE_MARKETING,
+            organization_id=None,
+            created_by="public_unsubscribe",
+        )
         return True
 
     async def record_resubscribe(self, email: str) -> bool:
@@ -1774,6 +1851,25 @@ class MarketingService:
             WHERE LOWER(email) = LOWER($2)
             """,
             now, normalized,
+        )
+        # Explicit resubscribe is a consent event: revoke active email
+        # suppressions (rows preserved for audit) and record the new consent
+        # evidence separately from the contact record.
+        eligibility = CommunicationEligibilityService(self.db)
+        await eligibility.revoke_suppression_by_address(
+            address=normalized,
+            channels=(CHANNEL_EMAIL,),
+            organization_id=None,
+            revoked_by="resubscribe",
+        )
+        await eligibility.record_consent(
+            channel=CHANNEL_EMAIL,
+            address=normalized,
+            status="granted",
+            source="resubscribe_link",
+            evidence="Public unsubscribe page resubscribe",
+            organization_id=None,
+            created_by="public_resubscribe",
         )
         return True
 
@@ -1842,13 +1938,13 @@ class MarketingService:
             "SELECT * FROM marketing_entries WHERE id = $1", entry_id
         )
         if entry is None:
-            return {"sent": 0, "failed": 0}
+            return {"sent": 0, "failed": 0, "suppressed": 0}
         entry = dict(entry)
 
         sends = await self.db.fetch(
             """
             SELECT id, audience, recipient_email, recipient_name, unsubscribe_token,
-                   document_ids
+                   document_ids, buyer_id, agent_id, organization_id, is_test
             FROM marketing_sends
             WHERE entry_id = $1 AND status = 'queued'
             ORDER BY created_at ASC
@@ -1856,7 +1952,7 @@ class MarketingService:
             entry_id,
         )
         if not sends:
-            return {"sent": 0, "failed": 0}
+            return {"sent": 0, "failed": 0, "suppressed": 0}
 
         def selection_key(raw: Optional[str]) -> Optional[tuple[str, ...]]:
             """Parse a send row's JSON selection; None means all current docs."""
@@ -1877,8 +1973,10 @@ class MarketingService:
         draft_leads_cache: dict[Optional[tuple[str, ...]], list[str]] = {}
 
         resend = ResendService()
+        eligibility = CommunicationEligibilityService(self.db)
         sent = 0
         failed = 0
+        suppressed = 0
         now = _now()
         # A claim older than this window is presumed crashed and reclaimable,
         # so a worker that dies mid-dispatch does not strand the row forever.
@@ -1896,7 +1994,8 @@ class MarketingService:
                    AND status = 'queued'
                    AND (claimed_at IS NULL OR claimed_at < $3)
                 RETURNING id, audience, recipient_email, recipient_name,
-                          unsubscribe_token, document_ids
+                          unsubscribe_token, document_ids, buyer_id, agent_id,
+                          organization_id, is_test
                 """,
                 candidate["id"], now, stale_cutoff,
             )
@@ -1906,6 +2005,41 @@ class MarketingService:
             send = dict(claimed_row)
             email = send["recipient_email"]
             audience = send["audience"]
+            # Re-evaluate eligibility immediately before dispatch: opt-outs or
+            # suppressions recorded after queueing (or even after approval)
+            # must take effect before the provider call. Test sends are
+            # internal and intentionally bypass marketing suppression.
+            is_test = bool(send.get("is_test"))
+            entity_id = send.get("buyer_id") if audience == "buyer" else send.get("agent_id")
+            decision = await eligibility.evaluate(
+                channel=CHANNEL_EMAIL,
+                purpose=PURPOSE_INTERNAL if is_test else PURPOSE_PROMOTIONAL,
+                organization_id=send.get("organization_id") or entry.get("organization_id"),
+                entity_type=audience if audience in ("buyer", "agent") else None,
+                entity_id=entity_id,
+                email=email,
+                campaign=None if is_test else {
+                    "status": entry.get("status"),
+                    "deleted_at": entry.get("deleted_at"),
+                    "organization_id": entry.get("organization_id"),
+                },
+                is_test=is_test,
+            )
+            if not decision.eligible:
+                suppressed += 1
+                await self.db.execute(
+                    """
+                    UPDATE marketing_sends
+                       SET status = 'skipped', error = $2,
+                           suppressed_at = $3, suppressed_reason = $4
+                     WHERE id = $1
+                    """,
+                    send["id"],
+                    decision.reason,
+                    _now(),
+                    decision.suppression_reason or decision.reason,
+                )
+                continue
             key = selection_key(send.get("document_ids"))
             selected_ids = list(key) if key is not None else None
             if key not in subject_cache:
@@ -1958,7 +2092,7 @@ class MarketingService:
             # Bulk rate limit: throttle between sends.
             await asyncio.sleep(0.2)
 
-        return {"sent": sent, "failed": failed}
+        return {"sent": sent, "failed": failed, "suppressed": suppressed}
 
     async def _current_document_lead_ids(
         self, entry_id: str, document_ids: Optional[list[str]] = None
@@ -2196,7 +2330,8 @@ class MarketingService:
         rows = await self.db.fetch(
             f"""
             SELECT id, entry_id, audience, recipient_email, recipient_name,
-                   status, error, is_test, created_at, sent_at
+                   status, error, is_test, created_at, sent_at,
+                   suppressed_at, suppressed_reason
             FROM marketing_sends
             WHERE {where_sql}
             ORDER BY created_at DESC

@@ -2380,7 +2380,8 @@ class BuyerService:
             return None
         result = dict(row)
         recipients = await self.db.fetch(
-            "SELECT id, buyer_id, email, status, error, sent_at "
+            "SELECT id, buyer_id, email, status, error, sent_at, "
+            "suppressed_at, suppressed_reason, suppressed_source "
             "FROM blast_recipients WHERE blast_id = $1 ORDER BY sent_at NULLS LAST, id",
             blast_id,
         )
@@ -2414,7 +2415,8 @@ class BuyerService:
         rows = await self.db.fetch(
             f"""
             SELECT bq.id, bq.lead_id, bq.organization_id, bq.status,
-                   bq.recipient_count, bq.sent_count, bq.error,
+                   bq.recipient_count, bq.sent_count, bq.failed_count,
+                   bq.suppressed_count, bq.error,
                    bq.created_at, bq.started_at, bq.completed_at,
                    l.address AS lead_address
             FROM blast_queue bq

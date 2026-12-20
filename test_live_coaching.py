@@ -189,6 +189,42 @@ class MockDB:
     # ── query emulation ─────────────────────────────────────────────────────
     async def fetchrow(self, query, *params):
         q = " ".join(query.split())
+        if q.startswith(
+            "SELECT id, organization_id, do_not_contact, deleted_at, "
+            "owner_email AS email, owner_phone AS phone FROM leads WHERE id = $1"
+        ):
+            row = self.leads.get(str(params[0]))
+            if not row:
+                return None
+            return {
+                "id": row.get("id", str(params[0])),
+                "organization_id": row.get("organization_id"),
+                "do_not_contact": row.get("do_not_contact", 0),
+                "deleted_at": row.get("deleted_at"),
+                "email": row.get("owner_email"),
+                "phone": row.get("owner_phone"),
+            }
+        if q.startswith(
+            "SELECT id, organization_id, do_not_contact, deleted_at, "
+            "email, phone FROM agents WHERE id = $1"
+        ):
+            row = self.agents.get(str(params[0]))
+            if not row:
+                return None
+            return {
+                "id": row.get("id", str(params[0])),
+                "organization_id": row.get("organization_id"),
+                "do_not_contact": row.get("do_not_contact", 0),
+                "deleted_at": row.get("deleted_at"),
+                "email": row.get("email"),
+                "phone": row.get("phone"),
+            }
+        if (
+            "SELECT id, organization_id, do_not_contact, email_subscribed" in q
+            or "FROM communication_consents" in q
+            or "communication_suppressions" in q
+        ):
+            return None
         if "FROM operators o LEFT JOIN organizations org" in q:
             for op in self.operators.values():
                 if op["deleted_at"] is not None:
@@ -238,10 +274,23 @@ class MockDB:
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetchval(self, query, *params):
-        raise AssertionError(f"Unexpected fetchval: {' '.join(query.split())}")
+        q = " ".join(query.split())
+        if "SELECT 1 FROM email_unsubscribes" in q:
+            return None
+        raise AssertionError(f"Unexpected fetchval: {q}")
 
     async def fetch(self, query, *params):
         q = " ".join(query.split())
+        if (
+            "SELECT id, organization_id, channel, scope, reason, source," in q
+            or "do_not_contact FROM leads WHERE owner_phone_key" in q
+            or "do_not_contact FROM agents WHERE phone_key" in q
+            or "do_not_contact FROM buyers WHERE phone_key" in q
+            or "FROM leads WHERE LOWER(owner_email)" in q
+            or "FROM agents WHERE LOWER(email)" in q
+            or "FROM buyers WHERE LOWER(email)" in q
+        ):
+            return []
         # get_scoped_operator_ids: manager direct reports
         if "FROM operators WHERE manager_id = $1" in q:
             org = params[1] if len(params) > 1 else None

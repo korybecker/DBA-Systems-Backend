@@ -386,6 +386,28 @@ async def dispatch_report(report_type: str, db: asyncpg.Connection) -> dict:
 
         sent = 0
         for email in sub["recipients"]:
+            # Internal report mail: validate the internal address only; it is
+            # not marketing outreach to a lead/buyer and is not subject to
+            # recipient marketing suppression.
+            from communications.eligibility import (
+                CHANNEL_EMAIL,
+                PURPOSE_INTERNAL,
+                CommunicationEligibilityService,
+            )
+
+            decision = await CommunicationEligibilityService(db).evaluate(
+                channel=CHANNEL_EMAIL,
+                purpose=PURPOSE_INTERNAL,
+                organization_id=org_id,
+                email=email,
+            )
+            if not decision.eligible:
+                summary["failures"].append({
+                    "organization_id": org_id,
+                    "email": email,
+                    "error": decision.detail,
+                })
+                continue
             try:
                 await resend.send_html(
                     to_email=email,
