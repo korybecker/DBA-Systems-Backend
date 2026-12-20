@@ -2,7 +2,7 @@
 backend/app_calendar/service.py
 
 Calendar service for the Full-Month Grid View (Section 3.10).
-Owns the polymorphic events query (LEFT JOINs to leads/agents) and the
+Owns the polymorphic events query (LEFT JOINs to leads/agents/buyers) and the
 grouping/transformation into per-date buckets; the router only maps the
 result onto the response schema.
 """
@@ -20,7 +20,13 @@ class CalendarService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
 
-    async def get_month(self, year: int, month: int, organization_id: str | None = None) -> dict:
+    async def get_month(
+        self,
+        year: int,
+        month: int,
+        organization_id: str | None = None,
+        include_buyer_events: bool = True,
+    ) -> dict:
         """
         Fetch all events in the given calendar month, grouped by date.
 
@@ -28,7 +34,10 @@ class CalendarService:
         Completed and Canceled events stay visible so users can inspect
         historical dates (the frontend renders them with completed /
         strikethrough styling). Only trashed events (deleted_at IS NOT NULL)
-        and events linked to soft-deleted leads are excluded.
+        and events linked to soft-deleted leads or soft-deleted buyers are
+        excluded; restoring the buyer/lead makes its events visible again.
+        include_buyer_events=False hides buyer follow-ups from callers without
+        prospect scope (admins bypass).
         Returns a dict matching CalendarResponse:
         year, month, days (date -> list of CalendarDayItem-shaped dicts),
         total_count, day_counts.
@@ -44,25 +53,29 @@ class CalendarService:
 
         # P1-5: tenant scope
         org_clause = " AND e.organization_id = $3" if organization_id else ""
+        buyer_scope_clause = "" if include_buyer_events else " AND e.buyer_id IS NULL"
         params = [start_date, end_date, organization_id] if organization_id else [start_date, end_date]
 
         rows = await self.db.fetch(
             f"""
             SELECT
-                e.id, e.event_time, e.status, e.lead_id, e.agent_id,
+                e.id, e.event_time, e.status, e.lead_id, e.agent_id, e.buyer_id,
                 l.address, l.kanban_stage, l.owner_name, l.owner_phone,
                 l.owner_email, l.listed_price, l.lead_source,
                 e.outcome_notes AS lead_notes,
                 a.full_name AS agent_name, a.phone AS agent_phone, a.email AS agent_email,
+                b.full_name AS buyer_name, b.phone AS buyer_phone, b.email AS buyer_email,
                 e.recurrence_id, e.recurrence_start, e.recurrence_weekdays,
                 e.recurrence_times, e.recurrence_until, e.recurrence_canceled_at
             FROM events e
             LEFT JOIN leads l ON e.lead_id = l.id
             LEFT JOIN agents a ON e.agent_id = a.id
+            LEFT JOIN buyers b ON e.buyer_id = b.id
             WHERE e.event_time >= $1
               AND e.event_time < $2
               AND e.deleted_at IS NULL
-              AND (e.lead_id IS NULL OR l.deleted_at IS NULL){org_clause}
+              AND (e.lead_id IS NULL OR l.deleted_at IS NULL)
+              AND (e.buyer_id IS NULL OR b.deleted_at IS NULL){buyer_scope_clause}{org_clause}
             ORDER BY e.event_time ASC
             """,
             *params
@@ -82,13 +95,16 @@ class CalendarService:
 
             item = {
                 "id": row["id"], "event_time": event_time, "status": row["status"],
-                "lead_id": row["lead_id"], "agent_id": row["agent_id"], "address": row["address"],
+                "lead_id": row["lead_id"], "agent_id": row["agent_id"],
+                "buyer_id": row.get("buyer_id"), "address": row["address"],
                 "kanban_stage": row["kanban_stage"], "owner_name": row["owner_name"],
                 "owner_phone": row["owner_phone"], "owner_email": row["owner_email"],
                 "listed_price": listed_price_dollars,
                 "lead_source": row["lead_source"], "lead_notes": row["lead_notes"],
                 "agent_name": row["agent_name"], "agent_phone": row["agent_phone"],
                 "agent_email": row["agent_email"],
+                "buyer_name": row.get("buyer_name"), "buyer_phone": row.get("buyer_phone"),
+                "buyer_email": row.get("buyer_email"),
                 "recurrence_id": row["recurrence_id"], "recurrence_start": row["recurrence_start"],
                 "recurrence_weekdays": row["recurrence_weekdays"],
                 "recurrence_times": row["recurrence_times"],

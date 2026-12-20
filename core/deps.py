@@ -233,6 +233,19 @@ async def get_scoped_operator_ids(current_user: dict, db) -> Optional[list[str]]
     return [operator_id]
 
 
+def has_prospect_access(current_user: dict) -> bool:
+    """Return True when the identity may access prospect/buyer-scoped data.
+
+    Mirrors require_prospect_access (admins bypass; other roles need the
+    prospect_dialer_access flag) for handlers that scope individual rows
+    instead of gating the whole endpoint — e.g. buyer-owned events on the
+    shared calendar/events API.
+    """
+    if current_user.get("role") == ROLE_ADMIN:
+        return True
+    return bool(current_user.get("prospect_dialer_access", False))
+
+
 def _require_scope(
     request: Request,
     current_user: dict,

@@ -98,7 +98,7 @@ NOTIFICATION_CATALOG: dict[str, dict[str, str]] = {
     "followup.due": {
         "tier": TIER_OPTIONAL,
         "label": "Follow-up due",
-        "description": "A scheduled follow-up or meeting is due today.",
+        "description": "A scheduled follow-up or meeting for a lead, agent, or buyer is due today.",
     },
     "team.call_started": {
         "tier": TIER_OPTIONAL,

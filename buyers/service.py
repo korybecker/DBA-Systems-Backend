@@ -801,6 +801,32 @@ class BuyerService:
 
         return buyer
 
+    async def get_active_buyer_reference(
+        self, buyer_id: str, organization_id: Optional[str] = None
+    ) -> Optional[dict]:
+        """Fetch minimal active buyer identity for cross-domain event validation.
+
+        Mirrors get_buyer_by_id visibility: soft-deleted buyers are unavailable
+        (deleted_at IS NOT NULL -> None); shared-pool buyers (organization_id
+        NULL) are visible to every organization. EventService uses this before
+        attaching a buyer follow-up so scheduling can never attach an event to
+        a deleted or out-of-organization buyer.
+        """
+        org_clause = ""
+        params: list = [buyer_id]
+        if organization_id:
+            org_clause = " AND (organization_id IS NULL OR organization_id = $2)"
+            params.append(organization_id)
+        row = await self.db.fetchrow(
+            f"""
+            SELECT id, organization_id
+            FROM buyers
+            WHERE id = $1 AND deleted_at IS NULL{org_clause}
+            """,
+            *params,
+        )
+        return dict(row) if row else None
+
     async def get_buyer_by_id(
         self, buyer_id: str, organization_id: Optional[str] = None
     ) -> Optional[dict]:
@@ -1413,6 +1439,10 @@ class BuyerService:
 
         When `notes` is provided (not None) the dialer notes draft is persisted
         in the same UPDATE; omitted notes leave the stored notes untouched.
+
+        Buyer follow-up events key on buyer_id, never on list_id, so moving a
+        buyer between campaign lists (Nurture, Call Again, custom lists)
+        preserves every scheduled callback and recurring reminder.
         """
         target = await self.db.fetchrow(
             """
@@ -1986,7 +2016,14 @@ class BuyerService:
     async def soft_delete_buyer(
         self, buyer_id: str, organization_id: Optional[str] = None
     ) -> bool:
-        """Soft-delete a buyer by stamping deleted_at (never hard-delete)."""
+        """Soft-delete a buyer by stamping deleted_at (never hard-delete).
+
+        Buyer follow-up events are intentionally left untouched: while the
+        buyer is soft-deleted, EventService/CalendarService hide their events
+        and reject new follow-ups for them. Restoring the buyer (re-subscription
+        or admin restore) makes the existing events visible again unchanged, so
+        history survives the trash/restore cycle.
+        """
         now = datetime.now(timezone.utc).isoformat()
         if organization_id:
             status = await self.db.execute(

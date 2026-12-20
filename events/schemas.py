@@ -4,7 +4,9 @@ backend/events/schemas.py
 Pydantic V2 schemas for the polymorphic Events API.
 
 Per SYSTEM_DESIGN.md Section 2.2 & 3.4:
-- Events are polymorphic: exactly one of lead_id or agent_id must be set
+- Events are polymorphic: exactly one of lead_id, agent_id or buyer_id must be
+  set (Task 0.6 extends the shared calendar with first-class buyer follow-ups;
+  legacy non-contact rows with no owner remain representable in the DB)
 - event_time is required (ISO 8601 UTC timestamp)
 - notes is required
 
@@ -48,9 +50,10 @@ class CreateEventRequest(BaseModel):
     """
     Request schema for POST /api/events.
 
-    Polymorphic constraint: exactly one of lead_id or agent_id must be provided.
-    - If both are provided (mutant), reject with 422.
-    - If neither is provided (orphan), reject with 422.
+    Polymorphic constraint: exactly one of lead_id, agent_id or buyer_id must
+    be provided.
+    - If more than one is provided (mutant), reject with 422.
+    - If none is provided (orphan), reject with 422.
 
     Optional recurring-series fields (all-or-none):
     - recurrence_weekdays: ISO weekday numbers (1=Mon..7=Sun) the follow-up
@@ -62,6 +65,7 @@ class CreateEventRequest(BaseModel):
     """
     lead_id: Optional[str] = None
     agent_id: Optional[str] = None
+    buyer_id: Optional[str] = None
     event_time: str
     notes: str
     recurrence_weekdays: Optional[list[int]] = None
@@ -72,17 +76,19 @@ class CreateEventRequest(BaseModel):
     def validate_polymorphic_owner(self) -> 'CreateEventRequest':
         has_lead = self.lead_id is not None
         has_agent = self.agent_id is not None
+        has_buyer = self.buyer_id is not None
+        owner_count = sum((has_lead, has_agent, has_buyer))
 
-        if has_lead and has_agent:
+        if owner_count > 1:
             raise ValueError(
                 "Polymorphic event must have exactly one owner: "
-                "either lead_id or agent_id, not both."
+                "either lead_id, agent_id, or buyer_id, not more than one."
             )
 
-        if not has_lead and not has_agent:
+        if owner_count == 0:
             raise ValueError(
                 "Polymorphic event must have exactly one owner: "
-                "either lead_id or agent_id."
+                "either lead_id, agent_id, or buyer_id."
             )
 
         return self
@@ -177,6 +183,7 @@ class EventResponse(BaseModel):
     id: str
     lead_id: Optional[str] = None
     agent_id: Optional[str] = None
+    buyer_id: Optional[str] = None
     event_time: str
     notes: str
     status: str
