@@ -2,10 +2,24 @@
 backend/events/service.py
 
 Event service for database operations.
-Handles CRUD for polymorphic events (lead follow-ups, agent meetings) plus
-recurring follow-up series: weekly instances materialized as real rows,
-lazily extended on read (rolling window), cancelable per-instance or stopped
-(trashed) as a whole series.
+Handles CRUD for polymorphic events (lead follow-ups, agent meetings, buyer
+follow-ups) plus recurring follow-up series: weekly instances materialized as
+real rows, lazily extended on read (rolling window), cancelable per-instance or
+stopped (trashed) as a whole series.
+
+Buyer follow-up semantics (Task 0.6):
+- Buyer events key on `buyer_id` (never on list membership), so moving a buyer
+  between campaign lists never detaches its scheduled callbacks/reminders.
+- Service-layer validation enforces exactly one owner and verifies that a
+  buyer exists, is not soft-deleted, and is visible to the caller's org before
+  a buyer event can be created.
+- Soft-deleted buyers keep their event rows untouched: reads hide those events
+  while the buyer is deleted (`buyer_id IS NULL OR buyer.deleted_at IS NULL`),
+  and restoring the buyer makes the existing events visible again. New events
+  for a deleted buyer are rejected.
+- `include_buyer_events=False` lets routers hide buyer-owned events from callers
+  without prospect scope (organization boundaries + employee permissions);
+  existing lead/agent behavior is unchanged (default True).
 
 Maps the API field `notes` to the DB column `outcome_notes`
 to match the SYSTEM_DESIGN.md schema.
@@ -38,7 +52,16 @@ from datetime import date, datetime, timedelta, timezone
 
 import asyncpg
 
+from buyers.service import BuyerService
 from events.schemas import CreateEventRequest, UpdateEventRequest
+
+
+class EventValidationError(ValueError):
+    """Domain validation failure mapped to RFC 7807 422 by the events router."""
+
+
+class EventOwnerUnavailableError(LookupError):
+    """Buyer owner missing, soft-deleted, or outside the caller's org (404)."""
 
 # Rolling horizon: a new series materializes instances through today+90 days,
 # and every read lazily extends any series whose furthest instance has fallen
@@ -53,7 +76,7 @@ RECURRENCE_HORIZON_DAYS = 90
 # (migration 034); it survives a per-instance reschedule so expansion can tell
 # a moved occurrence apart from a slot that was never materialized.
 _EVENT_COLS = """
-    id, lead_id, agent_id, event_time, outcome_notes AS notes,
+    id, lead_id, agent_id, buyer_id, event_time, outcome_notes AS notes,
     status, created_at, updated_at,
     recurrence_id, recurrence_start, recurrence_weekdays,
     recurrence_times, recurrence_until, recurrence_canceled_at,
@@ -94,7 +117,37 @@ class EventService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
 
+    async def _validate_owner(
+        self, data: CreateEventRequest, organization_id: str | None
+    ) -> None:
+        """Defense-in-depth polymorphic validation + buyer authorization.
+
+        Pydantic already validates API requests, but service-level enforcement
+        protects direct callers and recurring-series creation. A buyer event
+        may only reference an active buyer visible to the caller's org (shared
+        pool buyers with NULL org are visible to every org); missing,
+        soft-deleted, or cross-org buyers are rejected as unavailable.
+        """
+        owner_count = sum(
+            owner is not None
+            for owner in (data.lead_id, data.agent_id, data.buyer_id)
+        )
+        if owner_count != 1:
+            raise EventValidationError(
+                "Polymorphic event must have exactly one owner: "
+                "either lead_id, agent_id, or buyer_id."
+            )
+        if data.buyer_id is not None:
+            buyer = await BuyerService(self.db).get_active_buyer_reference(
+                data.buyer_id, organization_id
+            )
+            if buyer is None:
+                raise EventOwnerUnavailableError(
+                    "Buyer not found or unavailable."
+                )
+
     async def create_event(self, data: CreateEventRequest, operator_id: str | None = None, organization_id: str | None = None) -> dict | None:
+        await self._validate_owner(data, organization_id)
         if data.recurrence_weekdays is not None or data.recurrence_times is not None:
             # Recurring series: materialize every instance now (the request
             # validator guarantees all-or-none recurrence fields).
@@ -105,11 +158,12 @@ class EventService:
 
         await self.db.execute(
             """
-            INSERT INTO events (id, lead_id, agent_id, event_time, outcome_notes,
-                                status, operator_id, created_at, updated_at, organization_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            INSERT INTO events (id, lead_id, agent_id, buyer_id, event_time,
+                                outcome_notes, status, operator_id, created_at,
+                                updated_at, organization_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
             """,
-            event_id, data.lead_id, data.agent_id, data.event_time,
+            event_id, data.lead_id, data.agent_id, data.buyer_id, data.event_time,
             data.notes, 'Pending', operator_id, now_utc, now_utc, organization_id
         )
 
@@ -137,7 +191,7 @@ class EventService:
         )
 
         if not instances:
-            raise ValueError(
+            raise EventValidationError(
                 "Recurring follow-up pattern produced no occurrences in its window. "
                 "Pick a start date before the end date."
             )
@@ -153,6 +207,7 @@ class EventService:
                 "id": str(uuid.uuid4()),
                 "lead_id": data.lead_id,
                 "agent_id": data.agent_id,
+                "buyer_id": data.buyer_id,
                 "event_time": event_time,
                 "notes": data.notes,
                 "operator_id": operator_id,
@@ -182,13 +237,14 @@ class EventService:
     async def _insert_events(self, rows: list[dict]) -> None:
         """Insert many event rows atomically (transaction when the db is a pool)."""
         sql = """
-            INSERT INTO events (id, lead_id, agent_id, event_time, outcome_notes,
-                                status, operator_id, created_at, updated_at,
-                                organization_id, recurrence_id, recurrence_start,
-                                recurrence_weekdays, recurrence_times,
-                                recurrence_until, recurrence_canceled_at,
+            INSERT INTO events (id, lead_id, agent_id, buyer_id, event_time,
+                                outcome_notes, status, operator_id, created_at,
+                                updated_at, organization_id, recurrence_id,
+                                recurrence_start, recurrence_weekdays,
+                                recurrence_times, recurrence_until,
+                                recurrence_canceled_at,
                                 recurrence_occurrence_date)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
             ON CONFLICT (recurrence_id, recurrence_occurrence_date)
                 WHERE recurrence_id IS NOT NULL AND recurrence_occurrence_date IS NOT NULL
             DO NOTHING
@@ -201,12 +257,13 @@ class EventService:
                 sql,
                 [
                     (
-                        r["id"], r["lead_id"], r["agent_id"], r["event_time"],
-                        r["notes"], "Pending", r["operator_id"], r["created_at"],
-                        r["updated_at"], r["organization_id"], r["recurrence_id"],
-                        r["recurrence_start"], r["recurrence_weekdays"],
-                        r["recurrence_times"], r["recurrence_until"],
-                        r["recurrence_canceled_at"], r["recurrence_occurrence_date"],
+                        r["id"], r["lead_id"], r["agent_id"], r["buyer_id"],
+                        r["event_time"], r["notes"], "Pending", r["operator_id"],
+                        r["created_at"], r["updated_at"], r["organization_id"],
+                        r["recurrence_id"], r["recurrence_start"],
+                        r["recurrence_weekdays"], r["recurrence_times"],
+                        r["recurrence_until"], r["recurrence_canceled_at"],
+                        r["recurrence_occurrence_date"],
                     )
                     for r in rows
                 ],
@@ -225,45 +282,69 @@ class EventService:
         self,
         agent_id: str | None = None,
         lead_id: str | None = None,
+        buyer_id: str | None = None,
         date: str | None = None,
         organization_id: str | None = None,
+        include_buyer_events: bool = True,
     ) -> list[dict]:
-        """Fetch pending events optionally filtered by agent_id, lead_id, or date (YYYY-MM-DD)."""
+        """Fetch events optionally filtered by agent_id, lead_id, buyer_id, or date.
+
+        Buyer-owned events whose buyer is soft-deleted stay hidden until the
+        buyer is restored (the event rows are preserved). include_buyer_events
+        is False for callers without prospect scope.
+        """
         # Lazy rolling-window expansion keeps recurring series materialized
         # far enough ahead that list views show their upcoming instances.
         await self.expand_recurrences(organization_id)
 
-        conditions = ["deleted_at IS NULL"]
+        conditions = ["e.deleted_at IS NULL"]
         params = []
         idx = 1
 
         if agent_id:
-            conditions.append(f"agent_id = ${idx}")
+            conditions.append(f"e.agent_id = ${idx}")
             params.append(agent_id)
             idx += 1
 
         if lead_id:
-            conditions.append(f"lead_id = ${idx}")
+            conditions.append(f"e.lead_id = ${idx}")
             params.append(lead_id)
+            idx += 1
+
+        if buyer_id:
+            conditions.append(f"e.buyer_id = ${idx}")
+            params.append(buyer_id)
             idx += 1
 
         if date:
             # Matches ISO timestamps starting with YYYY-MM-DD (e.g., '2026-08-08%')
-            conditions.append(f"event_time LIKE ${idx}")
+            conditions.append(f"e.event_time LIKE ${idx}")
             params.append(f"{date}%")
             idx += 1
 
         # P1-5: tenant scope
         if organization_id:
-            conditions.append(f"organization_id = ${idx}")
+            conditions.append(f"e.organization_id = ${idx}")
             params.append(organization_id)
             idx += 1
+
+        if not include_buyer_events:
+            conditions.append("e.buyer_id IS NULL")
+
+        # Soft-deleted buyers hide their follow-ups without touching event rows;
+        # restoring the buyer makes the same events visible again.
+        conditions.append(
+            "(e.buyer_id IS NULL OR EXISTS ("
+            "SELECT 1 FROM buyers b "
+            "WHERE b.id = e.buyer_id AND b.deleted_at IS NULL"
+            "))"
+        )
 
         where_clause = " AND ".join(conditions)
         
         query = f"""
             SELECT {_EVENT_COLS}
-            FROM events 
+            FROM events e
             WHERE {where_clause}
             ORDER BY event_time ASC
         """
@@ -271,22 +352,24 @@ class EventService:
         rows = await self.db.fetch(query, *params)
         return [dict(row) for row in rows]
     
-    async def soft_delete_event(self, event_id: str, organization_id: str | None = None) -> bool:
+    async def soft_delete_event(self, event_id: str, organization_id: str | None = None, include_buyer_events: bool = True) -> bool:
         now = datetime.now(timezone.utc).isoformat()
         org_clause = " AND organization_id = $4" if organization_id else ""
+        buyer_clause = "" if include_buyer_events else " AND buyer_id IS NULL"
         params = [now, now, event_id, organization_id] if organization_id else [now, now, event_id]
         status = await self.db.execute(
-            f"UPDATE events SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL{org_clause}",
+            f"UPDATE events SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL{org_clause}{buyer_clause}",
             *params
         )
         return int(status.split()[-1]) > 0
 
-    async def restore_event(self, event_id: str, organization_id: str | None = None) -> dict | None:
+    async def restore_event(self, event_id: str, organization_id: str | None = None, include_buyer_events: bool = True) -> dict | None:
         now = datetime.now(timezone.utc).isoformat()
         org_clause = " AND organization_id = $3" if organization_id else ""
+        buyer_clause = "" if include_buyer_events else " AND buyer_id IS NULL"
         params = [now, event_id, organization_id] if organization_id else [now, event_id]
         status = await self.db.execute(
-            f"UPDATE events SET deleted_at = NULL, updated_at = $1 WHERE id = $2 AND deleted_at IS NOT NULL{org_clause}",
+            f"UPDATE events SET deleted_at = NULL, updated_at = $1 WHERE id = $2 AND deleted_at IS NOT NULL{org_clause}{buyer_clause}",
             *params
         )
         
@@ -302,17 +385,18 @@ class EventService:
         )
         return dict(row) if row else None
 
-    async def permanent_delete_event(self, event_id: str, organization_id: str | None = None) -> bool:
+    async def permanent_delete_event(self, event_id: str, organization_id: str | None = None, include_buyer_events: bool = True) -> bool:
         """Permanently deletes a single event."""
         org_clause = " AND organization_id = $2" if organization_id else ""
+        buyer_clause = "" if include_buyer_events else " AND buyer_id IS NULL"
         params = [event_id, organization_id] if organization_id else [event_id]
         status = await self.db.execute(
-            f"DELETE FROM events WHERE id = $1 AND deleted_at IS NOT NULL{org_clause}",
+            f"DELETE FROM events WHERE id = $1 AND deleted_at IS NOT NULL{org_clause}{buyer_clause}",
             *params
         )
         return int(status.split()[-1]) > 0
 
-    async def bulk_permanent_delete(self, event_ids: list[str], organization_id: str | None = None) -> int:
+    async def bulk_permanent_delete(self, event_ids: list[str], organization_id: str | None = None, include_buyer_events: bool = True) -> int:
         """Bulk permanent deletion utilizing asyncpg array matching.
 
         A trash id may be a recurrence_id (a collapsed series entry), so match
@@ -320,14 +404,15 @@ class EventService:
         every instance of that series.
         """
         org_clause = " AND organization_id = $2" if organization_id else ""
+        buyer_clause = "" if include_buyer_events else " AND buyer_id IS NULL"
         params = [event_ids, organization_id] if organization_id else [event_ids]
         status = await self.db.execute(
-            f"DELETE FROM events WHERE (id = ANY($1) OR recurrence_id = ANY($1)) AND deleted_at IS NOT NULL{org_clause}",
+            f"DELETE FROM events WHERE (id = ANY($1) OR recurrence_id = ANY($1)) AND deleted_at IS NOT NULL{org_clause}{buyer_clause}",
             *params
         )
         return int(status.split()[-1])
 
-    async def bulk_restore(self, event_ids: list[str], organization_id: str | None = None) -> int:
+    async def bulk_restore(self, event_ids: list[str], organization_id: str | None = None, include_buyer_events: bool = True) -> int:
         """Bulk restore utilizing asyncpg array matching.
 
         Matching on recurrence_id as well as id means restoring a collapsed
@@ -335,24 +420,26 @@ class EventService:
         """
         now = datetime.now(timezone.utc).isoformat()
         org_clause = " AND organization_id = $3" if organization_id else ""
+        buyer_clause = "" if include_buyer_events else " AND buyer_id IS NULL"
         params = [now, event_ids, organization_id] if organization_id else [now, event_ids]
         status = await self.db.execute(
-            f"UPDATE events SET deleted_at = NULL, updated_at = $1 WHERE (id = ANY($2) OR recurrence_id = ANY($2)){org_clause}",
+            f"UPDATE events SET deleted_at = NULL, updated_at = $1 WHERE (id = ANY($2) OR recurrence_id = ANY($2)){org_clause}{buyer_clause}",
             *params
         )
         return int(status.split()[-1])
 
-    async def empty_trash(self, organization_id: str | None = None) -> int:
+    async def empty_trash(self, organization_id: str | None = None, include_buyer_events: bool = True) -> int:
         """Directly wipes all soft-deleted events in one database transaction."""
         org_clause = " AND organization_id = $1" if organization_id else ""
+        buyer_clause = "" if include_buyer_events else " AND buyer_id IS NULL"
         params = [organization_id] if organization_id else []
         status = await self.db.execute(
-            f"DELETE FROM events WHERE deleted_at IS NOT NULL{org_clause}",
+            f"DELETE FROM events WHERE deleted_at IS NOT NULL{org_clause}{buyer_clause}",
             *params
         )
         return int(status.split()[-1])
 
-    async def get_trashed_events(self, page: int = 1, per_page: int = 50, organization_id: str | None = None) -> tuple[list[dict], int]:
+    async def get_trashed_events(self, page: int = 1, per_page: int = 50, organization_id: str | None = None, include_buyer_events: bool = True) -> tuple[list[dict], int]:
         """List trash entries, collapsing each recurring series into one row.
 
         Every instance of a series shares a recurrence_id, so grouping by
@@ -366,12 +453,13 @@ class EventService:
         offset = (page - 1) * per_page
         group_key = "COALESCE(recurrence_id, id)"
         org_clause = " AND organization_id = $1" if organization_id else ""
+        buyer_clause = "" if include_buyer_events else " AND buyer_id IS NULL"
 
         total = await self.db.fetchval(
             f"""
             SELECT COUNT(*) FROM (
                 SELECT 1 FROM events
-                WHERE deleted_at IS NOT NULL{org_clause}
+                WHERE deleted_at IS NOT NULL{org_clause}{buyer_clause}
                 GROUP BY {group_key}
             ) grouped
             """,
@@ -387,14 +475,15 @@ class EventService:
             SELECT * FROM (
                 SELECT DISTINCT ON ({group_key})
                     {group_key} AS id,
-                    lead_id, agent_id, event_time, outcome_notes AS notes, status,
+                    lead_id, agent_id, buyer_id, event_time,
+                    outcome_notes AS notes, status,
                     created_at, updated_at,
                     recurrence_id, recurrence_start, recurrence_weekdays,
                     recurrence_times, recurrence_until, recurrence_canceled_at,
                     MAX(deleted_at) OVER (PARTITION BY {group_key}) AS deleted_at,
                     COUNT(*) OVER (PARTITION BY {group_key}) AS instance_count
                 FROM events
-                WHERE deleted_at IS NOT NULL{org_clause}
+                WHERE deleted_at IS NOT NULL{org_clause}{buyer_clause}
                 ORDER BY {group_key}, event_time ASC
             ) grouped
             ORDER BY deleted_at DESC
@@ -404,19 +493,21 @@ class EventService:
         )
         return [dict(row) for row in rows], total or 0
 
-    async def _fetch_event(self, event_id: str) -> dict | None:
+    async def _fetch_event(self, event_id: str, include_buyer_events: bool = True) -> dict | None:
         """Shared SELECT for the event response shape (notes maps outcome_notes)."""
+        buyer_clause = "" if include_buyer_events else " AND buyer_id IS NULL"
         row = await self.db.fetchrow(
             f"""
             SELECT {_EVENT_COLS}
-            FROM events WHERE id = $1
+            FROM events WHERE id = $1{buyer_clause}
             """,
             event_id
         )
         return dict(row) if row else None
 
-    async def update_event(self, event_id: str, data: UpdateEventRequest, organization_id: str | None = None) -> dict | None:
+    async def update_event(self, event_id: str, data: UpdateEventRequest, organization_id: str | None = None, include_buyer_events: bool = True) -> dict | None:
         now_utc = datetime.now(timezone.utc).isoformat()
+        buyer_clause = "" if include_buyer_events else " AND buyer_id IS NULL"
 
         # Reviving a single Canceled instance of a canceled series (Restore in
         # the day modal) also revives the whole series: clear the cancel marker
@@ -425,7 +516,7 @@ class EventService:
         recurrence_id_to_revive: str | None = None
         if data.status == "Pending":
             series_row = await self.db.fetchrow(
-                "SELECT recurrence_id FROM events WHERE id = $1 AND deleted_at IS NULL",
+                "SELECT recurrence_id FROM events WHERE id = $1 AND deleted_at IS NULL" + buyer_clause,
                 event_id
             )
             if series_row and series_row["recurrence_id"]:
@@ -461,7 +552,7 @@ class EventService:
 
         if not updates:
             # No-op PATCH: return the current row (get_event never existed).
-            return await self._fetch_event(event_id)
+            return await self._fetch_event(event_id, include_buyer_events=include_buyer_events)
 
         updates.append(f"updated_at = ${idx}")
         values.append(now_utc)
@@ -480,7 +571,7 @@ class EventService:
         query = f"""
             UPDATE events
             SET {', '.join(updates)}
-            WHERE id = ${id_idx} AND deleted_at IS NULL{org_clause}
+            WHERE id = ${id_idx} AND deleted_at IS NULL{org_clause}{buyer_clause}
             RETURNING {_EVENT_COLS}
         """
         
@@ -494,7 +585,7 @@ class EventService:
                 f"""UPDATE events
                     SET recurrence_canceled_at = NULL, updated_at = $1
                     WHERE recurrence_id = $2 AND recurrence_canceled_at IS NOT NULL
-                    {org_clause}""",
+                    {org_clause}{buyer_clause}""",
                 *params
             )
         return dict(row) if row else None
@@ -558,7 +649,7 @@ class EventService:
             total += len(new_times)
             if new_times:
                 template = await self.db.fetchrow(
-                    """SELECT lead_id, agent_id, outcome_notes AS notes, operator_id, organization_id
+                    """SELECT lead_id, agent_id, buyer_id, outcome_notes AS notes, operator_id, organization_id
                        FROM events
                        WHERE recurrence_id = $1 AND deleted_at IS NULL
                        ORDER BY event_time ASC LIMIT 1""",
@@ -572,6 +663,7 @@ class EventService:
                         "id": str(uuid.uuid4()),
                         "lead_id": template["lead_id"],
                         "agent_id": template["agent_id"],
+                        "buyer_id": template["buyer_id"],
                         "event_time": event_time,
                         "notes": template["notes"],
                         "operator_id": template["operator_id"],
@@ -615,7 +707,7 @@ class EventService:
         }
         return [ts for ts in candidate_times if ts[:10] not in existing_dates]
 
-    async def stop_recurring_series(self, recurrence_id: str, organization_id: str | None = None) -> int:
+    async def stop_recurring_series(self, recurrence_id: str, organization_id: str | None = None, include_buyer_events: bool = True) -> int:
         """Stop a recurring follow-up series and remove it from the calendar.
 
         Soft-deletes every non-deleted instance of the series (deleted_at), so
@@ -633,11 +725,12 @@ class EventService:
         # and recurrence_id. Reusing $2 here previously passed 3 args for a
         # 2-placeholder query, so every org-scoped mutation raised InterfaceError.
         org_clause = " AND organization_id = $3" if organization_id else ""
+        buyer_clause = "" if include_buyer_events else " AND buyer_id IS NULL"
         params = [now, recurrence_id, organization_id] if organization_id else [now, recurrence_id]
         status = await self.db.execute(
             f"""UPDATE events
                 SET deleted_at = $1, updated_at = $1
-                WHERE recurrence_id = $2 AND deleted_at IS NULL{org_clause}""",
+                WHERE recurrence_id = $2 AND deleted_at IS NULL{org_clause}{buyer_clause}""",
             *params
         )
         return int(status.split()[-1])

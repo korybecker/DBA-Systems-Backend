@@ -2,7 +2,8 @@
 backend/app_calendar/schemas.py
 
 Pydantic models for the Calendar Full-Month Grid View (Section 3.10).
-Polymorphic events system — events can be linked to a lead XOR an agent.
+Polymorphic events system — events can be linked to a lead XOR an agent XOR a
+buyer (Task 0.6 first-class buyer follow-ups on the shared calendar).
 
 CalendarDayItem: individual event within a calendar day group
 CalendarResponse: top-level response with year, month, days, total_count, day_counts
@@ -25,6 +26,7 @@ class CalendarDayItem(BaseModel):
     # Polymorphic foreign keys (exactly one is non-null per row)
     lead_id: Optional[str] = Field(None, description="Lead UUID if this is a lead event")
     agent_id: Optional[str] = Field(None, description="Agent UUID if this is an agent event")
+    buyer_id: Optional[str] = Field(None, description="Buyer UUID if this is a buyer event")
 
     # Joined fields from leads table
     address: Optional[str] = Field(None, description="Property address (from lead)")
@@ -42,6 +44,11 @@ class CalendarDayItem(BaseModel):
     agent_name: Optional[str] = Field(None, description="Agent full name (from agent)")
     agent_phone: Optional[str] = Field(None, description="Agent phone (from agent)")
     agent_email: Optional[str] = Field(None, description="Agent email (from agent)")
+
+    # Joined fields from buyers table (Task 0.6)
+    buyer_name: Optional[str] = Field(None, description="Buyer full name (from buyer)")
+    buyer_phone: Optional[str] = Field(None, description="Buyer phone (from buyer)")
+    buyer_email: Optional[str] = Field(None, description="Buyer email (from buyer)")
 
     # Recurring-series fields (None on plain one-off events). The weekly
     # pattern is denormalized onto every instance so the day modal can badge

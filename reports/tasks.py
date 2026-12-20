@@ -84,6 +84,7 @@ async def _build_daily_briefing(
             e.status,
             e.lead_id,
             e.agent_id,
+            e.buyer_id,
             e.operator_id,
             -- events.operator_id stores the operator USERNAME; the
             -- notifications feed keys on operators.id. Resolve the pk so
@@ -95,13 +96,20 @@ async def _build_daily_briefing(
             l.owner_name AS lead_owner,
             l.owner_phone AS lead_phone,
             a.full_name AS agent_name,
-            a.phone AS agent_phone
+            a.phone AS agent_phone,
+            b.full_name AS buyer_name,
+            b.phone AS buyer_phone,
+            b.email AS buyer_email
         FROM events e
         LEFT JOIN leads l ON e.lead_id = l.id
         LEFT JOIN agents a ON e.agent_id = a.id
+        LEFT JOIN buyers b ON e.buyer_id = b.id
         LEFT JOIN operators op ON op.username = e.operator_id AND op.deleted_at IS NULL
         WHERE e.event_time LIKE $1
           AND e.deleted_at IS NULL
+          -- Soft-deleted buyers are unavailable: their follow-ups stay stored
+          -- but are hidden from reminders until the buyer is restored.
+          AND (e.buyer_id IS NULL OR b.deleted_at IS NULL)
           -- Scoped directly on events.organization_id (the canonical column —
           -- events/service.py filters it the same way).
           AND (e.organization_id = $2 OR $2 IS NULL)
@@ -121,10 +129,15 @@ async def _build_daily_briefing(
         recipient_id = event.get("operator_pk")
         if not recipient_id or event.get("status") == "Canceled":
             continue
-        if event.get("lead_id"):
+        if event.get("buyer_id"):
+            subject = event.get("buyer_name") or "a buyer"
+            link = f"/buyers?buyer={event.get('buyer_id')}"
+        elif event.get("lead_id"):
             subject = event.get("lead_address") or event.get("lead_owner") or "a lead"
+            link = "/calendar"
         else:
             subject = event.get("agent_name") or "an agent"
+            link = "/calendar"
         try:
             await notifier.emit(
                 event_type="followup.due",
@@ -137,7 +150,7 @@ async def _build_daily_briefing(
                 entity_type="event",
                 entity_id=event["id"],
                 recipient_operator_ids=[recipient_id],
-                link="/calendar",
+                link=link,
             )
         except Exception as exc:
             logger.warning(
@@ -154,7 +167,12 @@ async def _build_daily_briefing(
             elif " " in event_time_raw:
                 time_str = event_time_raw.split(" ")[1][:5]
 
-            if event.get("lead_id"):
+            if event.get("buyer_id"):
+                event_type = "Buyer Follow-up"
+                contact_name = event.get("buyer_name") or "N/A"
+                contact_phone = event.get("buyer_phone") or "N/A"
+                detail = "Buyer Relationship"
+            elif event.get("lead_id"):
                 event_type = "Lead Follow-up"
                 contact_name = event.get("lead_owner") or "N/A"
                 contact_phone = event.get("lead_phone") or "N/A"

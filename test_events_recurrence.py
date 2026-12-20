@@ -53,17 +53,17 @@ class FakeEventsDB:
     async def execute(self, query, *params):
         self.queries.append((query, params))
         if query.strip().startswith("INSERT INTO events"):
-            if len(params) == 17:
+            if len(params) == 18:
                 self.rows.append({
                     "id": params[0], "lead_id": params[1], "agent_id": params[2],
-                    "event_time": params[3], "outcome_notes": params[4],
-                    "status": params[5], "operator_id": params[6],
-                    "created_at": params[7], "updated_at": params[8],
-                    "organization_id": params[9], "recurrence_id": params[10],
-                    "recurrence_start": params[11], "recurrence_weekdays": params[12],
-                    "recurrence_times": params[13], "recurrence_until": params[14],
-                    "recurrence_canceled_at": params[15],
-                    "recurrence_occurrence_date": params[16],
+                    "buyer_id": params[3], "event_time": params[4],
+                    "outcome_notes": params[5], "status": params[6],
+                    "operator_id": params[7], "created_at": params[8],
+                    "updated_at": params[9], "organization_id": params[10],
+                    "recurrence_id": params[11], "recurrence_start": params[12],
+                    "recurrence_weekdays": params[13], "recurrence_times": params[14],
+                    "recurrence_until": params[15], "recurrence_canceled_at": params[16],
+                    "recurrence_occurrence_date": params[17],
                 })
             return "INSERT 0 1"
         if "SET recurrence_canceled_at = NULL" in query:
@@ -146,6 +146,7 @@ class FakeEventsDB:
             t = min(cands, key=lambda r: r["event_time"])
             return {
                 "lead_id": t["lead_id"], "agent_id": t["agent_id"],
+                "buyer_id": t.get("buyer_id"),
                 "notes": t["outcome_notes"], "operator_id": t["operator_id"],
                 "organization_id": t["organization_id"],
             }
@@ -160,6 +161,7 @@ def make_series_row(rec_id, event_time, status="Pending", start="2026-08-01",
                     occurrence_date=None):
     return {
         "id": f"evt-{len(rec_id)}{event_time}", "lead_id": "lead-1", "agent_id": None,
+        "buyer_id": None,
         "event_time": event_time, "outcome_notes": "Weekly check-in", "status": status,
         "operator_id": "admin", "organization_id": "org-1",
         "created_at": "2026-08-01T00:00:00+00:00", "updated_at": "2026-08-01T00:00:00+00:00",
@@ -381,10 +383,10 @@ def test_create_plain_event_has_no_recurrence_columns():
             CreateEventRequest(lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="n"),
             organization_id="org-1",
         )
-        # Plain path inserts 10 columns (no recurrence), then SELECTs back.
+        # Plain path inserts 11 columns (incl. buyer_id, no recurrence), then SELECTs back.
         insert_query, params = db.queries[0]
         assert "INSERT INTO events" in insert_query
-        assert len(params) == 10
+        assert len(params) == 11
         select_query, _ = db.queries[1]
         assert "recurrence_id" in select_query
 

@@ -3,7 +3,7 @@ backend/events/router.py
 
 FastAPI router for the polymorphic Events API.
 
-POST /api/events — Create a new event (lead follow-up or agent meeting).
+POST /api/events — Create a new event (lead follow-up, agent meeting, or buyer follow-up).
 DELETE /api/events/{id} — Soft-delete an event.
 POST /api/events/{id}/restore — Restore a soft-deleted event.
 DELETE /api/events/{id}/permanent — Permanently delete an event.
@@ -11,10 +11,15 @@ GET /api/events/trash — List soft-deleted events.
 Protected endpoints requiring JWT authentication.
 
 Per SYSTEM_DESIGN.md Section 3.4:
-- Request: CreateEventRequest with polymorphic lead_id/agent_id constraint
+- Request: CreateEventRequest with polymorphic lead_id/agent_id/buyer_id constraint
 - Response 201 Created with the persisted event
-- Response 422 for orphan/mutant events (handled by Pydantic validator)
+- Response 422 for orphan/mutant events (handled by Pydantic validator + service)
 - Response 401 for missing/invalid JWT
+
+Buyer-owned events are additionally gated on prospect access (admins bypass):
+creating, filtering, or mutating a buyer event without the scope is rejected,
+and unfiltered/trash reads hide buyer events for callers without the scope.
+Lead/agent event behavior is preserved unchanged.
 
 Thin HTTP layer: all database operations live in events/service.py.
 """
@@ -26,8 +31,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from fastapi.responses import Response
 from typing import Optional
 
-from core.deps import get_db, get_current_user
-from core.errors import not_found
+from core.deps import get_db, get_current_user, has_prospect_access
+from core.errors import not_found, problem as create_problem_detail
 from core.models import BulkActionRequest
 from events.schemas import (
     CreateEventRequest,
@@ -36,7 +41,11 @@ from events.schemas import (
     TrashedEventResponse,
     UpdateEventRequest,
 )
-from events.service import EventService
+from events.service import (
+    EventOwnerUnavailableError,
+    EventService,
+    EventValidationError,
+)
 
 
 router = APIRouter(prefix="/api", tags=["events"])
@@ -49,8 +58,8 @@ router = APIRouter(prefix="/api", tags=["events"])
     summary="Create a new event",
     description=(
         "Creates a polymorphic event owned by exactly one resource. "
-        "Provide either lead_id (for a lead follow-up) or agent_id (for an agent meeting), "
-        "but never both and never neither. "
+        "Provide exactly one of lead_id (lead follow-up), agent_id (agent meeting), "
+        "or buyer_id (buyer follow-up), never more than one and never none. "
         "With recurrence_weekdays + recurrence_times the request creates a weekly "
         "recurring follow-up series and returns a RecurringEventCreateResponse "
         "(recurrence_id, event_count, next_occurrence) instead of a single event."
@@ -68,16 +77,45 @@ async def create_event(
 
     Per SYSTEM_DESIGN.md Section 3.4:
     - Polymorphic validation is enforced by the CreateEventRequest Pydantic model
+      and re-checked in EventService
     - Response 201 Created with the full event object including DB-generated fields
     - Response 422 for validation errors (orphan/mutant events)
     - Response 401 for missing or invalid JWT
+    - Response 403 when scheduling a buyer event without prospect scope
+    - Response 404 when the buyer is missing, soft-deleted, or outside the org
     """
+    if data.buyer_id is not None and not has_prospect_access(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail="You do not have prospect dialer access. Contact your administrator.",
+                instance=request.url.path,
+            ),
+        )
+
     service = EventService(get_db(request))
-    event = await service.create_event(
-        data,
-        operator_id=current_user.get("sub"),
-        organization_id=current_user.get("organization_id"),
-    )
+    try:
+        event = await service.create_event(
+            data,
+            operator_id=current_user.get("sub"),
+            organization_id=current_user.get("organization_id"),
+        )
+    except EventValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Input Validation Failed",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    except EventOwnerUnavailableError as exc:
+        raise not_found(str(exc), request.url.path)
 
     if "event_count" in event and "recurrence_id" in event:
         return RecurringEventCreateResponse(**event).model_dump()
@@ -104,6 +142,7 @@ async def stop_recurring_series(
     count = await service.stop_recurring_series(
         recurrence_id,
         organization_id=current_user.get("organization_id"),
+        include_buyer_events=has_prospect_access(current_user),
     )
     return {"recurrence_id": recurrence_id, "removed_count": count}
 
@@ -115,17 +154,33 @@ async def list_events(
     request: Request,
     agent_id: Optional[str] = None,
     lead_id: Optional[str] = None,
+    buyer_id: Optional[str] = None,
     date: Optional[str] = None,
     current_user: dict = Depends(get_current_user),
 ):
     """
     GET /api/events
-    Fetch a list of events, optionally filtered by agent_id, lead_id, or date (YYYY-MM-DD).
+    Fetch a list of events, optionally filtered by agent_id, lead_id, buyer_id,
+    or date (YYYY-MM-DD). Buyer events are hidden from callers without prospect
+    scope; filtering by buyer_id requires that scope.
     """
+    include_buyer_events = has_prospect_access(current_user)
+    if buyer_id is not None and not include_buyer_events:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail="You do not have prospect dialer access. Contact your administrator.",
+                instance=request.url.path,
+            ),
+        )
     service = EventService(get_db(request))
     events = await service.get_events(
-        agent_id=agent_id, lead_id=lead_id, date=date,
+        agent_id=agent_id, lead_id=lead_id, buyer_id=buyer_id, date=date,
         organization_id=current_user.get("organization_id"),
+        include_buyer_events=include_buyer_events,
     )
 
     return {"items": [EventResponse(**e).model_dump() for e in events]}
@@ -144,7 +199,8 @@ async def update_event(
     """PATCH /api/events/{id} - Update event notes or time."""
     service = EventService(get_db(request))
     event = await service.update_event(
-        event_id, data, organization_id=current_user.get("organization_id")
+        event_id, data, organization_id=current_user.get("organization_id"),
+        include_buyer_events=has_prospect_access(current_user),
     )
 
     if not event:
@@ -169,7 +225,8 @@ async def delete_event(
     """
     service = EventService(get_db(request))
     deleted = await service.soft_delete_event(
-        event_id, organization_id=current_user.get("organization_id")
+        event_id, organization_id=current_user.get("organization_id"),
+        include_buyer_events=has_prospect_access(current_user),
     )
 
     if not deleted:
@@ -203,7 +260,8 @@ async def restore_event(
     """
     service = EventService(get_db(request))
     event = await service.restore_event(
-        event_id, organization_id=current_user.get("organization_id")
+        event_id, organization_id=current_user.get("organization_id"),
+        include_buyer_events=has_prospect_access(current_user),
     )
 
     if event is None:
@@ -237,7 +295,8 @@ async def permanent_delete_event(
     """
     service = EventService(get_db(request))
     deleted = await service.permanent_delete_event(
-        event_id, organization_id=current_user.get("organization_id")
+        event_id, organization_id=current_user.get("organization_id"),
+        include_buyer_events=has_prospect_access(current_user),
     )
 
     if not deleted:
@@ -272,6 +331,7 @@ async def list_trashed_events(
     events, total = await service.get_trashed_events(
         page=page, per_page=per_page,
         organization_id=current_user.get("organization_id"),
+        include_buyer_events=has_prospect_access(current_user),
     )
     pages = math.ceil(total / per_page) if total > 0 else 0
 
@@ -290,7 +350,10 @@ async def bulk_restore_events(
     current_user: dict = Depends(get_current_user)
 ):
     service = EventService(get_db(request))
-    count = await service.bulk_restore(data.ids, organization_id=current_user.get("organization_id"))
+    count = await service.bulk_restore(
+        data.ids, organization_id=current_user.get("organization_id"),
+        include_buyer_events=has_prospect_access(current_user),
+    )
     return {"restored_count": count}
 
 @router.post("/events/trash/bulk-permanent-delete", summary="Bulk permanent delete events")
@@ -301,7 +364,8 @@ async def bulk_permanent_delete_events(
 ):
     service = EventService(get_db(request))
     count = await service.bulk_permanent_delete(
-        data.ids, organization_id=current_user.get("organization_id")
+        data.ids, organization_id=current_user.get("organization_id"),
+        include_buyer_events=has_prospect_access(current_user),
     )
     return {"deleted_count": count}
 
@@ -311,5 +375,8 @@ async def empty_events_trash(
     current_user: dict = Depends(get_current_user)
 ):
     service = EventService(get_db(request))
-    count = await service.empty_trash(organization_id=current_user.get("organization_id"))
+    count = await service.empty_trash(
+        organization_id=current_user.get("organization_id"),
+        include_buyer_events=has_prospect_access(current_user),
+    )
     return {"deleted_count": count}
