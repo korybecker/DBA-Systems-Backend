@@ -695,6 +695,8 @@ class MockDB:
             ]
         # buyer_markets join (BuyerService._get_markets_for_buyers) — the mock
         # keeps markets inline on the buyer row.
+        if "FROM buyer_market_observations" in q and "ANY($1::TEXT[])" in q:
+            return []
         if "FROM buyer_markets" in q and "ANY($1::TEXT[])" in q:
             ids = set(params[0])
             out = []

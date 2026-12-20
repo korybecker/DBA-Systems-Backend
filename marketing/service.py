@@ -1345,30 +1345,36 @@ class MarketingService:
         """
         if not state:
             return []
+        from markets.geography import (
+            buyer_market_match_condition,
+            buyer_sendable_condition,
+            normalize_city,
+            normalize_state,
+        )
+
+        normalized_state = normalize_state(state)
+        if not normalized_state:
+            return []
+        normalized_city = normalize_city(city)
+        market_condition = buyer_market_match_condition(
+            buyer_alias="b",
+            market_alias="bm",
+            state_param="$1",
+            city_param="$2",
+            allow_statewide_trigger=True,
+        )
         rows = await self.db.fetch(
-            """
+            f"""
             SELECT DISTINCT b.id, b.full_name, b.email, b.buyer_type,
                    b.is_nationwide, b.organization_id
             FROM buyers b
             LEFT JOIN buyer_markets bm ON bm.buyer_id = b.id
-            WHERE b.deleted_at IS NULL
-              AND b.email IS NOT NULL AND b.email <> ''
-              AND COALESCE(b.do_not_contact, 0) = 0
-              AND COALESCE(b.email_subscribed, 1) = 1
-              AND LOWER(b.email) NOT IN (
-                  SELECT LOWER(email) FROM email_unsubscribes
-              )
-              AND (
-                    b.is_nationwide = 1
-                    OR (
-                      bm.state = $1
-                      AND ($2::TEXT IS NULL OR bm.city IS NULL OR LOWER(bm.city) = LOWER($2::TEXT))
-                    )
-                  )
+            WHERE {buyer_sendable_condition("b")}
+              AND {market_condition}
               AND ($3::TEXT IS NULL OR b.organization_id IS NULL OR b.organization_id = $3)
             ORDER BY b.full_name ASC
             """,
-            state, city, organization_id,
+            normalized_state, normalized_city, organization_id,
         )
         return [dict(row) for row in rows]
 

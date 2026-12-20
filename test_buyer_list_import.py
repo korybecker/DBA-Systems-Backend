@@ -61,6 +61,8 @@ class FakeDB:
         self.leads = {}
         self.buyers = {}
         self.buyer_markets = {}
+        self.buyer_market_observations = {}
+        self.campaign_list_markets = {}
         self.buyer_intelligence = {}
 
     def add_lead(self, lead_id, *, org_id="org-1", address="123 Main St, Nashville, TN 37201",
@@ -86,6 +88,8 @@ class FakeDB:
             "origin_lead_id": None, "origin_lead_source": None,
             "phone_key": re.sub(r"\D", "", phone or "")[-10:] or None,
             "notes": notes,
+            "mailing_address": None, "mailing_city": None,
+            "mailing_state": None, "mailing_zip": None,
             "call_count": 0, "answered_count": 0, "last_inbound_call_at": None,
             "created_at": _now(), "updated_at": _now(), "deleted_at": deleted_at,
         }
@@ -205,10 +209,24 @@ class FakeDB:
         if "FROM buyer_markets WHERE buyer_id = ANY" in q:
             wanted = set(params[0])
             return [
-                {"id": m["id"], "buyer_id": m["buyer_id"], "city": m["city"], "state": m["state"]}
+                {
+                    "id": m["id"], "buyer_id": m["buyer_id"], "city": m["city"],
+                    "state": m["state"],
+                    "provenance": m.get("provenance", "legacy_inference"),
+                    "campaign_list_id": m.get("campaign_list_id"),
+                    "created_at": m.get("created_at"),
+                }
                 for m in self.buyer_markets.values()
                 if m["buyer_id"] in wanted
             ]
+        if "FROM buyer_market_observations WHERE buyer_id = ANY" in q:
+            wanted = set(params[0])
+            rows = [
+                dict(m) for m in self.buyer_market_observations.values()
+                if m["buyer_id"] in wanted and m.get("deleted_at") is None
+            ]
+            rows.sort(key=lambda r: (r.get("observed_at") or "", r.get("id") or ""), reverse=True)
+            return rows
         if "FROM buyer_intelligence WHERE buyer_id = ANY" in q:
             wanted = set(params[0])
             rows = [
@@ -254,6 +272,25 @@ class FakeDB:
                     "deleted_at": None,
                 }
             return "INSERT 0 1"
+        if q.startswith("INSERT INTO campaign_list_markets"):
+            self.campaign_list_markets[params[0]] = {
+                "id": params[0], "campaign_list_id": params[1],
+                "city": params[2], "state": params[3], "created_at": params[4],
+                "deleted_at": None,
+            }
+            return "INSERT 0 1"
+        if "INSERT INTO buyer_market_observations" in q:
+            self.buyer_market_observations[params[0]] = {
+                "id": params[0], "buyer_id": params[1],
+                "organization_id": params[2], "city": params[3],
+                "state": params[4], "postal_code": params[5],
+                "address": params[6], "county": params[7],
+                "observed_at": params[8], "source": params[9],
+                "source_detail": params[10], "provenance": params[11],
+                "created_at": params[12], "updated_at": params[12],
+                "deleted_at": None,
+            }
+            return "INSERT 0 1"
         if q.startswith("INSERT INTO leads"):
             # params: id, source_url, address, listed_price, owner_name,
             # owner_phone, potential_contacts, lead_source, beds, baths, sqft,
@@ -298,6 +335,10 @@ class FakeDB:
                     "call_count": 0, "answered_count": 0,
                     "last_inbound_call_at": None,
                     "created_at": params[7], "updated_at": params[7],
+                    "mailing_address": params[8] if len(params) > 8 else None,
+                    "mailing_city": params[9] if len(params) > 9 else None,
+                    "mailing_state": params[10] if len(params) > 10 else None,
+                    "mailing_zip": params[11] if len(params) > 11 else None,
                     "deleted_at": None,
                 }
             else:
@@ -313,6 +354,10 @@ class FakeDB:
                     "facebook_url": params[10] if len(params) > 10 else None,
                     "origin_lead_id": params[11] if len(params) > 11 else None,
                     "origin_lead_source": params[12] if len(params) > 12 else None,
+                    "mailing_address": params[13] if len(params) > 13 else None,
+                    "mailing_city": params[14] if len(params) > 14 else None,
+                    "mailing_state": params[15] if len(params) > 15 else None,
+                    "mailing_zip": params[16] if len(params) > 16 else None,
                     "notes": None,
                     "call_count": 0, "answered_count": 0,
                     "last_inbound_call_at": None,
@@ -367,6 +412,8 @@ class FakeDB:
             self.buyer_markets[params[0]] = {
                 "id": params[0], "buyer_id": params[1], "city": params[2],
                 "state": params[3], "created_at": params[4],
+                "provenance": params[5] if len(params) > 5 else "legacy_inference",
+                "campaign_list_id": params[6] if len(params) > 6 else None,
             }
             return "INSERT 0 1"
         if q.startswith("UPDATE campaign_lists SET market_city"):
@@ -515,9 +562,12 @@ def test_bulk_import_creates_buyer_list_and_buyers():
         assert buyer["source"] == "import"
         assert buyer["list_id"] == result["list_id"]
         assert buyer["origin_lead_source"] == "Propwire Buyer"
-        market = list(db.buyer_markets.values())[0]
-        assert market["city"] == "Madison"
-        assert market["state"] == "TN"
+        # Task 0.4: mailing address is stored separately and the buyer remains
+        # unclassified until explicit investment markets are provided.
+        assert buyer["mailing_city"] == "Madison"
+        assert buyer["mailing_state"] == "TN"
+        assert buyer["mailing_zip"] == "37115"
+        assert db.buyer_markets == {}
 
     asyncio.run(run())
 
@@ -555,8 +605,11 @@ def test_create_buyer_from_lead_creates_buyer_and_trashes_lead():
 
         assert buyer["full_name"] == "Jane Buyer"
         assert buyer["source"] == "dialer"
-        assert buyer["markets"][0]["state"] == "TN"
-        assert buyer["markets"][0]["city"] == "Nashville"
+        # Task 0.4: the lead address becomes the mailing address only; no
+        # investment market is inferred from it.
+        assert buyer["mailing_city"] == "Nashville"
+        assert buyer["mailing_state"] == "TN"
+        assert buyer["markets"] == []
         # The prospect leaves the prospect pool via soft-delete.
         assert db.leads["lead-1"]["deleted_at"] is not None
 
@@ -734,9 +787,10 @@ def test_propwire_buyer_csv_import_creates_buyers_not_leads():
         assert buyer["email"] == "nora_mc1@hotmail.com"
         assert buyer["origin_lead_source"] == "Propwire Buyer"
         assert buyer["list_id"] == result["list_id"]
-        market = list(db.buyer_markets.values())[0]
-        assert market["city"] == "Madison"
-        assert market["state"] == "TN"
+        # Mailing location is preserved on the buyer, not inferred as a market.
+        assert buyer["mailing_city"] == "Madison"
+        assert buyer["mailing_state"] == "TN"
+        assert db.buyer_markets == {}
 
     asyncio.run(run())
 
@@ -1242,5 +1296,237 @@ def test_seller_import_unaffected_and_reports_new_counts():
         assert len(db.leads) == 1
         assert db.buyers == {}
         assert db.buyer_intelligence == {}
+
+    asyncio.run(run())
+
+
+# -----------------------------------------------------------------------------
+# Task 0.4: mailing address vs investment markets
+# -----------------------------------------------------------------------------
+
+def test_out_of_state_buyer_imported_into_nashville_campaign_is_not_california_investor():
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        row = _propwire_row(**{
+            "Buyer First Name": "LOSANGELES",
+            "Mailing Address": "1 Sunset Blvd",
+            "City": "LOS ANGELES",
+            "State": "CA",
+            "Zip": "90028",
+            "Phone 1": "2135550100",
+            "Email": "la.buyer@example.com",
+        })
+        req = BulkImportRequest(
+            list_name="Nashville Investment Campaign",
+            is_buyer_list=True,
+            leads=[row],
+            investment_markets=[{"city": "Nashville", "state": "TN"}],
+        )
+        result = await svc.bulk_import(
+            req.list_name, req.leads,
+            organization_id="org-1",
+            is_buyer_list=True,
+            investment_markets=[m.model_dump() for m in req.investment_markets],
+        )
+
+        assert result["created_count"] == 1
+        buyer = list(db.buyers.values())[0]
+        assert buyer["mailing_city"] == "Los Angeles"
+        assert buyer["mailing_state"] == "CA"
+        assert buyer["mailing_zip"] == "90028"
+        markets = list(db.buyer_markets.values())
+        assert len(markets) == 1
+        assert markets[0]["city"] == "Nashville"
+        assert markets[0]["state"] == "TN"
+        assert markets[0]["provenance"] == "campaign_import"
+        assert markets[0]["campaign_list_id"] == result["list_id"]
+        campaign_markets = list(db.campaign_list_markets.values())
+        assert len(campaign_markets) == 1
+        assert campaign_markets[0]["campaign_list_id"] == result["list_id"]
+        assert campaign_markets[0]["state"] == "TN"
+
+    asyncio.run(run())
+
+
+def test_campaign_import_supports_multiple_investment_markets():
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        row = _propwire_row(**{
+            "Buyer First Name": "MULTI",
+            "Mailing Address": "9 Beach Rd",
+            "City": "MIAMI",
+            "State": "FL",
+            "Zip": "33101",
+            "Phone 1": "3055550111",
+            "Email": "multi@example.com",
+        })
+        req = BulkImportRequest(
+            list_name="Southeast Campaign",
+            is_buyer_list=True,
+            leads=[row],
+            investment_markets=[
+                {"state": "TN"},
+                {"city": "Huntsville", "state": "AL"},
+                {"city": "Macon", "state": "GA"},
+            ],
+        )
+        result = await svc.bulk_import(
+            req.list_name, req.leads,
+            organization_id="org-1",
+            is_buyer_list=True,
+            investment_markets=[m.model_dump() for m in req.investment_markets],
+        )
+        assert result["created_count"] == 1
+        markets = sorted(
+            (m["state"], m["city"], m["provenance"]) for m in db.buyer_markets.values()
+        )
+        assert markets == [
+            ("AL", "Huntsville", "campaign_import"),
+            ("GA", "Macon", "campaign_import"),
+            ("TN", None, "campaign_import"),
+        ]
+        assert len(db.campaign_list_markets) == 3
+
+    asyncio.run(run())
+
+
+def test_buyer_import_malformed_and_missing_location_stays_unclassified():
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        req = BulkImportRequest(
+            list_name="No Location Buyers",
+            is_buyer_list=True,
+            leads=[
+                {
+                    "owner_name": "Missing Location",
+                    "owner_phone": "6155550301",
+                    "address": "",
+                },
+                {
+                    "owner_name": "Malformed Address",
+                    "owner_phone": "6155550302",
+                    "address": "not a real address",
+                },
+                {
+                    "owner_name": "Bad State",
+                    "owner_phone": "6155550303",
+                    "address": "5 Main St",
+                    "mailing_city": "Nowhere",
+                    "mailing_state": "ZZZ",
+                },
+            ],
+        )
+        result = await svc.bulk_import(
+            req.list_name, req.leads,
+            organization_id="org-1", is_buyer_list=True,
+        )
+        assert result["created_count"] == 3
+        assert db.buyer_markets == {}
+        by_name = {b["full_name"]: b for b in db.buyers.values()}
+        assert by_name["Missing Location"]["mailing_city"] is None
+        assert by_name["Missing Location"]["mailing_state"] is None
+        assert by_name["Malformed Address"]["mailing_address"] == "not a real address"
+        assert by_name["Malformed Address"]["mailing_state"] is None
+        assert by_name["Bad State"]["mailing_state"] is None
+
+    asyncio.run(run())
+
+
+def test_property_transaction_location_is_observed_activity_not_a_market():
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        req = BulkImportRequest(
+            list_name="Observed Location Buyers",
+            is_buyer_list=True,
+            leads=[{
+                "owner_name": "Out of State Investor",
+                "owner_phone": "6155550401",
+                "email": "investor@example.com",
+                "mailing_address": "1 Sunset Blvd, Los Angeles, CA 90028",
+                "property_address": "55 Music Row",
+                "property_city": "Nashville",
+                "property_state": "TN",
+                "property_zip": "37203",
+            }],
+        )
+        result = await svc.bulk_import(
+            req.list_name, req.leads,
+            organization_id="org-1", is_buyer_list=True,
+        )
+        assert result["created_count"] == 1
+        buyer = list(db.buyers.values())[0]
+        assert buyer["mailing_city"] == "Los Angeles"
+        assert buyer["mailing_state"] == "CA"
+        # Observed transaction evidence lives in its own table and is not
+        # promoted to a contactable buyer_markets row.
+        assert db.buyer_markets == {}
+        observations = list(db.buyer_market_observations.values())
+        assert len(observations) == 1
+        assert observations[0]["city"] == "Nashville"
+        assert observations[0]["state"] == "TN"
+        assert observations[0]["provenance"] == "historical_transaction"
+        assert observations[0]["address"] == "55 Music Row"
+
+    asyncio.run(run())
+
+
+def test_reimport_preserves_manual_market_and_adds_campaign_market():
+    async def run():
+        db = FakeDB()
+        db.add_buyer(
+            "existing-1",
+            email="existing@example.com",
+            full_name="Existing Buyer",
+            phone="6153060659",
+        )
+        db.buyer_markets["m-manual"] = {
+            "id": "m-manual", "buyer_id": "existing-1",
+            "city": "Los Angeles", "state": "CA",
+            "created_at": _now(),
+            "provenance": "manual_confirmation",
+            "campaign_list_id": None,
+        }
+        svc = LeadService(db)
+        row = _propwire_row()
+        req = BulkImportRequest(
+            list_name="Nashville Campaign",
+            is_buyer_list=True,
+            leads=[row],
+            investment_markets=[{"city": "Nashville", "state": "TN"}],
+        )
+        result = await svc.bulk_import(
+            req.list_name, req.leads,
+            organization_id="org-1", is_buyer_list=True,
+            investment_markets=[m.model_dump() for m in req.investment_markets],
+        )
+        assert result["created_count"] == 0
+        assert result["enriched_count"] == 1
+        manual = db.buyer_markets.get("m-manual")
+        assert manual is not None
+        assert manual["provenance"] == "manual_confirmation"
+        assert manual["city"] == "Los Angeles"
+        campaign_rows = [
+            m for m in db.buyer_markets.values()
+            if m.get("provenance") == "campaign_import"
+        ]
+        assert len(campaign_rows) == 1
+        assert campaign_rows[0]["city"] == "Nashville"
+        assert campaign_rows[0]["state"] == "TN"
+
+        # Replaying the same campaign import is idempotent for markets.
+        again = await svc.bulk_import(
+            "Nashville Campaign 2", req.leads,
+            organization_id="org-1", is_buyer_list=True,
+            investment_markets=[{"city": "Nashville", "state": "TN"}],
+        )
+        assert again["duplicate_count"] == 1
+        assert len([
+            m for m in db.buyer_markets.values()
+            if m.get("provenance") == "campaign_import"
+        ]) == 1
 
     asyncio.run(run())

@@ -52,6 +52,10 @@ from buyers.schemas import (
     BuyerResponse,
     BuyerSignupRequest,
     BuyerUpdateRequest,
+    LegacyMarketResolveRequest,
+    LegacyMarketResolveResponse,
+    LegacyMarketReviewItem,
+    LegacyMarketReviewResponse,
 )
 from buyers.service import (
     BuyerBlastStateError,
@@ -105,6 +109,10 @@ async def signup_buyer(
             buyer_type=data.buyer_type,
             is_nationwide=data.is_nationwide,
             organization_id=None,
+            mailing_address=data.mailing_address,
+            mailing_city=data.mailing_city,
+            mailing_state=data.mailing_state,
+            mailing_zip=data.mailing_zip,
         )
     except BuyerEmailTakenError:
         raise HTTPException(
@@ -230,6 +238,10 @@ async def create_buyer(
             is_nationwide=data.is_nationwide,
             organization_id=current_user.get("organization_id"),
             facebook_url=data.facebook_url,
+            mailing_address=data.mailing_address,
+            mailing_city=data.mailing_city,
+            mailing_state=data.mailing_state,
+            mailing_zip=data.mailing_zip,
         )
     except BuyerEmailTakenError:
         raise HTTPException(
@@ -253,7 +265,8 @@ async def create_buyer(
     summary="Upgrade a prospect lead to a buyer (power dialer)",
     description=(
         "Creates a buyer from a prospect lead's contact info (name/phone, plus "
-        "email when present) and derives the market from the lead address, then "
+        "email when present), copies the lead address to the buyer's mailing "
+        "address only (never inferred as an investment market), and "
         "soft-deletes the prospect lead. Email is optional, so a buyer-list "
         "prospect with only a name and phone can still be qualified. Scoped by "
         "prospect access so dialer operators can qualify a serious buyer (not "
@@ -634,6 +647,62 @@ async def list_buyer_markets(
     return await service.list_buyer_markets(
         organization_id=current_user.get("organization_id")
     )
+
+
+@router.get(
+    "/market-review",
+    response_model=LegacyMarketReviewResponse,
+    summary="Report legacy inferred buyer markets for review (admin)",
+    description=(
+        "Lists buyer_markets rows preserved from before migration 079 whose "
+        "attribution cannot be reliably established (provenance="
+        "'legacy_inference'). Admins can confirm or remove each row via "
+        "POST /api/buyers/market-review/{market_id}."
+    ),
+)
+async def list_legacy_market_review(
+    request: Request,
+    current_user: dict = Depends(require_admin),
+):
+    service = BuyerService(get_db(request))
+    items = await service.list_legacy_market_review(
+        organization_id=current_user.get("organization_id")
+    )
+    return LegacyMarketReviewResponse(
+        items=[LegacyMarketReviewItem(**item) for item in items],
+        total=len(items),
+    )
+
+
+@router.post(
+    "/market-review/{market_id}",
+    response_model=LegacyMarketResolveResponse,
+    summary="Confirm or remove a legacy inferred buyer market (admin)",
+)
+async def resolve_legacy_market(
+    request: Request,
+    market_id: str,
+    data: LegacyMarketResolveRequest,
+    current_user: dict = Depends(require_admin),
+):
+    service = BuyerService(get_db(request))
+    result = await service.resolve_legacy_market(
+        market_id,
+        data.action,
+        organization_id=current_user.get("organization_id"),
+    )
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Legacy market with id '{market_id}' does not exist.",
+                instance=request.url.path,
+            ),
+        )
+    return LegacyMarketResolveResponse(**result)
 
 
 @router.get(

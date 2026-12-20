@@ -20,6 +20,8 @@ from facebook_leads.ad_creatives import resolve_ad_creative
 from core.money import cents_to_dollars, dollars_to_cents
 from leads.constants import BOARD_KANBAN_STAGES, VALID_KANBAN_STAGES
 from leads.importer import adapt_csv_rows
+from markets.geography import normalize_market_selections
+from markets.schemas import MarketSelection
 
 # Re-exported from leads/constants.py (the canonical vocabulary) so existing
 # importers of `leads.schemas.VALID_KANBAN_STAGES` keep working. See that
@@ -600,10 +602,21 @@ class BulkLeadItem(BaseModel):
     Per SYSTEM_DESIGN.md Section 3.3:
     - address is required; all other fields are optional
     """
-    address: str = Field(..., min_length=1, description="Property address")
+    address: str = Field("", description="Property address (optional for buyer-list rows)")
     owner_name: Optional[str] = Field(None, description="Seller/owner name")
     owner_phone: Optional[str] = Field(None, description="Seller/owner phone")
     owner_email: Optional[str] = Field(None, description="Seller/owner email (Propwire buyer Email column)")
+    # Task 0.4: mailing location is stored on the buyer only and never
+    # inferred as an investment market.
+    mailing_address: Optional[str] = Field(None, description="Buyer mailing street/full address")
+    mailing_city: Optional[str] = Field(None, description="Buyer mailing city")
+    mailing_state: Optional[str] = Field(None, description="Buyer mailing 2-letter state")
+    mailing_zip: Optional[str] = Field(None, description="Buyer mailing ZIP/postal code")
+    # Confirmed transaction/property location from the CSV -> observed activity.
+    property_address: Optional[str] = Field(None, description="Confirmed property/transaction address")
+    property_city: Optional[str] = Field(None, description="Confirmed property/transaction city")
+    property_state: Optional[str] = Field(None, description="Confirmed property/transaction state")
+    property_zip: Optional[str] = Field(None, description="Confirmed property/transaction ZIP")
     source_url: Optional[str] = Field(None, description="Source URL")
     listed_price: Optional[float] = Field(None, gt=0, description="Listed price in dollars")
     beds: Optional[int] = Field(None, ge=0, description="Number of bedrooms")
@@ -657,18 +670,57 @@ class BulkImportRequest(BaseModel):
         max_length=64,
         description="Optional client-generated idempotency key for retry/reconciliation",
     )
+    investment_markets: list[MarketSelection] = Field(
+        default_factory=list,
+        description=(
+            "Optional explicit investment markets for a buyer CSV import "
+            "(one or more city/state or whole-state selections). These are "
+            "attributed as campaign_import; mailing addresses are never used."
+        ),
+    )
+    market_city: Optional[str] = Field(
+        None, description="Legacy explicit single campaign market city (optional)"
+    )
+    market_state: Optional[str] = Field(
+        None, description="Legacy explicit single campaign market state (optional)"
+    )
+    market: Optional[str] = Field(
+        None,
+        description="Optional single explicit market string ('City, ST' or 'ST')",
+    )
+
+    @field_validator("investment_markets", mode="before")
+    @classmethod
+    def normalize_investment_markets(cls, v: Any) -> list[dict]:
+        pairs = normalize_market_selections(v if isinstance(v, (list, tuple)) else [v] if v else [])
+        return [{"city": city, "state": state} for city, state in pairs]
 
     @model_validator(mode='before')
     @classmethod
     def adapter_csv_expansion(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return data
+        if not data.get('investment_markets') and data.get('markets'):
+            data['investment_markets'] = data.get('markets')
+        if not data.get('investment_markets') and data.get('market'):
+            data['investment_markets'] = [data.get('market')]
         raw_leads = data.get('leads', [])
-        data['leads'] = adapt_csv_rows(list(raw_leads) if raw_leads else [])
+        data['leads'] = adapt_csv_rows(
+            list(raw_leads) if raw_leads else [],
+            allow_missing_address=bool(data.get('is_buyer_list')),
+        )
         if isinstance(data.get('request_id'), str):
             cleaned = data['request_id'].strip()
             data['request_id'] = cleaned or None
         return data
+
+    @model_validator(mode='after')
+    def require_non_buyer_addresses(self):
+        if not self.is_buyer_list:
+            for item in self.leads:
+                if not (item.address or "").strip():
+                    raise ValueError("address is required for lead imports")
+        return self
 
 
 class BulkImportResponse(BaseModel):

@@ -313,6 +313,9 @@ async def bulk_import_leads(
             organization_id=current_user.get("organization_id"),
             is_buyer_list=data.is_buyer_list,
             request_id=data.request_id,
+            investment_markets=[m.model_dump() for m in data.investment_markets],
+            market_city=data.market_city,
+            market_state=data.market_state,
         )
     except Exception:
         # Log the real cause server-side; never leak str(e) to the client

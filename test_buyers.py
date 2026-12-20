@@ -115,6 +115,7 @@ class FakeDB:
     def __init__(self):
         self.buyers = {}            # id -> row
         self.buyer_markets = {}     # id -> row
+        self.buyer_market_observations = {}  # id -> row
         self.buyer_intelligence = {}  # id -> row (migration 078)
         self.leads = {}             # id -> row
         self.blast_queue = {}       # id -> row
@@ -147,16 +148,33 @@ class FakeDB:
             "last_contacted_at": last_contacted_at,
             "assigned_caller_id": None,
             "origin_lead_id": None, "origin_lead_source": None,
+            "mailing_address": None, "mailing_city": None,
+            "mailing_state": None, "mailing_zip": None,
             "call_count": 0, "answered_count": 0, "last_inbound_call_at": None,
             "created_at": _now(), "updated_at": _now(), "deleted_at": deleted_at,
             "do_not_contact": do_not_contact,
             "email_subscribed": email_subscribed,
         }
 
-    def add_market(self, market_id, *, buyer_id, state, city=None):
+    def add_market(self, market_id, *, buyer_id, state, city=None,
+                   provenance="legacy_inference", campaign_list_id=None):
         self.buyer_markets[market_id] = {
             "id": market_id, "buyer_id": buyer_id, "city": city, "state": state,
+            "provenance": provenance, "campaign_list_id": campaign_list_id,
             "created_at": _now(),
+        }
+
+    def add_observation(self, observation_id, *, buyer_id, state, city=None,
+                        postal_code=None, address=None, county=None,
+                        observed_at=None, source="import", source_detail=None):
+        self.buyer_market_observations[observation_id] = {
+            "id": observation_id, "buyer_id": buyer_id,
+            "organization_id": self.buyers.get(buyer_id, {}).get("organization_id"),
+            "city": city, "state": state, "postal_code": postal_code,
+            "address": address, "county": county, "observed_at": observed_at,
+            "source": source, "source_detail": source_detail,
+            "provenance": "historical_transaction",
+            "created_at": _now(), "updated_at": _now(), "deleted_at": None,
         }
 
     def add_intelligence(
@@ -389,6 +407,16 @@ class FakeDB:
 
     async def fetchrow(self, query, *params):
         q = self._normalize(query)
+        if "FROM buyer_markets bm JOIN buyers b ON b.id = bm.buyer_id" in q:
+            m = self.buyer_markets.get(params[0])
+            if not m or m.get("provenance") != "legacy_inference":
+                return None
+            buyer = self.buyers.get(m["buyer_id"])
+            if not buyer or buyer.get("deleted_at") is not None:
+                return None
+            if len(params) > 1 and params[1] and buyer.get("organization_id") not in (None, params[1]):
+                return None
+            return {"id": m["id"], "provenance": m.get("provenance")}
         # central communication eligibility
         if q.startswith(
             "SELECT id, organization_id, do_not_contact, email_subscribed, "
@@ -640,10 +668,46 @@ class FakeDB:
         if "FROM buyer_markets WHERE buyer_id = ANY" in q:
             wanted = set(params[0])
             return [
-                {"id": m["id"], "buyer_id": m["buyer_id"], "city": m["city"], "state": m["state"]}
+                {
+                    "id": m["id"], "buyer_id": m["buyer_id"], "city": m["city"],
+                    "state": m["state"],
+                    "provenance": m.get("provenance", "legacy_inference"),
+                    "campaign_list_id": m.get("campaign_list_id"),
+                    "created_at": m.get("created_at"),
+                }
                 for m in self.buyer_markets.values()
                 if m["buyer_id"] in wanted
             ]
+        if "FROM buyer_market_observations WHERE buyer_id = ANY" in q:
+            wanted = set(params[0])
+            rows = [
+                dict(o) for o in self.buyer_market_observations.values()
+                if o["buyer_id"] in wanted and o.get("deleted_at") is None
+            ]
+            rows.sort(key=lambda r: (r.get("observed_at") or "", r.get("id") or ""), reverse=True)
+            return rows
+        if "FROM buyer_markets bm JOIN buyers b ON b.id = bm.buyer_id" in q:
+            org = params[0] if params else None
+            out = []
+            for m in self.buyer_markets.values():
+                if m.get("provenance") != "legacy_inference":
+                    continue
+                buyer = self.buyers.get(m["buyer_id"])
+                if not buyer or buyer.get("deleted_at") is not None:
+                    continue
+                if org and buyer.get("organization_id") not in (None, org):
+                    continue
+                out.append({
+                    "id": m["id"], "buyer_id": m["buyer_id"],
+                    "buyer_name": buyer["full_name"],
+                    "buyer_phone": buyer.get("phone"),
+                    "buyer_email": buyer.get("email"),
+                    "city": m.get("city"), "state": m["state"],
+                    "provenance": m.get("provenance"),
+                    "campaign_list_id": m.get("campaign_list_id"),
+                    "created_at": m.get("created_at"),
+                })
+            return out
         # _get_intelligence_for_buyers (migration 078)
         if "FROM buyer_intelligence" in q and "buyer_id = ANY($1::TEXT[])" in q:
             wanted = set(params[0])
@@ -906,6 +970,10 @@ class FakeDB:
                 "facebook_url": params[10] if len(params) > 10 else None,
                 "origin_lead_id": params[11] if len(params) > 11 else None,
                 "origin_lead_source": params[12] if len(params) > 12 else None,
+                "mailing_address": params[13] if len(params) > 13 else None,
+                "mailing_city": params[14] if len(params) > 14 else None,
+                "mailing_state": params[15] if len(params) > 15 else None,
+                "mailing_zip": params[16] if len(params) > 16 else None,
                 "call_count": 0, "answered_count": 0, "last_inbound_call_at": None,
                 "deleted_at": None,
             }
@@ -914,6 +982,20 @@ class FakeDB:
             self.buyer_markets[params[0]] = {
                 "id": params[0], "buyer_id": params[1], "city": params[2],
                 "state": params[3], "created_at": params[4],
+                "provenance": params[5] if len(params) > 5 else "legacy_inference",
+                "campaign_list_id": params[6] if len(params) > 6 else None,
+            }
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO buyer_market_observations"):
+            self.buyer_market_observations[params[0]] = {
+                "id": params[0], "buyer_id": params[1],
+                "organization_id": params[2], "city": params[3],
+                "state": params[4], "postal_code": params[5],
+                "address": params[6], "county": params[7],
+                "observed_at": params[8], "source": params[9],
+                "source_detail": params[10], "provenance": params[11],
+                "created_at": params[12], "updated_at": params[12],
+                "deleted_at": None,
             }
             return "INSERT 0 1"
         if q.startswith("INSERT INTO buyer_intelligence"):
@@ -1004,8 +1086,10 @@ class FakeDB:
             # restore-on-resubscription: params
             # (full_name, phone, email, source, buyer_type, is_nationwide,
             #  now, facebook_url, list_id, origin_lead_id, origin_lead_source,
+            #  mailing_address, mailing_city, mailing_state, mailing_zip,
             #  buyer_id)
-            row = self.buyers.get(params[11])
+            buyer_idx = params[15] if len(params) > 15 else params[11]
+            row = self.buyers.get(buyer_idx)
             if not row:
                 return "UPDATE 0"
             row.update({
@@ -1019,6 +1103,11 @@ class FakeDB:
                 row["origin_lead_id"] = params[9]
             if params[10] is not None:
                 row["origin_lead_source"] = params[10]
+            if len(params) > 15:
+                row.update({
+                    "mailing_address": params[11], "mailing_city": params[12],
+                    "mailing_state": params[13], "mailing_zip": params[14],
+                })
             return "UPDATE 1"
         if q.startswith("UPDATE buyers SET deleted_at"):
             # soft delete: params (now, buyer_id[, org])
@@ -1063,7 +1152,16 @@ class FakeDB:
                 col = clause.strip().split("=")[0].strip()
                 row[col] = params[i]
             return "UPDATE 1"
+        if q.startswith("UPDATE buyer_markets SET provenance"):
+            m = self.buyer_markets.get(params[1])
+            if not m:
+                return "UPDATE 0"
+            m["provenance"] = params[0]
+            return "UPDATE 1"
         if q.startswith("DELETE FROM buyer_markets"):
+            if "WHERE id = $1" in q:
+                removed = self.buyer_markets.pop(params[0], None)
+                return "DELETE 1" if removed else "DELETE 0"
             self.buyer_markets = {
                 mid: m for mid, m in self.buyer_markets.items()
                 if m["buyer_id"] != params[0]
@@ -1775,9 +1873,13 @@ def test_list_buyers_attaches_markets():
 
         buyers, _ = await service.list_buyers(organization_id="org-1")
 
-        assert buyers[0]["markets"] == [
-            {"id": "m-1", "buyer_id": "b-1", "city": "Nashville", "state": "TN"}
-        ]
+        assert len(buyers[0]["markets"]) == 1
+        market = buyers[0]["markets"][0]
+        assert market["id"] == "m-1"
+        assert market["buyer_id"] == "b-1"
+        assert market["city"] == "Nashville"
+        assert market["state"] == "TN"
+        assert market["provenance"] == "legacy_inference"
 
     asyncio.run(run())
 
@@ -2970,5 +3072,167 @@ def test_investment_metadata_survives_campaign_list_movement():
         assert intel["avg_sale_price_cents"] == 16500000
         # The observation is keyed by buyer, not list.
         assert db.buyer_intelligence["i-1"]["buyer_id"] == "b-1"
+
+    asyncio.run(run())
+
+
+# -----------------------------------------------------------------------------
+# Task 0.4: mailing location vs investment markets, provenance, shared matching
+# -----------------------------------------------------------------------------
+
+def test_buyer_can_hold_multiple_confirmed_markets_across_states():
+    async def run():
+        db = FakeDB()
+        service = BuyerService(db)
+
+        buyer = await service.create_buyer(
+            "Multi Market", "555-0111", "multi@example.com",
+            [
+                {"city": "Nashville", "state": "TN"},
+                {"state": "AL"},
+                {"city": "Macon", "state": "GA"},
+            ],
+            organization_id="org-1",
+        )
+
+        assert buyer is not None
+        assert len(buyer["markets"]) == 3
+        assert {
+            (m["state"], m["city"], m["provenance"]) for m in buyer["markets"]
+        } == {
+            ("TN", "Nashville", "manual_confirmation"),
+            ("AL", None, "manual_confirmation"),
+            ("GA", "Macon", "manual_confirmation"),
+        }
+
+        # Directory filters find the buyer for every confirmed market, including
+        # whole-state coverage (AL) for any city in that state.
+        for market in ("Nashville, TN", "Birmingham, AL", "Macon, GA"):
+            items, total = await service.list_buyers(organization_id="org-1", market=market)
+            assert total == 1, market
+            assert items[0]["id"] == buyer["id"]
+        items, total = await service.list_buyers(organization_id="org-1", market="Los Angeles, CA")
+        assert total == 0
+        assert items == []
+
+    asyncio.run(run())
+
+
+def test_self_registration_and_manual_update_market_provenance():
+    async def run():
+        db = FakeDB()
+        service = BuyerService(db)
+
+        buyer = await service.create_buyer(
+            "Self Registered", "555-0122", "self@example.com",
+            [{"city": "Nashville", "state": "TN"}],
+            source="public_form",
+            organization_id="org-1",
+        )
+        assert buyer["markets"][0]["provenance"] == "buyer_self_registration"
+
+        updated = await service.update_buyer(
+            buyer["id"],
+            {"markets": [{"city": "Nashville", "state": "TN"}]},
+            organization_id="org-1",
+        )
+        assert updated["markets"][0]["provenance"] == "manual_confirmation"
+
+    asyncio.run(run())
+
+
+def test_observed_transaction_market_is_evidence_not_outreach_authorization():
+    async def run():
+        from marketing.service import MarketingService
+
+        db = FakeDB()
+        db.add_buyer("b-obs", email="obs@example.com", org_id="org-1")
+        db.add_observation(
+            "o-1", buyer_id="b-obs", city="Nashville", state="TN",
+            address="55 Music Row", county="Davidson",
+        )
+        service = BuyerService(db)
+
+        buyer = await service.get_buyer_by_id("b-obs", organization_id="org-1")
+        assert buyer["markets"] == []
+        assert buyer["observed_markets"] == [{"city": "Nashville", "state": "TN"}]
+        assert buyer["market_observations"][0]["provenance"] == "historical_transaction"
+
+        # Historical evidence does not enroll the buyer in blasts or marketing.
+        assert await service.match_buyers_for_lead("1 Main St, Nashville, TN 37201", "org-1") == []
+        assert await MarketingService(db).match_buyers_for_market("Nashville", "TN", "org-1") == []
+
+    asyncio.run(run())
+
+
+def test_directory_marketing_and_blast_match_agree_for_city_criteria():
+    async def run():
+        from marketing.service import MarketingService
+
+        db = FakeDB()
+        db.add_buyer("b-nash", email="nash@example.com", org_id="org-1")
+        db.add_market("m-1", buyer_id="b-nash", state="TN", city="Nashville",
+                      provenance="campaign_import")
+        db.add_buyer("b-tn-all", email="tn@example.com", org_id="org-1")
+        db.add_market("m-2", buyer_id="b-tn-all", state="TN", city=None,
+                      provenance="manual_confirmation")
+        db.add_buyer("b-tx", email="tx@example.com", org_id="org-1")
+        db.add_market("m-3", buyer_id="b-tx", state="TX", city="Dallas",
+                      provenance="manual_confirmation")
+        db.add_buyer("b-nationwide", email="usa@example.com", org_id="org-1", is_nationwide=1)
+        db.add_buyer("b-unclassified", email="none@example.com", org_id="org-1")
+
+        service = BuyerService(db)
+        blast_ids = {
+            b["id"] for b in await service.match_buyers_for_lead(
+                "1 Main St, Nashville, TN 37201", "org-1"
+            )
+        }
+        marketing_ids = {
+            b["id"] for b in await MarketingService(db).match_buyers_for_market(
+                "Nashville", "TN", "org-1"
+            )
+        }
+        items, _ = await service.list_buyers(organization_id="org-1", market="Nashville, TN")
+        directory_ids = {b["id"] for b in items}
+
+        assert blast_ids == {"b-nash", "b-tn-all", "b-nationwide"}
+        assert blast_ids == marketing_ids == directory_ids
+
+    asyncio.run(run())
+
+
+def test_legacy_market_review_report_confirm_and_remove():
+    async def run():
+        db = FakeDB()
+        db.add_buyer("b-1", email="legacy@example.com", full_name="Legacy Buyer", org_id="org-1")
+        db.add_market("m-legacy", buyer_id="b-1", state="TN", city="Nashville",
+                      provenance="legacy_inference")
+        db.add_market("m-manual", buyer_id="b-1", state="CA", city="Los Angeles",
+                      provenance="manual_confirmation")
+        service = BuyerService(db)
+
+        report = await service.list_legacy_market_review(organization_id="org-1")
+        assert [r["id"] for r in report] == ["m-legacy"]
+        assert report[0]["buyer_name"] == "Legacy Buyer"
+        assert report[0]["city"] == "Nashville"
+
+        confirmed = await service.resolve_legacy_market(
+            "m-legacy", "confirm", organization_id="org-1"
+        )
+        assert confirmed["provenance"] == "manual_confirmation"
+        assert db.buyer_markets["m-legacy"]["provenance"] == "manual_confirmation"
+        assert await service.list_legacy_market_review(organization_id="org-1") == []
+        assert await service.resolve_legacy_market(
+            "m-legacy", "remove", organization_id="org-1"
+        ) is None
+
+        db.add_market("m-legacy-2", buyer_id="b-1", state="TN", city="Memphis",
+                      provenance="legacy_inference")
+        removed = await service.resolve_legacy_market(
+            "m-legacy-2", "remove", organization_id="org-1"
+        )
+        assert removed["action"] == "remove"
+        assert "m-legacy-2" not in db.buyer_markets
 
     asyncio.run(run())
