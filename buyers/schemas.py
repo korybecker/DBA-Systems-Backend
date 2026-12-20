@@ -7,6 +7,9 @@ Covers:
 - Public self-signup (main website form) and admin CRUD payloads
 - Market entries (city NULL = entire state)
 - Blast trigger / status responses (202-accepted task-queue contract)
+- Buyer-facing distributions (migration 076): separate, explicitly approved
+  asking price / property terms / disclosures that drive buyer blasts instead
+  of the acquisition offer price and signed contract PDF
 """
 
 from __future__ import annotations
@@ -14,6 +17,8 @@ from __future__ import annotations
 from typing import Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+from core.money import cents_to_dollars, dollars_to_cents
 
 # 2-letter US state abbreviations, normalized to uppercase on write.
 VALID_STATE_PATTERN = r"^[A-Z]{2}$"
@@ -29,6 +34,45 @@ VALID_BUYER_TYPES = ("buyer", "developer")
 # buyers_source_check DB CHECK and the frontend BUYER_SOURCES constant —
 # change all copies together.
 VALID_BUYER_SOURCES = ("manual", "public_form", "dialer", "facebook", "import")
+
+# Buyer-facing sale basis (migration 076): marketing an assignable contractual
+# interest (A-B assignment) vs. selling a property owned by the company. Drives
+# the default disclosure; mirrors the buyer_distributions.sale_basis DB CHECK
+# and the frontend BUYER_SALE_BASES constant — change all copies together.
+SALE_BASIS_ASSIGNABLE_CONTRACT = "assignable_contract"
+SALE_BASIS_OWNED_PROPERTY = "owned_property"
+VALID_SALE_BASES = (SALE_BASIS_ASSIGNABLE_CONTRACT, SALE_BASIS_OWNED_PROPERTY)
+
+# Stable missing-required-field keys exposed by the approval preview so the UI
+# can map them to human labels without string-matching server prose.
+MISSING_BUYER_ASKING_PRICE = "buyer_asking_price"
+MISSING_RECIPIENTS = "recipients"
+
+# Configurable disclosure defaults. A distribution may override via
+# disclosure_text; when blank the basis-appropriate default is used.
+DEFAULT_SALE_DISCLOSURES = {
+    SALE_BASIS_ASSIGNABLE_CONTRACT: (
+        "Driven By Assets is marketing an assignable contractual interest in "
+        "the purchase agreement for this property, not selling property owned "
+        "by Driven By Assets. The buyer will receive an assignment of the "
+        "company's contractual interest and should independently verify all "
+        "property information, condition, and terms."
+    ),
+    SALE_BASIS_OWNED_PROPERTY: (
+        "Driven By Assets owns this property and is selling it directly. "
+        "Buyer should independently verify all property information and "
+        "condition."
+    ),
+}
+
+
+def effective_sale_disclosure(sale_basis: Optional[str], disclosure_text: Optional[str]) -> str:
+    """Resolve the disclosure shown in buyer emails/previews."""
+    custom = (disclosure_text or "").strip()
+    if custom:
+        return custom
+    basis = sale_basis if sale_basis in DEFAULT_SALE_DISCLOSURES else SALE_BASIS_ASSIGNABLE_CONTRACT
+    return DEFAULT_SALE_DISCLOSURES[basis]
 
 
 def normalize_facebook_url(value: Optional[str]) -> Optional[str]:
@@ -259,6 +303,244 @@ class BuyerMarketOption(BaseModel):
 
     city: Optional[str] = None
     state: str
+
+
+# ── Buyer-facing distribution (migration 076) ─────────────────────────────────
+
+class BuyerDistributionUpdateRequest(BaseModel):
+    """Buyer-facing terms and explicit document selection for a lead/contract.
+
+    Monetary fields are dollars on the wire and converted to integer cents for
+    storage. Every field is optional/nullable: a distribution can be saved
+    incrementally, but approval requires a positive buyer-facing asking price.
+    The acquisition `offer_price` is never used as a fallback.
+    """
+
+    buyer_asking_price: Optional[float] = Field(
+        None, ge=0, description="Buyer-facing asking price in dollars (required for approval)"
+    )
+    property_description: Optional[str] = Field(
+        None, max_length=8000, description="Buyer-facing property description"
+    )
+    estimated_arv: Optional[float] = Field(
+        None, ge=0, description="Estimated after-repair value in dollars"
+    )
+    estimated_renovation_cost: Optional[float] = Field(
+        None, ge=0, description="Estimated renovation cost in dollars"
+    )
+    buyer_earnest_money: Optional[float] = Field(
+        None, ge=0, description="Buyer earnest money requirement in dollars"
+    )
+    closing_deadline: Optional[str] = Field(
+        None, max_length=200, description="Closing deadline (date or descriptive window)"
+    )
+    property_information: Optional[str] = Field(
+        None, max_length=8000, description="Additional available property information"
+    )
+    additional_terms: Optional[str] = Field(
+        None, max_length=8000, description="Additional buyer-facing terms"
+    )
+    sale_basis: Optional[str] = Field(
+        None,
+        description=(
+            "Disclosure basis: 'assignable_contract' (marketing an assignable "
+            "contractual interest) or 'owned_property' (selling company-owned property)"
+        ),
+    )
+    disclosure_text: Optional[str] = Field(
+        None, max_length=4000, description="Custom buyer-facing disclosure (blank = basis default)"
+    )
+    contract_document_id: Optional[str] = Field(
+        None, description="Contract document (documents.id) associated with this distribution"
+    )
+    lead_ids: Optional[list[str]] = Field(
+        None,
+        description=(
+            "All listings covered by this contract in display order (joint-property "
+            "agreements). Omit to preserve existing coverage (or the single lead)."
+        ),
+    )
+    approved_document_ids: Optional[list[str]] = Field(
+        None,
+        description=(
+            "Explicitly approved buyer-facing document ids (documents.id). Replaces "
+            "the distribution's document selection when provided; nothing is attached by default."
+        ),
+    )
+    allow_sensitive_documents: bool = Field(
+        False,
+        description=(
+            "Explicit authorization required to select original signed/envelope "
+            "contracts as buyer-facing attachments"
+        ),
+    )
+
+    @field_validator(
+        "buyer_asking_price", "estimated_arv", "estimated_renovation_cost",
+        "buyer_earnest_money", mode="before",
+    )
+    @classmethod
+    def convert_money_to_cents(cls, v):
+        """Dollar input -> integer cents (nullable), shared core helper."""
+        if v is None or v == "":
+            return None
+        return dollars_to_cents(v)
+
+    @field_validator(
+        "property_description", "closing_deadline", "property_information",
+        "additional_terms", "disclosure_text", "contract_document_id", mode="before",
+    )
+    @classmethod
+    def blank_text_to_none(cls, v):
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned or None
+
+    @field_validator("sale_basis", mode="before")
+    @classmethod
+    def normalize_sale_basis(cls, v):
+        if v is None:
+            return None
+        cleaned = str(v).strip().lower()
+        if not cleaned:
+            return None
+        if cleaned not in VALID_SALE_BASES:
+            raise ValueError(f"sale_basis must be one of {', '.join(VALID_SALE_BASES)}")
+        return cleaned
+
+    @field_validator("lead_ids", mode="before")
+    @classmethod
+    def normalize_lead_ids(cls, v):
+        if v is None:
+            return None
+        ids: list[str] = []
+        for raw in v:
+            token = str(raw).strip() if raw is not None else ""
+            if token and token not in ids:
+                ids.append(token)
+        return ids
+
+    @field_validator("approved_document_ids", mode="before")
+    @classmethod
+    def normalize_document_ids(cls, v):
+        if v is None:
+            return None
+        ids: list[str] = []
+        for raw in v:
+            token = str(raw).strip() if raw is not None else ""
+            if token and token not in ids:
+                ids.append(token)
+        return ids
+
+
+class BuyerDistributionDocumentResponse(BaseModel):
+    """One explicitly approved buyer-facing document on a distribution."""
+
+    id: str
+    document_id: Optional[str] = None
+    title: Optional[str] = None
+    filename: str
+    is_sensitive: bool = False
+    approved_by: Optional[str] = None
+    approved_at: Optional[str] = None
+
+    @field_validator("is_sensitive", mode="before")
+    @classmethod
+    def coerce_sensitive(cls, v) -> bool:
+        return bool(v)
+
+
+class BuyerAvailableDocumentResponse(BaseModel):
+    """A lead document eligible for explicit buyer-facing selection."""
+
+    id: str
+    title: Optional[str] = None
+    kind: Optional[str] = None
+    template_key: Optional[str] = None
+    status: Optional[str] = None
+    has_pdf: bool = False
+    sensitive: bool = False
+
+    @field_validator("has_pdf", "sensitive", mode="before")
+    @classmethod
+    def coerce_flags(cls, v) -> bool:
+        return bool(v)
+
+
+class BuyerDistributionResponse(BaseModel):
+    """Buyer-facing distribution package for a lead/contract."""
+
+    id: str
+    organization_id: Optional[str] = None
+    lead_id: str
+    lead_ids: list[str] = Field(default_factory=list)
+    contract_document_id: Optional[str] = None
+    contract_key: str
+    buyer_asking_price: Optional[float] = None
+    property_description: Optional[str] = None
+    estimated_arv: Optional[float] = None
+    estimated_renovation_cost: Optional[float] = None
+    buyer_earnest_money: Optional[float] = None
+    closing_deadline: Optional[str] = None
+    property_information: Optional[str] = None
+    additional_terms: Optional[str] = None
+    sale_basis: str = SALE_BASIS_ASSIGNABLE_CONTRACT
+    disclosure_text: Optional[str] = None
+    effective_disclosure: str = ""
+    version: int = 1
+    missing_required_fields: list[str] = Field(default_factory=list)
+    approved_documents: list[BuyerDistributionDocumentResponse] = Field(default_factory=list)
+    available_documents: list[BuyerAvailableDocumentResponse] = Field(default_factory=list)
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class BlastAttachmentPreview(BaseModel):
+    """One attachment that will be attached to the approved blast email."""
+
+    document_id: Optional[str] = None
+    title: Optional[str] = None
+    filename: str
+    is_sensitive: bool = False
+
+    @field_validator("is_sensitive", mode="before")
+    @classmethod
+    def coerce_sensitive(cls, v) -> bool:
+        return bool(v)
+
+
+class BlastApprovalPreview(BaseModel):
+    """Exact content the admin is approving (subject/body/price/recipients)."""
+
+    blast_id: str
+    lead_id: Optional[str] = None
+    lead_addresses: list[str] = Field(default_factory=list)
+    status: str
+    recipient_count: int = 0
+    subject: str
+    html_body: str
+    buyer_asking_price: Optional[float] = None
+    buyer_asking_price_display: str = "Not set"
+    selected_attachments: list[BlastAttachmentPreview] = Field(default_factory=list)
+    missing_required_fields: list[str] = Field(default_factory=list)
+    can_approve: bool = False
+    preview_hash: Optional[str] = None
+    distribution: Optional[BuyerDistributionResponse] = None
+    available_documents: list[BuyerAvailableDocumentResponse] = Field(default_factory=list)
+
+
+class BlastApproveRequest(BaseModel):
+    """Optional approval body carrying the preview hash the admin reviewed."""
+
+    preview_hash: Optional[str] = Field(
+        None,
+        description=(
+            "Preview hash shown in GET /api/buyers/blasts/{blast_id}/preview. "
+            "When provided, approval is rejected if buyer-facing terms changed "
+            "since that preview was generated."
+        ),
+    )
 
 
 class BlastTriggerRequest(BaseModel):

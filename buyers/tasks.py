@@ -7,10 +7,16 @@ was previously a Celery task; no broker infrastructure required).
 process_buyer_blast(blast_id):
 - claims the blast row (pending -> in_progress, atomic conditional UPDATE so
   concurrent runs never double-send)
-- loads the snapshot recipients, sends each a blast email via ResendService
-  with the signed contract PDF attached (fetched from R2 storage via the
-  lead's archived document)
+- refuses to send without an approved buyer-facing snapshot (legacy queued
+  blasts are moved back to awaiting_approval for review)
+- loads the snapshot recipients and dispatches the EXACT subject/body and
+  approved attachments captured at approval time
 - records per-recipient outcomes (sent/failed) and the final blast status
+
+Buyer-facing content is deliberately separate from the acquisition contract:
+the worker never reads the acquisition offer price and never auto-attaches the
+original signed purchase agreement. Only attachments explicitly selected on the
+approved buyer-facing distribution are fetched from R2 and emailed.
 
 The task is async: BackgroundTasks executes async callables in the request
 event loop after the response is sent. DB connections are opened per task
@@ -19,14 +25,21 @@ with statement_cache_size=0 (PgBouncer).
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import logging
 import os
 from datetime import datetime, timezone
+from typing import Optional
 
 import asyncpg
 
+from buyers.schemas import (
+    SALE_BASIS_ASSIGNABLE_CONTRACT,
+    SALE_BASIS_OWNED_PROPERTY,
+    effective_sale_disclosure,
+)
 from core.address import parse_address_parts
 from core.storage import R2Storage, KeyNotFoundError
 from resend.service import ResendService
@@ -38,73 +51,190 @@ def _resend() -> ResendService:
     return ResendService()
 
 
-def _build_blast_email(lead: dict, contract_payload: dict | None = None) -> tuple[str, str]:
-    """
-    Build the (subject, html_body) buyer-blast email for an Under Contract
-    lead. Every interpolated value is HTML-escaped — addresses are free-text
-    external input (ASVS V5).
+def _storage() -> R2Storage:
+    return R2Storage()
 
-    The email includes all relevant deal terms so buyers can make an informed
-    decision without extra steps: address, market, purchase price, offer type,
-    and the full signed contract PDF is attached to every email.
-    """
-    address = lead.get("address") or "Property"
-    _street, city, state, _zip = parse_address_parts(address)
 
+def format_cents_display(cents: Optional[int]) -> Optional[str]:
+    """Format integer cents as a human dollar string (``$160,000``)."""
+    if cents is None:
+        return None
+    if cents % 100 == 0:
+        return f"${cents // 100:,.0f}"
+    return f"${cents / 100:,.2f}"
+
+
+def build_distribution_snapshot(
+    distribution: Optional[dict],
+    addresses: list[str],
+    approved_documents: Optional[list[dict]] = None,
+    distribution_version: Optional[int] = None,
+) -> dict:
+    """
+    Capture the immutable buyer-facing terms that drive an email preview,
+    approval hash, and dispatched content.
+
+    Monetary values stay in integer cents. Missing values stay NULL — the
+    acquisition offer price is NEVER copied in as a fallback.
+    """
+    dist = distribution or {}
+    sale_basis = dist.get("sale_basis") or SALE_BASIS_ASSIGNABLE_CONTRACT
+    if sale_basis not in (SALE_BASIS_ASSIGNABLE_CONTRACT, SALE_BASIS_OWNED_PROPERTY):
+        sale_basis = SALE_BASIS_ASSIGNABLE_CONTRACT
+    disclosure_text = dist.get("disclosure_text")
+    snapshot = {
+        "distribution_id": dist.get("id"),
+        "distribution_version": int(
+            distribution_version
+            if distribution_version is not None
+            else (dist.get("version") or 1)
+        ),
+        "contract_document_id": dist.get("contract_document_id"),
+        "contract_key": dist.get("contract_key"),
+        "lead_ids": list(dist.get("lead_ids") or []),
+        "addresses": [addr for addr in addresses if addr],
+        "buyer_asking_price_cents": dist.get("buyer_asking_price_cents"),
+        "property_description": dist.get("property_description"),
+        "estimated_arv_cents": dist.get("estimated_arv_cents"),
+        "estimated_renovation_cents": dist.get("estimated_renovation_cents"),
+        "buyer_earnest_money_cents": dist.get("buyer_earnest_money_cents"),
+        "closing_deadline": dist.get("closing_deadline"),
+        "property_information": dist.get("property_information"),
+        "additional_terms": dist.get("additional_terms"),
+        "sale_basis": sale_basis,
+        "disclosure_text": disclosure_text,
+        "effective_disclosure": effective_sale_disclosure(sale_basis, disclosure_text),
+        "attachments": [
+            {
+                "document_id": doc.get("document_id"),
+                "title": doc.get("title"),
+                "filename": doc.get("filename") or "document.pdf",
+                "storage_key": doc.get("storage_key"),
+                "is_sensitive": bool(doc.get("is_sensitive")),
+            }
+            for doc in (approved_documents or [])
+            if doc.get("storage_key")
+        ],
+    }
+    return snapshot
+
+
+def _as_dollar_row(label: str, cents: Optional[int]) -> str:
+    """Render one optional money row; skip when unset."""
+    display = format_cents_display(cents)
+    if not display:
+        return ""
+    return (
+        f'<tr style="background: #f5f5f5;"><td><strong>{html.escape(label)}</strong></td>'
+        f'<td>{html.escape(display)}</td></tr>'
+    )
+
+
+def _as_text_row(label: str, value: Optional[str], shade: bool = False) -> str:
+    """Render one optional text row (multi-line preserved); skip when blank."""
+    if value is None:
+        return ""
+    cleaned = str(value).strip()
+    if not cleaned:
+        return ""
+    bg = ' style="background: #f5f5f5;"' if shade else ""
+    safe = html.escape(cleaned).replace("\n", "<br>")
+    return f'<tr{bg}><td><strong>{html.escape(label)}</strong></td><td>{safe}</td></tr>'
+
+
+def render_blast_email(snapshot: dict) -> tuple[str, str]:
+    """
+    Build the (subject, html_body) buyer-blast email from an approved
+    distribution snapshot.
+
+    Every interpolated value is HTML-escaped — addresses/descriptions are
+    external input (ASVS V5). The asking price is the explicitly approved
+    buyer-facing price; acquisition price and signed-contract references are
+    intentionally absent. Joint-property distributions list every covered
+    address once under the single combined asking price.
+    """
+    addresses = [str(a).strip() for a in (snapshot.get("addresses") or []) if str(a).strip()]
+    primary_address = addresses[0] if addresses else "Property"
+    _street, city, state, _zip = parse_address_parts(primary_address)
     market = f"{city}, {state}" if city and state else "your market"
-    offer_type = lead.get("offer_type") or "cash purchase"
 
-    offer_price_cents = lead.get("offer_price")
-    if offer_price_cents is not None and offer_price_cents > 0:
-        price_display = f"${offer_price_cents / 100:,.0f}"
-    elif contract_payload and contract_payload.get("purchase_price"):
-        price_display = f"${contract_payload['purchase_price']:,.0f}"
-    else:
-        price_display = "TBD"
-
-    earnest_money = None
-    closing_days = None
-    if contract_payload:
-        if contract_payload.get("earnest_money"):
-            earnest_money = f"${contract_payload['earnest_money']:,.0f}"
-        if contract_payload.get("closing_days"):
-            closing_days = str(contract_payload["closing_days"])
-
+    price_cents = snapshot.get("buyer_asking_price_cents")
+    price_display = format_cents_display(price_cents) or "Asking price not set"
     subject = f"New Deal Under Contract in {market} — {price_display}"
+
+    if len(addresses) > 1:
+        address_html = "<br>".join(html.escape(a) for a in addresses)
+    else:
+        address_html = html.escape(addresses[0]) if addresses else "Property"
+
+    rows = [
+        f'<tr style="background: #f5f5f5;"><td><strong>{"Addresses" if len(addresses) > 1 else "Address"}</strong></td><td>{address_html}</td></tr>',
+        f'<tr><td><strong>Market</strong></td><td>{html.escape(market)}</td></tr>',
+        f'<tr style="background: #f5f5f5;"><td><strong>Buyer-Facing Asking Price</strong></td>'
+        f'<td style="font-weight: bold; color: #1a6d1a;">{html.escape(price_display)}</td></tr>',
+    ]
+    optional_rows = [
+        _as_text_row("Property Description", snapshot.get("property_description")),
+        _as_dollar_row("Estimated After-Repair Value", snapshot.get("estimated_arv_cents")),
+        _as_dollar_row("Estimated Renovation Cost", snapshot.get("estimated_renovation_cents")),
+        _as_dollar_row("Buyer Earnest Money", snapshot.get("buyer_earnest_money_cents")),
+        _as_text_row("Closing Deadline", snapshot.get("closing_deadline"), shade=True),
+        _as_text_row("Property Information", snapshot.get("property_information")),
+        _as_text_row("Additional Buyer-Facing Terms", snapshot.get("additional_terms"), shade=True),
+    ]
+    rows.extend(row for row in optional_rows if row)
+
+    disclosure = snapshot.get("effective_disclosure") or effective_sale_disclosure(
+        snapshot.get("sale_basis"), snapshot.get("disclosure_text")
+    )
+    attachments = snapshot.get("attachments") or []
+    attachment_note = (
+        "<p>Additional buyer-facing documents approved for this opportunity are attached.</p>"
+        if attachments else ""
+    )
 
     html_body = f"""\
 <html>
 <head><meta charset="utf-8"></head>
 <body style="font-family: Arial, sans-serif; color: #333; line-height: 1.6;">
   <h2 style="color: #1a6d1a;">New Deal Under Contract</h2>
-  <p>A property in <strong>{html.escape(market)}</strong> has just gone under contract.
-     The signed Purchase and Sale Agreement is attached to this email.</p>
+  <p>A property in <strong>{html.escape(market)}</strong> has just gone under contract.</p>
 
-  <table cellpadding="8" style="border-collapse: collapse; border: 1px solid #ddd; width: 100%; max-width: 500px;">
-    <tr style="background: #f5f5f5;"><td><strong>Address</strong></td><td>{html.escape(address)}</td></tr>
-    <tr><td><strong>Market</strong></td><td>{html.escape(market)}</td></tr>
-    <tr style="background: #f5f5f5;"><td><strong>Purchase Price</strong></td><td style="font-weight: bold; color: #1a6d1a;">{html.escape(price_display)}</td></tr>
-    <tr><td><strong>Terms</strong></td><td>{html.escape(offer_type)}</td></tr>"""
-
-    if earnest_money:
-        html_body += f'\n    <tr style="background: #f5f5f5;"><td><strong>Earnest Money</strong></td><td>{html.escape(earnest_money)}</td></tr>'
-    if closing_days:
-        html_body += f'\n    <tr><td><strong>Closing</strong></td><td>{html.escape(closing_days)} days from execution</td></tr>'
-
-    html_body += f"""
+  <table cellpadding="8" style="border-collapse: collapse; border: 1px solid #ddd; width: 100%; max-width: 560px;">
+    {''.join(rows)}
   </table>
 
-  <p style="margin-top: 16px;">The signed Purchase and Sale Agreement is attached as a PDF.
-     If you're interested in this deal, please reach out as soon as possible — opportunities like this move quickly.</p>
+  <p style="margin-top: 16px; font-size: 12px; color: #666;">{html.escape(disclosure)}</p>
+  {attachment_note}
+  <p style="margin-top: 16px;">If you're interested in this opportunity, please reach out as soon as possible — opportunities like this move quickly.</p>
   <p style="color: #888; font-size: 12px; margin-top: 24px;">Driven By Assets Acquisitions</p>
 </body>
 </html>"""
     return subject, html_body
 
 
-async def _process(blast_id: str, database_url: str) -> None:
-    """Async body of the task: claim, load, fetch signed contract PDF, send, record."""
-    conn = await asyncpg.connect(database_url, statement_cache_size=0)
+def compute_preview_hash(subject: str, html_body: str, snapshot: dict) -> str:
+    """Deterministic hash of the approved content (terms + rendered email)."""
+    payload = {
+        "subject": subject,
+        "html_body": html_body,
+        "snapshot": snapshot,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+async def _process(blast_id: str, database_url: Optional[str] = None, conn=None) -> None:
+    """
+    Async body of the task: claim, validate approved snapshot, fetch only
+    explicitly approved attachments, send snapshot content, record outcome.
+
+    `conn` is an optional connection injection for tests; production callers
+    omit it and the function opens its own PgBouncer-safe connection.
+    """
+    owns_conn = conn is None
+    if conn is None:
+        conn = await asyncpg.connect(database_url, statement_cache_size=0)
     now = datetime.now(timezone.utc).isoformat()
     try:
         # Atomic claim: only one worker may take a pending blast.
@@ -120,65 +250,50 @@ async def _process(blast_id: str, database_url: str) -> None:
             return
 
         blast = await conn.fetchrow(
-            "SELECT id, lead_id FROM blast_queue WHERE id = $1", blast_id
+            """
+            SELECT id, lead_id, organization_id, subject, html_body,
+                   snapshot_json, attachments_json, buyer_asking_price_cents
+            FROM blast_queue WHERE id = $1
+            """,
+            blast_id,
         )
         if blast is None:
             return
 
+        snapshot_raw = blast.get("snapshot_json") if isinstance(blast, dict) else blast["snapshot_json"]
+        subject = blast.get("subject") if isinstance(blast, dict) else blast["subject"]
+        html_body = blast.get("html_body") if isinstance(blast, dict) else blast["html_body"]
+
+        # Legacy / unapproved blasts must never fall back to acquisition terms
+        # or the signed contract PDF: send them back for explicit review.
+        if not snapshot_raw or not subject or not html_body:
+            await conn.execute(
+                """
+                UPDATE blast_queue
+                SET status = 'awaiting_approval', started_at = NULL,
+                    error = 'Buyer-facing terms must be reviewed and approved before sending'
+                WHERE id = $1
+                """,
+                blast_id,
+            )
+            logger.warning(
+                "Buyer blast %s: missing approved snapshot — returned to review",
+                blast_id,
+            )
+            return
+
+        try:
+            snapshot = json.loads(snapshot_raw)
+        except Exception:
+            snapshot = {}
+
         lead = await conn.fetchrow(
-            """
-            SELECT id, address, offer_type, offer_price, organization_id
-            FROM leads WHERE id = $1
-            """,
+            "SELECT id, address, organization_id FROM leads WHERE id = $1",
             blast["lead_id"],
         )
         lead_row = dict(lead) if lead else {
-            "address": None, "offer_type": None, "offer_price": None,
-            "organization_id": None,
+            "address": None, "organization_id": blast.get("organization_id") if isinstance(blast, dict) else blast["organization_id"],
         }
-
-        # ── Fetch the signed contract PDF from R2 ──────────────────────────
-        pdf_bytes: bytes | None = None
-        pdf_filename: str = "Purchase_Agreement.pdf"
-        contract_payload: dict | None = None
-
-        if lead and lead.get("organization_id"):
-            doc_row = await conn.fetchrow(
-                """
-                SELECT pdf_storage_key, title, payload_json, template_key
-                FROM documents
-                WHERE lead_id = $1
-                  AND status = 'completed'
-                  AND kind = 'envelope'
-                  AND pdf_storage_key IS NOT NULL
-                  AND deleted_at IS NULL
-                ORDER BY completed_at DESC NULLS LAST
-                LIMIT 1
-                """,
-                blast["lead_id"],
-            )
-            if doc_row and doc_row["pdf_storage_key"]:
-                try:
-                    storage = R2Storage()
-                    pdf_bytes = await storage.get_object(doc_row["pdf_storage_key"])
-                    if doc_row["title"]:
-                        safe_title = doc_row["title"].replace("/", "_").replace("\\", "_")
-                        pdf_filename = f"{safe_title}.pdf"
-                    if doc_row["payload_json"]:
-                        try:
-                            contract_payload = json.loads(doc_row["payload_json"])
-                        except Exception:
-                            pass
-                except KeyNotFoundError:
-                    logger.warning(
-                        "Buyer blast %s: archived PDF not found for lead %s at key %s",
-                        blast_id, blast["lead_id"], doc_row["pdf_storage_key"],
-                    )
-                except Exception as exc:
-                    logger.error(
-                        "Buyer blast %s: failed to fetch PDF for lead %s: %s",
-                        blast_id, blast["lead_id"], exc,
-                    )
 
         recipients = await conn.fetch(
             """
@@ -190,13 +305,50 @@ async def _process(blast_id: str, database_url: str) -> None:
             blast_id,
         )
 
-        subject, html_body = _build_blast_email(lead_row, contract_payload)
-        resend = _resend()
-
+        # ── Fetch ONLY explicitly approved buyer-facing attachments ────────
+        # The approved content must dispatch exactly: if any approved
+        # attachment cannot be loaded, fail the blast before sending rather
+        # than silently delivering an email without an approved document.
         attachments: list[dict] | None = None
-        if pdf_bytes:
-            attachments = [ResendService.attachment(pdf_filename, pdf_bytes)]
+        attachment_refs = snapshot.get("attachments") or []
+        if attachment_refs:
+            storage = _storage()
+            built: list[dict] = []
+            attachment_error: Optional[str] = None
+            for ref in attachment_refs:
+                storage_key = (ref or {}).get("storage_key")
+                filename = (ref or {}).get("filename") or "document.pdf"
+                if not storage_key:
+                    attachment_error = f"Approved attachment reference is incomplete: {filename}"
+                    break
+                try:
+                    data = await storage.get_object(storage_key)
+                    built.append(ResendService.attachment(filename, data))
+                except KeyNotFoundError:
+                    attachment_error = f"Approved attachment is unavailable: {filename}"
+                    break
+                except Exception as exc:
+                    logger.error(
+                        "Buyer blast %s: failed to fetch approved attachment: %s",
+                        blast_id, type(exc).__name__,
+                    )
+                    attachment_error = f"Approved attachment could not be loaded: {filename}"
+                    break
+            if attachment_error:
+                await conn.execute(
+                    """
+                    UPDATE blast_queue
+                    SET status = 'failed', completed_at = $2, error = $3
+                    WHERE id = $1
+                    """,
+                    blast_id, datetime.now(timezone.utc).isoformat(), attachment_error,
+                )
+                logger.error("Buyer blast %s: %s", blast_id, attachment_error)
+                return
+            if built:
+                attachments = built
 
+        resend = _resend()
         sent_count = 0
         for idx, recipient in enumerate(recipients):
             try:
@@ -262,7 +414,9 @@ async def _process(blast_id: str, database_url: str) -> None:
         # - failed with queued recipients: mandatory tier, the sends failed.
         # - failed with zero recipients: already alerted at enqueue time
         #   (blast.zero_recipients), so no duplicate here.
-        address = lead_row.get("address") or "the property"
+        address = lead_row.get("address") or (
+            (snapshot.get("addresses") or [None])[0]
+        ) or "the property"
         try:
             from notifications.service import NotificationService
 
@@ -272,7 +426,7 @@ async def _process(blast_id: str, database_url: str) -> None:
                     event_type="blast.completed",
                     organization_id=lead_row.get("organization_id"),
                     title=f"Buyer blast sent ({sent_count} buyers)",
-                    body=f"The contract for {address} was emailed to {sent_count} buyer(s).",
+                    body=f"The buyer-facing deal for {address} was emailed to {sent_count} buyer(s).",
                     entity_type="lead",
                     entity_id=blast["lead_id"],
                     link="/buyers",
@@ -293,7 +447,8 @@ async def _process(blast_id: str, database_url: str) -> None:
                 blast_id,
             )
     finally:
-        await conn.close()
+        if owns_conn:
+            await conn.close()
 
 
 async def process_buyer_blast(blast_id: str):
