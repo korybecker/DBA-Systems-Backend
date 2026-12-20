@@ -14,14 +14,15 @@ Routers must NOT redefine these locally — import from here instead:
   row so deactivation/role/scope changes take effect immediately. Returns the
   identity dict: {"authenticated": True, "sub": <username>, "username": <username>,
   "operator_id", "role", "organization_id", "prospect_dialer_access",
-  "agent_dialer_access", "first_name", "last_name"}.
+  "agent_dialer_access", "buyer_dialer_access", "first_name", "last_name"}.
 - require_admin: builds on get_current_user and rejects non-admin users (403).
 - require_manager_or_admin: builds on get_current_user and rejects employees
   (403) — gates team-performance surfaces.
-- require_prospect_access / require_agent_access: domain-scope gates for the
-  prospect vs. agent surfaces (/api/leads, /api/agents, dialer endpoints).
-  Admins bypass scope checks; every other role needs the matching
-  prospect_dialer_access / agent_dialer_access flag (403 otherwise).
+- require_prospect_access / require_agent_access / require_buyer_access:
+  domain-scope gates for the prospect, agent and buyer/disposition surfaces
+  (/api/leads, /api/agents, /api/buyers, dialer endpoints). Admins bypass
+  scope checks; every other role needs the matching *_dialer_access flag
+  (403 otherwise).
 - get_scoped_operator_ids(current_user, db): resolves the operators the
   current user may see as a list of operators.id values — None for admins
   (unrestricted), [self] + direct reports for managers, [self] for employees.
@@ -116,7 +117,8 @@ async def get_current_user(request: Request) -> dict:
         """
         SELECT id, username, role, organization_id, is_active,
                first_name, last_name, email,
-               prospect_dialer_access, agent_dialer_access
+               prospect_dialer_access, agent_dialer_access,
+               buyer_dialer_access
         FROM operators
         WHERE LOWER(username) = LOWER($1) AND deleted_at IS NULL
         """,
@@ -151,6 +153,7 @@ async def get_current_user(request: Request) -> dict:
         "email": operator["email"],
         "prospect_dialer_access": bool(operator["prospect_dialer_access"]),
         "agent_dialer_access": bool(operator["agent_dialer_access"]),
+        "buyer_dialer_access": bool(operator.get("buyer_dialer_access", 0)),
     }
 
 
@@ -234,16 +237,34 @@ async def get_scoped_operator_ids(current_user: dict, db) -> Optional[list[str]]
 
 
 def has_prospect_access(current_user: dict) -> bool:
-    """Return True when the identity may access prospect/buyer-scoped data.
+    """Return True when the identity may access prospect/seller-scoped data.
 
     Mirrors require_prospect_access (admins bypass; other roles need the
     prospect_dialer_access flag) for handlers that scope individual rows
-    instead of gating the whole endpoint — e.g. buyer-owned events on the
-    shared calendar/events API.
+    instead of gating the whole endpoint.
     """
     if current_user.get("role") == ROLE_ADMIN:
         return True
     return bool(current_user.get("prospect_dialer_access", False))
+
+
+def has_buyer_access(current_user: dict) -> bool:
+    """Return True when the identity may access buyer/disposition data.
+
+    Mirrors require_buyer_access (admins bypass; other roles need the
+    buyer_dialer_access flag) for handlers that scope individual rows —
+    buyer-owned events, buyer SMS conversations, buyer call logs/recordings.
+    """
+    if current_user.get("role") == ROLE_ADMIN:
+        return True
+    return bool(current_user.get("buyer_dialer_access", False))
+
+
+def has_agent_access(current_user: dict) -> bool:
+    """Return True when the identity may access agent-scoped data."""
+    if current_user.get("role") == ROLE_ADMIN:
+        return True
+    return bool(current_user.get("agent_dialer_access", False))
 
 
 def _require_scope(
@@ -296,3 +317,16 @@ async def require_agent_access(
     Raises 403 (RFC 7807) for authenticated operators without the scope.
     """
     return _require_scope(request, current_user, "agent_dialer_access", "agent")
+
+
+async def require_buyer_access(
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+) -> dict:
+    """
+    Dependency that restricts an endpoint to operators with buyer-domain
+    scope (admins bypass). Gates /api/buyers, buyer lists, buyer events and
+    the buyer dialer surfaces, independently of prospect access.
+    Raises 403 (RFC 7807) for authenticated operators without the scope.
+    """
+    return _require_scope(request, current_user, "buyer_dialer_access", "buyer")

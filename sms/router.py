@@ -232,15 +232,41 @@ async def delete_sms_template(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+def _allowed_conversation_kinds(user: dict) -> set[str]:
+    """Conversation domains visible to a caller (Task 0.8 §11).
+
+    Admins see every domain. Non-admins see only the domains matching their
+    dialer scopes, plus 'unknown' inbound threads (unmatched numbers).
+    """
+    if user.get("role") == ROLE_ADMIN:
+        return set(VALID_ENTITY_KINDS) | {"unknown"}
+    allowed = {"unknown"}
+    if user.get("prospect_dialer_access"):
+        allowed.add("prospect")
+    if user.get("agent_dialer_access"):
+        allowed.add("agent")
+    if user.get("buyer_dialer_access"):
+        allowed.add("buyer")
+    return allowed
+
+
+def _scope_kinds_param(user: dict) -> list[str] | None:
+    """allowed_kinds argument for SmsService (None = unrestricted admin)."""
+    if user.get("role") == ROLE_ADMIN:
+        return None
+    return sorted(_allowed_conversation_kinds(user))
+
+
 def _send_scope_gate(request: Request, user: dict, kind: str) -> None:
-    """Per-kind domain scope for 1:1 sends (admins bypass; buyer = admin-only)."""
+    """Per-kind domain scope for 1:1 sends (admins bypass)."""
     if user.get("role") == ROLE_ADMIN:
         return
     field = {
         "prospect": "prospect_dialer_access",
         "agent": "agent_dialer_access",
+        "buyer": "buyer_dialer_access",
     }.get(kind)
-    if kind == "buyer" or (field and not user.get(field, False)):
+    if not field or not user.get(field, False):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=create_problem_detail(
@@ -472,7 +498,9 @@ async def get_unread_counts(
     """
     service = SmsService(get_db(request))
     counts = await service.unread_counts(
-        current_user["operator_id"], current_user.get("organization_id")
+        current_user["operator_id"],
+        current_user.get("organization_id"),
+        allowed_kinds=_scope_kinds_param(current_user),
     )
     return SmsUnreadCounts(**counts)
 
@@ -528,6 +556,21 @@ async def list_conversations(
                 instance=request.url.path,
             ),
         )
+    allowed_kinds = _allowed_conversation_kinds(current_user)
+    if target_kind and target_kind not in allowed_kinds:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail=(
+                    f"You do not have access to {target_kind} conversations. "
+                    "Contact your administrator."
+                ),
+                instance=request.url.path,
+            ),
+        )
     service = SmsService(get_db(request))
     items, total = await service.list_sms_conversations(
         current_user["operator_id"],
@@ -538,6 +581,7 @@ async def list_conversations(
         kind_filter=kind,
         entity_kind=entity_kind,
         entity_id=entity_id,
+        allowed_kinds=_scope_kinds_param(current_user),
     )
     return SmsListResponse(
         items=[SmsConversationItem(**i) for i in items],
@@ -576,6 +620,7 @@ async def get_conversation_messages(
         current_user.get("organization_id"),
         page=page,
         per_page=per_page,
+        allowed_kinds=_scope_kinds_param(current_user),
     )
     if result is None:
         raise not_found("SMS conversation not found.", instance=request.url.path)
@@ -607,7 +652,10 @@ async def mark_conversation_read(
     """
     service = SmsService(get_db(request))
     ok = await service.mark_conversation_read(
-        conversation_id, current_user["operator_id"]
+        conversation_id,
+        current_user["operator_id"],
+        organization_id=current_user.get("organization_id"),
+        allowed_kinds=_scope_kinds_param(current_user),
     )
     if not ok:
         raise not_found("SMS conversation not found.", instance=request.url.path)

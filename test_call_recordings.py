@@ -188,6 +188,7 @@ class MockDB:
             "first_name": "Test", "last_name": "User", "role": role,
             "organization_id": org_id, "is_active": 1,
             "prospect_dialer_access": 1, "agent_dialer_access": 1,
+            "buyer_dialer_access": 1,
         }
 
     # ── query emulation ─────────────────────────────────────────────────────
@@ -337,7 +338,9 @@ class MockDB:
                         "role": op["role"],
                         "prospect_dialer_access": op["prospect_dialer_access"],
                         "agent_dialer_access": op["agent_dialer_access"],
+                        "buyer_dialer_access": op.get("buyer_dialer_access", 0),
                         "organization_id": op.get("organization_id"),
+                        "is_active": op.get("is_active", 1),
                     }
             return None
         # central communication eligibility

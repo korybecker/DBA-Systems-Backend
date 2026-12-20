@@ -9,14 +9,14 @@ live in buyers/service.py; the background email task lives in buyers/tasks.py.
 
 Endpoints:
 - POST   /api/buyers/signup        PUBLIC (main-website form), rate-limited
-- GET    /api/buyers              PROSPECT (buyer dialer queue)
-- GET    /api/buyers/markets      PROSPECT (market filter options)
-- GET    /api/buyers/{buyer_id}   PROSPECT (buyer details)
+- GET    /api/buyers              BUYER (buyer dialer queue)
+- GET    /api/buyers/markets      BUYER (market filter options)
+- GET    /api/buyers/{buyer_id}   BUYER (buyer details)
 - POST   /api/buyers              ADMIN
 - POST   /api/buyers/from-lead/{lead_id}  PROSPECT (power-dialer upgrade)
-- POST   /api/buyers/{buyer_id}/list      PROSPECT (dialer list move)
-- POST   /api/buyers/{buyer_id}/no-answer PROSPECT (attempt + queue move)
-- PATCH  /api/buyers/{buyer_id}   ADMIN
+- POST   /api/buyers/{buyer_id}/list      BUYER (dialer list move)
+- POST   /api/buyers/{buyer_id}/no-answer BUYER (attempt + queue move)
+- PATCH  /api/buyers/{buyer_id}   BUYER relation fields (admin: full update)
 - DELETE /api/buyers/{buyer_id}   ADMIN (soft-delete)
 - POST   /api/buyers/blasts/{lead_id}   ADMIN -> 202 Accepted (approval queue)
 - GET    /api/buyers/distributions/{lead_id}  ADMIN (buyer-facing terms)
@@ -65,11 +65,37 @@ from buyers.service import (
     BuyerListInvalidError,
     BuyerService,
 )
-from core.deps import get_db, require_admin, require_prospect_access
+from core.deps import (
+    ROLE_ADMIN,
+    get_db,
+    require_admin,
+    require_buyer_access,
+    require_prospect_access,
+)
 from core.errors import problem as create_problem_detail
 from core.ratelimit import rate_limit
 
 router = APIRouter(prefix="/api/buyers", tags=["buyers"])
+
+# Fields a buyer-scoped (disposition) operator may edit without the admin role
+# (Task 0.8 §6 "editing approved buyer relationship fields"). Market matching
+# configuration (`markets`) stays an administrator-only capability because it
+# drives buyer blasts.
+BUYER_RELATIONSHIP_FIELDS: frozenset[str] = frozenset(
+    {
+        "full_name",
+        "phone",
+        "email",
+        "buyer_type",
+        "is_nationwide",
+        "facebook_url",
+        "mailing_address",
+        "mailing_city",
+        "mailing_state",
+        "mailing_zip",
+        "notes",
+    }
+)
 
 
 @router.post(
@@ -132,7 +158,7 @@ async def signup_buyer(
 @router.get(
     "",
     response_model=BuyerListResponse,
-    summary="List buyers (prospect scope)",
+    summary="List buyers (buyer scope)",
 )
 async def list_buyers(
     request: Request,
@@ -164,12 +190,12 @@ async def list_buyers(
     sort_dir: Annotated[Optional[str], Query(description=(
         "Sort direction for sort_by: asc or desc (default desc)."
     ))] = None,
-    current_user: dict = Depends(require_prospect_access),
+    current_user: dict = Depends(require_buyer_access),
 ):
     """
     GET /api/buyers
 
-    Prospect-scoped paginated list of active buyers, each with their markets,
+    Buyer-scoped paginated list of active buyers, each with their markets,
     vendor intelligence and call stats. Optional filters: `search` (name/phone/
     email substring), `buyer_type`, `source`, `market` ('City, STATE'),
     `list_id` (buyer dialer queue), and investment intelligence numeric bounds
@@ -633,11 +659,11 @@ async def list_blasts(
 @router.get(
     "/markets",
     response_model=list[BuyerMarketOption],
-    summary="Distinct buyer markets (prospect scope)",
+    summary="Distinct buyer markets (buyer scope)",
 )
 async def list_buyer_markets(
     request: Request,
-    current_user: dict = Depends(require_prospect_access),
+    current_user: dict = Depends(require_buyer_access),
 ):
     """GET /api/buyers/markets — options for the buyer market filter.
 
@@ -708,12 +734,12 @@ async def resolve_legacy_market(
 @router.get(
     "/{buyer_id}",
     response_model=BuyerResponse,
-    summary="Get a buyer (prospect scope)",
+    summary="Get a buyer (buyer scope)",
 )
 async def get_buyer(
     request: Request,
     buyer_id: str,
-    current_user: dict = Depends(require_prospect_access),
+    current_user: dict = Depends(require_buyer_access),
 ):
     """GET /api/buyers/{buyer_id} — buyer details for the dialer drawer/modal."""
     service = BuyerService(get_db(request))
@@ -743,7 +769,7 @@ async def move_buyer(
     request: Request,
     buyer_id: str,
     data: BuyerListMoveRequest,
-    current_user: dict = Depends(require_prospect_access),
+    current_user: dict = Depends(require_buyer_access),
 ):
     """POST /api/buyers/{buyer_id}/list — Nurture / Call Again / custom list moves."""
     service = BuyerService(get_db(request))
@@ -788,7 +814,7 @@ async def record_buyer_no_answer(
     request: Request,
     buyer_id: str,
     data: BuyerNoAnswerRequest,
-    current_user: dict = Depends(require_prospect_access),
+    current_user: dict = Depends(require_buyer_access),
 ):
     """POST /api/buyers/{buyer_id}/no-answer — increments the attempt counter."""
     service = BuyerService(get_db(request))
@@ -814,25 +840,44 @@ async def record_buyer_no_answer(
 @router.patch(
     "/{buyer_id}",
     response_model=BuyerResponse,
-    summary="Update a buyer (admin)",
+    summary="Update a buyer (buyer scope: relationship fields; admin: full update)",
 )
 async def update_buyer(
     request: Request,
     buyer_id: str,
     data: BuyerUpdateRequest,
-    current_user: dict = Depends(require_admin),
+    current_user: dict = Depends(require_buyer_access),
 ):
     """
     PATCH /api/buyers/{buyer_id}
 
-    Admin-only update of contact fields and/or markets. 404 RFC 7807 when the
-    buyer does not exist.
+    Administrators may update any field including markets. Buyer-scoped
+    operators may update approved buyer relationship fields (contact info,
+    notes, buyer type/nationwide flag) but not market matching configuration.
+    403 RFC 7807 for restricted fields; 404 when the buyer does not exist.
     """
     service = BuyerService(get_db(request))
 
     fields = data.model_dump(exclude_unset=True)
     if "markets" in fields:
         fields["markets"] = [m.model_dump() for m in data.markets]
+
+    if current_user.get("role") != ROLE_ADMIN:
+        restricted = sorted(set(fields) - BUYER_RELATIONSHIP_FIELDS)
+        if restricted:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=create_problem_detail(
+                    status_code=403,
+                    error_type="https://dba-system.example.com/errors/forbidden",
+                    title="Forbidden",
+                    detail=(
+                        "Administrator role required to update buyer fields: "
+                        + ", ".join(restricted)
+                    ),
+                    instance=request.url.path,
+                ),
+            )
 
     try:
         buyer = await service.update_buyer(

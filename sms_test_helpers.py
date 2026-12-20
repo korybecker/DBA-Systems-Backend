@@ -66,7 +66,8 @@ class MockDB:
     # ── seed helpers ────────────────────────────────────────────────────────
 
     def add_operator(self, op_id, username, role="admin", org=None,
-                     prospect_access=1, agent_access=1, password="Password123!"):
+                     prospect_access=1, agent_access=1, buyer_access=0,
+                     password="Password123!"):
         self.operators[op_id] = {
             "id": op_id, "username": username, "role": role,
             "organization_id": org, "is_active": 1, "deleted_at": None,
@@ -75,6 +76,7 @@ class MockDB:
             "created_at": _now(), "manager_id": None,
             "prospect_dialer_access": prospect_access,
             "agent_dialer_access": agent_access,
+            "buyer_dialer_access": buyer_access,
         }
 
     def add_agent(self, agent_id, full_name, phone, org=None, do_not_contact=0,
@@ -449,13 +451,13 @@ class MockDB:
             return None
         if q.startswith("SELECT * FROM sms_conversations WHERE id = $1"):
             return dict(self.conversations[str(params[0])]) if str(params[0]) in self.conversations else None
-        if q.startswith("SELECT id FROM sms_conversations WHERE id = $1"):
+        if q.startswith("SELECT id, entity_kind FROM sms_conversations WHERE id = $1"):
             conv = self.conversations.get(str(params[0]))
             if conv is None or conv.get("deleted_at"):
                 return None
             if len(params) > 1 and conv["organization_id"] != params[1]:
                 return None
-            return {"id": conv["id"]}
+            return {"id": conv["id"], "entity_kind": conv.get("entity_kind")}
         # ── messages ─────────────────────────────────────────────────────
         if q.startswith("SELECT * FROM sms_messages WHERE message_sid = $1"):
             return next(
@@ -644,6 +646,12 @@ class MockDB:
         if "FROM sms_messages m" in q and "GROUP BY c.entity_kind" in q:
             operator_id = params[0]
             org = params[1] if len(params) > 1 else None
+            allowed_kinds = None
+            m_allowed = re.search(r"c\.entity_kind = ANY\(\$(\d+)\)", q)
+            if m_allowed:
+                allowed_kinds = params[int(m_allowed.group(1)) - 1]
+            m_org = re.search(r"c\.organization_id = \$(\d+)", q)
+            org = params[int(m_org.group(1)) - 1] if m_org else None
             counts: dict[str, int] = {}
             for m in self.messages:
                 conv = self.conversations.get(m["conversation_id"])
@@ -652,6 +660,8 @@ class MockDB:
                 if m["direction"] != "inbound":
                     continue
                 if org and conv["organization_id"] != org:
+                    continue
+                if allowed_kinds is not None and conv["entity_kind"] not in allowed_kinds:
                     continue
                 cursor = self.reads.get((conv["id"], operator_id))
                 if cursor is not None and m["created_at"] <= cursor:
@@ -723,6 +733,11 @@ class MockDB:
         The paginated query appends (operator_id, per_page, offset); the COUNT
         query carries only the where-clause params."""
         has_limit = "LIMIT" in q
+        raw_params = list(params)
+        allowed_kinds = None
+        m_allowed = re.search(r"c\.entity_kind = ANY\(\$(\d+)\)", q)
+        if m_allowed:
+            allowed_kinds = raw_params[int(m_allowed.group(1)) - 1]
         where_params = list(params)
         per_page = 50
         offset = 0
@@ -754,6 +769,8 @@ class MockDB:
         has_entity_lookup = "c.entity_id = $" in q
         if "c.organization_id =" in q and start < len(where_params):
             org = where_params[start]; start += 1
+        if m_allowed and start < len(where_params):
+            start += 1
         if not has_entity_lookup and "c.entity_kind = $" in q and start < len(where_params):
             kind = where_params[start]; start += 1
         # The actual only_unread filter is the one WHERE clause that starts
@@ -783,6 +800,8 @@ class MockDB:
             if conv.get("deleted_at"):
                 continue
             if org and conv["organization_id"] != org:
+                continue
+            if allowed_kinds is not None and conv["entity_kind"] not in allowed_kinds:
                 continue
             if kind and conv["entity_kind"] != kind:
                 continue

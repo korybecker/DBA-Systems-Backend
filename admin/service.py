@@ -44,6 +44,56 @@ class SelfModificationError(Exception):
     """Raised when an admin tries to deactivate their own account."""
 
 
+class LastAdminError(Exception):
+    """Raised when an update would remove the organization's last active admin."""
+
+
+# Administrative fields whose changes are recorded in admin_audit_log
+# (Task 0.8 §13): roles, dialer scopes, activation, manager assignments and
+# inbound-call routing (an access-affecting account setting).
+AUDITED_EMPLOYEE_FIELDS: tuple[str, ...] = (
+    "role",
+    "is_active",
+    "prospect_dialer_access",
+    "agent_dialer_access",
+    "buyer_dialer_access",
+    "manager_id",
+    "receives_inbound_calls",
+)
+
+
+async def _record_admin_audit(
+    conn: asyncpg.Connection,
+    *,
+    organization_id: Optional[str],
+    actor_operator_id: Optional[str],
+    actor_username: Optional[str],
+    target_operator_id: str,
+    target_username: Optional[str],
+    action: str,
+    changes: dict,
+) -> None:
+    """Insert one admin audit-trail row inside the caller's transaction."""
+    await conn.execute(
+        """
+        INSERT INTO admin_audit_log (
+            id, organization_id, actor_operator_id, actor_username,
+            target_operator_id, target_username, action, changes, created_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        """,
+        str(uuid.uuid4()),
+        organization_id,
+        actor_operator_id,
+        actor_username,
+        target_operator_id,
+        target_username,
+        action,
+        json.dumps(changes, sort_keys=True),
+        datetime.now(timezone.utc).isoformat(),
+    )
+
+
 def _display_name(row: dict) -> str:
     full = f"{row.get('first_name') or ''} {row.get('last_name') or ''}".strip()
     return full or row.get("username") or "Unknown"
@@ -119,8 +169,9 @@ class AdminService:
         rows = await self.db.fetch(
             """
             SELECT o.id, o.username, o.email, o.first_name, o.last_name, o.role,
+                   o.organization_id,
                    o.is_active, o.prospect_dialer_access, o.agent_dialer_access,
-                   o.receives_inbound_calls,
+                   o.buyer_dialer_access, o.receives_inbound_calls,
                    o.created_at, o.manager_id,
                    TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name
             FROM operators o
@@ -165,6 +216,7 @@ class AdminService:
                     "is_active": bool(emp.get("is_active", 1)),
                     "prospect_dialer_access": bool(emp.get("prospect_dialer_access", 1)),
                     "agent_dialer_access": bool(emp.get("agent_dialer_access", 1)),
+                    "buyer_dialer_access": bool(emp.get("buyer_dialer_access", 0)),
                     "receives_inbound_calls": bool(emp.get("receives_inbound_calls", 1)),
                     "manager_id": emp.get("manager_id"),
                     "manager_name": emp.get("manager_name") or None,
@@ -185,6 +237,9 @@ class AdminService:
         prospect_dialer_access: bool,
         agent_dialer_access: bool,
         manager_id: Optional[str] = None,
+        buyer_dialer_access: bool = False,
+        created_by_operator_id: Optional[str] = None,
+        created_by_username: Optional[str] = None,
     ) -> dict:
         """Create an employee account in the admin's organization."""
         email = email.strip().lower()
@@ -217,24 +272,45 @@ class AdminService:
             manager = await self._validate_manager(self.db, manager_id, operator_id, organization_id)
             manager_name = _display_name(manager)
 
-        await self.db.execute(
-            """
-            INSERT INTO operators (
-                id, username, password_hash, created_at, deleted_at,
-                email, first_name, last_name, role, organization_id,
-                is_active, prospect_dialer_access, agent_dialer_access,
-                manager_id
-            )
-            VALUES ($1, $2, $3, $4, NULL,
-                    $5, $6, $7, $8, $9,
-                    1, $10, $11, $12)
-            """,
-            operator_id, email, password_hash, now,
-            email, first_name.strip(), last_name.strip(), role, organization_id,
-            1 if prospect_dialer_access else 0,
-            1 if agent_dialer_access else 0,
-            manager_id,
-        )
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                    INSERT INTO operators (
+                        id, username, password_hash, created_at, deleted_at,
+                        email, first_name, last_name, role, organization_id,
+                        is_active, prospect_dialer_access, agent_dialer_access,
+                        manager_id, buyer_dialer_access
+                    )
+                    VALUES ($1, $2, $3, $4, NULL,
+                            $5, $6, $7, $8, $9,
+                            1, $10, $11, $12, $13)
+                    """,
+                    operator_id, email, password_hash, now,
+                    email, first_name.strip(), last_name.strip(), role, organization_id,
+                    1 if prospect_dialer_access else 0,
+                    1 if agent_dialer_access else 0,
+                    manager_id,
+                    1 if buyer_dialer_access else 0,
+                )
+                await _record_admin_audit(
+                    conn,
+                    organization_id=organization_id,
+                    actor_operator_id=created_by_operator_id,
+                    actor_username=created_by_username,
+                    target_operator_id=operator_id,
+                    target_username=email,
+                    action="employee.created",
+                    changes={
+                        "role": role,
+                        "is_active": True,
+                        "prospect_dialer_access": bool(prospect_dialer_access),
+                        "agent_dialer_access": bool(agent_dialer_access),
+                        "buyer_dialer_access": bool(buyer_dialer_access),
+                        "manager_id": manager_id,
+                        "receives_inbound_calls": True,
+                    },
+                )
 
         # In-app notification (best-effort): the org learns a new team member
         # joined. Optional tier — each operator controls it for themselves.
@@ -267,6 +343,7 @@ class AdminService:
             "is_active": True,
             "prospect_dialer_access": prospect_dialer_access,
             "agent_dialer_access": agent_dialer_access,
+            "buyer_dialer_access": bool(buyer_dialer_access),
             "receives_inbound_calls": True,
             "manager_id": manager_id,
             "manager_name": manager_name,
@@ -283,9 +360,11 @@ class AdminService:
         role: Optional[str] = None,
         prospect_dialer_access: Optional[bool] = None,
         agent_dialer_access: Optional[bool] = None,
+        buyer_dialer_access: Optional[bool] = None,
         receives_inbound_calls: Optional[bool] = None,
         manager_id: Optional[str] = None,
         manager_id_set: bool = False,
+        requesting_admin_username: Optional[str] = None,
     ) -> dict:
         """
         Update an employee's activation state, role, scopes, or manager.
@@ -308,8 +387,10 @@ class AdminService:
                 row = await conn.fetchrow(
                     """
                     SELECT o.id, o.username, o.email, o.first_name, o.last_name,
-                           o.role, o.is_active, o.prospect_dialer_access,
-                           o.agent_dialer_access, o.receives_inbound_calls,
+                           o.role, o.organization_id,
+                           o.is_active, o.prospect_dialer_access,
+                           o.agent_dialer_access, o.buyer_dialer_access,
+                           o.receives_inbound_calls,
                            o.created_at, o.manager_id,
                            TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name
                     FROM operators o
@@ -334,6 +415,10 @@ class AdminService:
                     emp["agent_dialer_access"] if agent_dialer_access is None
                     else (1 if agent_dialer_access else 0)
                 )
+                new_buyer = (
+                    int(emp.get("buyer_dialer_access", 0)) if buyer_dialer_access is None
+                    else (1 if buyer_dialer_access else 0)
+                )
                 new_receives_calls = (
                     emp.get("receives_inbound_calls", 1) if receives_inbound_calls is None
                     else (1 if receives_inbound_calls else 0)
@@ -356,17 +441,86 @@ class AdminService:
                         new_manager_id = manager_id
                         new_manager_name = _display_name(manager)
 
+                # Prevent locking the organization out of administrative
+                # access: demoting or deactivating an active admin requires at
+                # least one other active admin in the same organization.
+                old_role = emp.get("role") or "admin"
+                old_is_active = bool(emp.get("is_active"))
+                loses_admin = (
+                    old_role == "admin"
+                    and old_is_active
+                    and (new_role != "admin" or not new_is_active)
+                )
+                if loses_admin:
+                    other_admins = await conn.fetchval(
+                        """
+                        SELECT COUNT(*) FROM operators
+                        WHERE role = 'admin'
+                          AND is_active = 1
+                          AND deleted_at IS NULL
+                          AND id <> $1
+                          AND (
+                              ($2::TEXT IS NULL AND organization_id IS NULL)
+                              OR organization_id = $2
+                          )
+                        """,
+                        employee_id,
+                        emp.get("organization_id"),
+                    )
+                    if not other_admins:
+                        raise LastAdminError()
+
                 await conn.execute(
                     """
                     UPDATE operators
                     SET is_active = $1, role = $2,
                         prospect_dialer_access = $3, agent_dialer_access = $4,
-                        receives_inbound_calls = $5, manager_id = $6
-                    WHERE id = $7
+                        buyer_dialer_access = $5,
+                        receives_inbound_calls = $6, manager_id = $7
+                    WHERE id = $8
                     """,
-                    new_is_active, new_role, new_prospect, new_agent,
+                    new_is_active, new_role, new_prospect, new_agent, new_buyer,
                     new_receives_calls, new_manager_id, employee_id,
                 )
+
+                # Audit trail (Task 0.8 §13): record only actual changes to
+                # role, scopes, activation, manager assignment or call routing.
+                audit_changes: dict[str, dict] = {}
+                previous_values = {
+                    "role": old_role,
+                    "is_active": old_is_active,
+                    "prospect_dialer_access": bool(emp.get("prospect_dialer_access", 0)),
+                    "agent_dialer_access": bool(emp.get("agent_dialer_access", 0)),
+                    "buyer_dialer_access": bool(emp.get("buyer_dialer_access", 0)),
+                    "manager_id": emp.get("manager_id"),
+                    "receives_inbound_calls": bool(emp.get("receives_inbound_calls", 1)),
+                }
+                updated_values = {
+                    "role": new_role,
+                    "is_active": bool(new_is_active),
+                    "prospect_dialer_access": bool(new_prospect),
+                    "agent_dialer_access": bool(new_agent),
+                    "buyer_dialer_access": bool(new_buyer),
+                    "manager_id": new_manager_id,
+                    "receives_inbound_calls": bool(new_receives_calls),
+                }
+                for field in AUDITED_EMPLOYEE_FIELDS:
+                    if previous_values[field] != updated_values[field]:
+                        audit_changes[field] = {
+                            "from": previous_values[field],
+                            "to": updated_values[field],
+                        }
+                if audit_changes:
+                    await _record_admin_audit(
+                        conn,
+                        organization_id=emp.get("organization_id"),
+                        actor_operator_id=requesting_admin_id,
+                        actor_username=requesting_admin_username,
+                        target_operator_id=emp["id"],
+                        target_username=emp.get("username"),
+                        action="employee.updated",
+                        changes=audit_changes,
+                    )
 
                 # A deactivated caller must never keep lists locked.
                 if not new_is_active:
@@ -417,6 +571,7 @@ class AdminService:
             "is_active": bool(new_is_active),
             "prospect_dialer_access": bool(new_prospect),
             "agent_dialer_access": bool(new_agent),
+            "buyer_dialer_access": bool(new_buyer),
             "receives_inbound_calls": bool(new_receives_calls),
             "manager_id": new_manager_id,
             "manager_name": new_manager_name,
@@ -426,6 +581,48 @@ class AdminService:
             ],
             "created_at": emp["created_at"],
         }
+
+    # ── Administrative audit trail (Task 0.8 §13) ────────────────────────────
+
+    async def list_audit_log(
+        self,
+        organization_id: Optional[str],
+        target_operator_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        """Return recent administrative access changes, newest first.
+
+        Org-scoped for org admins; platform admins (organization_id NULL) see
+        org-less entries only, matching the rest of the admin surface.
+        """
+        safe_limit = min(max(1, int(limit or 100)), 200)
+        rows = await self.db.fetch(
+            """
+            SELECT id, organization_id, actor_operator_id, actor_username,
+                   target_operator_id, target_username, action, changes, created_at
+            FROM admin_audit_log
+            WHERE ($1::TEXT IS NULL OR organization_id = $1)
+              AND ($2::TEXT IS NULL OR target_operator_id = $2)
+            ORDER BY created_at DESC
+            LIMIT $3
+            """,
+            organization_id,
+            target_operator_id,
+            safe_limit,
+        )
+        entries = []
+        for row in rows:
+            entry = dict(row)
+            raw_changes = entry.get("changes")
+            if isinstance(raw_changes, str):
+                try:
+                    entry["changes"] = json.loads(raw_changes)
+                except (TypeError, ValueError):
+                    entry["changes"] = {}
+            elif raw_changes is None:
+                entry["changes"] = {}
+            entries.append(entry)
+        return entries
 
     # ── Organization telephony settings ──────────────────────────────────────
     # Org-less admins (seeded/legacy platform accounts, migration 003's

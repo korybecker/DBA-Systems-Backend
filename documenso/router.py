@@ -115,6 +115,26 @@ def _assert_can_customize(req, current_user: dict, instance: str) -> None:
         )
 
 
+def _assert_can_execute_contract(current_user: dict, instance: str) -> None:
+    """
+    Contract execution (draft email dispatch and official e-signature
+    envelopes) is restricted to managers and administrators, matching the
+    frontend's canUseOfferTools visibility (Task 0.8 §7/§12). Employees —
+    including buyer-scoped operators — remain blocked server-side.
+    """
+    if current_user.get("role") not in ("admin", "manager"):
+        raise HTTPException(
+            status_code=403,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail="Manager or administrator role required to execute contracts.",
+                instance=instance,
+            ),
+        )
+
+
 @router.post("/draft-offer")
 async def draft_offer(
     req: DraftOfferRequest,
@@ -129,6 +149,7 @@ async def draft_offer(
     Protected: dispatches real email from the company domain (P0-1).
     """
     service = OfferService(get_db(request))
+    _assert_can_execute_contract(current_user, request.url.path)
     _assert_can_customize(req, current_user, request.url.path)
     try:
         return await service.send_draft_offer(
@@ -153,6 +174,7 @@ async def send_offer(
     Protected: dispatches legally-binding e-signature envelopes (P0-1).
     """
     service = OfferService(get_db(request))
+    _assert_can_execute_contract(current_user, request.url.path)
     _assert_can_customize(req, current_user, request.url.path)
     try:
         return await service.send_offer(

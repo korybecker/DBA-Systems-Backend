@@ -835,7 +835,8 @@ class CallService:
         if operator_id and (lead_id or agent_id or buyer_id or to_number):
             scope_row = await db.fetchrow(
                 """
-                SELECT role, prospect_dialer_access, agent_dialer_access, organization_id
+                SELECT role, prospect_dialer_access, agent_dialer_access,
+                       buyer_dialer_access, organization_id, is_active
                 FROM operators
                 WHERE (id = $1 OR LOWER(username) = LOWER($1))
                   AND deleted_at IS NULL
@@ -913,11 +914,22 @@ class CallService:
         # accept username or id. Unresolvable/absent identities fall through
         # (legacy behavior) — scoping applies only when the operator resolves.
         if operator_id and (lead_id or agent_id or buyer_id):
-            if scope_row and scope_row["role"] != ROLE_ADMIN:
-                has_scope = (
-                    bool(scope_row["agent_dialer_access"]) if agent_id
-                    else bool(scope_row["prospect_dialer_access"])
+            # Task 0.8 §10: a deactivated operator must not keep dialing with
+            # a still-valid WebRTC token — fail closed when the supplied
+            # identity does not resolve to an active operator.
+            if scope_row is None or not scope_row.get("is_active", 0):
+                logger.warning(
+                    "[BLOCKED] Outbound call rejected: inactive or unknown operator (CallSid: %s)",
+                    call_sid,
                 )
+                return SCOPE_REJECT_TWIML
+            if scope_row["role"] != ROLE_ADMIN:
+                if agent_id:
+                    has_scope = bool(scope_row.get("agent_dialer_access"))
+                elif buyer_id:
+                    has_scope = bool(scope_row.get("buyer_dialer_access"))
+                else:
+                    has_scope = bool(scope_row.get("prospect_dialer_access"))
                 if not has_scope:
                     domain = "agent" if agent_id else ("buyer" if buyer_id else "prospect")
                     # P2-7: no entity ids or phone numbers in logs (PII).
@@ -1738,6 +1750,7 @@ class CallService:
         agent_id: str | None,
         buyer_id: str | None = None,
         operator_ids: list[str] | None = None,
+        organization_id: str | None = None,
     ) -> list[dict]:
         """
         Fetch call logs for a specific Lead, Agent, or Buyer (newest first).
@@ -1748,23 +1761,47 @@ class CallService:
         the filter maps ids -> usernames via a subquery. Rows with no
         operator attribution (e.g. inbound calls from unknown numbers) are
         only visible to unrestricted (admin) callers.
+
+        organization_id keeps tenant boundaries intact: the referenced
+        lead/agent/buyer must belong to the caller's organization (or be a
+        shared NULL-org buyer/lead), otherwise no rows are returned.
         """
         where: list[str] = []
         params: list = []
+        param_idx = 1
+        entity_table: str | None = None
         if lead_id:
-            where.append("lead_id = $1")
+            where.append(f"lead_id = ${param_idx}")
             params.append(str(lead_id))
+            entity_table = "leads"
+            param_idx += 1
         elif agent_id:
-            where.append("agent_id = $1")
+            where.append(f"agent_id = ${param_idx}")
             params.append(str(agent_id))
+            entity_table = "agents"
+            param_idx += 1
         elif buyer_id:
-            where.append("buyer_id = $1")
+            where.append(f"buyer_id = ${param_idx}")
             params.append(str(buyer_id))
+            entity_table = "buyers"
+            param_idx += 1
         else:
             return []
+        if organization_id and entity_table:
+            where.append(
+                f"EXISTS (SELECT 1 FROM {entity_table} e WHERE e.id = $1 "
+                "AND (e.organization_id IS NULL OR e.organization_id = "
+                f"${param_idx}))"
+            )
+            params.append(organization_id)
+            param_idx += 1
         if operator_ids:
-            where.append("operator_id IN (SELECT username FROM operators WHERE id = ANY($2))")
+            where.append(
+                "operator_id IN (SELECT username FROM operators "
+                f"WHERE id = ANY(${param_idx}))"
+            )
             params.append(list(operator_ids))
+            param_idx += 1
 
         rows = await self.db.fetch(
             f"SELECT * FROM call_logs WHERE {' AND '.join(where)} ORDER BY created_at DESC",

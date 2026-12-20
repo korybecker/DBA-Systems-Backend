@@ -7,11 +7,13 @@ Thin HTTP layer: all database operations live in admin/service.py.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from typing import Optional
 
 from core.deps import get_db, require_admin
 from core.errors import problem as create_problem_detail
 from admin.schemas import (
+    AuditLogEntry,
     EmployeeCreateRequest,
     EmployeeUpdateRequest,
     EmployeeResponse,
@@ -22,6 +24,7 @@ from admin.service import (
     AdminService,
     EmailTakenError,
     EmployeeNotFoundError,
+    LastAdminError,
     SelfModificationError,
 )
 
@@ -71,7 +74,8 @@ async def create_employee(
     POST /api/admin/team
 
     Creates an admin, manager, or employee account in the admin's
-    organization, with prospect/agent dialer access scopes for non-admins.
+    organization, with independent prospect/agent/buyer dialer access scopes
+    for non-admins.
     """
     service = AdminService(get_db(request))
 
@@ -85,7 +89,10 @@ async def create_employee(
             role=data.role,
             prospect_dialer_access=data.prospect_dialer_access,
             agent_dialer_access=data.agent_dialer_access,
+            buyer_dialer_access=data.buyer_dialer_access,
             manager_id=data.manager_id,
+            created_by_operator_id=current_user.get("operator_id"),
+            created_by_username=current_user.get("username") or current_user.get("sub"),
         )
     except EmailTakenError:
         raise HTTPException(
@@ -152,9 +159,11 @@ async def update_employee(
             role=data.role,
             prospect_dialer_access=data.prospect_dialer_access,
             agent_dialer_access=data.agent_dialer_access,
+            buyer_dialer_access=data.buyer_dialer_access,
             receives_inbound_calls=data.receives_inbound_calls,
             manager_id=patch_fields.get("manager_id"),
             manager_id_set="manager_id" in patch_fields,
+            requesting_admin_username=current_user.get("username") or current_user.get("sub"),
         )
     except EmployeeNotFoundError:
         raise HTTPException(
@@ -178,6 +187,21 @@ async def update_employee(
                 instance=f"/api/admin/team/{employee_id}",
             ),
         )
+    except LastAdminError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=create_problem_detail(
+                status_code=409,
+                error_type="https://dba-system.example.com/errors/conflict",
+                title="Conflict",
+                detail=(
+                    "At least one active administrator must remain in the "
+                    "organization. Promote another user before demoting or "
+                    "deactivating this administrator."
+                ),
+                instance=f"/api/admin/team/{employee_id}",
+            ),
+        )
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -191,6 +215,35 @@ async def update_employee(
         )
 
     return EmployeeResponse(**employee)
+
+
+@router.get(
+    "/audit-log",
+    response_model=list[AuditLogEntry],
+    summary="List administrative access-change audit entries (ADMIN only)",
+    responses={401: {"description": "Authentication Failed"}, 403: {"description": "Forbidden"}},
+)
+async def list_audit_log(
+    request: Request,
+    target_operator_id: Optional[str] = Query(
+        None, description="Filter to one target operator id"
+    ),
+    limit: int = Query(100, ge=1, le=200, description="Maximum rows to return"),
+    current_user: dict = Depends(require_admin),
+):
+    """
+    GET /api/admin/audit-log
+
+    Returns recent changes to operator roles, dialer scopes (prospect/agent/
+    buyer), account activation and manager assignments. Organization-scoped.
+    """
+    service = AdminService(get_db(request))
+    entries = await service.list_audit_log(
+        current_user.get("organization_id"),
+        target_operator_id=target_operator_id,
+        limit=limit,
+    )
+    return [AuditLogEntry(**entry) for entry in entries]
 
 
 @router.get(

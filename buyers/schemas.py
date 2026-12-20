@@ -380,7 +380,11 @@ class BuyerListResponse(BaseModel):
 
 
 class BuyerUpdateRequest(BaseModel):
-    """Admin update payload — replace name/phone/email/type and optionally markets."""
+    """Buyer update payload — relationship/contact fields and optional markets.
+
+    Buyer-scoped operators may edit relationship fields; `markets` is
+    administrator-only (enforced in buyers/router.py).
+    """
 
     full_name: Optional[str] = Field(None, min_length=1, max_length=200)
     phone: Optional[str] = Field(None, min_length=7, max_length=30)

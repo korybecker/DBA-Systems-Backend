@@ -68,6 +68,13 @@ class EmployeeCreateRequest(BaseModel):
     role: str = Field(default="employee", description="admin, manager, or employee")
     prospect_dialer_access: bool = True
     agent_dialer_access: bool = True
+    buyer_dialer_access: bool = Field(
+        default=False,
+        description=(
+            "Independent buyer/disposition scope. New accounts start without "
+            "buyer access unless explicitly enabled (Task 0.8)."
+        ),
+    )
     manager_id: Optional[str] = Field(
         default=None,
         description=(
@@ -83,6 +90,10 @@ class EmployeeUpdateRequest(BaseModel):
     role: Optional[str] = None
     prospect_dialer_access: Optional[bool] = None
     agent_dialer_access: Optional[bool] = None
+    buyer_dialer_access: Optional[bool] = Field(
+        default=None,
+        description="Independent buyer/disposition scope (admins bypass).",
+    )
     receives_inbound_calls: Optional[bool] = Field(
         default=None,
         description="Whether this operator is rung by inbound calls and counted "
@@ -114,6 +125,10 @@ class EmployeeResponse(BaseModel):
     is_active: bool
     prospect_dialer_access: bool
     agent_dialer_access: bool
+    buyer_dialer_access: bool = Field(
+        default=False,
+        description="Independent buyer/disposition scope (admins bypass).",
+    )
     receives_inbound_calls: bool = Field(
         default=True,
         description="Whether this operator is rung by inbound calls and counted "
@@ -123,6 +138,19 @@ class EmployeeResponse(BaseModel):
     manager_id: Optional[str] = None
     manager_name: Optional[str] = None
     claimed_lists: list[ClaimedListInfo] = []
+    created_at: str
+
+
+class AuditLogEntry(BaseModel):
+    """One administrative access-change audit row (Task 0.8 §13)."""
+    id: str
+    organization_id: Optional[str] = None
+    actor_operator_id: Optional[str] = None
+    actor_username: Optional[str] = None
+    target_operator_id: Optional[str] = None
+    target_username: Optional[str] = None
+    action: str
+    changes: dict = Field(default_factory=dict)
     created_at: str
 
 
