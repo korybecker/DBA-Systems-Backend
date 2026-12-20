@@ -19,6 +19,9 @@ Endpoints:
 - PATCH  /api/buyers/{buyer_id}   ADMIN
 - DELETE /api/buyers/{buyer_id}   ADMIN (soft-delete)
 - POST   /api/buyers/blasts/{lead_id}   ADMIN -> 202 Accepted (approval queue)
+- GET    /api/buyers/distributions/{lead_id}  ADMIN (buyer-facing terms)
+- PUT    /api/buyers/distributions/{lead_id}  ADMIN (save buyer-facing terms)
+- GET    /api/buyers/blasts/{blast_id}/preview  ADMIN (approval preview)
 - POST   /api/buyers/blasts/{blast_id}/approve  ADMIN -> 202 (dispatch)
 - POST   /api/buyers/blasts/{blast_id}/cancel   ADMIN (dismiss a queued blast)
 - GET    /api/buyers/blasts       ADMIN (blast history)
@@ -33,11 +36,15 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from fastapi.responses import Response
 
 from buyers.schemas import (
+    BlastApprovalPreview,
+    BlastApproveRequest,
     BlastHistoryItem,
     BlastHistoryResponse,
     BlastResponse,
     BlastTriggerRequest,
     BuyerCreateRequest,
+    BuyerDistributionResponse,
+    BuyerDistributionUpdateRequest,
     BuyerListMoveRequest,
     BuyerListResponse,
     BuyerMarketOption,
@@ -48,6 +55,7 @@ from buyers.schemas import (
 )
 from buyers.service import (
     BuyerBlastStateError,
+    BuyerDistributionValidationError,
     BuyerEmailTakenError,
     BuyerLeadIncompleteError,
     BuyerListInvalidError,
@@ -318,6 +326,129 @@ async def trigger_blast(
     return BlastResponse(**blast)
 
 
+@router.get(
+    "/distributions/{lead_id}",
+    response_model=Optional[BuyerDistributionResponse],
+    summary="Get the buyer-facing distribution for a lead (admin)",
+)
+async def get_buyer_distribution(
+    request: Request,
+    lead_id: str,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    GET /api/buyers/distributions/{lead_id}
+
+    Admin-only buyer-facing terms/distribution for a lead (or null when none
+    has been saved yet). Never falls back to acquisition terms.
+    """
+    service = BuyerService(get_db(request))
+    distribution = await service.get_distribution_for_lead(
+        lead_id, organization_id=current_user.get("organization_id")
+    )
+    if distribution is None:
+        return None
+    return BuyerDistributionResponse(**distribution)
+
+
+@router.put(
+    "/distributions/{lead_id}",
+    response_model=BuyerDistributionResponse,
+    summary="Save buyer-facing distribution terms (admin)",
+    description=(
+        "Creates or updates the explicit buyer-facing record (asking price, "
+        "description, ARV, renovation cost, earnest money, closing deadline, "
+        "property information, additional terms, disclosure basis, and "
+        "explicitly approved documents). Monetary input is dollars; storage "
+        "is integer cents. Material edits invalidate active blast approvals."
+    ),
+)
+async def update_buyer_distribution(
+    request: Request,
+    lead_id: str,
+    data: BuyerDistributionUpdateRequest,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    PUT /api/buyers/distributions/{lead_id}
+
+    Admin-only save of buyer-facing terms. Returns the hydrated distribution.
+    """
+    service = BuyerService(get_db(request))
+    fields = data.model_dump(exclude_unset=True)
+    try:
+        distribution = await service.update_distribution(
+            lead_id,
+            fields,
+            organization_id=current_user.get("organization_id"),
+            actor_id=current_user.get("operator_id") or current_user.get("sub"),
+        )
+    except BuyerDistributionValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation-error",
+                title="Validation Error",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    if distribution is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Lead with id '{lead_id}' does not exist.",
+                instance=request.url.path,
+            ),
+        )
+    return BuyerDistributionResponse(**distribution)
+
+
+@router.get(
+    "/blasts/{blast_id}/preview",
+    response_model=BlastApprovalPreview,
+    summary="Preview exactly what a buyer blast will send (admin)",
+    description=(
+        "Returns the exact subject, rendered email body, approved buyer-facing "
+        "price, recipient count, selected attachments, and any missing required "
+        "information. For approved/pending blasts the stored approved snapshot "
+        "is returned; for blasts awaiting approval the current saved terms are "
+        "rendered with a preview_hash that must be supplied to approve."
+    ),
+)
+async def preview_blast(
+    request: Request,
+    blast_id: str,
+    current_user: dict = Depends(require_admin),
+):
+    """
+    GET /api/buyers/blasts/{blast_id}/preview
+
+    Admin-only approval preview. The frontend shows this exact content before
+    an admin can confirm the send.
+    """
+    service = BuyerService(get_db(request))
+    preview = await service.preview_blast(
+        blast_id, organization_id=current_user.get("organization_id")
+    )
+    if preview is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Blast with id '{blast_id}' does not exist.",
+                instance=request.url.path,
+            ),
+        )
+    return BlastApprovalPreview(**preview)
+
+
 @router.post(
     "/blasts/{blast_id}/approve",
     response_model=BlastResponse,
@@ -325,14 +456,17 @@ async def trigger_blast(
     summary="Approve a queued buyer blast and send it (admin)",
     description=(
         "Moves a blast from awaiting_approval to pending and registers the "
-        "email BackgroundTask. Returns 409 when the blast is no longer awaiting "
-        "approval or matched zero buyers."
+        "email BackgroundTask. Requires a buyer-facing asking price and "
+        "snapshots the approved terms/content/documents. Returns 409 when the "
+        "blast is no longer awaiting approval, matched zero buyers, missing "
+        "buyer-facing pricing, or the supplied preview_hash is stale."
     ),
 )
 async def approve_blast(
     request: Request,
     blast_id: str,
     background_tasks: BackgroundTasks,
+    data: Optional[BlastApproveRequest] = None,
     current_user: dict = Depends(require_admin),
 ):
     """
@@ -347,6 +481,8 @@ async def approve_blast(
             blast_id,
             organization_id=current_user.get("organization_id"),
             background_tasks=background_tasks,
+            actor_id=current_user.get("operator_id") or current_user.get("sub"),
+            preview_hash=data.preview_hash if data else None,
         )
     except BuyerBlastStateError as exc:
         raise HTTPException(

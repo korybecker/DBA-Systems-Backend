@@ -1525,6 +1525,33 @@ def test_build_send_attachments_falls_back_to_legacy_upload():
     assert atts and atts[0]["filename"] == "flier.pdf"
 
 
+def test_buyer_broadcast_never_attaches_generated_contract_documents(monkeypatch):
+    from core.storage import get_storage
+
+    db = FakeDB()
+    db.add_agent("a1", email="ann@x.com")
+    db.add_lead("l1", address="1 A St, Dallas, TX 75201")
+    svc = MarketingService(db)
+    entry = _run(svc.create_entry("buyer_broadcast", organization_id="org-1", title="A"))
+    _run(svc.store_document(entry["id"], "buyer-flier.pdf", "application/pdf",
+                            b"%PDF buyer flier", "org-1"))
+    storage = get_storage()
+    _run(storage.put_object("contract-key", b"%PDF generated contract"))
+    _add_entry_doc(db, "d-contract", entry["id"], lead_id="l1",
+                   key="contract-key", filename="purchase-agreement.pdf")
+
+    atts = _run(svc._build_send_attachments(db.entries[entry["id"]]))
+    assert atts is not None
+    assert [a["filename"] for a in atts] == ["buyer-flier.pdf"]
+
+    # A buyer broadcast with generated contract docs but no explicit buyer
+    # flier upload attaches nothing (never falls through to contract rows).
+    entry2 = _run(svc.create_entry("buyer_broadcast", organization_id="org-1", title="B"))
+    _add_entry_doc(db, "d-contract-2", entry2["id"], lead_id="l1",
+                   key="contract-key", filename="purchase-agreement.pdf")
+    assert _run(svc._build_send_attachments(db.entries[entry2["id"]])) is None
+
+
 def test_router_generate_list_download_revert(monkeypatch):
     db = FakeDB()
     db.add_agent("a1", email="ann@x.com")

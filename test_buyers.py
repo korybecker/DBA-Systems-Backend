@@ -120,6 +120,10 @@ class FakeDB:
         self.blast_recipients = {}  # id -> row
         self.call_logs = {}         # id -> row
         self.lead_stage_history = []
+        self.buyer_distributions = {}          # id -> row
+        self.buyer_distribution_leads = {}     # (dist_id, lead_id) -> row
+        self.buyer_distribution_documents = {} # id -> row
+        self.documents = {}                    # id -> row
 
     # ── fixtures ────────────────────────────────────────────────────────────
 
@@ -164,7 +168,63 @@ class FakeDB:
             "status": status, "recipient_count": 0, "sent_count": 0,
             "error": None, "created_at": _now(), "started_at": None,
             "completed_at": None,
+            "distribution_id": None, "subject": None, "html_body": None,
+            "snapshot_json": None, "attachments_json": None,
+            "buyer_asking_price_cents": None, "preview_hash": None,
+            "approved_by": None, "approved_at": None,
         }
+
+    def add_distribution(
+        self, distribution_id, *, lead_id, org_id="org-1", lead_ids=None,
+        buyer_asking_price_cents=None, property_description=None,
+        estimated_arv_cents=None, estimated_renovation_cents=None,
+        buyer_earnest_money_cents=None, closing_deadline=None,
+        property_information=None, additional_terms=None,
+        sale_basis="assignable_contract", disclosure_text=None,
+        contract_document_id=None, version=1, deleted_at=None,
+    ):
+        coverage = list(lead_ids or [lead_id])
+        contract_key = (
+            "|".join(sorted(coverage)) if len(coverage) > 1 else coverage[0]
+        )
+        now = _now()
+        self.buyer_distributions[distribution_id] = {
+            "id": distribution_id, "organization_id": org_id,
+            "lead_id": lead_id, "lead_ids": coverage,
+            "contract_document_id": contract_document_id,
+            "contract_key": contract_key,
+            "buyer_asking_price_cents": buyer_asking_price_cents,
+            "property_description": property_description,
+            "estimated_arv_cents": estimated_arv_cents,
+            "estimated_renovation_cents": estimated_renovation_cents,
+            "buyer_earnest_money_cents": buyer_earnest_money_cents,
+            "closing_deadline": closing_deadline,
+            "property_information": property_information,
+            "additional_terms": additional_terms,
+            "sale_basis": sale_basis, "disclosure_text": disclosure_text,
+            "version": version, "created_by": None,
+            "created_at": now, "updated_at": now, "deleted_at": deleted_at,
+        }
+        for position, covered in enumerate(coverage):
+            self.buyer_distribution_leads[(distribution_id, covered)] = {
+                "distribution_id": distribution_id, "lead_id": covered,
+                "position": position,
+            }
+        return self.buyer_distributions[distribution_id]
+
+    def add_document(
+        self, document_id, *, lead_id, org_id="org-1", kind="draft",
+        title=None, template_key=None, status="completed",
+        pdf_storage_key="key.pdf", created_at=None, deleted_at=None,
+    ):
+        self.documents[document_id] = {
+            "id": document_id, "lead_id": lead_id, "organization_id": org_id,
+            "kind": kind, "title": title or document_id,
+            "template_key": template_key, "status": status,
+            "pdf_storage_key": pdf_storage_key,
+            "created_at": created_at or _now(), "deleted_at": deleted_at,
+        }
+        return self.documents[document_id]
 
     # ── query emulation ─────────────────────────────────────────────────────
 
@@ -307,6 +367,11 @@ class FakeDB:
             if len(params) > 1 and row.get("organization_id") != params[1]:
                 return None
             return dict(row)
+        if "SELECT id, address, organization_id FROM leads WHERE id = $1" in q:
+            row = self.leads.get(params[0])
+            if not row or row.get("deleted_at") is not None:
+                return None
+            return dict(row)
         # enqueue_blast idempotency gate
         if "FROM blast_queue WHERE lead_id = $1" in q and "status IN" in q:
             for row in self.blast_queue.values():
@@ -327,6 +392,10 @@ class FakeDB:
                 "status": "awaiting_approval", "recipient_count": params[3], "sent_count": 0,
                 "error": None, "created_at": params[4], "started_at": None,
                 "completed_at": None,
+                "distribution_id": params[5] if len(params) > 5 else None,
+                "subject": None, "html_body": None, "snapshot_json": None,
+                "attachments_json": None, "buyer_asking_price_cents": None,
+                "preview_hash": None, "approved_by": None, "approved_at": None,
             }
             self.blast_queue[params[0]] = new_row
             return dict(new_row)
@@ -348,6 +417,48 @@ class FakeDB:
             if len(params) > 1 and row.get("organization_id") != params[1]:
                 return None
             return dict(row)
+        # buyer-facing distribution lookups (migration 076)
+        if "FROM buyer_distributions d" in q:
+            lead_id, org_id = params[0], params[1]
+            matches = []
+            for d in self.buyer_distributions.values():
+                if d.get("deleted_at") is not None:
+                    continue
+                if org_id is not None and d.get("organization_id") not in (None, org_id):
+                    continue
+                covered = any(
+                    link["distribution_id"] == d["id"] and link["lead_id"] == lead_id
+                    for link in self.buyer_distribution_leads.values()
+                )
+                if d.get("lead_id") == lead_id or covered:
+                    matches.append(dict(d))
+            if not matches:
+                return None
+            matches.sort(key=lambda r: r.get("updated_at") or "", reverse=True)
+            return matches[0]
+        if "SELECT * FROM buyer_distributions WHERE id = $1 AND deleted_at IS NULL" in q:
+            row = self.buyer_distributions.get(params[0])
+            if not row or row.get("deleted_at") is not None:
+                return None
+            return dict(row)
+        if "SELECT id FROM buyer_distributions WHERE contract_key = $1" in q:
+            for row in self.buyer_distributions.values():
+                if row.get("contract_key") == params[0] and row.get("deleted_at") is None:
+                    return {"id": row["id"]}
+            return None
+        if "SELECT id FROM documents WHERE lead_id = $1" in q and "kind = 'envelope'" in q:
+            candidates = [
+                doc for doc in self.documents.values()
+                if doc.get("lead_id") == params[0]
+                and doc.get("deleted_at") is None
+                and doc.get("kind") == "envelope"
+                and (len(params) < 2 or params[1] is None
+                     or doc.get("organization_id") in (None, params[1]))
+            ]
+            if not candidates:
+                return None
+            candidates.sort(key=lambda d: (d.get("created_at") or "", d["id"]), reverse=True)
+            return {"id": candidates[0]["id"]}
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetch(self, query, *params):
@@ -444,6 +555,57 @@ class FakeDB:
                 }
                 for r in rows[offset:offset + per_page]
             ]
+        # buyer-facing distribution related reads (migration 076)
+        if "SELECT lead_id FROM buyer_distribution_leads WHERE distribution_id = $1" in q:
+            rows = [
+                dict(link) for link in self.buyer_distribution_leads.values()
+                if link["distribution_id"] == params[0]
+            ]
+            rows.sort(key=lambda r: (r.get("position", 0), r["lead_id"]))
+            return rows
+        if "FROM buyer_distribution_documents" in q and "WHERE distribution_id = $1" in q:
+            rows = [
+                dict(doc) for doc in self.buyer_distribution_documents.values()
+                if doc["distribution_id"] == params[0]
+                and doc.get("deleted_at") is None
+            ]
+            rows.sort(key=lambda r: (r.get("created_at") or "", r["id"]))
+            return rows
+        if "FROM documents" in q and "lead_id = ANY($1::TEXT[])" in q:
+            lead_ids = set(params[0])
+            org_id = params[1] if len(params) > 1 else None
+            rows = [
+                dict(doc) for doc in self.documents.values()
+                if doc.get("deleted_at") is None
+                and doc.get("lead_id") in lead_ids
+                and (org_id is None or doc.get("organization_id") in (None, org_id))
+            ]
+            rows.sort(key=lambda r: (r.get("created_at") or "", r["id"]), reverse=True)
+            return rows
+        if "SELECT id, address, organization_id FROM leads WHERE id = ANY($1::TEXT[])" in q:
+            wanted = set(params[0])
+            return [
+                dict(lead) for lead in self.leads.values()
+                if lead["id"] in wanted and lead.get("deleted_at") is None
+            ]
+        if "FROM documents WHERE id = ANY($1::TEXT[]) AND deleted_at IS NULL" in q:
+            wanted = set(params[0])
+            return [
+                dict(doc) for doc in self.documents.values()
+                if doc["id"] in wanted and doc.get("deleted_at") is None
+            ]
+        if "FROM buyer_distribution_leads dl" in q and "JOIN leads l" in q:
+            links = [
+                link for link in self.buyer_distribution_leads.values()
+                if link["distribution_id"] == params[0]
+            ]
+            links.sort(key=lambda r: (r.get("position", 0), r["lead_id"]))
+            out = []
+            for link in links:
+                lead = self.leads.get(link["lead_id"])
+                if lead and lead.get("deleted_at") is None:
+                    out.append({"id": lead["id"], "address": lead.get("address")})
+            return out
         raise AssertionError(f"Unexpected fetch: {q}")
 
     async def fetchval(self, query, *params):
@@ -494,6 +656,10 @@ class FakeDB:
                 "status": "awaiting_approval", "recipient_count": params[3], "sent_count": 0,
                 "error": None, "created_at": params[4], "started_at": None,
                 "completed_at": None,
+                "distribution_id": params[5] if len(params) > 5 else None,
+                "subject": None, "html_body": None, "snapshot_json": None,
+                "attachments_json": None, "buyer_asking_price_cents": None,
+                "preview_hash": None, "approved_by": None, "approved_at": None,
             }
             return "INSERT 0 1"
         if q.startswith("INSERT INTO blast_recipients"):
@@ -645,9 +811,25 @@ class FakeDB:
             row = self.blast_queue.get(params[0])
             if not row or row.get("status") != "awaiting_approval":
                 return "UPDATE 0"
-            if len(params) > 1 and row.get("organization_id") != params[1]:
-                return "UPDATE 0"
+            if "organization_id = $11" in q or "organization_id = $2" in q:
+                org_param = params[-1]
+                if row.get("organization_id") != org_param:
+                    return "UPDATE 0"
             row["status"] = "pending"
+            if "snapshot_json = $5" in q:
+                # New snapshot columns: params (id, distribution_id, subject,
+                # html_body, snapshot_json, attachments_json, price_cents,
+                # preview_hash, approved_by, approved_at[, org])
+                row["error"] = None
+                row["distribution_id"] = params[1]
+                row["subject"] = params[2]
+                row["html_body"] = params[3]
+                row["snapshot_json"] = params[4]
+                row["attachments_json"] = params[5]
+                row["buyer_asking_price_cents"] = params[6]
+                row["preview_hash"] = params[7]
+                row["approved_by"] = params[8]
+                row["approved_at"] = params[9]
             return "UPDATE 1"
         if "UPDATE blast_queue SET status = 'cancelled', completed_at = $2, error = 'cancelled by admin'" in q:
             row = self.blast_queue.get(params[0])
@@ -667,6 +849,114 @@ class FakeDB:
             row["contract_signed_at"] = row.get("contract_signed_at") or params[1]
             row["updated_at"] = params[1]
             return "UPDATE 1"
+        # Buyer-facing distributions (migration 076)
+        if "UPDATE blast_queue" in q and "snapshot_json = NULL" in q:
+            covered = set(params[0])
+            changed = 0
+            for row in self.blast_queue.values():
+                if row["lead_id"] in covered and row["status"] in (
+                    "awaiting_approval", "pending"
+                ):
+                    was_pending = row["status"] == "pending"
+                    row["status"] = "awaiting_approval"
+                    for field in (
+                        "subject", "html_body", "snapshot_json", "attachments_json",
+                        "buyer_asking_price_cents", "preview_hash", "approved_by",
+                    ):
+                        row[field] = None
+                    row["approved_at"] = None
+                    row["started_at"] = None
+                    if was_pending:
+                        row["error"] = "Buyer-facing terms changed — review before sending"
+                    changed += 1
+            return f"UPDATE {changed}"
+        if q.startswith("INSERT INTO buyer_distributions"):
+            if "property_description" not in q:
+                # Blank bootstrap insert from _ensure_distribution_for_lead:
+                # params: id, org, lead_id, contract_doc, contract_key,
+                # sale_basis, created_by, now
+                self.buyer_distributions[params[0]] = {
+                    "id": params[0], "organization_id": params[1],
+                    "lead_id": params[2], "contract_document_id": params[3],
+                    "contract_key": params[4],
+                    "buyer_asking_price_cents": None,
+                    "property_description": None, "estimated_arv_cents": None,
+                    "estimated_renovation_cents": None,
+                    "buyer_earnest_money_cents": None, "closing_deadline": None,
+                    "property_information": None, "additional_terms": None,
+                    "sale_basis": params[5], "disclosure_text": None,
+                    "version": 1, "created_by": params[6],
+                    "created_at": params[7], "updated_at": params[7],
+                    "deleted_at": None,
+                }
+                return "INSERT 0 1"
+            # params: id, org, lead_id, contract_doc, contract_key, price,
+            # description, arv, renovation, earnest, deadline, info, terms,
+            # sale_basis, disclosure, actor, now
+            self.buyer_distributions[params[0]] = {
+                "id": params[0], "organization_id": params[1],
+                "lead_id": params[2], "contract_document_id": params[3],
+                "contract_key": params[4],
+                "buyer_asking_price_cents": params[5],
+                "property_description": params[6],
+                "estimated_arv_cents": params[7],
+                "estimated_renovation_cents": params[8],
+                "buyer_earnest_money_cents": params[9],
+                "closing_deadline": params[10],
+                "property_information": params[11],
+                "additional_terms": params[12],
+                "sale_basis": params[13], "disclosure_text": params[14],
+                "version": 1, "created_by": params[15],
+                "created_at": params[16], "updated_at": params[16],
+                "deleted_at": None,
+            }
+            return "INSERT 0 1"
+        if q.startswith("UPDATE buyer_distributions"):
+            row = self.buyer_distributions.get(params[0])
+            if not row or row.get("deleted_at") is not None:
+                return "UPDATE 0"
+            fields = (
+                "lead_id", "contract_document_id", "contract_key",
+                "buyer_asking_price_cents", "property_description",
+                "estimated_arv_cents", "estimated_renovation_cents",
+                "buyer_earnest_money_cents", "closing_deadline",
+                "property_information", "additional_terms", "sale_basis",
+                "disclosure_text", "version", "updated_at",
+            )
+            for idx, field in enumerate(fields, start=1):
+                row[field] = params[idx]
+            return "UPDATE 1"
+        if q.startswith("INSERT INTO buyer_distribution_leads"):
+            self.buyer_distribution_leads[(params[0], params[1])] = {
+                "distribution_id": params[0], "lead_id": params[1],
+                "position": params[2] if len(params) > 2 else 0,
+            }
+            return "INSERT 0 1"
+        if q.startswith("DELETE FROM buyer_distribution_leads"):
+            self.buyer_distribution_leads = {
+                key: val for key, val in self.buyer_distribution_leads.items()
+                if val["distribution_id"] != params[0]
+            }
+            return "DELETE 1"
+        if q.startswith("UPDATE buyer_distribution_documents"):
+            changed = 0
+            for doc in self.buyer_distribution_documents.values():
+                if doc["distribution_id"] == params[0] and doc.get("deleted_at") is None:
+                    doc["deleted_at"] = params[1]
+                    changed += 1
+            return f"UPDATE {changed}"
+        if q.startswith("INSERT INTO buyer_distribution_documents"):
+            # params: id, distribution_id, document_id, title, filename,
+            # storage_key, is_sensitive, approved_by, now (used for created_at)
+            self.buyer_distribution_documents[params[0]] = {
+                "id": params[0], "distribution_id": params[1],
+                "document_id": params[2], "title": params[3],
+                "filename": params[4], "storage_key": params[5],
+                "is_sensitive": params[6], "approved_by": params[7],
+                "approved_at": params[8], "created_at": params[8],
+                "deleted_at": None,
+            }
+            return "INSERT 0 1"
         raise AssertionError(f"Unexpected execute: {q}")
 
     # ── transaction context manager (no-op on the in-memory store) ──────────
@@ -1045,6 +1335,7 @@ def test_approve_blast_moves_to_pending_and_registers_task():
         db = FakeDB()
         _seed_markets(db)
         db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201")
+        db.add_distribution("dist-1", lead_id="lead-1", buyer_asking_price_cents=16000000)
         service = BuyerService(db)
         queued = await service.enqueue_blast("lead-1", organization_id="org-1")
 
@@ -1463,6 +1754,7 @@ def test_approve_blast_route_dispatches_or_409s():
         db.add_buyer("b-1", email="a@example.com")
         db.add_market("m-1", buyer_id="b-1", state="TN", city="Nashville")
         db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201")
+        db.add_distribution("dist-1", lead_id="lead-1", buyer_asking_price_cents=16000000)
         queued = await trigger_blast(
             _request(db), "lead-1", BlastTriggerRequest(),
             current_user=_admin_user(),

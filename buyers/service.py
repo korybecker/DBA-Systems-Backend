@@ -14,9 +14,17 @@ Owns:
   the idempotency gate (one awaiting/pending/in_progress blast per lead unless
   force=true) and writes the queue + recipient snapshot rows. Nothing is sent
   at enqueue time — an admin must approve the blast (approve_blast), which
-  claims the row and registers the in-app background task (FastAPI
-  BackgroundTasks — was previously Celery). This keeps a signed contract from
-  reaching buyers before a human confirms the distribution.
+  snapshots the approved buyer-facing distribution content and registers the
+  in-app background task (FastAPI BackgroundTasks — was previously Celery).
+  This keeps a signed contract from reaching buyers before a human confirms
+  the distribution.
+- buyer-facing distributions (migration 076): a dedicated, explicitly approved
+  record per lead/contract (asking price, description, ARV, renovation cost,
+  earnest money, deadlines, terms, disclosure basis, selected documents). The
+  acquisition offer price and signed acquisition PDF are never substituted or
+  auto-attached; approval previews and dispatches the same snapshot; material
+  edits invalidate pending approvals; joint-property contracts share one
+  distribution/combined price across covered listings.
 
 Address parsing mirrors leads/service.py resolve_scraped_agent_id: split on
 commas, second-to-last token = city, last token = "STATE ZIP" -> state.
@@ -34,9 +42,23 @@ import asyncpg
 from asyncpg import exceptions as asyncpg_exceptions
 from fastapi import BackgroundTasks
 
-from buyers.tasks import process_buyer_blast
+from buyers.schemas import (
+    MISSING_BUYER_ASKING_PRICE,
+    MISSING_RECIPIENTS,
+    SALE_BASIS_ASSIGNABLE_CONTRACT,
+    VALID_SALE_BASES,
+    effective_sale_disclosure,
+)
+from buyers.tasks import (
+    build_distribution_snapshot,
+    compute_preview_hash,
+    format_cents_display,
+    process_buyer_blast,
+    render_blast_email,
+)
 from core.address import parse_address_market  # re-exported canonical helper
 from core.db import transaction
+from core.money import cents_to_dollars
 from core.phone import phone_key
 from db.system_lists import (
     BUYER_ACTIVE_DEALS_LIST_ID,
@@ -65,6 +87,10 @@ class BuyerLeadIncompleteError(Exception):
 
 class BuyerBlastStateError(Exception):
     """Raised when a blast cannot move through the approval state machine."""
+
+
+class BuyerDistributionValidationError(Exception):
+    """Raised when buyer-facing distribution input is incomplete/invalid."""
 
 
 class BuyerListInvalidError(Exception):
@@ -1179,6 +1205,763 @@ class BuyerService:
         return [dict(row) for row in rows]
 
     # ==========================================================================
+    # BUYER-FACING DISTRIBUTION (migration 076)
+    # ==========================================================================
+
+    # Request field name -> buyer_distributions DB column.
+    _DISTRIBUTION_FIELD_COLUMNS = {
+        "buyer_asking_price": "buyer_asking_price_cents",
+        "property_description": "property_description",
+        "estimated_arv": "estimated_arv_cents",
+        "estimated_renovation_cost": "estimated_renovation_cents",
+        "buyer_earnest_money": "buyer_earnest_money_cents",
+        "closing_deadline": "closing_deadline",
+        "property_information": "property_information",
+        "additional_terms": "additional_terms",
+        "sale_basis": "sale_basis",
+        "disclosure_text": "disclosure_text",
+        "contract_document_id": "contract_document_id",
+    }
+    _MONEY_FIELD_COLUMNS = {
+        "buyer_asking_price_cents",
+        "estimated_arv_cents",
+        "estimated_renovation_cents",
+        "buyer_earnest_money_cents",
+    }
+
+    async def _find_distribution_row(
+        self, lead_id: str, organization_id: Optional[str] = None
+    ) -> Optional[dict]:
+        """Find the active distribution covering a lead (primary or joint)."""
+        row = await self.db.fetchrow(
+            """
+            SELECT d.* FROM buyer_distributions d
+            WHERE d.deleted_at IS NULL
+              AND ($2::TEXT IS NULL OR d.organization_id IS NULL OR d.organization_id = $2)
+              AND (
+                d.lead_id = $1
+                OR EXISTS (
+                    SELECT 1 FROM buyer_distribution_leads dl
+                    WHERE dl.distribution_id = d.id AND dl.lead_id = $1
+                )
+              )
+            ORDER BY d.updated_at DESC
+            LIMIT 1
+            """,
+            lead_id, organization_id,
+        )
+        return dict(row) if row is not None else None
+
+    async def _coverage_lead_ids(self, distribution_id: str) -> list[str]:
+        rows = await self.db.fetch(
+            """
+            SELECT lead_id FROM buyer_distribution_leads
+            WHERE distribution_id = $1
+            ORDER BY position ASC, lead_id ASC
+            """,
+            distribution_id,
+        )
+        return [r["lead_id"] for r in rows]
+
+    async def _approved_documents(self, distribution_id: str) -> list[dict]:
+        rows = await self.db.fetch(
+            """
+            SELECT id, document_id, title, filename, storage_key, is_sensitive,
+                   approved_by, approved_at
+            FROM buyer_distribution_documents
+            WHERE distribution_id = $1 AND deleted_at IS NULL
+            ORDER BY created_at ASC, id ASC
+            """,
+            distribution_id,
+        )
+        docs: list[dict] = []
+        for r in rows:
+            doc = dict(r)
+            doc["is_sensitive"] = bool(doc.get("is_sensitive"))
+            docs.append(doc)
+        return docs
+
+    async def _list_available_documents(
+        self, lead_ids: list[str], organization_id: Optional[str] = None
+    ) -> list[dict]:
+        if not lead_ids:
+            return []
+        rows = await self.db.fetch(
+            """
+            SELECT id, title, kind, template_key, status, pdf_storage_key
+            FROM documents
+            WHERE deleted_at IS NULL
+              AND lead_id = ANY($1::TEXT[])
+              AND ($2::TEXT IS NULL OR organization_id IS NULL OR organization_id = $2)
+            ORDER BY created_at DESC, id DESC
+            """,
+            lead_ids, organization_id,
+        )
+        out: list[dict] = []
+        for row in rows:
+            doc = dict(row)
+            kind = doc.get("kind")
+            out.append({
+                "id": doc["id"],
+                "title": doc.get("title"),
+                "kind": kind,
+                "template_key": doc.get("template_key"),
+                "status": doc.get("status"),
+                "has_pdf": bool(doc.get("pdf_storage_key")),
+                "sensitive": kind == "envelope",
+            })
+        return out
+
+    def _hydrate_distribution(
+        self, row: dict, lead_ids: list[str], approved_docs: list[dict],
+        available_docs: list[dict],
+    ) -> dict:
+        """Build the API/snapshot dict from a DB row plus related rows."""
+        price_cents = row.get("buyer_asking_price_cents")
+        missing: list[str] = []
+        if price_cents is None or int(price_cents) <= 0:
+            missing.append(MISSING_BUYER_ASKING_PRICE)
+        api = dict(row)
+        api.update({
+            "lead_ids": lead_ids,
+            "buyer_asking_price": cents_to_dollars(price_cents),
+            "estimated_arv": cents_to_dollars(row.get("estimated_arv_cents")),
+            "estimated_renovation_cost": cents_to_dollars(row.get("estimated_renovation_cents")),
+            "buyer_earnest_money": cents_to_dollars(row.get("buyer_earnest_money_cents")),
+            "sale_basis": row.get("sale_basis") or SALE_BASIS_ASSIGNABLE_CONTRACT,
+            "effective_disclosure": effective_sale_disclosure(
+                row.get("sale_basis"), row.get("disclosure_text")
+            ),
+            "version": int(row.get("version") or 1),
+            "missing_required_fields": missing,
+            "approved_documents": approved_docs,
+            "available_documents": available_docs,
+            # Keep raw cents keys (already on `row` for DB columns) so service
+            # snapshot builders never re-derive via floats.
+            "buyer_asking_price_cents": price_cents,
+        })
+        return api
+
+    async def get_distribution_for_lead(
+        self, lead_id: str, organization_id: Optional[str] = None
+    ) -> Optional[dict]:
+        """Hydrated buyer-facing distribution covering a lead, if any."""
+        row = await self._find_distribution_row(lead_id, organization_id)
+        if row is None:
+            return None
+        lead_ids = await self._coverage_lead_ids(row["id"]) or [row["lead_id"]]
+        approved = await self._approved_documents(row["id"])
+        available = await self._list_available_documents(
+            lead_ids, row.get("organization_id") or organization_id
+        )
+        return self._hydrate_distribution(row, lead_ids, approved, available)
+
+    async def _get_distribution_by_id(self, distribution_id: str) -> Optional[dict]:
+        row = await self.db.fetchrow(
+            "SELECT * FROM buyer_distributions WHERE id = $1 AND deleted_at IS NULL",
+            distribution_id,
+        )
+        if row is None:
+            return None
+        row = dict(row)
+        lead_ids = await self._coverage_lead_ids(row["id"]) or [row["lead_id"]]
+        approved = await self._approved_documents(row["id"])
+        available = await self._list_available_documents(
+            lead_ids, row.get("organization_id")
+        )
+        return self._hydrate_distribution(row, lead_ids, approved, available)
+
+    async def _resolve_contract_document_id(
+        self, lead_id: str, organization_id: Optional[str] = None
+    ) -> Optional[str]:
+        """Latest envelope document for the lead, when one exists."""
+        row = await self.db.fetchrow(
+            """
+            SELECT id FROM documents
+            WHERE lead_id = $1 AND deleted_at IS NULL AND kind = 'envelope'
+              AND ($2::TEXT IS NULL OR organization_id IS NULL OR organization_id = $2)
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1
+            """,
+            lead_id, organization_id,
+        )
+        return row["id"] if row is not None else None
+
+    async def _ensure_distribution_for_lead(
+        self, lead_id: str, lead: Optional[dict] = None,
+        actor_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Create a blank buyer-facing distribution when a blast is queued.
+
+        Intentionally leaves the asking price NULL — the acquisition price is
+        never copied in as a default. Linking the record at queue time surfaces
+        the buyer-facing terms as a required review step for the admin.
+        """
+        try:
+            existing = await self._find_distribution_row(lead_id)
+            if existing is not None:
+                return existing
+            lead_row = lead or await self.db.fetchrow(
+                "SELECT id, organization_id FROM leads WHERE id = $1 AND deleted_at IS NULL",
+                lead_id,
+            )
+            if lead_row is None:
+                return None
+            lead_org = lead_row.get("organization_id")
+            contract_document_id = await self._resolve_contract_document_id(lead_id, lead_org)
+            now = datetime.now(timezone.utc).isoformat()
+            distribution_id = str(uuid.uuid4())
+            async with transaction(self.db) as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO buyer_distributions (
+                        id, organization_id, lead_id, contract_document_id,
+                        contract_key, sale_basis, version, created_by,
+                        created_at, updated_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $8)
+                    """,
+                    distribution_id, lead_org, lead_id, contract_document_id,
+                    lead_id, SALE_BASIS_ASSIGNABLE_CONTRACT, actor_id, now,
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO buyer_distribution_leads (
+                        distribution_id, lead_id, position
+                    ) VALUES ($1, $2, 0)
+                    """,
+                    distribution_id, lead_id,
+                )
+            return await self._get_distribution_by_id(distribution_id)
+        except Exception:
+            # Queueing the blast must never fail because distribution
+            # bootstrapping hit an unexpected DB state; preview will show the
+            # legacy/missing-terms review gate until an admin saves terms.
+            logger.exception("Failed to bootstrap buyer distribution for lead %s", lead_id)
+            return None
+
+    async def _validate_coverage_leads(
+        self, conn, lead_ids: list[str], organization_id: Optional[str]
+    ) -> dict[str, dict]:
+        rows = await conn.fetch(
+            """
+            SELECT id, address, organization_id FROM leads
+            WHERE id = ANY($1::TEXT[]) AND deleted_at IS NULL
+            """,
+            lead_ids,
+        )
+        by_id = {r["id"]: dict(r) for r in rows}
+        for lid in lead_ids:
+            row = by_id.get(lid)
+            if row is None:
+                raise BuyerDistributionValidationError(
+                    "One or more covered properties were not found."
+                )
+            if organization_id and row.get("organization_id") not in (None, organization_id):
+                raise BuyerDistributionValidationError(
+                    "One or more covered properties are outside your organization."
+                )
+        return by_id
+
+    async def _prepare_approved_documents(
+        self, conn, document_ids: list[str], coverage: list[str],
+        organization_id: Optional[str], allow_sensitive: bool,
+    ) -> list[dict]:
+        if not document_ids:
+            return []
+        rows = await conn.fetch(
+            """
+            SELECT id, lead_id, organization_id, kind, template_key, title,
+                   pdf_storage_key
+            FROM documents
+            WHERE id = ANY($1::TEXT[]) AND deleted_at IS NULL
+            """,
+            document_ids,
+        )
+        by_id = {r["id"]: dict(r) for r in rows}
+        coverage_set = set(coverage)
+        prepared: list[dict] = []
+        for doc_id in document_ids:
+            doc = by_id.get(doc_id)
+            if (
+                doc is None
+                or doc.get("lead_id") not in coverage_set
+                or (
+                    organization_id
+                    and doc.get("organization_id") not in (None, organization_id)
+                )
+            ):
+                raise BuyerDistributionValidationError(
+                    "One or more selected buyer-facing documents are not available for this property."
+                )
+            if not doc.get("pdf_storage_key"):
+                raise BuyerDistributionValidationError(
+                    "Selected buyer-facing documents must have a stored PDF."
+                )
+            sensitive = doc.get("kind") == "envelope"
+            if sensitive and not allow_sensitive:
+                raise BuyerDistributionValidationError(
+                    "Original signed/envelope contracts are restricted and are not "
+                    "attached by default; explicitly authorize sensitive documents to include one."
+                )
+            title = (doc.get("title") or "").strip() or "Document"
+            base = title.replace("/", "_").replace("\\", "_")
+            filename = base if base.lower().endswith(".pdf") else f"{base}.pdf"
+            prepared.append({
+                "document_id": doc_id,
+                "title": doc.get("title"),
+                "filename": filename,
+                "storage_key": doc["pdf_storage_key"],
+                "is_sensitive": sensitive,
+            })
+        return prepared
+
+    async def update_distribution(
+        self,
+        lead_id: str,
+        fields: dict,
+        organization_id: Optional[str] = None,
+        actor_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """
+        Create/update the buyer-facing distribution for a lead/contract.
+
+        `fields` are the validated BuyerDistributionUpdateRequest dump
+        (exclude_unset semantics): money values are already integer cents.
+        Creates a blank distribution linked to the lead's contract when none
+        exists. Material changes bump `version` and reset any active
+        awaiting/pending blasts for covered leads so they cannot dispatch
+        stale approved content. Returns the hydrated distribution, or None
+        when the lead does not exist / is out of org.
+        """
+        lead_row = await self.db.fetchrow(
+            "SELECT id, address, organization_id FROM leads "
+            "WHERE id = $1 AND deleted_at IS NULL",
+            lead_id,
+        )
+        if lead_row is None:
+            return None
+        if organization_id and lead_row.get("organization_id") not in (None, organization_id):
+            return None
+        org = lead_row.get("organization_id")
+
+        mapped_updates: dict[str, object] = {}
+        for field, column in self._DISTRIBUTION_FIELD_COLUMNS.items():
+            if field in fields:
+                value = fields[field]
+                if column in self._MONEY_FIELD_COLUMNS and value is not None:
+                    value = int(value)
+                mapped_updates[column] = value
+
+        requested_coverage = fields.get("lead_ids")
+        docs_provided = "approved_document_ids" in fields and fields["approved_document_ids"] is not None
+        allow_sensitive = bool(fields.get("allow_sensitive_documents", False))
+        now = datetime.now(timezone.utc).isoformat()
+
+        existing = await self.get_distribution_for_lead(lead_id, organization_id=organization_id)
+        invalidate_coverage: list[str] = []
+
+        async with transaction(self.db) as conn:
+            if existing is not None:
+                distribution_id = existing["id"]
+                coverage = list(requested_coverage) if requested_coverage is not None else list(existing["lead_ids"])
+                if not coverage:
+                    coverage = [lead_id]
+                if lead_id not in coverage:
+                    coverage.insert(0, lead_id)
+                await self._validate_coverage_leads(conn, coverage, org)
+                new_contract_key = "|".join(sorted(coverage)) if len(coverage) > 1 else coverage[0]
+
+                # Merge current persisted values with requested updates.
+                new_values: dict[str, object] = {
+                    "lead_id": (
+                        existing["lead_id"]
+                        if existing["lead_id"] in coverage
+                        else coverage[0]
+                    ),
+                    "contract_document_id": existing.get("contract_document_id"),
+                    "contract_key": existing.get("contract_key"),
+                    "buyer_asking_price_cents": existing.get("buyer_asking_price_cents"),
+                    "property_description": existing.get("property_description"),
+                    "estimated_arv_cents": existing.get("estimated_arv_cents"),
+                    "estimated_renovation_cents": existing.get("estimated_renovation_cents"),
+                    "buyer_earnest_money_cents": existing.get("buyer_earnest_money_cents"),
+                    "closing_deadline": existing.get("closing_deadline"),
+                    "property_information": existing.get("property_information"),
+                    "additional_terms": existing.get("additional_terms"),
+                    "sale_basis": existing.get("sale_basis") or SALE_BASIS_ASSIGNABLE_CONTRACT,
+                    "disclosure_text": existing.get("disclosure_text"),
+                }
+                new_values.update(mapped_updates)
+                if "sale_basis" in mapped_updates and mapped_updates["sale_basis"] is None:
+                    new_values["sale_basis"] = SALE_BASIS_ASSIGNABLE_CONTRACT
+                if new_values["sale_basis"] not in VALID_SALE_BASES:
+                    raise BuyerDistributionValidationError(
+                        f"sale_basis must be one of {', '.join(VALID_SALE_BASES)}"
+                    )
+                new_values["contract_key"] = new_contract_key
+
+                material = False
+                for column in (
+                    "lead_id", "contract_document_id", "contract_key",
+                    "buyer_asking_price_cents", "property_description",
+                    "estimated_arv_cents", "estimated_renovation_cents",
+                    "buyer_earnest_money_cents", "closing_deadline",
+                    "property_information", "additional_terms", "sale_basis",
+                    "disclosure_text",
+                ):
+                    old = existing.get(column)
+                    if column in self._MONEY_FIELD_COLUMNS and old is not None:
+                        old = int(old)
+                    if old != new_values.get(column):
+                        material = True
+                        break
+                if list(existing["lead_ids"]) != coverage:
+                    material = True
+
+                prepared_docs: Optional[list[dict]] = None
+                docs_changed = False
+                if docs_provided:
+                    prepared_docs = await self._prepare_approved_documents(
+                        conn, fields["approved_document_ids"], coverage, org, allow_sensitive,
+                    )
+                    old_doc_ids = [
+                        d.get("document_id") for d in existing.get("approved_documents", [])
+                    ]
+                    new_doc_ids = [d["document_id"] for d in prepared_docs]
+                    docs_changed = old_doc_ids != new_doc_ids
+
+                if material or docs_changed:
+                    version = int(existing.get("version") or 1) + 1
+                    updated_at = now
+                else:
+                    version = int(existing.get("version") or 1)
+                    updated_at = existing.get("updated_at") or now
+
+                await conn.execute(
+                    """
+                    UPDATE buyer_distributions
+                    SET lead_id = $2, contract_document_id = $3, contract_key = $4,
+                        buyer_asking_price_cents = $5, property_description = $6,
+                        estimated_arv_cents = $7, estimated_renovation_cents = $8,
+                        buyer_earnest_money_cents = $9, closing_deadline = $10,
+                        property_information = $11, additional_terms = $12,
+                        sale_basis = $13, disclosure_text = $14, version = $15,
+                        updated_at = $16
+                    WHERE id = $1 AND deleted_at IS NULL
+                    """,
+                    distribution_id, new_values["lead_id"],
+                    new_values["contract_document_id"], new_values["contract_key"],
+                    new_values["buyer_asking_price_cents"],
+                    new_values["property_description"],
+                    new_values["estimated_arv_cents"],
+                    new_values["estimated_renovation_cents"],
+                    new_values["buyer_earnest_money_cents"],
+                    new_values["closing_deadline"], new_values["property_information"],
+                    new_values["additional_terms"], new_values["sale_basis"],
+                    new_values["disclosure_text"], version, updated_at,
+                )
+
+                if list(existing["lead_ids"]) != coverage:
+                    await conn.execute(
+                        "DELETE FROM buyer_distribution_leads WHERE distribution_id = $1",
+                        distribution_id,
+                    )
+                    for position, covered in enumerate(coverage):
+                        await conn.execute(
+                            """
+                            INSERT INTO buyer_distribution_leads (
+                                distribution_id, lead_id, position
+                            ) VALUES ($1, $2, $3)
+                            """,
+                            distribution_id, covered, position,
+                        )
+
+                if docs_changed and prepared_docs is not None:
+                    await conn.execute(
+                        """
+                        UPDATE buyer_distribution_documents
+                        SET deleted_at = $2
+                        WHERE distribution_id = $1 AND deleted_at IS NULL
+                        """,
+                        distribution_id, now,
+                    )
+                    for doc in prepared_docs:
+                        await conn.execute(
+                            """
+                            INSERT INTO buyer_distribution_documents (
+                                id, distribution_id, document_id, title, filename,
+                                storage_key, is_sensitive, approved_by, approved_at,
+                                created_at
+                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
+                            """,
+                            str(uuid.uuid4()), distribution_id,
+                            doc["document_id"], doc["title"], doc["filename"],
+                            doc["storage_key"], 1 if doc["is_sensitive"] else 0,
+                            actor_id, now,
+                        )
+
+                if material or docs_changed:
+                    invalidate_coverage = list(set(existing["lead_ids"]) | set(coverage))
+            else:
+                coverage = list(requested_coverage) if requested_coverage is not None else [lead_id]
+                if not coverage:
+                    coverage = [lead_id]
+                if lead_id not in coverage:
+                    coverage.insert(0, lead_id)
+                await self._validate_coverage_leads(conn, coverage, org)
+                contract_document_id = (
+                    mapped_updates.get("contract_document_id")
+                    if "contract_document_id" in mapped_updates
+                    else await self._resolve_contract_document_id(lead_id, org)
+                )
+                contract_key = "|".join(sorted(coverage)) if len(coverage) > 1 else coverage[0]
+                existing_key = await conn.fetchrow(
+                    """
+                    SELECT id FROM buyer_distributions
+                    WHERE contract_key = $1 AND deleted_at IS NULL
+                    """,
+                    contract_key,
+                )
+                if existing_key is not None:
+                    raise BuyerDistributionValidationError(
+                        "A buyer-facing distribution already exists for this contract."
+                    )
+                distribution_id = str(uuid.uuid4())
+                new_values = {
+                    "lead_id": lead_id,
+                    "contract_document_id": contract_document_id,
+                    "contract_key": contract_key,
+                    "buyer_asking_price_cents": mapped_updates.get("buyer_asking_price_cents"),
+                    "property_description": mapped_updates.get("property_description"),
+                    "estimated_arv_cents": mapped_updates.get("estimated_arv_cents"),
+                    "estimated_renovation_cents": mapped_updates.get("estimated_renovation_cents"),
+                    "buyer_earnest_money_cents": mapped_updates.get("buyer_earnest_money_cents"),
+                    "closing_deadline": mapped_updates.get("closing_deadline"),
+                    "property_information": mapped_updates.get("property_information"),
+                    "additional_terms": mapped_updates.get("additional_terms"),
+                    "sale_basis": mapped_updates.get("sale_basis") or SALE_BASIS_ASSIGNABLE_CONTRACT,
+                    "disclosure_text": mapped_updates.get("disclosure_text"),
+                }
+                if new_values["sale_basis"] not in VALID_SALE_BASES:
+                    raise BuyerDistributionValidationError(
+                        f"sale_basis must be one of {', '.join(VALID_SALE_BASES)}"
+                    )
+                await conn.execute(
+                    """
+                    INSERT INTO buyer_distributions (
+                        id, organization_id, lead_id, contract_document_id,
+                        contract_key, buyer_asking_price_cents,
+                        property_description, estimated_arv_cents,
+                        estimated_renovation_cents, buyer_earnest_money_cents,
+                        closing_deadline, property_information, additional_terms,
+                        sale_basis, disclosure_text, version, created_by,
+                        created_at, updated_at
+                    ) VALUES (
+                        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+                        $14, $15, 1, $16, $17, $17
+                    )
+                    """,
+                    distribution_id, org, new_values["lead_id"],
+                    new_values["contract_document_id"], new_values["contract_key"],
+                    new_values["buyer_asking_price_cents"],
+                    new_values["property_description"], new_values["estimated_arv_cents"],
+                    new_values["estimated_renovation_cents"],
+                    new_values["buyer_earnest_money_cents"],
+                    new_values["closing_deadline"], new_values["property_information"],
+                    new_values["additional_terms"], new_values["sale_basis"],
+                    new_values["disclosure_text"], actor_id, now,
+                )
+                for position, covered in enumerate(coverage):
+                    await conn.execute(
+                        """
+                        INSERT INTO buyer_distribution_leads (
+                            distribution_id, lead_id, position
+                        ) VALUES ($1, $2, $3)
+                        """,
+                        distribution_id, covered, position,
+                    )
+                if docs_provided:
+                    prepared_docs = await self._prepare_approved_documents(
+                        conn, fields["approved_document_ids"], coverage, org, allow_sensitive,
+                    )
+                    for doc in prepared_docs:
+                        await conn.execute(
+                            """
+                            INSERT INTO buyer_distribution_documents (
+                                id, distribution_id, document_id, title, filename,
+                                storage_key, is_sensitive, approved_by, approved_at,
+                                created_at
+                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
+                            """,
+                            str(uuid.uuid4()), distribution_id,
+                            doc["document_id"], doc["title"], doc["filename"],
+                            doc["storage_key"], 1 if doc["is_sensitive"] else 0,
+                            actor_id, now,
+                        )
+                invalidate_coverage = []
+
+            if invalidate_coverage:
+                # A material edit invalidates existing approvals: any active
+                # pending blast for a covered lead returns to awaiting_approval
+                # with its snapshot cleared so stale approved content can never
+                # dispatch silently.
+                await conn.execute(
+                    """
+                    UPDATE blast_queue
+                    SET status = 'awaiting_approval', subject = NULL, html_body = NULL,
+                        snapshot_json = NULL, attachments_json = NULL,
+                        buyer_asking_price_cents = NULL, preview_hash = NULL,
+                        approved_by = NULL, approved_at = NULL, started_at = NULL,
+                        error = CASE WHEN status = 'pending'
+                            THEN 'Buyer-facing terms changed — review before sending'
+                            ELSE error END
+                    WHERE lead_id = ANY($1::TEXT[])
+                      AND status IN ('awaiting_approval', 'pending')
+                    """,
+                    invalidate_coverage,
+                )
+
+        return await self.get_distribution_for_lead(lead_id, organization_id=organization_id)
+
+    async def _coverage_addresses(self, distribution: Optional[dict]) -> list[str]:
+        if distribution is None:
+            return []
+        lead_ids = distribution.get("lead_ids") or []
+        rows = await self.db.fetch(
+            """
+            SELECT l.id, l.address
+            FROM buyer_distribution_leads dl
+            JOIN leads l ON l.id = dl.lead_id
+            WHERE dl.distribution_id = $1 AND l.deleted_at IS NULL
+            ORDER BY dl.position ASC, l.id ASC
+            """,
+            distribution["id"],
+        )
+        addr_by_id = {r["id"]: r.get("address") for r in rows}
+        if not addr_by_id:
+            addr_by_id = {distribution["lead_id"]: None}
+            lead_row = await self.db.fetchrow(
+                "SELECT id, address FROM leads WHERE id = $1 AND deleted_at IS NULL",
+                distribution["lead_id"],
+            )
+            if lead_row is not None:
+                addr_by_id[lead_row["id"]] = lead_row.get("address")
+        ordered_ids = lead_ids or list(addr_by_id.keys())
+        addresses = [addr_by_id.get(lid) for lid in ordered_ids]
+        return [addr for addr in addresses if addr]
+
+    async def _build_blast_preview_context(
+        self, row: dict, organization_id: Optional[str] = None
+    ) -> tuple[dict, Optional[dict]]:
+        """Build the exact preview payload (and snapshot for awaiting rows)."""
+        status = row.get("status") or "awaiting_approval"
+        recipient_count = int(row.get("recipient_count") or 0)
+        stored_snapshot_raw = row.get("snapshot_json")
+
+        if stored_snapshot_raw and status != "awaiting_approval":
+            try:
+                snapshot = json.loads(stored_snapshot_raw)
+            except Exception:
+                snapshot = {}
+            subject = row.get("subject") or ""
+            html_body = row.get("html_body") or ""
+            price_cents = snapshot.get("buyer_asking_price_cents")
+            attachments = [
+                {
+                    "document_id": a.get("document_id"),
+                    "title": a.get("title"),
+                    "filename": a.get("filename") or "document.pdf",
+                    "is_sensitive": bool(a.get("is_sensitive")),
+                }
+                for a in (snapshot.get("attachments") or [])
+            ]
+            preview = {
+                "blast_id": row["id"],
+                "lead_id": row.get("lead_id"),
+                "lead_addresses": snapshot.get("addresses") or [],
+                "status": status,
+                "recipient_count": recipient_count,
+                "subject": subject,
+                "html_body": html_body,
+                "buyer_asking_price": cents_to_dollars(price_cents),
+                "buyer_asking_price_display": format_cents_display(price_cents) or "Not set",
+                "selected_attachments": attachments,
+                "missing_required_fields": [],
+                "can_approve": False,
+                "preview_hash": row.get("preview_hash") or compute_preview_hash(
+                    subject, html_body, snapshot
+                ),
+                "distribution": None,
+                "available_documents": [],
+            }
+            return preview, None
+
+        org = organization_id or row.get("organization_id")
+        distribution = await self.get_distribution_for_lead(row["lead_id"], organization_id=org)
+        lead_addresses = await self._coverage_addresses(distribution)
+        if not lead_addresses:
+            lead = await self.db.fetchrow(
+                "SELECT id, address FROM leads WHERE id = $1 AND deleted_at IS NULL",
+                row["lead_id"],
+            )
+            if lead is not None and lead.get("address"):
+                lead_addresses = [lead["address"]]
+        approved_docs = distribution.get("approved_documents", []) if distribution else []
+        snapshot = build_distribution_snapshot(
+            distribution, lead_addresses, approved_docs,
+            distribution_version=distribution.get("version") if distribution else None,
+        )
+        subject, html_body = render_blast_email(snapshot)
+        preview_hash = compute_preview_hash(subject, html_body, snapshot)
+        price_cents = snapshot.get("buyer_asking_price_cents")
+        missing: list[str] = []
+        if price_cents is None or int(price_cents) <= 0:
+            missing.append(MISSING_BUYER_ASKING_PRICE)
+        if recipient_count <= 0:
+            missing.append(MISSING_RECIPIENTS)
+        attachments = [
+            {
+                "document_id": a.get("document_id"),
+                "title": a.get("title"),
+                "filename": a.get("filename") or "document.pdf",
+                "is_sensitive": bool(a.get("is_sensitive")),
+            }
+            for a in (snapshot.get("attachments") or [])
+        ]
+        available = (
+            distribution.get("available_documents")
+            if distribution else await self._list_available_documents([row["lead_id"]], org)
+        )
+        preview = {
+            "blast_id": row["id"],
+            "lead_id": row["lead_id"],
+            "lead_addresses": lead_addresses,
+            "status": status,
+            "recipient_count": recipient_count,
+            "subject": subject,
+            "html_body": html_body,
+            "buyer_asking_price": cents_to_dollars(price_cents),
+            "buyer_asking_price_display": format_cents_display(price_cents) or "Not set",
+            "selected_attachments": attachments,
+            "missing_required_fields": missing,
+            "can_approve": status == "awaiting_approval" and not missing,
+            "preview_hash": preview_hash,
+            "distribution": distribution,
+            "available_documents": available or [],
+        }
+        return preview, snapshot
+
+    async def preview_blast(
+        self, blast_id: str, organization_id: Optional[str] = None
+    ) -> Optional[dict]:
+        """Preview exact buyer-blast content + missing required information."""
+        row = await self._load_blast_row(blast_id, organization_id)
+        if row is None:
+            return None
+        preview, _snapshot = await self._build_blast_preview_context(row, organization_id)
+        return preview
+
+    # ==========================================================================
     # BLAST QUEUE (approval gate + background task dispatch)
     # ==========================================================================
 
@@ -1219,6 +2002,13 @@ class BuyerService:
             lead["address"], organization_id=organization_id
         )
 
+        # Associate the queue item with the lead's buyer-facing distribution.
+        # A blank distribution (asking price NULL) is created on demand so the
+        # admin sees the missing buyer-facing terms during approval review; the
+        # acquisition offer price is never copied into it.
+        distribution = await self._ensure_distribution_for_lead(lead_id, lead=lead)
+        distribution_id = distribution["id"] if distribution else None
+
         blast_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
         blast_org = lead["organization_id"]
@@ -1243,15 +2033,15 @@ class BuyerService:
                 """
                 INSERT INTO blast_queue (
                     id, lead_id, organization_id, status,
-                    recipient_count, sent_count, created_at
-                ) VALUES ($1, $2, $3, 'awaiting_approval', $4, 0, $5)
+                    recipient_count, sent_count, created_at, distribution_id
+                ) VALUES ($1, $2, $3, 'awaiting_approval', $4, 0, $5, $6)
                 ON CONFLICT (lead_id) WHERE status IN
                     ('awaiting_approval', 'pending', 'in_progress')
                     AND lead_id IS NOT NULL
                 DO NOTHING
                 RETURNING id, lead_id, organization_id, status, recipient_count, created_at
                 """,
-                blast_id, lead_id, blast_org, len(buyers), now,
+                blast_id, lead_id, blast_org, len(buyers), now, distribution_id,
             )
             if row is None:
                 # Lost the race (or an active blast already existed): echo the
@@ -1304,9 +2094,9 @@ class BuyerService:
                     organization_id=blast_org,
                     title="Buyer blast awaiting approval",
                     body=(
-                        f"The signed contract for "
+                        f"The property at "
                         f"{lead['address'] or 'the property'} matched "
-                        f"{len(buyers)} buyer(s). Approve it to send."
+                        f"{len(buyers)} buyer(s). Review buyer-facing pricing and approve it to send."
                     ),
                     entity_type="lead",
                     entity_id=lead_id,
@@ -1345,15 +2135,27 @@ class BuyerService:
         blast_id: str,
         organization_id: Optional[str] = None,
         background_tasks: Optional[BackgroundTasks] = None,
+        actor_id: Optional[str] = None,
+        preview_hash: Optional[str] = None,
     ) -> Optional[dict]:
         """
-        Approve a queued blast and dispatch the email worker.
+        Approve a queued blast, snapshot the approved buyer-facing content,
+        and dispatch the email worker.
 
         Admin-only (enforced by the router). The CAS on `status` means only one
         approval can win, so a double-click or two admins cannot double-send.
         A blast with zero matched buyers stays in the queue but cannot be
         approved — the history table disables the button and this raises a
         state error if called anyway.
+
+        Approval requires a complete buyer-facing distribution (a positive
+        buyer-facing asking price; the acquisition offer price is never a
+        substitute). When `preview_hash` is supplied it must match the current
+        preview: if the terms were edited after the admin previewed them the
+        approval is rejected until the admin reviews the updated preview.
+        The rendered subject/body, term values, and attachment references are
+        stored on the blast row so the worker dispatches exactly what was
+        approved, even if the distribution changes afterwards.
 
         Returns the blast row (status 'pending'), or None when the blast does
         not exist / is out of the caller's organization.
@@ -1368,24 +2170,67 @@ class BuyerService:
                 "approving it."
             )
 
+        preview, snapshot = await self._build_blast_preview_context(row, organization_id)
+        missing = preview.get("missing_required_fields") or []
+        if missing:
+            labels = {
+                MISSING_BUYER_ASKING_PRICE: "buyer-facing asking price",
+                MISSING_RECIPIENTS: "matched recipients",
+            }
+            missing_text = ", ".join(labels.get(field, field) for field in missing)
+            raise BuyerBlastStateError(
+                "Cannot approve blast — missing required buyer-facing information: "
+                f"{missing_text}. Review and save the buyer-facing distribution first."
+            )
+        if snapshot is None:
+            raise BuyerBlastStateError(
+                "Buyer-facing terms must be reviewed and approved before sending."
+            )
+        current_hash = preview.get("preview_hash")
+        if preview_hash and current_hash and preview_hash != current_hash:
+            raise BuyerBlastStateError(
+                "Buyer-facing terms changed since this preview was generated — "
+                "review the updated preview before approving."
+            )
+
+        snapshot_json = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), default=str)
+        attachments_json = json.dumps(
+            snapshot.get("attachments") or [], sort_keys=True, separators=(",", ":"), default=str
+        )
+        now = datetime.now(timezone.utc).isoformat()
+
         if organization_id:
             changed = await self.db.execute(
                 """
                 UPDATE blast_queue
-                SET status = 'pending'
+                SET status = 'pending', error = NULL,
+                    distribution_id = $2, subject = $3, html_body = $4,
+                    snapshot_json = $5, attachments_json = $6,
+                    buyer_asking_price_cents = $7, preview_hash = $8,
+                    approved_by = $9, approved_at = $10
                 WHERE id = $1 AND status = 'awaiting_approval'
-                  AND organization_id = $2
+                  AND organization_id = $11
                 """,
-                blast_id, organization_id,
+                blast_id, snapshot.get("distribution_id"), preview.get("subject"),
+                preview.get("html_body"), snapshot_json, attachments_json,
+                snapshot.get("buyer_asking_price_cents"), current_hash,
+                actor_id, now, organization_id,
             )
         else:
             changed = await self.db.execute(
                 """
                 UPDATE blast_queue
-                SET status = 'pending'
+                SET status = 'pending', error = NULL,
+                    distribution_id = $2, subject = $3, html_body = $4,
+                    snapshot_json = $5, attachments_json = $6,
+                    buyer_asking_price_cents = $7, preview_hash = $8,
+                    approved_by = $9, approved_at = $10
                 WHERE id = $1 AND status = 'awaiting_approval'
                 """,
-                blast_id,
+                blast_id, snapshot.get("distribution_id"), preview.get("subject"),
+                preview.get("html_body"), snapshot_json, attachments_json,
+                snapshot.get("buyer_asking_price_cents"), current_hash,
+                actor_id, now,
             )
         if int(changed.split()[-1]) == 0:
             # Lost a concurrent approval/cancel race.
@@ -1465,7 +2310,10 @@ class BuyerService:
         row = await self.db.fetchrow(
             f"""
             SELECT id, lead_id, organization_id, status, recipient_count,
-                   sent_count, created_at, started_at, completed_at
+                   sent_count, created_at, started_at, completed_at,
+                   distribution_id, subject, html_body, snapshot_json,
+                   attachments_json, buyer_asking_price_cents, preview_hash,
+                   approved_by, approved_at, error
             FROM blast_queue
             WHERE id = $1{org_clause}
             """,

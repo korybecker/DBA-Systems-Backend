@@ -1230,9 +1230,34 @@ class MarketingService:
         ceiling (files that would overflow are logged and skipped). Otherwise
         the legacy single uploaded PDF is attached when present. Returns None
         when there is nothing to attach.
+
+        Buyer broadcasts (kind='buyer_broadcast') NEVER attach generated
+        marketing_entry_documents (agent contracts/purchase agreements): a
+        general buyer blast only carries the explicitly uploaded buyer-facing
+        flier (`document_storage_key`). This keeps original/contract documents
+        restricted by default in the Marketing distribution path as well.
         """
         from core.storage import get_storage
         from resend.service import ResendService
+
+        if entry.get("kind") == "buyer_broadcast":
+            if entry.get("document_storage_key"):
+                try:
+                    pdf_bytes = await get_storage().get_object(entry["document_storage_key"])
+                except Exception as exc:  # pragma: no cover - storage failure path
+                    logger.error(
+                        "Marketing entry %s: buyer flier fetch failed: %s",
+                        entry["id"], type(exc).__name__,
+                    )
+                    return None
+                if not pdf_bytes:
+                    return None
+                return [
+                    ResendService.attachment(
+                        entry.get("document_filename") or "document.pdf", pdf_bytes
+                    )
+                ]
+            return None
 
         rows = await self.db.fetch(
             """
