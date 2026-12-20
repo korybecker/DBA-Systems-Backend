@@ -521,15 +521,20 @@ class EventService:
         )
         return [dict(row) for row in rows], total or 0
 
-    async def _fetch_event(self, event_id: str, include_buyer_events: bool = True, include_lead_events: bool = True, include_agent_events: bool = True) -> dict | None:
+    async def _fetch_event(self, event_id: str, include_buyer_events: bool = True, include_lead_events: bool = True, include_agent_events: bool = True, organization_id: str | None = None) -> dict | None:
         """Shared SELECT for the event response shape (notes maps outcome_notes)."""
         buyer_clause = _event_domain_clause(include_lead_events, include_agent_events, include_buyer_events)
+        org_clause = ""
+        params: list = [event_id]
+        if organization_id:
+            org_clause = " AND organization_id = $2"
+            params.append(organization_id)
         row = await self.db.fetchrow(
             f"""
             SELECT {_EVENT_COLS}
-            FROM events WHERE id = $1{buyer_clause}
+            FROM events WHERE id = $1{buyer_clause}{org_clause}
             """,
-            event_id
+            *params
         )
         return dict(row) if row else None
 
@@ -585,6 +590,7 @@ class EventService:
                 include_buyer_events=include_buyer_events,
                 include_lead_events=include_lead_events,
                 include_agent_events=include_agent_events,
+                organization_id=organization_id,
             )
 
         updates.append(f"updated_at = ${idx}")

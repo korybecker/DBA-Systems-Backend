@@ -1007,7 +1007,7 @@ class CommunicationEligibilityService:
         if not norm_channels:
             norm_channels = [SUPPRESSION_CHANNEL_ALL]
         now = _now()
-        placeholders = ", ".join(f"${idx + 3}" for idx in range(len(norm_channels)))
+        placeholders = ", ".join(f"${idx + 4}" for idx in range(len(norm_channels)))
         params: list = [now, revoked_by, address_key, *norm_channels]
         org_clause = ""
         if organization_id is not None:

@@ -302,7 +302,7 @@ async def _process(blast_id: str, database_url: Optional[str] = None, conn=None)
 
         recipients = await conn.fetch(
             """
-            SELECT r.id, r.buyer_id, r.email, r.name,
+            SELECT r.id, r.buyer_id, r.email,
                    b.full_name AS buyer_full_name,
                    b.organization_id AS buyer_organization_id,
                    b.do_not_contact AS buyer_do_not_contact,

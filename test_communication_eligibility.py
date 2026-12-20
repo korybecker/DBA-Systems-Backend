@@ -1078,3 +1078,33 @@ def test_migration_077_declares_central_tables_and_backfill():
     assert "email_unsubscribes" in sql
     assert "sms_conversations" in sql
     assert "ON CONFLICT DO NOTHING" in sql
+
+
+def test_revoke_suppression_by_address_binds_every_placeholder():
+    """Postgres rejects queries with unbound/duplicate $n placeholders — the
+    fake DB does not, so assert the SQL arity explicitly (regression for the
+    public resubscribe 500)."""
+    import re
+
+    class ArityDB:
+        def __init__(self):
+            self.calls = []
+
+        async def execute(self, query, *params):
+            nums = sorted({int(n) for n in re.findall(r"\$(\d+)", query)})
+            assert nums == list(range(1, len(params) + 1)), (query, params)
+            self.calls.append((query, params))
+            return "UPDATE 1"
+
+    db = ArityDB()
+    svc = CommunicationEligibilityService(db)
+    assert _run(svc.revoke_suppression_by_address(
+        address="a@example.com", channels=(CHANNEL_EMAIL,),
+        organization_id=None, revoked_by="resubscribe",
+    )) == 1
+    assert _run(svc.revoke_suppression_by_address(
+        address="a@example.com", channels=(CHANNEL_EMAIL, CHANNEL_SMS),
+        organization_id="org-1", revoked_by="admin",
+    )) == 1
+    assert len(db.calls) == 2
+

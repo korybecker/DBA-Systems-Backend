@@ -2900,9 +2900,14 @@ class BuyerService:
         )
         if lead is None:
             return None
+        # Cross-org isolation: a tenant admin may only queue blasts for leads
+        # in their own organization (or legacy organization-less shared leads).
+        if organization_id and lead["organization_id"] not in (None, organization_id):
+            return None
 
         buyers = await self.match_buyers_for_lead(
-            lead["address"], organization_id=organization_id
+            lead["address"],
+            organization_id=organization_id or lead["organization_id"],
         )
 
         # Associate the queue item with the lead's buyer-facing distribution.
