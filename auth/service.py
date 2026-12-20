@@ -126,6 +126,7 @@ class AuthService:
                 o.id, o.username, o.password_hash, o.created_at, o.deleted_at,
                 o.email, o.first_name, o.last_name, o.role, o.organization_id,
                 o.is_active, o.prospect_dialer_access, o.agent_dialer_access,
+                o.buyer_dialer_access,
                 org.name AS organization_name, org.is_approved AS organization_is_approved
             FROM operators o
             LEFT JOIN organizations org ON org.id = o.organization_id
@@ -178,6 +179,7 @@ class AuthService:
                 o.organization_id, o.is_active, o.manager_id,
                 TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name,
                 o.prospect_dialer_access, o.agent_dialer_access,
+                o.buyer_dialer_access,
                 org.name AS organization_name, org.is_approved AS organization_is_approved
             FROM operators o
             LEFT JOIN organizations org ON org.id = o.organization_id

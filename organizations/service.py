@@ -91,11 +91,12 @@ class OrganizationService:
                     INSERT INTO operators (
                         id, username, password_hash, created_at, deleted_at,
                         email, first_name, last_name, role, organization_id,
-                        is_active, prospect_dialer_access, agent_dialer_access
+                        is_active, prospect_dialer_access, agent_dialer_access,
+                        buyer_dialer_access
                     )
                     VALUES ($1, $2, $3, $4, NULL,
                             $5, $6, $7, 'admin', $8,
-                            1, 1, 1)
+                            1, 1, 1, 1)
                     """,
                     operator_id, email, password_hash, now,
                     email, first_name.strip(), last_name.strip(), org_id,

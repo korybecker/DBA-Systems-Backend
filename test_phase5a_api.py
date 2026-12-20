@@ -102,6 +102,7 @@ class MockDB:
         self.operators = {}       # id -> row
         self.organizations = {}   # id -> row
         self.lists = {}           # id -> row
+        self.audit_log = []       # admin_audit_log rows
 
     def acquire(self):
         return MockAcquire(self)
@@ -114,7 +115,7 @@ class MockDB:
         }
 
     def add_operator(self, op_id, username, password, role="admin", org_id=None,
-                     active=1, prospect=1, agent=1, email=None,
+                     active=1, prospect=1, agent=1, buyer=None, email=None,
                      first_name="Test", last_name="User", manager_id=None):
         self.operators[op_id] = {
             "id": op_id, "username": username, "password_hash": _hash(password),
@@ -122,6 +123,7 @@ class MockDB:
             "email": email, "first_name": first_name, "last_name": last_name,
             "role": role, "organization_id": org_id, "is_active": active,
             "prospect_dialer_access": prospect, "agent_dialer_access": agent,
+            "buyer_dialer_access": prospect if buyer is None else buyer,
             "receives_inbound_calls": 1,
             "manager_id": manager_id,
         }
@@ -234,6 +236,20 @@ class MockDB:
                 ):
                     return op["id"]
             return None
+        # admin.service.update_employee last-active-admin guard
+        if "SELECT COUNT(*) FROM operators" in q and "role = 'admin'" in q:
+            target_id, org_id = params[0], params[1]
+            count = 0
+            for op in self.operators.values():
+                if (
+                    op["deleted_at"] is None
+                    and op["id"] != target_id
+                    and op.get("role") == "admin"
+                    and op.get("is_active")
+                    and op.get("organization_id") == org_id
+                ):
+                    count += 1
+            return count
         raise AssertionError(f"Unexpected fetchval: {q}")
 
     async def fetch(self, query, *params):
@@ -276,6 +292,15 @@ class MockDB:
             return [dict(l) for l in self.lists.values() if l.get("claimed_by_user_id")]
         if "FROM campaign_lists WHERE claimed_by_user_id" in q:
             return [dict(l) for l in self.lists.values() if l.get("claimed_by_user_id") == params[0]]
+        # admin.service.list_audit_log
+        if "FROM admin_audit_log" in q:
+            org_id, target_id, limit = params[0], params[1], params[2]
+            rows = [
+                dict(a) for a in reversed(self.audit_log)
+                if (org_id is None or a.get("organization_id") == org_id)
+                and (target_id is None or a.get("target_operator_id") == target_id)
+            ]
+            return rows[:limit]
         raise AssertionError(f"Unexpected fetch: {q}")
 
     async def execute(self, query, *params):
@@ -297,12 +322,13 @@ class MockDB:
                     "email": params[4], "first_name": params[5], "last_name": params[6],
                     "role": "admin", "organization_id": params[7], "is_active": 1,
                     "prospect_dialer_access": 1, "agent_dialer_access": 1,
+                    "buyer_dialer_access": 1,
                     "receives_inbound_calls": 1,
                 }
             else:
                 # admin.service: params id, username, password_hash, created_at,
                 # email, first, last, role, org_id, prospect_access, agent_access,
-                # manager_id
+                # manager_id, buyer_access
                 self.operators[params[0]] = {
                     "id": params[0], "username": params[1], "password_hash": params[2],
                     "created_at": str(params[3]), "deleted_at": None,
@@ -311,7 +337,18 @@ class MockDB:
                     "prospect_dialer_access": params[9], "agent_dialer_access": params[10],
                     "receives_inbound_calls": 1,
                     "manager_id": params[11] if len(params) > 11 else None,
+                    "buyer_dialer_access": params[12] if len(params) > 12 else 0,
                 }
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO admin_audit_log"):
+            # params: id, org_id, actor_id, actor_username, target_id,
+            # target_username, action, changes_json, created_at
+            self.audit_log.append({
+                "id": params[0], "organization_id": params[1],
+                "actor_operator_id": params[2], "actor_username": params[3],
+                "target_operator_id": params[4], "target_username": params[5],
+                "action": params[6], "changes": params[7], "created_at": params[8],
+            })
             return "INSERT 0 1"
         if "UPDATE campaign_lists SET claimed_by_user_id = $1, claimed_at = $2" in q:
             lst = self.lists[params[2]]
@@ -332,15 +369,16 @@ class MockDB:
                         lst["claimed_at"] = None
                 return "UPDATE 1"
         if q.startswith("UPDATE operators SET is_active"):
-            # params: new_is_active, new_role, prospect, agent, receives_calls,
-            #         manager_id, id
-            op = self.operators[params[6]]
+            # params: new_is_active, new_role, prospect, agent, buyer,
+            #         receives_calls, manager_id, id
+            op = self.operators[params[7]]
             op["is_active"] = params[0]
             op["role"] = params[1]
             op["prospect_dialer_access"] = params[2]
             op["agent_dialer_access"] = params[3]
-            op["receives_inbound_calls"] = params[4]
-            op["manager_id"] = params[5]
+            op["buyer_dialer_access"] = params[4]
+            op["receives_inbound_calls"] = params[5]
+            op["manager_id"] = params[6]
             return "UPDATE 1"
         raise AssertionError(f"Unexpected execute: {q}")
 
@@ -445,6 +483,34 @@ def _scenario():
     r = client.post("/api/lists/austin-agents/claim", headers=caller3_h)
     assert r.status_code == 403, r.text
 
+    # 6b. Independent buyer scope: disposition-only employee claims BUYER lists
+    #     but not PROSPECT/AGENT lists; acquisition-only employee (prospect yes,
+    #     buyer no) cannot claim BUYER lists.
+    db.add_list("buyer-active-deals", list_type="BUYER")
+    db.add_list("buyer-nurture", list_type="BUYER")
+    db.add_operator("disp-1", "disp@example.com", "Disp12345!", role="employee",
+                    org_id="org-1", prospect=0, agent=0, buyer=1,
+                    email="disp@example.com")
+    disp_h = _login_headers(client, "disp@example.com", "Disp12345!")
+    r = client.get("/api/auth/me", headers=disp_h)
+    assert r.status_code == 200, r.text
+    assert r.json()["buyer_dialer_access"] is True
+    assert r.json()["prospect_dialer_access"] is False
+    assert r.json()["agent_dialer_access"] is False
+    r = client.post("/api/lists/buyer-active-deals/claim", headers=disp_h)
+    assert r.status_code == 200, r.text
+    r = client.post("/api/lists/austin-prospects/claim", headers=disp_h)
+    assert r.status_code == 403, r.text
+    r = client.post("/api/lists/austin-agents/claim", headers=disp_h)
+    assert r.status_code == 403, r.text
+
+    db.add_operator("acq-1", "acq@example.com", "Acq12345!", role="employee",
+                    org_id="org-1", prospect=1, agent=0, buyer=0,
+                    email="acq@example.com")
+    acq_h = _login_headers(client, "acq@example.com", "Acq12345!")
+    r = client.post("/api/lists/buyer-nurture/claim", headers=acq_h)
+    assert r.status_code == 403, r.text
+
     # 7. Non-owner unclaim -> 403; admin force release -> 200
     r = client.post("/api/lists/dallas-off-market/unclaim", headers=caller2_h)
     assert r.status_code == 403, r.text
@@ -477,9 +543,37 @@ def _scenario():
     assert r.status_code == 201, r.text
     assert r.json()["role"] == "employee"
     assert r.json()["agent_dialer_access"] is False
+    # Buyer access is opt-in for new accounts (not auto-granted).
+    assert r.json()["buyer_dialer_access"] is False
     new_id = r.json()["id"]
     # New accounts are inbound-call-eligible by default.
     assert r.json()["receives_inbound_calls"] is True
+
+    # 10a. Buyers scope is independently configurable + change is audited
+    r = client.patch(f"/api/admin/team/{new_id}", headers=admin_h,
+                     json={"buyer_dialer_access": True})
+    assert r.status_code == 200, r.text
+    assert r.json()["buyer_dialer_access"] is True
+    r = client.get(f"/api/admin/audit-log?target_operator_id={new_id}", headers=admin_h)
+    assert r.status_code == 200, r.text
+    entries = r.json()
+    buyer_entries = [
+        e for e in entries
+        if e["action"] == "employee.updated" and "buyer_dialer_access" in e["changes"]
+    ]
+    assert buyer_entries, entries
+    assert buyer_entries[0]["changes"]["buyer_dialer_access"]["from"] is False
+    assert buyer_entries[0]["changes"]["buyer_dialer_access"]["to"] is True
+    assert buyer_entries[0]["actor_username"] == "admin"
+    # Non-admins cannot read the audit trail.
+    r = client.get("/api/admin/audit-log", headers=disp_h)
+    assert r.status_code == 403, r.text
+
+    # 10c. Last active admin cannot be demoted (lockout protection)
+    r = client.patch("/api/admin/team/admin-1", headers=admin_h, json={"role": "employee"})
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"]["type"] == "https://dba-system.example.com/errors/conflict"
+    assert db.operators["admin-1"]["role"] == "admin"
 
     # 10b. Inbound-call eligibility can be opted out (app/ops admin case)
     r = client.patch(f"/api/admin/team/{new_id}", headers=admin_h,

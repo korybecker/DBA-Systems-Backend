@@ -7,7 +7,8 @@ Rules (per Phase 5A design):
 - An employee may hold at most MAX_ACTIVE_CLAIMS claimed lists at once,
   across both Prospect and Agent lists. Admins are exempt from the cap.
 - Non-admin roles may only claim list types covered by their access scopes
-  (prospect_dialer_access / agent_dialer_access). Admins bypass scope checks.
+  (prospect_dialer_access / agent_dialer_access / buyer_dialer_access).
+  Admins bypass scope checks.
 - Claims are atomic: the UPDATE only succeeds while the list is unclaimed,
   so two callers can never claim the same list concurrently.
 - Unclaiming is allowed for the claim owner; admins may force-release any list.
@@ -122,6 +123,22 @@ class ListClaimService:
             raise ListNotFoundError(lst.get("id"))
 
     @staticmethod
+    def _scope_denial(list_type: str, user: dict) -> Optional[str]:
+        """Return the missing scope label for a non-admin caller, else None.
+
+        AGENT lists need agent_dialer_access, BUYER lists need
+        buyer_dialer_access, and everything else is a prospect list.
+        """
+        if user.get("role") == ROLE_ADMIN:
+            return None
+        normalized = (list_type or "PROSPECT").upper()
+        if normalized == "AGENT":
+            return None if user.get("agent_dialer_access", False) else "agent"
+        if normalized == "BUYER":
+            return None if user.get("buyer_dialer_access", False) else "buyer"
+        return None if user.get("prospect_dialer_access", False) else "prospect"
+
+    @staticmethod
     def _display_name(user: dict) -> str:
         full = f"{user.get('first_name') or ''} {user.get('last_name') or ''}".strip()
         return full or user.get("username") or "Unknown"
@@ -138,16 +155,12 @@ class ListClaimService:
         existing duplicate rows first.
 
         Admins bypass the dialer-scope gate; everyone else needs the scope
-        matching the list type (agent vs prospect).
+        matching the list type (agent, buyer, or prospect).
         """
-        is_admin = user.get("role") == ROLE_ADMIN
         normalized_type = (list_type or "PROSPECT").upper()
-
-        if not is_admin:
-            if normalized_type == "AGENT" and not user.get("agent_dialer_access", True):
-                raise ScopeForbiddenError("agent")
-            if normalized_type != "AGENT" and not user.get("prospect_dialer_access", True):
-                raise ScopeForbiddenError("prospect")
+        denial = self._scope_denial(normalized_type, user)
+        if denial:
+            raise ScopeForbiddenError(denial)
 
         clean_name = " ".join(str(name or "").split())
         if not clean_name:
@@ -217,10 +230,9 @@ class ListClaimService:
                 # Scope gate for non-admin roles (admins dial everything).
                 if not is_admin:
                     list_type = (lst.get("list_type") or "PROSPECT").upper()
-                    if list_type == "AGENT" and not user.get("agent_dialer_access", True):
-                        raise ScopeForbiddenError("agent")
-                    if list_type != "AGENT" and not user.get("prospect_dialer_access", True):
-                        raise ScopeForbiddenError("prospect")
+                    denial = self._scope_denial(list_type, user)
+                    if denial:
+                        raise ScopeForbiddenError(denial)
 
                     # Max-N active-claims cap folded INTO the atomic claim: the
                     # count is evaluated by the same statement that grants the

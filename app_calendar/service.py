@@ -27,6 +27,8 @@ class CalendarService:
         month: int,
         organization_id: str | None = None,
         include_buyer_events: bool = True,
+        include_lead_events: bool = True,
+        include_agent_events: bool = True,
     ) -> dict:
         """
         Fetch all events in the given calendar month, grouped by date.
@@ -37,8 +39,8 @@ class CalendarService:
         strikethrough styling). Only trashed events (deleted_at IS NOT NULL)
         and events linked to soft-deleted leads or soft-deleted buyers are
         excluded; restoring the buyer/lead makes its events visible again.
-        include_buyer_events=False hides buyer follow-ups from callers without
-        prospect scope (admins bypass).
+        include_lead_events / include_agent_events / include_buyer_events
+        restrict calendar rows to domains the caller can access (admins bypass).
         Returns a dict matching CalendarResponse:
         year, month, days (date -> list of CalendarDayItem-shaped dicts),
         total_count, day_counts.
@@ -54,7 +56,16 @@ class CalendarService:
 
         # P1-5: tenant scope
         org_clause = " AND e.organization_id = $3" if organization_id else ""
-        buyer_scope_clause = "" if include_buyer_events else " AND e.buyer_id IS NULL"
+        # Domain-scope clauses: callers only see events for domains they can
+        # access (prospect/agent/buyer); admins bypass all scopes.
+        scope_clauses = ""
+        if not include_lead_events:
+            scope_clauses += " AND e.lead_id IS NULL"
+        if not include_agent_events:
+            scope_clauses += " AND e.agent_id IS NULL"
+        if not include_buyer_events:
+            scope_clauses += " AND e.buyer_id IS NULL"
+        buyer_scope_clause = scope_clauses
         params = [start_date, end_date, organization_id] if organization_id else [start_date, end_date]
 
         rows = await self.db.fetch(

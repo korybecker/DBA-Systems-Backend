@@ -1178,7 +1178,9 @@ class SmsService:
         if kind == "agent":
             return bool(user.get("agent_dialer_access"))
         if kind == "buyer":
-            return False  # buyer sends require the admin role
+            # Buyer *bulk* texts remain an administrator-only capability
+            # (Task 0.8 §7); 1:1 buyer texts follow buyer_dialer_access.
+            return False
         return False
 
     async def _variables_for(
@@ -2095,6 +2097,7 @@ class SmsService:
         kind_filter: Optional[str] = None,
         entity_kind: Optional[str] = None,
         entity_id: Optional[str] = None,
+        allowed_kinds: Optional[list[str]] = None,
     ) -> tuple[list[dict], int]:
         """Paginated conversations, newest last_message_at first, each with
         the operator's unread count and the latest message preview.
@@ -2121,6 +2124,12 @@ class SmsService:
         if organization_id:
             where.append(f"c.organization_id = ${param_idx}")
             params.append(organization_id)
+            param_idx += 1
+        if allowed_kinds is not None:
+            # Task 0.8 §11: conversations are domain-scoped like their entity
+            # (prospect / agent / buyer access), not visible org-wide.
+            where.append(f"c.entity_kind = ANY(${param_idx})")
+            params.append(list(allowed_kinds))
             param_idx += 1
         if kind_filter:
             where.append(f"c.entity_kind = ${param_idx}")
@@ -2226,31 +2235,40 @@ class SmsService:
         organization_id: Optional[str],
         page: int = 1,
         per_page: int = 50,
+        allowed_kinds: Optional[list[str]] = None,
     ) -> Optional[tuple[list[dict], int]]:
         """
         Paginated messages for one thread. Ordered created_at ASC on the wire
         (newest-first internally for pagination). Returns None when the
-        conversation is missing or outside the caller's org scope.
-        """
+        conversation is missing, outside the caller's org scope, or belongs to
+        a domain the caller lacks scope for."""
         per_page = min(max(1, per_page), 100)
         page = max(1, page)
         offset = (page - 1) * per_page
 
-        org_clause = ""
-        params: list = [conversation_id]
         if organization_id:
-            org_clause = " AND organization_id = $2"
-            params.append(organization_id)
-
-        row = await self.db.fetchrow(
-            f"""
-            SELECT id FROM sms_conversations
-            WHERE id = $1 AND deleted_at IS NULL{org_clause}
-            """,
-            *params,
-        )
+            row = await self.db.fetchrow(
+                """
+                SELECT id, entity_kind FROM sms_conversations
+                WHERE id = $1 AND deleted_at IS NULL AND organization_id = $2
+                """,
+                conversation_id,
+                organization_id,
+            )
+        else:
+            row = await self.db.fetchrow(
+                """
+                SELECT id, entity_kind FROM sms_conversations
+                WHERE id = $1 AND deleted_at IS NULL
+                """,
+                conversation_id,
+            )
         if not row:
             return None
+        if allowed_kinds is not None:
+            row_dict = dict(row)
+            if row_dict.get("entity_kind") not in allowed_kinds:
+                return None
 
         total = await self.db.fetchval(
             "SELECT COUNT(*) FROM sms_messages WHERE conversation_id = $1",
@@ -2334,10 +2352,25 @@ class SmsService:
         return row["content_type"], row.get("filename"), data
 
     async def mark_conversation_read(
-        self, conversation_id: str, operator_id: str
+        self,
+        conversation_id: str,
+        operator_id: str,
+        organization_id: Optional[str] = None,
+        allowed_kinds: Optional[list[str]] = None,
     ) -> bool:
         """Upsert the operator's read cursor. Returns False when the
-        conversation is missing or outside scope (router -> 404)."""
+        conversation is missing, outside scope, or in a domain the caller
+        cannot access (router -> 404)."""
+        conv_q = "SELECT id, entity_kind FROM sms_conversations WHERE id = $1 AND deleted_at IS NULL"
+        conv_params: list = [conversation_id]
+        if organization_id:
+            conv_q += " AND organization_id = $2"
+            conv_params.append(organization_id)
+        conv_row = await self.db.fetchrow(conv_q, *conv_params)
+        if not conv_row:
+            return False
+        if allowed_kinds is not None and dict(conv_row).get("entity_kind") not in allowed_kinds:
+            return False
         row = await self.db.fetchrow(
             "SELECT MAX(created_at) AS newest FROM sms_messages WHERE conversation_id = $1",
             conversation_id,
@@ -2356,14 +2389,22 @@ class SmsService:
         return True
 
     async def unread_counts(
-        self, operator_id: str, organization_id: Optional[str]
+        self,
+        operator_id: str,
+        organization_id: Optional[str],
+        allowed_kinds: Optional[list[str]] = None,
     ) -> dict:
-        """{total, by_kind} of inbound messages after the operator's cursor."""
-        org_clause = ""
+        """{total, by_kind} of inbound messages after the operator's cursor,
+        filtered to the domains the caller may access."""
+        clauses: list[str] = []
         params: list = [operator_id]
         if organization_id:
-            org_clause = " AND c.organization_id = $2"
             params.append(organization_id)
+            clauses.append(f"AND c.organization_id = ${len(params)}")
+        if allowed_kinds is not None:
+            params.append(list(allowed_kinds))
+            clauses.append(f"AND c.entity_kind = ANY(${len(params)})")
+        extra = " ".join(clauses)
 
         rows = await self.db.fetch(
             f"""
@@ -2375,7 +2416,7 @@ class SmsService:
             WHERE m.direction = 'inbound'
               AND c.deleted_at IS NULL
               AND (r.last_read_message_at IS NULL OR m.created_at > r.last_read_message_at)
-              {org_clause}
+              {extra}
             GROUP BY c.entity_kind
             """,
             *params,

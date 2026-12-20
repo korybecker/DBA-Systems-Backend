@@ -11,7 +11,8 @@ Covers:
   checks, buyer_id persistence for one-off and recurring series, recurring
   expansion preserving buyer_id, buyer-filtered reads, soft-deleted buyer
   event hiding, include_buyer_events scope filtering.
-- Events router: 201 buyer callback, 422 mutant, 403 without prospect scope,
+- Events router: 201 buyer callback, 422 mutant, 403 without buyer scope
+  (and without the matching domain scope for lead/agent events),
   404 soft-deleted/cross-org buyer, buyer-scoped reads/mutations, RFC 7807.
 - CalendarService: buyer join fields, soft-deleted buyer exclusion, scope.
 """
@@ -53,6 +54,7 @@ ADMIN = {
     "organization_id": "org-1",
     "prospect_dialer_access": True,
     "agent_dialer_access": True,
+    "buyer_dialer_access": True,
 }
 
 PROSPECT_EMPLOYEE = {
@@ -64,6 +66,31 @@ PROSPECT_EMPLOYEE = {
     "organization_id": "org-1",
     "prospect_dialer_access": True,
     "agent_dialer_access": False,
+    "buyer_dialer_access": True,
+}
+
+ACQUISITION_ONLY_EMPLOYEE = {
+    "authenticated": True,
+    "sub": "acq",
+    "username": "acq",
+    "operator_id": "op-acq",
+    "role": "employee",
+    "organization_id": "org-1",
+    "prospect_dialer_access": True,
+    "agent_dialer_access": False,
+    "buyer_dialer_access": False,
+}
+
+BUYER_EMPLOYEE = {
+    "authenticated": True,
+    "sub": "disp",
+    "username": "disp",
+    "operator_id": "op-disp",
+    "role": "employee",
+    "organization_id": "org-1",
+    "prospect_dialer_access": False,
+    "agent_dialer_access": False,
+    "buyer_dialer_access": True,
 }
 
 AGENT_ONLY_EMPLOYEE = {
@@ -75,6 +102,7 @@ AGENT_ONLY_EMPLOYEE = {
     "organization_id": "org-1",
     "prospect_dialer_access": False,
     "agent_dialer_access": True,
+    "buyer_dialer_access": False,
 }
 
 
@@ -285,6 +313,10 @@ class FakeEventsDB:
                 rows = [r for r in rows if r.get(col) == value]
             if "AND e.buyer_id IS NULL AND" in q:
                 rows = [r for r in rows if not r.get("buyer_id")]
+            if "e.lead_id IS NULL" in q:
+                rows = [r for r in rows if not r.get("lead_id")]
+            if "e.agent_id IS NULL" in q:
+                rows = [r for r in rows if not r.get("agent_id")]
             if "b.deleted_at IS NULL" in q:
                 rows = [
                     r for r in rows
@@ -694,22 +726,36 @@ def test_post_buyer_event_mutant_is_rfc7807_422():
     assert body["status"] == 422
 
 
-def test_post_buyer_event_requires_prospect_scope():
+def test_post_buyer_event_requires_buyer_scope():
     db = FakeEventsDB(buyers={"buyer-1": dict(BUYER)})
-    client = make_client(db, AGENT_ONLY_EMPLOYEE)
+    for denied_user in (AGENT_ONLY_EMPLOYEE, ACQUISITION_ONLY_EMPLOYEE):
+        client = make_client(db, denied_user)
+        res = client.post(
+            "/api/events",
+            json={
+                "buyer_id": "buyer-1",
+                "event_time": "2026-12-21T10:00:00",
+                "notes": "Should be denied",
+            },
+        )
+        assert res.status_code == 403
+        body = res.json()["detail"]
+        assert body["type"] == "https://dba-system.example.com/errors/forbidden"
+    assert db.events == {}
 
-    res = client.post(
+    # A disposition-only (buyer-scoped, no prospect access) employee can
+    # create buyer follow-ups.
+    buyer_client = make_client(db, BUYER_EMPLOYEE)
+    ok = buyer_client.post(
         "/api/events",
         json={
             "buyer_id": "buyer-1",
             "event_time": "2026-12-21T10:00:00",
-            "notes": "Should be denied",
+            "notes": "Disposition callback",
         },
     )
-    assert res.status_code == 403
-    body = res.json()["detail"]
-    assert body["type"] == "https://dba-system.example.com/errors/forbidden"
-    assert db.events == {}
+    assert ok.status_code == 201, ok.text
+    assert ok.json()["buyer_id"] == "buyer-1"
 
 
 def test_post_buyer_event_soft_deleted_buyer_is_rfc7807_404():
@@ -752,12 +798,49 @@ def test_get_buyer_events_scope_and_org_boundaries():
     assert ok.status_code == 200
     assert [e["id"] for e in ok.json()["items"]] == ["evt-buyer"]
 
+    # Disposition-only (buyer scoped) sees buyer events too.
+    buyer_client = make_client(db, BUYER_EMPLOYEE)
+    buyer_ok = buyer_client.get("/api/events?buyer_id=buyer-1")
+    assert buyer_ok.status_code == 200
+    assert [e["id"] for e in buyer_ok.json()["items"]] == ["evt-buyer"]
+
     agent_client = make_client(db, AGENT_ONLY_EMPLOYEE)
     denied = agent_client.get("/api/events?buyer_id=buyer-1")
     assert denied.status_code == 403
     assert denied.json()["detail"]["type"] == "https://dba-system.example.com/errors/forbidden"
 
-    # Unfiltered agenda hides buyer events for non-prospect callers.
+    # Acquisition-only (prospect without buyer access) cannot read buyer events
+    # and does not see agent-domain events either (agent scope is denied).
+    acquisition_client = make_client(db, ACQUISITION_ONLY_EMPLOYEE)
+    acq_denied = acquisition_client.get("/api/events?buyer_id=buyer-1")
+    assert acq_denied.status_code == 403
+    acq_denied_agent = acquisition_client.get("/api/events?agent_id=agent-1")
+    assert acq_denied_agent.status_code == 403
+    acq_hidden = acquisition_client.get("/api/events?date=2026-12-21")
+    assert acq_hidden.status_code == 200
+    assert acq_hidden.json()["items"] == []
+
+    # Disposition-only (buyer without prospect/agent access) cannot see
+    # lead-owned seller follow-ups in the agenda (Task 0.8 §5/§11).
+    lead_event = {
+        "id": "evt-lead", "lead_id": "lead-1", "agent_id": None, "buyer_id": None,
+        "event_time": "2026-12-21T09:00:00", "outcome_notes": "Seller callback",
+        "notes": "Seller callback", "status": "Pending", "organization_id": "org-1",
+        "operator_id": "rep", "deleted_at": None, "created_at": "2026-12-20T00:00:00Z",
+        "updated_at": "2026-12-20T00:00:00Z", "recurrence_id": None,
+        "recurrence_start": None, "recurrence_weekdays": None,
+        "recurrence_times": None, "recurrence_until": None,
+        "recurrence_canceled_at": None, "recurrence_occurrence_date": None,
+    }
+    db.events["evt-lead"] = lead_event
+    buyer_client2 = make_client(db, BUYER_EMPLOYEE)
+    buyer_denied_lead = buyer_client2.get("/api/events?lead_id=lead-1")
+    assert buyer_denied_lead.status_code == 403
+    buyer_agenda = buyer_client2.get("/api/events?date=2026-12-21")
+    assert buyer_agenda.status_code == 200
+    assert [e["id"] for e in buyer_agenda.json()["items"]] == ["evt-buyer"]
+
+    # Unfiltered agenda hides buyer events for non-buyer callers.
     hidden = agent_client.get("/api/events?date=2026-12-21")
     assert hidden.status_code == 200
     assert hidden.json()["items"] == []

@@ -77,15 +77,17 @@ class MockDB:
         self.operators = {}   # id -> row
         self.call_logs = {}   # call_sid -> row
 
-    def add_operator(self, op_id, username, role="admin", active=1):
+    def add_operator(self, op_id, username, role="admin", active=1,
+                     prospect=1, agent=1, buyer=0):
         self.operators[op_id] = {
             "id": op_id, "username": username,
             "password_hash": _hash("Password123!"),
             "created_at": _now(), "deleted_at": None,
             "email": f"{username}@example.com", "first_name": "Test",
             "last_name": "User", "role": role, "organization_id": None,
-            "is_active": active, "prospect_dialer_access": 1,
-            "agent_dialer_access": 1, "manager_id": None,
+            "is_active": active, "prospect_dialer_access": prospect,
+            "agent_dialer_access": agent, "buyer_dialer_access": buyer,
+            "manager_id": None,
         }
 
     # ── query emulation ─────────────────────────────────────────────────────
@@ -112,6 +114,17 @@ class MockDB:
         # inbound-call attribution lookup (attribute_inbound_call)
         if "FROM call_logs WHERE call_sid" in q:
             return dict(self.call_logs[params[0]]) if params[0] in self.call_logs else None
+        # recording visibility lookup (recording_sid -> call_log row)
+        if "FROM call_logs WHERE recording_sid" in q:
+            for row in self.call_logs.values():
+                if row.get("recording_sid") == params[0]:
+                    return {
+                        "lead_id": row.get("lead_id"),
+                        "agent_id": row.get("agent_id"),
+                        "buyer_id": row.get("buyer_id"),
+                        "operator_id": row.get("operator_id"),
+                    }
+            return None
         # org-guard lookup for the attribution tenant check (no org on test rows)
         if "SELECT organization_id FROM" in q:
             return None
@@ -237,6 +250,39 @@ def test_mock_call_endpoint_requires_auth(client):
     assert resp.status_code == 401
 
 
+def test_mock_call_enforces_domain_scopes(client, db):
+    db.add_operator("op-disp", "disp", role="employee", prospect=0, agent=0, buyer=1)
+    db.add_operator("op-acq", "acq", role="employee", prospect=1, agent=0, buyer=0)
+    disp_token = client.post(
+        "/api/auth/login", json={"username": "disp", "password": "Password123!"}
+    ).json()["access_token"]
+    acq_token = client.post(
+        "/api/auth/login", json={"username": "acq", "password": "Password123!"}
+    ).json()["access_token"]
+    disp_h = {"Authorization": f"Bearer {disp_token}"}
+    acq_h = {"Authorization": f"Bearer {acq_token}"}
+
+    # Disposition-only employee can call buyers, not sellers or agents.
+    ok = client.post("/api/twilio/mock-call", json={"buyer_id": "buyer-1"}, headers=disp_h)
+    assert ok.status_code == 200, ok.text
+    denied_lead = client.post("/api/twilio/mock-call", json={"lead_id": "lead-1"}, headers=disp_h)
+    assert denied_lead.status_code == 403
+    assert denied_lead.json()["detail"]["type"] == "https://dba-system.example.com/errors/forbidden"
+    denied_agent = client.post("/api/twilio/mock-call", json={"agent_id": "agent-1"}, headers=disp_h)
+    assert denied_agent.status_code == 403
+
+    # Acquisition-only employee can call leads, not buyers.
+    ok_lead = client.post("/api/twilio/mock-call", json={"lead_id": "lead-1"}, headers=acq_h)
+    assert ok_lead.status_code == 200, ok_lead.text
+    denied_buyer = client.post("/api/twilio/mock-call", json={"buyer_id": "buyer-1"}, headers=acq_h)
+    assert denied_buyer.status_code == 403
+
+    # Deactivated operator's still-valid JWT is rejected.
+    db.operators["op-disp"]["is_active"] = 0
+    inactive = client.post("/api/twilio/mock-call", json={"buyer_id": "buyer-1"}, headers=disp_h)
+    assert inactive.status_code == 401
+
+
 # ── 3b. inbound-call attribution endpoint ────────────────────────────────────
 def _seed_inbound_call(db, call_sid="CA-inbound-1", operator_id=None):
     db.call_logs[call_sid] = {
@@ -308,3 +354,14 @@ def test_recording_audio_returns_404_in_mock_mode(client, auth_headers):
     body = resp.json()["detail"]
     assert body["type"] == "https://dba-system.example.com/errors/not-found"
     assert "not available" in body["detail"]
+
+
+def test_recording_audio_rejects_deactivated_session(client, db, auth_headers):
+    db.operators["op-admin"]["is_active"] = 0
+    resp = client.get(
+        "/api/twilio/recordings/RE-mock/audio",
+        params={"token": auth_headers["Authorization"].split(" ")[1]},
+    )
+    assert resp.status_code == 401
+    body = resp.json()["detail"]
+    assert body["type"] == "https://dba-system.example.com/errors/auth-failed"

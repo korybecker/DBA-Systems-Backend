@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 
-from core.deps import get_db, get_current_user, require_admin
+from core.deps import get_db, get_current_user, require_admin, require_prospect_access
 from communications.schemas import (
     CommunicationPolicyResponse,
     CommunicationsResponse,
@@ -79,11 +79,13 @@ async def _get_lead_or_404(
 async def get_communications(
     lead_id: str,
     request: Request,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_prospect_access),
 ) -> CommunicationsResponse:
     """
     Get outbound communication links (mailto: and sms:) for a lead.
 
+    Prospect-scoped (admins bypass): seller/lead contact links are not exposed
+    to agent-only or buyer-only employees (Task 0.8 §11).
     Returns email_links and sms_links arrays with pre-built URLs.
     - mailto: subject and body are URL-encoded
     - sms: body is URL-encoded and truncated to 160 characters maximum

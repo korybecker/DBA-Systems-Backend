@@ -68,9 +68,11 @@ from sms_test_helpers import MockDB
 def _seed(db: MockDB, org="org-1"):
     db.add_operator("op-1", "alice", role="admin", org=org)
     db.add_operator("op-2", "bob", role="employee", org=org,
-                    prospect_access=1, agent_access=0)
+                    prospect_access=1, agent_access=0, buyer_access=0)
     db.add_operator("op-3", "carol", role="employee", org=org,
-                    prospect_access=0, agent_access=1)
+                    prospect_access=0, agent_access=1, buyer_access=0)
+    db.add_operator("op-4", "dave", role="employee", org=org,
+                    prospect_access=0, agent_access=0, buyer_access=1)
     db.add_lead("lead-1", "John Smith", "+13145550111", org=org)
     db.add_agent("agent-1", "Jane Broker", "+13145550222", org=org)
     db.add_buyer("buyer-1", "Mark Investor", "+13145550333", org=org)
@@ -901,13 +903,22 @@ def test_router_send_unavailable_contact_409_rfc7807(client):
     assert detail["type"] == "https://dba-system.example.com/errors/sms-contact-unavailable"
 
 
-def test_router_send_buyer_requires_admin(client):
-    headers = _login(client, "bob")  # employee, prospect access only
+def test_router_send_buyer_requires_buyer_scope(client):
+    # Acquisition-only employee (prospect scope, no buyer scope) is denied.
+    headers = _login(client, "bob")
     resp = client.post("/api/sms", json={
         "entity_kind": "buyer", "entity_id": "buyer-1", "body": "Hello!",
     }, headers=headers)
     assert resp.status_code == 403
     assert resp.json()["detail"]["type"] == "https://dba-system.example.com/errors/forbidden"
+
+    # Disposition-only employee (buyer scope) can send 1:1 buyer texts.
+    buyer_headers = _login(client, "dave")
+    ok = client.post("/api/sms", json={
+        "entity_kind": "buyer", "entity_id": "buyer-1", "body": "Hello buyer!",
+    }, headers=buyer_headers)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["direction"] == "outbound"
 
 
 def test_router_batch_202_with_skips(client, db):
@@ -1129,6 +1140,68 @@ def test_router_rail_includes_facebook_outbound_only(client, db):
     assert body["total"] == 1
     assert body["items"][0]["id"] == "conv-fb"
     assert body["items"][0]["last_message_direction"] == "outbound"
+
+
+def test_router_conversation_scope_filters_by_domain(client, db):
+    """Conversations/threads follow the caller's domain scopes (Task 0.8 §11)."""
+    db.add_conversation("conv-prospect", "org-1", "prospect", "lead-1",
+                        "+13145550111", name="John Smith")
+    db.add_message("conv-prospect", "inbound", "Reply from seller")
+    db.add_conversation("conv-agent", "org-1", "agent", "agent-1",
+                        "+13145550222", name="Jane Broker")
+    db.add_message("conv-agent", "inbound", "Reply from agent")
+    db.add_conversation("conv-buyer", "org-1", "buyer", "buyer-1",
+                        "+13145550333", name="Mark Investor")
+    db.add_message("conv-buyer", "inbound", "Reply from buyer")
+
+    # Disposition-only employee: sees only buyer conversations.
+    dave_h = _login(client, "dave")
+    resp = client.get("/api/sms/conversations", headers=dave_h)
+    assert resp.status_code == 200, resp.text
+    assert {item["id"] for item in resp.json()["items"]} == {"conv-buyer"}
+    counts = client.get("/api/sms/unread-counts", headers=dave_h)
+    assert counts.status_code == 200
+    assert counts.json()["by_kind"]["buyer"] == 1
+    assert counts.json()["by_kind"]["prospect"] == 0
+    assert counts.json()["by_kind"]["agent"] == 0
+    # Explicit filter for a disallowed domain -> 403
+    denied = client.get(
+        "/api/sms/conversations?entity_kind=prospect&entity_id=lead-1",
+        headers=dave_h,
+    )
+    assert denied.status_code == 403
+    assert denied.json()["detail"]["type"] == "https://dba-system.example.com/errors/forbidden"
+    # Thread messages / mark-read for out-of-scope domains -> 404
+    assert client.get(
+        "/api/sms/conversations/conv-prospect/messages", headers=dave_h
+    ).status_code == 404
+    assert client.post(
+        "/api/sms/conversations/conv-agent/read", headers=dave_h
+    ).status_code == 404
+    # Own-domain thread works
+    assert client.get(
+        "/api/sms/conversations/conv-buyer/messages", headers=dave_h
+    ).status_code == 200
+    assert client.post(
+        "/api/sms/conversations/conv-buyer/read", headers=dave_h
+    ).status_code == 204
+
+    # Acquisition-only employee (bob): sees prospect only, not buyer/agent.
+    bob_h = _login(client, "bob")
+    bob_resp = client.get("/api/sms/conversations", headers=bob_h)
+    assert bob_resp.status_code == 200
+    assert {item["id"] for item in bob_resp.json()["items"]} == {"conv-prospect"}
+    assert client.get(
+        "/api/sms/conversations/conv-buyer/messages", headers=bob_h
+    ).status_code == 404
+
+    # Admin sees all domains.
+    alice_h = _login(client, "alice")
+    all_resp = client.get("/api/sms/conversations", headers=alice_h)
+    assert all_resp.status_code == 200
+    assert {item["id"] for item in all_resp.json()["items"]} == {
+        "conv-prospect", "conv-agent", "conv-buyer",
+    }
 
 
 # ═════════════════════════════════════════════════════════════════════════════

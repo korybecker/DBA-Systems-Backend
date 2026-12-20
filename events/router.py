@@ -16,10 +16,11 @@ Per SYSTEM_DESIGN.md Section 3.4:
 - Response 422 for orphan/mutant events (handled by Pydantic validator + service)
 - Response 401 for missing/invalid JWT
 
-Buyer-owned events are additionally gated on prospect access (admins bypass):
-creating, filtering, or mutating a buyer event without the scope is rejected,
-and unfiltered/trash reads hide buyer events for callers without the scope.
-Lead/agent event behavior is preserved unchanged.
+Event visibility is domain-scoped (Task 0.8, admins bypass): lead-owned events
+require prospect access, agent-owned events require agent access, and
+buyer-owned events require buyer access. Creating, filtering or mutating an
+event in a domain the caller lacks scope for is rejected 403, and unfiltered
+or trash reads hide out-of-scope domains.
 
 Thin HTTP layer: all database operations live in events/service.py.
 """
@@ -31,7 +32,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from fastapi.responses import Response
 from typing import Optional
 
-from core.deps import get_db, get_current_user, has_prospect_access
+from core.deps import (
+    get_db,
+    get_current_user,
+    has_agent_access,
+    has_buyer_access,
+    has_prospect_access,
+)
 from core.errors import not_found, problem as create_problem_detail
 from core.models import BulkActionRequest
 from events.schemas import (
@@ -49,6 +56,39 @@ from events.service import (
 
 
 router = APIRouter(prefix="/api", tags=["events"])
+
+
+def _event_scope_kwargs(user: dict) -> dict:
+    """Domain visibility flags for EventService (admins bypass all scopes)."""
+    return {
+        "include_lead_events": has_prospect_access(user),
+        "include_agent_events": has_agent_access(user),
+        "include_buyer_events": has_buyer_access(user),
+    }
+
+
+def _require_event_domain_scope(request: Request, user: dict, *, lead_id=None, agent_id=None, buyer_id=None) -> None:
+    """403 when a caller references an event domain they lack scope for."""
+    checks = (
+        ("prospect", lead_id, has_prospect_access(user)),
+        ("agent", agent_id, has_agent_access(user)),
+        ("buyer", buyer_id, has_buyer_access(user)),
+    )
+    for domain, owner_id, allowed in checks:
+        if owner_id is not None and not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=create_problem_detail(
+                    status_code=403,
+                    error_type="https://dba-system.example.com/errors/forbidden",
+                    title="Forbidden",
+                    detail=(
+                        f"You do not have {domain} dialer access. "
+                        "Contact your administrator."
+                    ),
+                    instance=request.url.path,
+                ),
+            )
 
 
 @router.post(
@@ -81,21 +121,13 @@ async def create_event(
     - Response 201 Created with the full event object including DB-generated fields
     - Response 422 for validation errors (orphan/mutant events)
     - Response 401 for missing or invalid JWT
-    - Response 403 when scheduling a buyer event without prospect scope
+    - Response 403 when scheduling an event for a domain the caller lacks scope for
     - Response 404 when the buyer is missing, soft-deleted, or outside the org
     """
-    if data.buyer_id is not None and not has_prospect_access(current_user):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=create_problem_detail(
-                status_code=403,
-                error_type="https://dba-system.example.com/errors/forbidden",
-                title="Forbidden",
-                detail="You do not have prospect dialer access. Contact your administrator.",
-                instance=request.url.path,
-            ),
-        )
-
+    _require_event_domain_scope(
+        request, current_user,
+        lead_id=data.lead_id, agent_id=data.agent_id, buyer_id=data.buyer_id,
+    )
     service = EventService(get_db(request))
     try:
         event = await service.create_event(
@@ -142,7 +174,7 @@ async def stop_recurring_series(
     count = await service.stop_recurring_series(
         recurrence_id,
         organization_id=current_user.get("organization_id"),
-        include_buyer_events=has_prospect_access(current_user),
+        **_event_scope_kwargs(current_user),
     )
     return {"recurrence_id": recurrence_id, "removed_count": count}
 
@@ -161,26 +193,17 @@ async def list_events(
     """
     GET /api/events
     Fetch a list of events, optionally filtered by agent_id, lead_id, buyer_id,
-    or date (YYYY-MM-DD). Buyer events are hidden from callers without prospect
-    scope; filtering by buyer_id requires that scope.
+    or date (YYYY-MM-DD). Events in domains the caller lacks scope for are
+    hidden; filtering by lead/agent/buyer id requires the matching scope.
     """
-    include_buyer_events = has_prospect_access(current_user)
-    if buyer_id is not None and not include_buyer_events:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=create_problem_detail(
-                status_code=403,
-                error_type="https://dba-system.example.com/errors/forbidden",
-                title="Forbidden",
-                detail="You do not have prospect dialer access. Contact your administrator.",
-                instance=request.url.path,
-            ),
-        )
+    _require_event_domain_scope(
+        request, current_user, lead_id=lead_id, agent_id=agent_id, buyer_id=buyer_id,
+    )
     service = EventService(get_db(request))
     events = await service.get_events(
         agent_id=agent_id, lead_id=lead_id, buyer_id=buyer_id, date=date,
         organization_id=current_user.get("organization_id"),
-        include_buyer_events=include_buyer_events,
+        **_event_scope_kwargs(current_user),
     )
 
     return {"items": [EventResponse(**e).model_dump() for e in events]}
@@ -200,7 +223,7 @@ async def update_event(
     service = EventService(get_db(request))
     event = await service.update_event(
         event_id, data, organization_id=current_user.get("organization_id"),
-        include_buyer_events=has_prospect_access(current_user),
+        **_event_scope_kwargs(current_user),
     )
 
     if not event:
@@ -226,7 +249,7 @@ async def delete_event(
     service = EventService(get_db(request))
     deleted = await service.soft_delete_event(
         event_id, organization_id=current_user.get("organization_id"),
-        include_buyer_events=has_prospect_access(current_user),
+        **_event_scope_kwargs(current_user),
     )
 
     if not deleted:
@@ -261,7 +284,7 @@ async def restore_event(
     service = EventService(get_db(request))
     event = await service.restore_event(
         event_id, organization_id=current_user.get("organization_id"),
-        include_buyer_events=has_prospect_access(current_user),
+        **_event_scope_kwargs(current_user),
     )
 
     if event is None:
@@ -296,7 +319,7 @@ async def permanent_delete_event(
     service = EventService(get_db(request))
     deleted = await service.permanent_delete_event(
         event_id, organization_id=current_user.get("organization_id"),
-        include_buyer_events=has_prospect_access(current_user),
+        **_event_scope_kwargs(current_user),
     )
 
     if not deleted:
@@ -331,7 +354,7 @@ async def list_trashed_events(
     events, total = await service.get_trashed_events(
         page=page, per_page=per_page,
         organization_id=current_user.get("organization_id"),
-        include_buyer_events=has_prospect_access(current_user),
+        **_event_scope_kwargs(current_user),
     )
     pages = math.ceil(total / per_page) if total > 0 else 0
 
@@ -352,7 +375,7 @@ async def bulk_restore_events(
     service = EventService(get_db(request))
     count = await service.bulk_restore(
         data.ids, organization_id=current_user.get("organization_id"),
-        include_buyer_events=has_prospect_access(current_user),
+        **_event_scope_kwargs(current_user),
     )
     return {"restored_count": count}
 
@@ -365,7 +388,7 @@ async def bulk_permanent_delete_events(
     service = EventService(get_db(request))
     count = await service.bulk_permanent_delete(
         data.ids, organization_id=current_user.get("organization_id"),
-        include_buyer_events=has_prospect_access(current_user),
+        **_event_scope_kwargs(current_user),
     )
     return {"deleted_count": count}
 
@@ -377,6 +400,6 @@ async def empty_events_trash(
     service = EventService(get_db(request))
     count = await service.empty_trash(
         organization_id=current_user.get("organization_id"),
-        include_buyer_events=has_prospect_access(current_user),
+        **_event_scope_kwargs(current_user),
     )
     return {"deleted_count": count}

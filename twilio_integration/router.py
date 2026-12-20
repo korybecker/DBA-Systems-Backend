@@ -12,7 +12,15 @@ import logging
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, Query, status
 
 from auth.service import AuthService
-from core.deps import ROLE_ADMIN, get_db, get_current_user, get_scoped_operator_ids
+from core.deps import (
+    ROLE_ADMIN,
+    get_db,
+    get_current_user,
+    get_scoped_operator_ids,
+    has_agent_access,
+    has_buyer_access,
+    has_prospect_access,
+)
 from core.errors import problem as create_problem_detail, not_found
 from .schemas import (
     MockCallRequest,
@@ -28,6 +36,43 @@ from communications.eligibility import CommunicationSuppressed
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/twilio", tags=["twilio"])
+
+
+def _require_call_domain_scope(
+    request: Request,
+    user: dict,
+    lead_id: str | None = None,
+    agent_id: str | None = None,
+    buyer_id: str | None = None,
+) -> None:
+    """Domain-scope gate for outbound call surfaces (admins bypass).
+
+    Lead calls need prospect access, agent calls need agent access and buyer
+    calls need buyer access (Task 0.8). Raises RFC 7807 403 when the caller
+    lacks the matching scope.
+    """
+    if user.get("role") == ROLE_ADMIN:
+        return
+    checks = (
+        ("prospect", lead_id, user.get("prospect_dialer_access", False)),
+        ("agent", agent_id, user.get("agent_dialer_access", False)),
+        ("buyer", buyer_id, user.get("buyer_dialer_access", False)),
+    )
+    for domain, entity_id, allowed in checks:
+        if entity_id and not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=create_problem_detail(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    error_type="https://dba-system.example.com/errors/forbidden",
+                    title="Forbidden",
+                    detail=(
+                        f"You do not have {domain} dialer access. "
+                        "Contact your administrator."
+                    ),
+                    instance=request.url.path,
+                ),
+            )
 
 
 @router.get("/token")
@@ -438,35 +483,17 @@ async def get_call_logs(
     """
     Fetches call logs for a specific Lead, Agent, or Buyer.
     Protected: logs carry recording SIDs/URLs and dispositions (P0-2).
-    Domain scope: lead/buyer logs need prospect access, agent logs need agent
-    access (admins bypass) — the scope gate matches the record's domain.
+    Domain scope: lead logs need prospect access, agent logs need agent
+    access, buyer logs need buyer access (admins bypass) — the scope gate
+    matches the record's domain.
     Data scope: non-admins only see calls made by operators in their
     allowed ID list (self for employees, self + direct reports for
-    managers) — get_scoped_operator_ids.
+    managers) — get_scoped_operator_ids. Results are also constrained to
+    the caller's organization.
     """
-    is_admin = current_user.get("role") == ROLE_ADMIN
-    if (lead_id or buyer_id) and not is_admin and not current_user.get("prospect_dialer_access", False):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=create_problem_detail(
-                status_code=status.HTTP_403_FORBIDDEN,
-                error_type="https://dba-system.example.com/errors/forbidden",
-                title="Forbidden",
-                detail="You do not have prospect dialer access. Contact your administrator.",
-                instance=request.url.path,
-            ),
-        )
-    if agent_id and not is_admin and not current_user.get("agent_dialer_access", False):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=create_problem_detail(
-                status_code=status.HTTP_403_FORBIDDEN,
-                error_type="https://dba-system.example.com/errors/forbidden",
-                title="Forbidden",
-                detail="You do not have agent dialer access. Contact your administrator.",
-                instance=request.url.path,
-            ),
-        )
+    _require_call_domain_scope(
+        request, current_user, lead_id=lead_id, agent_id=agent_id, buyer_id=buyer_id
+    )
 
     db = get_db(request)
     operator_ids = await get_scoped_operator_ids(current_user, db)
@@ -474,6 +501,7 @@ async def get_call_logs(
     return await service.get_call_logs(
         lead_id=lead_id, agent_id=agent_id, buyer_id=buyer_id,
         operator_ids=operator_ids,
+        organization_id=current_user.get("organization_id"),
     )
 
 
@@ -489,7 +517,30 @@ async def initiate_mock_call(
     and call-history flow works when Twilio is not available.
     Protected: a valid operator JWT is required (P0-4).
     """
-    service = CallService(get_db(request))
+    _require_call_domain_scope(
+        request, current_user, lead_id=req.lead_id, agent_id=req.agent_id, buyer_id=req.buyer_id
+    )
+    db = get_db(request)
+    organization_id = current_user.get("organization_id")
+    if organization_id:
+        table = (
+            "leads" if req.lead_id else
+            "agents" if req.agent_id else
+            "buyers" if req.buyer_id else None
+        )
+        entity_id = req.lead_id or req.agent_id or req.buyer_id
+        if table and entity_id:
+            entity_row = await db.fetchrow(
+                f"SELECT organization_id FROM {table} WHERE id = $1 AND deleted_at IS NULL",
+                entity_id,
+            )
+            entity_org = dict(entity_row).get("organization_id") if entity_row else None
+            if entity_row is not None and entity_org is not None and entity_org != organization_id:
+                raise not_found(
+                    detail="Contact not found.",
+                    instance=request.url.path,
+                )
+    service = CallService(db)
     try:
         return await service.initiate_mock_call(
             lead_id=req.lead_id,
@@ -626,6 +677,44 @@ async def get_recording_audio(
                 instance=f"/api/twilio/recordings/{recording_sid}/audio",
             ),
         )
+    try:
+        payload = AuthService.decode_token(auth_token)
+    except Exception:
+        payload = {}
+
+    # 2b. Live operator reload (Task 0.8 §10): a deactivated/deleted account
+    #     must not keep streaming recordings with an existing session token.
+    db = get_db(request)
+    token_sub = payload.get("sub") if isinstance(payload, dict) else None
+    operator_row = await db.fetchrow(
+        """
+        SELECT id, username, role, organization_id, is_active,
+               prospect_dialer_access, agent_dialer_access, buyer_dialer_access
+        FROM operators
+        WHERE LOWER(username) = LOWER($1) AND deleted_at IS NULL
+        """,
+        str(token_sub or ""),
+    )
+    if operator_row is None or not bool(operator_row.get("is_active")):
+        raise HTTPException(
+            status_code=401,
+            detail=create_problem_detail(
+                status_code=401,
+                error_type="https://dba-system.example.com/errors/auth-failed",
+                title="Authentication Failed",
+                detail="Account is inactive or no longer exists.",
+                instance=f"/api/twilio/recordings/{recording_sid}/audio",
+            ),
+        )
+    identity = {
+        "operator_id": operator_row["id"],
+        "username": operator_row.get("username") or token_sub,
+        "role": operator_row.get("role"),
+        "organization_id": operator_row.get("organization_id"),
+        "prospect_dialer_access": bool(operator_row.get("prospect_dialer_access", 0)),
+        "agent_dialer_access": bool(operator_row.get("agent_dialer_access", 0)),
+        "buyer_dialer_access": bool(operator_row.get("buyer_dialer_access", 0)),
+    }
 
     # Forward Range header if browser is seeking through the audio
     range_header = request.headers.get("range") if "range" in request.headers else None
@@ -635,6 +724,89 @@ async def get_recording_audio(
             detail="Recording not available (Twilio not configured).",
             instance=f"/api/twilio/recordings/{recording_sid}/audio",
         )
+
+    # 2c. Recording visibility (Task 0.8 §11): mirror the call-log visibility
+    #     rules — organization boundary, domain scope (prospect/agent/buyer)
+    #     and employee/manager/admin call-ownership scoping.
+    log_row = await db.fetchrow(
+        "SELECT lead_id, agent_id, buyer_id, operator_id FROM call_logs WHERE recording_sid = $1",
+        recording_sid,
+    )
+    if log_row is None:
+        raise not_found(
+            detail="Recording not found or not available.",
+            instance=f"/api/twilio/recordings/{recording_sid}/audio",
+        )
+    log = dict(log_row)
+    if log.get("buyer_id") and not has_buyer_access(identity):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail="You do not have buyer dialer access. Contact your administrator.",
+                instance=f"/api/twilio/recordings/{recording_sid}/audio",
+            ),
+        )
+    if log.get("lead_id") and not has_prospect_access(identity):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail="You do not have prospect dialer access. Contact your administrator.",
+                instance=f"/api/twilio/recordings/{recording_sid}/audio",
+            ),
+        )
+    if log.get("agent_id") and not has_agent_access(identity):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail="You do not have agent dialer access. Contact your administrator.",
+                instance=f"/api/twilio/recordings/{recording_sid}/audio",
+            ),
+        )
+    caller_org = identity.get("organization_id")
+    if caller_org:
+        entity_table = (
+            "leads" if log.get("lead_id") else
+            "agents" if log.get("agent_id") else
+            "buyers" if log.get("buyer_id") else None
+        )
+        entity_id = log.get("lead_id") or log.get("agent_id") or log.get("buyer_id")
+        if entity_table and entity_id:
+            entity_row = await db.fetchrow(
+                f"SELECT organization_id FROM {entity_table} WHERE id = $1",
+                entity_id,
+            )
+            entity_org = dict(entity_row).get("organization_id") if entity_row else None
+            if entity_row is not None and entity_org is not None and entity_org != caller_org:
+                raise not_found(
+                    detail="Recording not found or not available.",
+                    instance=f"/api/twilio/recordings/{recording_sid}/audio",
+                )
+    if identity["role"] != ROLE_ADMIN:
+        allowed_ids = await get_scoped_operator_ids(identity, db)
+        if allowed_ids is not None:
+            allowed_usernames: set[str] = set()
+            if allowed_ids:
+                username_rows = await db.fetch(
+                    "SELECT username FROM operators WHERE id = ANY($1)",
+                    allowed_ids,
+                )
+                allowed_usernames = {
+                    dict(r).get("username") for r in username_rows if r.get("username")
+                }
+            if log.get("operator_id") not in allowed_usernames:
+                raise not_found(
+                    detail="Recording not found or not available.",
+                    instance=f"/api/twilio/recordings/{recording_sid}/audio",
+                )
 
     status_code, content = await get_twilio_service().fetch_recording_audio(
         recording_sid, range_header=range_header

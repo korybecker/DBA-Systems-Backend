@@ -239,6 +239,9 @@ async def get_me(
         "manager_name": profile.get("manager_name") or None,
         "prospect_dialer_access": bool(profile.get("prospect_dialer_access", 1)),
         "agent_dialer_access": bool(profile.get("agent_dialer_access", 1)),
+        # Buyer access is a separately assigned scope; legacy/unknown profiles
+        # default to False (migration 083 backfills existing operators).
+        "buyer_dialer_access": bool(profile.get("buyer_dialer_access", 0)),
         "organization": {
             "id": profile.get("organization_id"),
             "name": profile.get("organization_name"),
