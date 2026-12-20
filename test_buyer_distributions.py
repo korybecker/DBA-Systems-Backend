@@ -389,6 +389,28 @@ def test_editing_approved_terms_invalidates_pending_blast_and_rejects_stale_hash
     _run(run())
 
 
+def test_enqueue_blast_enforces_org_scope_and_matches_in_lead_org():
+    async def run():
+        db = FakeDB()
+        _seed_markets(db)
+        _seed_lead(db)
+        service = BuyerService(db)
+
+        # A tenant admin from another org cannot queue a blast for this lead.
+        assert await service.enqueue_blast("lead-1", organization_id="org-2") is None
+        assert db.blast_queue == {}
+
+        # Platform scope (organization_id=None) matches buyers in the lead's org,
+        # never buyers belonging to another organization.
+        queued = await service.enqueue_blast("lead-1", organization_id=None)
+        assert queued is not None
+        emails = {r["email"] for r in db.blast_recipients.values()}
+        assert emails == {"nash@example.com", "tn@example.com"}
+        assert "other@example.com" not in emails
+
+    _run(run())
+
+
 def test_noop_save_does_not_invalidate_approved_blast():
     async def run():
         db = FakeDB()
@@ -491,6 +513,9 @@ class WorkerDB(FakeDB):
     async def fetch(self, query, *params):
         q = self._normalize(query)
         if "FROM blast_recipients r" in q and "JOIN buyers b" in q:
+            # blast_recipients has no `name` column — the recipients query must
+            # only select columns that exist on the real Postgres schema.
+            assert "r.name" not in q, "blast_recipients has no name column"
             out = []
             for r in self.blast_recipients.values():
                 if r["blast_id"] != params[0]:

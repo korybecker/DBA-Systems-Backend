@@ -109,6 +109,24 @@ def test_update_event_explicit_canceled_status():
 # 2. Invalid status rejected at the schema boundary
 # ─────────────────────────────────────────────────────────────────────────────
 
+def test_update_event_noop_patch_is_org_scoped():
+    async def run():
+        db = FakeDB(row=EVENT_ROW)
+        service = EventService(db)
+
+        result = await service.update_event(
+            "evt-1", UpdateEventRequest(), organization_id="org-2"
+        )
+
+        query, params = db.queries[0]
+        assert "FROM events WHERE id = $1" in query
+        assert "organization_id = $2" in query
+        assert params == ("evt-1", "org-2")
+        assert result is not None
+
+    asyncio.run(run())
+
+
 def test_update_event_rejects_invalid_status():
     with pytest.raises(ValidationError):
         UpdateEventRequest(status="Done")
