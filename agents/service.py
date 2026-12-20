@@ -17,6 +17,13 @@ from typing import Optional
 import asyncpg
 from asyncpg import exceptions as asyncpg_exceptions
 
+from core.email import (
+    AGENT_EMAIL_STATUS_UNKNOWN,
+    AGENT_EMAIL_STATUS_UNVERIFIED,
+    is_synthetic_placeholder_email,
+    normalize_email_value,
+    validate_email_status_pair,
+)
 from core.models import DEFAULT_ORG_ID
 from core.phone import phone_key
 from core.db import transaction
@@ -24,6 +31,10 @@ from db.system_lists import SYSTEM_LIST_IDS_SET
 from twilio_integration.service import get_twilio_service
 
 logger = logging.getLogger(__name__)
+
+
+class AgentValidationError(ValueError):
+    """Raised when an agent field combination fails domain validation."""
 
 
 # Credential suffixes that vary between portals but do not change the person.
@@ -129,6 +140,19 @@ class AgentService:
         now = datetime.now(timezone.utc).isoformat()
         list_id = data.get("list_id") or SOURCE_TO_SYSTEM_LIST.get(data.get("source"))
 
+        # Defensive normalization: legacy callers may still submit a synthetic
+        # @scraped.com placeholder. Never store it; treat it as no email.
+        raw_email = normalize_email_value(data.get("email"))
+        email = None if is_synthetic_placeholder_email(raw_email) else raw_email
+        requested_status = data.get("email_status")
+        if email is None and requested_status not in (None, AGENT_EMAIL_STATUS_UNKNOWN):
+            requested_status = None
+        try:
+            email_status = validate_email_status_pair(email, requested_status)
+        except ValueError as exc:
+            raise AgentValidationError(str(exc))
+        is_scraped = 1 if data.get("is_scraped") else 0
+
         try:
             await self.db.execute("""
                 INSERT INTO agents (
@@ -136,16 +160,17 @@ class AgentService:
                     license_number, licensed_city, licensed_state,
                     connection_status, last_contacted_at,
                     created_at, updated_at, list_id, source, organization_id,
-                    phone_secondary, phone_type, brokerage
+                    phone_secondary, phone_type, brokerage,
+                    email_status, is_scraped
                 ) VALUES (
                     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                    $14, $15, $16, $17, $18
+                    $14, $15, $16, $17, $18, $19, $20
                 )
             """,
                 agent_id,
                 data["full_name"],
                 data["phone"],
-                data["email"],
+                email,
                 1 if data.get("state_licensed") else 0,
                 data.get("license_number"),
                 data.get("licensed_city"),
@@ -160,11 +185,13 @@ class AgentService:
                 data.get("phone_secondary"),   # $16
                 data.get("phone_type"),        # $17
                 data.get("brokerage"),         # $18
+                email_status,                  # $19
+                is_scraped,                    # $20
             )
             return agent_id
         except asyncpg_exceptions.IntegrityConstraintViolationError as e:
             if "duplicate key value violates unique constraint" in str(e) and "email" in str(e):
-                raise ValueError(f"An agent with email '{data['email']}' already exists.")
+                raise ValueError(f"An agent with email '{data.get('email')}' already exists.")
             raise
 
     async def signup_agent(self, data: dict) -> str:
@@ -185,6 +212,10 @@ class AgentService:
         and power dialer could never see them.
         """
         email = (data.get("email") or "").lower().strip()
+        if is_synthetic_placeholder_email(email):
+            raise AgentValidationError(
+                "A generated placeholder email address cannot be used for agent signup."
+            )
         existing = await self.get_agent_by_email(email, include_deleted=True)
 
         if existing:
@@ -198,7 +229,7 @@ class AgentService:
                 SET full_name = $1, phone = $2, license_number = $3,
                     licensed_city = $4, licensed_state = $5,
                     state_licensed = $6, source = 'Website',
-                    list_id = 'agent-website-list',
+                    list_id = 'agent-website-list', email_status = 'unverified',
                     deleted_at = NULL, updated_at = $7
                 WHERE id = $8
                 """,
@@ -250,18 +281,27 @@ class AgentService:
                 trashed can be restored instead of crashing on the UNIQUE
                 email constraint or creating a duplicate.
         """
+        cleaned = normalize_email_value(email)
+        if cleaned is None or is_synthetic_placeholder_email(cleaned):
+            return None
         deleted_clause = "" if include_deleted else "AND deleted_at IS NULL"
         row = await self.db.fetchrow(
             f"SELECT * FROM agents WHERE email = $1 {deleted_clause}",
-            email.lower().strip()
+            cleaned
         )
         return dict(row) if row else None
 
-    async def get_agent_by_phone(self, phone: str) -> Optional[dict]:
+    async def get_agent_by_phone(
+        self, phone: str, include_deleted: bool = False
+    ) -> Optional[dict]:
         """
         Look up an agent by phone number using digit-only normalization
         (last 10 digits) on both sides, so '(314) 555-1234', '314-555-1234'
         and '+1 314 555 1234' all match the same record.
+
+        Rows whose only stored phone is labelled `phone_type='broker'` are
+        excluded: an office/brokerage line is shared by every agent there and
+        must never become an identity key (Task 0.7 requirement 7).
 
         Returns None when the input carries fewer than 10 digits
         (e.g. 'N/A' placeholders from the bookmarklet).
@@ -269,11 +309,13 @@ class AgentService:
         key = phone_key(phone)
         if key is None:
             return None
+        deleted_clause = "" if include_deleted else "AND deleted_at IS NULL"
         row = await self.db.fetchrow(
-            """
+            f"""
             SELECT * FROM agents
             WHERE phone_key = $1
-              AND deleted_at IS NULL
+              AND COALESCE(phone_type, '') <> 'broker'
+              {deleted_clause}
             ORDER BY created_at ASC
             LIMIT 1
             """,
@@ -281,16 +323,19 @@ class AgentService:
         )
         return dict(row) if row else None
 
-    async def get_agent_by_license(self, license_number: str) -> Optional[dict]:
-        """Look up an active agent by real-estate license number."""
+    async def get_agent_by_license(
+        self, license_number: str, include_deleted: bool = False
+    ) -> Optional[dict]:
+        """Look up an agent by real-estate license number."""
         license_key = (license_number or "").strip()
         if not license_key:
             return None
+        deleted_clause = "" if include_deleted else "AND deleted_at IS NULL"
         row = await self.db.fetchrow(
-            """
+            f"""
             SELECT * FROM agents
             WHERE license_number = $1
-              AND deleted_at IS NULL
+              {deleted_clause}
             ORDER BY created_at ASC
             LIMIT 1
             """,
@@ -299,7 +344,10 @@ class AgentService:
         return dict(row) if row else None
 
     async def get_scraped_agent_by_name_and_brokerage(
-        self, full_name: str, brokerage: Optional[str] = None
+        self,
+        full_name: str,
+        brokerage: Optional[str] = None,
+        include_deleted: bool = False,
     ) -> Optional[dict]:
         """
         Look up a scraped agent by normalized name, optionally narrowed to a
@@ -308,21 +356,23 @@ class AgentService:
         Multi-platform scrapers see the same agent with different listing
         phones and shared brokerage numbers. Matching name + brokerage (rather
         than phone alone) prevents merging two agents who share an office line.
-        Scoped to '@scraped.com' agents so manually-entered names are never
+        Scoped to scraped agents (`is_scraped=1`, plus legacy '@scraped.com'
+        rows for mixed-version safety) so manually-entered names are never
         auto-merged.
         """
         name_key = _normalize_person_name(full_name)
         if not name_key:
             return None
         brokerage_key = _normalize_brokerage(brokerage)
+        deleted_clause = "" if include_deleted else "AND deleted_at IS NULL"
         if brokerage_key:
             row = await self.db.fetchrow(
-                """
+                f"""
                 SELECT * FROM agents
                 WHERE lower(btrim(full_name)) = $1
                   AND lower(btrim(COALESCE(brokerage, ''))) LIKE '%' || $2 || '%'
-                  AND email LIKE '%@scraped.com'
-                  AND deleted_at IS NULL
+                  AND (is_scraped = 1 OR email LIKE '%@scraped.com')
+                  {deleted_clause}
                 ORDER BY created_at ASC
                 LIMIT 1
                 """,
@@ -331,11 +381,11 @@ class AgentService:
             )
         else:
             row = await self.db.fetchrow(
-                """
+                f"""
                 SELECT * FROM agents
                 WHERE lower(btrim(full_name)) = $1
-                  AND email LIKE '%@scraped.com'
-                  AND deleted_at IS NULL
+                  AND (is_scraped = 1 OR email LIKE '%@scraped.com')
+                  {deleted_clause}
                 ORDER BY created_at ASC
                 LIMIT 1
                 """,
@@ -343,24 +393,27 @@ class AgentService:
             )
         return dict(row) if row else None
 
-    async def get_scraped_agent_by_name(self, full_name: str) -> Optional[dict]:
+    async def get_scraped_agent_by_name(
+        self, full_name: str, include_deleted: bool = False
+    ) -> Optional[dict]:
         """
         Look up a scraped agent by normalized full name.
 
-        Scoped to agents with placeholder '@scraped.com' emails so that
-        manually-created agents who happen to share a name are never
-        auto-merged. Used as the last-resort dedup key when a scrape
+        Scoped to scraped agents (`is_scraped=1` or legacy '@scraped.com'
+        emails) so manually-created agents who happen to share a name are
+        never auto-merged. Used as the last-resort dedup key when a scrape
         carries no usable phone number.
         """
         name_key = (full_name or "").strip().lower()
         if not name_key:
             return None
+        deleted_clause = "" if include_deleted else "AND deleted_at IS NULL"
         row = await self.db.fetchrow(
-            """
+            f"""
             SELECT * FROM agents
             WHERE lower(btrim(full_name)) = $1
-              AND email LIKE '%@scraped.com'
-              AND deleted_at IS NULL
+              AND (is_scraped = 1 OR email LIKE '%@scraped.com')
+              {deleted_clause}
             ORDER BY created_at ASC
             LIMIT 1
             """,
@@ -584,10 +637,67 @@ class AgentService:
             params.append(data["brokerage"])
             param_idx += 1
         
-        if "email" in data and data["email"] is not None:
+        # Email + availability/verification state move together. Explicit null
+        # clears the address; a changed address resets to 'unverified' unless
+        # the caller explicitly supplied a status.
+        if "email" in data:
+            raw_email = normalize_email_value(data.get("email"))
+            if is_synthetic_placeholder_email(raw_email):
+                raise AgentValidationError(
+                    "A generated placeholder email address cannot be stored."
+                )
+            new_email = raw_email
+            explicit_status = data.get("email_status") if "email_status" in data else None
+            try:
+                if new_email is None:
+                    if explicit_status is not None and str(explicit_status).strip().lower() != AGENT_EMAIL_STATUS_UNKNOWN:
+                        raise AgentValidationError(
+                            "email_status must be 'unknown' when no email address is stored"
+                        )
+                    new_status = AGENT_EMAIL_STATUS_UNKNOWN
+                elif explicit_status is not None:
+                    new_status = validate_email_status_pair(new_email, explicit_status)
+                else:
+                    existing_raw_email = normalize_email_value(existing.get("email"))
+                    existing_email = (
+                        None
+                        if is_synthetic_placeholder_email(existing_raw_email)
+                        else existing_raw_email
+                    )
+                    existing_status = existing.get("email_status")
+                    if existing_email == new_email and existing_status in (
+                        "unverified", "verified", "bounced"
+                    ):
+                        new_status = existing_status
+                    else:
+                        new_status = AGENT_EMAIL_STATUS_UNVERIFIED
+            except AgentValidationError:
+                raise
+            except ValueError as exc:
+                raise AgentValidationError(str(exc))
             update_fields.append(f"email = ${param_idx}")
-            params.append(data["email"])
+            params.append(new_email)
             param_idx += 1
+            update_fields.append(f"email_status = ${param_idx}")
+            params.append(new_status)
+            param_idx += 1
+        elif "email_status" in data:
+            if data.get("email_status") is not None:
+                existing_raw_email = normalize_email_value(existing.get("email"))
+                existing_email = (
+                    None
+                    if is_synthetic_placeholder_email(existing_raw_email)
+                    else existing_raw_email
+                )
+                try:
+                    new_status = validate_email_status_pair(
+                        existing_email, data.get("email_status")
+                    )
+                except ValueError as exc:
+                    raise AgentValidationError(str(exc))
+                update_fields.append(f"email_status = ${param_idx}")
+                params.append(new_status)
+                param_idx += 1
         
         if "state_licensed" in data and data["state_licensed"] is not None:
             update_fields.append(f"state_licensed = ${param_idx}")
@@ -662,7 +772,7 @@ class AgentService:
             )
         except asyncpg_exceptions.IntegrityConstraintViolationError as e:
             if "duplicate key value violates unique constraint" in str(e) and "email" in str(e):
-                raise ValueError(f"An agent with email '{data['email']}' already exists.")
+                raise ValueError(f"An agent with email '{data.get('email')}' already exists.")
             raise
 
         # Funnel audit trail for connection_status transitions
@@ -949,8 +1059,11 @@ class AgentService:
         return [dict(row) for row in rows], total or 0
 
     async def email_exists(self, email: str) -> bool:
+        cleaned = normalize_email_value(email)
+        if cleaned is None or is_synthetic_placeholder_email(cleaned):
+            return False
         row = await self.db.fetchrow(
             "SELECT id FROM agents WHERE email = $1 AND deleted_at IS NULL",
-            email
+            cleaned
         )
         return row is not None

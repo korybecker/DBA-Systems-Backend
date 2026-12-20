@@ -84,7 +84,10 @@ async def init_database() -> None:
                 id TEXT PRIMARY KEY,
                 full_name TEXT NOT NULL,
                 phone TEXT NOT NULL,
-                email TEXT NOT NULL UNIQUE,
+                email TEXT UNIQUE,
+                email_status TEXT NOT NULL DEFAULT 'unverified'
+                    CHECK (email_status IN ('unknown', 'unverified', 'verified', 'bounced')),
+                is_scraped INTEGER NOT NULL DEFAULT 0,
                 state_licensed INTEGER DEFAULT 0,
                 license_number TEXT,
                 connection_status TEXT NOT NULL DEFAULT 'Cold'

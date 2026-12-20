@@ -32,7 +32,7 @@ from agents.schemas import (
     AgentResponse,
     AgentListResponse,
 )
-from agents.service import AgentService
+from agents.service import AgentService, AgentValidationError
 
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
@@ -77,6 +77,17 @@ async def signup_agent(
     service = AgentService(request.app.state.db)
     try:
         agent_id = await service.signup_agent(data.model_dump())
+    except AgentValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation-error",
+                title="Validation Error",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
     except ValueError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -134,6 +145,17 @@ async def create_agent(
         )
         agent = await service.get_agent_by_id(agent_id, organization_id=current_user.get("organization_id"))
         return AgentResponse(**agent)
+    except AgentValidationError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "type": "https://dba-system.example.com/errors/validation-error",
+                "title": "Validation Error",
+                "status": 422,
+                "detail": str(e),
+                "instance": "/api/agents",
+            },
+        )
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -397,6 +419,17 @@ async def update_agent(
             agent_id, update_data,
             operator_id=current_user.get("sub"),
             organization_id=current_user.get("organization_id"),
+        )
+    except AgentValidationError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "type": "https://dba-system.example.com/errors/validation-error",
+                "title": "Validation Error",
+                "status": 422,
+                "detail": str(e),
+                "instance": f"/api/agents/{agent_id}",
+            },
         )
     except ValueError as e:
         raise HTTPException(

@@ -15,6 +15,8 @@ from leads.service import LeadService
 
 
 class _FakeAgentService:
+    created_data = []
+
     def __init__(self, db):
         self.db = db
 
@@ -30,6 +32,7 @@ class _FakeAgentService:
     async def create_agent(self, data, organization_id=None):
         assert data["phone_type"] == "directory"
         assert data["list_id"] == "directory-list-1"
+        _FakeAgentService.created_data.append(dict(data))
         return "agent-directory-1"
 
 
@@ -73,3 +76,46 @@ def test_directory_import_creates_agents_without_leads(monkeypatch):
     assert result["list_id"] == "directory-list-1"
     assert result["list_name"] == "Saint Louis, MO"
     assert service.lead_calls == 0
+
+
+def test_directory_import_supports_missing_email_and_ignores_placeholders(monkeypatch):
+    monkeypatch.setattr(leads_service, "AgentService", _FakeAgentService)
+    _FakeAgentService.created_data = []
+    service = _FakeLeadService()
+    data = DirectoryAgentsIngestRequest(
+        source="Homes.com",
+        source_url="https://www.homes.com/real-estate-agents/saint-louis-mo/",
+        market_city="Saint Louis",
+        market_state="MO",
+        agents=[
+            {
+                "name": "No Email Agent",
+                "phone": "+13145550100",
+                "brokerage": "Directory Realty",
+            },
+            {
+                "name": "Legacy Placeholder Agent",
+                "phone": "+13145550101",
+                "brokerage": "Directory Realty",
+                "email": "legacy.placeholder.3145550101@scraped.com",
+            },
+            {
+                "name": "Real Email Agent",
+                "phone": "+13145550102",
+                "brokerage": "Directory Realty",
+                "email": "Real.Agent@Example.com",
+            },
+        ],
+    )
+
+    result = asyncio.run(service.ingest_directory_agents(data))
+
+    assert result["created"] == 3
+    no_email, placeholder, real = _FakeAgentService.created_data
+    assert no_email["email"] is None
+    assert no_email["email_status"] == "unknown"
+    assert no_email["is_scraped"] == 1
+    assert placeholder["email"] is None
+    assert placeholder["email_status"] == "unknown"
+    assert real["email"] == "real.agent@example.com"
+    assert real["email_status"] == "unverified"

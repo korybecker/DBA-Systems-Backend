@@ -8,9 +8,24 @@ from typing import Any, Dict, Optional
 
 import httpx
 
+from core.email import is_synthetic_placeholder_email
+
 logger = logging.getLogger("resend")
 
 RESEND_API_URL = "https://api.resend.com/emails"
+
+
+def assert_sendable_recipient(to_email: str) -> None:
+    """Reject legacy generated @scraped.com placeholders at the send boundary.
+
+    Defense in depth: eligibility and queue builders already reject them, but
+    this guarantees no email workflow can ever dispatch to a synthetic address
+    (including mock mode, which otherwise returns success without network IO).
+    """
+    if is_synthetic_placeholder_email(to_email):
+        raise ValueError(
+            "Generated placeholder email addresses cannot receive email."
+        )
 
 
 def _redact_address(email: str) -> str:
@@ -69,6 +84,7 @@ class ResendService:
         Acquisitions"). `headers` adds extra RFC 5322 headers to the message —
         used by the Marketing module for the CAN-SPAM List-Unsubscribe pair.
         """
+        assert_sendable_recipient(to_email)
         if not self.api_key:
             attach_desc = (
                 f" + {len(attachments)} attachment(s)" if attachments else ""
@@ -142,6 +158,7 @@ class ResendService:
         PR 4 §3) — the mock branch is kept verbatim so its distinct log line and
         mock id are preserved for tests.
         """
+        assert_sendable_recipient(to_email)
         if not self.api_key:
             logger.info(
                 f"[MOCK RESEND] Draft PDF '{filename}' ({len(pdf_bytes)} bytes) "

@@ -263,7 +263,11 @@ class MarketingTestSendRequest(BaseModel):
         if value is None:
             return None
         token = str(value).strip()
-        return token or None
+        if not token:
+            return None
+        from core.email import assert_not_synthetic_email
+        assert_not_synthetic_email(token, field="recipient_email")
+        return token
 
 
 class MarketingSettingsResponse(BaseModel):

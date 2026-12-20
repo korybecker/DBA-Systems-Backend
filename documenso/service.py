@@ -17,6 +17,7 @@ from fastapi import BackgroundTasks
 from jinja2 import TemplateSyntaxError
 
 from core.db import transaction
+from core.email import is_synthetic_placeholder_email, normalize_email_value
 from core.models import DEFAULT_ORG_ID
 from core.storage import R2Storage, get_storage
 from documents.schemas import TEMPLATE_KEY_TO_DEAL_TYPE
@@ -27,6 +28,14 @@ from resend.service import ResendService
 from .schemas import DraftOfferRequest, PreviewOfferRequest, SendOfferRequest
 
 logger = logging.getLogger("documenso")
+
+
+def _real_email_or_none(value: Any) -> Optional[str]:
+    """Normalize an email and never surface legacy @scraped.com placeholders."""
+    cleaned = normalize_email_value(value)
+    if cleaned is None or is_synthetic_placeholder_email(cleaned):
+        return None
+    return cleaned
 
 
 def _dispatch_idempotency_key(
@@ -165,6 +174,12 @@ class DocumensoService:
         `signingOrder: 1` under a PARALLEL document meta so every party is
         notified simultaneously on send.
         """
+        if is_synthetic_placeholder_email(seller_email) or (
+            agent_email and is_synthetic_placeholder_email(agent_email)
+        ):
+            raise ValueError(
+                "Generated placeholder email addresses cannot receive Documenso envelopes."
+            )
         if self.api_key == "mock_key" or "mock" in self.api_url:
             parties = f"buyer={BUYER_EMAIL}, seller={seller_email}"
             if require_agent_signature:
@@ -529,7 +544,7 @@ class OfferService:
         # these at the generator layer, P3).
         if agent:
             lead_data.setdefault('agent_name', agent.get('full_name'))
-            lead_data.setdefault('agent_email', agent.get('email'))
+            lead_data.setdefault('agent_email', _real_email_or_none(agent.get('email')))
 
         # Subject property override (P3): an explicit property_address — e.g. a
         # listing the operator picked from the selected agent's listings —
@@ -633,7 +648,7 @@ class OfferService:
         # these at the generator layer, P3).
         if agent:
             lead_data.setdefault('agent_name', agent.get('full_name'))
-            lead_data.setdefault('agent_email', agent.get('email'))
+            lead_data.setdefault('agent_email', _real_email_or_none(agent.get('email')))
 
         # Subject property override (P3), mirroring resolve_lead_and_parties:
         # an explicit property_address supersedes the record-derived address.
@@ -1028,6 +1043,14 @@ class OfferService:
                     "off-market lead."
                 ),
             )
+        if is_synthetic_placeholder_email(recipient_email):
+            raise OfferError(
+                status_code=422,
+                detail=(
+                    "The recipient address is a generated placeholder and cannot "
+                    "receive email. Add the agent's real email address first."
+                ),
+            )
 
         # Draft render: token-free by construction (P4). require_agent_signature is
         # forced False regardless of any UI state — the draft never carries an r3.
@@ -1247,6 +1270,17 @@ class OfferService:
         # recipient array stays Buyer+Seller and field binding never looks for
         # r3 tokens that the template cannot emit.
         effective_agent_signature = req.require_agent_signature and not req.novation_deal
+
+        if is_synthetic_placeholder_email(req.seller_email) or (
+            req.agent_email and is_synthetic_placeholder_email(req.agent_email)
+        ):
+            raise OfferError(
+                status_code=422,
+                detail=(
+                    "Generated placeholder email addresses cannot receive "
+                    "contract envelopes. Use a real email address."
+                ),
+            )
 
         earnest_money, closing_days, due_diligence_days = await self._resolve_contract_economics(
             req, contract_type, organization_id

@@ -58,6 +58,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
 
+from core.email import is_synthetic_placeholder_email
 from core.phone import phone_key
 
 # ── Vocabulary ──────────────────────────────────────────────────────────────
@@ -97,6 +98,8 @@ VALID_CONSENT_STATUSES = (CONSENT_GRANTED, CONSENT_REVOKED)
 REASON_ELIGIBLE = "eligible"
 REASON_NO_CONTACT = "no_contact"
 REASON_INVALID_CONTACT = "invalid_contact"
+REASON_SYNTHETIC_EMAIL = "synthetic_email"
+REASON_BOUNCED = "bounced"
 REASON_DO_NOT_CONTACT = "do_not_contact"
 REASON_SUPPRESSED = "suppressed"
 REASON_UNSUBSCRIBED = "unsubscribed"
@@ -121,6 +124,12 @@ _SAFE_MESSAGES = {
     REASON_ELIGIBLE: "This recipient is eligible for this communication.",
     REASON_NO_CONTACT: "This contact has no usable {channel} address on file.",
     REASON_INVALID_CONTACT: "This contact's {channel} address is not valid.",
+    REASON_SYNTHETIC_EMAIL: (
+        "This email address is a generated placeholder and cannot receive email."
+    ),
+    REASON_BOUNCED: (
+        "This email address previously bounced and cannot be emailed."
+    ),
     REASON_DO_NOT_CONTACT: (
         "This contact opted out and cannot be contacted on this channel."
     ),
@@ -179,7 +188,7 @@ _ENTITY_SELECTS = {
     ),
     "agent": (
         "SELECT id, organization_id, do_not_contact, deleted_at, "
-        "email, phone FROM agents WHERE id = $1"
+        "email, phone, email_status FROM agents WHERE id = $1"
     ),
     "buyer": (
         "SELECT id, organization_id, do_not_contact, email_subscribed, "
@@ -481,6 +490,23 @@ class CommunicationEligibilityService:
                     False, REASON_INVALID_CONTACT, norm_channel, norm_purpose,
                     entity_type=kind, entity_id=target_id,
                 )
+            # Known synthetic placeholders (legacy @scraped.com convention) and
+            # bounced addresses are never outbound destinations, even for
+            # internal/test sends and even if a workflow bypasses queue checks.
+            if is_synthetic_placeholder_email(raw_address):
+                return self._result(
+                    False, REASON_SYNTHETIC_EMAIL, norm_channel, norm_purpose,
+                    entity_type=kind, entity_id=target_id, address_key=address_key,
+                    source="synthetic_placeholder",
+                )
+            if isinstance(entity, dict):
+                email_status = str(entity.get("email_status") or "").strip().lower()
+                if email_status == "bounced":
+                    return self._result(
+                        False, REASON_BOUNCED, norm_channel, norm_purpose,
+                        entity_type=kind, entity_id=target_id, address_key=address_key,
+                        source="email_status",
+                    )
         else:
             raw_address = phone or _entity_value(entity, "phone", "owner_phone")
             address_key = normalize_phone(raw_address)
