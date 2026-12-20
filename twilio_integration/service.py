@@ -131,7 +131,10 @@ MAX_ACTIVE_CALL_DURATION = timedelta(hours=4)
 # amplification; a 60s interval self-heals within a minute while collapsing a
 # burst of polls into one UPDATE. Idempotent, so a rare race just sweeps twice.
 ACTIVE_CALL_SWEEP_MIN_INTERVAL_SECONDS = 60
-_last_active_call_sweep_at = 0.0
+# None = never swept. A 0.0 sentinel misbehaves on freshly-booted hosts where
+# time.monotonic() can still be under 60 seconds, silently skipping the first
+# sweep (and leaving ghost sessions visible).
+_last_active_call_sweep_at: float | None = None
 
 # Voice Access Token lifetime. Twilio rejects tokens outside [60s, 24h] (the
 # JWTTokenExpirationTooLong signaling error), and the frontend refreshes
@@ -1921,7 +1924,10 @@ class CallService:
         """
         global _last_active_call_sweep_at
         now_monotonic = time.monotonic()
-        if now_monotonic - _last_active_call_sweep_at < ACTIVE_CALL_SWEEP_MIN_INTERVAL_SECONDS:
+        if (
+            _last_active_call_sweep_at is not None
+            and now_monotonic - _last_active_call_sweep_at < ACTIVE_CALL_SWEEP_MIN_INTERVAL_SECONDS
+        ):
             return
         _last_active_call_sweep_at = now_monotonic
 
