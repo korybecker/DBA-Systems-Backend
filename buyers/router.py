@@ -18,6 +18,8 @@ Endpoints:
 - POST   /api/buyers/{buyer_id}/no-answer BUYER (attempt + queue move)
 - PATCH  /api/buyers/{buyer_id}   BUYER relation fields (admin: full update)
 - DELETE /api/buyers/{buyer_id}   ADMIN (soft-delete)
+- GET    /api/buyers/trash        BUYER (soft-deleted buyers)
+- POST   /api/buyers/trash/bulk-restore|bulk-permanent-delete|empty  BUYER
 - POST   /api/buyers/blasts/{lead_id}   ADMIN -> 202 Accepted (approval queue)
 - GET    /api/buyers/distributions/{lead_id}  ADMIN (buyer-facing terms)
 - PUT    /api/buyers/distributions/{lead_id}  ADMIN (save buyer-facing terms)
@@ -67,6 +69,8 @@ from buyers.schemas import (
     BuyerRepresentativeResponse,
     BuyerResponse,
     BuyerSignupRequest,
+    BuyerTrashDeleteResponse,
+    BuyerTrashRestoreResponse,
     BuyerUpdateRequest,
     BuyerVerificationRequest,
     LegacyMarketResolveRequest,
@@ -96,6 +100,7 @@ from core.deps import (
     require_prospect_access,
 )
 from core.errors import problem as create_problem_detail
+from core.models import BulkActionRequest
 from core.ratelimit import rate_limit
 
 router = APIRouter(prefix="/api/buyers", tags=["buyers"])
@@ -766,6 +771,125 @@ async def list_buyer_representatives(
         organization_id=current_user.get("organization_id")
     )
     return [BuyerRepresentativeResponse(**rep) for rep in reps]
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# BUYER TRASH (buyer scope)
+# ═══════════════════════════════════════════════════════════════════════════
+# Static /trash paths are declared before /{buyer_id} so "trash" is never
+# captured as a buyer id. Mirrors the agents/leads trash endpoints: list
+# soft-deleted buyers, restore a selection, permanently delete a selection
+# (cascade-safe), or empty the entire buyer trash.
+
+
+@router.get(
+    "/trash",
+    response_model=BuyerListResponse,
+    summary="List soft-deleted buyers (buyer scope)",
+    responses={
+        401: {"description": "Authentication Failed"},
+        403: {"description": "Buyer dialer scope not granted"},
+    },
+)
+async def list_trashed_buyers(
+    request: Request,
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=100),
+    current_user: dict = Depends(require_buyer_access),
+):
+    """
+    GET /api/buyers/trash
+
+    Paginated soft-deleted buyers for the Trash page's Buyers section. Shared-
+    pool buyers (organization_id NULL) are included for every organization,
+    matching the active-buyer visibility rules.
+    """
+    page = max(1, page)
+    per_page = min(max(1, per_page), 100)
+    service = BuyerService(get_db(request))
+    buyers, total = await service.get_trashed_buyers(
+        page=page,
+        per_page=per_page,
+        organization_id=current_user.get("organization_id"),
+    )
+    pages = math.ceil(total / per_page) if total > 0 else 0
+    return BuyerListResponse(
+        items=[BuyerResponse(**b) for b in buyers],
+        total=total,
+        page=page,
+        per_page=per_page,
+        pages=pages,
+    )
+
+
+@router.post(
+    "/trash/bulk-restore",
+    response_model=BuyerTrashRestoreResponse,
+    summary="Bulk restore trashed buyers (buyer scope)",
+    responses={
+        401: {"description": "Authentication Failed"},
+        403: {"description": "Buyer dialer scope not granted"},
+    },
+)
+async def bulk_restore_buyers(
+    request: Request,
+    data: BulkActionRequest,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """POST /api/buyers/trash/bulk-restore — restore selected soft-deleted buyers."""
+    service = BuyerService(get_db(request))
+    count = await service.bulk_restore(
+        data.ids, organization_id=current_user.get("organization_id")
+    )
+    return BuyerTrashRestoreResponse(restored_count=count)
+
+
+@router.post(
+    "/trash/bulk-permanent-delete",
+    response_model=BuyerTrashDeleteResponse,
+    summary="Bulk permanently delete trashed buyers (buyer scope)",
+    responses={
+        401: {"description": "Authentication Failed"},
+        403: {"description": "Buyer dialer scope not granted"},
+    },
+)
+async def bulk_permanent_delete_buyers(
+    request: Request,
+    data: BulkActionRequest,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """POST /api/buyers/trash/bulk-permanent-delete — hard-delete soft-deleted buyers."""
+    service = BuyerService(get_db(request))
+    count = await service.bulk_permanent_delete(
+        data.ids,
+        organization_id=current_user.get("organization_id"),
+        background_tasks=background_tasks,
+    )
+    return BuyerTrashDeleteResponse(deleted_count=count)
+
+
+@router.post(
+    "/trash/empty",
+    response_model=BuyerTrashDeleteResponse,
+    summary="Permanently delete every trashed buyer in scope (buyer scope)",
+    responses={
+        401: {"description": "Authentication Failed"},
+        403: {"description": "Buyer dialer scope not granted"},
+    },
+)
+async def empty_buyers_trash(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """POST /api/buyers/trash/empty — empty the buyer trash for this organization."""
+    service = BuyerService(get_db(request))
+    count = await service.empty_trash(
+        organization_id=current_user.get("organization_id"),
+        background_tasks=background_tasks,
+    )
+    return BuyerTrashDeleteResponse(deleted_count=count)
 
 
 @router.get(

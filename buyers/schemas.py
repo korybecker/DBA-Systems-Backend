@@ -807,6 +807,22 @@ class BuyerListResponse(BaseModel):
     pages: int
 
 
+class BuyerTrashRestoreResponse(BaseModel):
+    """Bulk restore result for trashed buyers."""
+
+    restored_count: int = Field(
+        ..., description="Number of trashed buyers restored"
+    )
+
+
+class BuyerTrashDeleteResponse(BaseModel):
+    """Bulk permanent-delete / empty-trash result for trashed buyers."""
+
+    deleted_count: int = Field(
+        ..., description="Number of trashed buyers permanently deleted"
+    )
+
+
 class BuyerUpdateRequest(BaseModel):
     """Buyer update payload — relationship/contact fields and optional markets.
 
