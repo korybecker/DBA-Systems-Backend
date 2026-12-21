@@ -63,6 +63,10 @@ class EventValidationError(ValueError):
 class EventOwnerUnavailableError(LookupError):
     """Buyer owner missing, soft-deleted, or outside the caller's org (404)."""
 
+
+class EventAssigneeUnavailableError(LookupError):
+    """Assigned operator missing, inactive, or outside the caller's org (404)."""
+
 # Rolling horizon: a new series materializes instances through today+90 days,
 # and every read lazily extends any series whose furthest instance has fallen
 # behind the same cutoff. Bounded materialization keeps the calendar, agenda,
@@ -77,7 +81,7 @@ RECURRENCE_HORIZON_DAYS = 90
 # a moved occurrence apart from a slot that was never materialized.
 _EVENT_COLS = """
     id, lead_id, agent_id, buyer_id, event_time, outcome_notes AS notes,
-    status, created_at, updated_at,
+    status, created_at, updated_at, operator_id, assigned_operator_id,
     recurrence_id, recurrence_start, recurrence_weekdays,
     recurrence_times, recurrence_until, recurrence_canceled_at,
     recurrence_occurrence_date
@@ -168,12 +172,79 @@ class EventService:
                     "Buyer not found or unavailable."
                 )
 
-    async def create_event(self, data: CreateEventRequest, operator_id: str | None = None, organization_id: str | None = None) -> dict | None:
+    async def _validate_assignee(
+        self, assigned_operator_id: str | None, organization_id: str | None
+    ) -> None:
+        """Reject missing/inactive/cross-org assignees (404 at the router)."""
+        if not assigned_operator_id:
+            return
+        row = await self.db.fetchrow(
+            """
+            SELECT id FROM operators
+            WHERE id = $1 AND deleted_at IS NULL AND is_active = 1
+              AND ($2::TEXT IS NULL OR organization_id = $2)
+            """,
+            assigned_operator_id,
+            organization_id,
+        )
+        if row is None:
+            raise EventAssigneeUnavailableError(
+                "Assigned operator not found or unavailable."
+            )
+
+    async def _attach_assignee_names(self, rows: list[dict]) -> list[dict]:
+        """Add `assigned_operator_name` to each event row (display name,
+        username fallback). Legacy rows with no assignee stay None."""
+        for row in rows:
+            row.setdefault("assigned_operator_name", None)
+        ids = {
+            row.get("assigned_operator_id")
+            for row in rows
+            if row.get("assigned_operator_id")
+        }
+        if not ids:
+            return rows
+        op_rows = await self.db.fetch(
+            """
+            SELECT id, username, first_name, last_name
+            FROM operators
+            WHERE id = ANY($1::TEXT[])
+            """,
+            list(ids),
+        )
+        names: dict[str, str] = {}
+        for op in op_rows:
+            full = f"{op.get('first_name') or ''} {op.get('last_name') or ''}".strip()
+            names[op["id"]] = full or op.get("username") or "Unknown"
+        for row in rows:
+            aid = row.get("assigned_operator_id")
+            row["assigned_operator_name"] = names.get(aid) if aid else None
+        return rows
+
+    async def _attach_assignee_name(self, row: dict | None) -> dict | None:
+        if row is None:
+            return None
+        await self._attach_assignee_names([row])
+        return row
+
+    async def create_event(
+        self,
+        data: CreateEventRequest,
+        operator_id: str | None = None,
+        organization_id: str | None = None,
+        assigned_operator_id: str | None = None,
+    ) -> dict | None:
         await self._validate_owner(data, organization_id)
+        # Assignee: explicit request/param wins, otherwise the creating
+        # operator (the router passes current_user.operator_id).
+        assignee_id = assigned_operator_id or data.assigned_operator_id
+        await self._validate_assignee(assignee_id, organization_id)
         if data.recurrence_weekdays is not None or data.recurrence_times is not None:
             # Recurring series: materialize every instance now (the request
             # validator guarantees all-or-none recurrence fields).
-            return await self._create_recurring_series(data, operator_id, organization_id)
+            return await self._create_recurring_series(
+                data, operator_id, organization_id, assignee_id
+            )
 
         event_id = str(uuid.uuid4())
         now_utc = datetime.now(timezone.utc).isoformat()
@@ -182,11 +253,12 @@ class EventService:
             """
             INSERT INTO events (id, lead_id, agent_id, buyer_id, event_time,
                                 outcome_notes, status, operator_id, created_at,
-                                updated_at, organization_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                                updated_at, organization_id, assigned_operator_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             """,
             event_id, data.lead_id, data.agent_id, data.buyer_id, data.event_time,
-            data.notes, 'Pending', operator_id, now_utc, now_utc, organization_id
+            data.notes, 'Pending', operator_id, now_utc, now_utc, organization_id,
+            assignee_id,
         )
 
         row = await self.db.fetchrow(
@@ -196,10 +268,14 @@ class EventService:
             """,
             event_id
         )
-        return dict(row) if row else None
+        return await self._attach_assignee_name(dict(row) if row else None)
 
     async def _create_recurring_series(
-        self, data: CreateEventRequest, operator_id: str | None, organization_id: str | None
+        self,
+        data: CreateEventRequest,
+        operator_id: str | None,
+        organization_id: str | None,
+        assigned_operator_id: str | None = None,
     ) -> dict:
         """Create a recurring follow-up series and its initial instances."""
         start_date = data.event_time[:10]
@@ -246,6 +322,7 @@ class EventService:
                 # when the occurrence is later rescheduled so expansion does
                 # not re-materialize the vacated slot.
                 "recurrence_occurrence_date": event_time[:10],
+                "assigned_operator_id": assigned_operator_id,
             })
 
         await self._insert_events(rows)
@@ -265,8 +342,9 @@ class EventService:
                                 recurrence_start, recurrence_weekdays,
                                 recurrence_times, recurrence_until,
                                 recurrence_canceled_at,
-                                recurrence_occurrence_date)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+                                recurrence_occurrence_date,
+                                assigned_operator_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
             ON CONFLICT (recurrence_id, recurrence_occurrence_date)
                 WHERE recurrence_id IS NOT NULL AND recurrence_occurrence_date IS NOT NULL
             DO NOTHING
@@ -286,6 +364,7 @@ class EventService:
                         r["recurrence_weekdays"], r["recurrence_times"],
                         r["recurrence_until"], r["recurrence_canceled_at"],
                         r["recurrence_occurrence_date"],
+                        r.get("assigned_operator_id"),
                     )
                     for r in rows
                 ],
@@ -378,7 +457,7 @@ class EventService:
         """
         
         rows = await self.db.fetch(query, *params)
-        return [dict(row) for row in rows]
+        return await self._attach_assignee_names([dict(row) for row in rows])
     
     async def soft_delete_event(self, event_id: str, organization_id: str | None = None, include_buyer_events: bool = True, include_lead_events: bool = True, include_agent_events: bool = True) -> bool:
         now = datetime.now(timezone.utc).isoformat()
@@ -411,7 +490,7 @@ class EventService:
             """,
             event_id
         )
-        return dict(row) if row else None
+        return await self._attach_assignee_name(dict(row) if row else None)
 
     async def permanent_delete_event(self, event_id: str, organization_id: str | None = None, include_buyer_events: bool = True, include_lead_events: bool = True, include_agent_events: bool = True) -> bool:
         """Permanently deletes a single event."""
@@ -505,7 +584,7 @@ class EventService:
                     {group_key} AS id,
                     lead_id, agent_id, buyer_id, event_time,
                     outcome_notes AS notes, status,
-                    created_at, updated_at,
+                    created_at, updated_at, operator_id, assigned_operator_id,
                     recurrence_id, recurrence_start, recurrence_weekdays,
                     recurrence_times, recurrence_until, recurrence_canceled_at,
                     MAX(deleted_at) OVER (PARTITION BY {group_key}) AS deleted_at,
@@ -519,7 +598,7 @@ class EventService:
             """,
             *params
         )
-        return [dict(row) for row in rows], total or 0
+        return await self._attach_assignee_names([dict(row) for row in rows]), total or 0
 
     async def _fetch_event(self, event_id: str, include_buyer_events: bool = True, include_lead_events: bool = True, include_agent_events: bool = True, organization_id: str | None = None) -> dict | None:
         """Shared SELECT for the event response shape (notes maps outcome_notes)."""
@@ -536,7 +615,7 @@ class EventService:
             """,
             *params
         )
-        return dict(row) if row else None
+        return await self._attach_assignee_name(dict(row) if row else None)
 
     async def update_event(self, event_id: str, data: UpdateEventRequest, organization_id: str | None = None, include_buyer_events: bool = True, include_lead_events: bool = True, include_agent_events: bool = True) -> dict | None:
         now_utc = datetime.now(timezone.utc).isoformat()
@@ -627,7 +706,7 @@ class EventService:
                     {org_clause}{buyer_clause}""",
                 *params
             )
-        return dict(row) if row else None
+        return await self._attach_assignee_name(dict(row) if row else None)
 
     # ── Recurring series: lazy expansion + whole-series stop ────────────────
 
@@ -688,7 +767,7 @@ class EventService:
             total += len(new_times)
             if new_times:
                 template = await self.db.fetchrow(
-                    """SELECT lead_id, agent_id, buyer_id, outcome_notes AS notes, operator_id, organization_id
+                    """SELECT lead_id, agent_id, buyer_id, outcome_notes AS notes, operator_id, organization_id, assigned_operator_id
                        FROM events
                        WHERE recurrence_id = $1 AND deleted_at IS NULL
                        ORDER BY event_time ASC LIMIT 1""",
@@ -716,6 +795,7 @@ class EventService:
                         "recurrence_until": until,
                         "recurrence_canceled_at": None,
                         "recurrence_occurrence_date": event_time[:10],
+                        "assigned_operator_id": template.get("assigned_operator_id"),
                     })
                 await self._insert_events(rows)
 

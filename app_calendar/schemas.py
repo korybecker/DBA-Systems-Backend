@@ -28,6 +28,16 @@ class CalendarDayItem(BaseModel):
     agent_id: Optional[str] = Field(None, description="Agent UUID if this is an agent event")
     buyer_id: Optional[str] = Field(None, description="Buyer UUID if this is a buyer event")
 
+    # Operator attribution / appointment assignee (migration 086). `operator_id`
+    # is the creator's username; assignee fields are None on legacy rows.
+    operator_id: Optional[str] = Field(None, description="Creating operator username")
+    assigned_operator_id: Optional[str] = Field(
+        None, description="Operator UUID the appointment is assigned to"
+    )
+    assigned_operator_name: Optional[str] = Field(
+        None, description="Display name of the assigned operator"
+    )
+
     # Joined fields from leads table
     address: Optional[str] = Field(None, description="Property address (from lead)")
     kanban_stage: Optional[str] = Field(None, description="Current Kanban stage (from lead)")

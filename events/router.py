@@ -49,6 +49,7 @@ from events.schemas import (
     UpdateEventRequest,
 )
 from events.service import (
+    EventAssigneeUnavailableError,
     EventOwnerUnavailableError,
     EventService,
     EventValidationError,
@@ -100,6 +101,8 @@ def _require_event_domain_scope(request: Request, user: dict, *, lead_id=None, a
         "Creates a polymorphic event owned by exactly one resource. "
         "Provide exactly one of lead_id (lead follow-up), agent_id (agent meeting), "
         "or buyer_id (buyer follow-up), never more than one and never none. "
+        "assigned_operator_id optionally names the operator the appointment is "
+        "for (defaults to the caller). "
         "With recurrence_weekdays + recurrence_times the request creates a weekly "
         "recurring follow-up series and returns a RecurringEventCreateResponse "
         "(recurrence_id, event_count, next_occurrence) instead of a single event."
@@ -134,6 +137,9 @@ async def create_event(
             data,
             operator_id=current_user.get("sub"),
             organization_id=current_user.get("organization_id"),
+            # Appointments default to the creating operator unless the caller
+            # picked someone else (any operator in the same org is allowed).
+            assigned_operator_id=data.assigned_operator_id or current_user.get("operator_id"),
         )
     except EventValidationError as exc:
         raise HTTPException(
@@ -147,6 +153,8 @@ async def create_event(
             ),
         )
     except EventOwnerUnavailableError as exc:
+        raise not_found(str(exc), request.url.path)
+    except EventAssigneeUnavailableError as exc:
         raise not_found(str(exc), request.url.path)
 
     if "event_count" in event and "recurrence_id" in event:

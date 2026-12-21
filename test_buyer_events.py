@@ -124,6 +124,7 @@ def _event_row_from_params(params: tuple) -> dict:
         "created_at": params[8],
         "updated_at": params[9],
         "organization_id": params[10],
+        "assigned_operator_id": params[11] if len(params) > 11 else None,
         "recurrence_id": None,
         "recurrence_start": None,
         "recurrence_weekdays": None,
@@ -156,6 +157,7 @@ def _series_row_from_params(params: tuple) -> dict:
         "recurrence_until": params[15],
         "recurrence_canceled_at": params[16],
         "recurrence_occurrence_date": params[17],
+        "assigned_operator_id": params[18] if len(params) > 18 else None,
         "deleted_at": None,
     }
 
@@ -163,12 +165,19 @@ def _series_row_from_params(params: tuple) -> dict:
 class FakeEventsDB:
     """In-memory events + buyers stand-in covering the buyer follow-up paths."""
 
-    def __init__(self, buyers=None, events=None):
+    def __init__(self, buyers=None, events=None, operators=None):
         # buyers: id -> {"organization_id": str|None, "deleted_at": str|None}
         self.buyers = buyers or {}
         self.events: dict[str, dict] = {}
         for event in events or []:
             self.events[event["id"]] = dict(event)
+        self.operators = operators if operators is not None else {
+            "op-admin": {"organization_id": "org-1", "deleted_at": None, "username": "admin", "first_name": "Admin", "last_name": "User"},
+            "op-rep": {"organization_id": "org-1", "deleted_at": None, "username": "rep", "first_name": "Rep", "last_name": "User"},
+            "op-acq": {"organization_id": "org-1", "deleted_at": None, "username": "acq", "first_name": "Acq", "last_name": "User"},
+            "op-disp": {"organization_id": "org-1", "deleted_at": None, "username": "disp", "first_name": "Disp", "last_name": "User"},
+            "op-agent": {"organization_id": "org-1", "deleted_at": None, "username": "agentrep", "first_name": "Agent", "last_name": "User"},
+        }
         self.queries: list[tuple[str, tuple]] = []
 
     async def executemany(self, query, args_list):
@@ -183,7 +192,7 @@ class FakeEventsDB:
         q = _normalize(query)
         self.queries.append((query, params))
         if "INSERT INTO events" in q:
-            if len(params) == 18:
+            if len(params) == 19:
                 row = _series_row_from_params(params)
             else:
                 row = _event_row_from_params(params)
@@ -225,6 +234,14 @@ class FakeEventsDB:
     async def fetchrow(self, query, *params):
         q = _normalize(query)
         self.queries.append((query, params))
+        if "FROM operators" in q and "WHERE id = $1" in q:
+            op = self.operators.get(params[0])
+            if not op or op.get("deleted_at") is not None or op.get("is_active", 1) != 1:
+                return None
+            org_filter = params[1] if len(params) > 1 else None
+            if org_filter is not None and op.get("organization_id") != org_filter:
+                return None
+            return {"id": params[0]}
         if "FROM campaign_lists" in q:
             return {"id": params[0]}
         if "FROM buyers" in q:
@@ -285,12 +302,19 @@ class FakeEventsDB:
                 "buyer_id": t.get("buyer_id"),
                 "notes": t.get("outcome_notes"), "operator_id": t.get("operator_id"),
                 "organization_id": t.get("organization_id"),
+                "assigned_operator_id": t.get("assigned_operator_id"),
             }
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetch(self, query, *params):
         q = _normalize(query)
         self.queries.append((query, params))
+        if "FROM operators" in q and "ANY($1::TEXT[])" in q:
+            return [
+                {"id": op_id, **op}
+                for op_id, op in self.operators.items()
+                if op_id in set(params[0] or [])
+            ]
         if "GROUP BY recurrence_id" in q:
             return []
         if "SELECT event_time, recurrence_occurrence_date FROM events" in q:

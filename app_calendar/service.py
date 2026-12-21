@@ -15,6 +15,10 @@ from core.email import is_synthetic_placeholder_email
 from events.service import EventService
 
 
+class CalendarAssigneeUnavailableError(LookupError):
+    """Requested assignee missing, inactive, or outside the caller's org (404)."""
+
+
 class CalendarService:
     """Service class for calendar queries."""
 
@@ -29,6 +33,11 @@ class CalendarService:
         include_buyer_events: bool = True,
         include_lead_events: bool = True,
         include_agent_events: bool = True,
+        assignee_id: str | None = None,
+        scope: str | None = None,
+        viewer_operator_id: str | None = None,
+        viewer_username: str | None = None,
+        scoped_operator_ids: list[str] | None = None,
     ) -> dict:
         """
         Fetch all events in the given calendar month, grouped by date.
@@ -41,10 +50,35 @@ class CalendarService:
         excluded; restoring the buyer/lead makes its events visible again.
         include_lead_events / include_agent_events / include_buyer_events
         restrict calendar rows to domains the caller can access (admins bypass).
+
+        Assignee scoping (migration 086):
+        - default ("mine", when viewer context is supplied): appointments
+          assigned to the viewer OR created by the viewer (so an employee who
+          scheduled for someone else still sees it).
+        - assignee_id: appointments assigned to that operator.
+        - scope == "all": every appointment the caller may view — admin: whole
+          org; manager: scoped_operator_ids (self + direct reports).
+        Legacy rows with assigned_operator_id IS NULL stay visible in every
+        view ("keep current appointments visible to everyone").
+
         Returns a dict matching CalendarResponse:
         year, month, days (date -> list of CalendarDayItem-shaped dicts),
         total_count, day_counts.
         """
+        if assignee_id:
+            op_row = await self.db.fetchrow(
+                """
+                SELECT id FROM operators
+                WHERE id = $1 AND deleted_at IS NULL AND is_active = 1
+                  AND ($2::TEXT IS NULL OR organization_id = $2)
+                """,
+                assignee_id,
+                organization_id,
+            )
+            if op_row is None:
+                raise CalendarAssigneeUnavailableError(
+                    "Assigned operator not found or unavailable."
+                )
         # Lazy rolling-window expansion: recurring series stay materialized
         # through the horizon so the month grid always shows upcoming instances.
         await EventService(self.db).expand_recurrences(organization_id)
@@ -66,12 +100,53 @@ class CalendarService:
         if not include_buyer_events:
             scope_clauses += " AND e.buyer_id IS NULL"
         buyer_scope_clause = scope_clauses
-        params = [start_date, end_date, organization_id] if organization_id else [start_date, end_date]
+        params: list = [start_date, end_date, organization_id] if organization_id else [start_date, end_date]
+
+        # Assignee scoping predicate (see method docstring). Parameters are
+        # appended after the fixed month/org params and referenced by position.
+        def _param(value) -> str:
+            params.append(value)
+            return f"${len(params)}"
+
+        assignee_clauses: list[str] = []
+        if assignee_id:
+            if viewer_operator_id and assignee_id == viewer_operator_id:
+                p_id = _param(viewer_operator_id)
+                p_user = _param(viewer_username or "")
+                assignee_clauses.append(
+                    f"(e.assigned_operator_id IS NULL OR e.assigned_operator_id = {p_id} "
+                    f"OR e.operator_id = {p_user})"
+                )
+            else:
+                p_assignee = _param(assignee_id)
+                assignee_clauses.append(
+                    f"(e.assigned_operator_id IS NULL OR e.assigned_operator_id = {p_assignee})"
+                )
+        elif scope == "all":
+            if scoped_operator_ids is not None:
+                p_team = _param(list(scoped_operator_ids))
+                assignee_clauses.append(
+                    f"(e.assigned_operator_id IS NULL OR e.assigned_operator_id = ANY({p_team}::TEXT[]))"
+                )
+            # admins (scoped_operator_ids None) see every org appointment
+        elif viewer_operator_id:
+            p_id = _param(viewer_operator_id)
+            p_user = _param(viewer_username or "")
+            assignee_clauses.append(
+                f"(e.assigned_operator_id IS NULL OR e.assigned_operator_id = {p_id} "
+                f"OR e.operator_id = {p_user})"
+            )
+        assignee_clause = (" AND " + " AND ".join(assignee_clauses)) if assignee_clauses else ""
 
         rows = await self.db.fetch(
             f"""
             SELECT
                 e.id, e.event_time, e.status, e.lead_id, e.agent_id, e.buyer_id,
+                e.operator_id, e.assigned_operator_id,
+                COALESCE(
+                    NULLIF(TRIM(COALESCE(ao.first_name, '') || ' ' || COALESCE(ao.last_name, '')), ''),
+                    ao.username
+                ) AS assigned_operator_name,
                 l.address, l.kanban_stage, l.owner_name, l.owner_phone,
                 l.owner_email, l.listed_price, l.lead_source,
                 e.outcome_notes AS lead_notes,
@@ -83,11 +158,12 @@ class CalendarService:
             LEFT JOIN leads l ON e.lead_id = l.id
             LEFT JOIN agents a ON e.agent_id = a.id
             LEFT JOIN buyers b ON e.buyer_id = b.id
+            LEFT JOIN operators ao ON e.assigned_operator_id = ao.id
             WHERE e.event_time >= $1
               AND e.event_time < $2
               AND e.deleted_at IS NULL
               AND (e.lead_id IS NULL OR l.deleted_at IS NULL)
-              AND (e.buyer_id IS NULL OR b.deleted_at IS NULL){buyer_scope_clause}{org_clause}
+              AND (e.buyer_id IS NULL OR b.deleted_at IS NULL){buyer_scope_clause}{assignee_clause}{org_clause}
             ORDER BY e.event_time ASC
             """,
             *params
@@ -108,7 +184,11 @@ class CalendarService:
             item = {
                 "id": row["id"], "event_time": event_time, "status": row["status"],
                 "lead_id": row["lead_id"], "agent_id": row["agent_id"],
-                "buyer_id": row.get("buyer_id"), "address": row["address"],
+                "buyer_id": row.get("buyer_id"),
+                "operator_id": row.get("operator_id"),
+                "assigned_operator_id": row.get("assigned_operator_id"),
+                "assigned_operator_name": row.get("assigned_operator_name"),
+                "address": row["address"],
                 "kanban_stage": row["kanban_stage"], "owner_name": row["owner_name"],
                 "owner_phone": row["owner_phone"], "owner_email": row["owner_email"],
                 "listed_price": listed_price_dollars,
