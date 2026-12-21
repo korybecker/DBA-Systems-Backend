@@ -708,6 +708,7 @@ class BulkImportRequest(BaseModel):
         data['leads'] = adapt_csv_rows(
             list(raw_leads) if raw_leads else [],
             allow_missing_address=bool(data.get('is_buyer_list')),
+            include_dnc_phones=bool(data.get('is_buyer_list')),
         )
         if isinstance(data.get('request_id'), str):
             cleaned = data['request_id'].strip()

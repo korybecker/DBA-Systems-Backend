@@ -5,12 +5,12 @@ Tests for the generalized CSV import adapter (leads/importer.py) and the
 import hardening around it:
 
   1. Propwire cash-buyers ("People Leads") header variants: BOM, casing,
-     spacing, formatted phone numbers, DNC flags.
+     spacing, formatted phone numbers, DNC flags (buyer lists keep DNC phones).
   2. Propwire seller export mapping (owners, phones, DNC, address compose).
   3. Generic CSV aliases + numeric sanitization (no whole-batch 422 for a
      malformed number).
   4. DealMachine snake_case mapping.
-  5. Litigator=tcpa suppresses every phone on the row.
+  5. Litigator=tcpa suppresses every phone on the row (even for buyer lists).
   6. Rows without an address are dropped instead of failing the request.
   7. Canonical snake_case rows pass through unchanged.
 
@@ -71,13 +71,19 @@ def test_people_leads_header_variants_and_bom_map_correctly():
 
     req = BulkImportRequest(list_name="Buyers", is_buyer_list=True, leads=[row])
 
-    assert len(req.leads) == 1
-    lead = req.leads[0]
+    # Buyer-list imports keep DNC-flagged numbers too; the flag stays in
+    # vendor metadata only.
+    assert len(req.leads) == 2
+    by_phone = {lead.owner_phone: lead for lead in req.leads}
+    assert set(by_phone) == {"3145551234", "3145555678"}
+    lead = by_phone["3145551234"]
     assert lead.owner_name == "ACME HOLDINGS LLC"
-    assert lead.owner_phone == "3145551234"
     assert lead.owner_email == "buyer@example.com"
     assert lead.address == "100 Main St, Saint Louis, MO 63101"
     assert lead.lead_source == "Propwire Buyer"
+    slots = (lead.intelligence.source_metadata or {}).get("phone_slots") or []
+    slot2 = next(slot for slot in slots if slot["slot"] == 2)
+    assert slot2["dnc"] is True and slot2["dialable"] is False
 
 
 def test_people_leads_row_keeps_buyer_metadata_summary():
@@ -108,8 +114,11 @@ def test_people_leads_row_keeps_buyer_metadata_summary():
 
     req = BulkImportRequest(list_name="Buyers", is_buyer_list=True, leads=[row])
 
-    assert len(req.leads) == 1
-    lead = req.leads[0]
+    assert len(req.leads) == 3
+    assert {lead.owner_phone for lead in req.leads} == {
+        "3145550001", "3145550002", "3145550003",
+    }
+    lead = next(lead for lead in req.leads if lead.owner_phone == "3145550001")
     assert lead.owner_name == "CHAPMAN HOLDINGS LLC"
     assert lead.owner_phone == "3145550001"
     assert lead.owner_email is None
@@ -150,6 +159,34 @@ def test_litigator_tcpa_suppresses_all_phones_for_the_row():
     litigator_rows = [row for row in expanded if row.get("owner_name") == "LITIGATOR LLC"]
     assert len(litigator_rows) == 1
     assert litigator_rows[0]["owner_phone"] is None
+
+    # Buyer-list imports include DNC numbers but still honor Litigator=TCPA.
+    buyer_expanded = adapt_csv_rows([clean_row, tcpa_row], include_dnc_phones=True)
+    buyer_phones = [row["owner_phone"] for row in buyer_expanded if row.get("owner_phone")]
+    assert buyer_phones == ["6155550001"]
+
+
+def test_people_leads_dnc_only_row_is_imported_for_buyer_lists():
+    row = {
+        "Buyer First Name": "DNC ONLY LLC",
+        "Mailing Address": "15 Buyer Way",
+        "City": "Macon",
+        "State": "GA",
+        "Zip": "31201",
+        "Litigator": "",
+        "Phone 1": "4785550101",
+        "Do Not 1 Call": "dnc",
+        "Phone 2": "4785550102",
+        "Do Not 2 Call": "dnc",
+    }
+
+    req = BulkImportRequest(list_name="Macon GA", is_buyer_list=True, leads=[row])
+
+    assert {lead.owner_phone for lead in req.leads} == {"4785550101", "4785550102"}
+    assert all(lead.owner_name == "DNC ONLY LLC" for lead in req.leads)
+    metadata = req.leads[0].intelligence.source_metadata or {}
+    slots = metadata.get("phone_slots") or []
+    assert len(slots) == 2 and all(slot["dnc"] for slot in slots)
 
 
 def test_propwire_seller_export_maps_owners_phones_and_dnc():
