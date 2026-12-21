@@ -1150,6 +1150,45 @@ def test_propwire_buyer_import_persists_structured_intelligence():
     asyncio.run(run())
 
 
+def test_propwire_buyer_import_supports_avg_sale_price_above_int32_cents():
+    """Institutional $46M avg sale = 4,600,000,000 cents (beyond int32)."""
+    from buyers.schemas import BuyerResponse
+
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        req = BulkImportRequest(
+            list_name="Tuscaloosa AL",
+            is_buyer_list=True,
+            leads=[_propwire_row(**{
+                "Buyer First Name": "EMRES III LOFTS LLC",
+                "Buyer Last Name": "",
+                "Avg Sale $": "46000000",
+                "Total Transactions #": "1",
+                "Properties Owned": "1",
+            })],
+        )
+
+        assert int(round(req.leads[0].intelligence.avg_sale_price)) == 4600000000
+
+        result = await svc.bulk_import(
+            req.list_name, req.leads,
+            organization_id="org-1", is_buyer_list=True,
+        )
+
+        assert result["created_count"] == 1
+        intel = list(db.buyer_intelligence.values())[0]
+        assert intel["avg_sale_price_cents"] == 4600000000
+        buyer = list(db.buyers.values())[0]
+        buyer_record = await BuyerService(db).get_buyer_by_id(
+            buyer["id"], organization_id="org-1"
+        )
+        response = BuyerResponse(**buyer_record)
+        assert response.intelligence[0].avg_sale_price == 46000000.0
+
+    asyncio.run(run())
+
+
 def test_propwire_reimport_skips_duplicate_then_enriches_confident_match():
     async def run():
         db = FakeDB()

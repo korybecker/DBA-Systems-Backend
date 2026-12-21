@@ -12,8 +12,9 @@ in the dedicated `buyer_intelligence` table (migration 078), keyed by
 - `provider` — original data provider (`propwire`)
 - `source_buyer_type` — vendor's original buyer classification (e.g. `Flipper`)
 - `total_transactions` — integer (`Total Transactions #`)
-- `avg_sale_price_cents` — integer cents (`Avg Sale $`); exposed in dollars on
-  the API as `avg_sale_price`
+- `avg_sale_price_cents` — integer cents (`Avg Sale $`), stored as BIGINT
+  since migration 087 so institutional prices above $21.47M do not overflow;
+  exposed in dollars on the API as `avg_sale_price`
 - `properties_owned` — integer (`Properties Owned`)
 - `county`
 - `last_transaction_date` (`Last Transaction Date`)
