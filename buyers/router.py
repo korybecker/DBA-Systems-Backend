@@ -25,6 +25,12 @@ Endpoints:
 - POST   /api/buyers/blasts/{blast_id}/approve  ADMIN -> 202 (dispatch)
 - POST   /api/buyers/blasts/{blast_id}/cancel   ADMIN (dismiss a queued blast)
 - GET    /api/buyers/blasts       ADMIN (blast history)
+- GET/POST /api/buyers/{buyer_id}/buy-boxes                 BUYER (list/create)
+- GET/PATCH /api/buyers/{buyer_id}/buy-boxes/{box_id}       BUYER (read/edit)
+- GET    /api/buyers/{buyer_id}/buy-boxes/history           BUYER (audit trail)
+- GET    /api/buyers/{buyer_id}/buy-boxes/{box_id}/history  BUYER (box audit)
+- POST   /api/buyers/{buyer_id}/buy-boxes/{box_id}/duplicate|deactivate|reactivate|archive
+- GET    /api/buyers/{buyer_id}/market-attribution          BUYER (manual-box precedence)
 """
 
 from __future__ import annotations
@@ -44,10 +50,17 @@ from buyers.schemas import (
     BlastResponse,
     BlastTriggerRequest,
     BuyerCreateRequest,
+    BuyerBuyBoxCreateRequest,
+    BuyerBuyBoxDuplicateRequest,
+    BuyerBuyBoxHistoryEntry,
+    BuyerBuyBoxListResponse,
+    BuyerBuyBoxResponse,
+    BuyerBuyBoxUpdateRequest,
     BuyerDistributionResponse,
     BuyerDistributionUpdateRequest,
     BuyerListMoveRequest,
     BuyerListResponse,
+    BuyerMarketAttributionResponse,
     BuyerMarketOption,
     BuyerNoAnswerRequest,
     BuyerQualificationHistoryEntry,
@@ -63,6 +76,9 @@ from buyers.schemas import (
 )
 from buyers.service import (
     BuyerBlastStateError,
+    BuyerBuyBoxService,
+    BuyerBuyBoxStateError,
+    BuyerBuyBoxValidationError,
     BuyerDistributionValidationError,
     BuyerEmailTakenError,
     BuyerLeadIncompleteError,
@@ -1068,3 +1084,391 @@ async def delete_buyer(
             ),
         )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# STRUCTURED INVESTMENT BUY BOXES (Task 1.2, migration 085)
+# ═══════════════════════════════════════════════════════════════════════════
+# Buy-box management is buyer-scoped: callers collect essential criteria during
+# qualification calls and complete optional details later. Every route resolves
+# the buyer with the caller's organization so cross-org buyers stay hidden.
+
+
+def _buy_box_actor(current_user: dict) -> tuple[Optional[str], Optional[str]]:
+    return (
+        current_user.get("operator_id"),
+        current_user.get("username") or current_user.get("sub"),
+    )
+
+
+def _buy_box_error(request: Request, exc: Exception) -> HTTPException:
+    if isinstance(exc, BuyerBuyBoxStateError):
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=create_problem_detail(
+                status_code=409,
+                error_type="https://dba-system.example.com/errors/conflict",
+                title="Conflict",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    return HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        detail=create_problem_detail(
+            status_code=422,
+            error_type="https://dba-system.example.com/errors/validation",
+            title="Input Validation Failed",
+            detail=str(exc),
+            instance=request.url.path,
+        ),
+    )
+
+
+def _buyer_not_found(request: Request, buyer_id: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail=create_problem_detail(
+            status_code=404,
+            error_type="https://dba-system.example.com/errors/not-found",
+            title="Resource Not Found",
+            detail=f"Buyer with id '{buyer_id}' does not exist.",
+            instance=request.url.path,
+        ),
+    )
+
+
+def _buy_box_not_found(request: Request, box_id: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail=create_problem_detail(
+            status_code=404,
+            error_type="https://dba-system.example.com/errors/not-found",
+            title="Resource Not Found",
+            detail=f"Buy box with id '{box_id}' does not exist.",
+            instance=request.url.path,
+        ),
+    )
+
+
+@router.get(
+    "/{buyer_id}/buy-boxes",
+    response_model=BuyerBuyBoxListResponse,
+    summary="List a buyer's structured investment buy boxes",
+    description=(
+        "Returns every independent buy box for the buyer. Archived boxes are "
+        "excluded by default (they remain historically accessible with "
+        "include_archived=true) and are never part of active matching."
+    ),
+)
+async def list_buyer_buy_boxes(
+    request: Request,
+    buyer_id: str,
+    include_archived: bool = Query(
+        False, description="Include archived buy boxes (historical access)"
+    ),
+    current_user: dict = Depends(require_buyer_access),
+):
+    """GET /api/buyers/{buyer_id}/buy-boxes"""
+    service = BuyerBuyBoxService(get_db(request))
+    boxes = await service.list_buy_boxes(
+        buyer_id,
+        organization_id=current_user.get("organization_id"),
+        include_archived=include_archived,
+    )
+    if boxes is None:
+        raise _buyer_not_found(request, buyer_id)
+    return BuyerBuyBoxListResponse(
+        items=[BuyerBuyBoxResponse(**box) for box in boxes],
+        total=len(boxes),
+    )
+
+
+@router.post(
+    "/{buyer_id}/buy-boxes",
+    response_model=BuyerBuyBoxResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a structured investment buy box",
+    description=(
+        "Only name is required; every other criterion is optional so callers "
+        "can capture essential information quickly and complete details later."
+    ),
+)
+async def create_buyer_buy_box(
+    request: Request,
+    buyer_id: str,
+    data: BuyerBuyBoxCreateRequest,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """POST /api/buyers/{buyer_id}/buy-boxes"""
+    service = BuyerBuyBoxService(get_db(request))
+    actor_operator_id, actor_username = _buy_box_actor(current_user)
+    try:
+        box = await service.create_buy_box(
+            buyer_id,
+            data.model_dump(exclude_unset=True),
+            organization_id=current_user.get("organization_id"),
+            actor_operator_id=actor_operator_id,
+            actor_username=actor_username,
+        )
+    except (BuyerBuyBoxValidationError, BuyerBuyBoxStateError) as exc:
+        raise _buy_box_error(request, exc)
+    if box is None:
+        raise _buyer_not_found(request, buyer_id)
+    return BuyerBuyBoxResponse(**box)
+
+
+@router.get(
+    "/{buyer_id}/buy-boxes/history",
+    response_model=list[BuyerBuyBoxHistoryEntry],
+    summary="Auditable buy-box change history for a buyer",
+)
+async def get_buyer_buy_box_history(
+    request: Request,
+    buyer_id: str,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """GET /api/buyers/{buyer_id}/buy-boxes/history — newest first."""
+    service = BuyerBuyBoxService(get_db(request))
+    history = await service.get_history(
+        buyer_id, organization_id=current_user.get("organization_id")
+    )
+    if history is None:
+        raise _buyer_not_found(request, buyer_id)
+    return [BuyerBuyBoxHistoryEntry(**entry) for entry in history]
+
+
+@router.get(
+    "/{buyer_id}/buy-boxes/{box_id}",
+    response_model=BuyerBuyBoxResponse,
+    summary="Fetch one buy box (archived boxes remain accessible)",
+)
+async def get_buyer_buy_box(
+    request: Request,
+    buyer_id: str,
+    box_id: str,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """GET /api/buyers/{buyer_id}/buy-boxes/{box_id}"""
+    service = BuyerBuyBoxService(get_db(request))
+    box = await service.get_buy_box(
+        buyer_id, box_id, organization_id=current_user.get("organization_id")
+    )
+    if box is None:
+        if await service.buyer_in_scope(buyer_id, current_user.get("organization_id")) is None:
+            raise _buyer_not_found(request, buyer_id)
+        raise _buy_box_not_found(request, box_id)
+    return BuyerBuyBoxResponse(**box)
+
+
+@router.patch(
+    "/{buyer_id}/buy-boxes/{box_id}",
+    response_model=BuyerBuyBoxResponse,
+    summary="Edit a buy box (omitted fields unchanged; explicit null clears)",
+)
+async def update_buyer_buy_box(
+    request: Request,
+    buyer_id: str,
+    box_id: str,
+    data: BuyerBuyBoxUpdateRequest,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """PATCH /api/buyers/{buyer_id}/buy-boxes/{box_id}"""
+    service = BuyerBuyBoxService(get_db(request))
+    actor_operator_id, actor_username = _buy_box_actor(current_user)
+    try:
+        box = await service.update_buy_box(
+            buyer_id,
+            box_id,
+            data.model_dump(exclude_unset=True),
+            organization_id=current_user.get("organization_id"),
+            actor_operator_id=actor_operator_id,
+            actor_username=actor_username,
+        )
+    except (BuyerBuyBoxValidationError, BuyerBuyBoxStateError) as exc:
+        raise _buy_box_error(request, exc)
+    if box is None:
+        if await service.buyer_in_scope(buyer_id, current_user.get("organization_id")) is None:
+            raise _buyer_not_found(request, buyer_id)
+        raise _buy_box_not_found(request, box_id)
+    return BuyerBuyBoxResponse(**box)
+
+
+@router.get(
+    "/{buyer_id}/buy-boxes/{box_id}/history",
+    response_model=list[BuyerBuyBoxHistoryEntry],
+    summary="Auditable change history for one buy box",
+)
+async def get_buyer_buy_box_item_history(
+    request: Request,
+    buyer_id: str,
+    box_id: str,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """GET /api/buyers/{buyer_id}/buy-boxes/{box_id}/history — newest first."""
+    service = BuyerBuyBoxService(get_db(request))
+    history = await service.get_history(
+        buyer_id, box_id=box_id, organization_id=current_user.get("organization_id")
+    )
+    if history is None:
+        if await service.buyer_in_scope(buyer_id, current_user.get("organization_id")) is None:
+            raise _buyer_not_found(request, buyer_id)
+        raise _buy_box_not_found(request, box_id)
+    return [BuyerBuyBoxHistoryEntry(**entry) for entry in history]
+
+
+@router.post(
+    "/{buyer_id}/buy-boxes/{box_id}/duplicate",
+    response_model=BuyerBuyBoxResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Duplicate a buy box as a new inactive box",
+    description=(
+        "Clones all criteria into an independent inactive buy box (default "
+        "name '<name> (copy)'). The copy clears last_confirmed_date until the "
+        "investor confirms it; activate the copy when it is ready to match."
+    ),
+)
+async def duplicate_buyer_buy_box(
+    request: Request,
+    buyer_id: str,
+    box_id: str,
+    data: Optional[BuyerBuyBoxDuplicateRequest] = None,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """POST /api/buyers/{buyer_id}/buy-boxes/{box_id}/duplicate"""
+    service = BuyerBuyBoxService(get_db(request))
+    actor_operator_id, actor_username = _buy_box_actor(current_user)
+    box = await service.duplicate_buy_box(
+        buyer_id,
+        box_id,
+        organization_id=current_user.get("organization_id"),
+        name=data.name if data else None,
+        actor_operator_id=actor_operator_id,
+        actor_username=actor_username,
+    )
+    if box is None:
+        if await service.buyer_in_scope(buyer_id, current_user.get("organization_id")) is None:
+            raise _buyer_not_found(request, buyer_id)
+        raise _buy_box_not_found(request, box_id)
+    return BuyerBuyBoxResponse(**box)
+
+
+@router.post(
+    "/{buyer_id}/buy-boxes/{box_id}/deactivate",
+    response_model=BuyerBuyBoxResponse,
+    summary="Deactivate a buy box (kept, excluded from active matching)",
+)
+async def deactivate_buyer_buy_box(
+    request: Request,
+    buyer_id: str,
+    box_id: str,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """POST /api/buyers/{buyer_id}/buy-boxes/{box_id}/deactivate"""
+    service = BuyerBuyBoxService(get_db(request))
+    actor_operator_id, actor_username = _buy_box_actor(current_user)
+    try:
+        box = await service.set_buy_box_active(
+            buyer_id,
+            box_id,
+            False,
+            organization_id=current_user.get("organization_id"),
+            actor_operator_id=actor_operator_id,
+            actor_username=actor_username,
+        )
+    except (BuyerBuyBoxValidationError, BuyerBuyBoxStateError) as exc:
+        raise _buy_box_error(request, exc)
+    if box is None:
+        if await service.buyer_in_scope(buyer_id, current_user.get("organization_id")) is None:
+            raise _buyer_not_found(request, buyer_id)
+        raise _buy_box_not_found(request, box_id)
+    return BuyerBuyBoxResponse(**box)
+
+
+@router.post(
+    "/{buyer_id}/buy-boxes/{box_id}/reactivate",
+    response_model=BuyerBuyBoxResponse,
+    summary="Reactivate an inactive buy box",
+)
+async def reactivate_buyer_buy_box(
+    request: Request,
+    buyer_id: str,
+    box_id: str,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """POST /api/buyers/{buyer_id}/buy-boxes/{box_id}/reactivate"""
+    service = BuyerBuyBoxService(get_db(request))
+    actor_operator_id, actor_username = _buy_box_actor(current_user)
+    try:
+        box = await service.set_buy_box_active(
+            buyer_id,
+            box_id,
+            True,
+            organization_id=current_user.get("organization_id"),
+            actor_operator_id=actor_operator_id,
+            actor_username=actor_username,
+        )
+    except (BuyerBuyBoxValidationError, BuyerBuyBoxStateError) as exc:
+        raise _buy_box_error(request, exc)
+    if box is None:
+        if await service.buyer_in_scope(buyer_id, current_user.get("organization_id")) is None:
+            raise _buyer_not_found(request, buyer_id)
+        raise _buy_box_not_found(request, box_id)
+    return BuyerBuyBoxResponse(**box)
+
+
+@router.post(
+    "/{buyer_id}/buy-boxes/{box_id}/archive",
+    response_model=BuyerBuyBoxResponse,
+    summary="Archive a buy box (historical access only, excluded from matching)",
+)
+async def archive_buyer_buy_box(
+    request: Request,
+    buyer_id: str,
+    box_id: str,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """POST /api/buyers/{buyer_id}/buy-boxes/{box_id}/archive"""
+    service = BuyerBuyBoxService(get_db(request))
+    actor_operator_id, actor_username = _buy_box_actor(current_user)
+    try:
+        box = await service.archive_buy_box(
+            buyer_id,
+            box_id,
+            organization_id=current_user.get("organization_id"),
+            actor_operator_id=actor_operator_id,
+            actor_username=actor_username,
+        )
+    except (BuyerBuyBoxValidationError, BuyerBuyBoxStateError) as exc:
+        raise _buy_box_error(request, exc)
+    if box is None:
+        if await service.buyer_in_scope(buyer_id, current_user.get("organization_id")) is None:
+            raise _buyer_not_found(request, buyer_id)
+        raise _buy_box_not_found(request, box_id)
+    return BuyerBuyBoxResponse(**box)
+
+
+@router.get(
+    "/{buyer_id}/market-attribution",
+    response_model=BuyerMarketAttributionResponse,
+    summary="Effective market attribution with manual buy-box precedence",
+    description=(
+        "Manual buy box geography takes precedence over conflicting inferred "
+        "buyer_markets rows (legacy_inference / historical_transaction) while "
+        "preserving those rows untouched; any displaced inferred rows are "
+        "reported in shadowed_inferred_markets."
+    ),
+)
+async def get_buyer_market_attribution(
+    request: Request,
+    buyer_id: str,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """GET /api/buyers/{buyer_id}/market-attribution"""
+    service = BuyerBuyBoxService(get_db(request))
+    attribution = await service.get_market_attribution(
+        buyer_id, organization_id=current_user.get("organization_id")
+    )
+    if attribution is None:
+        raise _buyer_not_found(request, buyer_id)
+    return BuyerMarketAttributionResponse(**attribution)

@@ -10,11 +10,16 @@ Covers:
 - Buyer-facing distributions (migration 076): separate, explicitly approved
   asking price / property terms / disclosures that drive buyer blasts instead
   of the acquisition offer price and signed contract PDF
+- Structured investment buy boxes (migration 085, Task 1.2): multi-box request
+  and response models, vocabulary constants mirrored by DB CHECKs + frontend,
+  audit history entries and manual-buy-box market attribution responses
 """
 
 from __future__ import annotations
 
 import json
+import math
+import re
 from datetime import date as date_type
 from typing import Any, Optional
 
@@ -26,6 +31,7 @@ from markets.geography import (
     MARKET_PROVENANCE_LEGACY_INFERENCE,
     VALID_MARKET_PROVENANCES,
     normalize_city,
+    normalize_market_selections,
     normalize_state,
 )
 
@@ -168,6 +174,160 @@ QUALIFICATION_HISTORY_FIELDS: frozenset[str] = frozenset(
         "expected_capital_availability_date",
     }
 )
+
+# ── Structured investment buy boxes (migration 085, Task 1.2) ────────────────
+# Every tuple mirrors a DB CHECK constraint added by migration 085 and the
+# frontend constants in hooks/useBuyers.ts — change all copies together.
+BUY_BOX_PROPERTY_TYPES = (
+    "single_family",
+    "duplex",
+    "triplex",
+    "fourplex",
+    "multifamily",
+    "townhouse",
+    "condominium",
+    "manufactured_home",
+    "vacant_land",
+    "other",
+)
+
+BUY_BOX_RENOVATION_SEVERITIES = (
+    "turnkey",
+    "cosmetic",
+    "moderate",
+    "heavy",
+    "full_gut",
+    "teardown",
+)
+
+BUY_BOX_COVERAGE_LOCAL = "local"
+BUY_BOX_COVERAGE_STATEWIDE = "statewide"
+BUY_BOX_COVERAGE_NATIONWIDE = "nationwide"
+BUY_BOX_COVERAGE_SCOPES = (
+    BUY_BOX_COVERAGE_LOCAL,
+    BUY_BOX_COVERAGE_STATEWIDE,
+    BUY_BOX_COVERAGE_NATIONWIDE,
+)
+
+BUY_BOX_OCCUPANCY_PREFERENCES = (
+    "vacant",
+    "occupied",
+    "owner_occupied",
+    "tenant_occupied",
+)
+
+# Canonical criterion keys used by `hard_requirements`. A criterion that is
+# specified but not listed here is a lower-priority preference. Excluded ZIP
+# codes are not in this list because they are always hard exclusions.
+BUY_BOX_CRITERIA = (
+    "geography",
+    "investment_strategy",
+    "acquisition_price",
+    "arv",
+    "property_types",
+    "bedrooms",
+    "bathrooms",
+    "square_feet",
+    "year_built",
+    "lot_size",
+    "renovation_budget",
+    "renovation_severity",
+    "occupancy",
+    "funding",
+    "max_percent_of_arv",
+    "min_projected_profit",
+)
+DEFAULT_BUY_BOX_HARD_REQUIREMENTS = (
+    "geography",
+    "investment_strategy",
+    "acquisition_price",
+    "property_types",
+)
+
+BUY_BOX_HISTORY_CREATED = "created"
+BUY_BOX_HISTORY_UPDATED = "updated"
+BUY_BOX_HISTORY_DUPLICATED = "duplicated"
+BUY_BOX_HISTORY_DEACTIVATED = "deactivated"
+BUY_BOX_HISTORY_REACTIVATED = "reactivated"
+BUY_BOX_HISTORY_ARCHIVED = "archived"
+BUY_BOX_HISTORY_ACTIONS = (
+    BUY_BOX_HISTORY_CREATED,
+    BUY_BOX_HISTORY_UPDATED,
+    BUY_BOX_HISTORY_DUPLICATED,
+    BUY_BOX_HISTORY_DEACTIVATED,
+    BUY_BOX_HISTORY_REACTIVATED,
+    BUY_BOX_HISTORY_ARCHIVED,
+)
+
+# Request money fields stored as integer cents (dollars -> cents validator).
+BUY_BOX_MONEY_FIELDS = (
+    "min_acquisition_price",
+    "max_acquisition_price",
+    "min_arv",
+    "max_arv",
+    "max_renovation_budget",
+    "min_projected_profit",
+)
+
+BUY_BOX_MIN_MAX_PAIRS = (
+    ("min_acquisition_price", "max_acquisition_price", "acquisition price"),
+    ("min_arv", "max_arv", "ARV"),
+    ("min_bedrooms", "max_bedrooms", "bedrooms"),
+    ("min_bathrooms", "max_bathrooms", "bathrooms"),
+    ("min_square_feet", "max_square_feet", "square footage"),
+    ("min_year_built", "max_year_built", "year built"),
+    ("min_lot_size_sqft", "max_lot_size_sqft", "lot size"),
+)
+
+_ZIP_RE = re.compile(r"^(\d{5})(?:-\d{4})?$")
+_MAX_MONEY_CENTS = 10**13  # $100B guard against overflow / nonsense input
+
+
+def normalize_buy_box_zip(value: Any) -> str:
+    """Normalize one US ZIP code to its 5-digit form; reject malformed input."""
+    if value is None or isinstance(value, bool):
+        raise ValueError("ZIP codes must be 5 digits")
+    if isinstance(value, int):
+        if value < 0 or value > 99999:
+            raise ValueError("ZIP codes must be 5 digits")
+        text = f"{value:05d}"
+    else:
+        text = str(value).strip()
+    match = _ZIP_RE.match(text)
+    if not match:
+        raise ValueError("ZIP codes must be 5 digits")
+    return match.group(1)
+
+
+def normalize_buy_box_zip_list(value: Any, field_name: str = "zip codes") -> list[str]:
+    """Normalize a ZIP list: 5-digit canonical, deduped, sorted; blank -> []."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw_items: list[Any] = [part for part in re.split(r"[,\s]+", value.strip()) if part]
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = list(value)
+    else:
+        raise ValueError(f"{field_name} must be a list of ZIP codes")
+    zips: set[str] = set()
+    for raw in raw_items:
+        if raw is None:
+            continue
+        if isinstance(raw, str) and not raw.strip():
+            continue
+        zips.add(normalize_buy_box_zip(raw))
+    return sorted(zips)
+
+
+def normalize_buy_box_county(value: Any) -> str:
+    """Trim/collapse county name whitespace and title-case; blank is rejected."""
+    text = " ".join(str(value or "").strip().split())
+    if not text:
+        raise ValueError("county is required")
+    if len(text) > 120:
+        raise ValueError("county must be 120 characters or fewer")
+    return text.title()
+
 
 # Fields a buyer-scoped (disposition) operator may edit without the admin role
 # (Task 0.8 §6 "editing approved buyer relationship fields" + Task 1.1
@@ -1232,3 +1392,436 @@ class BlastHistoryResponse(BaseModel):
     page: int
     per_page: int
     pages: int
+
+# ── Structured investment buy boxes (migration 085, Task 1.2) ────────────────
+
+class BuyBoxCountyInput(BaseModel):
+    """One county preference for a buy box ("Davidson County", "TN")."""
+
+    county: str = Field(..., min_length=1, max_length=120, description="County name")
+    state: str = Field(..., min_length=2, max_length=2, description="2-letter US state abbreviation")
+
+    @model_validator(mode="before")
+    @classmethod
+    def parse_county_string(cls, data: Any) -> Any:
+        if isinstance(data, str):
+            parts = [part.strip() for part in data.split(",")]
+            if len(parts) == 2 and parts[0] and parts[1]:
+                return {"county": parts[0], "state": parts[1]}
+            raise ValueError("County must be provided as {county, state} or 'County, ST'")
+        return data
+
+    @field_validator("state", mode="before")
+    @classmethod
+    def normalize_state(cls, v: Optional[str]) -> str:
+        normalized = normalize_state(v)
+        if normalized is None:
+            raise ValueError("state must be a 2-letter US abbreviation")
+        return normalized
+
+    @field_validator("county", mode="before")
+    @classmethod
+    def normalize_county(cls, v: Any) -> str:
+        return normalize_buy_box_county(v)
+
+
+def _coerce_money_to_cents(value: Any) -> Any:
+    """Dollars -> integer cents for buy box money inputs (None stays None)."""
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    if isinstance(value, bool):
+        raise ValueError("monetary values must be numbers")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("monetary values must be finite numbers")
+    cents = dollars_to_cents(value)
+    if not isinstance(cents, int) or isinstance(cents, bool):
+        raise ValueError("monetary values must be numbers")
+    if cents < 0:
+        raise ValueError("monetary values cannot be negative")
+    if cents > _MAX_MONEY_CENTS:
+        raise ValueError("monetary value exceeds the maximum supported amount")
+    return cents
+
+
+class BuyerBuyBoxBaseInput(BaseModel):
+    """Shared optional criteria fields for creating/updating a buy box.
+
+    Every criterion is optional: omitted scalar fields are `None` (unspecified),
+    omitted list fields are empty (unspecified), and only `name` is required on
+    create. PATCH semantics use `model_dump(exclude_unset=True)` so an explicit
+    null clears a scalar and an explicit empty list clears a list.
+    """
+
+    investment_strategy: Optional[str] = Field(
+        None, description="Investment strategy (see VALID_INVESTMENT_STRATEGIES); None = unspecified"
+    )
+    coverage_scope: Optional[str] = Field(
+        None, description="'local', 'statewide', or 'nationwide'"
+    )
+    preferred_markets: Optional[list[BuyerMarketInput]] = Field(
+        None, description="Preferred markets (city null = entire state for statewide coverage)"
+    )
+    preferred_zip_codes: Optional[list[str]] = Field(
+        None, description="Preferred 5-digit ZIP codes; empty = unspecified"
+    )
+    excluded_zip_codes: Optional[list[str]] = Field(
+        None, description="Explicitly excluded 5-digit ZIP codes (always hard exclusions)"
+    )
+    counties: Optional[list[BuyBoxCountyInput]] = Field(
+        None, description="Preferred counties where available"
+    )
+    min_acquisition_price: Optional[float] = Field(
+        None, description="Minimum acquisition price in dollars"
+    )
+    max_acquisition_price: Optional[float] = Field(
+        None, description="Maximum acquisition price in dollars"
+    )
+    min_arv: Optional[float] = Field(None, description="Minimum after-repair value in dollars")
+    max_arv: Optional[float] = Field(None, description="Maximum after-repair value in dollars")
+    max_renovation_budget: Optional[float] = Field(
+        None, description="Maximum renovation budget in dollars"
+    )
+    max_percent_of_arv: Optional[float] = Field(
+        None, gt=0, le=100, allow_inf_nan=False,
+        description="Maximum purchase price as a percentage of ARV (0-100], optional",
+    )
+    min_projected_profit: Optional[float] = Field(
+        None, description="Minimum required projected profit in dollars, optional"
+    )
+    min_bedrooms: Optional[int] = Field(None, ge=0, le=100, description="Minimum bedrooms")
+    max_bedrooms: Optional[int] = Field(None, ge=0, le=100, description="Maximum bedrooms")
+    min_bathrooms: Optional[float] = Field(
+        None, ge=0, le=100, allow_inf_nan=False, description="Minimum bathrooms (half baths allowed)"
+    )
+    max_bathrooms: Optional[float] = Field(
+        None, ge=0, le=100, allow_inf_nan=False, description="Maximum bathrooms (half baths allowed)"
+    )
+    min_square_feet: Optional[int] = Field(
+        None, ge=0, le=10_000_000, description="Minimum square footage"
+    )
+    max_square_feet: Optional[int] = Field(
+        None, ge=0, le=10_000_000, description="Maximum square footage"
+    )
+    min_year_built: Optional[int] = Field(
+        None, ge=1000, le=2200, description="Minimum year built"
+    )
+    max_year_built: Optional[int] = Field(
+        None, ge=1000, le=2200, description="Maximum year built"
+    )
+    min_lot_size_sqft: Optional[int] = Field(
+        None, ge=0, le=100_000_000, description="Minimum lot size in square feet"
+    )
+    max_lot_size_sqft: Optional[int] = Field(
+        None, ge=0, le=100_000_000, description="Maximum lot size in square feet"
+    )
+    property_types: Optional[list[str]] = Field(
+        None, description="Accepted property types; empty = unspecified"
+    )
+    renovation_severities: Optional[list[str]] = Field(
+        None, description="Acceptable renovation severities; empty = unspecified"
+    )
+    occupancy_preferences: Optional[list[str]] = Field(
+        None, description="Occupancy preferences; empty = unspecified"
+    )
+    funding_preferences: Optional[list[str]] = Field(
+        None, description="Funding preferences; empty = unspecified"
+    )
+    additional_notes: Optional[str] = Field(None, max_length=8000, description="Additional notes")
+    last_confirmed_date: Optional[str] = Field(
+        None, description="Date criteria were last confirmed with the buyer (YYYY-MM-DD)"
+    )
+    hard_requirements: Optional[list[str]] = Field(
+        None,
+        description=(
+            "Criteria treated as hard requirements (see BUY_BOX_CRITERIA). Specified "
+            "criteria not listed are preferences. Excluded ZIPs are always hard."
+        ),
+    )
+
+    @field_validator(*BUY_BOX_MONEY_FIELDS, mode="before")
+    @classmethod
+    def convert_money_to_cents(cls, v: Any) -> Any:
+        return _coerce_money_to_cents(v)
+
+    @field_validator("investment_strategy", mode="before")
+    @classmethod
+    def normalize_strategy(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_optional_enum(v, VALID_INVESTMENT_STRATEGIES, "investment_strategy")
+
+    @field_validator("coverage_scope", mode="before")
+    @classmethod
+    def normalize_coverage_scope(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_optional_enum(v, BUY_BOX_COVERAGE_SCOPES, "coverage_scope")
+
+    @field_validator("property_types", mode="before")
+    @classmethod
+    def normalize_property_types(cls, v: Any) -> list[str]:
+        return _normalize_enum_list(v, BUY_BOX_PROPERTY_TYPES, "property_types")
+
+    @field_validator("renovation_severities", mode="before")
+    @classmethod
+    def normalize_renovation_severities(cls, v: Any) -> list[str]:
+        return _normalize_enum_list(v, BUY_BOX_RENOVATION_SEVERITIES, "renovation_severities")
+
+    @field_validator("occupancy_preferences", mode="before")
+    @classmethod
+    def normalize_occupancy_preferences(cls, v: Any) -> list[str]:
+        return _normalize_enum_list(v, BUY_BOX_OCCUPANCY_PREFERENCES, "occupancy_preferences")
+
+    @field_validator("funding_preferences", mode="before")
+    @classmethod
+    def normalize_funding_preferences(cls, v: Any) -> list[str]:
+        return _normalize_enum_list(v, VALID_FUNDING_METHODS, "funding_preferences")
+
+    @field_validator("hard_requirements", mode="before")
+    @classmethod
+    def normalize_hard_requirements(cls, v: Any) -> list[str]:
+        return _normalize_enum_list(v, BUY_BOX_CRITERIA, "hard_requirements")
+
+    @field_validator("preferred_zip_codes", mode="before")
+    @classmethod
+    def normalize_preferred_zips(cls, v: Any) -> list[str]:
+        return normalize_buy_box_zip_list(v, "preferred_zip_codes")
+
+    @field_validator("excluded_zip_codes", mode="before")
+    @classmethod
+    def normalize_excluded_zips(cls, v: Any) -> list[str]:
+        return normalize_buy_box_zip_list(v, "excluded_zip_codes")
+
+    @field_validator("preferred_markets", mode="before")
+    @classmethod
+    def normalize_preferred_markets(cls, v: Any) -> list[dict] | None:
+        if v is None:
+            return []
+        if isinstance(v, (list, tuple, set)):
+            normalized = normalize_market_selections(v)
+            return [{"city": city, "state": state} for city, state in normalized]
+        raise ValueError("preferred_markets must be a list of markets")
+
+    @field_validator("counties", mode="before")
+    @classmethod
+    def normalize_counties(cls, v: Any) -> list[Any]:
+        if v is None:
+            return []
+        if isinstance(v, (list, tuple, set)):
+            return list(v)
+        raise ValueError("counties must be a list of counties")
+
+    @field_validator("additional_notes", mode="before")
+    @classmethod
+    def normalize_notes(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned or None
+
+    @field_validator("last_confirmed_date", mode="before")
+    @classmethod
+    def normalize_confirmed_date(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_iso_date(v, "last_confirmed_date")
+
+    @model_validator(mode="after")
+    def validate_min_max_and_zips(self) -> "BuyerBuyBoxBaseInput":
+        for min_field, max_field, label in BUY_BOX_MIN_MAX_PAIRS:
+            low = getattr(self, min_field)
+            high = getattr(self, max_field)
+            if low is not None and high is not None and float(low) > float(high):
+                raise ValueError(f"Minimum {label} cannot exceed maximum {label}")
+        overlap = sorted(set(self.preferred_zip_codes or []) & set(self.excluded_zip_codes or []))
+        if overlap:
+            raise ValueError(
+                "ZIP codes cannot be both preferred and excluded: " + ", ".join(overlap)
+            )
+        return self
+
+
+class BuyerBuyBoxCreateRequest(BuyerBuyBoxBaseInput):
+    """Create a buy box: only `name` is required (progressive disclosure)."""
+
+    name: str = Field(..., min_length=1, max_length=200, description="Buy box name")
+    is_active: bool = Field(True, description="Whether the box participates in active matching")
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def normalize_name(cls, v: Any) -> str:
+        cleaned = " ".join(str(v or "").strip().split())
+        if not cleaned:
+            raise ValueError("name is required")
+        if len(cleaned) > 200:
+            raise ValueError("name must be 200 characters or fewer")
+        return cleaned
+
+
+class BuyerBuyBoxUpdateRequest(BuyerBuyBoxBaseInput):
+    """Edit a buy box (omitted fields unchanged; explicit null clears scalars)."""
+
+    name: Optional[str] = Field(None, description="Buy box name")
+    is_active: Optional[bool] = Field(None, description="Active/inactive status")
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def normalize_name(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = " ".join(str(v).strip().split())
+        if not cleaned:
+            raise ValueError("name cannot be empty")
+        if len(cleaned) > 200:
+            raise ValueError("name must be 200 characters or fewer")
+        return cleaned
+
+
+class BuyerBuyBoxDuplicateRequest(BaseModel):
+    """Optional name override for a duplicated buy box."""
+
+    name: Optional[str] = Field(None, max_length=200, description="Name for the duplicated box")
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def normalize_name(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = " ".join(str(v).strip().split())
+        if not cleaned:
+            return None
+        if len(cleaned) > 200:
+            raise ValueError("name must be 200 characters or fewer")
+        return cleaned
+
+
+class BuyerBuyBoxMarketResponse(BaseModel):
+    """One preferred market entry stored on a buy box."""
+
+    id: Optional[str] = None
+    city: Optional[str] = None
+    state: str
+
+
+class BuyerBuyBoxCountyResponse(BaseModel):
+    """One county preference stored on a buy box."""
+
+    id: Optional[str] = None
+    county: str
+    state: str
+
+
+class BuyerBuyBoxResponse(BaseModel):
+    """Full structured investment buy box on the wire (money values in dollars)."""
+
+    id: str
+    organization_id: Optional[str] = None
+    buyer_id: str
+    name: str
+    is_active: bool = True
+    is_archived: bool = False
+    archived_at: Optional[str] = None
+    investment_strategy: Optional[str] = None
+    coverage_scope: str = BUY_BOX_COVERAGE_LOCAL
+    preferred_markets: list[BuyerBuyBoxMarketResponse] = Field(default_factory=list)
+    preferred_zip_codes: list[str] = Field(default_factory=list)
+    excluded_zip_codes: list[str] = Field(default_factory=list)
+    counties: list[BuyerBuyBoxCountyResponse] = Field(default_factory=list)
+    min_acquisition_price: Optional[float] = None
+    max_acquisition_price: Optional[float] = None
+    min_arv: Optional[float] = None
+    max_arv: Optional[float] = None
+    max_renovation_budget: Optional[float] = None
+    max_percent_of_arv: Optional[float] = None
+    min_projected_profit: Optional[float] = None
+    min_bedrooms: Optional[int] = None
+    max_bedrooms: Optional[int] = None
+    min_bathrooms: Optional[float] = None
+    max_bathrooms: Optional[float] = None
+    min_square_feet: Optional[int] = None
+    max_square_feet: Optional[int] = None
+    min_year_built: Optional[int] = None
+    max_year_built: Optional[int] = None
+    min_lot_size_sqft: Optional[int] = None
+    max_lot_size_sqft: Optional[int] = None
+    property_types: list[str] = Field(default_factory=list)
+    renovation_severities: list[str] = Field(default_factory=list)
+    occupancy_preferences: list[str] = Field(default_factory=list)
+    funding_preferences: list[str] = Field(default_factory=list)
+    additional_notes: Optional[str] = None
+    last_confirmed_date: Optional[str] = None
+    hard_requirements: list[str] = Field(default_factory=list)
+    preference_criteria: list[str] = Field(default_factory=list)
+    specified_criteria: list[str] = Field(default_factory=list)
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+    created_by_operator_id: Optional[str] = None
+    created_by_username: Optional[str] = None
+    updated_by_operator_id: Optional[str] = None
+    updated_by_username: Optional[str] = None
+
+    @field_validator("is_active", "is_archived", mode="before")
+    @classmethod
+    def coerce_bool(cls, v: Any) -> bool:
+        return bool(v)
+
+
+class BuyerBuyBoxListResponse(BaseModel):
+    """Buy box collection for a buyer (archived excluded unless requested)."""
+
+    items: list[BuyerBuyBoxResponse] = Field(default_factory=list)
+    total: int = 0
+
+
+class BuyerBuyBoxHistoryEntry(BaseModel):
+    """One auditable buy box change with actor, timestamp and field diffs."""
+
+    id: str
+    buyer_id: str
+    buy_box_id: Optional[str] = None
+    organization_id: Optional[str] = None
+    actor_operator_id: Optional[str] = None
+    actor_username: Optional[str] = None
+    actor_display_name: Optional[str] = None
+    action: str = BUY_BOX_HISTORY_UPDATED
+    changes: dict[str, Any] = Field(default_factory=dict)
+    summary: str = ""
+    created_at: str
+
+    @field_validator("changes", mode="before")
+    @classmethod
+    def parse_changes(cls, v: Any) -> dict[str, Any]:
+        if v is None:
+            return {}
+        if isinstance(v, str):
+            try:
+                parsed = json.loads(v)
+            except (TypeError, ValueError):
+                return {}
+            return parsed if isinstance(parsed, dict) else {}
+        return v if isinstance(v, dict) else {}
+
+
+class BuyerMarketAttributionEntry(BaseModel):
+    """One effective market with its provenance and optional source buy box."""
+
+    city: Optional[str] = None
+    state: str
+    provenance: str
+    buy_box_id: Optional[str] = None
+    buy_box_name: Optional[str] = None
+
+
+class BuyerMarketAttributionResponse(BaseModel):
+    """Effective buyer market attribution with manual-buy-box precedence.
+
+    Manual buy box geography (`source='manual_buy_box'`) overrides conflicting
+    inferred/historical `buyer_markets` rows without mutating or deleting them;
+    the displaced rows are reported separately in `shadowed_inferred_markets`.
+    """
+
+    buyer_id: str
+    source: str = "unspecified"
+    nationwide: bool = False
+    markets: list[BuyerMarketAttributionEntry] = Field(default_factory=list)
+    preferred_zip_codes: list[str] = Field(default_factory=list)
+    excluded_zip_codes: list[str] = Field(default_factory=list)
+    counties: list[BuyerBuyBoxCountyResponse] = Field(default_factory=list)
+    existing_markets: list[BuyerMarketResponse] = Field(default_factory=list)
+    shadowed_inferred_markets: list[BuyerMarketResponse] = Field(default_factory=list)
