@@ -25,6 +25,12 @@ Owns:
   auto-attached; approval previews and dispatches the same snapshot; material
   edits invalidate pending approvals; joint-property contracts share one
   distribution/combined price across covered listings.
+- structured investment buy boxes (migration 085, Task 1.2): BuyerBuyBoxService
+  owns independent per-buyer buy boxes, criteria validation (min/max + money),
+  create/edit/duplicate/deactivate/reactivate/archive lifecycle, auditable
+  change history, active-matching selection (non-archived + is_active), and
+  effective market attribution where manual buy box geography takes precedence
+  over conflicting inferred data without deleting existing attribution rows.
 
 Address parsing mirrors leads/service.py resolve_scraped_agent_id: split on
 commas, second-to-last token = city, last token = "STATE ZIP" -> state.
@@ -34,6 +40,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import uuid
 from datetime import date as date_type, datetime, timezone
 from typing import Optional
@@ -43,6 +50,21 @@ from asyncpg import exceptions as asyncpg_exceptions
 from fastapi import BackgroundTasks
 
 from buyers.schemas import (
+    BUY_BOX_COVERAGE_LOCAL,
+    BUY_BOX_COVERAGE_NATIONWIDE,
+    BUY_BOX_COVERAGE_SCOPES,
+    BUY_BOX_COVERAGE_STATEWIDE,
+    BUY_BOX_CRITERIA,
+    BUY_BOX_HISTORY_ARCHIVED,
+    BUY_BOX_HISTORY_CREATED,
+    BUY_BOX_HISTORY_DEACTIVATED,
+    BUY_BOX_HISTORY_DUPLICATED,
+    BUY_BOX_HISTORY_REACTIVATED,
+    BUY_BOX_HISTORY_UPDATED,
+    BUY_BOX_MIN_MAX_PAIRS,
+    BUY_BOX_OCCUPANCY_PREFERENCES,
+    BUY_BOX_PROPERTY_TYPES,
+    BUY_BOX_RENOVATION_SEVERITIES,
     BUYER_AVAILABILITY_UNKNOWN,
     BUYER_HISTORY_PROFILE_UPDATED,
     BUYER_HISTORY_QUALIFICATION_UPDATED,
@@ -56,6 +78,7 @@ from buyers.schemas import (
     BUYER_QUALIFICATION_VERIFICATION,
     BUYER_QUALIFICATION_VERIFIED,
     BUYER_QUALIFYING_SOURCES,
+    DEFAULT_BUY_BOX_HARD_REQUIREMENTS,
     MISSING_BUYER_ASKING_PRICE,
     MISSING_RECIPIENTS,
     QUALIFICATION_HISTORY_FIELDS,
@@ -70,6 +93,8 @@ from buyers.schemas import (
     VALID_QUALIFICATION_STATUSES,
     VALID_SALE_BASES,
     effective_sale_disclosure,
+    normalize_buy_box_county,
+    normalize_buy_box_zip_list,
 )
 from buyers.tasks import (
     build_distribution_snapshot,
@@ -660,6 +685,14 @@ class BuyerRepresentativeInvalidError(Exception):
 
 class BuyerProfileFieldInvalidError(Exception):
     """Raised when a structured profile field carries an unsupported value."""
+
+
+class BuyerBuyBoxValidationError(Exception):
+    """Raised when buy box criteria violate value or min/max relationships."""
+
+
+class BuyerBuyBoxStateError(Exception):
+    """Raised when a buy box lifecycle transition is not permitted."""
 
 
 class BuyerService:
@@ -4161,3 +4194,1511 @@ class BuyerService:
             *params,
         )
         return [dict(row) for row in rows], total or 0
+
+
+# ============================================================================
+# STRUCTURED INVESTMENT BUY BOXES (migration 085, Task 1.2)
+# ============================================================================
+# A buyer may hold multiple independent buy boxes. Each box stores its own
+# criteria and geography; nothing is flattened onto the buyer, so two boxes
+# (e.g. Nashville fix-and-flip vs. Macon buy-and-hold) can never combine their
+# price band, renovation tolerance or geography into an artificial match.
+#
+# Unspecified vs. explicit:
+# - NULL scalar = unspecified; empty child list = unspecified (except
+#   excluded_zip_codes, where empty means "no exclusions").
+# - hard_requirements names criteria that cause automatic exclusion on
+#   mismatch; specified criteria not listed are lower-priority preferences.
+#   Excluded ZIP codes are always hard exclusions.
+# - is_active=0 / archived_at IS NOT NULL exclude a box from active matching;
+#   archived boxes stay readable (and duplicated) for historical reference.
+# - Manual buy box geography takes precedence over inferred buyer_markets rows
+#   (legacy_inference / historical_transaction) without deleting them.
+
+_BUY_BOX_MONEY_FIELDS = (
+    "min_acquisition_price",
+    "max_acquisition_price",
+    "min_arv",
+    "max_arv",
+    "max_renovation_budget",
+    "min_projected_profit",
+)
+_BUY_BOX_MONEY_COLUMNS = {
+    "min_acquisition_price": "min_acquisition_price_cents",
+    "max_acquisition_price": "max_acquisition_price_cents",
+    "min_arv": "min_arv_cents",
+    "max_arv": "max_arv_cents",
+    "max_renovation_budget": "max_renovation_budget_cents",
+    "min_projected_profit": "min_projected_profit_cents",
+}
+_BUY_BOX_INT_FIELDS = {
+    "min_bedrooms": (0, 100),
+    "max_bedrooms": (0, 100),
+    "min_square_feet": (0, 10_000_000),
+    "max_square_feet": (0, 10_000_000),
+    "min_year_built": (1000, 2200),
+    "max_year_built": (1000, 2200),
+    "min_lot_size_sqft": (0, 100_000_000),
+    "max_lot_size_sqft": (0, 100_000_000),
+}
+_BUY_BOX_FLOAT_FIELDS = {
+    "min_bathrooms": (0.0, 100.0),
+    "max_bathrooms": (0.0, 100.0),
+}
+_BUY_BOX_MAX_MONEY_CENTS = 10**13  # mirrors schemas._MAX_MONEY_CENTS
+
+_BUY_BOX_AUDIT_FIELDS = (
+    "name",
+    "is_active",
+    "investment_strategy",
+    "coverage_scope",
+    "preferred_markets",
+    "preferred_zip_codes",
+    "excluded_zip_codes",
+    "counties",
+    "min_acquisition_price",
+    "max_acquisition_price",
+    "min_arv",
+    "max_arv",
+    "max_renovation_budget",
+    "max_percent_of_arv",
+    "min_projected_profit",
+    "property_types",
+    "min_bedrooms",
+    "max_bedrooms",
+    "min_bathrooms",
+    "max_bathrooms",
+    "min_square_feet",
+    "max_square_feet",
+    "min_year_built",
+    "max_year_built",
+    "min_lot_size_sqft",
+    "max_lot_size_sqft",
+    "renovation_severities",
+    "occupancy_preferences",
+    "funding_preferences",
+    "additional_notes",
+    "last_confirmed_date",
+    "hard_requirements",
+)
+
+_BUY_BOX_FIELD_LABELS = {
+    "name": "Name",
+    "is_active": "Active",
+    "investment_strategy": "Strategy",
+    "coverage_scope": "Coverage",
+    "preferred_markets": "Preferred markets",
+    "preferred_zip_codes": "Preferred ZIPs",
+    "excluded_zip_codes": "Excluded ZIPs",
+    "counties": "Counties",
+    "min_acquisition_price": "Minimum acquisition price",
+    "max_acquisition_price": "Maximum acquisition price",
+    "min_arv": "Minimum ARV",
+    "max_arv": "Maximum ARV",
+    "max_renovation_budget": "Maximum renovation budget",
+    "max_percent_of_arv": "Maximum % of ARV",
+    "min_projected_profit": "Minimum projected profit",
+    "property_types": "Property types",
+    "min_bedrooms": "Minimum bedrooms",
+    "max_bedrooms": "Maximum bedrooms",
+    "min_bathrooms": "Minimum bathrooms",
+    "max_bathrooms": "Maximum bathrooms",
+    "min_square_feet": "Minimum square feet",
+    "max_square_feet": "Maximum square feet",
+    "min_year_built": "Minimum year built",
+    "max_year_built": "Maximum year built",
+    "min_lot_size_sqft": "Minimum lot size",
+    "max_lot_size_sqft": "Maximum lot size",
+    "renovation_severities": "Renovation severity",
+    "occupancy_preferences": "Occupancy preferences",
+    "funding_preferences": "Funding preferences",
+    "additional_notes": "Notes",
+    "last_confirmed_date": "Last confirmed date",
+    "hard_requirements": "Hard requirements",
+}
+
+_BUY_BOX_CHILD_TABLES = (
+    "buyer_buy_box_property_types",
+    "buyer_buy_box_renovation_severities",
+    "buyer_buy_box_occupancy_preferences",
+    "buyer_buy_box_funding_preferences",
+    "buyer_buy_box_markets",
+    "buyer_buy_box_zips",
+    "buyer_buy_box_counties",
+    "buyer_buy_box_requirements",
+)
+
+_BUY_BOX_INSERT_SQL = """
+INSERT INTO buyer_buy_boxes (
+    id, organization_id, buyer_id, name, is_active, investment_strategy,
+    coverage_scope,
+    min_acquisition_price_cents, max_acquisition_price_cents,
+    min_arv_cents, max_arv_cents, max_renovation_budget_cents,
+    max_percent_of_arv, min_projected_profit_cents,
+    min_bedrooms, max_bedrooms, min_bathrooms, max_bathrooms,
+    min_square_feet, max_square_feet, min_year_built, max_year_built,
+    min_lot_size_sqft, max_lot_size_sqft,
+    additional_notes, last_confirmed_date, archived_at,
+    created_at, updated_at,
+    created_by_operator_id, created_by_username,
+    updated_by_operator_id, updated_by_username
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+    $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30,
+    $31, $32, $33
+)
+"""
+
+_BUY_BOX_UPDATE_SQL = """
+UPDATE buyer_buy_boxes SET
+    name = $1, is_active = $2, investment_strategy = $3, coverage_scope = $4,
+    min_acquisition_price_cents = $5, max_acquisition_price_cents = $6,
+    min_arv_cents = $7, max_arv_cents = $8,
+    max_renovation_budget_cents = $9, max_percent_of_arv = $10,
+    min_projected_profit_cents = $11,
+    min_bedrooms = $12, max_bedrooms = $13,
+    min_bathrooms = $14, max_bathrooms = $15,
+    min_square_feet = $16, max_square_feet = $17,
+    min_year_built = $18, max_year_built = $19,
+    min_lot_size_sqft = $20, max_lot_size_sqft = $21,
+    additional_notes = $22, last_confirmed_date = $23, archived_at = $24,
+    updated_at = $25, updated_by_operator_id = $26, updated_by_username = $27
+WHERE id = $28 AND buyer_id = $29
+"""
+
+_BUY_BOX_HISTORY_INSERT_SQL = """
+INSERT INTO buyer_buy_box_history (
+    id, buyer_id, buy_box_id, organization_id, actor_operator_id,
+    actor_username, action, changes, summary, created_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+"""
+
+_BUY_BOX_CHILD_INSERT_SQL = {
+    "buyer_buy_box_property_types": (
+        "property_type",
+        "INSERT INTO buyer_buy_box_property_types "
+        "(id, organization_id, buy_box_id, property_type, created_at, updated_at) "
+        "VALUES ($1, $2, $3, $4, $5, $5)",
+    ),
+    "buyer_buy_box_renovation_severities": (
+        "severity",
+        "INSERT INTO buyer_buy_box_renovation_severities "
+        "(id, organization_id, buy_box_id, severity, created_at, updated_at) "
+        "VALUES ($1, $2, $3, $4, $5, $5)",
+    ),
+    "buyer_buy_box_occupancy_preferences": (
+        "occupancy_preference",
+        "INSERT INTO buyer_buy_box_occupancy_preferences "
+        "(id, organization_id, buy_box_id, occupancy_preference, created_at, updated_at) "
+        "VALUES ($1, $2, $3, $4, $5, $5)",
+    ),
+    "buyer_buy_box_funding_preferences": (
+        "funding_method",
+        "INSERT INTO buyer_buy_box_funding_preferences "
+        "(id, organization_id, buy_box_id, funding_method, created_at, updated_at) "
+        "VALUES ($1, $2, $3, $4, $5, $5)",
+    ),
+    "buyer_buy_box_requirements": (
+        "criterion",
+        "INSERT INTO buyer_buy_box_requirements "
+        "(id, organization_id, buy_box_id, criterion, created_at, updated_at) "
+        "VALUES ($1, $2, $3, $4, $5, $5)",
+    ),
+}
+
+
+def _bb_optional_enum(value: object, allowed: tuple[str, ...], field_name: str) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = str(value).strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in allowed:
+        raise BuyerBuyBoxValidationError(
+            f"{field_name} must be one of {', '.join(allowed)}"
+        )
+    return cleaned
+
+
+def _bb_enum_list(value: object, allowed: tuple[str, ...], field_name: str) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw_items: list = [value]
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = list(value)
+    else:
+        raise BuyerBuyBoxValidationError(f"{field_name} must be a list")
+    cleaned: set[str] = set()
+    for raw in raw_items:
+        if raw is None:
+            continue
+        token = str(raw).strip().lower()
+        if not token:
+            continue
+        if token not in allowed:
+            raise BuyerBuyBoxValidationError(
+                f"{field_name} contains unsupported value '{token}'"
+            )
+        cleaned.add(token)
+    return [item for item in allowed if item in cleaned]
+
+
+def _bb_money_cents(raw: object, field_name: str) -> Optional[int]:
+    if raw is None:
+        return None
+    if isinstance(raw, str) and not raw.strip():
+        return None
+    if isinstance(raw, bool):
+        raise BuyerBuyBoxValidationError(f"{field_name} must be a number")
+    if isinstance(raw, float) and not math.isfinite(raw):
+        raise BuyerBuyBoxValidationError(f"{field_name} must be a finite number")
+    try:
+        cents = int(round(float(raw)))
+    except (TypeError, ValueError):
+        raise BuyerBuyBoxValidationError(f"{field_name} must be a number") from None
+    if cents < 0:
+        raise BuyerBuyBoxValidationError(f"{field_name} cannot be negative")
+    if cents > _BUY_BOX_MAX_MONEY_CENTS:
+        raise BuyerBuyBoxValidationError(
+            f"{field_name} exceeds the maximum supported amount"
+        )
+    return cents
+
+
+def _bb_number(raw: object, field_name: str, *, integer: bool, minimum: float, maximum: float,
+               exclusive_min: bool = False) -> Optional[int | float]:
+    if raw is None:
+        return None
+    if isinstance(raw, str) and not raw.strip():
+        return None
+    if isinstance(raw, bool):
+        raise BuyerBuyBoxValidationError(f"{field_name} must be a number")
+    try:
+        number = float(raw)
+    except (TypeError, ValueError):
+        raise BuyerBuyBoxValidationError(f"{field_name} must be a number") from None
+    if not math.isfinite(number):
+        raise BuyerBuyBoxValidationError(f"{field_name} must be a finite number")
+    if exclusive_min:
+        if number <= minimum:
+            raise BuyerBuyBoxValidationError(f"{field_name} must be greater than {minimum:g}")
+    elif number < minimum:
+        raise BuyerBuyBoxValidationError(f"{field_name} must be at least {minimum:g}")
+    if number > maximum:
+        raise BuyerBuyBoxValidationError(f"{field_name} must be at most {maximum:g}")
+    if integer:
+        if number != int(number):
+            raise BuyerBuyBoxValidationError(f"{field_name} must be a whole number")
+        return int(number)
+    return number
+
+
+def _bb_iso_date(raw: object, field_name: str) -> Optional[str]:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    try:
+        return date_type.fromisoformat(cleaned).isoformat()
+    except ValueError:
+        raise BuyerBuyBoxValidationError(
+            f"{field_name} must be an ISO date (YYYY-MM-DD)"
+        ) from None
+
+
+def _bb_markets(raw: object) -> list[dict]:
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple, set)):
+        raise BuyerBuyBoxValidationError("preferred_markets must be a list of markets")
+    items: list = []
+    for item in raw:
+        if hasattr(item, "model_dump"):
+            items.append(item.model_dump())
+        else:
+            items.append(item)
+    pairs = normalize_market_selections(items)
+    if len(pairs) == 0 and items:
+        # Invalid entries are rejected rather than silently dropped when the
+        # caller explicitly supplied markets.
+        raise BuyerBuyBoxValidationError(
+            "preferred_markets contains an invalid market entry"
+        )
+    normalized = [{"city": city, "state": state} for city, state in pairs]
+    return sorted(normalized, key=lambda m: (m["state"], (m["city"] or "").lower()))
+
+
+def _bb_counties(raw: object) -> list[dict]:
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple, set)):
+        raise BuyerBuyBoxValidationError("counties must be a list of counties")
+    by_key: dict[tuple[str, str], dict] = {}
+    for item in raw:
+        if hasattr(item, "model_dump"):
+            item = item.model_dump()
+        if isinstance(item, dict):
+            county_raw = item.get("county")
+            state_raw = item.get("state")
+        elif isinstance(item, str):
+            parts = [part.strip() for part in item.split(",")]
+            if len(parts) != 2:
+                raise BuyerBuyBoxValidationError(
+                    "counties must be provided as {county, state} or 'County, ST'"
+                )
+            county_raw, state_raw = parts
+        else:
+            raise BuyerBuyBoxValidationError("counties contains an invalid entry")
+        try:
+            county = normalize_buy_box_county(county_raw)
+        except ValueError as exc:
+            raise BuyerBuyBoxValidationError(str(exc)) from None
+        state = normalize_state(state_raw)
+        if state is None:
+            raise BuyerBuyBoxValidationError(
+                "county state must be a 2-letter US abbreviation"
+            )
+        key = (state, county.lower())
+        if key not in by_key:
+            by_key[key] = {"county": county, "state": state}
+    return sorted(by_key.values(), key=lambda c: (c["state"], c["county"].lower()))
+
+
+def _bb_zips(raw: object, field_name: str) -> list[str]:
+    try:
+        return normalize_buy_box_zip_list(raw, field_name)
+    except ValueError as exc:
+        raise BuyerBuyBoxValidationError(str(exc)) from None
+
+
+def _bb_empty_state() -> dict:
+    state: dict = {
+        "name": None,
+        "is_active": True,
+        "investment_strategy": None,
+        "coverage_scope": BUY_BOX_COVERAGE_LOCAL,
+        "preferred_markets": [],
+        "preferred_zip_codes": [],
+        "excluded_zip_codes": [],
+        "counties": [],
+        "max_percent_of_arv": None,
+        "property_types": [],
+        "renovation_severities": [],
+        "occupancy_preferences": [],
+        "funding_preferences": [],
+        "additional_notes": None,
+        "last_confirmed_date": None,
+        "hard_requirements": list(DEFAULT_BUY_BOX_HARD_REQUIREMENTS),
+    }
+    for field in _BUY_BOX_MONEY_FIELDS:
+        state[field] = None
+    for field in _BUY_BOX_INT_FIELDS:
+        state[field] = None
+    for field in _BUY_BOX_FLOAT_FIELDS:
+        state[field] = None
+    return state
+
+
+def _bb_clone_state(state: dict) -> dict:
+    cloned: dict = {}
+    for key, value in state.items():
+        if isinstance(value, list):
+            cloned[key] = [
+                dict(item) if isinstance(item, dict) else item for item in value
+            ]
+        else:
+            cloned[key] = value
+    return cloned
+
+
+def _bb_state_from_db(row: dict, children: dict) -> dict:
+    state = _bb_empty_state()
+    state["name"] = row.get("name")
+    state["is_active"] = bool(row.get("is_active"))
+    state["investment_strategy"] = row.get("investment_strategy")
+    state["coverage_scope"] = row.get("coverage_scope") or BUY_BOX_COVERAGE_LOCAL
+    for field, column in _BUY_BOX_MONEY_COLUMNS.items():
+        value = row.get(column)
+        state[field] = int(value) if value is not None else None
+    for field in _BUY_BOX_INT_FIELDS:
+        value = row.get(field)
+        state[field] = int(value) if value is not None else None
+    for field in _BUY_BOX_FLOAT_FIELDS:
+        value = row.get(field)
+        state[field] = float(value) if value is not None else None
+    pct = row.get("max_percent_of_arv")
+    state["max_percent_of_arv"] = float(pct) if pct is not None else None
+    state["additional_notes"] = row.get("additional_notes")
+    state["last_confirmed_date"] = row.get("last_confirmed_date")
+
+    state["preferred_markets"] = sorted(
+        (
+            {"id": r["id"], "city": r.get("city"), "state": r["state"]}
+            for r in children.get("markets", [])
+        ),
+        key=lambda m: (m["state"], (m["city"] or "").lower()),
+    )
+    state["counties"] = sorted(
+        (
+            {"id": r["id"], "county": r["county"], "state": r["state"]}
+            for r in children.get("counties", [])
+        ),
+        key=lambda c: (c["state"], c["county"].lower()),
+    )
+    zips = children.get("zips", [])
+    state["preferred_zip_codes"] = sorted(
+        {r["zip_code"] for r in zips if r.get("kind") == "preferred"}
+    )
+    state["excluded_zip_codes"] = sorted(
+        {r["zip_code"] for r in zips if r.get("kind") == "excluded"}
+    )
+    state["property_types"] = [
+        item for item in BUY_BOX_PROPERTY_TYPES
+        if item in {r.get("property_type") for r in children.get("property_types", [])}
+    ]
+    state["renovation_severities"] = [
+        item for item in BUY_BOX_RENOVATION_SEVERITIES
+        if item in {r.get("severity") for r in children.get("renovation_severities", [])}
+    ]
+    state["occupancy_preferences"] = [
+        item for item in BUY_BOX_OCCUPANCY_PREFERENCES
+        if item in {r.get("occupancy_preference") for r in children.get("occupancy_preferences", [])}
+    ]
+    state["funding_preferences"] = [
+        item for item in VALID_FUNDING_METHODS
+        if item in {r.get("funding_method") for r in children.get("funding_preferences", [])}
+    ]
+    state["hard_requirements"] = [
+        item for item in BUY_BOX_CRITERIA
+        if item in {r.get("criterion") for r in children.get("hard_requirements", [])}
+    ]
+    return state
+
+
+def _bb_apply_fields(base_state: dict, fields: dict, *, creating: bool) -> dict:
+    state = _bb_clone_state(base_state)
+
+    if "name" in fields:
+        cleaned = " ".join(str(fields.get("name") or "").strip().split())
+        if not cleaned:
+            raise BuyerBuyBoxValidationError("name is required and cannot be empty")
+        if len(cleaned) > 200:
+            raise BuyerBuyBoxValidationError("name must be 200 characters or fewer")
+        state["name"] = cleaned
+    elif creating:
+        raise BuyerBuyBoxValidationError("name is required")
+
+    if "is_active" in fields:
+        raw = fields.get("is_active")
+        if raw is None:
+            if creating:
+                state["is_active"] = True
+            else:
+                raise BuyerBuyBoxValidationError("is_active cannot be null")
+        else:
+            state["is_active"] = bool(raw)
+
+    if "investment_strategy" in fields:
+        state["investment_strategy"] = _bb_optional_enum(
+            fields.get("investment_strategy"),
+            VALID_INVESTMENT_STRATEGIES,
+            "investment_strategy",
+        )
+
+    if "coverage_scope" in fields:
+        raw_scope = fields.get("coverage_scope")
+        scope = _bb_optional_enum(raw_scope, BUY_BOX_COVERAGE_SCOPES, "coverage_scope")
+        state["coverage_scope"] = scope or BUY_BOX_COVERAGE_LOCAL
+
+    if "preferred_markets" in fields:
+        state["preferred_markets"] = _bb_markets(fields.get("preferred_markets"))
+    if "preferred_zip_codes" in fields:
+        state["preferred_zip_codes"] = _bb_zips(
+            fields.get("preferred_zip_codes"), "preferred_zip_codes"
+        )
+    if "excluded_zip_codes" in fields:
+        state["excluded_zip_codes"] = _bb_zips(
+            fields.get("excluded_zip_codes"), "excluded_zip_codes"
+        )
+    if "counties" in fields:
+        state["counties"] = _bb_counties(fields.get("counties"))
+
+    for field in _BUY_BOX_MONEY_FIELDS:
+        if field in fields:
+            state[field] = _bb_money_cents(fields.get(field), field)
+
+    for field, (minimum, maximum) in _BUY_BOX_INT_FIELDS.items():
+        if field in fields:
+            state[field] = _bb_number(
+                fields.get(field), field, integer=True, minimum=minimum, maximum=maximum
+            )
+    for field, (minimum, maximum) in _BUY_BOX_FLOAT_FIELDS.items():
+        if field in fields:
+            state[field] = _bb_number(
+                fields.get(field), field, integer=False, minimum=minimum, maximum=maximum
+            )
+    if "max_percent_of_arv" in fields:
+        state["max_percent_of_arv"] = _bb_number(
+            fields.get("max_percent_of_arv"),
+            "max_percent_of_arv",
+            integer=False,
+            minimum=0.0,
+            maximum=100.0,
+            exclusive_min=True,
+        )
+
+    if "property_types" in fields:
+        state["property_types"] = _bb_enum_list(
+            fields.get("property_types"), BUY_BOX_PROPERTY_TYPES, "property_types"
+        )
+    if "renovation_severities" in fields:
+        state["renovation_severities"] = _bb_enum_list(
+            fields.get("renovation_severities"),
+            BUY_BOX_RENOVATION_SEVERITIES,
+            "renovation_severities",
+        )
+    if "occupancy_preferences" in fields:
+        state["occupancy_preferences"] = _bb_enum_list(
+            fields.get("occupancy_preferences"),
+            BUY_BOX_OCCUPANCY_PREFERENCES,
+            "occupancy_preferences",
+        )
+    if "funding_preferences" in fields:
+        state["funding_preferences"] = _bb_enum_list(
+            fields.get("funding_preferences"),
+            VALID_FUNDING_METHODS,
+            "funding_preferences",
+        )
+    if "hard_requirements" in fields:
+        state["hard_requirements"] = _bb_enum_list(
+            fields.get("hard_requirements"), BUY_BOX_CRITERIA, "hard_requirements"
+        )
+
+    if "additional_notes" in fields:
+        raw_notes = fields.get("additional_notes")
+        cleaned_notes = str(raw_notes).strip() if raw_notes is not None else ""
+        if len(cleaned_notes) > 8000:
+            raise BuyerBuyBoxValidationError(
+                "additional_notes must be 8000 characters or fewer"
+            )
+        state["additional_notes"] = cleaned_notes or None
+
+    if "last_confirmed_date" in fields:
+        state["last_confirmed_date"] = _bb_iso_date(
+            fields.get("last_confirmed_date"), "last_confirmed_date"
+        )
+
+    _bb_validate_state(state)
+    return state
+
+
+def _bb_validate_state(state: dict) -> None:
+    for min_field, max_field, label in BUY_BOX_MIN_MAX_PAIRS:
+        low = state.get(min_field)
+        high = state.get(max_field)
+        if low is not None and high is not None and float(low) > float(high):
+            raise BuyerBuyBoxValidationError(
+                f"Minimum {label} cannot exceed maximum {label}"
+            )
+    overlap = sorted(
+        set(state.get("preferred_zip_codes") or [])
+        & set(state.get("excluded_zip_codes") or [])
+    )
+    if overlap:
+        raise BuyerBuyBoxValidationError(
+            "ZIP codes cannot be both preferred and excluded: " + ", ".join(overlap)
+        )
+    if (
+        state.get("coverage_scope") == BUY_BOX_COVERAGE_STATEWIDE
+        and not state.get("preferred_markets")
+    ):
+        raise BuyerBuyBoxValidationError(
+            "Statewide coverage requires at least one preferred market (state)"
+        )
+
+
+def _bb_specified_criteria(state: dict) -> list[str]:
+    specified: list[str] = []
+    has_geography = bool(
+        state.get("coverage_scope") != BUY_BOX_COVERAGE_LOCAL
+        or state.get("preferred_markets")
+        or state.get("preferred_zip_codes")
+        or state.get("excluded_zip_codes")
+        or state.get("counties")
+    )
+    if has_geography:
+        specified.append("geography")
+    if state.get("investment_strategy") is not None:
+        specified.append("investment_strategy")
+    if state.get("min_acquisition_price") is not None or state.get("max_acquisition_price") is not None:
+        specified.append("acquisition_price")
+    if state.get("min_arv") is not None or state.get("max_arv") is not None:
+        specified.append("arv")
+    if state.get("property_types"):
+        specified.append("property_types")
+    if state.get("min_bedrooms") is not None or state.get("max_bedrooms") is not None:
+        specified.append("bedrooms")
+    if state.get("min_bathrooms") is not None or state.get("max_bathrooms") is not None:
+        specified.append("bathrooms")
+    if state.get("min_square_feet") is not None or state.get("max_square_feet") is not None:
+        specified.append("square_feet")
+    if state.get("min_year_built") is not None or state.get("max_year_built") is not None:
+        specified.append("year_built")
+    if state.get("min_lot_size_sqft") is not None or state.get("max_lot_size_sqft") is not None:
+        specified.append("lot_size")
+    if state.get("max_renovation_budget") is not None:
+        specified.append("renovation_budget")
+    if state.get("renovation_severities"):
+        specified.append("renovation_severity")
+    if state.get("occupancy_preferences"):
+        specified.append("occupancy")
+    if state.get("funding_preferences"):
+        specified.append("funding")
+    if state.get("max_percent_of_arv") is not None:
+        specified.append("max_percent_of_arv")
+    if state.get("min_projected_profit") is not None:
+        specified.append("min_projected_profit")
+    return [criterion for criterion in BUY_BOX_CRITERIA if criterion in specified]
+
+
+def _bb_wire_from_state(row: dict, state: dict) -> dict:
+    hard = list(state.get("hard_requirements") or [])
+    specified = _bb_specified_criteria(state)
+    wire = {
+        "id": row["id"],
+        "organization_id": row.get("organization_id"),
+        "buyer_id": row.get("buyer_id"),
+        "name": state.get("name"),
+        "is_active": bool(state.get("is_active")),
+        "is_archived": row.get("archived_at") is not None,
+        "archived_at": row.get("archived_at"),
+        "investment_strategy": state.get("investment_strategy"),
+        "coverage_scope": state.get("coverage_scope") or BUY_BOX_COVERAGE_LOCAL,
+        "preferred_markets": [
+            {"id": m.get("id"), "city": m.get("city"), "state": m["state"]}
+            for m in state.get("preferred_markets", [])
+        ],
+        "preferred_zip_codes": list(state.get("preferred_zip_codes") or []),
+        "excluded_zip_codes": list(state.get("excluded_zip_codes") or []),
+        "counties": [
+            {"id": c.get("id"), "county": c["county"], "state": c["state"]}
+            for c in state.get("counties", [])
+        ],
+        "max_percent_of_arv": state.get("max_percent_of_arv"),
+        "property_types": list(state.get("property_types") or []),
+        "renovation_severities": list(state.get("renovation_severities") or []),
+        "occupancy_preferences": list(state.get("occupancy_preferences") or []),
+        "funding_preferences": list(state.get("funding_preferences") or []),
+        "additional_notes": state.get("additional_notes"),
+        "last_confirmed_date": state.get("last_confirmed_date"),
+        "hard_requirements": [c for c in BUY_BOX_CRITERIA if c in hard],
+        "specified_criteria": specified,
+        "preference_criteria": [
+            c for c in specified if c not in hard
+        ],
+        "created_at": row.get("created_at"),
+        "updated_at": row.get("updated_at"),
+        "created_by_operator_id": row.get("created_by_operator_id"),
+        "created_by_username": row.get("created_by_username"),
+        "updated_by_operator_id": row.get("updated_by_operator_id"),
+        "updated_by_username": row.get("updated_by_username"),
+    }
+    for field in _BUY_BOX_MONEY_FIELDS:
+        wire[field] = cents_to_dollars(state.get(field)) if state.get(field) is not None else None
+    for field in _BUY_BOX_INT_FIELDS:
+        wire[field] = state.get(field)
+    for field in _BUY_BOX_FLOAT_FIELDS:
+        wire[field] = state.get(field)
+    return wire
+
+
+def _bb_whole_number(value: object) -> object:
+    """Render whole-dollar floats as ints in audit payloads and summaries."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def _bb_audit_value(field: str, value: object) -> object:
+    if field in _BUY_BOX_MONEY_COLUMNS:
+        return _bb_whole_number(cents_to_dollars(value)) if value is not None else None
+    if field == "preferred_markets" and isinstance(value, list):
+        return [
+            {"city": m.get("city"), "state": m.get("state")}
+            for m in value
+        ]
+    if field == "counties" and isinstance(value, list):
+        return [
+            {"county": c.get("county"), "state": c.get("state")}
+            for c in value
+        ]
+    return value
+
+
+def _bb_diff_states(old_state: dict, new_state: dict) -> dict:
+    changes: dict = {}
+    for field in _BUY_BOX_AUDIT_FIELDS:
+        old_value = _bb_audit_value(field, old_state.get(field))
+        new_value = _bb_audit_value(field, new_state.get(field))
+        if old_value != new_value:
+            changes[field] = {"from": old_value, "to": new_value}
+    return changes
+
+
+def _bb_display(value: object) -> str:
+    if value is None:
+        return "unspecified"
+    if isinstance(value, bool):
+        return "active" if value else "inactive"
+    if isinstance(value, list):
+        if not value:
+            return "unspecified"
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, dict):
+                if "county" in item:
+                    parts.append(f"{item.get('county')}, {item.get('state')}")
+                elif "city" in item:
+                    parts.append(
+                        f"{item.get('city')}, {item.get('state')}"
+                        if item.get("city")
+                        else str(item.get("state"))
+                    )
+                else:
+                    parts.append(str(item))
+            else:
+                parts.append(str(item))
+        return ", ".join(parts)
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _bb_summary(changes: dict) -> str:
+    if not changes:
+        return ""
+    parts = []
+    for field, diff in changes.items():
+        if not isinstance(diff, dict):
+            continue
+        if "duplicated_from" in diff or "source_buy_box_id" in diff:
+            continue
+        label = _BUY_BOX_FIELD_LABELS.get(field, field.replace("_", " ").title())
+        parts.append(
+            f"{label}: {_bb_display(diff.get('from'))} → {_bb_display(diff.get('to'))}"
+        )
+    return "; ".join(parts)[:2000]
+
+
+class BuyerBuyBoxService:
+    """CRUD, lifecycle, audit and market attribution for structured buy boxes."""
+
+    def __init__(self, db: asyncpg.Connection):
+        self.db = db
+
+    # ── Scope / load helpers ────────────────────────────────────────────────
+
+    async def _get_buyer(
+        self, buyer_id: str, organization_id: Optional[str] = None
+    ) -> Optional[dict]:
+        query = (
+            "SELECT id, organization_id, is_nationwide FROM buyers "
+            "WHERE id = $1 AND deleted_at IS NULL"
+        )
+        params: list = [buyer_id]
+        if organization_id:
+            query += " AND (organization_id IS NULL OR organization_id = $2)"
+            params.append(organization_id)
+        row = await self.db.fetchrow(query, *params)
+        return dict(row) if row is not None else None
+
+    async def buyer_in_scope(
+        self, buyer_id: str, organization_id: Optional[str] = None
+    ) -> bool:
+        return await self._get_buyer(buyer_id, organization_id) is not None
+
+    async def _load_children(self, box_ids: list[str]) -> dict[str, dict]:
+        result: dict[str, dict] = {
+            box_id: {
+                "markets": [],
+                "zips": [],
+                "counties": [],
+                "property_types": [],
+                "renovation_severities": [],
+                "occupancy_preferences": [],
+                "funding_preferences": [],
+                "hard_requirements": [],
+            }
+            for box_id in box_ids
+        }
+        if not box_ids:
+            return result
+
+        rows = await self.db.fetch(
+            "SELECT id, buy_box_id, city, state FROM buyer_buy_box_markets "
+            "WHERE buy_box_id = ANY($1::TEXT[]) AND deleted_at IS NULL "
+            "ORDER BY state ASC, LOWER(COALESCE(city, '')) ASC",
+            box_ids,
+        )
+        for r in rows:
+            item = dict(r)
+            result[item["buy_box_id"]]["markets"].append(item)
+
+        rows = await self.db.fetch(
+            "SELECT id, buy_box_id, zip_code, kind FROM buyer_buy_box_zips "
+            "WHERE buy_box_id = ANY($1::TEXT[]) AND deleted_at IS NULL "
+            "ORDER BY zip_code ASC",
+            box_ids,
+        )
+        for r in rows:
+            item = dict(r)
+            result[item["buy_box_id"]]["zips"].append(item)
+
+        rows = await self.db.fetch(
+            "SELECT id, buy_box_id, county, state FROM buyer_buy_box_counties "
+            "WHERE buy_box_id = ANY($1::TEXT[]) AND deleted_at IS NULL "
+            "ORDER BY state ASC, LOWER(county) ASC",
+            box_ids,
+        )
+        for r in rows:
+            item = dict(r)
+            result[item["buy_box_id"]]["counties"].append(item)
+
+        simple_queries = (
+            ("property_types",
+             "SELECT id, buy_box_id, property_type FROM buyer_buy_box_property_types "
+             "WHERE buy_box_id = ANY($1::TEXT[]) AND deleted_at IS NULL ORDER BY property_type ASC"),
+            ("renovation_severities",
+             "SELECT id, buy_box_id, severity FROM buyer_buy_box_renovation_severities "
+             "WHERE buy_box_id = ANY($1::TEXT[]) AND deleted_at IS NULL ORDER BY severity ASC"),
+            ("occupancy_preferences",
+             "SELECT id, buy_box_id, occupancy_preference FROM buyer_buy_box_occupancy_preferences "
+             "WHERE buy_box_id = ANY($1::TEXT[]) AND deleted_at IS NULL ORDER BY occupancy_preference ASC"),
+            ("funding_preferences",
+             "SELECT id, buy_box_id, funding_method FROM buyer_buy_box_funding_preferences "
+             "WHERE buy_box_id = ANY($1::TEXT[]) AND deleted_at IS NULL ORDER BY funding_method ASC"),
+            ("hard_requirements",
+             "SELECT id, buy_box_id, criterion FROM buyer_buy_box_requirements "
+             "WHERE buy_box_id = ANY($1::TEXT[]) AND deleted_at IS NULL ORDER BY criterion ASC"),
+        )
+        for key, sql in simple_queries:
+            rows = await self.db.fetch(sql, box_ids)
+            for r in rows:
+                item = dict(r)
+                result[item["buy_box_id"]][key].append(item)
+        return result
+
+    async def _hydrate_rows(self, rows: list) -> list[dict]:
+        row_list = [dict(row) for row in rows]
+        if not row_list:
+            return []
+        children = await self._load_children([r["id"] for r in row_list])
+        return [
+            _bb_wire_from_state(row, _bb_state_from_db(row, children[row["id"]]))
+            for row in row_list
+        ]
+
+    async def _load_box_state(
+        self, buyer_id: str, box_id: str
+    ) -> Optional[tuple[dict, dict]]:
+        row = await self.db.fetchrow(
+            "SELECT * FROM buyer_buy_boxes WHERE id = $1 AND buyer_id = $2",
+            box_id, buyer_id,
+        )
+        if row is None:
+            return None
+        row_dict = dict(row)
+        children = await self._load_children([box_id])
+        state = _bb_state_from_db(row_dict, children[box_id])
+        return row_dict, state
+
+    # ── Writes ──────────────────────────────────────────────────────────────
+
+    def _box_row_params(
+        self, box_id: str, buyer_id: str, organization_id: Optional[str], state: dict,
+        archived_at: Optional[str], now: str,
+        created_by_operator_id: Optional[str], created_by_username: Optional[str],
+        updated_by_operator_id: Optional[str], updated_by_username: Optional[str],
+    ) -> tuple:
+        return (
+            box_id, organization_id, buyer_id, state["name"],
+            1 if state["is_active"] else 0, state["investment_strategy"],
+            state["coverage_scope"],
+            state["min_acquisition_price"], state["max_acquisition_price"],
+            state["min_arv"], state["max_arv"], state["max_renovation_budget"],
+            state["max_percent_of_arv"], state["min_projected_profit"],
+            state["min_bedrooms"], state["max_bedrooms"],
+            state["min_bathrooms"], state["max_bathrooms"],
+            state["min_square_feet"], state["max_square_feet"],
+            state["min_year_built"], state["max_year_built"],
+            state["min_lot_size_sqft"], state["max_lot_size_sqft"],
+            state["additional_notes"], state["last_confirmed_date"], archived_at,
+            now, now,
+            created_by_operator_id, created_by_username,
+            updated_by_operator_id, updated_by_username,
+        )
+
+    async def _insert_box_row(
+        self, conn, box_id: str, buyer_id: str, organization_id: Optional[str],
+        state: dict, now: str,
+        actor_operator_id: Optional[str], actor_username: Optional[str],
+    ) -> None:
+        params = self._box_row_params(
+            box_id, buyer_id, organization_id, state, None, now,
+            actor_operator_id, actor_username, actor_operator_id, actor_username,
+        )
+        await conn.execute(_BUY_BOX_INSERT_SQL, *params)
+
+    async def _update_box_row(
+        self, conn, box_id: str, buyer_id: str, state: dict,
+        archived_at: Optional[str], now: str,
+        actor_operator_id: Optional[str], actor_username: Optional[str],
+    ) -> None:
+        await conn.execute(
+            _BUY_BOX_UPDATE_SQL,
+            state["name"], 1 if state["is_active"] else 0,
+            state["investment_strategy"], state["coverage_scope"],
+            state["min_acquisition_price"], state["max_acquisition_price"],
+            state["min_arv"], state["max_arv"], state["max_renovation_budget"],
+            state["max_percent_of_arv"], state["min_projected_profit"],
+            state["min_bedrooms"], state["max_bedrooms"],
+            state["min_bathrooms"], state["max_bathrooms"],
+            state["min_square_feet"], state["max_square_feet"],
+            state["min_year_built"], state["max_year_built"],
+            state["min_lot_size_sqft"], state["max_lot_size_sqft"],
+            state["additional_notes"], state["last_confirmed_date"], archived_at,
+            now, actor_operator_id, actor_username,
+            box_id, buyer_id,
+        )
+
+    async def _insert_children(
+        self, conn, box_id: str, organization_id: Optional[str], state: dict, now: str
+    ) -> None:
+        for key, table in (
+            ("property_types", "buyer_buy_box_property_types"),
+            ("renovation_severities", "buyer_buy_box_renovation_severities"),
+            ("occupancy_preferences", "buyer_buy_box_occupancy_preferences"),
+            ("funding_preferences", "buyer_buy_box_funding_preferences"),
+            ("hard_requirements", "buyer_buy_box_requirements"),
+        ):
+            values = state.get(key) or []
+            if not values:
+                continue
+            _column, sql = _BUY_BOX_CHILD_INSERT_SQL[table]
+            await conn.executemany(
+                sql,
+                [
+                    (str(uuid.uuid4()), organization_id, box_id, value, now)
+                    for value in values
+                ],
+            )
+
+        markets = state.get("preferred_markets") or []
+        if markets:
+            await conn.executemany(
+                "INSERT INTO buyer_buy_box_markets "
+                "(id, organization_id, buy_box_id, city, state, created_at, updated_at) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $6)",
+                [
+                    (
+                        str(uuid.uuid4()), organization_id, box_id,
+                        m.get("city"), m["state"], now,
+                    )
+                    for m in markets
+                ],
+            )
+
+        zip_rows = [
+            ("preferred", zip_code) for zip_code in (state.get("preferred_zip_codes") or [])
+        ] + [
+            ("excluded", zip_code) for zip_code in (state.get("excluded_zip_codes") or [])
+        ]
+        if zip_rows:
+            await conn.executemany(
+                "INSERT INTO buyer_buy_box_zips "
+                "(id, organization_id, buy_box_id, zip_code, kind, created_at, updated_at) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $6)",
+                [
+                    (str(uuid.uuid4()), organization_id, box_id, zip_code, kind, now)
+                    for kind, zip_code in zip_rows
+                ],
+            )
+
+        counties = state.get("counties") or []
+        if counties:
+            await conn.executemany(
+                "INSERT INTO buyer_buy_box_counties "
+                "(id, organization_id, buy_box_id, county, state, created_at, updated_at) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $6)",
+                [
+                    (
+                        str(uuid.uuid4()), organization_id, box_id,
+                        c["county"], c["state"], now,
+                    )
+                    for c in counties
+                ],
+            )
+
+    async def _soft_delete_children(self, conn, box_id: str, now: str) -> None:
+        for table in _BUY_BOX_CHILD_TABLES:
+            await conn.execute(
+                f"UPDATE {table} SET deleted_at = $1, updated_at = $1 "
+                "WHERE buy_box_id = $2 AND deleted_at IS NULL",
+                now, box_id,
+            )
+
+    async def _record_history(
+        self, conn, buyer_id: str, box_id: str, organization_id: Optional[str],
+        action: str, changes: dict, summary: str, now: str,
+        actor_operator_id: Optional[str], actor_username: Optional[str],
+    ) -> None:
+        await conn.execute(
+            _BUY_BOX_HISTORY_INSERT_SQL,
+            str(uuid.uuid4()), buyer_id, box_id, organization_id,
+            actor_operator_id, actor_username, action,
+            json.dumps(changes, sort_keys=True, default=str), summary, now,
+        )
+
+    # ── CRUD ────────────────────────────────────────────────────────────────
+
+    async def list_buy_boxes(
+        self, buyer_id: str, organization_id: Optional[str] = None,
+        include_archived: bool = False,
+    ) -> Optional[list[dict]]:
+        buyer = await self._get_buyer(buyer_id, organization_id)
+        if buyer is None:
+            return None
+        if include_archived:
+            rows = await self.db.fetch(
+                "SELECT * FROM buyer_buy_boxes WHERE buyer_id = $1 "
+                "ORDER BY (archived_at IS NULL) DESC, is_active DESC, created_at ASC, id ASC",
+                buyer_id,
+            )
+        else:
+            rows = await self.db.fetch(
+                "SELECT * FROM buyer_buy_boxes WHERE buyer_id = $1 AND archived_at IS NULL "
+                "ORDER BY is_active DESC, created_at ASC, id ASC",
+                buyer_id,
+            )
+        return await self._hydrate_rows(rows)
+
+    async def list_active_buy_boxes(self, buyer_id: str) -> list[dict]:
+        """Active, non-archived boxes only — the set future property matching uses."""
+        rows = await self.db.fetch(
+            "SELECT * FROM buyer_buy_boxes WHERE buyer_id = $1 "
+            "AND is_active = 1 AND archived_at IS NULL "
+            "ORDER BY created_at ASC, id ASC",
+            buyer_id,
+        )
+        return await self._hydrate_rows(rows)
+
+    async def get_buy_box(
+        self, buyer_id: str, box_id: str, organization_id: Optional[str] = None
+    ) -> Optional[dict]:
+        buyer = await self._get_buyer(buyer_id, organization_id)
+        if buyer is None:
+            return None
+        row = await self.db.fetchrow(
+            "SELECT * FROM buyer_buy_boxes WHERE id = $1 AND buyer_id = $2",
+            box_id, buyer_id,
+        )
+        if row is None:
+            return None
+        hydrated = await self._hydrate_rows([row])
+        return hydrated[0] if hydrated else None
+
+    async def create_buy_box(
+        self, buyer_id: str, fields: dict,
+        organization_id: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
+        actor_username: Optional[str] = None,
+    ) -> Optional[dict]:
+        buyer = await self._get_buyer(buyer_id, organization_id)
+        if buyer is None:
+            return None
+        state = _bb_apply_fields(_bb_empty_state(), fields, creating=True)
+        box_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        org = buyer.get("organization_id")
+        async with transaction(self.db) as conn:
+            await self._insert_box_row(
+                conn, box_id, buyer_id, org, state, now,
+                actor_operator_id, actor_username,
+            )
+            await self._insert_children(conn, box_id, org, state, now)
+            await self._record_history(
+                conn, buyer_id, box_id, org, BUY_BOX_HISTORY_CREATED,
+                {"name": {"from": None, "to": state["name"]}},
+                f"Buy box created: {state['name']}", now,
+                actor_operator_id, actor_username,
+            )
+        return await self.get_buy_box(buyer_id, box_id, organization_id)
+
+    async def update_buy_box(
+        self, buyer_id: str, box_id: str, fields: dict,
+        organization_id: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
+        actor_username: Optional[str] = None,
+    ) -> Optional[dict]:
+        buyer = await self._get_buyer(buyer_id, organization_id)
+        if buyer is None:
+            return None
+        loaded = await self._load_box_state(buyer_id, box_id)
+        if loaded is None:
+            return None
+        row, old_state = loaded
+        if row.get("archived_at") is not None:
+            raise BuyerBuyBoxStateError(
+                "Archived buy boxes are read-only; duplicate the box to make changes."
+            )
+        new_state = _bb_apply_fields(old_state, fields, creating=False)
+        changes = _bb_diff_states(old_state, new_state)
+        if not changes:
+            hydrated = await self._hydrate_rows([row])
+            return hydrated[0] if hydrated else None
+        now = datetime.now(timezone.utc).isoformat()
+        org = buyer.get("organization_id")
+        action = BUY_BOX_HISTORY_UPDATED
+        if set(changes.keys()) == {"is_active"}:
+            action = (
+                BUY_BOX_HISTORY_REACTIVATED
+                if new_state["is_active"]
+                else BUY_BOX_HISTORY_DEACTIVATED
+            )
+        if action == BUY_BOX_HISTORY_UPDATED:
+            summary = _bb_summary(changes)
+        else:
+            summary = (
+                f"Buy box {'reactivated' if new_state['is_active'] else 'deactivated'}: "
+                f"{new_state['name']}"
+            )
+        async with transaction(self.db) as conn:
+            await self._update_box_row(
+                conn, box_id, buyer_id, new_state, None, now,
+                actor_operator_id, actor_username,
+            )
+            await self._soft_delete_children(conn, box_id, now)
+            await self._insert_children(conn, box_id, org, new_state, now)
+            await self._record_history(
+                conn, buyer_id, box_id, org, action, changes, summary, now,
+                actor_operator_id, actor_username,
+            )
+        return await self.get_buy_box(buyer_id, box_id, organization_id)
+
+    async def duplicate_buy_box(
+        self, buyer_id: str, box_id: str,
+        organization_id: Optional[str] = None,
+        name: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
+        actor_username: Optional[str] = None,
+    ) -> Optional[dict]:
+        buyer = await self._get_buyer(buyer_id, organization_id)
+        if buyer is None:
+            return None
+        loaded = await self._load_box_state(buyer_id, box_id)
+        if loaded is None:
+            return None
+        _source_row, source_state = loaded
+        new_state = _bb_clone_state(source_state)
+        # Copies start inactive so an unedited duplicate never double-matches,
+        # and clear the confirmation date until the investor confirms the copy.
+        new_state["is_active"] = False
+        new_state["last_confirmed_date"] = None
+        for list_key in ("preferred_markets", "counties"):
+            new_state[list_key] = [
+                {k: v for k, v in item.items() if k != "id"}
+                for item in new_state.get(list_key, [])
+            ]
+        if name:
+            cleaned_name = " ".join(str(name).strip().split())[:200]
+            if cleaned_name:
+                new_state["name"] = cleaned_name
+        else:
+            base_name = str(new_state.get("name") or "Buy box")
+            suffix = " (copy)"
+            new_state["name"] = base_name[: 200 - len(suffix)] + suffix
+
+        box_id_new = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        org = buyer.get("organization_id")
+        async with transaction(self.db) as conn:
+            await self._insert_box_row(
+                conn, box_id_new, buyer_id, org, new_state, now,
+                actor_operator_id, actor_username,
+            )
+            await self._insert_children(conn, box_id_new, org, new_state, now)
+            await self._record_history(
+                conn, buyer_id, box_id_new, org, BUY_BOX_HISTORY_DUPLICATED,
+                {
+                    "source_buy_box_id": {"from": None, "to": box_id},
+                    "name": {"from": None, "to": new_state["name"]},
+                },
+                f"Buy box duplicated from: {source_state.get('name')}", now,
+                actor_operator_id, actor_username,
+            )
+        return await self.get_buy_box(buyer_id, box_id_new, organization_id)
+
+    async def set_buy_box_active(
+        self, buyer_id: str, box_id: str, active: bool,
+        organization_id: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
+        actor_username: Optional[str] = None,
+    ) -> Optional[dict]:
+        buyer = await self._get_buyer(buyer_id, organization_id)
+        if buyer is None:
+            return None
+        loaded = await self._load_box_state(buyer_id, box_id)
+        if loaded is None:
+            return None
+        row, old_state = loaded
+        if row.get("archived_at") is not None:
+            raise BuyerBuyBoxStateError(
+                "Archived buy boxes cannot be reactivated; duplicate the box instead."
+            )
+        if bool(old_state.get("is_active")) == active:
+            hydrated = await self._hydrate_rows([row])
+            return hydrated[0] if hydrated else None
+        new_state = _bb_clone_state(old_state)
+        new_state["is_active"] = active
+        action = BUY_BOX_HISTORY_REACTIVATED if active else BUY_BOX_HISTORY_DEACTIVATED
+        changes = {"is_active": {"from": bool(old_state.get("is_active")), "to": active}}
+        now = datetime.now(timezone.utc).isoformat()
+        org = buyer.get("organization_id")
+        async with transaction(self.db) as conn:
+            await self._update_box_row(
+                conn, box_id, buyer_id, new_state, None, now,
+                actor_operator_id, actor_username,
+            )
+            await self._record_history(
+                conn, buyer_id, box_id, org, action, changes,
+                f"Buy box {'reactivated' if active else 'deactivated'}: {new_state['name']}",
+                now, actor_operator_id, actor_username,
+            )
+        return await self.get_buy_box(buyer_id, box_id, organization_id)
+
+    async def archive_buy_box(
+        self, buyer_id: str, box_id: str,
+        organization_id: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
+        actor_username: Optional[str] = None,
+    ) -> Optional[dict]:
+        buyer = await self._get_buyer(buyer_id, organization_id)
+        if buyer is None:
+            return None
+        loaded = await self._load_box_state(buyer_id, box_id)
+        if loaded is None:
+            return None
+        row, old_state = loaded
+        if row.get("archived_at") is not None:
+            hydrated = await self._hydrate_rows([row])
+            return hydrated[0] if hydrated else None
+        new_state = _bb_clone_state(old_state)
+        new_state["is_active"] = False
+        now = datetime.now(timezone.utc).isoformat()
+        org = buyer.get("organization_id")
+        changes = {
+            "is_active": {"from": bool(old_state.get("is_active")), "to": False},
+            "archived_at": {"from": None, "to": now},
+        }
+        async with transaction(self.db) as conn:
+            await self._update_box_row(
+                conn, box_id, buyer_id, new_state, now, now,
+                actor_operator_id, actor_username,
+            )
+            await self._record_history(
+                conn, buyer_id, box_id, org, BUY_BOX_HISTORY_ARCHIVED,
+                changes, f"Buy box archived: {new_state['name']}", now,
+                actor_operator_id, actor_username,
+            )
+        return await self.get_buy_box(buyer_id, box_id, organization_id)
+
+    # ── Audit history ───────────────────────────────────────────────────────
+
+    async def get_history(
+        self, buyer_id: str, box_id: Optional[str] = None,
+        organization_id: Optional[str] = None,
+    ) -> Optional[list[dict]]:
+        buyer = await self._get_buyer(buyer_id, organization_id)
+        if buyer is None:
+            return None
+        if box_id is not None:
+            row = await self.db.fetchrow(
+                "SELECT id FROM buyer_buy_boxes WHERE id = $1 AND buyer_id = $2",
+                box_id, buyer_id,
+            )
+            if row is None:
+                return None
+            rows = await self.db.fetch(
+                "SELECT h.*, TRIM(COALESCE(o.first_name, '') || ' ' || "
+                "COALESCE(o.last_name, '')) AS actor_display_name "
+                "FROM buyer_buy_box_history h "
+                "LEFT JOIN operators o ON o.id = h.actor_operator_id "
+                "AND o.deleted_at IS NULL "
+                "WHERE h.buyer_id = $1 AND h.buy_box_id = $2 "
+                "ORDER BY h.created_at DESC, h.id DESC LIMIT 200",
+                buyer_id, box_id,
+            )
+        else:
+            rows = await self.db.fetch(
+                "SELECT h.*, TRIM(COALESCE(o.first_name, '') || ' ' || "
+                "COALESCE(o.last_name, '')) AS actor_display_name "
+                "FROM buyer_buy_box_history h "
+                "LEFT JOIN operators o ON o.id = h.actor_operator_id "
+                "AND o.deleted_at IS NULL "
+                "WHERE h.buyer_id = $1 "
+                "ORDER BY h.created_at DESC, h.id DESC LIMIT 200",
+                buyer_id,
+            )
+        entries: list[dict] = []
+        for row in rows:
+            entry = dict(row)
+            raw_changes = entry.get("changes")
+            if isinstance(raw_changes, str):
+                try:
+                    parsed = json.loads(raw_changes)
+                except (TypeError, ValueError):
+                    parsed = {}
+                entry["changes"] = parsed if isinstance(parsed, dict) else {}
+            elif not isinstance(raw_changes, dict):
+                entry["changes"] = {}
+            display = (entry.get("actor_display_name") or "").strip()
+            entry["actor_display_name"] = display or entry.get("actor_username")
+            entries.append(entry)
+        return entries
+
+    # ── Market attribution precedence ───────────────────────────────────────
+
+    async def get_market_attribution(
+        self, buyer_id: str, organization_id: Optional[str] = None
+    ) -> Optional[dict]:
+        buyer = await self._get_buyer(buyer_id, organization_id)
+        if buyer is None:
+            return None
+
+        existing_rows = await self.db.fetch(
+            "SELECT id, buyer_id, city, state, provenance, campaign_list_id, created_at "
+            "FROM buyer_markets WHERE buyer_id = ANY($1::TEXT[]) "
+            "ORDER BY state, LOWER(COALESCE(city, ''))",
+            [buyer_id],
+        )
+        existing_markets = [
+            {
+                "id": r["id"],
+                "buyer_id": r["buyer_id"],
+                "city": r.get("city"),
+                "state": r["state"],
+                "provenance": r.get("provenance") or MARKET_PROVENANCE_LEGACY_INFERENCE,
+                "campaign_list_id": r.get("campaign_list_id"),
+                "created_at": r.get("created_at"),
+            }
+            for r in existing_rows
+        ]
+
+        active_boxes = await self.list_active_buy_boxes(buyer_id)
+        inferred_provenances = {
+            MARKET_PROVENANCE_LEGACY_INFERENCE,
+            MARKET_PROVENANCE_HISTORICAL_TRANSACTION,
+        }
+        nationwide_manual = False
+        manual_markets: list[dict] = []
+        seen_market_keys: set[tuple[str, str]] = set()
+        preferred_zips: set[str] = set()
+        excluded_zips: set[str] = set()
+        county_by_key: dict[tuple[str, str], dict] = {}
+
+        def add_manual_market(box: dict, city: Optional[str], state: str) -> None:
+            key = ((city or "").lower(), state)
+            if key in seen_market_keys:
+                return
+            seen_market_keys.add(key)
+            manual_markets.append({
+                "city": city,
+                "state": state,
+                "provenance": MARKET_PROVENANCE_MANUAL_CONFIRMATION,
+                "buy_box_id": box["id"],
+                "buy_box_name": box["name"],
+            })
+
+        for box in active_boxes:
+            scope = box.get("coverage_scope") or BUY_BOX_COVERAGE_LOCAL
+            if scope == BUY_BOX_COVERAGE_NATIONWIDE:
+                nationwide_manual = True
+            if scope == BUY_BOX_COVERAGE_STATEWIDE:
+                for m in box.get("preferred_markets", []):
+                    add_manual_market(box, None, m["state"])
+            else:
+                for m in box.get("preferred_markets", []):
+                    add_manual_market(box, m.get("city"), m["state"])
+            preferred_zips.update(box.get("preferred_zip_codes") or [])
+            excluded_zips.update(box.get("excluded_zip_codes") or [])
+            for county in box.get("counties", []):
+                key = (county["state"], county["county"].lower())
+                if key not in county_by_key:
+                    county_by_key[key] = {
+                        "county": county["county"],
+                        "state": county["state"],
+                    }
+
+        manual_has_geography = bool(
+            manual_markets
+            or preferred_zips
+            or excluded_zips
+            or county_by_key
+            or nationwide_manual
+        )
+        shadowed: list[dict] = []
+        if manual_has_geography:
+            source = "manual_buy_box"
+            if not nationwide_manual:
+                whole_states = {m["state"] for m in manual_markets if not m.get("city")}
+                manual_keys = {
+                    ((m.get("city") or "").lower(), m["state"])
+                    for m in manual_markets
+                    if m.get("city")
+                }
+                for row in existing_markets:
+                    if row["provenance"] not in inferred_provenances:
+                        continue
+                    if row["state"] in whole_states:
+                        continue
+                    if ((row.get("city") or "").lower(), row["state"]) in manual_keys:
+                        continue
+                    shadowed.append(row)
+            effective_markets = manual_markets
+        else:
+            effective_markets = [
+                {
+                    "city": row.get("city"),
+                    "state": row["state"],
+                    "provenance": row["provenance"],
+                    "buy_box_id": None,
+                    "buy_box_name": None,
+                }
+                for row in existing_markets
+            ]
+            has_confirmed = any(
+                row["provenance"] not in inferred_provenances
+                for row in existing_markets
+            )
+            if has_confirmed:
+                source = "confirmed_markets"
+            elif existing_markets:
+                source = "inferred_only"
+            else:
+                source = "unspecified"
+
+        return {
+            "buyer_id": buyer_id,
+            "source": source,
+            "nationwide": bool(buyer.get("is_nationwide")) or nationwide_manual,
+            "markets": effective_markets,
+            "preferred_zip_codes": sorted(preferred_zips),
+            "excluded_zip_codes": sorted(excluded_zips),
+            "counties": sorted(
+                county_by_key.values(), key=lambda c: (c["state"], c["county"].lower())
+            ),
+            "existing_markets": existing_markets,
+            "shadowed_inferred_markets": shadowed,
+        }
