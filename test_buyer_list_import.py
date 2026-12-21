@@ -241,6 +241,13 @@ class FakeDB:
                 reverse=True,
             )
             return rows
+        # Structured investor profile hydration (migration 084): no fixtures.
+        if "FROM buyer_investment_strategies" in q and "buyer_id = ANY($1::TEXT[])" in q:
+            return []
+        if "FROM buyer_funding_methods" in q and "buyer_id = ANY($1::TEXT[])" in q:
+            return []
+        if "FROM operators" in q and "id = ANY($1::TEXT[])" in q:
+            return []
         raise AssertionError(f"Unexpected fetch: {q}")
 
     async def executemany(self, query, args_list):
@@ -342,6 +349,11 @@ class FakeDB:
                     "mailing_city": params[9] if len(params) > 9 else None,
                     "mailing_state": params[10] if len(params) > 10 else None,
                     "mailing_zip": params[11] if len(params) > 11 else None,
+                    "qualified_at": None, "qualification_source": None,
+                    "qualification_status": "unqualified",
+                    "purchasing_availability": "unknown",
+                    "proof_of_funds_status": "unknown",
+                    "proof_of_funds_verified_at": None,
                     "deleted_at": None,
                 }
             else:
@@ -363,6 +375,13 @@ class FakeDB:
                     "mailing_zip": params[16] if len(params) > 16 else None,
                     "qualified_at": params[17] if len(params) > 17 else None,
                     "qualification_source": params[18] if len(params) > 18 else None,
+                    "qualification_status": (
+                        params[19] if len(params) > 19 and params[19]
+                        else ("qualified" if len(params) > 17 and params[17] else "unqualified")
+                    ),
+                    "purchasing_availability": "unknown",
+                    "proof_of_funds_status": "unknown",
+                    "proof_of_funds_verified_at": None,
                     "notes": None,
                     "call_count": 0, "answered_count": 0,
                     "last_inbound_call_at": None,

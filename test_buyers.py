@@ -129,8 +129,38 @@ class FakeDB:
         self.communication_suppressions = {}
         self.communication_consents = []
         self.email_unsubscribes = {}
+        self.buyer_investment_strategies = {}   # id -> row (migration 084)
+        self.buyer_funding_methods = {}          # id -> row (migration 084)
+        self.buyer_qualification_history = {}    # id -> row (migration 084)
+        self.operators = {}                      # id -> row
 
     # ── fixtures ────────────────────────────────────────────────────────────
+
+    def add_operator(self, operator_id, *, username="rep@example.com",
+                     first_name="Rel", last_name="Rep", role="employee",
+                     organization_id="org-1", is_active=1, deleted_at=None):
+        self.operators[operator_id] = {
+            "id": operator_id, "username": username,
+            "first_name": first_name, "last_name": last_name,
+            "role": role, "organization_id": organization_id,
+            "is_active": is_active, "deleted_at": deleted_at,
+        }
+
+    def add_strategy(self, buyer_id, strategy, *, organization_id="org-1"):
+        strategy_id = f"bis-{buyer_id}-{strategy}"
+        self.buyer_investment_strategies[strategy_id] = {
+            "id": strategy_id, "organization_id": organization_id,
+            "buyer_id": buyer_id, "strategy": strategy,
+            "created_at": _now(), "updated_at": _now(), "deleted_at": None,
+        }
+
+    def add_funding_method(self, buyer_id, method, *, organization_id="org-1"):
+        method_id = f"bfm-{buyer_id}-{method}"
+        self.buyer_funding_methods[method_id] = {
+            "id": method_id, "organization_id": organization_id,
+            "buyer_id": buyer_id, "method": method,
+            "created_at": _now(), "updated_at": _now(), "deleted_at": None,
+        }
 
     def add_buyer(self, buyer_id, *, email, org_id="org-1", full_name="Jane Buyer",
                   phone="555-0100", source="manual", buyer_type="buyer",
@@ -138,7 +168,11 @@ class FakeDB:
                   list_id="buyer-active-deals-list", no_answer_count=0,
                   last_contacted_at=None, notes=None,
                   do_not_contact=0, email_subscribed=1,
-                  qualified_at=None, qualification_source=None):
+                  qualified_at=None, qualification_source=None,
+                  qualification_status=None, purchasing_availability="unknown",
+                  proof_of_funds_status="unknown"):
+        if qualification_status is None:
+            qualification_status = "qualified" if qualified_at else "unqualified"
         self.buyers[buyer_id] = {
             "id": buyer_id, "organization_id": org_id, "full_name": full_name,
             "phone": phone, "email": email, "source": source,
@@ -153,6 +187,17 @@ class FakeDB:
             "mailing_state": None, "mailing_zip": None,
             "qualified_at": qualified_at,
             "qualification_source": qualification_source,
+            "qualification_status": qualification_status,
+            "purchasing_availability": purchasing_availability,
+            "proof_of_funds_status": proof_of_funds_status,
+            "proof_of_funds_verified_at": None,
+            "company_name": None, "primary_decision_maker": None,
+            "preferred_communication_method": None, "assigned_representative_id": None,
+            "typical_closing_timeframe": None, "purchase_frequency": None,
+            "last_confirmed_acquisition_date": None,
+            "last_qualification_date": None,
+            "expected_capital_availability_date": None,
+            "qualification_notes": None, "status_reason": None,
             "call_count": 0, "answered_count": 0, "last_inbound_call_at": None,
             "created_at": _now(), "updated_at": _now(), "deleted_at": deleted_at,
             "do_not_contact": do_not_contact,
@@ -299,6 +344,11 @@ class FakeDB:
         has_search = "full_name ILIKE" in q
         has_type = "buyer_type = " in q
         has_source = "source = " in q
+        has_qualification = "qualification_status = $" in q
+        has_availability = "purchasing_availability = $" in q
+        has_rep = "assigned_representative_id = $" in q
+        has_strategy = "buyer_investment_strategies bis" in q
+        has_funding = "buyer_funding_methods bfm" in q
         has_market = "buyer_markets bm" in q
         has_floor = "no_answer_count = (" in q
         intel_min_tx = "li.total_transactions >=" in q
@@ -328,6 +378,26 @@ class FakeDB:
         source_filter = None
         if has_source:
             source_filter = params[idx]
+            idx += 1
+        qualification_filter = None
+        if has_qualification:
+            qualification_filter = params[idx]
+            idx += 1
+        availability_filter = None
+        if has_availability:
+            availability_filter = params[idx]
+            idx += 1
+        rep_filter = None
+        if has_rep:
+            rep_filter = params[idx]
+            idx += 1
+        strategy_filter = None
+        if has_strategy:
+            strategy_filter = params[idx]
+            idx += 1
+        funding_filter = None
+        if has_funding:
+            funding_filter = params[idx]
             idx += 1
         market_city = market_state = None
         if has_market:
@@ -377,6 +447,24 @@ class FakeDB:
                 continue
             if source_filter and b.get("source") != source_filter:
                 continue
+            if qualification_filter and b.get("qualification_status") != qualification_filter:
+                continue
+            if availability_filter and b.get("purchasing_availability") != availability_filter:
+                continue
+            if rep_filter and b.get("assigned_representative_id") != rep_filter:
+                continue
+            if strategy_filter and not any(
+                s["buyer_id"] == b["id"] and s.get("deleted_at") is None
+                and s["strategy"] == strategy_filter
+                for s in self.buyer_investment_strategies.values()
+            ):
+                continue
+            if funding_filter and not any(
+                f["buyer_id"] == b["id"] and f.get("deleted_at") is None
+                and f["method"] == funding_filter
+                for f in self.buyer_funding_methods.values()
+            ):
+                continue
             if market_state and not bool(b.get("is_nationwide")):
                 matches = any(
                     m["state"] == market_state
@@ -420,6 +508,20 @@ class FakeDB:
             if len(params) > 1 and params[1] and buyer.get("organization_id") not in (None, params[1]):
                 return None
             return {"id": m["id"], "provenance": m.get("provenance")}
+        if q.startswith(
+            "SELECT id, organization_id FROM operators WHERE id = $1 AND deleted_at IS NULL AND is_active = 1"
+        ):
+            op = self.operators.get(params[0])
+            if not op or op.get("deleted_at") is not None or op.get("is_active", 1) != 1:
+                return None
+            return {"id": op["id"], "organization_id": op.get("organization_id")}
+        if q.startswith("SELECT id FROM buyers WHERE id = $1 AND deleted_at IS NULL"):
+            row = self.buyers.get(params[0])
+            if not row or row.get("deleted_at") is not None:
+                return None
+            if len(params) > 1 and params[1] and row.get("organization_id") not in (None, params[1]):
+                return None
+            return {"id": row["id"]}
         # central communication eligibility
         if q.startswith(
             "SELECT id, organization_id, do_not_contact, email_subscribed, "
@@ -884,6 +986,65 @@ class FakeDB:
                 if lead and lead.get("deleted_at") is None:
                     out.append({"id": lead["id"], "address": lead.get("address")})
             return out
+        if "FROM buyer_investment_strategies WHERE buyer_id = ANY($1::TEXT[]) AND deleted_at IS NULL" in q:
+            wanted = set(params[0])
+            return [
+                {"buyer_id": r["buyer_id"], "strategy": r["strategy"]}
+                for r in self.buyer_investment_strategies.values()
+                if r["buyer_id"] in wanted and r.get("deleted_at") is None
+            ]
+        if "SELECT strategy FROM buyer_investment_strategies WHERE buyer_id = $1 AND deleted_at IS NULL" in q:
+            return [
+                {"strategy": r["strategy"]}
+                for r in self.buyer_investment_strategies.values()
+                if r["buyer_id"] == params[0] and r.get("deleted_at") is None
+            ]
+        if "FROM buyer_funding_methods WHERE buyer_id = ANY($1::TEXT[]) AND deleted_at IS NULL" in q:
+            wanted = set(params[0])
+            return [
+                {"buyer_id": r["buyer_id"], "method": r["method"]}
+                for r in self.buyer_funding_methods.values()
+                if r["buyer_id"] in wanted and r.get("deleted_at") is None
+            ]
+        if "SELECT method FROM buyer_funding_methods WHERE buyer_id = $1 AND deleted_at IS NULL" in q:
+            return [
+                {"method": r["method"]}
+                for r in self.buyer_funding_methods.values()
+                if r["buyer_id"] == params[0] and r.get("deleted_at") is None
+            ]
+        if "SELECT id, username, first_name, last_name FROM operators WHERE id = ANY($1::TEXT[]) AND deleted_at IS NULL" in q:
+            wanted = set(params[0])
+            return [
+                {
+                    "id": op["id"], "username": op.get("username"),
+                    "first_name": op.get("first_name"), "last_name": op.get("last_name"),
+                }
+                for op in self.operators.values()
+                if op["id"] in wanted and op.get("deleted_at") is None
+            ]
+        if "SELECT id, username, first_name, last_name, role FROM operators WHERE deleted_at IS NULL AND is_active = 1" in q:
+            if "organization_id = $1" in q:
+                return [
+                    dict(op) for op in self.operators.values()
+                    if op.get("deleted_at") is None and op.get("is_active", 1) == 1
+                    and op.get("organization_id") == params[0]
+                ]
+            return [
+                dict(op) for op in self.operators.values()
+                if op.get("deleted_at") is None and op.get("is_active", 1) == 1
+            ]
+        if "FROM buyer_qualification_history h" in q:
+            rows = []
+            for h in self.buyer_qualification_history.values():
+                if h.get("buyer_id") != params[0]:
+                    continue
+                record = dict(h)
+                op = self.operators.get(record.get("actor_operator_id")) or {}
+                full = f"{op.get('first_name') or ''} {op.get('last_name') or ''}".strip()
+                record["actor_display_name"] = full or None
+                rows.append(record)
+            rows.sort(key=lambda r: (r.get("created_at") or "", r.get("id") or ""), reverse=True)
+            return rows[:200]
         raise AssertionError(f"Unexpected fetch: {q}")
 
     async def fetchval(self, query, *params):
@@ -979,10 +1140,68 @@ class FakeDB:
                 "mailing_zip": params[16] if len(params) > 16 else None,
                 "qualified_at": params[17] if len(params) > 17 else None,
                 "qualification_source": params[18] if len(params) > 18 else None,
+                "qualification_status": (
+                    params[19] if len(params) > 19 and params[19]
+                    else ("qualified" if len(params) > 17 and params[17] else "unqualified")
+                ),
+                "purchasing_availability": "unknown",
+                "proof_of_funds_status": "unknown",
+                "proof_of_funds_verified_at": None,
+                "company_name": None, "primary_decision_maker": None,
+                "preferred_communication_method": None,
+                "assigned_representative_id": None,
+                "typical_closing_timeframe": None, "purchase_frequency": None,
+                "last_confirmed_acquisition_date": None,
+                "last_qualification_date": None,
+                "expected_capital_availability_date": None,
+                "qualification_notes": None, "status_reason": None,
                 "call_count": 0, "answered_count": 0, "last_inbound_call_at": None,
                 "deleted_at": None,
             }
             return "INSERT 0 1"
+        if q.startswith("INSERT INTO buyer_investment_strategies"):
+            self.buyer_investment_strategies[params[0]] = {
+                "id": params[0], "organization_id": params[1],
+                "buyer_id": params[2], "strategy": params[3],
+                "created_at": params[4], "updated_at": params[4],
+                "deleted_at": None,
+            }
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO buyer_funding_methods"):
+            self.buyer_funding_methods[params[0]] = {
+                "id": params[0], "organization_id": params[1],
+                "buyer_id": params[2], "method": params[3],
+                "created_at": params[4], "updated_at": params[4],
+                "deleted_at": None,
+            }
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO buyer_qualification_history"):
+            self.buyer_qualification_history[params[0]] = {
+                "id": params[0], "buyer_id": params[1],
+                "organization_id": params[2],
+                "actor_operator_id": params[3], "actor_username": params[4],
+                "action": params[5], "changes": params[6], "summary": params[7],
+                "note": params[8], "created_at": params[9],
+            }
+            return "INSERT 0 1"
+        if q.startswith("UPDATE buyer_investment_strategies SET deleted_at = $1"):
+            updated = 0
+            for r in self.buyer_investment_strategies.values():
+                if (r["buyer_id"] == params[1] and r.get("deleted_at") is None
+                        and r["strategy"] in (params[2] or [])):
+                    r["deleted_at"] = params[0]
+                    r["updated_at"] = params[0]
+                    updated += 1
+            return f"UPDATE {updated}"
+        if q.startswith("UPDATE buyer_funding_methods SET deleted_at = $1"):
+            updated = 0
+            for r in self.buyer_funding_methods.values():
+                if (r["buyer_id"] == params[1] and r.get("deleted_at") is None
+                        and r["method"] in (params[2] or [])):
+                    r["deleted_at"] = params[0]
+                    r["updated_at"] = params[0]
+                    updated += 1
+            return f"UPDATE {updated}"
         if q.startswith("INSERT INTO buyer_markets"):
             self.buyer_markets[params[0]] = {
                 "id": params[0], "buyer_id": params[1], "city": params[2],
@@ -1114,6 +1333,8 @@ class FakeDB:
             if len(params) > 17:
                 if params[11] is not None and not row.get("qualified_at"):
                     row["qualified_at"] = params[11]
+                if params[11] is not None and row.get("qualification_status") == "unqualified":
+                    row["qualification_status"] = "qualified"
                 if params[12] is not None and not row.get("qualification_source"):
                     row["qualification_source"] = params[12]
                 row.update({
@@ -1156,6 +1377,24 @@ class FakeDB:
                 row["qualification_source"] = params[1]
                 return "UPDATE 1"
             return "UPDATE 0"
+        if q.startswith("UPDATE buyers SET qualification_status = $1, proof_of_funds_status = $2"):
+            # verify_buyer explicit verification action
+            has_org = "organization_id = $8" in q
+            row = self.buyers.get(params[6])
+            if not row or row.get("deleted_at") is not None:
+                return "UPDATE 0"
+            if has_org and row.get("organization_id") not in (None, params[7]):
+                return "UPDATE 0"
+            row["qualification_status"] = params[0]
+            row["proof_of_funds_status"] = params[1]
+            row["proof_of_funds_verified_at"] = params[2]
+            row["last_qualification_date"] = params[3]
+            if not row.get("qualified_at"):
+                row["qualified_at"] = params[4]
+            if not row.get("qualification_source"):
+                row["qualification_source"] = params[5]
+            row["updated_at"] = params[2]
+            return "UPDATE 1"
         if q.startswith("UPDATE buyers SET"):
             # update_buyer: params ordered exactly like the SET clauses
             # (set_values..., now, buyer_id[, org])

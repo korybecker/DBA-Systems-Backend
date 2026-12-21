@@ -36,6 +36,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from fastapi.responses import Response
 
 from buyers.schemas import (
+    BUYER_RELATIONSHIP_FIELDS,
     BlastApprovalPreview,
     BlastApproveRequest,
     BlastHistoryItem,
@@ -49,9 +50,12 @@ from buyers.schemas import (
     BuyerListResponse,
     BuyerMarketOption,
     BuyerNoAnswerRequest,
+    BuyerQualificationHistoryEntry,
+    BuyerRepresentativeResponse,
     BuyerResponse,
     BuyerSignupRequest,
     BuyerUpdateRequest,
+    BuyerVerificationRequest,
     LegacyMarketResolveRequest,
     LegacyMarketResolveResponse,
     LegacyMarketReviewItem,
@@ -63,7 +67,10 @@ from buyers.service import (
     BuyerEmailTakenError,
     BuyerLeadIncompleteError,
     BuyerListInvalidError,
+    BuyerProfileFieldInvalidError,
+    BuyerRepresentativeInvalidError,
     BuyerService,
+    BuyerVerificationRequiredError,
 )
 from core.deps import (
     ROLE_ADMIN,
@@ -77,25 +84,9 @@ from core.ratelimit import rate_limit
 
 router = APIRouter(prefix="/api/buyers", tags=["buyers"])
 
-# Fields a buyer-scoped (disposition) operator may edit without the admin role
-# (Task 0.8 §6 "editing approved buyer relationship fields"). Market matching
-# configuration (`markets`) stays an administrator-only capability because it
-# drives buyer blasts.
-BUYER_RELATIONSHIP_FIELDS: frozenset[str] = frozenset(
-    {
-        "full_name",
-        "phone",
-        "email",
-        "buyer_type",
-        "is_nationwide",
-        "facebook_url",
-        "mailing_address",
-        "mailing_city",
-        "mailing_state",
-        "mailing_zip",
-        "notes",
-    }
-)
+# BUYER_RELATIONSHIP_FIELDS (approved relationship/qualification fields a
+# buyer-scoped operator may edit; market matching configuration stays
+# administrator-only) lives in buyers/schemas.py beside the field vocabulary.
 
 
 @router.post(
@@ -190,6 +181,11 @@ async def list_buyers(
     sort_dir: Annotated[Optional[str], Query(description=(
         "Sort direction for sort_by: asc or desc (default desc)."
     ))] = None,
+    qualification_status: Optional[str] = None,
+    purchasing_availability: Optional[str] = None,
+    investment_strategy: Optional[str] = None,
+    funding_method: Optional[str] = None,
+    assigned_representative_id: Optional[str] = None,
     current_user: dict = Depends(require_buyer_access),
 ):
     """
@@ -224,6 +220,11 @@ async def list_buyers(
         max_avg_sale_price=max_avg_sale_price,
         sort_by=sort_by,
         sort_dir=sort_dir,
+        qualification_status=qualification_status,
+        purchasing_availability=purchasing_availability,
+        investment_strategy=investment_strategy,
+        funding_method=funding_method,
+        assigned_representative_id=assigned_representative_id,
     )
     pages = math.ceil(total / per_page) if total > 0 else 0
     return BuyerListResponse(
@@ -732,6 +733,26 @@ async def resolve_legacy_market(
 
 
 @router.get(
+    "/representatives",
+    response_model=list[BuyerRepresentativeResponse],
+    summary="Relationship representative options (buyer scope)",
+)
+async def list_buyer_representatives(
+    request: Request,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """GET /api/buyers/representatives — active operators for assignment/filter.
+
+    Declared before /{buyer_id} so the static path is not captured as an id.
+    """
+    service = BuyerService(get_db(request))
+    reps = await service.list_representatives(
+        organization_id=current_user.get("organization_id")
+    )
+    return [BuyerRepresentativeResponse(**rep) for rep in reps]
+
+
+@router.get(
     "/{buyer_id}",
     response_model=BuyerResponse,
     summary="Get a buyer (buyer scope)",
@@ -745,6 +766,76 @@ async def get_buyer(
     service = BuyerService(get_db(request))
     buyer = await service.get_buyer_by_id(
         buyer_id, organization_id=current_user.get("organization_id")
+    )
+    if buyer is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Buyer with id '{buyer_id}' does not exist.",
+                instance=request.url.path,
+            ),
+        )
+    return BuyerResponse(**buyer)
+
+
+@router.get(
+    "/{buyer_id}/qualification-history",
+    response_model=list[BuyerQualificationHistoryEntry],
+    summary="Auditable qualification/profile change history (buyer scope)",
+)
+async def get_buyer_qualification_history(
+    request: Request,
+    buyer_id: str,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """GET /api/buyers/{buyer_id}/qualification-history — newest first."""
+    service = BuyerService(get_db(request))
+    history = await service.get_buyer_qualification_history(
+        buyer_id, organization_id=current_user.get("organization_id")
+    )
+    if history is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Buyer with id '{buyer_id}' does not exist.",
+                instance=request.url.path,
+            ),
+        )
+    return [BuyerQualificationHistoryEntry(**entry) for entry in history]
+
+
+@router.post(
+    "/{buyer_id}/verify",
+    response_model=BuyerResponse,
+    summary="Explicitly verify an investor (buyer scope)",
+    description=(
+        "Authorized explicit verification action: marks qualification_status "
+        "and proof_of_funds_status as 'verified', records the verification "
+        "timestamp and appends the responsible operator to the qualification "
+        "history. Vendor-imported data and generic PATCH updates can never "
+        "establish verified status."
+    ),
+)
+async def verify_buyer(
+    request: Request,
+    buyer_id: str,
+    data: Optional[BuyerVerificationRequest] = None,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """POST /api/buyers/{buyer_id}/verify — explicit proof-of-funds verification."""
+    service = BuyerService(get_db(request))
+    buyer = await service.verify_buyer(
+        buyer_id,
+        organization_id=current_user.get("organization_id"),
+        actor_operator_id=current_user.get("operator_id"),
+        actor_username=current_user.get("username") or current_user.get("sub"),
+        note=data.note if data else None,
     )
     if buyer is None:
         raise HTTPException(
@@ -884,6 +975,8 @@ async def update_buyer(
             buyer_id,
             fields,
             organization_id=current_user.get("organization_id"),
+            actor_operator_id=current_user.get("operator_id"),
+            actor_username=current_user.get("username") or current_user.get("sub"),
         )
     except BuyerEmailTakenError:
         raise HTTPException(
@@ -893,6 +986,39 @@ async def update_buyer(
                 error_type="https://dba-system.example.com/errors/duplicate-email",
                 title="Duplicate Resource",
                 detail="A buyer with this email already exists.",
+                instance=request.url.path,
+            ),
+        )
+    except BuyerVerificationRequiredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Input Validation Failed",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    except BuyerRepresentativeInvalidError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Input Validation Failed",
+                detail="The selected relationship representative is not an active operator.",
+                instance=request.url.path,
+            ),
+        )
+    except BuyerProfileFieldInvalidError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Input Validation Failed",
+                detail=str(exc),
                 instance=request.url.path,
             ),
         )

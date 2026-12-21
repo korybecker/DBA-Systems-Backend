@@ -35,7 +35,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import date as date_type, datetime, timezone
 from typing import Optional
 
 import asyncpg
@@ -43,11 +43,31 @@ from asyncpg import exceptions as asyncpg_exceptions
 from fastapi import BackgroundTasks
 
 from buyers.schemas import (
+    BUYER_AVAILABILITY_UNKNOWN,
+    BUYER_HISTORY_PROFILE_UPDATED,
+    BUYER_HISTORY_QUALIFICATION_UPDATED,
+    BUYER_HISTORY_VERIFICATION_RECORDED,
+    BUYER_PROOF_OF_FUNDS_UNKNOWN,
+    BUYER_PROOF_OF_FUNDS_VERIFIED,
     BUYER_QUALIFICATION_ACTIVE_DEALS,
+    BUYER_QUALIFICATION_QUALIFIED,
+    BUYER_QUALIFICATION_UNQUALIFIED,
+    BUYER_QUALIFICATION_UPDATE,
+    BUYER_QUALIFICATION_VERIFICATION,
+    BUYER_QUALIFICATION_VERIFIED,
     BUYER_QUALIFYING_SOURCES,
     MISSING_BUYER_ASKING_PRICE,
     MISSING_RECIPIENTS,
+    QUALIFICATION_HISTORY_FIELDS,
     SALE_BASIS_ASSIGNABLE_CONTRACT,
+    VALID_CLOSING_TIMEFRAMES,
+    VALID_COMMUNICATION_METHODS,
+    VALID_FUNDING_METHODS,
+    VALID_INVESTMENT_STRATEGIES,
+    VALID_PROOF_OF_FUNDS_STATUSES,
+    VALID_PURCHASE_FREQUENCIES,
+    VALID_PURCHASING_AVAILABILITIES,
+    VALID_QUALIFICATION_STATUSES,
     VALID_SALE_BASES,
     effective_sale_disclosure,
 )
@@ -300,6 +320,138 @@ def _default_market_provenance(source: Optional[str]) -> str:
     return MARKET_PROVENANCE_MANUAL_CONFIRMATION
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Structured investor profiles & qualification history (migration 084)
+# ─────────────────────────────────────────────────────────────────────────────
+
+HISTORY_FIELD_LABELS: dict[str, str] = {
+    "full_name": "Name",
+    "phone": "Phone",
+    "email": "Email",
+    "buyer_type": "Buyer type",
+    "is_nationwide": "Nationwide",
+    "facebook_url": "Facebook",
+    "mailing_address": "Mailing address",
+    "mailing_city": "Mailing city",
+    "mailing_state": "Mailing state",
+    "mailing_zip": "Mailing ZIP",
+    "notes": "Notes",
+    "company_name": "Company / LLC",
+    "primary_decision_maker": "Primary decision-maker",
+    "preferred_communication_method": "Preferred communication",
+    "assigned_representative_id": "Relationship representative",
+    "typical_closing_timeframe": "Closing timeframe",
+    "purchase_frequency": "Purchase frequency",
+    "last_confirmed_acquisition_date": "Last confirmed acquisition",
+    "last_qualification_date": "Last qualification date",
+    "expected_capital_availability_date": "Expected capital availability",
+    "proof_of_funds_status": "Proof of funds",
+    "qualification_notes": "Qualification notes",
+    "status_reason": "Disqualification / pause reason",
+    "qualification_status": "Qualification status",
+    "purchasing_availability": "Purchasing availability",
+    "investment_strategies": "Investment strategies",
+    "funding_methods": "Funding methods",
+}
+
+
+def _history_value_label(value: object) -> str:
+    """Render a history value compactly for the activity timeline summary."""
+    if value is None or value == "":
+        return "Unknown"
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
+    if isinstance(value, (list, tuple, set)):
+        tokens = [str(item).replace("_", " ") for item in value if item not in (None, "")]
+        return ", ".join(tokens) if tokens else "None"
+    return str(value).replace("_", " ")
+
+
+def _history_summary(action: str, changes: dict) -> str:
+    """Build a human-readable summary of a qualification/profile change set."""
+    if action == BUYER_HISTORY_VERIFICATION_RECORDED:
+        return "Investor verified — proof of funds recorded"
+    parts: list[str] = []
+    for key in changes:
+        change = changes.get(key) or {}
+        label = HISTORY_FIELD_LABELS.get(key, key.replace("_", " ").title())
+        old = _history_value_label(change.get("from"))
+        new = _history_value_label(change.get("to"))
+        parts.append(f"{label}: {old} → {new}")
+    if not parts:
+        return "Investor profile updated"
+    summary = "; ".join(parts)
+    return summary[:1000]
+
+
+def _profile_value_equal(old: object, new: object) -> bool:
+    """Compare profile values, treating empty lists/None consistently."""
+    if old in (None, "") and new in (None, ""):
+        return True
+    if isinstance(old, bool) or isinstance(new, bool):
+        return bool(old) == bool(new)
+    return old == new
+
+
+def _clean_enum_value(
+    value: object,
+    allowed: tuple[str, ...],
+    field_name: str,
+    *,
+    default_if_blank: Optional[str] = None,
+) -> Optional[str]:
+    """Normalize a service-boundary enum; raise on unsupported values."""
+    if value is None:
+        return default_if_blank
+    cleaned = str(value).strip().lower()
+    if not cleaned:
+        return default_if_blank
+    if cleaned not in allowed:
+        raise BuyerProfileFieldInvalidError(
+            f"{field_name} must be one of {', '.join(allowed)}"
+        )
+    return cleaned
+
+
+def _clean_date_value(value: object, field_name: str) -> Optional[str]:
+    """Normalize an optional ISO date (YYYY-MM-DD) at the service boundary."""
+    cleaned = _clean_optional_text(value, 40)
+    if cleaned is None:
+        return None
+    try:
+        return date_type.fromisoformat(cleaned).isoformat()
+    except ValueError:
+        raise BuyerProfileFieldInvalidError(
+            f"{field_name} must be an ISO date (YYYY-MM-DD)"
+        )
+
+
+def _clean_enum_list_value(
+    value: object, allowed: tuple[str, ...], field_name: str
+) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw_items: list = [value]
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = list(value)
+    else:
+        raise BuyerProfileFieldInvalidError(f"{field_name} must be a list")
+    cleaned: set[str] = set()
+    for raw in raw_items:
+        if raw is None:
+            continue
+        token = str(raw).strip().lower()
+        if not token:
+            continue
+        if token not in allowed:
+            raise BuyerProfileFieldInvalidError(
+                f"{field_name} contains unsupported value '{token}'"
+            )
+        cleaned.add(token)
+    return [item for item in allowed if item in cleaned]
+
+
 def _market_insert_rows(
     buyer_id: str,
     markets: Optional[list],
@@ -494,6 +646,22 @@ class BuyerListInvalidError(Exception):
     """Raised when a dialer disposition targets a non-buyer list."""
 
 
+class BuyerVerificationRequiredError(Exception):
+    """Raised when a generic update tries to establish verified status.
+
+    Verification is only permitted through the explicit authorized
+    verification endpoint (Task 1.1 requirement 14).
+    """
+
+
+class BuyerRepresentativeInvalidError(Exception):
+    """Raised when assigned_representative_id is not an active operator."""
+
+
+class BuyerProfileFieldInvalidError(Exception):
+    """Raised when a structured profile field carries an unsupported value."""
+
+
 class BuyerService:
     def __init__(
         self,
@@ -521,6 +689,429 @@ class BuyerService:
             """,
             now, qualification_source, buyer_id,
         )
+
+    async def _get_strategies_for_buyers(
+        self, buyer_ids: list[str]
+    ) -> dict[str, list[str]]:
+        """Load active investment strategies keyed by buyer id (canonical order)."""
+        if not buyer_ids:
+            return {}
+        rows = await self.db.fetch(
+            """
+            SELECT buyer_id, strategy
+            FROM buyer_investment_strategies
+            WHERE buyer_id = ANY($1::TEXT[]) AND deleted_at IS NULL
+            """,
+            buyer_ids,
+        )
+        raw: dict[str, set[str]] = {}
+        for row in rows:
+            record = dict(row)
+            raw.setdefault(record["buyer_id"], set()).add(record["strategy"])
+        return {
+            buyer_id: [s for s in VALID_INVESTMENT_STRATEGIES if s in values]
+            for buyer_id, values in raw.items()
+        }
+
+    async def _get_funding_methods_for_buyers(
+        self, buyer_ids: list[str]
+    ) -> dict[str, list[str]]:
+        """Load active funding methods keyed by buyer id (canonical order)."""
+        if not buyer_ids:
+            return {}
+        rows = await self.db.fetch(
+            """
+            SELECT buyer_id, method
+            FROM buyer_funding_methods
+            WHERE buyer_id = ANY($1::TEXT[]) AND deleted_at IS NULL
+            """,
+            buyer_ids,
+        )
+        raw: dict[str, set[str]] = {}
+        for row in rows:
+            record = dict(row)
+            raw.setdefault(record["buyer_id"], set()).add(record["method"])
+        return {
+            buyer_id: [m for m in VALID_FUNDING_METHODS if m in values]
+            for buyer_id, values in raw.items()
+        }
+
+    async def _get_representative_names(
+        self, representative_ids: list[str]
+    ) -> dict[str, str]:
+        """Resolve assigned relationship-representative ids to display names."""
+        ids = [rid for rid in representative_ids if rid]
+        if not ids:
+            return {}
+        rows = await self.db.fetch(
+            """
+            SELECT id, username, first_name, last_name
+            FROM operators
+            WHERE id = ANY($1::TEXT[]) AND deleted_at IS NULL
+            """,
+            ids,
+        )
+        names: dict[str, str] = {}
+        for row in rows:
+            record = dict(row)
+            full = (
+                f"{record.get('first_name') or ''} {record.get('last_name') or ''}".strip()
+            )
+            names[record["id"]] = full or record.get("username") or "Unknown"
+        return names
+
+    async def _attach_profile_fields(self, buyers: list[dict]) -> None:
+        """Hydrate structured profile/qualification fields on buyer rows.
+
+        Missing keys default to the explicit unknown values ('unqualified',
+        'unknown', empty lists) so existing buyer rows stay readable without
+        re-entry.
+        """
+        if not buyers:
+            return
+        buyer_ids = [b["id"] for b in buyers if b.get("id")]
+        strategies = await self._get_strategies_for_buyers(buyer_ids)
+        funding = await self._get_funding_methods_for_buyers(buyer_ids)
+        rep_ids = [
+            b.get("assigned_representative_id")
+            for b in buyers
+            if b.get("assigned_representative_id")
+        ]
+        rep_names = await self._get_representative_names(rep_ids)
+        for buyer in buyers:
+            buyer_id = buyer.get("id")
+            raw_q_status = str(buyer.get("qualification_status") or "").strip().lower()
+            if not raw_q_status:
+                # Defensive legacy fallback for rows predating migration 084:
+                # Phase 0 qualified_at is the only qualification evidence.
+                raw_q_status = (
+                    BUYER_QUALIFICATION_QUALIFIED
+                    if str(buyer.get("qualified_at") or "").strip()
+                    else BUYER_QUALIFICATION_UNQUALIFIED
+                )
+            buyer["qualification_status"] = (
+                raw_q_status
+                if raw_q_status in VALID_QUALIFICATION_STATUSES
+                else BUYER_QUALIFICATION_UNQUALIFIED
+            )
+            availability = str(buyer.get("purchasing_availability") or "").strip().lower()
+            buyer["purchasing_availability"] = (
+                availability
+                if availability in VALID_PURCHASING_AVAILABILITIES
+                else BUYER_AVAILABILITY_UNKNOWN
+            )
+            pof = str(buyer.get("proof_of_funds_status") or "").strip().lower()
+            buyer["proof_of_funds_status"] = (
+                pof if pof in VALID_PROOF_OF_FUNDS_STATUSES else BUYER_PROOF_OF_FUNDS_UNKNOWN
+            )
+            buyer["investment_strategies"] = strategies.get(buyer_id, [])
+            buyer["funding_methods"] = funding.get(buyer_id, [])
+            rep_id = buyer.get("assigned_representative_id")
+            buyer["assigned_representative_name"] = rep_names.get(rep_id) if rep_id else None
+
+    async def _record_qualification_history(
+        self,
+        buyer_id: str,
+        organization_id: Optional[str],
+        actor_operator_id: Optional[str],
+        actor_username: Optional[str],
+        action: str,
+        changes: dict,
+        *,
+        note: Optional[str] = None,
+        created_at: Optional[str] = None,
+    ) -> None:
+        """Append an immutable audit row for a relationship/qualification change."""
+        if not changes:
+            return
+        now = created_at or datetime.now(timezone.utc).isoformat()
+        await self.db.execute(
+            """
+            INSERT INTO buyer_qualification_history (
+                id, buyer_id, organization_id, actor_operator_id, actor_username,
+                action, changes, summary, note, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            """,
+            str(uuid.uuid4()),
+            buyer_id,
+            organization_id,
+            actor_operator_id,
+            actor_username,
+            action,
+            json.dumps(changes, sort_keys=True, default=str),
+            _history_summary(action, changes),
+            note,
+            now,
+        )
+
+    async def _validate_representative(
+        self, representative_id: str, organization_id: Optional[str]
+    ) -> None:
+        """Ensure the assigned representative is an active operator in scope."""
+        row = await self.db.fetchrow(
+            """
+            SELECT id, organization_id
+            FROM operators
+            WHERE id = $1 AND deleted_at IS NULL AND is_active = 1
+            """,
+            representative_id,
+        )
+        if row is None:
+            raise BuyerRepresentativeInvalidError(representative_id)
+        row_org = dict(row).get("organization_id")
+        if organization_id and row_org not in (None, organization_id):
+            raise BuyerRepresentativeInvalidError(representative_id)
+
+    async def _sync_investment_strategies(
+        self,
+        buyer_id: str,
+        organization_id: Optional[str],
+        strategies: list[str],
+        now: str,
+    ) -> None:
+        """Replace a buyer's active strategy set using soft-delete + insert."""
+        rows = await self.db.fetch(
+            """
+            SELECT strategy
+            FROM buyer_investment_strategies
+            WHERE buyer_id = $1 AND deleted_at IS NULL
+            """,
+            buyer_id,
+        )
+        existing = {dict(row).get("strategy") for row in rows}
+        removed = sorted(existing - set(strategies))
+        if removed:
+            await self.db.execute(
+                """
+                UPDATE buyer_investment_strategies
+                SET deleted_at = $1, updated_at = $1
+                WHERE buyer_id = $2 AND strategy = ANY($3::TEXT[])
+                  AND deleted_at IS NULL
+                """,
+                now,
+                buyer_id,
+                removed,
+            )
+        for strategy in strategies:
+            if strategy in existing:
+                continue
+            await self.db.execute(
+                """
+                INSERT INTO buyer_investment_strategies (
+                    id, organization_id, buyer_id, strategy, created_at, updated_at
+                ) VALUES ($1, $2, $3, $4, $5, $5)
+                """,
+                str(uuid.uuid4()),
+                organization_id,
+                buyer_id,
+                strategy,
+                now,
+            )
+
+    async def _sync_funding_methods(
+        self,
+        buyer_id: str,
+        organization_id: Optional[str],
+        methods: list[str],
+        now: str,
+    ) -> None:
+        """Replace a buyer's active funding-method set using soft-delete + insert."""
+        rows = await self.db.fetch(
+            """
+            SELECT method
+            FROM buyer_funding_methods
+            WHERE buyer_id = $1 AND deleted_at IS NULL
+            """,
+            buyer_id,
+        )
+        existing = {dict(row).get("method") for row in rows}
+        removed = sorted(existing - set(methods))
+        if removed:
+            await self.db.execute(
+                """
+                UPDATE buyer_funding_methods
+                SET deleted_at = $1, updated_at = $1
+                WHERE buyer_id = $2 AND method = ANY($3::TEXT[])
+                  AND deleted_at IS NULL
+                """,
+                now,
+                buyer_id,
+                removed,
+            )
+        for method in methods:
+            if method in existing:
+                continue
+            await self.db.execute(
+                """
+                INSERT INTO buyer_funding_methods (
+                    id, organization_id, buyer_id, method, created_at, updated_at
+                ) VALUES ($1, $2, $3, $4, $5, $5)
+                """,
+                str(uuid.uuid4()),
+                organization_id,
+                buyer_id,
+                method,
+                now,
+            )
+
+    async def list_representatives(
+        self, organization_id: Optional[str] = None
+    ) -> list[dict]:
+        """Active operators eligible as relationship representatives (buyer scope)."""
+        if organization_id:
+            rows = await self.db.fetch(
+                """
+                SELECT id, username, first_name, last_name, role
+                FROM operators
+                WHERE deleted_at IS NULL AND is_active = 1
+                  AND organization_id = $1
+                """,
+                organization_id,
+            )
+        else:
+            rows = await self.db.fetch(
+                """
+                SELECT id, username, first_name, last_name, role
+                FROM operators
+                WHERE deleted_at IS NULL AND is_active = 1
+                """
+            )
+        reps = []
+        for row in rows:
+            record = dict(row)
+            full = (
+                f"{record.get('first_name') or ''} {record.get('last_name') or ''}".strip()
+            )
+            reps.append(
+                {
+                    "id": record["id"],
+                    "display_name": full or record.get("username") or "Unknown",
+                    "username": record.get("username") or "",
+                    "role": record.get("role") or "employee",
+                }
+            )
+        reps.sort(key=lambda r: r["display_name"].lower())
+        return reps
+
+    async def get_buyer_qualification_history(
+        self, buyer_id: str, organization_id: Optional[str] = None
+    ) -> Optional[list[dict]]:
+        """Auditable qualification/profile change history for one buyer."""
+        org_clause = ""
+        params: list = [buyer_id]
+        if organization_id:
+            org_clause = " AND (organization_id IS NULL OR organization_id = $2)"
+            params.append(organization_id)
+        exists = await self.db.fetchrow(
+            f"SELECT id FROM buyers WHERE id = $1 AND deleted_at IS NULL{org_clause}",
+            *params,
+        )
+        if exists is None:
+            return None
+        rows = await self.db.fetch(
+            """
+            SELECT h.id, h.buyer_id, h.organization_id, h.actor_operator_id,
+                   h.actor_username, h.action, h.changes, h.summary, h.note,
+                   h.created_at,
+                   TRIM(COALESCE(o.first_name, '') || ' ' || COALESCE(o.last_name, ''))
+                       AS actor_display_name
+            FROM buyer_qualification_history h
+            LEFT JOIN operators o
+              ON o.id = h.actor_operator_id AND o.deleted_at IS NULL
+            WHERE h.buyer_id = $1
+            ORDER BY h.created_at DESC, h.id DESC
+            LIMIT 200
+            """,
+            buyer_id,
+        )
+        history: list[dict] = []
+        for row in rows:
+            record = dict(row)
+            record["changes"] = _metadata_dict(record.get("changes")) or {}
+            display = (record.get("actor_display_name") or "").strip()
+            record["actor_display_name"] = display or record.get("actor_username")
+            history.append(record)
+        return history
+
+    async def verify_buyer(
+        self,
+        buyer_id: str,
+        organization_id: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
+        actor_username: Optional[str] = None,
+        note: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Explicit authorized verification: marks qualification + proof of funds verified.
+
+        Never invoked by vendor imports or generic PATCH; appends an auditable
+        history row with the responsible operator.
+        """
+        buyer = await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+        if buyer is None:
+            return None
+        now = datetime.now(timezone.utc).isoformat()
+        today = now[:10]
+        old_status = buyer.get("qualification_status") or BUYER_QUALIFICATION_UNQUALIFIED
+        old_pof = buyer.get("proof_of_funds_status") or BUYER_PROOF_OF_FUNDS_UNKNOWN
+        old_verified_at = buyer.get("proof_of_funds_verified_at")
+        old_last_qual = buyer.get("last_qualification_date")
+
+        params: list = [
+            BUYER_QUALIFICATION_VERIFIED,
+            BUYER_PROOF_OF_FUNDS_VERIFIED,
+            now,
+            today,
+            now,
+            BUYER_QUALIFICATION_VERIFICATION,
+            buyer_id,
+        ]
+        org_clause = ""
+        if organization_id:
+            org_clause = " AND (organization_id IS NULL OR organization_id = $8)"
+            params.append(organization_id)
+        # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+        status = await self.db.execute(
+            f"""
+            UPDATE buyers
+            SET qualification_status = $1,
+                proof_of_funds_status = $2,
+                proof_of_funds_verified_at = $3,
+                last_qualification_date = $4,
+                qualified_at = COALESCE(NULLIF(qualified_at, ''), $5),
+                qualification_source = COALESCE(qualification_source, $6),
+                updated_at = $3
+            WHERE id = $7 AND deleted_at IS NULL{org_clause}
+            """,
+            *params,
+        )
+        if int(status.split()[-1]) == 0:
+            return None
+
+        changes: dict = {}
+        if old_status != BUYER_QUALIFICATION_VERIFIED:
+            changes["qualification_status"] = {
+                "from": old_status,
+                "to": BUYER_QUALIFICATION_VERIFIED,
+            }
+        if old_pof != BUYER_PROOF_OF_FUNDS_VERIFIED:
+            changes["proof_of_funds_status"] = {
+                "from": old_pof,
+                "to": BUYER_PROOF_OF_FUNDS_VERIFIED,
+            }
+        changes["proof_of_funds_verified_at"] = {"from": old_verified_at, "to": now}
+        if old_last_qual != today:
+            changes["last_qualification_date"] = {"from": old_last_qual, "to": today}
+        await self._record_qualification_history(
+            buyer_id,
+            organization_id or buyer.get("organization_id"),
+            actor_operator_id,
+            actor_username,
+            BUYER_HISTORY_VERIFICATION_RECORDED,
+            changes,
+            note=note,
+            created_at=now,
+        )
+        return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
 
     async def create_buyer(
         self,
@@ -580,6 +1171,13 @@ class BuyerService:
         qualifies_now = source in BUYER_QUALIFYING_SOURCES
         qualified_at = now if qualifies_now else None
         qualification_source = source if qualifies_now else None
+        # New structured status: explicit creation paths start as qualified,
+        # imported contacts stay unqualified. Verification is never automatic.
+        qualification_status = (
+            BUYER_QUALIFICATION_QUALIFIED
+            if qualifies_now
+            else BUYER_QUALIFICATION_UNQUALIFIED
+        )
 
         existing = None
         if email:
@@ -605,6 +1203,9 @@ class BuyerService:
                     origin_lead_source = COALESCE($11, origin_lead_source),
                     qualified_at = COALESCE(NULLIF(qualified_at, ''), $12),
                     qualification_source = COALESCE(qualification_source, $13),
+                    qualification_status = CASE
+                        WHEN $12 IS NOT NULL AND qualification_status = 'unqualified'
+                        THEN 'qualified' ELSE qualification_status END,
                     mailing_address = $14, mailing_city = $15,
                     mailing_state = $16, mailing_zip = $17,
                     deleted_at = NULL
@@ -639,11 +1240,11 @@ class BuyerService:
                             created_at, updated_at, facebook_url,
                             origin_lead_id, origin_lead_source,
                             mailing_address, mailing_city, mailing_state, mailing_zip,
-                            qualified_at, qualification_source
+                            qualified_at, qualification_source, qualification_status
                         ) VALUES (
                             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10,
                             $11, $12, $13, $14, $15, $16, $17,
-                            $18, $19
+                            $18, $19, $20
                         )
                         """,
                         buyer_id, organization_id, full_name, phone,
@@ -651,7 +1252,7 @@ class BuyerService:
                         nationwide_flag, list_id, now, facebook_url,
                         origin_lead_id, origin_lead_source,
                         mailing_address, mailing_city, mailing_state, mailing_zip,
-                        qualified_at, qualification_source,
+                        qualified_at, qualification_source, qualification_status,
                     )
                     market_rows = _market_insert_rows(
                         buyer_id, markets, now, default_provenance=market_provenance
@@ -869,6 +1470,7 @@ class BuyerService:
         ).get(buyer_id, [])
         observations = await self._get_market_observations_for_buyers([buyer_id])
         _attach_market_observations([result], observations.get(buyer_id, []))
+        await self._attach_profile_fields([result])
         return result
 
     async def get_buyer_by_phone(self, phone: str) -> Optional[dict]:
@@ -985,6 +1587,11 @@ class BuyerService:
         max_avg_sale_price: Optional[float] = None,
         sort_by: Optional[str] = None,
         sort_dir: Optional[str] = None,
+        qualification_status: Optional[str] = None,
+        purchasing_availability: Optional[str] = None,
+        investment_strategy: Optional[str] = None,
+        funding_method: Optional[str] = None,
+        assigned_representative_id: Optional[str] = None,
     ) -> tuple[list[dict], int]:
         """Paginated active buyers, each with markets, intelligence and call stats.
 
@@ -1001,6 +1608,10 @@ class BuyerService:
           observation; buyers with unknown (NULL) values do not match a bound.
         - `sort_by` whitelist: total_transactions | properties_owned |
           avg_sale_price, with `sort_dir` asc/desc (default desc, NULLS LAST).
+        - Structured profile filters (`qualification_status`,
+          `purchasing_availability`, `investment_strategy`, `funding_method`,
+          `assigned_representative_id`) are independent of dialer queue
+          membership and never mutate the buyer.
 
         The No-Answer queue uses the agent-style min-count floor so repeated
         passes terminate. The floor is computed inside the same market scope as
@@ -1069,6 +1680,40 @@ class BuyerService:
         if source:
             where_clauses.append(f"source = ${param_idx}")
             params.append(source)
+            param_idx += 1
+
+        # ── Structured investor profile filters (Task 1.1) ───────────────────
+        if qualification_status:
+            where_clauses.append(f"qualification_status = ${param_idx}")
+            params.append(str(qualification_status).strip().lower())
+            param_idx += 1
+
+        if purchasing_availability:
+            where_clauses.append(f"purchasing_availability = ${param_idx}")
+            params.append(str(purchasing_availability).strip().lower())
+            param_idx += 1
+
+        if assigned_representative_id:
+            where_clauses.append(f"assigned_representative_id = ${param_idx}")
+            params.append(assigned_representative_id)
+            param_idx += 1
+
+        if investment_strategy:
+            where_clauses.append(
+                "EXISTS (SELECT 1 FROM buyer_investment_strategies bis "
+                f"WHERE bis.buyer_id = buyers.id AND bis.deleted_at IS NULL "
+                f"AND bis.strategy = ${param_idx})"
+            )
+            params.append(str(investment_strategy).strip().lower())
+            param_idx += 1
+
+        if funding_method:
+            where_clauses.append(
+                "EXISTS (SELECT 1 FROM buyer_funding_methods bfm "
+                f"WHERE bfm.buyer_id = buyers.id AND bfm.deleted_at IS NULL "
+                f"AND bfm.method = ${param_idx})"
+            )
+            params.append(str(funding_method).strip().lower())
             param_idx += 1
 
         if market:
@@ -1210,6 +1855,7 @@ class BuyerService:
                 buyer["last_inbound_call_at"] = buyer_stats.get("last_inbound_call_at")
                 buyer["call_count"] = buyer_stats.get("call_count", 0)
                 buyer["answered_count"] = buyer_stats.get("answered_count", 0)
+            await self._attach_profile_fields(buyers)
         return buyers, total or 0
 
     async def update_buyer(
@@ -1217,14 +1863,71 @@ class BuyerService:
         buyer_id: str,
         fields: dict,
         organization_id: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
+        actor_username: Optional[str] = None,
     ) -> Optional[dict]:
         """
-        Update a buyer's contact fields and optionally replace their markets
-        (when `markets` is present in fields). Org-scoped.
+        Update a buyer's contact/relationship fields and optionally replace
+        their markets (when `markets` is present in fields). Org-scoped.
+
+        Structured qualification/relationship changes are recorded in the
+        auditable buyer_qualification_history with the responsible operator.
+        `verified` status is rejected here — use verify_buyer() (explicit
+        authorized action) instead.
         """
         buyer = await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
         if buyer is None:
             return None
+
+        fields = dict(fields)
+        requested_status = (
+            str(fields.get("qualification_status") or "").strip().lower()
+            if fields.get("qualification_status") is not None
+            else ""
+        )
+        requested_pof = (
+            str(fields.get("proof_of_funds_status") or "").strip().lower()
+            if fields.get("proof_of_funds_status") is not None
+            else ""
+        )
+        if (
+            requested_status == BUYER_QUALIFICATION_VERIFIED
+            or requested_pof == BUYER_PROOF_OF_FUNDS_VERIFIED
+        ):
+            raise BuyerVerificationRequiredError(
+                "Verification requires the explicit authorized verification action."
+            )
+
+        # Required status fields cannot be cleared with null/blank.
+        for required_key in (
+            "qualification_status", "purchasing_availability", "proof_of_funds_status",
+        ):
+            if required_key in fields and fields[required_key] is None:
+                fields.pop(required_key)
+
+        # Multi-select fields are synced in their join tables after the UPDATE.
+        strategy_values: Optional[list[str]] = None
+        if "investment_strategies" in fields:
+            strategy_values = _clean_enum_list_value(
+                fields["investment_strategies"],
+                VALID_INVESTMENT_STRATEGIES,
+                "investment_strategies",
+            )
+            fields["investment_strategies"] = strategy_values
+        funding_values: Optional[list[str]] = None
+        if "funding_methods" in fields:
+            funding_values = _clean_enum_list_value(
+                fields["funding_methods"], VALID_FUNDING_METHODS, "funding_methods"
+            )
+            fields["funding_methods"] = funding_values
+
+        if "assigned_representative_id" in fields:
+            representative_id = _clean_optional_text(
+                fields["assigned_representative_id"], 200
+            )
+            fields["assigned_representative_id"] = representative_id
+            if representative_id:
+                await self._validate_representative(representative_id, organization_id)
 
         # Active buyers must keep unique emails when edited (create_buyer
         # enforces the same rule). The DB UNIQUE constraint is the backstop.
@@ -1243,6 +1946,23 @@ class BuyerService:
                 raise BuyerEmailTakenError(fields["email"])
 
         now = datetime.now(timezone.utc).isoformat()
+        today = now[:10]
+        new_status = fields.get("qualification_status")
+        if new_status in (BUYER_QUALIFICATION_QUALIFIED, BUYER_QUALIFICATION_VERIFIED):
+            if not fields.get("last_qualification_date") and (
+                new_status != buyer.get("qualification_status")
+                or not buyer.get("last_qualification_date")
+            ):
+                fields["last_qualification_date"] = today
+
+        clear_pof_verified = False
+        if "proof_of_funds_status" in fields:
+            if fields["proof_of_funds_status"] != BUYER_PROOF_OF_FUNDS_VERIFIED and (
+                buyer.get("proof_of_funds_status") == BUYER_PROOF_OF_FUNDS_VERIFIED
+                or buyer.get("proof_of_funds_verified_at")
+            ):
+                clear_pof_verified = True
+
         set_clauses = []
         params: list = []
         param_idx = 1
@@ -1251,22 +1971,67 @@ class BuyerService:
             "full_name", "phone", "email", "buyer_type", "is_nationwide",
             "facebook_url", "notes", "mailing_address", "mailing_city",
             "mailing_state", "mailing_zip",
+            "company_name", "primary_decision_maker",
+            "preferred_communication_method", "assigned_representative_id",
+            "typical_closing_timeframe", "purchase_frequency",
+            "last_confirmed_acquisition_date", "last_qualification_date",
+            "expected_capital_availability_date", "proof_of_funds_status",
+            "qualification_notes", "status_reason",
+            "qualification_status", "purchasing_availability",
         ):
-            if key in fields:
-                value = fields[key]
-                # is_nationwide is INTEGER 0/1 in the DB; asyncpg binds Python
-                # bool as boolean, so coerce explicitly.
-                if key == "is_nationwide":
-                    value = 1 if value else 0
-                elif key in ("mailing_address", "mailing_zip"):
-                    value = _clean_optional_text(value, 500)
-                elif key == "mailing_city":
-                    value = normalize_city(value)
-                elif key == "mailing_state":
-                    value = normalize_state(value)
-                set_clauses.append(f"{key} = ${param_idx}")
-                params.append(value)
-                param_idx += 1
+            if key not in fields:
+                continue
+            value = fields[key]
+            # is_nationwide is INTEGER 0/1 in the DB; asyncpg binds Python
+            # bool as boolean, so coerce explicitly.
+            if key == "is_nationwide":
+                value = 1 if value else 0
+            elif key in ("mailing_address", "mailing_zip"):
+                value = _clean_optional_text(value, 500)
+            elif key == "mailing_city":
+                value = normalize_city(value)
+            elif key == "mailing_state":
+                value = normalize_state(value)
+            elif key in ("company_name", "primary_decision_maker"):
+                value = _clean_optional_text(value, 200)
+            elif key == "assigned_representative_id":
+                value = _clean_optional_text(value, 200)
+            elif key == "qualification_notes":
+                value = _clean_optional_text(value, 8000)
+            elif key == "status_reason":
+                value = _clean_optional_text(value, 2000)
+            elif key == "preferred_communication_method":
+                value = _clean_enum_value(
+                    value, VALID_COMMUNICATION_METHODS, key
+                )
+            elif key == "typical_closing_timeframe":
+                value = _clean_enum_value(value, VALID_CLOSING_TIMEFRAMES, key)
+            elif key == "purchase_frequency":
+                value = _clean_enum_value(value, VALID_PURCHASE_FREQUENCIES, key)
+            elif key in (
+                "last_confirmed_acquisition_date",
+                "last_qualification_date",
+                "expected_capital_availability_date",
+            ):
+                value = _clean_date_value(value, key)
+            elif key == "qualification_status":
+                value = _clean_enum_value(value, VALID_QUALIFICATION_STATUSES, key)
+                if value is None:
+                    continue
+            elif key == "purchasing_availability":
+                value = _clean_enum_value(
+                    value, VALID_PURCHASING_AVAILABILITIES, key
+                )
+                if value is None:
+                    continue
+            elif key == "proof_of_funds_status":
+                value = _clean_enum_value(value, VALID_PROOF_OF_FUNDS_STATUSES, key)
+                if value is None:
+                    continue
+            fields[key] = value
+            set_clauses.append(f"{key} = ${param_idx}")
+            params.append(value)
+            param_idx += 1
 
         # Keep the source in sync for manual/facebook buyers: adding a Facebook
         # URL promotes 'manual' -> 'facebook', clearing it demotes back.
@@ -1279,6 +2044,11 @@ class BuyerService:
                 set_clauses.append(f"source = ${param_idx}")
                 params.append(desired_source)
                 param_idx += 1
+
+        if clear_pof_verified:
+            set_clauses.append(f"proof_of_funds_verified_at = ${param_idx}")
+            params.append(None)
+            param_idx += 1
 
         set_clauses.append(f"updated_at = ${param_idx}")
         params.append(now)
@@ -1311,6 +2081,22 @@ class BuyerService:
         if int(status.split()[-1]) == 0:
             return None
 
+        history_buyer_org = buyer.get("organization_id") or organization_id
+        if strategy_values is not None:
+            await self._sync_investment_strategies(
+                buyer_id, history_buyer_org, strategy_values, now
+            )
+        if funding_values is not None:
+            await self._sync_funding_methods(
+                buyer_id, history_buyer_org, funding_values, now
+            )
+
+        if fields.get("qualification_status") in (
+            BUYER_QUALIFICATION_QUALIFIED, BUYER_QUALIFICATION_VERIFIED
+        ):
+            # Preserve the durable Phase 0 first-qualification analytics signal.
+            await self._mark_qualified(buyer_id, BUYER_QUALIFICATION_UPDATE, now)
+
         if "markets" in fields:
             # Acquire a connection from the pool
             async with self.db.acquire() as conn:
@@ -1327,6 +2113,45 @@ class BuyerService:
                     if market_rows:
                         # O-20: one executemany for the whole market set.
                         await conn.executemany(BUYER_MARKET_INSERT_SQL, market_rows)
+
+        # ── Auditable qualification / relationship history ──────────────────
+        history_changes: dict = {}
+        updated_keys = set(fields.keys()) - {"markets"}
+        for key in sorted(updated_keys):
+            if key == "investment_strategies":
+                old_value = buyer.get("investment_strategies") or []
+                new_value = strategy_values or []
+            elif key == "funding_methods":
+                old_value = buyer.get("funding_methods") or []
+                new_value = funding_values or []
+            else:
+                old_value = buyer.get(key)
+                new_value = fields.get(key)
+            if not _profile_value_equal(old_value, new_value):
+                history_changes[key] = {"from": old_value, "to": new_value}
+        if clear_pof_verified and buyer.get("proof_of_funds_verified_at"):
+            history_changes["proof_of_funds_verified_at"] = {
+                "from": buyer.get("proof_of_funds_verified_at"),
+                "to": None,
+            }
+        if history_changes:
+            qualification_related = bool(
+                set(history_changes) & (QUALIFICATION_HISTORY_FIELDS | {"proof_of_funds_verified_at"})
+            )
+            action = (
+                BUYER_HISTORY_QUALIFICATION_UPDATED
+                if qualification_related
+                else BUYER_HISTORY_PROFILE_UPDATED
+            )
+            await self._record_qualification_history(
+                buyer_id,
+                history_buyer_org,
+                actor_operator_id,
+                actor_username,
+                action,
+                history_changes,
+                created_at=now,
+            )
 
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
 
