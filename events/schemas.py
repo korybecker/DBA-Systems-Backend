@@ -68,6 +68,9 @@ class CreateEventRequest(BaseModel):
     buyer_id: Optional[str] = None
     event_time: str
     notes: str
+    # Operator the appointment is for (operators.id). Omitted/None defaults to
+    # the creating operator in the router. Immutable after creation.
+    assigned_operator_id: Optional[str] = None
     recurrence_weekdays: Optional[list[int]] = None
     recurrence_times: Optional[dict[str, str]] = None
     recurrence_until: Optional[str] = None
@@ -188,6 +191,11 @@ class EventResponse(BaseModel):
     notes: str
     status: str
     created_at: str
+    # Creator username (events.operator_id) and appointment assignee. The
+    # assignee fields are None on legacy rows created before migration 086.
+    operator_id: Optional[str] = None
+    assigned_operator_id: Optional[str] = None
+    assigned_operator_name: Optional[str] = None
     # Recurring-series fields: set on every instance of a series, None on
     # plain one-off events. recurrence_weekdays/times come back as parsed
     # JSON (list / dict) for direct UI consumption.

@@ -14,10 +14,10 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.security import HTTPAuthorizationCredentials
 
-from core.deps import bearer_scheme
+from core.deps import bearer_scheme, get_current_user
 from core.errors import problem as create_problem_detail
 from core.ratelimit import rate_limit
-from auth.schemas import LoginRequest, TokenResponse
+from auth.schemas import LoginRequest, OrgOperator, TokenResponse
 from auth.service import (
     AuthService,
     AccountDeactivatedError,
@@ -248,3 +248,24 @@ async def get_me(
             "is_approved": bool(profile.get("organization_is_approved", 1)),
         } if profile.get("organization_id") else None,
     }
+
+
+@router.get(
+    "/operators",
+    response_model=list[OrgOperator],
+    summary="List active operators in the caller's organization",
+    responses={401: {"description": "Authentication Failed"}},
+)
+async def list_org_operators(
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    GET /api/auth/operators
+
+    Active operators in the caller's organization for the appointment
+    assignee picker and the admin/manager calendar team filter.
+    """
+    auth_service = AuthService(request.app.state.db)
+    rows = await auth_service.list_org_operators(current_user.get("organization_id"))
+    return [OrgOperator(**row) for row in rows]

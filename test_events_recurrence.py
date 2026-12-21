@@ -53,7 +53,7 @@ class FakeEventsDB:
     async def execute(self, query, *params):
         self.queries.append((query, params))
         if query.strip().startswith("INSERT INTO events"):
-            if len(params) == 18:
+            if len(params) == 19:
                 self.rows.append({
                     "id": params[0], "lead_id": params[1], "agent_id": params[2],
                     "buyer_id": params[3], "event_time": params[4],
@@ -64,6 +64,7 @@ class FakeEventsDB:
                     "recurrence_weekdays": params[13], "recurrence_times": params[14],
                     "recurrence_until": params[15], "recurrence_canceled_at": params[16],
                     "recurrence_occurrence_date": params[17],
+                    "assigned_operator_id": params[18],
                 })
             return "INSERT 0 1"
         if "SET recurrence_canceled_at = NULL" in query:
@@ -149,6 +150,7 @@ class FakeEventsDB:
                 "buyer_id": t.get("buyer_id"),
                 "notes": t["outcome_notes"], "operator_id": t["operator_id"],
                 "organization_id": t["organization_id"],
+                "assigned_operator_id": t.get("assigned_operator_id"),
             }
         raise NotImplementedError(f"Unexpected fetchrow: {query}")
 
@@ -168,6 +170,7 @@ def make_series_row(rec_id, event_time, status="Pending", start="2026-08-01",
         "recurrence_id": rec_id, "recurrence_start": start, "recurrence_weekdays": weekdays,
         "recurrence_times": times, "recurrence_until": until, "recurrence_canceled_at": None,
         "recurrence_occurrence_date": occurrence_date if occurrence_date is not None else event_time[:10],
+        "assigned_operator_id": None,
     }
 
 
@@ -383,10 +386,10 @@ def test_create_plain_event_has_no_recurrence_columns():
             CreateEventRequest(lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="n"),
             organization_id="org-1",
         )
-        # Plain path inserts 11 columns (incl. buyer_id, no recurrence), then SELECTs back.
+        # Plain path inserts 12 columns (incl. buyer_id + assignee, no recurrence), then SELECTs back.
         insert_query, params = db.queries[0]
         assert "INSERT INTO events" in insert_query
-        assert len(params) == 11
+        assert len(params) == 12
         select_query, _ = db.queries[1]
         assert "recurrence_id" in select_query
 

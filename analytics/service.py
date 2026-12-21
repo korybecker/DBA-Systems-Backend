@@ -1163,9 +1163,17 @@ class AnalyticsService:
         # operator_id stores the JWT `sub` (username) — match operators.username,
         # not operators.id, or the scoped leaderboard is always empty.
         ops_org = ""
+        followup_org = ""
         ops_params: list = [start, end]
         if organization_id:
             ops_org = " AND operator_id IN (SELECT username FROM operators WHERE organization_id = $3)"
+            # Appointment attribution: followups count toward the assignee
+            # (operators.id -> username), falling back to the creator username
+            # on legacy/unassigned rows (migration 086).
+            followup_org = (
+                " AND COALESCE(ao.username, e.operator_id) IN "
+                "(SELECT username FROM operators WHERE organization_id = $3)"
+            )
             ops_params.append(organization_id)
 
         rows = await self.db.fetch(
@@ -1214,11 +1222,14 @@ class AnalyticsService:
                 GROUP BY operator_id
             ),
             followup_stats AS (
-                SELECT operator_id, COUNT(*) AS followups_scheduled
-                FROM events
-                WHERE operator_id IS NOT NULL AND deleted_at IS NULL
-                  AND created_at >= $1 AND created_at < $2{ops_org}
-                GROUP BY operator_id
+                SELECT COALESCE(ao.username, e.operator_id) AS operator_id,
+                       COUNT(*) AS followups_scheduled
+                FROM events e
+                LEFT JOIN operators ao ON ao.id = e.assigned_operator_id
+                WHERE e.deleted_at IS NULL
+                  AND COALESCE(ao.username, e.operator_id) IS NOT NULL
+                  AND e.created_at >= $1 AND e.created_at < $2{followup_org}
+                GROUP BY COALESCE(ao.username, e.operator_id)
             ),
             offer_stats AS (
                 SELECT operator_id,

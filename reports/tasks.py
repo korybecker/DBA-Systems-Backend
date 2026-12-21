@@ -86,12 +86,16 @@ async def _build_daily_briefing(
             e.agent_id,
             e.buyer_id,
             e.operator_id,
-            -- events.operator_id stores the operator USERNAME; the
+            e.assigned_operator_id,
+            -- events.operator_id stores the creator's USERNAME; the
             -- notifications feed keys on operators.id. Resolve the pk so
             -- followup.due actually delivers — a username in
             -- recipient_operator_id matched no operator and the notification
             -- was silently written to nobody.
             op.id AS operator_pk,
+            -- Assignee pk (migration 086): notifications go to the operator
+            -- the appointment is for; creator pk above is the legacy fallback.
+            ao.id AS assignee_pk,
             l.address AS lead_address,
             l.owner_name AS lead_owner,
             l.owner_phone AS lead_phone,
@@ -105,6 +109,7 @@ async def _build_daily_briefing(
         LEFT JOIN agents a ON e.agent_id = a.id
         LEFT JOIN buyers b ON e.buyer_id = b.id
         LEFT JOIN operators op ON op.username = e.operator_id AND op.deleted_at IS NULL
+        LEFT JOIN operators ao ON ao.id = e.assigned_operator_id AND ao.deleted_at IS NULL
         WHERE e.event_time LIKE $1
           AND e.deleted_at IS NULL
           -- Soft-deleted buyers are unavailable: their follow-ups stay stored
@@ -124,9 +129,10 @@ async def _build_daily_briefing(
     # from double-notifying.
     notifier = NotificationService(db)
     for event in events:
-        # recipient must be operators.id (operator_pk), never the stored
-        # username in e.operator_id.
-        recipient_id = event.get("operator_pk")
+        # recipient must be operators.id, never the stored username in
+        # e.operator_id. The appointment assignee gets the notification; legacy
+        # unassigned rows (or a deleted assignee) fall back to the creator.
+        recipient_id = event.get("assignee_pk") or event.get("operator_pk")
         if not recipient_id or event.get("status") == "Canceled":
             continue
         if event.get("buyer_id"):

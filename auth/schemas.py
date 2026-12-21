@@ -45,6 +45,16 @@ class TokenPayload(BaseModel):
     iat: int = Field(..., description="Issued-at timestamp (Unix epoch)")
 
 
+class OrgOperator(BaseModel):
+    """One active operator in the caller's organization (assignee picker)."""
+
+    id: str = Field(..., description="Operator UUID")
+    username: str = Field(..., description="Operator username")
+    display_name: str = Field(..., description="Full name, username fallback")
+    role: str = Field(..., description="admin | manager | employee")
+    manager_id: str | None = Field(None, description="Assigned manager operator UUID")
+
+
 class ProblemDetail(BaseModel):
     """
     RFC 7807 Problem Details response model.

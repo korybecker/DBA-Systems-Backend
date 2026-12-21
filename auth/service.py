@@ -189,6 +189,35 @@ class AuthService:
             username
         )
         return dict(row) if row else None
+
+    async def list_org_operators(self, organization_id: Optional[str]) -> list[dict]:
+        """Active operators in the caller's org for appointment assignment and
+        team calendar filters. Names only — no auth/scope fields."""
+        rows = await self.db.fetch(
+            """
+            SELECT id, username, first_name, last_name, role, manager_id
+            FROM operators
+            WHERE deleted_at IS NULL AND is_active = 1
+              AND ($1::TEXT IS NULL OR organization_id = $1)
+            ORDER BY COALESCE(
+                NULLIF(TRIM(COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')), ''),
+                username
+            ) ASC
+            """,
+            organization_id,
+        )
+        operators = []
+        for row in rows:
+            op = dict(row)
+            full = f"{op.get('first_name') or ''} {op.get('last_name') or ''}".strip()
+            operators.append({
+                "id": op["id"],
+                "username": op["username"],
+                "display_name": full or op["username"],
+                "role": op.get("role"),
+                "manager_id": op.get("manager_id"),
+            })
+        return operators
     
     @staticmethod
     def create_access_token(
