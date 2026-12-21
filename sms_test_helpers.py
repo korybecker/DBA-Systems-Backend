@@ -56,6 +56,7 @@ class MockDB:
         self.conversations: dict[str, dict] = {}
         self.messages: list[dict] = []
         self.reads: dict[tuple[str, str], str] = {}
+        self.call_logs: list[dict] = []
         self.message_logs: list[dict] = []
         self.sms_templates: dict[str, dict] = {}
         self.sms_message_media: list[dict] = []
@@ -80,15 +81,27 @@ class MockDB:
         }
 
     def add_agent(self, agent_id, full_name, phone, org=None, do_not_contact=0,
-                  last_contacted_at=None, list_id=None):
+                  last_contacted_at=None, list_id=None, phone_type=None,
+                  phone_secondary=None, brokerage=None, created_at=None):
         self.agents[agent_id] = {
             "id": agent_id, "full_name": full_name, "phone": phone,
+            "phone_secondary": phone_secondary, "phone_type": phone_type,
+            "brokerage": brokerage,
             "email": f"{agent_id}@example.com", "organization_id": org,
             "do_not_contact": do_not_contact, "deleted_at": None,
             "last_contacted_at": last_contacted_at,
             "updated_at": _now(), "connection_status": "Cold",
+            "created_at": created_at or _now(),
             "list_id": list_id,
         }
+
+    def add_call_log(self, agent_id, created_at, duration=0,
+                     direction="outbound", lead_id=None):
+        self.call_logs.append({
+            "id": str(uuid.uuid4()), "agent_id": agent_id,
+            "lead_id": lead_id, "direction": direction,
+            "created_at": created_at, "duration": duration,
+        })
 
     def add_lead(self, lead_id, owner_name, owner_phone, address=None,
                  org=None, do_not_contact=0, agent_id=None, created_at=None,
@@ -458,6 +471,13 @@ class MockDB:
             if len(params) > 1 and conv["organization_id"] != params[1]:
                 return None
             return {"id": conv["id"], "entity_kind": conv.get("entity_kind")}
+        if q.startswith("SELECT id FROM sms_conversations WHERE organization_id = $1 AND entity_kind = 'agent' AND entity_id = $2"):
+            org, entity_id = params[0], params[1]
+            for conv in self.conversations.values():
+                if (conv["organization_id"] == org and conv["entity_kind"] == "agent"
+                        and conv["entity_id"] == entity_id and not conv.get("deleted_at")):
+                    return {"id": conv["id"]}
+            return None
         # ── messages ─────────────────────────────────────────────────────
         if q.startswith("SELECT * FROM sms_messages WHERE message_sid = $1"):
             return next(
@@ -668,6 +688,64 @@ class MockDB:
                     continue
                 counts[conv["entity_kind"]] = counts.get(conv["entity_kind"], 0) + 1
             return [{"entity_kind": k, "cnt": v} for k, v in counts.items()]
+        if q.startswith("SELECT id, organization_id, contact_phone, created_at FROM sms_conversations") and "entity_kind = 'unknown'" in q:
+            rows = [
+                dict(conv) for conv in self.conversations.values()
+                if conv["entity_kind"] == "unknown" and not conv.get("deleted_at")
+            ]
+            rows.sort(key=lambda c: c.get("created_at") or "")
+            return rows
+        if q.startswith("SELECT body, created_at FROM sms_messages WHERE conversation_id = $1 AND direction = 'inbound'"):
+            conv_id = str(params[0])
+            rows = [
+                {"body": m.get("body"), "created_at": m.get("created_at")}
+                for m in self._messages_for(conv_id)
+                if m.get("direction") == "inbound"
+            ]
+            rows.sort(key=lambda m: m.get("created_at") or "")
+            return rows
+        if q.startswith("SELECT a.id, a.full_name, a.brokerage, a.organization_id") and "FROM call_logs cl" in q:
+            since, until = params[0], params[1]
+            rows = []
+            for log in self.call_logs:
+                if log.get("direction") != "outbound" or not log.get("agent_id"):
+                    continue
+                created = log.get("created_at") or ""
+                if created < since or created > until:
+                    continue
+                agent = self.agents.get(str(log["agent_id"]))
+                if not agent or agent.get("deleted_at"):
+                    continue
+                clist = self.campaign_lists.get(agent.get("list_id") or "")
+                is_dir = (
+                    agent.get("phone_type") == "directory"
+                    or bool(clist and int(clist.get("is_directory") or 0) == 1)
+                )
+                if not is_dir:
+                    continue
+                rows.append({
+                    "id": agent["id"],
+                    "full_name": agent.get("full_name"),
+                    "brokerage": agent.get("brokerage"),
+                    "organization_id": agent.get("organization_id"),
+                    "phone_type": agent.get("phone_type"),
+                    "call_created_at": created,
+                    "call_duration": int(log.get("duration") or 0),
+                })
+            rows.sort(key=lambda r: r["call_created_at"], reverse=True)
+            return rows
+        if (q.startswith("SELECT * FROM agents") and "phone_secondary IS NOT NULL" in q
+                and "COALESCE(phone_type, '') <> 'broker'" in q):
+            key = _digits_key(params[0] or "")
+            matches = [
+                dict(r) for r in self.agents.values()
+                if r.get("deleted_at") is None
+                and (r.get("phone_type") or "") != "broker"
+                and r.get("phone_secondary") is not None
+                and _digits_key(r.get("phone_secondary")) == key
+            ]
+            matches.sort(key=lambda r: r.get("created_at") or "")
+            return matches[:2]
         # conversation page (list_sms_conversations)
         if "FROM sms_conversations c" in q:
             return self._list_conversations(q, params)
@@ -968,6 +1046,27 @@ class MockDB:
             self.conversations[conv["id"]] = conv
             return "INSERT 0 1"
         if q.startswith("UPDATE sms_conversations SET"):
+            if "SET organization_id = $1, entity_kind = $2, entity_id = $3, contact_name = $4, last_message_at = $5" in q:
+                org, kind, entity_id, name, last_at, conv_id = params[:6]
+                conv = self.conversations.get(str(conv_id))
+                if conv is None or conv.get("deleted_at"):
+                    return "UPDATE 0"
+                conv.update({
+                    "organization_id": org, "entity_kind": kind,
+                    "entity_id": entity_id, "contact_name": name,
+                    "last_message_at": last_at,
+                })
+                return "UPDATE 1"
+            if "SET organization_id = $1, entity_kind = 'agent', entity_id = $2, contact_name = $3" in q:
+                org, agent_id, name, conv_id = params[:4]
+                conv = self.conversations.get(str(conv_id))
+                if conv is None or conv.get("deleted_at") or conv.get("entity_kind") != "unknown":
+                    return "UPDATE 0"
+                conv.update({
+                    "organization_id": org, "entity_kind": "agent",
+                    "entity_id": agent_id, "contact_name": name,
+                })
+                return "UPDATE 1"
             if "status = 'closed'" in q or "status = 'open'" in q:
                 conv = self.conversations.get(str(params[-1]))
                 if conv is None:

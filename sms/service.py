@@ -10,6 +10,9 @@ Owns:
   Twilio delivery, message_logs mirror for analytics)
 - the inbound webhook logic (STOP/START/YES/UNSTOP/HELP exact-keyword consent,
   inbound storage, sms.received / sms.opt_out notifications)
+- directory-agent inbound attribution: unknown reply numbers are linked back to
+  the directory agent via recent outbound calls + message name/brokerage hints,
+  with an idempotent startup backfill for existing Unknown threads
 - the status-callback update path (sms.failed notifications to senders)
 - unread tracking (sms_conversation_reads) for the Messages rail and nav dot
 
@@ -28,7 +31,7 @@ import logging
 import os
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -193,6 +196,261 @@ def _digits(phone: Optional[str]) -> Optional[str]:
     identically (audit PR 4 §3).
     """
     return phone_key(phone)
+
+
+# ── Directory-agent SMS attribution ─────────────────────────────────────────
+# Directory agents are dialed at their public directory/tracking number, but
+# their replies (carrier auto-replies and manual texts) arrive from the agent's
+# real phone, which is not stored on the agent row. When an inbound sender does
+# not match any lead/agent/buyer phone, correlate it back to the directory agent
+# via (1) the agent's name/brokerage mentioned in the message body among agents
+# called in the prior 72h, else (2) the outbound call that was live or had just
+# started when the message arrived (carrier auto-replies fire during/right
+# after the call; "sorry I missed your call" texts land within a minute or two).
+_DIRECTORY_AGENT_NAME_LOOKBACK_HOURS = 72
+_DIRECTORY_AGENT_CALL_RESPONSE_WINDOW_SECONDS = 120
+_GENERIC_BROKERAGE_WORDS = frozenset({
+    "realty", "real", "estate", "estates", "group", "team", "homes", "home",
+    "properties", "property", "brokerage", "brokers", "company", "partners",
+    "associates", "solutions", "services", "llc", "inc", "ltd", "corp", "the",
+    "and", "of", "for", "with", "at",
+})
+
+
+def _sms_match_text(value: Optional[str]) -> str:
+    """Lowercase, punctuation-collapsed text for word-boundary phrase matching."""
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).split())
+
+
+def _contains_normalized_phrase(haystack: str, needle: str) -> bool:
+    if not haystack or not needle:
+        return False
+    return f" {needle} " in f" {haystack} "
+
+
+def _distinctive_brokerage_tokens(brokerage: Optional[str]) -> list[str]:
+    return [
+        token
+        for token in _sms_match_text(brokerage).split()
+        if len(token) >= 4 and token not in _GENERIC_BROKERAGE_WORDS
+    ]
+
+
+def _parse_iso_datetime(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _prepare_call_candidates(calls: list[dict]) -> list[dict]:
+    prepared: list[dict] = []
+    for call in calls:
+        call_dt = _parse_iso_datetime(call.get("call_created_at"))
+        if call_dt is None or not call.get("id"):
+            continue
+        item = dict(call)
+        item["_call_dt"] = call_dt
+        prepared.append(item)
+    prepared.sort(key=lambda c: c["_call_dt"], reverse=True)
+    return prepared
+
+
+def _calls_before_message(calls: list[dict], msg_dt: datetime) -> list[dict]:
+    start = msg_dt - timedelta(hours=_DIRECTORY_AGENT_NAME_LOOKBACK_HOURS)
+    return [c for c in calls if start <= c["_call_dt"] <= msg_dt]
+
+
+def _call_window_candidate(msg_dt: datetime, calls: list[dict]) -> Optional[dict]:
+    """Most recent outbound call live or just-started at msg_dt, if any."""
+    best: Optional[dict] = None
+    for call in calls:
+        call_dt = call["_call_dt"]
+        if call_dt > msg_dt:
+            continue
+        try:
+            duration = int(call.get("call_duration") or 0)
+        except (TypeError, ValueError):
+            duration = 0
+        window = max(duration, _DIRECTORY_AGENT_CALL_RESPONSE_WINDOW_SECONDS)
+        if msg_dt <= call_dt + timedelta(seconds=window):
+            if best is None or call_dt > best["_call_dt"]:
+                best = call
+    return best
+
+
+def _pick_agent_from_messages(messages: list[dict], calls: list[dict]) -> Optional[dict]:
+    """
+    Choose a directory agent for unresolved inbound message(s), or None.
+
+    Priority:
+      1. Agent full name (two+ words) in the body, called within the prior 72h.
+      2. Agent first name + a distinctive brokerage token in the body, called
+         within the prior 72h (catches "This is Sheri, broker of MM Realty").
+      3. Outbound call to the agent was active or had just started when the
+         message arrived (duration window, with a 2-minute floor).
+
+    Any ambiguity (multiple distinct agents in the winning tier) returns None
+    rather than guessing.
+    """
+    prepared_calls = _prepare_call_candidates(calls)
+    if not prepared_calls:
+        return None
+    parsed_messages: list[dict] = []
+    for message in messages:
+        msg_dt = _parse_iso_datetime(message.get("created_at"))
+        if msg_dt is None:
+            continue
+        parsed_messages.append({
+            "body": _sms_match_text(message.get("body")),
+            "dt": msg_dt,
+        })
+    if not parsed_messages:
+        return None
+
+    full_name_hits: dict[str, dict] = {}
+    for message in parsed_messages:
+        body = message["body"]
+        if not body:
+            continue
+        for call in _calls_before_message(prepared_calls, message["dt"]):
+            name = _sms_match_text(call.get("full_name"))
+            if len(name.split()) < 2:
+                continue
+            if _contains_normalized_phrase(body, name):
+                full_name_hits[call["id"]] = call
+    if full_name_hits:
+        return next(iter(full_name_hits.values())) if len(full_name_hits) == 1 else None
+
+    brokerage_hits: dict[str, dict] = {}
+    for message in parsed_messages:
+        body = message["body"]
+        if not body:
+            continue
+        for call in _calls_before_message(prepared_calls, message["dt"]):
+            name_parts = _sms_match_text(call.get("full_name")).split()
+            first_name = name_parts[0] if name_parts else ""
+            if len(first_name) < 3 or not _contains_normalized_phrase(body, first_name):
+                continue
+            tokens = _distinctive_brokerage_tokens(call.get("brokerage"))
+            if any(_contains_normalized_phrase(body, token) for token in tokens):
+                brokerage_hits[call["id"]] = call
+    if brokerage_hits:
+        return next(iter(brokerage_hits.values())) if len(brokerage_hits) == 1 else None
+
+    call_window_hits: dict[str, dict] = {}
+    for message in parsed_messages:
+        hit = _call_window_candidate(message["dt"], prepared_calls)
+        if hit:
+            call_window_hits[hit["id"]] = hit
+    if len(call_window_hits) == 1:
+        return next(iter(call_window_hits.values()))
+    return None
+
+
+async def _resolve_directory_agent_for_messages(
+    db, messages: list[dict]
+) -> Optional[dict]:
+    """Run directory-agent attribution over inbound message rows (live or backfill)."""
+    times = [
+        dt
+        for dt in (_parse_iso_datetime(m.get("created_at")) for m in messages)
+        if dt is not None
+    ]
+    if not times:
+        return None
+    since = min(times) - timedelta(hours=_DIRECTORY_AGENT_NAME_LOOKBACK_HOURS)
+    until = max(times)
+    calls = await AgentService(db).list_recent_directory_agent_calls(
+        since.isoformat(), until.isoformat()
+    )
+    if not calls:
+        return None
+    return _pick_agent_from_messages(messages, calls)
+
+
+async def backfill_unknown_agent_conversations(db) -> dict:
+    """
+    Idempotent startup repair for existing Unknown SMS threads that are really
+    replies from directory agents.
+
+    Reuses the live attribution rules against historical inbound messages and
+    call_logs: reassigns `entity_kind='unknown'` conversations to the matching
+    agent (contact_name updated, org aligned). Conversations with no inbound
+    message, no confident match, or a conflicting existing agent conversation
+    are left untouched. Safe to run on every boot (only unknown rows are read;
+    the UPDATE is guarded on entity_kind='unknown').
+    """
+    conversations = await db.fetch(
+        """
+        SELECT id, organization_id, contact_phone, created_at
+        FROM sms_conversations
+        WHERE entity_kind = 'unknown' AND deleted_at IS NULL
+        ORDER BY created_at ASC
+        """
+    )
+    scanned = updated = skipped = 0
+    for conversation in conversations:
+        scanned += 1
+        conv_id = conversation["id"]
+        message_rows = await db.fetch(
+            """
+            SELECT body, created_at
+            FROM sms_messages
+            WHERE conversation_id = $1 AND direction = 'inbound'
+            ORDER BY created_at ASC
+            """,
+            conv_id,
+        )
+        messages = [dict(row) for row in message_rows]
+        if not messages:
+            skipped += 1
+            continue
+        agent = await _resolve_directory_agent_for_messages(db, messages)
+        if not agent:
+            skipped += 1
+            continue
+        agent_id = str(agent["id"])
+        target_org = (
+            agent.get("organization_id")
+            or conversation.get("organization_id")
+            or DEFAULT_ORG_ID
+        )
+        conflict = await db.fetchrow(
+            """
+            SELECT id FROM sms_conversations
+            WHERE organization_id = $1 AND entity_kind = 'agent' AND entity_id = $2
+              AND deleted_at IS NULL
+            LIMIT 1
+            """,
+            target_org,
+            agent_id,
+        )
+        if conflict:
+            skipped += 1
+            continue
+        status = await db.execute(
+            """
+            UPDATE sms_conversations
+            SET organization_id = $1, entity_kind = 'agent', entity_id = $2,
+                contact_name = $3
+            WHERE id = $4 AND entity_kind = 'unknown' AND deleted_at IS NULL
+            """,
+            target_org,
+            agent_id,
+            agent.get("full_name"),
+            conv_id,
+        )
+        if status.endswith(" 1"):
+            updated += 1
+        else:
+            skipped += 1
+    return {"scanned": scanned, "updated": updated, "skipped": skipped}
 
 
 class SmsContactUnavailable(Exception):
@@ -607,8 +865,19 @@ class SmsService:
             }
         return None
 
-    async def resolve_inbound_sender(self, phone: str) -> dict:
-        """Resolve inbound sender matching active threads or 10-digit phone records."""
+    async def resolve_inbound_sender(
+        self,
+        phone: str,
+        body: Optional[str] = None,
+        received_at: Optional[str] = None,
+    ) -> dict:
+        """
+        Resolve inbound sender matching active threads or 10-digit phone records.
+
+        For unresolved senders, falls back to directory-agent attribution using
+        the message body and recent outbound calls (directory agents reply from
+        their real phone, not the public directory line that was dialed).
+        """
         key = _digits(phone)
         if key:
             # 1. Match against existing conversation first
@@ -653,7 +922,20 @@ class SmsService:
                     "row": lead,
                 }
 
-            agent = await AgentService(self.db).get_agent_by_phone(phone)
+            agent_service = AgentService(self.db)
+            agent = await agent_service.get_agent_by_phone(phone)
+            if agent:
+                return {
+                    "kind": "agent",
+                    "entity_id": agent["id"],
+                    "name": agent.get("full_name"),
+                    "organization_id": agent.get("organization_id"),
+                    "row": agent,
+                }
+
+            # 2b. Agent's alternate phone (e.g. a directory agent's reply number
+            # or the old directory number preserved by set_personal_phone).
+            agent = await agent_service.get_agent_by_secondary_phone(phone)
             if agent:
                 return {
                     "kind": "agent",
@@ -671,6 +953,24 @@ class SmsService:
                     "name": buyer.get("full_name"),
                     "organization_id": buyer.get("organization_id"),
                     "row": buyer,
+                }
+
+            # 3. Directory-agent reply from an unlisted personal number. The
+            # public directory line was dialed, but the reply comes from the
+            # agent's real phone; correlate against recent directory-agent calls.
+            attributed = await _resolve_directory_agent_for_messages(
+                self.db,
+                [{"body": body or "", "created_at": received_at or _now()}],
+            )
+            if attributed:
+                agent_id = str(attributed["id"])
+                full_agent = await agent_service.get_agent_by_id(agent_id) or attributed
+                return {
+                    "kind": "agent",
+                    "entity_id": agent_id,
+                    "name": full_agent.get("full_name"),
+                    "organization_id": full_agent.get("organization_id"),
+                    "row": full_agent,
                 }
 
         return {
@@ -729,12 +1029,37 @@ class SmsService:
             )
 
         if row:
+            row_dict = dict(row)
+            if entity_kind != "unknown" and row_dict.get("entity_kind") == "unknown":
+                # The sender was previously unidentifiable but now resolves to
+                # an entity (e.g. directory agent's reply number matched to the
+                # call). Promote the existing Unknown thread instead of leaving
+                # it stranded / creating a duplicate.
+                promoted_name = contact_name or row_dict.get("contact_name")
+                await executor.execute(
+                    """
+                    UPDATE sms_conversations
+                    SET organization_id = $1, entity_kind = $2, entity_id = $3,
+                        contact_name = $4, last_message_at = $5
+                    WHERE id = $6
+                    """,
+                    org, entity_kind, entity_id, promoted_name,
+                    last_message_at, row_dict["id"],
+                )
+                row_dict.update({
+                    "organization_id": org,
+                    "entity_kind": entity_kind,
+                    "entity_id": entity_id,
+                    "contact_name": promoted_name,
+                    "last_message_at": last_message_at,
+                })
+                return row_dict
             # Update last_message_at and return existing thread
             await executor.execute(
                 "UPDATE sms_conversations SET last_message_at = $1 WHERE id = $2",
-                last_message_at, row["id"],
+                last_message_at, row_dict["id"],
             )
-            return dict(row)
+            return row_dict
 
         # 2. Insert only when no conversation exists
         conversation_id = str(uuid.uuid4())
@@ -1730,12 +2055,14 @@ class SmsService:
             or keyword in HELP_KEYWORDS
         )
 
-        sender = await self.resolve_inbound_sender(from_number)
+        now = _now()
+        sender = await self.resolve_inbound_sender(
+            from_number, body=cleaned, received_at=now
+        )
         org_id = sender.get("organization_id") or DEFAULT_ORG_ID
         entity_kind = sender["kind"]
         entity_id = sender.get("entity_id")
         contact_name = sender.get("name")
-        now = _now()
 
         conversation = await self.create_or_get_conversation(
             organization_id=org_id,

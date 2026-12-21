@@ -25,7 +25,7 @@ from core.email import (
     validate_email_status_pair,
 )
 from core.models import DEFAULT_ORG_ID
-from core.phone import phone_key
+from core.phone import PHONE_KEY_SQL_EXPRESSION, phone_key
 from core.db import transaction
 from db.system_lists import SYSTEM_LIST_IDS_SET
 from twilio_integration.service import get_twilio_service
@@ -322,6 +322,73 @@ class AgentService:
             key
         )
         return dict(row) if row else None
+
+    async def get_agent_by_secondary_phone(self, phone: str) -> Optional[dict]:
+        """
+        Resolve an active non-broker agent whose `phone_secondary` matches.
+
+        Directory agents are dialed at their public directory/tracking line and
+        often reply from a second (personal/office) number. `set_personal_phone`
+        also moves the old directory number into `phone_secondary`. Matching
+        the alternate slot keeps those inbound texts attributed to the agent.
+
+        Brokerage/office-type agents are excluded (same identity-key rule as
+        get_agent_by_phone) and ambiguous matches — e.g. a shared brokerage line
+        stored on several agents — return None rather than guessing.
+        """
+        key = phone_key(phone)
+        if key is None:
+            return None
+        secondary_key = PHONE_KEY_SQL_EXPRESSION.format(column="COALESCE(phone_secondary, '')")
+        rows = await self.db.fetch(
+            f"""
+            SELECT * FROM agents
+            WHERE deleted_at IS NULL
+              AND COALESCE(phone_type, '') <> 'broker'
+              AND phone_secondary IS NOT NULL
+              AND {secondary_key} = $1
+            ORDER BY created_at ASC
+            LIMIT 2
+            """,
+            key,
+        )
+        if len(rows) != 1:
+            return None
+        return dict(rows[0])
+
+    async def list_recent_directory_agent_calls(
+        self, since_iso: str, until_iso: str
+    ) -> list[dict]:
+        """
+        Outbound calls to directory agents in [since_iso, until_iso], newest
+        first (TEXT ISO-8601 UTC, matching the stored call_logs.created_at
+        format so the created_at index stays usable).
+
+        SMS inbound attribution uses this: directory agents are dialed at their
+        public directory line, while replies (carrier auto-replies and manual
+        texts) arrive from the agent's real phone. The call log is the link
+        back to the agent record, since the reply number is not stored on it.
+        """
+        rows = await self.db.fetch(
+            """
+            SELECT a.id, a.full_name, a.brokerage, a.organization_id,
+                   a.phone_type, cl.created_at AS call_created_at,
+                   COALESCE(cl.duration, 0) AS call_duration
+            FROM call_logs cl
+            JOIN agents a ON a.id = cl.agent_id
+            LEFT JOIN campaign_lists cl2 ON cl2.id = a.list_id
+            WHERE cl.direction = 'outbound'
+              AND cl.agent_id IS NOT NULL
+              AND a.deleted_at IS NULL
+              AND (a.phone_type = 'directory' OR COALESCE(cl2.is_directory, 0) = 1)
+              AND cl.created_at >= $1
+              AND cl.created_at <= $2
+            ORDER BY cl.created_at DESC
+            """,
+            since_iso,
+            until_iso,
+        )
+        return [dict(row) for row in rows]
 
     async def get_agent_by_license(
         self, license_number: str, include_deleted: bool = False

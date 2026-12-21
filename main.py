@@ -50,6 +50,7 @@ from buyers.router import router as buyers_router
 from notifications.router import router as notifications_router
 from reports.router import router as reports_router
 from sms.router import router as sms_router
+from sms.service import backfill_unknown_agent_conversations
 from facebook_leads.router import router as facebook_leads_router
 from marketing.router import router as marketing_router
 from sourcing.router import router as sourcing_router
@@ -141,6 +142,18 @@ async def lifespan(app: FastAPI):
         # Idempotent (ON CONFLICT DO NOTHING): safe to run on every startup,
         # and runs after init_database() so migration 009's table exists.
         await seed_expense_items(db)
+        # Idempotent repair for existing Unknown SMS threads that are replies
+        # from directory agents (call history + message hints). Best-effort:
+        # a failure must never block startup.
+        try:
+            sms_backfill = await backfill_unknown_agent_conversations(db)
+            if sms_backfill["updated"]:
+                logger.info(
+                    "Backfilled %d unknown SMS conversation(s) to directory agents",
+                    sms_backfill["updated"],
+                )
+        except Exception:
+            logger.exception("Unknown SMS directory-agent backfill failed")
     
     # Create a persistent connection pool for the app
     _app_db = await asyncpg.create_pool(
