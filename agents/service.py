@@ -791,6 +791,80 @@ class AgentService:
 
         return await self.get_agent_by_id(agent_id, organization_id=organization_id)
 
+    async def _is_directory_agent(self, agent: dict) -> bool:
+        """
+        True when the agent belongs to the Homes.com directory cohort.
+
+        Two markers count: the importer's `phone_type='directory'` label
+        (survives list moves) and membership in an is_directory campaign list
+        (covers agents whose directory number was already promoted). Both must
+        stay in sync with the dialer's isDirectoryAgent helper.
+        """
+        if (agent.get("phone_type") or "").strip().lower() == "directory":
+            return True
+        list_id = agent.get("list_id")
+        if not list_id:
+            return False
+        marker = await self.db.fetchval(
+            """
+            SELECT 1 FROM campaign_lists
+            WHERE id = $1 AND is_directory = 1 AND deleted_at IS NULL
+            """,
+            list_id,
+        )
+        return bool(marker)
+
+    async def set_personal_phone(
+        self,
+        agent_id: str,
+        phone: str,
+        organization_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """
+        Promote a directory agent's personal phone number to the dialed primary.
+
+        Directory cards only expose a public directory/office line, so the
+        power dialer lets operators record the agent's personal number. The new
+        number becomes `phone` with `phone_type='direct'` (matching the
+        direct-wins rule in LeadService.resolve_scraped_agent) and the previous
+        directory number is preserved as `phone_secondary` when no alternate is
+        already stored. Because call and SMS paths resolve the agent through
+        `agents.phone`, the promoted personal number becomes the primary for
+        both calls and texts. Restricted to directory agents; returns None for
+        missing/out-of-scope rows so the router can 404.
+        """
+        normalized_phone = (phone or "").strip()
+        if phone_key(normalized_phone) is None:
+            raise AgentValidationError("Enter a valid phone number with at least 10 digits.")
+
+        existing = await self.get_agent_by_id(agent_id, organization_id=organization_id)
+        if existing is None:
+            return None
+        if not await self._is_directory_agent(existing):
+            raise AgentValidationError(
+                "Personal phone can only be added for directory agents."
+            )
+
+        updates: dict = {
+            "phone": normalized_phone,
+            "phone_type": "direct",
+        }
+        old_phone = (existing.get("phone") or "").strip()
+        old_key = phone_key(old_phone)
+        if (
+            old_phone
+            and old_key
+            and old_key != phone_key(normalized_phone)
+            and not (existing.get("phone_secondary") or "").strip()
+        ):
+            updates["phone_secondary"] = old_phone
+
+        return await self.update_agent(
+            agent_id,
+            updates,
+            organization_id=organization_id,
+        )
+
     async def record_no_answer(
         self, agent_id: str, description: Optional[str] = None,
         organization_id: Optional[str] = None,
