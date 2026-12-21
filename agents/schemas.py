@@ -22,6 +22,7 @@ from core.email import (
     normalize_email_value,
     validate_email_status_pair,
 )
+from core.phone import phone_key
 
 
 ConnectionStatus = Literal["Cold", "Nurture", "Active Deals"]
@@ -266,6 +267,33 @@ class AgentNoAnswerRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     description: Optional[str] = None
+
+
+class AgentPersonalPhoneRequest(BaseModel):
+    """
+    Request model for POST /api/agents/{id}/personal-phone.
+
+    Directory imports (Homes.com) only expose the public directory number,
+    which is often a brokerage/office line rather than the agent's personal
+    phone. The power dialer uses this payload to promote a verified personal
+    number to the dialed primary while preserving the directory number.
+    """
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    phone: str = Field(
+        ...,
+        min_length=1,
+        max_length=50,
+        description="Agent's personal phone number (at least 10 digits)",
+    )
+
+    @field_validator("phone")
+    @classmethod
+    def validate_personal_phone(cls, v: str) -> str:
+        if phone_key(v) is None:
+            raise ValueError("Enter a valid phone number with at least 10 digits.")
+        return v
 
 
 class AgentListResponse(BaseModel):

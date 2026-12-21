@@ -29,6 +29,7 @@ from agents.schemas import (
     AgentSignupRequest,
     AgentUpdateRequest,
     AgentNoAnswerRequest,
+    AgentPersonalPhoneRequest,
     AgentResponse,
     AgentListResponse,
 )
@@ -348,6 +349,66 @@ async def record_agent_no_answer(
                 "detail": f"Agent with id '{agent_id}' not found",
                 "instance": f"/api/agents/{agent_id}/no-answer",
             },
+        )
+
+    return AgentResponse(**agent)
+
+
+@router.post(
+    "/{agent_id}/personal-phone",
+    response_model=AgentResponse,
+    summary="Record a directory agent's personal phone number (power dialer)",
+    responses={
+        401: {"description": "Unauthorized"},
+        404: {"description": "Agent not found"},
+        422: {"description": "Invalid phone or agent is not a directory agent"},
+    },
+)
+async def set_agent_personal_phone(
+    request: Request,
+    agent_id: str,
+    data: AgentPersonalPhoneRequest,
+    current_user: dict = Depends(require_agent_access),
+):
+    """
+    Promote a directory agent's personal phone number to the dialed primary.
+
+    Directory imports only carry the public directory/office line, so the
+    agent power dialer lets operators record the agent's personal number. The
+    personal number becomes the primary `phone` (used by calls and SMS) with
+    phone_type='direct'; the old directory number is preserved as the
+    secondary contact.
+    """
+    service = AgentService(request.app.state.db)
+
+    try:
+        agent = await service.set_personal_phone(
+            agent_id,
+            data.phone,
+            organization_id=current_user.get("organization_id"),
+        )
+    except AgentValidationError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation-error",
+                title="Validation Error",
+                detail=str(e),
+                instance=f"/api/agents/{agent_id}/personal-phone",
+            ),
+        )
+
+    if agent is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Agent with id '{agent_id}' not found",
+                instance=f"/api/agents/{agent_id}/personal-phone",
+            ),
         )
 
     return AgentResponse(**agent)
