@@ -726,6 +726,16 @@ class MockDB:
                 dict(row) for row in getattr(self, "buyer_intelligence", {}).values()
                 if row.get("buyer_id") in ids and row.get("deleted_at") is None
             ]
+        # Structured investor profile hydration (migration 084): the SMS mock
+        # has no strategy/funding/history fixtures, so these reads are empty.
+        if "FROM buyer_investment_strategies" in q and "buyer_id = ANY($1::TEXT[])" in q:
+            return []
+        if "FROM buyer_funding_methods" in q and "buyer_id = ANY($1::TEXT[])" in q:
+            return []
+        if "FROM operators" in q and "id = ANY($1::TEXT[])" in q:
+            return []
+        if "FROM buyer_qualification_history" in q:
+            return []
         raise AssertionError(f"MockDB.fetch unhandled: {q}")
 
     def _list_conversations(self, q: str, params: list) -> list[dict]:

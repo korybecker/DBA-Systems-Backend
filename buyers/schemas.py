@@ -15,6 +15,7 @@ Covers:
 from __future__ import annotations
 
 import json
+from datetime import date as date_type
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -46,12 +47,216 @@ VALID_BUYER_SOURCES = ("manual", "public_form", "dialer", "facebook", "import")
 # Sources that represent an explicit buyer qualification at creation time.
 # CSV imports ('import') are contacts only until an operator explicitly moves
 # them into the Active Deals qualified pool (qualification_source
-# 'active_deals_move'). Mirrors migration 080's buyers_qualification_source_check.
+# 'active_deals_move'). Mirrors migration 084's widened
+# buyers_qualification_source_check.
 BUYER_QUALIFYING_SOURCES = ("manual", "public_form", "dialer", "facebook")
 BUYER_QUALIFICATION_ACTIVE_DEALS = "active_deals_move"
+BUYER_QUALIFICATION_UPDATE = "qualification_update"
+BUYER_QUALIFICATION_VERIFICATION = "verification"
 VALID_QUALIFICATION_SOURCES = BUYER_QUALIFYING_SOURCES + (
     BUYER_QUALIFICATION_ACTIVE_DEALS,
+    BUYER_QUALIFICATION_UPDATE,
+    BUYER_QUALIFICATION_VERIFICATION,
 )
+
+# ── Structured investor profile vocabulary (migration 084, Task 1.1) ─────────
+# Every tuple mirrors a DB CHECK constraint added by migration 084 and the
+# frontend constants in hooks/useBuyers.ts — change all copies together.
+BUYER_QUALIFICATION_UNQUALIFIED = "unqualified"
+BUYER_QUALIFICATION_CONTACTED = "contacted"
+BUYER_QUALIFICATION_QUALIFIED = "qualified"
+BUYER_QUALIFICATION_VERIFIED = "verified"
+BUYER_QUALIFICATION_DISQUALIFIED = "disqualified"
+VALID_QUALIFICATION_STATUSES = (
+    BUYER_QUALIFICATION_UNQUALIFIED,
+    BUYER_QUALIFICATION_CONTACTED,
+    BUYER_QUALIFICATION_QUALIFIED,
+    BUYER_QUALIFICATION_VERIFIED,
+    BUYER_QUALIFICATION_DISQUALIFIED,
+)
+QUALIFICATION_STATUSES_QUALIFYING = (
+    BUYER_QUALIFICATION_QUALIFIED,
+    BUYER_QUALIFICATION_VERIFIED,
+)
+
+BUYER_AVAILABILITY_UNKNOWN = "unknown"
+VALID_PURCHASING_AVAILABILITIES = (
+    BUYER_AVAILABILITY_UNKNOWN,
+    "actively_buying",
+    "selectively_buying",
+    "temporarily_paused",
+    "no_longer_buying",
+)
+
+VALID_INVESTMENT_STRATEGIES = (
+    "fix_and_flip",
+    "buy_and_hold",
+    "brrrr",
+    "developer",
+    "homebuilder",
+    "institutional_investor",
+    "wholesaler_intermediary",
+    "other",
+)
+
+VALID_FUNDING_METHODS = (
+    "cash",
+    "hard_money",
+    "private_money",
+    "conventional_financing",
+    "seller_financing",
+    "private_equity",
+    "syndication",
+    "other",
+)
+
+VALID_COMMUNICATION_METHODS = ("phone", "sms", "email", "mail", "other")
+
+VALID_CLOSING_TIMEFRAMES = (
+    "within_7_days",
+    "within_14_days",
+    "within_30_days",
+    "within_60_days",
+    "over_60_days",
+    "flexible",
+)
+
+VALID_PURCHASE_FREQUENCIES = (
+    "first_purchase",
+    "occasional",
+    "one_to_two_per_year",
+    "three_to_five_per_year",
+    "six_to_ten_per_year",
+    "more_than_ten_per_year",
+)
+
+BUYER_PROOF_OF_FUNDS_UNKNOWN = "unknown"
+BUYER_PROOF_OF_FUNDS_VERIFIED = "verified"
+VALID_PROOF_OF_FUNDS_STATUSES = (
+    BUYER_PROOF_OF_FUNDS_UNKNOWN,
+    "not_submitted",
+    "pending",
+    BUYER_PROOF_OF_FUNDS_VERIFIED,
+    "rejected",
+)
+
+BUYER_HISTORY_PROFILE_UPDATED = "profile_updated"
+BUYER_HISTORY_QUALIFICATION_UPDATED = "qualification_updated"
+BUYER_HISTORY_VERIFICATION_RECORDED = "verification_recorded"
+VALID_QUALIFICATION_HISTORY_ACTIONS = (
+    BUYER_HISTORY_PROFILE_UPDATED,
+    BUYER_HISTORY_QUALIFICATION_UPDATED,
+    BUYER_HISTORY_VERIFICATION_RECORDED,
+)
+
+# Update fields that represent qualification/relationship state and therefore
+# belong to the auditable qualification history. Changes to only other fields
+# (contact info, notes) are logged as profile_updated.
+QUALIFICATION_HISTORY_FIELDS: frozenset[str] = frozenset(
+    {
+        "qualification_status",
+        "purchasing_availability",
+        "investment_strategies",
+        "funding_methods",
+        "proof_of_funds_status",
+        "status_reason",
+        "last_qualification_date",
+        "assigned_representative_id",
+        "typical_closing_timeframe",
+        "purchase_frequency",
+        "last_confirmed_acquisition_date",
+        "expected_capital_availability_date",
+    }
+)
+
+# Fields a buyer-scoped (disposition) operator may edit without the admin role
+# (Task 0.8 §6 "editing approved buyer relationship fields" + Task 1.1
+# structured relationship/qualification fields). Market matching configuration
+# (`markets`) stays administrator-only because it drives buyer blasts.
+BUYER_RELATIONSHIP_FIELDS: frozenset[str] = frozenset(
+    {
+        "full_name",
+        "phone",
+        "email",
+        "buyer_type",
+        "is_nationwide",
+        "facebook_url",
+        "mailing_address",
+        "mailing_city",
+        "mailing_state",
+        "mailing_zip",
+        "notes",
+        "company_name",
+        "primary_decision_maker",
+        "preferred_communication_method",
+        "assigned_representative_id",
+        "typical_closing_timeframe",
+        "purchase_frequency",
+        "last_confirmed_acquisition_date",
+        "last_qualification_date",
+        "expected_capital_availability_date",
+        "proof_of_funds_status",
+        "qualification_notes",
+        "status_reason",
+        "qualification_status",
+        "purchasing_availability",
+        "investment_strategies",
+        "funding_methods",
+    }
+)
+
+
+def _normalize_optional_enum(
+    value: Optional[str], allowed: tuple[str, ...], field_name: str
+) -> Optional[str]:
+    """Trim + lowercase an optional enum string; blank collapses to None."""
+    if value is None:
+        return None
+    cleaned = str(value).strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in allowed:
+        raise ValueError(f"{field_name} must be one of {', '.join(allowed)}")
+    return cleaned
+
+
+def _normalize_iso_date(value: Optional[str], field_name: str) -> Optional[str]:
+    """Validate an optional YYYY-MM-DD date; blank collapses to None."""
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = date_type.fromisoformat(cleaned)
+    except ValueError:
+        raise ValueError(f"{field_name} must be an ISO date (YYYY-MM-DD)")
+    return parsed.isoformat()
+
+
+def _normalize_enum_list(
+    value: Any, allowed: tuple[str, ...], field_name: str
+) -> list[str]:
+    """Normalize a multi-select enum list: trim, dedupe, validate, order."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw_items = [value]
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = list(value)
+    else:
+        raise ValueError(f"{field_name} must be a list")
+    cleaned: set[str] = set()
+    for raw in raw_items:
+        if raw is None:
+            continue
+        token = str(raw).strip().lower()
+        if not token:
+            continue
+        if token not in allowed:
+            raise ValueError(f"{field_name} contains unsupported value '{token}'")
+        cleaned.add(token)
+    return [item for item in allowed if item in cleaned]
 
 # Buyer-facing sale basis (migration 076): marketing an assignable contractual
 # interest (A-B assignment) vs. selling a property owned by the company. Drives
@@ -355,6 +560,25 @@ class BuyerResponse(BaseModel):
     # is a contact record (e.g. a CSV import) that has not been qualified yet.
     qualified_at: Optional[str] = None
     qualification_source: Optional[str] = None
+    # ── Structured investor profile (migration 084, Task 1.1) ──────────────
+    qualification_status: str = BUYER_QUALIFICATION_UNQUALIFIED
+    purchasing_availability: str = BUYER_AVAILABILITY_UNKNOWN
+    investment_strategies: list[str] = Field(default_factory=list)
+    funding_methods: list[str] = Field(default_factory=list)
+    company_name: Optional[str] = None
+    primary_decision_maker: Optional[str] = None
+    preferred_communication_method: Optional[str] = None
+    assigned_representative_id: Optional[str] = None
+    assigned_representative_name: Optional[str] = None
+    typical_closing_timeframe: Optional[str] = None
+    purchase_frequency: Optional[str] = None
+    last_confirmed_acquisition_date: Optional[str] = None
+    last_qualification_date: Optional[str] = None
+    expected_capital_availability_date: Optional[str] = None
+    proof_of_funds_status: str = BUYER_PROOF_OF_FUNDS_UNKNOWN
+    proof_of_funds_verified_at: Optional[str] = None
+    qualification_notes: Optional[str] = None
+    status_reason: Optional[str] = None
     markets: list[BuyerMarketResponse] = Field(default_factory=list)
     market_observations: list[BuyerMarketObservationResponse] = Field(default_factory=list)
     observed_markets: list[BuyerMarketOption] = Field(default_factory=list)
@@ -367,6 +591,50 @@ class BuyerResponse(BaseModel):
     def coerce_nationwide_flag(cls, v) -> bool:
         """DB stores INTEGER 0/1; expose a real bool on the wire."""
         return bool(v)
+
+    @field_validator("qualification_status", mode="before")
+    @classmethod
+    def normalize_response_qualification_status(cls, v) -> str:
+        cleaned = str(v or "").strip().lower()
+        return (
+            cleaned
+            if cleaned in VALID_QUALIFICATION_STATUSES
+            else BUYER_QUALIFICATION_UNQUALIFIED
+        )
+
+    @field_validator("purchasing_availability", mode="before")
+    @classmethod
+    def normalize_response_availability(cls, v) -> str:
+        cleaned = str(v or "").strip().lower()
+        return (
+            cleaned
+            if cleaned in VALID_PURCHASING_AVAILABILITIES
+            else BUYER_AVAILABILITY_UNKNOWN
+        )
+
+    @field_validator("proof_of_funds_status", mode="before")
+    @classmethod
+    def normalize_response_proof_of_funds(cls, v) -> str:
+        cleaned = str(v or "").strip().lower()
+        return (
+            cleaned
+            if cleaned in VALID_PROOF_OF_FUNDS_STATUSES
+            else BUYER_PROOF_OF_FUNDS_UNKNOWN
+        )
+
+    @field_validator("investment_strategies", mode="before")
+    @classmethod
+    def normalize_response_strategies(cls, v) -> list[str]:
+        if not v:
+            return []
+        return [s for s in v if s in VALID_INVESTMENT_STRATEGIES]
+
+    @field_validator("funding_methods", mode="before")
+    @classmethod
+    def normalize_response_funding(cls, v) -> list[str]:
+        if not v:
+            return []
+        return [m for m in v if m in VALID_FUNDING_METHODS]
 
 
 class BuyerListResponse(BaseModel):
@@ -408,6 +676,23 @@ class BuyerUpdateRequest(BaseModel):
     notes: Optional[str] = Field(
         None, max_length=4000, description="Operator notes (migration 075)"
     )
+    # ── Structured investor relationship fields (migration 084) ─────────────
+    company_name: Optional[str] = Field(None, max_length=200)
+    primary_decision_maker: Optional[str] = Field(None, max_length=200)
+    preferred_communication_method: Optional[str] = None
+    assigned_representative_id: Optional[str] = Field(None, max_length=200)
+    typical_closing_timeframe: Optional[str] = None
+    purchase_frequency: Optional[str] = None
+    last_confirmed_acquisition_date: Optional[str] = None
+    last_qualification_date: Optional[str] = None
+    expected_capital_availability_date: Optional[str] = None
+    proof_of_funds_status: Optional[str] = None
+    qualification_notes: Optional[str] = Field(None, max_length=8000)
+    status_reason: Optional[str] = Field(None, max_length=2000)
+    qualification_status: Optional[str] = None
+    purchasing_availability: Optional[str] = None
+    investment_strategies: Optional[list[str]] = None
+    funding_methods: Optional[list[str]] = None
 
     @field_validator("mailing_address", "mailing_zip", mode="before")
     @classmethod
@@ -451,6 +736,136 @@ class BuyerUpdateRequest(BaseModel):
         if cleaned not in VALID_BUYER_TYPES:
             raise ValueError(f"buyer_type must be one of {', '.join(VALID_BUYER_TYPES)}")
         return cleaned
+
+    @field_validator(
+        "company_name", "primary_decision_maker", "assigned_representative_id",
+        "qualification_notes", "status_reason", mode="before",
+    )
+    @classmethod
+    def blank_profile_text_to_none(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned or None
+
+    @field_validator("preferred_communication_method", mode="before")
+    @classmethod
+    def normalize_preferred_communication(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_optional_enum(
+            v, VALID_COMMUNICATION_METHODS, "preferred_communication_method"
+        )
+
+    @field_validator("typical_closing_timeframe", mode="before")
+    @classmethod
+    def normalize_closing_timeframe(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_optional_enum(
+            v, VALID_CLOSING_TIMEFRAMES, "typical_closing_timeframe"
+        )
+
+    @field_validator("purchase_frequency", mode="before")
+    @classmethod
+    def normalize_purchase_frequency(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_optional_enum(
+            v, VALID_PURCHASE_FREQUENCIES, "purchase_frequency"
+        )
+
+    @field_validator("qualification_status", mode="before")
+    @classmethod
+    def normalize_update_qualification_status(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_optional_enum(
+            v, VALID_QUALIFICATION_STATUSES, "qualification_status"
+        )
+
+    @field_validator("purchasing_availability", mode="before")
+    @classmethod
+    def normalize_update_availability(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_optional_enum(
+            v, VALID_PURCHASING_AVAILABILITIES, "purchasing_availability"
+        )
+
+    @field_validator("proof_of_funds_status", mode="before")
+    @classmethod
+    def normalize_update_proof_of_funds(cls, v: Optional[str]) -> Optional[str]:
+        return _normalize_optional_enum(
+            v, VALID_PROOF_OF_FUNDS_STATUSES, "proof_of_funds_status"
+        )
+
+    @field_validator(
+        "last_confirmed_acquisition_date",
+        "last_qualification_date",
+        "expected_capital_availability_date",
+        mode="before",
+    )
+    @classmethod
+    def normalize_profile_dates(cls, v: Optional[str], info) -> Optional[str]:
+        return _normalize_iso_date(v, info.field_name)
+
+    @field_validator("investment_strategies", mode="before")
+    @classmethod
+    def normalize_update_strategies(cls, v: Any) -> list[str]:
+        return _normalize_enum_list(v, VALID_INVESTMENT_STRATEGIES, "investment_strategies")
+
+    @field_validator("funding_methods", mode="before")
+    @classmethod
+    def normalize_update_funding_methods(cls, v: Any) -> list[str]:
+        return _normalize_enum_list(v, VALID_FUNDING_METHODS, "funding_methods")
+
+
+class BuyerVerificationRequest(BaseModel):
+    """Explicit authorized verification action (Task 1.1 requirement 14).
+
+    Verification is never inferred from vendor imports or a generic PATCH:
+    the caller must hit POST /api/buyers/{id}/verify, which records the
+    responsible operator in the qualification history.
+    """
+
+    note: Optional[str] = Field(None, max_length=2000, description="Optional verification note")
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def blank_note_to_none(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned or None
+
+
+class BuyerRepresentativeResponse(BaseModel):
+    """Minimal operator identity for the relationship-representative picker."""
+
+    id: str
+    display_name: str
+    username: str
+    role: str = "employee"
+
+
+class BuyerQualificationHistoryEntry(BaseModel):
+    """One auditable relationship/qualification change with its operator."""
+
+    id: str
+    buyer_id: str
+    organization_id: Optional[str] = None
+    actor_operator_id: Optional[str] = None
+    actor_username: Optional[str] = None
+    actor_display_name: Optional[str] = None
+    action: str = BUYER_HISTORY_PROFILE_UPDATED
+    changes: dict[str, Any] = Field(default_factory=dict)
+    summary: str = ""
+    note: Optional[str] = None
+    created_at: str
+
+    @field_validator("changes", mode="before")
+    @classmethod
+    def parse_changes(cls, v: Any) -> dict[str, Any]:
+        if v is None:
+            return {}
+        if isinstance(v, str):
+            try:
+                parsed = json.loads(v)
+            except (TypeError, ValueError):
+                return {}
+            return parsed if isinstance(parsed, dict) else {}
+        return v if isinstance(v, dict) else {}
 
 
 class BuyerListMoveRequest(BaseModel):

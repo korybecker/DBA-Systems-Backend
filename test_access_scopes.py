@@ -79,7 +79,8 @@ class BuyerStub:
         BuyerStub.calls.append(("list_buyer_markets", (), {"organization_id": organization_id}))
         return []
 
-    async def update_buyer(self, buyer_id, fields, organization_id=None):
+    async def update_buyer(self, buyer_id, fields, organization_id=None,
+                           actor_operator_id=None, actor_username=None):
         BuyerStub.calls.append(("update_buyer", (buyer_id,), {"fields": fields, "organization_id": organization_id}))
         return {
             "id": buyer_id,
