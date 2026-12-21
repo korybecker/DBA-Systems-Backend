@@ -38,6 +38,7 @@ commas, second-to-last token = city, last token = "STATE ZIP" -> state.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -130,6 +131,7 @@ from markets.geography import (
     parse_mailing_address,
     parse_market_text,
 )
+from twilio_integration.service import get_twilio_service
 
 logger = logging.getLogger(__name__)
 
@@ -703,6 +705,9 @@ class BuyerService:
     ):
         self.db = db
         self.background_tasks = background_tasks
+        # Reuse the shared TwilioService singleton for off-path recording
+        # purges during permanent trash deletion (mirrors leads/agents).
+        self.twilio_svc = get_twilio_service()
 
     # ==========================================================================
     # BUYER CRUD
@@ -2903,6 +2908,184 @@ class BuyerService:
                 now, buyer_id,
             )
         return int(status.split()[-1]) > 0
+
+    # ==========================================================================
+    # TRASH (list / restore / permanent delete)
+    # ==========================================================================
+
+    async def get_trashed_buyers(
+        self,
+        page: int = 1,
+        per_page: int = 50,
+        organization_id: Optional[str] = None,
+    ) -> tuple[list[dict], int]:
+        """Paginated fetch of soft-deleted buyers for the Trash page.
+
+        Mirrors soft_delete_buyer's visibility rule: shared-pool buyers
+        (organization_id NULL) are visible to every organization while
+        org-scoped buyers are visible only to their own organization.
+        """
+        page = max(1, page)
+        per_page = min(max(1, per_page), 100)
+        offset = (page - 1) * per_page
+        if organization_id:
+            total = await self.db.fetchval(
+                "SELECT COUNT(*) FROM buyers WHERE deleted_at IS NOT NULL "
+                "AND (organization_id IS NULL OR organization_id = $1)",
+                organization_id,
+            )
+            rows = await self.db.fetch(
+                "SELECT * FROM buyers WHERE deleted_at IS NOT NULL "
+                "AND (organization_id IS NULL OR organization_id = $3) "
+                "ORDER BY deleted_at DESC, id ASC LIMIT $1 OFFSET $2",
+                per_page, offset, organization_id,
+            )
+        else:
+            total = await self.db.fetchval(
+                "SELECT COUNT(*) FROM buyers WHERE deleted_at IS NOT NULL"
+            )
+            rows = await self.db.fetch(
+                "SELECT * FROM buyers WHERE deleted_at IS NOT NULL "
+                "ORDER BY deleted_at DESC, id ASC LIMIT $1 OFFSET $2",
+                per_page, offset,
+            )
+        return [dict(row) for row in rows], total or 0
+
+    async def bulk_restore(
+        self,
+        buyer_ids: list[str],
+        organization_id: Optional[str] = None,
+    ) -> int:
+        """Restore a batch of soft-deleted buyers (org-scoped)."""
+        if not buyer_ids:
+            return 0
+        now = datetime.now(timezone.utc).isoformat()
+        if organization_id:
+            org_clause = " AND (organization_id IS NULL OR organization_id = $3)"
+            params: list = [now, buyer_ids, organization_id]
+        else:
+            org_clause = ""
+            params = [now, buyer_ids]
+        status = await self.db.execute(
+            f"UPDATE buyers SET deleted_at = NULL, updated_at = $1 "
+            f"WHERE id = ANY($2::text[]) AND deleted_at IS NOT NULL{org_clause}",
+            *params,
+        )
+        return int(status.split()[-1])
+
+    async def purge_recordings(self, recording_sids: list[str]) -> None:
+        """
+        Best-effort Twilio recording purge, off the request path. Runs the
+        blocking SDK delete in a worker thread so the HTTP response never
+        waits on N network round-trips (mirrors leads/agents).
+        """
+        for sid in recording_sids:
+            try:
+                await asyncio.to_thread(self.twilio_svc.delete_recording, sid)
+            except Exception:
+                logger.exception(
+                    "recording purge failed", extra={"recording_sid": sid}
+                )
+
+    async def bulk_permanent_delete(
+        self,
+        buyer_ids: list[str],
+        organization_id: Optional[str] = None,
+        background_tasks=None,
+    ) -> int:
+        """
+        Permanently delete a batch of soft-deleted buyers in set-based SQL.
+
+        Only soft-deleted in-scope rows are eligible (shared-pool buyers with
+        organization_id NULL are in scope for every org, mirroring
+        soft_delete_buyer). Ids resolve to the allow-list first so children
+        are never cascaded for a live or out-of-scope buyer.
+
+        FK notes: buyer_markets, buyer_market_observations, structured profile
+        child tables and buy boxes cascade from buyers; blast_recipients and
+        events reference buyers without ON DELETE CASCADE, and
+        buyer_intelligence / call_logs carry no FK, so those are cleared
+        explicitly. The Twilio recording purge runs off the request path.
+        """
+        if not buyer_ids:
+            return 0
+
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                if organization_id:
+                    org_clause = " AND (organization_id IS NULL OR organization_id = $2)"
+                    params: list = [buyer_ids, organization_id]
+                else:
+                    org_clause = ""
+                    params = [buyer_ids]
+                allowed_rows = await conn.fetch(
+                    f"SELECT id FROM buyers WHERE id = ANY($1::text[]) "
+                    f"AND deleted_at IS NOT NULL{org_clause}",
+                    *params,
+                )
+                allowed_ids = [r["id"] for r in allowed_rows]
+                if not allowed_ids:
+                    return 0
+
+                sid_rows = await conn.fetch(
+                    "SELECT recording_sid FROM call_logs "
+                    "WHERE buyer_id = ANY($1::text[]) AND recording_sid IS NOT NULL",
+                    allowed_ids,
+                )
+                await conn.execute(
+                    "DELETE FROM blast_recipients WHERE buyer_id = ANY($1::text[])",
+                    allowed_ids,
+                )
+                await conn.execute(
+                    "DELETE FROM events WHERE buyer_id = ANY($1::text[])",
+                    allowed_ids,
+                )
+                await conn.execute(
+                    "DELETE FROM call_logs WHERE buyer_id = ANY($1::text[])",
+                    allowed_ids,
+                )
+                await conn.execute(
+                    "DELETE FROM buyer_intelligence WHERE buyer_id = ANY($1::text[])",
+                    allowed_ids,
+                )
+                status = await conn.execute(
+                    "DELETE FROM buyers WHERE id = ANY($1::text[]) AND deleted_at IS NOT NULL",
+                    allowed_ids,
+                )
+
+        count = int(status.split()[-1])
+        sids = [r["recording_sid"] for r in sid_rows]
+        if sids:
+            if background_tasks is not None:
+                # Response returns immediately; the purge drains in the
+                # background (fastapi BackgroundTasks).
+                background_tasks.add_task(self.purge_recordings, sids)
+            else:
+                await self.purge_recordings(sids)  # tests / direct calls
+        return count
+
+    async def empty_trash(
+        self,
+        organization_id: Optional[str] = None,
+        background_tasks=None,
+    ) -> int:
+        """Permanently delete every soft-deleted buyer in scope."""
+        if organization_id:
+            rows = await self.db.fetch(
+                "SELECT id FROM buyers WHERE deleted_at IS NOT NULL "
+                "AND (organization_id IS NULL OR organization_id = $1)",
+                organization_id,
+            )
+        else:
+            rows = await self.db.fetch(
+                "SELECT id FROM buyers WHERE deleted_at IS NOT NULL"
+            )
+        buyer_ids = [row["id"] for row in rows]
+        if not buyer_ids:
+            return 0
+        return await self.bulk_permanent_delete(
+            buyer_ids, organization_id=organization_id, background_tasks=background_tasks
+        )
 
     # ==========================================================================
     # MARKET MATCHING
