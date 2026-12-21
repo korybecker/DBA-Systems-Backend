@@ -22,10 +22,13 @@ Supported shapes:
   phone_1..3)
 - Generic CSVs carrying canonical snake_case columns or common aliases
 
-Rows expand owners x non-DNC phones into separate canonical items (the leads
-import path then merges same-address items into potential_contacts). Every
-candidate is sanitized (numeric coercion, phone digits, empty-address rows
-dropped for CSV input) so one malformed row can never fail the whole batch
+Rows expand owners x phones into separate canonical items (the leads
+import path then merges same-address items into potential_contacts). Buyer-list
+imports include vendor DNC-flagged phone slots as well — Propwire's per-phone
+DNC flags suppressed most buyer numbers — while seller/generic imports keep the
+DNC skip. The row-level Litigator/TCPA suppression applies to every import.
+Every candidate is sanitized (numeric coercion, phone digits, empty-address
+rows dropped for CSV input) so one malformed row can never fail the whole batch
 with a 422 validation error.
 """
 
@@ -329,17 +332,23 @@ def _collect_phone_slots(norm: dict[str, str]) -> list[dict[str, Any]]:
     return slots
 
 
-def _discover_phone_slots(norm: dict[str, str]) -> list[str]:
+def _discover_phone_slots(
+    norm: dict[str, str], *, include_dnc: bool = False
+) -> list[str]:
     """
-    Collect non-DNC phones from slot columns (Phone 1, phone_1, ...), ordered
+    Collect phones from slot columns (Phone 1, phone_1, ...), ordered
     by slot number. A slot is skipped when its matching DNC flag column
-    (Do Not N Call, DNC N, Phone N DNC, ...) carries a blocking value.
+    (Do Not N Call, DNC N, Phone N DNC, ...) carries a blocking value, unless
+    `include_dnc` is set (buyer-list imports keep every valid number; the DNC
+    flags remain in vendor metadata).
     """
     phones: list[str] = []
     seen: set[str] = set()
     for slot in _collect_phone_slots(norm):
         phone = slot.get("phone")
-        if not slot.get("dialable") or not phone or phone in seen:
+        if not phone or not (slot.get("dialable") or include_dnc):
+            continue
+        if phone in seen:
             continue
         seen.add(phone)
         phones.append(phone)
@@ -434,7 +443,12 @@ def _is_csv_row(raw_row: dict) -> bool:
     return any(key not in VALID_IMPORT_KEYS for key in raw_row)
 
 
-def adapt_csv_rows(raw_leads: list[Any], *, allow_missing_address: bool = False) -> list[dict]:
+def adapt_csv_rows(
+    raw_leads: list[Any],
+    *,
+    allow_missing_address: bool = False,
+    include_dnc_phones: bool = False,
+) -> list[dict]:
     """
     Expand raw CSV rows into canonical BulkLeadItem dicts.
 
@@ -442,6 +456,9 @@ def adapt_csv_rows(raw_leads: list[Any], *, allow_missing_address: bool = False)
     produce a non-empty address are dropped for lead imports; buyer-list
     imports set `allow_missing_address=True` because a buyer with only a name
     and phone is valid and must simply remain geographically unclassified.
+    Buyer-list imports also set `include_dnc_phones=True` so DNC-flagged
+    Propwire numbers are imported alongside non-DNC numbers (the per-phone flag
+    is still preserved in intelligence metadata).
     """
     expanded: list[dict] = []
 
@@ -526,7 +543,11 @@ def adapt_csv_rows(raw_leads: list[Any], *, allow_missing_address: bool = False)
             if intelligence is None:
                 intelligence = _buyer_intelligence(norm, source_url or "")
             owners = [buyer_name] if buyer_name else []
-            phones = [] if _is_litigator_blocked(norm.get("litigator", "")) else _discover_phone_slots(norm)
+            phones = (
+                []
+                if _is_litigator_blocked(norm.get("litigator", ""))
+                else _discover_phone_slots(norm, include_dnc=include_dnc_phones)
+            )
 
         else:
             # DealMachine / generic CSV rows.
@@ -554,7 +575,7 @@ def adapt_csv_rows(raw_leads: list[Any], *, allow_missing_address: bool = False)
                 or _lookup(norm, FIELD_ALIASES["owner_name"])
             ).strip()
             owners = [generic_owner] if generic_owner else []
-            phones = _discover_phone_slots(norm)
+            phones = _discover_phone_slots(norm, include_dnc=include_dnc_phones)
             if not phones:
                 fallback_phone = clean_phone(
                     _clean_text(row.get("owner_phone"))

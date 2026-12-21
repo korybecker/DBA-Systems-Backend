@@ -5,7 +5,8 @@ Tests for the buyer-list batch import + power-dialer "Qualify to Buyer" flow:
 
   1. BulkImportRequest adapter maps the Propwire cash-buyers CSV format
      (Buyer First/Last Name, Mailing Address, Phone 1-3, Email, Profile URL)
-     onto canonical lead fields, and drops DNC/TCPA phones.
+     onto canonical lead fields, keeps DNC-flagged numbers for buyer lists, and
+     drops litigator/TCPA phones.
   2. LeadService.bulk_import works without a unique leads.address constraint
      (the old `ON CONFLICT (address)` raised InvalidColumnReferenceError and
      failed every upload), flags the created list as a buyer list, persists
@@ -524,9 +525,12 @@ def test_buyer_csv_adapter_maps_canonical_fields():
     req = BulkImportRequest(list_name="Propwire Buyers", is_buyer_list=True, leads=[dict(BUYER_ROW)])
 
     assert req.is_buyer_list is True
-    # Only Phone 1 is non-DNC → a single dialable row.
-    assert len(req.leads) == 1
-    lead = req.leads[0]
+    # Buyer-list imports keep every valid phone slot, including DNC-flagged
+    # Phone 2 / Phone 3.
+    assert len(req.leads) == 3
+    by_phone = {lead.owner_phone: lead for lead in req.leads}
+    assert set(by_phone) == {"6153060659", "6156123878", "6152484949"}
+    lead = by_phone["6153060659"]
     assert lead.owner_name == "MOHAMMED NASER"
     assert lead.owner_phone == "6153060659"
     assert lead.owner_email == "nora_mc1@hotmail.com"
@@ -541,10 +545,9 @@ def test_buyer_csv_adapter_expands_multiple_non_dnc_phones():
     row = dict(BUYER_ROW)
     row["Do Not 2 Call"] = ""
     row["Do Not 3 Call"] = ""
-    req = BulkImportRequest(list_name="Buyers", leads=[row])
+    req = BulkImportRequest(list_name="Buyers", is_buyer_list=True, leads=[row])
 
-    # Two non-DNC phones → two rows that later merge into one lead with
-    # potential_contacts.
+    # Every unique phone slot expands into its own row.
     assert {lead.owner_phone for lead in req.leads} == {"6153060659", "6156123878", "6152484949"}
 
 
@@ -810,17 +813,20 @@ def test_propwire_buyer_csv_import_creates_buyers_not_leads():
             is_buyer_list=req.is_buyer_list,
         )
 
-        assert result["imported_count"] == 1
+        assert result["imported_count"] == 3
         assert result["lead_ids"] == []
         assert db.leads == {}
         assert db.campaign_lists[result["list_id"]]["list_type"] == "BUYER"
 
-        buyer = list(db.buyers.values())[0]
+        by_phone = {b["phone"]: b for b in db.buyers.values()}
+        assert set(by_phone) == {"6153060659", "6156123878", "6152484949"}
+        buyer = by_phone["6153060659"]
         assert buyer["full_name"] == "MOHAMMED NASER"
-        assert buyer["phone"] == "6153060659"
         assert buyer["email"] == "nora_mc1@hotmail.com"
         assert buyer["origin_lead_source"] == "Propwire Buyer"
         assert buyer["list_id"] == result["list_id"]
+        # The shared email is kept on the first buyer only (in-batch dedupe).
+        assert by_phone["6156123878"]["email"] is None
         # A newly imported buyer is a contact, NOT a qualified buyer.
         assert buyer.get("qualified_at") is None
         assert buyer.get("qualification_source") is None
@@ -1054,8 +1060,12 @@ def test_buyer_csv_adapter_preserves_structured_intelligence():
         list_name="Propwire Buyers", is_buyer_list=True, leads=[_propwire_row()]
     )
 
-    assert len(req.leads) == 1
-    intel = req.leads[0].intelligence
+    assert len(req.leads) == 3
+    assert {lead.owner_phone for lead in req.leads} == {
+        "6153060659", "6156123878", "6152484949",
+    }
+    lead = next(lead for lead in req.leads if lead.owner_phone == "6153060659")
+    intel = lead.intelligence
     assert intel is not None
     assert intel.provider == "propwire"
     assert intel.source_buyer_type == "Flipper"
@@ -1110,19 +1120,21 @@ def test_propwire_buyer_import_persists_structured_intelligence():
             organization_id="org-1", is_buyer_list=True,
         )
 
-        assert result["imported_count"] == 1
-        assert result["created_count"] == 1
+        assert result["imported_count"] == 3
+        assert result["created_count"] == 3
         assert result["enriched_count"] == 0
         assert result["duplicate_count"] == 0
-        buyer = list(db.buyers.values())[0]
+        buyers = list(db.buyers.values())
+        assert len(buyers) == 3
+        buyer = next(b for b in buyers if b["phone"] == "6153060659")
         # Vendor classification must NOT leak into verified buyer_type.
         assert buyer["buyer_type"] == "buyer"
         assert buyer["origin_lead_source"] == "Propwire Buyer"
 
         intel_rows = list(db.buyer_intelligence.values())
-        assert len(intel_rows) == 1
-        intel = intel_rows[0]
-        assert intel["buyer_id"] == buyer["id"]
+        assert len(intel_rows) == 3
+        assert {row["buyer_id"] for row in intel_rows} == {b["id"] for b in buyers}
+        intel = next(row for row in intel_rows if row["buyer_id"] == buyer["id"])
         assert intel["provider"] == "propwire"
         assert intel["source_buyer_type"] == "Flipper"
         assert intel["total_transactions"] == 12
@@ -1176,9 +1188,10 @@ def test_propwire_buyer_import_supports_avg_sale_price_above_int32_cents():
             organization_id="org-1", is_buyer_list=True,
         )
 
-        assert result["created_count"] == 1
-        intel = list(db.buyer_intelligence.values())[0]
-        assert intel["avg_sale_price_cents"] == 4600000000
+        assert result["created_count"] == 3
+        intel_rows = list(db.buyer_intelligence.values())
+        assert len(intel_rows) == 3
+        assert all(row["avg_sale_price_cents"] == 4600000000 for row in intel_rows)
         buyer = list(db.buyers.values())[0]
         buyer_record = await BuyerService(db).get_buyer_by_id(
             buyer["id"], organization_id="org-1"
@@ -1200,11 +1213,13 @@ def test_propwire_reimport_skips_duplicate_then_enriches_confident_match():
             first_req.list_name, first_req.leads,
             organization_id="org-1", is_buyer_list=True,
         )
-        assert first["created_count"] == 1
-        buyer = list(db.buyers.values())[0]
-        intel = list(db.buyer_intelligence.values())[0]
-        assert intel["import_count"] == 1
-        first_imported_at = intel["first_imported_at"]
+        assert first["created_count"] == 3
+        buyers = list(db.buyers.values())
+        assert len(buyers) == 3
+        intels = list(db.buyer_intelligence.values())
+        assert len(intels) == 3
+        assert all(intel["import_count"] == 1 for intel in intels)
+        first_imported_at = intels[0]["first_imported_at"]
 
         # Exact repeat -> no new contact, no intelligence change -> duplicate.
         second_req = BulkImportRequest(
@@ -1217,11 +1232,14 @@ def test_propwire_reimport_skips_duplicate_then_enriches_confident_match():
         assert second["imported_count"] == 0
         assert second["created_count"] == 0
         assert second["enriched_count"] == 0
-        assert second["duplicate_count"] == 1
-        assert len(db.buyers) == 1
-        assert list(db.buyer_intelligence.values())[0]["total_transactions"] == 12
+        assert second["duplicate_count"] == 3
+        assert len(db.buyers) == 3
+        assert all(
+            intel["total_transactions"] == 12
+            for intel in db.buyer_intelligence.values()
+        )
 
-        # Updated vendor counts on the same phone -> enrich existing buyer in place.
+        # Updated vendor counts on the same phones -> enrich existing buyers in place.
         third_req = BulkImportRequest(
             list_name="Propwire Buyers Updated",
             is_buyer_list=True,
@@ -1236,17 +1254,17 @@ def test_propwire_reimport_skips_duplicate_then_enriches_confident_match():
             organization_id="org-1", is_buyer_list=True,
         )
         assert third["created_count"] == 0
-        assert third["enriched_count"] == 1
+        assert third["enriched_count"] == 3
         assert third["duplicate_count"] == 0
-        assert len(db.buyers) == 1
-        enriched = list(db.buyer_intelligence.values())[0]
-        assert enriched["buyer_id"] == buyer["id"]
-        assert enriched["total_transactions"] == 15
-        # Blank incoming cells never wipe previously stored vendor values.
-        assert enriched["properties_owned"] == 8
-        assert enriched["avg_sale_price_cents"] == 16500000
-        assert enriched["import_count"] == 2
-        assert enriched["first_imported_at"] == first_imported_at
+        assert len(db.buyers) == 3
+        for enriched in db.buyer_intelligence.values():
+            assert enriched["buyer_id"] in {b["id"] for b in buyers}
+            assert enriched["total_transactions"] == 15
+            # Blank incoming cells never wipe previously stored vendor values.
+            assert enriched["properties_owned"] == 8
+            assert enriched["avg_sale_price_cents"] == 16500000
+            assert enriched["import_count"] == 2
+            assert enriched["first_imported_at"] == first_imported_at
 
     asyncio.run(run())
 
@@ -1261,7 +1279,12 @@ def test_propwire_reimport_enriches_existing_manual_buyer_without_overwriting():
         )
         svc = LeadService(db)
         req = BulkImportRequest(
-            list_name="Propwire Buyers", is_buyer_list=True, leads=[_propwire_row()]
+            list_name="Propwire Buyers",
+            is_buyer_list=True,
+            leads=[_propwire_row(**{
+                "Phone 2": "", "Phone 3": "",
+                "Do Not 2 Call": "", "Do Not 3 Call": "",
+            })],
         )
 
         result = await svc.bulk_import(
@@ -1391,6 +1414,8 @@ def test_out_of_state_buyer_imported_into_nashville_campaign_is_not_california_i
             "State": "CA",
             "Zip": "90028",
             "Phone 1": "2135550100",
+            "Phone 2": "", "Phone 3": "",
+            "Do Not 2 Call": "", "Do Not 3 Call": "",
             "Email": "la.buyer@example.com",
         })
         req = BulkImportRequest(
@@ -1436,6 +1461,8 @@ def test_campaign_import_supports_multiple_investment_markets():
             "State": "FL",
             "Zip": "33101",
             "Phone 1": "3055550111",
+            "Phone 2": "", "Phone 3": "",
+            "Do Not 2 Call": "", "Do Not 3 Call": "",
             "Email": "multi@example.com",
         })
         req = BulkImportRequest(
@@ -1550,6 +1577,66 @@ def test_property_transaction_location_is_observed_activity_not_a_market():
     asyncio.run(run())
 
 
+def test_buyer_import_includes_dnc_phones_and_only_skips_phoneless_rows():
+    async def run():
+        db = FakeDB()
+        svc = LeadService(db)
+        base = {
+            "Buyer Last Name": "",
+            "Mailing Address": "15 Buyer Way",
+            "City": "Macon",
+            "State": "GA",
+            "Zip": "31201",
+            "Litigator": "",
+        }
+        rows = [
+            {
+                **base,
+                "Buyer First Name": "DNC ONLY LLC",
+                "Phone 1": "4785550001", "Do Not 1 Call": "dnc",
+                "Phone 2": "4785550002", "Do Not 2 Call": "dnc",
+            },
+            {
+                **base,
+                "Buyer First Name": "MIXED DNC LLC",
+                "Phone 1": "4785550003", "Do Not 1 Call": "",
+                "Phone 2": "4785550004", "Do Not 2 Call": "dnc",
+            },
+            {
+                **base,
+                "Buyer First Name": "NO PHONE LLC",
+            },
+            {
+                **base,
+                "Buyer First Name": "LITIGATOR LLC",
+                "Litigator": "tcpa",
+                "Phone 1": "4785550005", "Do Not 1 Call": "",
+            },
+        ]
+        req = BulkImportRequest(list_name="Macon GA", is_buyer_list=True, leads=rows)
+
+        result = await svc.bulk_import(
+            req.list_name, req.leads,
+            organization_id="org-1", is_buyer_list=True,
+        )
+
+        assert result["created_count"] == 4
+        assert result["invalid_count"] == 2
+        assert result["duplicate_count"] == 0
+        assert {b["phone"] for b in db.buyers.values()} == {
+            "4785550001", "4785550002", "4785550003", "4785550004",
+        }
+        assert all(b["list_id"] == result["list_id"] for b in db.buyers.values())
+        # Vendor DNC flags remain recorded in the intelligence metadata even
+        # though the numbers are imported as contacts.
+        assert len(db.buyer_intelligence) == 4
+        for intel in db.buyer_intelligence.values():
+            metadata = json.loads(intel["source_metadata"])
+            assert any(slot["dnc"] for slot in metadata["phone_slots"])
+
+    asyncio.run(run())
+
+
 def test_reimport_preserves_manual_market_and_adds_campaign_market():
     async def run():
         db = FakeDB()
@@ -1567,7 +1654,10 @@ def test_reimport_preserves_manual_market_and_adds_campaign_market():
             "campaign_list_id": None,
         }
         svc = LeadService(db)
-        row = _propwire_row()
+        row = _propwire_row(**{
+            "Phone 2": "", "Phone 3": "",
+            "Do Not 2 Call": "", "Do Not 3 Call": "",
+        })
         req = BulkImportRequest(
             list_name="Nashville Campaign",
             is_buyer_list=True,

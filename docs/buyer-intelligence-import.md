@@ -37,8 +37,13 @@ vendor-provided/unverified.
 
 ## Reimport and enrichment rules
 
-- Phone normalization, in-batch dedupe, DNC filtering, email conflict clearing,
-  bulk `executemany` writes, and request-id idempotency are unchanged.
+- Phone normalization, in-batch dedupe, email conflict clearing, bulk
+  `executemany` writes, and request-id idempotency are unchanged.
+- Buyer-list imports keep vendor DNC-flagged numbers: PropWire marks most
+  business-buyer phones as DNC, so buyer CSV imports include every valid phone
+  slot (the per-phone `dnc`/`dialable` flags remain in
+  `source_metadata.phone_slots`). Seller/generic lead imports keep the DNC skip.
+  Row-level `Litigator=tcpa` suppression still removes every phone on that row.
 - Conflict checks remain batched (`SELECT ... WHERE phone_key = ANY(...)` plus
   one intelligence lookup) — no per-row query loops.
 - An existing live buyer matched by normalized phone (`phone_key`, same org
