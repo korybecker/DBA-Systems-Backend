@@ -38,11 +38,21 @@ from fastapi import (
     status,
 )
 
-from core.deps import ROLE_ADMIN, get_current_user, get_db, require_admin, require_not_demo
+from core.deps import (
+    ROLE_ADMIN,
+    get_current_user,
+    get_db,
+    get_scoped_operator_ids,
+    require_admin,
+    require_not_demo,
+)
 from core.errors import not_found, problem as create_problem_detail
+from core.ownership import OwnershipForbiddenError, OwnershipTargetInvalidError
 from sms.schemas import (
     SmsBatchRequest,
     SmsBatchResponse,
+    SmsConversationAssignmentRequest,
+    SmsConversationAssignmentResponse,
     SmsConversationItem,
     SmsListResponse,
     SmsMediaUploadResponse,
@@ -518,6 +528,13 @@ async def list_conversations(
     kind: str | None = Query(None),
     entity_kind: str | None = Query(None),
     entity_id: str | None = Query(None),
+    inbox: str | None = Query(
+        None,
+        description=(
+            "Ownership-aware inbox filter: all (default), mine, unassigned, "
+            "or a specific representative's operator id (managers/admins)."
+        ),
+    ),
     current_user: dict = Depends(get_current_user),
 ):
     """
@@ -571,6 +588,31 @@ async def list_conversations(
                 instance=request.url.path,
             ),
         )
+    inbox_filter = None
+    if isinstance(inbox, str) and inbox.strip():
+        value = inbox.strip()
+        if value == "all":
+            inbox_filter = None
+        elif value == "mine":
+            inbox_filter = current_user.get("operator_id")
+        elif value == "unassigned":
+            inbox_filter = "__unassigned__"
+        else:
+            scoped = await get_scoped_operator_ids(
+                current_user, request.app.state.db
+            )
+            if scoped is not None and value not in scoped:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=create_problem_detail(
+                        status_code=403,
+                        error_type="https://dba-system.example.com/errors/forbidden",
+                        title="Forbidden",
+                        detail="You cannot filter by a representative outside your scope.",
+                        instance=request.url.path,
+                    ),
+                )
+            inbox_filter = value
     service = SmsService(get_db(request))
     items, total = await service.list_sms_conversations(
         current_user["operator_id"],
@@ -582,6 +624,7 @@ async def list_conversations(
         entity_kind=entity_kind,
         entity_id=entity_id,
         allowed_kinds=_scope_kinds_param(current_user),
+        inbox_filter=inbox_filter,
     )
     return SmsListResponse(
         items=[SmsConversationItem(**i) for i in items],
@@ -632,6 +675,66 @@ async def get_conversation_messages(
         per_page=per_page,
         pages=math.ceil(total / per_page) if total > 0 else 0,
     )
+
+
+@router.put(
+    "/conversations/{conversation_id}/assignment",
+    response_model=SmsConversationAssignmentResponse,
+    summary="Assign or clear conversation responsibility (never changes relationship ownership)",
+)
+async def assign_conversation(
+    conversation_id: str,
+    request: Request,
+    data: SmsConversationAssignmentRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    PUT /api/sms/conversations/{conversation_id}/assignment
+
+    Sets the explicit conversation inbox responsibility (operators.id) or
+    clears it with null so the inbox falls back to the relationship owner.
+    Reassigning another representative's conversation is restricted to
+    managers/admins; covering a conversation does not touch the agent/buyer
+    relationship owner.
+    """
+    service = SmsService(get_db(request))
+    db = request.app.state.db
+    scoped = await get_scoped_operator_ids(current_user, db)
+    try:
+        result = await service.assign_conversation(
+            conversation_id,
+            data.operator_id,
+            actor_operator_id=current_user.get("operator_id"),
+            actor_role=current_user.get("role"),
+            organization_id=current_user.get("organization_id"),
+            scoped_operator_ids=scoped,
+            allowed_kinds=_scope_kinds_param(current_user),
+        )
+    except OwnershipForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    except OwnershipTargetInvalidError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Input Validation Failed",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    if result is None:
+        raise not_found("SMS conversation not found.", instance=request.url.path)
+    return SmsConversationAssignmentResponse(**result)
 
 
 @router.post(

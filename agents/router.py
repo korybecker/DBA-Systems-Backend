@@ -20,9 +20,13 @@ from math import ceil
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, HTTPException, status, Query
 from fastapi.responses import Response
 
-from core.deps import require_agent_access
+from core.deps import require_agent_access, get_scoped_operator_ids
 from core.errors import problem as create_problem_detail
 from core.models import BulkActionRequest
+from core.ownership import (
+    OwnershipForbiddenError,
+    OwnershipTargetInvalidError,
+)
 from core.ratelimit import rate_limit
 from agents.schemas import (
     AgentCreateRequest,
@@ -32,11 +36,59 @@ from agents.schemas import (
     AgentPersonalPhoneRequest,
     AgentResponse,
     AgentListResponse,
+    OwnershipUpdateRequest,
+    BulkOwnershipUpdateRequest,
+    BulkOwnershipUpdateResponse,
+    OwnershipHistoryEntry,
 )
 from agents.service import AgentService, AgentValidationError
 
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
+
+
+async def _resolve_owner_filter(
+    owner: Optional[str], current_user: dict, db
+) -> Optional[str]:
+    """
+    Translate the shared ownership filter vocabulary into a service filter.
+
+    all/omitted -> None; mine -> current operator id; unassigned -> sentinel;
+    any other value is an operator id, validated against the caller's scope.
+    """
+    value = owner.strip() if isinstance(owner, str) else ""
+    if not value or value == "all":
+        return None
+    if value == "mine":
+        return current_user.get("operator_id")
+    if value == "unassigned":
+        return "__unassigned__"
+    scoped = await get_scoped_operator_ids(current_user, db)
+    if scoped is not None and value not in scoped:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail="You cannot filter by a representative outside your scope.",
+                instance="/api/agents",
+            ),
+        )
+    return value
+
+
+def _ownership_forbidden(request: Request, detail: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=create_problem_detail(
+            status_code=403,
+            error_type="https://dba-system.example.com/errors/forbidden",
+            title="Forbidden",
+            detail=detail,
+            instance=request.url.path,
+        ),
+    )
 
 
 @router.post(
@@ -201,6 +253,13 @@ async def list_agents(
     ),
     page: int = 1,
     per_page: int = 50,
+    owner: Optional[str] = Query(
+        None,
+        description=(
+            "Relationship-ownership filter: all (default), mine, unassigned, "
+            "or an operator id in the caller's permitted scope."
+        ),
+    ),
     current_user: dict = Depends(require_agent_access)
 ):
     """
@@ -218,6 +277,8 @@ async def list_agents(
     page = max(1, page)
     per_page = min(max(1, per_page), 100)
 
+    owner_filter = await _resolve_owner_filter(owner, current_user, request.app.state.db)
+
     agents, total = await service.get_agents(
         status=status,
         list_id=list_id,
@@ -228,6 +289,7 @@ async def list_agents(
         page=page,
         per_page=per_page,
         organization_id=current_user.get("organization_id"),
+        owner_filter=owner_filter,
     )
 
     pages = ceil(total / per_page) if per_page > 0 else 0
@@ -308,6 +370,125 @@ async def empty_agents_trash(
         background_tasks=background_tasks,
     )
     return {"deleted_count": count}
+
+@router.post(
+    "/bulk-ownership",
+    response_model=BulkOwnershipUpdateResponse,
+    summary="Bulk assign, reassign, or remove agent relationship ownership",
+)
+async def bulk_update_agent_ownership(
+    request: Request,
+    data: BulkOwnershipUpdateRequest,
+    current_user: dict = Depends(require_agent_access),
+):
+    """POST /api/agents/bulk-ownership — managers/admins and permitted self-assign."""
+    service = AgentService(request.app.state.db)
+    ids = data.agent_ids or []
+    if not ids:
+        return BulkOwnershipUpdateResponse(updated=0, entity_ids=[])
+    scoped = await get_scoped_operator_ids(current_user, request.app.state.db)
+    try:
+        result = await service.bulk_update_agent_ownership(
+            ids,
+            data.owner_operator_id,
+            actor_operator_id=current_user.get("operator_id"),
+            actor_role=current_user.get("role"),
+            organization_id=current_user.get("organization_id"),
+            scoped_operator_ids=scoped,
+        )
+    except OwnershipForbiddenError as exc:
+        raise _ownership_forbidden(request, str(exc))
+    except OwnershipTargetInvalidError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Validation Error",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    return BulkOwnershipUpdateResponse(**result)
+
+
+@router.get(
+    "/{agent_id}/ownership-history",
+    response_model=list[OwnershipHistoryEntry],
+    summary="Audited relationship-ownership history for an agent",
+)
+async def get_agent_ownership_history(
+    request: Request,
+    agent_id: str,
+    current_user: dict = Depends(require_agent_access),
+):
+    service = AgentService(request.app.state.db)
+    history = await service.get_agent_ownership_history(
+        agent_id, organization_id=current_user.get("organization_id")
+    )
+    if history is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Agent with id '{agent_id}' not found",
+                instance=request.url.path,
+            ),
+        )
+    return [OwnershipHistoryEntry(**entry) for entry in history]
+
+
+@router.put(
+    "/{agent_id}/owner",
+    response_model=AgentResponse,
+    summary="Assign, reassign, or remove an agent's relationship owner",
+)
+async def update_agent_owner(
+    request: Request,
+    agent_id: str,
+    data: OwnershipUpdateRequest,
+    current_user: dict = Depends(require_agent_access),
+):
+    """PUT /api/agents/{agent_id}/owner — null removes ownership."""
+    service = AgentService(request.app.state.db)
+    scoped = await get_scoped_operator_ids(current_user, request.app.state.db)
+    try:
+        agent = await service.update_agent_ownership(
+            agent_id,
+            data.owner_operator_id,
+            actor_operator_id=current_user.get("operator_id"),
+            actor_role=current_user.get("role"),
+            organization_id=current_user.get("organization_id"),
+            scoped_operator_ids=scoped,
+        )
+    except OwnershipForbiddenError as exc:
+        raise _ownership_forbidden(request, str(exc))
+    except OwnershipTargetInvalidError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Validation Error",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    if agent is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Agent with id '{agent_id}' not found",
+                instance=request.url.path,
+            ),
+        )
+    return AgentResponse(**agent)
+
 
 @router.post(
     "/{agent_id}/no-answer",
@@ -480,6 +661,7 @@ async def update_agent(
             agent_id, update_data,
             operator_id=current_user.get("sub"),
             organization_id=current_user.get("organization_id"),
+            actor_operator_id=current_user.get("operator_id"),
         )
     except AgentValidationError as e:
         raise HTTPException(

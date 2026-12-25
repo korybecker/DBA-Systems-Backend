@@ -25,6 +25,11 @@ from core.email import (
     validate_email_status_pair,
 )
 from core.models import DEFAULT_ORG_ID
+from core.ownership import (
+    ENTITY_AGENT,
+    auto_assign_ownership_if_unassigned,
+    apply_ownership_change,
+)
 from core.phone import PHONE_KEY_SQL_EXPRESSION, phone_key
 from core.db import transaction
 from db.system_lists import SYSTEM_LIST_IDS_SET
@@ -78,6 +83,15 @@ SOURCE_TO_SYSTEM_LIST = {
 # most-recently-contacted-first order. Mirrors the prospect no-answer rotation
 # in leads/service.py (which keys off `updated_at`, the lead equivalent).
 AGENT_NO_ANSWER_LIST_ID = "agent-no-answer-list"
+AGENT_NURTURE_LIST_ID = "agent-nurture-list"
+AGENT_ACTIVE_DEALS_LIST_ID = "agent-active-deals-list"
+# Meaningful relationship actions that auto-establish ownership when the
+# agent is currently unassigned. Dialing, No Answer, and Call Again never
+# appear here.
+AGENT_AUTO_OWNERSHIP_LIST_IDS = frozenset({
+    AGENT_NURTURE_LIST_ID,
+    AGENT_ACTIVE_DEALS_LIST_ID,
+})
 
 # Monotonic No-Answer attempt cap. The dialer hides the "No Answer" action once
 # an agent's no_answer_count reaches this value, forcing a follow-up (Nurture),
@@ -499,6 +513,7 @@ class AgentService:
         page: int = 1,
         per_page: int = 50,
         organization_id: Optional[str] = None,
+        owner_filter: Optional[str] = None,
     ) -> tuple[list[dict], int]:
         # Clamp defensively — the router clamps too, but the service must never
         # trust its caller: raw values would flow straight into LIMIT/OFFSET.
@@ -525,6 +540,16 @@ class AgentService:
         if search:
             conditions.append(f"a.full_name ILIKE ${param_idx}")
             params.append(f"%{search}%")
+            param_idx += 1
+
+        # Relationship-ownership filter: None = all, '__unassigned__' = no
+        # owner, otherwise an operators.id value. Ownership is global per
+        # agent (independent of market/list), so it composes with list_id.
+        if owner_filter == "__unassigned__":
+            conditions.append("a.owner_operator_id IS NULL")
+        elif owner_filter:
+            conditions.append(f"a.owner_operator_id = ${param_idx}")
+            params.append(owner_filter)
             param_idx += 1
 
         if market:
@@ -649,8 +674,16 @@ class AgentService:
                    l.source_url AS property_source_url,
                    cs.last_inbound_call_at,
                    COALESCE(cs.call_count, 0) AS call_count,
-                   COALESCE(cs.answered_count, 0) AS answered_count
+                   COALESCE(cs.answered_count, 0) AS answered_count,
+                   TRIM(COALESCE(owner_op.first_name, '') || ' ' || COALESCE(owner_op.last_name, ''))
+                       AS owner_name,
+                   TRIM(COALESCE(notes_op.first_name, '') || ' ' || COALESCE(notes_op.last_name, ''))
+                       AS notes_updated_by_name
             FROM agents a
+            LEFT JOIN operators owner_op
+              ON owner_op.id = a.owner_operator_id AND owner_op.deleted_at IS NULL
+            LEFT JOIN operators notes_op
+              ON notes_op.id = a.notes_updated_by_operator_id AND notes_op.deleted_at IS NULL
             LEFT JOIN LATERAL (
                 SELECT address, listed_price, source_url
                 FROM leads
@@ -668,7 +701,14 @@ class AgentService:
         
         return [dict(row) for row in rows], total or 0
     
-    async def update_agent(self, agent_id: str, data: dict, operator_id: Optional[str] = None, organization_id: Optional[str] = None) -> Optional[dict]:
+    async def update_agent(
+        self,
+        agent_id: str,
+        data: dict,
+        operator_id: Optional[str] = None,
+        organization_id: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
+    ) -> Optional[dict]:
         existing = await self.get_agent_by_id(agent_id, organization_id=organization_id)
         if existing is None:
             return None
@@ -805,6 +845,15 @@ class AgentService:
             update_fields.append(f"description = ${param_idx}")
             params.append(data["description"])
             param_idx += 1
+            # Notes attribution: record the operator editing the note (stable
+            # operator id, never a display name). Legacy rows stay NULL.
+            update_fields.append(f"notes_updated_at = ${param_idx}")
+            params.append(now)
+            param_idx += 1
+            if actor_operator_id:
+                update_fields.append(f"notes_updated_by_operator_id = ${param_idx}")
+                params.append(actor_operator_id)
+                param_idx += 1
 
         if "source" in data:
             update_fields.append(f"source = ${param_idx}")
@@ -856,7 +905,128 @@ class AgentService:
         if "list_id" in data and existing.get("list_id") != data.get("list_id"):
             await prune_empty_auto_list(self.db, existing.get("list_id"))
 
+        # Automatic relationship ownership: only meaningful relationship
+        # actions establish ownership, only while the agent is unassigned,
+        # and never overwrite an existing owner. Dialing / No Answer /
+        # Call Again do not pass through this trigger.
+        auto_trigger = None
+        if data.get("connection_status") in ("Nurture", "Active Deals"):
+            auto_trigger = f"connection_status:{data['connection_status']}"
+        elif data.get("list_id") in AGENT_AUTO_OWNERSHIP_LIST_IDS:
+            auto_trigger = f"list:{data['list_id']}"
+        if auto_trigger:
+            await auto_assign_ownership_if_unassigned(
+                self.db,
+                entity_type=ENTITY_AGENT,
+                entity_id=agent_id,
+                organization_id=organization_id or existing.get("organization_id"),
+                actor_operator_id=actor_operator_id,
+                trigger_source=auto_trigger,
+            )
+
         return await self.get_agent_by_id(agent_id, organization_id=organization_id)
+
+    # ── Relationship ownership ─────────────────────────────────────────────
+    async def update_agent_ownership(
+        self,
+        agent_id: str,
+        new_owner_operator_id: Optional[str],
+        *,
+        actor_operator_id: Optional[str],
+        actor_role: Optional[str],
+        organization_id: Optional[str] = None,
+        scoped_operator_ids: Optional[list[str]] = None,
+        trigger_source: str = "manual",
+    ) -> Optional[dict]:
+        """Assign, reassign, or remove an agent's relationship owner."""
+        existing = await self.get_agent_by_id(agent_id, organization_id=organization_id)
+        if existing is None:
+            return None
+        result = await apply_ownership_change(
+            self.db,
+            entity_type=ENTITY_AGENT,
+            entity_id=agent_id,
+            organization_id=organization_id or existing.get("organization_id"),
+            current_owner_operator_id=existing.get("owner_operator_id"),
+            new_owner_operator_id=new_owner_operator_id,
+            actor_operator_id=actor_operator_id,
+            actor_role=actor_role,
+            scoped_operator_ids=scoped_operator_ids,
+            trigger_source=trigger_source,
+        )
+        updated = await self.get_agent_by_id(agent_id, organization_id=organization_id)
+        if updated is not None:
+            updated["ownership_changed"] = result.get("changed", False)
+            updated["previous_owner_operator_id"] = result.get("previous_owner_operator_id")
+        return updated
+
+    async def bulk_update_agent_ownership(
+        self,
+        agent_ids: list[str],
+        new_owner_operator_id: Optional[str],
+        *,
+        actor_operator_id: Optional[str],
+        actor_role: Optional[str],
+        organization_id: Optional[str] = None,
+        scoped_operator_ids: Optional[list[str]] = None,
+        trigger_source: str = "bulk_manual",
+    ) -> dict:
+        """Apply one ownership change to many agents; all-or-nothing on auth."""
+        updated_ids: list[str] = []
+        for agent_id in agent_ids:
+            existing = await self.get_agent_by_id(
+                agent_id, organization_id=organization_id
+            )
+            if existing is None:
+                continue
+            result = await apply_ownership_change(
+                self.db,
+                entity_type=ENTITY_AGENT,
+                entity_id=agent_id,
+                organization_id=organization_id or existing.get("organization_id"),
+                current_owner_operator_id=existing.get("owner_operator_id"),
+                new_owner_operator_id=new_owner_operator_id,
+                actor_operator_id=actor_operator_id,
+                actor_role=actor_role,
+                scoped_operator_ids=scoped_operator_ids,
+                trigger_source=trigger_source,
+            )
+            if result.get("changed"):
+                updated_ids.append(agent_id)
+        return {"updated": len(updated_ids), "entity_ids": updated_ids}
+
+    async def get_agent_ownership_history(
+        self,
+        agent_id: str,
+        organization_id: Optional[str] = None,
+    ) -> Optional[list[dict]]:
+        """Ownership audit trail (previous/new owner, actor, timestamp)."""
+        existing = await self.get_agent_by_id(agent_id, organization_id=organization_id)
+        if existing is None:
+            return None
+        rows = await self.db.fetch(
+            """
+            SELECT h.id, h.entity_type, h.entity_id,
+                   h.previous_owner_operator_id, h.new_owner_operator_id,
+                   h.changed_by_operator_id, h.action, h.trigger_source,
+                   h.created_at,
+                   TRIM(COALESCE(prev.first_name, '') || ' ' || COALESCE(prev.last_name, ''))
+                       AS previous_owner_name,
+                   TRIM(COALESCE(next_op.first_name, '') || ' ' || COALESCE(next_op.last_name, ''))
+                       AS new_owner_name,
+                   TRIM(COALESCE(actor.first_name, '') || ' ' || COALESCE(actor.last_name, ''))
+                       AS changed_by_name
+            FROM relationship_ownership_history h
+            LEFT JOIN operators prev ON prev.id = h.previous_owner_operator_id
+            LEFT JOIN operators next_op ON next_op.id = h.new_owner_operator_id
+            LEFT JOIN operators actor ON actor.id = h.changed_by_operator_id
+            WHERE h.entity_type = 'agent' AND h.entity_id = $1
+            ORDER BY h.created_at DESC, h.id DESC
+            LIMIT 200
+            """,
+            agent_id,
+        )
+        return [dict(row) for row in rows]
 
     async def _is_directory_agent(self, agent: dict) -> bool:
         """

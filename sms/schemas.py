@@ -373,6 +373,11 @@ class SmsMessageItem(BaseModel):
     # client renders a placeholder while the background download finishes.
     num_media: int = 0
     media: list[SmsMessageMediaItem] = Field(default_factory=list)
+    # Outbound attribution: stable operator id (existing sms_messages.operator_id
+    # stores the username/JWT sub) and hydrated display name. Inbound messages
+    # keep operator_id NULL — the external sender is the contact.
+    operator_id: str | None = None
+    operator_name: str | None = None
 
 
 class SmsConversationItem(BaseModel):
@@ -389,6 +394,34 @@ class SmsConversationItem(BaseModel):
     last_message_body: str | None
     last_message_direction: Literal["inbound", "outbound"] | None
     opted_out_at: str | None
+    # Ownership-aware shared inbox (migration 089). assigned_operator_id is
+    # the EFFECTIVE conversation responsibility: explicit conversation
+    # assignment if set, otherwise the agent/buyer relationship owner.
+    assigned_operator_id: str | None = None
+    assigned_operator_name: str | None = None
+    assignment_source: str = "unassigned"  # conversation | relationship | unassigned
+    conversation_assigned_manually: bool = False
+    relationship_owner_operator_id: str | None = None
+    relationship_owner_name: str | None = None
+
+
+class SmsConversationAssignmentRequest(BaseModel):
+    """Body for PUT /api/sms/conversations/{id}/assignment."""
+
+    operator_id: Optional[str] = Field(
+        None,
+        description="Operator id to assign conversation responsibility to; null clears the override.",
+    )
+
+
+class SmsConversationAssignmentResponse(BaseModel):
+    """Updated conversation responsibility (never changes relationship owner)."""
+
+    id: str
+    assigned_operator_id: Optional[str] = None
+    assigned_operator_name: Optional[str] = None
+    assignment_source: str = "unassigned"
+    conversation_assigned_manually: bool = False
 
 
 class SmsListResponse(BaseModel):

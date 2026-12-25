@@ -191,8 +191,18 @@ class ServiceFakeDB:
     async def execute(self, query, *params):
         q = _norm(query)
         self.queries.append((query, params))
+        if q.startswith("INSERT INTO relationship_ownership_history"):
+            self.ownership_history = getattr(self, "ownership_history", [])
+            self.ownership_history.append(params)
+            return "INSERT 0 1"
+        if q.startswith("UPDATE buyers SET assigned_representative_id = $1, updated_at = $2"):
+            buyer = self.buyers.get(str(params[2]))
+            if buyer and buyer.get("assigned_representative_id") is None:
+                buyer["assigned_representative_id"] = params[0]
+                return "UPDATE 1"
+            return "UPDATE 0"
         if q.startswith("INSERT INTO events"):
-            if len(params) == 19:
+            if len(params) >= 19:
                 row = {
                     "id": params[0], "lead_id": params[1], "agent_id": params[2],
                     "buyer_id": params[3], "event_time": params[4],
@@ -207,6 +217,8 @@ class ServiceFakeDB:
                     "recurrence_canceled_at": params[16],
                     "recurrence_occurrence_date": params[17],
                     "assigned_operator_id": params[18],
+                    "assigned_by_operator_id": params[19] if len(params) > 19 else None,
+                    "assigned_at": params[20] if len(params) > 20 else None,
                     "deleted_at": None,
                 }
             else:
@@ -218,6 +230,8 @@ class ServiceFakeDB:
                     "created_at": params[8], "updated_at": params[9],
                     "organization_id": params[10],
                     "assigned_operator_id": params[11] if len(params) > 11 else None,
+                    "assigned_by_operator_id": params[12] if len(params) > 12 else None,
+                    "assigned_at": params[13] if len(params) > 13 else None,
                     "recurrence_id": None, "recurrence_start": None,
                     "recurrence_weekdays": None, "recurrence_times": None,
                     "recurrence_until": None, "recurrence_canceled_at": None,
@@ -250,8 +264,11 @@ class ServiceFakeDB:
         q = _norm(query)
         self.queries.append((query, params))
         if "FROM operators" in q and "ANY($1::TEXT[])" in q:
+            ids = set(params[0] or [])
+            usernames = set(params[1] or []) if len(params) > 1 else set()
             return [
-                op for oid, op in self.operators.items() if oid in set(params[0] or [])
+                op for oid, op in self.operators.items()
+                if oid in ids or op.get("username") in usernames
             ]
         raise AssertionError(f"Unexpected fetch: {q}")
 

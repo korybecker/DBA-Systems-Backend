@@ -143,10 +143,17 @@ class CalendarService:
             SELECT
                 e.id, e.event_time, e.status, e.lead_id, e.agent_id, e.buyer_id,
                 e.operator_id, e.assigned_operator_id,
+                e.assigned_by_operator_id, e.completed_by_operator_id,
                 COALESCE(
                     NULLIF(TRIM(COALESCE(ao.first_name, '') || ' ' || COALESCE(ao.last_name, '')), ''),
                     ao.username
                 ) AS assigned_operator_name,
+                NULLIF(TRIM(COALESCE(ab.first_name, '') || ' ' || COALESCE(ab.last_name, '')), '')
+                    AS assigned_by_operator_name,
+                NULLIF(TRIM(COALESCE(co.first_name, '') || ' ' || COALESCE(co.last_name, '')), '')
+                    AS completed_by_operator_name,
+                NULLIF(TRIM(COALESCE(creator.first_name, '') || ' ' || COALESCE(creator.last_name, '')), '')
+                    AS created_by_operator_name,
                 l.address, l.kanban_stage, l.owner_name, l.owner_phone,
                 l.owner_email, l.listed_price, l.lead_source,
                 e.outcome_notes AS lead_notes,
@@ -159,6 +166,9 @@ class CalendarService:
             LEFT JOIN agents a ON e.agent_id = a.id
             LEFT JOIN buyers b ON e.buyer_id = b.id
             LEFT JOIN operators ao ON e.assigned_operator_id = ao.id
+            LEFT JOIN operators ab ON e.assigned_by_operator_id = ab.id
+            LEFT JOIN operators co ON e.completed_by_operator_id = co.id
+            LEFT JOIN operators creator ON creator.username = e.operator_id
             WHERE e.event_time >= $1
               AND e.event_time < $2
               AND e.deleted_at IS NULL
@@ -188,6 +198,11 @@ class CalendarService:
                 "operator_id": row.get("operator_id"),
                 "assigned_operator_id": row.get("assigned_operator_id"),
                 "assigned_operator_name": row.get("assigned_operator_name"),
+                "assigned_by_operator_id": row.get("assigned_by_operator_id"),
+                "assigned_by_operator_name": row.get("assigned_by_operator_name"),
+                "completed_by_operator_id": row.get("completed_by_operator_id"),
+                "completed_by_operator_name": row.get("completed_by_operator_name"),
+                "created_by_operator_name": row.get("created_by_operator_name"),
                 "address": row["address"],
                 "kanban_stage": row["kanban_stage"], "owner_name": row["owner_name"],
                 "owner_phone": row["owner_phone"], "owner_email": row["owner_email"],

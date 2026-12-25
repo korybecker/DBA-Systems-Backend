@@ -140,6 +140,7 @@ async def create_event(
             # Appointments default to the creating operator unless the caller
             # picked someone else (any operator in the same org is allowed).
             assigned_operator_id=data.assigned_operator_id or current_user.get("operator_id"),
+            actor_operator_id=current_user.get("operator_id"),
         )
     except EventValidationError as exc:
         raise HTTPException(
@@ -231,6 +232,7 @@ async def update_event(
     service = EventService(get_db(request))
     event = await service.update_event(
         event_id, data, organization_id=current_user.get("organization_id"),
+        actor_operator_id=current_user.get("operator_id"),
         **_event_scope_kwargs(current_user),
     )
 

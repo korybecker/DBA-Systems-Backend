@@ -482,6 +482,7 @@ async def get_call_logs(
     lead_id: str = None,
     agent_id: str = None,
     buyer_id: str = None,
+    operator_id: str = None,
     current_user: dict = Depends(get_current_user),
 ):
     """
@@ -501,11 +502,31 @@ async def get_call_logs(
 
     db = get_db(request)
     operator_ids = await get_scoped_operator_ids(current_user, db)
+    operator_username = None
+    if operator_id:
+        if operator_ids is not None and operator_id not in operator_ids:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=create_problem_detail(
+                    403,
+                    "https://dba-system.example.com/errors/forbidden",
+                    "Forbidden",
+                    "You cannot filter activity by a representative outside your scope.",
+                    request.url.path,
+                ),
+            )
+        row = await db.fetchrow(
+            "SELECT username FROM operators WHERE id = $1 AND deleted_at IS NULL",
+            operator_id,
+        )
+        if row:
+            operator_username = row["username"]
     service = CallService(db)
     return await service.get_call_logs(
         lead_id=lead_id, agent_id=agent_id, buyer_id=buyer_id,
         operator_ids=operator_ids,
         organization_id=current_user.get("organization_id"),
+        operator_username=operator_username,
     )
 
 

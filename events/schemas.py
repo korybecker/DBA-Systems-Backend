@@ -172,6 +172,9 @@ class UpdateEventRequest(BaseModel):
     notes: Optional[str] = None
     event_time: Optional[str] = None
     status: Optional[str] = None
+    # Reassignment: explicit field presence (including null) changes the
+    # assignee. Creation attribution lives in operator_id and is never touched.
+    assigned_operator_id: Optional[str] = None
 
     @field_validator("status")
     @classmethod
@@ -196,6 +199,15 @@ class EventResponse(BaseModel):
     operator_id: Optional[str] = None
     assigned_operator_id: Optional[str] = None
     assigned_operator_name: Optional[str] = None
+    # Follow-up attribution (migration 089): Assigned By / Created By /
+    # Completed By are kept distinct from the assignee. Legacy rows stay NULL.
+    assigned_by_operator_id: Optional[str] = None
+    assigned_by_operator_name: Optional[str] = None
+    assigned_at: Optional[str] = None
+    completed_by_operator_id: Optional[str] = None
+    completed_by_operator_name: Optional[str] = None
+    completed_at: Optional[str] = None
+    created_by_operator_name: Optional[str] = None
     # Recurring-series fields: set on every instance of a series, None on
     # plain one-off events. recurrence_weekdays/times come back as parsed
     # JSON (list / dict) for direct UI consumption.

@@ -516,13 +516,16 @@ class FakeDB:
             if len(params) > 1 and params[1] and not self._org_visible(buyer.get("organization_id"), params[1]):
                 return None
             return {"id": m["id"], "provenance": m.get("provenance")}
-        if q.startswith(
-            "SELECT id, organization_id FROM operators WHERE id = $1 AND deleted_at IS NULL AND is_active = 1"
-        ):
+        if q.startswith("SELECT id, organization_id FROM operators WHERE id = $1 AND deleted_at IS NULL AND is_active = 1"):
             op = self.operators.get(params[0])
             if not op or op.get("deleted_at") is not None or op.get("is_active", 1) != 1:
                 return None
             return {"id": op["id"], "organization_id": op.get("organization_id")}
+        if "FROM operators WHERE id = $1" in q and "deleted_at IS NULL" in q:
+            op = self.operators.get(params[0])
+            if not op or op.get("deleted_at") is not None or op.get("is_active", 1) != 1:
+                return None
+            return dict(op)
         if q.startswith("SELECT id FROM buyers WHERE id = $1 AND deleted_at IS NULL"):
             row = self.buyers.get(params[0])
             if not row or row.get("deleted_at") is not None:
@@ -1075,6 +1078,10 @@ class FakeDB:
 
     async def execute(self, query, *params):
         q = self._normalize(query)
+        if q.startswith("INSERT INTO relationship_ownership_history"):
+            self.ownership_history = getattr(self, "ownership_history", [])
+            self.ownership_history.append(params)
+            return "INSERT 0 1"
         if q.startswith("UPDATE communication_suppressions SET scope = 'all'"):
             row = self.communication_suppressions.get(params[0])
             if row and row.get("scope") != "all":

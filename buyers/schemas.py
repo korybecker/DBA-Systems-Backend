@@ -730,6 +730,12 @@ class BuyerResponse(BaseModel):
     preferred_communication_method: Optional[str] = None
     assigned_representative_id: Optional[str] = None
     assigned_representative_name: Optional[str] = None
+    # Unified ownership aliases (relationship ownership for buyers is stored in
+    # the existing assigned_representative_id column — no competing field).
+    owner_operator_id: Optional[str] = None
+    owner_name: Optional[str] = None
+    notes_updated_by_operator_id: Optional[str] = None
+    notes_updated_by_name: Optional[str] = None
     typical_closing_timeframe: Optional[str] = None
     purchase_frequency: Optional[str] = None
     last_confirmed_acquisition_date: Optional[str] = None

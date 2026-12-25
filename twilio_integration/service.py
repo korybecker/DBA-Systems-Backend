@@ -1041,6 +1041,30 @@ class CallService:
                 "agent" if agent_id else ("buyer" if buyer_id else "prospect"), datetime.now(timezone.utc).isoformat(),
             )
 
+            # Protect the contact's dialer reservation for the duration of the
+            # live call: link the call_sid and extend expiry so an expired TTL
+            # can never release a contact that is actively being called.
+            try:
+                from dialer.service import DialerQueueService
+
+                entity_type = (
+                    "lead" if lead_id else ("agent" if agent_id else ("buyer" if buyer_id else None))
+                )
+                entity_id = str(lead_id or agent_id or buyer_id) if entity_type else None
+                if entity_type and entity_id and call_sid:
+                    await DialerQueueService(db).attach_active_call(
+                        entity_type=entity_type,
+                        entity_id=entity_id,
+                        operator_id=operator_row["id"],
+                        call_sid=call_sid,
+                        organization_id=operator_row.get("organization_id"),
+                    )
+            except Exception:
+                logger.exception(
+                    "Failed to attach dialer reservation to call %s (best-effort)",
+                    call_sid,
+                )
+
             # In-app notification (best-effort): managers/admins learn a team
             # member is on a live call, so the Live Call Monitor never depends
             # on the caller being on the dashboard. The caller is excluded,
@@ -1307,7 +1331,12 @@ class CallService:
             if not record_calls
             else f' timeout="15" record="record-from-answer" recordingStatusCallback="{_xml_attr(recording_callback)}" action="/api/twilio/webhooks/voice/fallback"'
         )
-        client_twiml = await self._inbound_client_dial_targets(organization_id)
+        client_twiml = await self._inbound_client_dial_targets(
+            organization_id,
+            preferred_username=await self._relationship_owner_username(
+                lead_id=lead_id, agent_id=agent_id, buyer_id=buyer_id
+            ),
+        )
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Dial{dial_attrs}>
@@ -1315,7 +1344,115 @@ class CallService:
     </Dial>
 </Response>"""
 
-    async def _inbound_client_dial_targets(self, organization_id: str | None) -> str:
+    async def _relationship_owner_username(
+        self,
+        *,
+        lead_id: str | None = None,
+        agent_id: str | None = None,
+        buyer_id: str | None = None,
+    ) -> str | None:
+        """
+        Resolve the relationship owner's username for preferential inbound
+        routing. Buyers reuse assigned_representative_id; leads inherit the
+        owner of their linked agent when present. Best-effort: any lookup
+        failure falls back to the existing org-wide ring.
+        """
+        try:
+            if agent_id:
+                row = await self.db.fetchrow(
+                    """
+                    SELECT o.username
+                    FROM agents a
+                    JOIN operators o ON o.id = a.owner_operator_id
+                    WHERE a.id = $1 AND a.deleted_at IS NULL
+                      AND o.deleted_at IS NULL AND COALESCE(o.is_active, 1) = 1
+                      AND COALESCE(o.receives_inbound_calls, 1) = 1
+                    """,
+                    agent_id,
+                )
+            elif buyer_id:
+                row = await self.db.fetchrow(
+                    """
+                    SELECT o.username
+                    FROM buyers b
+                    JOIN operators o ON o.id = b.assigned_representative_id
+                    WHERE b.id = $1 AND b.deleted_at IS NULL
+                      AND o.deleted_at IS NULL AND COALESCE(o.is_active, 1) = 1
+                      AND COALESCE(o.receives_inbound_calls, 1) = 1
+                    """,
+                    buyer_id,
+                )
+            elif lead_id:
+                row = await self.db.fetchrow(
+                    """
+                    SELECT o.username
+                    FROM leads l
+                    JOIN agents a ON a.id = l.agent_id AND a.deleted_at IS NULL
+                    JOIN operators o ON o.id = a.owner_operator_id
+                    WHERE l.id = $1 AND l.deleted_at IS NULL
+                      AND o.deleted_at IS NULL AND COALESCE(o.is_active, 1) = 1
+                      AND COALESCE(o.receives_inbound_calls, 1) = 1
+                    """,
+                    lead_id,
+                )
+            else:
+                row = None
+            return row["username"] if row else None
+        except Exception:
+            return None
+
+    async def _relationship_owner_id(
+        self,
+        *,
+        lead_id: str | None = None,
+        agent_id: str | None = None,
+        buyer_id: str | None = None,
+    ) -> str | None:
+        """Operator id of the relationship owner (for missed-call routing)."""
+        try:
+            if agent_id:
+                row = await self.db.fetchrow(
+                    """
+                    SELECT o.id
+                    FROM agents a
+                    JOIN operators o ON o.id = a.owner_operator_id
+                    WHERE a.id = $1 AND a.deleted_at IS NULL
+                      AND o.deleted_at IS NULL AND COALESCE(o.is_active, 1) = 1
+                    """,
+                    agent_id,
+                )
+            elif buyer_id:
+                row = await self.db.fetchrow(
+                    """
+                    SELECT o.id
+                    FROM buyers b
+                    JOIN operators o ON o.id = b.assigned_representative_id
+                    WHERE b.id = $1 AND b.deleted_at IS NULL
+                      AND o.deleted_at IS NULL AND COALESCE(o.is_active, 1) = 1
+                    """,
+                    buyer_id,
+                )
+            elif lead_id:
+                row = await self.db.fetchrow(
+                    """
+                    SELECT o.id
+                    FROM leads l
+                    JOIN agents a ON a.id = l.agent_id AND a.deleted_at IS NULL
+                    JOIN operators o ON o.id = a.owner_operator_id
+                    WHERE l.id = $1 AND l.deleted_at IS NULL
+                      AND o.deleted_at IS NULL AND COALESCE(o.is_active, 1) = 1
+                    """,
+                    lead_id,
+                )
+            else:
+                row = None
+            return row["id"] if row else None
+        except Exception:
+            return None
+
+    async def _inbound_client_dial_targets(
+        self, organization_id: str | None, preferred_username: str | None = None
+    ) -> str:
         """
         Build <Client> elements for inbound-call-eligible operators in the
         caller's organization.
@@ -1326,6 +1463,11 @@ class CallService:
         they are also excluded from has_online_operator). Unknown callers (no
         org) dial only TWILIO_DEFAULT_CLIENT_IDENTITY or the legacy "admin"
         seed identity so busy soft-reject disposition stays meaningful.
+
+        When the caller is a known contact whose relationship has an owner,
+        that owner is ordered first; every other eligible representative still
+        rings as fallback so coverage is preserved when the owner is
+        unavailable.
         """
         identities: list[str] = []
         seen: set[str] = set()
@@ -1352,8 +1494,16 @@ class CallService:
                 """,
                 organization_id,
             )
-            for row in rows:
-                _add(row["username"])
+            usernames = [row["username"] for row in rows if row.get("username")]
+            preferred = (preferred_username or "").strip()
+            if preferred:
+                matched = next(
+                    (u for u in usernames if u.lower() == preferred.lower()), None
+                )
+                if matched:
+                    _add(matched)
+            for username in usernames:
+                _add(username)
 
         if not identities:
             default_identity = (
@@ -1571,15 +1721,18 @@ class CallService:
             if org_row:
                 organization_id = org_row["organization_id"]
 
-        # In-app notification (best-effort): every active operator in the
-        # caller's org learns a call was missed or went to voicemail. Keyed
-        # on the call itself (dedupe per call_sid), so repeat callers notify
-        # again on every missed attempt. Emit failures never break the TwiML
-        # response.
+        # In-app notification (best-effort): the relationship owner receives
+        # the missed-call alert when the contact has one; otherwise every
+        # active operator in the org shares the callback. Keyed on the call
+        # itself (dedupe per call_sid), so repeat callers notify again on every
+        # missed attempt. Emit failures never break the TwiML response.
         if display_name is not None:
             try:
                 from notifications.service import NotificationService
 
+                owner_operator_id = await self._relationship_owner_id(
+                    lead_id=lead_id, agent_id=agent_id, buyer_id=buyer_id
+                )
                 await NotificationService(db).emit(
                     event_type="call.missed",
                     organization_id=organization_id,
@@ -1593,6 +1746,9 @@ class CallService:
                     entity_type="call",
                     entity_id=call_sid or str(uuid.uuid4()),
                     link=f"/leads/{lead_id}" if lead_id else None,
+                    recipient_operator_ids=(
+                        [owner_operator_id] if owner_operator_id else None
+                    ),
                 )
             except Exception:
                 logger.exception(
@@ -1764,6 +1920,7 @@ class CallService:
         buyer_id: str | None = None,
         operator_ids: list[str] | None = None,
         organization_id: str | None = None,
+        operator_username: str | None = None,
     ) -> list[dict]:
         """
         Fetch call logs for a specific Lead, Agent, or Buyer (newest first).
@@ -1815,9 +1972,22 @@ class CallService:
             )
             params.append(list(operator_ids))
             param_idx += 1
+        if operator_username:
+            where.append(f"operator_id = ${param_idx}")
+            params.append(operator_username)
+            param_idx += 1
 
         rows = await self.db.fetch(
-            f"SELECT * FROM call_logs WHERE {' AND '.join(where)} ORDER BY created_at DESC",
+            f"""
+            SELECT call_logs.*,
+                   (
+                       SELECT TRIM(COALESCE(o.first_name, '') || ' ' || COALESCE(o.last_name, ''))
+                       FROM operators o
+                       WHERE o.username = call_logs.operator_id AND o.deleted_at IS NULL
+                       LIMIT 1
+                   ) AS operator_name
+            FROM call_logs WHERE {' AND '.join(where)} ORDER BY created_at DESC
+            """,
             *params,
         )
         return [dict(row) for row in rows]
@@ -1892,6 +2062,17 @@ class CallService:
             await self.set_customer_call_sid(call_id, call_sid)
         elif event == "conference-end":
             await self.close_active_call(call_id)
+            try:
+                from dialer.service import DialerQueueService
+
+                await DialerQueueService(self.db).release_for_call_sid(
+                    session.get("agent_call_sid"), reason="call_ended"
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to release dialer reservation for ended conference %s (best-effort)",
+                    call_id,
+                )
 
     async def handle_customer_call_status(
         self,
@@ -1946,6 +2127,22 @@ class CallService:
                 WHERE call_sid = $2 AND COALESCE(duration, 0) < $1
                 """,
                 duration, agent_call_sid,
+            )
+
+        # The customer leg is done; release the contact reservation. The
+        # session stays active until the conference-end webhook (or the stale
+        # sweep), and allocation also checks active_call_sessions, so a second
+        # representative still cannot call a contact whose call is live.
+        try:
+            from dialer.service import DialerQueueService
+
+            await DialerQueueService(self.db).release_for_call_sid(
+                agent_call_sid, reason="call_completed"
+            )
+        except Exception:
+            logger.exception(
+                "Failed to release dialer reservation for completed call %s (best-effort)",
+                call_id,
             )
 
         conference_sid = session.get("conference_sid")
