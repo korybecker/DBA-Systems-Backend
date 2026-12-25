@@ -13,7 +13,7 @@ import os
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 
-from core.deps import get_db, get_current_user, require_manager_or_admin
+from core.deps import get_db, get_current_user, require_manager_or_admin, require_not_demo
 from core.errors import problem as create_problem_detail
 from .schemas import (
     DraftOfferRequest,
@@ -139,7 +139,7 @@ def _assert_can_execute_contract(current_user: dict, instance: str) -> None:
 async def draft_offer(
     req: DraftOfferRequest,
     request: Request,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_not_demo),
 ):
     """
     Review-and-Trigger draft path: compile the Jinja HTML, render a flat PDF
@@ -163,7 +163,7 @@ async def draft_offer(
 async def send_offer(
     req: SendOfferRequest,
     request: Request,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_not_demo),
 ):
     """
     Official signature path: render the token-bearing contract, extract
@@ -190,7 +190,7 @@ async def send_offer(
 async def preview_offer(
     req: PreviewOfferRequest,
     request: Request,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_not_demo),
 ):
     """
     Pure preview path: render the contract PDF in RAM and stream it inline —
@@ -226,6 +226,7 @@ async def template_source(
     req: TemplateSourceRequest,
     request: Request,
     current_user: dict = Depends(require_manager_or_admin),
+    _live: dict = Depends(require_not_demo),
 ):
     """
     Return the untouched base template source a given deal configuration would

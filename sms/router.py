@@ -38,7 +38,7 @@ from fastapi import (
     status,
 )
 
-from core.deps import ROLE_ADMIN, get_current_user, get_db, require_admin
+from core.deps import ROLE_ADMIN, get_current_user, get_db, require_admin, require_not_demo
 from core.errors import not_found, problem as create_problem_detail
 from sms.schemas import (
     SmsBatchRequest,
@@ -287,7 +287,7 @@ def _send_scope_gate(request: Request, user: dict, kind: str) -> None:
 async def send_sms(
     request: Request,
     data: SmsSendRequest,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_not_demo),
 ):
     """
     POST /api/sms  {entity_kind, entity_id, body?, media_ids?}
@@ -343,7 +343,7 @@ async def send_sms(
 async def upload_sms_media(
     request: Request,
     file: UploadFile = File(...),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_not_demo),
 ):
     """
     POST /api/sms/media  (multipart, field `file`)
@@ -433,7 +433,7 @@ async def send_sms_batch(
     request: Request,
     data: SmsBatchRequest,
     background_tasks: BackgroundTasks,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_not_demo),
 ):
     """
     POST /api/sms/batch  {template_key | body, recipients, list_ids?, include_all_contacts?}

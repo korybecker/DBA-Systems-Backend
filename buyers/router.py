@@ -97,6 +97,7 @@ from core.deps import (
     get_db,
     require_admin,
     require_buyer_access,
+    require_not_demo,
     require_prospect_access,
 )
 from core.errors import problem as create_problem_detail
@@ -385,6 +386,7 @@ async def trigger_blast(
     lead_id: str,
     data: BlastTriggerRequest,
     current_user: dict = Depends(require_admin),
+    _live: dict = Depends(require_not_demo),
 ):
     """
     POST /api/buyers/blasts/{lead_id}
@@ -554,6 +556,7 @@ async def approve_blast(
     background_tasks: BackgroundTasks,
     data: Optional[BlastApproveRequest] = None,
     current_user: dict = Depends(require_admin),
+    _live: dict = Depends(require_not_demo),
 ):
     """
     POST /api/buyers/blasts/{blast_id}/approve

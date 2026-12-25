@@ -49,7 +49,7 @@ async def list_markets(
     Per SYSTEM_DESIGN.md GET /api/markets.
     """
     service = MarketService(get_db(request))
-    markets = await service.get_markets()
+    markets = await service.get_markets(organization_id=current_user.get("organization_id"))
 
     return MarketListResponse(
         items=[MarketResponse(**m) for m in markets]
@@ -80,6 +80,7 @@ async def create_market(
         median_price=data.median_price,
         is_active=data.is_active,
         platform_config=data.platform_config,
+        organization_id=current_user.get("organization_id"),
     )
     return MarketResponse(**market)
 

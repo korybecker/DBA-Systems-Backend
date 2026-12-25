@@ -12,6 +12,7 @@ import logging
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, Query, status
 
 from auth.service import AuthService
+from core.demo import DEMO_ORG_ID
 from core.deps import (
     ROLE_ADMIN,
     get_db,
@@ -20,6 +21,7 @@ from core.deps import (
     has_agent_access,
     has_buyer_access,
     has_prospect_access,
+    require_not_demo,
 )
 from core.errors import problem as create_problem_detail, not_found
 from .schemas import (
@@ -76,7 +78,7 @@ def _require_call_domain_scope(
 
 
 @router.get("/token")
-async def get_voice_token(current_user: dict = Depends(get_current_user)):
+async def get_voice_token(current_user: dict = Depends(require_not_demo)):
     """
     Provides the WebRTC token for the Preact frontend.
 
@@ -392,7 +394,9 @@ async def caller_lookup(
     Protected: returns CRM PII, so a valid operator JWT is required (P0-2).
     """
     service = CallService(get_db(request))
-    return await service.caller_lookup(phone)
+    return await service.caller_lookup(
+        phone, organization_id=current_user.get("organization_id")
+    )
 
 @router.post("/webhooks/recording")
 async def recording_webhook(
@@ -509,7 +513,7 @@ async def get_call_logs(
 async def initiate_mock_call(
     req: MockCallRequest,
     request: Request,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_not_demo),
 ):
     """
     Simulated outbound call for dev / zero-cost environments.
@@ -616,7 +620,7 @@ async def attribute_inbound_call(
 async def disposition_cleanup(
     req: DispositionCleanupRequest,
     request: Request,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_not_demo),
 ):
     """
     Called after dispositioning. If disposition is No Answer,
@@ -715,6 +719,20 @@ async def get_recording_audio(
         "agent_dialer_access": bool(operator_row.get("agent_dialer_access", 0)),
         "buyer_dialer_access": bool(operator_row.get("buyer_dialer_access", 0)),
     }
+
+    # Demo accounts are read-only: never proxy Twilio recordings (which would
+    # also expose shared-pool recordings via the NULL-org fallback below).
+    if identity.get("organization_id") == DEMO_ORG_ID:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/demo-restricted",
+                title="Demo Account Restricted",
+                detail="This action is disabled for the read-only demo account.",
+                instance=f"/api/twilio/recordings/{recording_sid}/audio",
+            ),
+        )
 
     # Forward Range header if browser is seeking through the audio
     range_header = request.headers.get("range") if "range" in request.headers else None

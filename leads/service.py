@@ -27,6 +27,7 @@ import asyncpg
 from agents.service import AgentService
 from core.address import parse_address_market
 from core.db import transaction
+from core.demo import DEMO_ORG_ID
 from core.email import (
     AGENT_EMAIL_STATUS_UNKNOWN,
     AGENT_EMAIL_STATUS_UNVERIFIED,
@@ -1074,7 +1075,10 @@ class LeadService:
         org_clause = ""
         params: list = [clean_id]
         if organization_id:
-            org_clause = " AND (organization_id IS NULL OR organization_id = $2)"
+            org_clause = (
+                " AND (organization_id = $2 OR (organization_id IS NULL AND "
+                f"$2 <> '{DEMO_ORG_ID}'))"
+            )
             params.append(organization_id)
         row = await self.db.fetchrow(
             "SELECT id, name, list_type, is_buyer_list FROM campaign_lists "

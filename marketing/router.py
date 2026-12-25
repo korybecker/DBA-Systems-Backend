@@ -32,7 +32,7 @@ from fastapi import (
 )
 from fastapi.responses import HTMLResponse
 
-from core.deps import get_db, require_admin
+from core.deps import get_db, require_admin, require_not_demo
 from core.errors import not_found, problem as create_problem_detail
 from core.ratelimit import rate_limit
 from marketing.schemas import (
@@ -552,6 +552,7 @@ async def send_entry_document_envelope(
     document_id: str,
     payload: MarketingEnvelopeSendRequest,
     current_user: dict = Depends(require_admin),
+    _live: dict = Depends(require_not_demo),
 ):
     """
     POST /api/marketing/entries/{id}/documents/{documentId}/send-envelope.
@@ -637,6 +638,7 @@ async def send_entry(
     payload: MarketingSendRequest,
     background_tasks: BackgroundTasks,
     current_user: dict = Depends(require_admin),
+    _live: dict = Depends(require_not_demo),
 ):
     """
     POST /api/marketing/entries/{id}/send — 202 Accepted (task-queue contract).
@@ -678,6 +680,7 @@ async def send_test(
     payload: MarketingTestSendRequest,
     background_tasks: BackgroundTasks,
     current_user: dict = Depends(require_admin),
+    _live: dict = Depends(require_not_demo),
 ):
     """
     POST /api/marketing/entries/{id}/send-test — 202 Accepted.

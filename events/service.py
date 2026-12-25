@@ -163,6 +163,34 @@ class EventService:
                 "Polymorphic event must have exactly one owner: "
                 "either lead_id, agent_id, or buyer_id."
             )
+        if data.lead_id is not None:
+            lead = await self.db.fetchrow(
+                """
+                SELECT id FROM leads
+                WHERE id = $1 AND deleted_at IS NULL
+                  AND ($2::TEXT IS NULL OR organization_id = $2)
+                """,
+                data.lead_id,
+                organization_id,
+            )
+            if lead is None:
+                raise EventOwnerUnavailableError(
+                    "Lead not found or unavailable."
+                )
+        if data.agent_id is not None:
+            agent = await self.db.fetchrow(
+                """
+                SELECT id FROM agents
+                WHERE id = $1 AND deleted_at IS NULL
+                  AND ($2::TEXT IS NULL OR organization_id = $2)
+                """,
+                data.agent_id,
+                organization_id,
+            )
+            if agent is None:
+                raise EventOwnerUnavailableError(
+                    "Agent not found or unavailable."
+                )
         if data.buyer_id is not None:
             buyer = await BuyerService(self.db).get_active_buyer_reference(
                 data.buyer_id, organization_id

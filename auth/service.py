@@ -127,7 +127,8 @@ class AuthService:
                 o.email, o.first_name, o.last_name, o.role, o.organization_id,
                 o.is_active, o.prospect_dialer_access, o.agent_dialer_access,
                 o.buyer_dialer_access,
-                org.name AS organization_name, org.is_approved AS organization_is_approved
+                org.name AS organization_name, org.is_approved AS organization_is_approved,
+                COALESCE(org.is_demo, 0) AS organization_is_demo
             FROM operators o
             LEFT JOIN organizations org ON org.id = o.organization_id
             WHERE (LOWER(o.username) = LOWER($1) OR LOWER(o.email) = LOWER($1))
@@ -180,7 +181,8 @@ class AuthService:
                 TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name,
                 o.prospect_dialer_access, o.agent_dialer_access,
                 o.buyer_dialer_access,
-                org.name AS organization_name, org.is_approved AS organization_is_approved
+                org.name AS organization_name, org.is_approved AS organization_is_approved,
+                COALESCE(org.is_demo, 0) AS organization_is_demo
             FROM operators o
             LEFT JOIN organizations org ON org.id = o.organization_id
             LEFT JOIN operators m ON m.id = o.manager_id

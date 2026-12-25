@@ -140,6 +140,9 @@ class FakeEventsDB:
         if "FROM events WHERE id = $1" in query:
             # Plain event SELECT (create_event echo) — not needed by assertions.
             return None
+        if "SELECT id FROM leads" in query or "SELECT id FROM agents" in query:
+            # Ownership validation lookup in EventService._validate_owner.
+            return {"id": params[0]}
         if "ORDER BY event_time ASC LIMIT 1" in query:
             cands = [r for r in self.rows if r["recurrence_id"] == params[0] and not r.get("deleted_at")]
             if not cands:
@@ -387,10 +390,14 @@ def test_create_plain_event_has_no_recurrence_columns():
             organization_id="org-1",
         )
         # Plain path inserts 12 columns (incl. buyer_id + assignee, no recurrence), then SELECTs back.
-        insert_query, params = db.queries[0]
+        insert_query, params = next(
+            (q, p) for q, p in db.queries if "INSERT INTO events" in q
+        )
         assert "INSERT INTO events" in insert_query
         assert len(params) == 12
-        select_query, _ = db.queries[1]
+        select_query, _ = next(
+            (q, p) for q, p in db.queries if "recurrence_id" in q and q.lstrip().startswith("SELECT")
+        )
         assert "recurrence_id" in select_query
 
     asyncio.run(run())

@@ -22,6 +22,7 @@ from typing import Literal, Optional
 
 import asyncpg
 
+from core.demo import DEMO_ORG_ID
 from leads.constants import PIPELINE_LANES, PIPELINE_SKIP_EDGES, STAGE_ORDER
 
 Period = Literal["daily", "weekly", "monthly", "yearly", "all"]
@@ -244,13 +245,20 @@ class AnalyticsService:
         calls_org = ""
         calls_params: list = [start, end]
         if organization_id:
-            calls_org = """
+            # The read-only demo tenant must never ingest unattributed rows
+            # from the live tenant; real orgs keep the legacy shared-inbound
+            # visibility.
+            unattributed = (
+                " OR (operator_id IS NULL AND lead_id IS NULL AND agent_id IS NULL AND buyer_id IS NULL)"
+                if organization_id != DEMO_ORG_ID
+                else ""
+            )
+            calls_org = f"""
               AND (
                     operator_id IN (SELECT username FROM operators WHERE organization_id = $3)
                  OR lead_id IN (SELECT id FROM leads WHERE organization_id = $3)
                  OR agent_id IN (SELECT id FROM agents WHERE organization_id = $3)
-                 OR buyer_id IN (SELECT id FROM buyers WHERE organization_id = $3)
-                 OR (operator_id IS NULL AND lead_id IS NULL AND agent_id IS NULL AND buyer_id IS NULL)
+                 OR buyer_id IN (SELECT id FROM buyers WHERE organization_id = $3){unattributed}
               )"""
             calls_params.append(organization_id)
 
@@ -379,7 +387,12 @@ class AnalyticsService:
         sms_org = ""
         sms_params: list = [start, end]
         if organization_id:
-            sms_org = " AND (lead_id IN (SELECT id FROM leads WHERE organization_id = $3) OR lead_id IS NULL)"
+            if organization_id == DEMO_ORG_ID:
+                # Demo analytics only count its own seeded dummy messages;
+                # unattributed global message_logs rows must not leak in.
+                sms_org = " AND lead_id IN (SELECT id FROM leads WHERE organization_id = $3)"
+            else:
+                sms_org = " AND (lead_id IN (SELECT id FROM leads WHERE organization_id = $3) OR lead_id IS NULL)"
             sms_params.append(organization_id)
 
         # 'delivered' is still a successful send; only the terminal 'failed'

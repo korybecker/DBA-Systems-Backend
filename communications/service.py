@@ -16,6 +16,7 @@ from typing import Optional
 
 import asyncpg
 
+from core.demo import DEMO_ORG_ID
 from communications.eligibility import (
     CommunicationEligibilityService,
     get_policy,
@@ -183,12 +184,14 @@ class CommunicationService:
                 "ORDER BY created_at DESC LIMIT 500"
             )
         else:
+            # Demo orgs never see global (organization_id NULL) suppressions.
+            shared_clause = "organization_id = $1" if organization_id == DEMO_ORG_ID else "(organization_id IS NULL OR organization_id = $1)"
             rows = await self.db.fetch(
                 "SELECT id, organization_id, channel, scope, address_key, reason, "
                 "source, source_entity_type, source_entity_id, created_at, expires_at "
                 "FROM communication_suppressions "
                 "WHERE revoked_at IS NULL "
-                "AND (organization_id IS NULL OR organization_id = $1) "
+                f"AND {shared_clause} "
                 "ORDER BY created_at DESC LIMIT 500",
                 organization_id,
             )

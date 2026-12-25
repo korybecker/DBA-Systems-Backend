@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Request
 
 from apikeys.schemas import ApiKeyCreateRequest, ApiKeyCreateResponse, ApiKeySummary
 from apikeys.service import ApiKeysService, KeyLimitExceededError, MAX_ACTIVE_KEYS
-from core.deps import get_db, get_current_user
+from core.deps import get_db, get_current_user, require_not_demo
 from core.errors import problem as create_problem_detail, not_found
 
 
@@ -57,7 +57,7 @@ async def list_api_keys(
 async def create_api_key(
     request: Request,
     data: ApiKeyCreateRequest,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_not_demo),
 ):
     """
     POST /api/api-keys
