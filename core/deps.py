@@ -44,6 +44,15 @@ import asyncpg
 
 from auth.service import AuthService
 from core.demo import DEMO_ORG_ID
+from core.training import (
+    TRAINING_ALLOWED_EXACT_PATHS,
+    TRAINING_ALLOWED_PREFIXES,
+    TRAINING_CONTEXT_ALLOWED_PREFIXES,
+    TRAINING_CONTEXT_HEADER,
+    is_training_org,
+    is_training_restricted,
+    training_org_id,
+)
 
 # HTTP Bearer security scheme - auto_error=False allows manual 401 handling
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -123,7 +132,9 @@ async def get_current_user(request: Request) -> dict:
         SELECT id, username, role, organization_id, is_active,
                first_name, last_name, email,
                prospect_dialer_access, agent_dialer_access,
-               buyer_dialer_access
+               buyer_dialer_access,
+               training_required, training_qualified_at,
+               training_retraining_required
         FROM operators
         WHERE LOWER(username) = LOWER($1) AND deleted_at IS NULL
         """,
@@ -143,10 +154,22 @@ async def get_current_user(request: Request) -> dict:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    training_required = bool(operator.get("training_required", 0))
+    training_qualified_at = operator.get("training_qualified_at")
+    training_retraining_required = bool(
+        operator.get("training_retraining_required", 0)
+    )
+    training_restricted = is_training_restricted(
+        operator["role"],
+        training_required,
+        training_qualified_at,
+        training_retraining_required,
+    )
+
     # Return the decoded identity so downstream handlers can attribute
     # activity to the operator (JWT `sub` = username) for analytics, plus the
     # live role/scope fields for permission-aware endpoints.
-    return {
+    identity = {
         "authenticated": True,
         "sub": operator["username"],
         "username": operator["username"],
@@ -159,6 +182,13 @@ async def get_current_user(request: Request) -> dict:
         "prospect_dialer_access": bool(operator["prospect_dialer_access"]),
         "agent_dialer_access": bool(operator["agent_dialer_access"]),
         "buyer_dialer_access": bool(operator.get("buyer_dialer_access", 0)),
+        # DBA Academy onboarding state (migration 090). Existing accounts
+        # default to training_required=0 so their access is unchanged.
+        "training_required": training_required,
+        "training_qualified_at": training_qualified_at,
+        "training_retraining_required": training_retraining_required,
+        "training_restricted": training_restricted,
+        "is_training_context": False,
         # Demo organizations are sandboxed to seeded dummy data and blocked
         # from outbound side effects (require_not_demo). The seeded demo org id
         # is canonical; organization_is_demo allows fakes/rows that carry the
@@ -166,6 +196,65 @@ async def get_current_user(request: Request) -> dict:
         "is_demo": bool(operator.get("organization_is_demo", 0))
         or operator.get("organization_id") == DEMO_ORG_ID,
     }
+
+    if training_restricted:
+        path = request.url.path
+        if _is_training_path_allowed(path):
+            return identity
+
+        context_requested = (
+            request.headers.get(TRAINING_CONTEXT_HEADER, "").strip().lower()
+            in ("1", "true", "yes")
+        )
+        if context_requested and _is_training_context_path(path):
+            # Reuse production CRM endpoints safely by swapping the identity's
+            # organization to the employee's isolated sandbox organization.
+            # Production rows are unreachable; outbound/admin/analytics paths
+            # are not on the training-context allowlist.
+            from db.training_seed import ensure_training_environment
+
+            sandbox_org = training_org_id(operator["id"])
+            await ensure_training_environment(
+                db, operator["id"], operator["organization_id"]
+            )
+            identity["production_organization_id"] = operator["organization_id"]
+            identity["organization_id"] = sandbox_org
+            identity["training_sandbox_organization_id"] = sandbox_org
+            identity["is_training_context"] = True
+            return identity
+
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "type": "https://dba-system.example.com/errors/training-required",
+                "title": "Training Required",
+                "status": 403,
+                "detail": (
+                    "Complete your required DBA Academy training before "
+                    "accessing production features."
+                ),
+                "instance": path,
+            },
+        )
+
+    return identity
+
+
+def _path_matches_prefix(path: str, prefix: str) -> bool:
+    return path == prefix or path.startswith(prefix.rstrip("/") + "/")
+
+
+def _is_training_path_allowed(path: str) -> bool:
+    if path in TRAINING_ALLOWED_EXACT_PATHS:
+        return True
+    return any(_path_matches_prefix(path, prefix) for prefix in TRAINING_ALLOWED_PREFIXES)
+
+
+def _is_training_context_path(path: str) -> bool:
+    return any(
+        _path_matches_prefix(path, prefix)
+        for prefix in TRAINING_CONTEXT_ALLOWED_PREFIXES
+    )
 
 
 async def require_admin(
@@ -236,6 +325,22 @@ async def require_not_demo(
                 "instance": request.url.path,
             },
         )
+    # Defense in depth for DBA Academy training mode: even if a training
+    # context request reaches a side-effecting endpoint, outbound actions are
+    # never allowed from an isolated sandbox.
+    if current_user.get("is_training_context") or is_training_org(
+        current_user.get("organization_id")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "type": "https://dba-system.example.com/errors/training-restricted",
+                "title": "Training Mode Restricted",
+                "status": 403,
+                "detail": "This action is unavailable in training mode.",
+                "instance": request.url.path,
+            },
+        )
     return current_user
 
 
@@ -283,6 +388,8 @@ def has_prospect_access(current_user: dict) -> bool:
     """
     if current_user.get("role") == ROLE_ADMIN:
         return True
+    if current_user.get("is_training_context"):
+        return True
     return bool(current_user.get("prospect_dialer_access", False))
 
 
@@ -295,12 +402,16 @@ def has_buyer_access(current_user: dict) -> bool:
     """
     if current_user.get("role") == ROLE_ADMIN:
         return True
+    if current_user.get("is_training_context"):
+        return True
     return bool(current_user.get("buyer_dialer_access", False))
 
 
 def has_agent_access(current_user: dict) -> bool:
     """Return True when the identity may access agent-scoped data."""
     if current_user.get("role") == ROLE_ADMIN:
+        return True
+    if current_user.get("is_training_context"):
         return True
     return bool(current_user.get("agent_dialer_access", False))
 
@@ -317,6 +428,11 @@ def _require_scope(
     list-claiming rule); every other role needs its scope flag set.
     """
     if current_user.get("role") == ROLE_ADMIN:
+        return current_user
+    # Isolated training sandbox: training-restricted employees may explore
+    # CRM-like surfaces against their sandbox regardless of production scopes;
+    # qualification never alters their production scope flags.
+    if current_user.get("is_training_context"):
         return current_user
     if not current_user.get(scope_field, False):
         raise HTTPException(

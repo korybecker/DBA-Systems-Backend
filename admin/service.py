@@ -99,6 +99,64 @@ def _display_name(row: dict) -> str:
     return full or row.get("username") or "Unknown"
 
 
+def _default_training_fields(
+    *,
+    training_required: bool = False,
+    status: Optional[str] = None,
+    qualified_at: Optional[str] = None,
+    retraining_required: bool = False,
+) -> dict:
+    effective_status = status or ("awaiting_configuration" if training_required else "not_required")
+    labels = {
+        "not_required": "Not Required",
+        "awaiting_configuration": "Awaiting Configuration",
+        "not_started": "Not Started",
+        "in_progress": "In Progress",
+        "completed": "Completed",
+        "retraining_required": "Retraining Required",
+    }
+    return {
+        "training_required": bool(training_required),
+        "training_status": effective_status,
+        "training_status_label": labels.get(effective_status, "Not Required"),
+        "training_completion_percent": 0,
+        "training_qualified_at": qualified_at,
+        "training_retraining_required": bool(retraining_required),
+        "training_awaiting_configuration": effective_status == "awaiting_configuration",
+        "training_restricted": bool(training_required) and effective_status != "completed",
+        "assigned_program_ids": [],
+    }
+
+
+async def _training_fields_for_employee(
+    db,
+    employee_id: str,
+    organization_id: Optional[str],
+    fallback: Optional[dict] = None,
+) -> dict:
+    """Best-effort Academy training summary annotation for team responses."""
+    try:
+        from academy.service import AcademyService
+
+        service = AcademyService(db)
+        summary = await service.get_operator_training_status(
+            employee_id, organization_id
+        )
+        return {
+            "training_required": summary["training_required"],
+            "training_status": summary["status"],
+            "training_status_label": summary["status_label"],
+            "training_completion_percent": summary["completion_percent"],
+            "training_qualified_at": summary["qualified_at"],
+            "training_retraining_required": summary["retraining_required"],
+            "training_awaiting_configuration": summary["awaiting_configuration"],
+            "training_restricted": summary["restricted"],
+            "assigned_program_ids": [p["id"] for p in summary.get("programs", [])],
+        }
+    except Exception:
+        return fallback or _default_training_fields()
+
+
 class AdminService:
     """Service class for team-management database operations."""
 
@@ -173,6 +231,8 @@ class AdminService:
                    o.is_active, o.prospect_dialer_access, o.agent_dialer_access,
                    o.buyer_dialer_access, o.receives_inbound_calls,
                    o.created_at, o.manager_id,
+                   o.training_required, o.training_qualified_at,
+                   o.training_retraining_required,
                    TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name
             FROM operators o
             LEFT JOIN operators m ON m.id = o.manager_id
@@ -204,6 +264,18 @@ class AdminService:
         employees = []
         for row in rows:
             emp = dict(row)
+            training = await _training_fields_for_employee(
+                self.db,
+                emp["id"],
+                emp.get("organization_id", organization_id),
+                fallback=_default_training_fields(
+                    training_required=bool(emp.get("training_required", 0)),
+                    qualified_at=emp.get("training_qualified_at"),
+                    retraining_required=bool(
+                        emp.get("training_retraining_required", 0)
+                    ),
+                ),
+            )
             employees.append(
                 {
                     "id": emp["id"],
@@ -222,6 +294,7 @@ class AdminService:
                     "manager_name": emp.get("manager_name") or None,
                     "claimed_lists": claims_by_user.get(emp["id"], []),
                     "created_at": emp["created_at"],
+                    **training,
                 }
             )
         return employees
@@ -240,6 +313,7 @@ class AdminService:
         buyer_dialer_access: bool = False,
         created_by_operator_id: Optional[str] = None,
         created_by_username: Optional[str] = None,
+        program_ids: Optional[list[str]] = None,
     ) -> dict:
         """Create an employee account in the admin's organization."""
         email = email.strip().lower()
@@ -280,11 +354,12 @@ class AdminService:
                         id, username, password_hash, created_at, deleted_at,
                         email, first_name, last_name, role, organization_id,
                         is_active, prospect_dialer_access, agent_dialer_access,
-                        manager_id, buyer_dialer_access
+                        manager_id, buyer_dialer_access, training_required
                     )
                     VALUES ($1, $2, $3, $4, NULL,
                             $5, $6, $7, $8, $9,
-                            1, $10, $11, $12, $13)
+                            1, $10, $11, $12, $13,
+                            CASE WHEN $8 = 'admin' THEN 0 ELSE 1 END)
                     """,
                     operator_id, email, password_hash, now,
                     email, first_name.strip(), last_name.strip(), role, organization_id,
@@ -293,6 +368,19 @@ class AdminService:
                     manager_id,
                     1 if buyer_dialer_access else 0,
                 )
+                if program_ids:
+                    # New employee accounts are enrolled in mandatory training
+                    # with the admin-selected programs. The Academy service
+                    # owns enrollment rows and qualification state.
+                    from academy.service import AcademyService
+
+                    await AcademyService(conn).admin_set_enrollments(
+                        operator_id,
+                        organization_id,
+                        list(program_ids),
+                        training_required=True,
+                        assigned_by_operator_id=created_by_operator_id,
+                    )
                 await _record_admin_audit(
                     conn,
                     organization_id=organization_id,
@@ -309,6 +397,8 @@ class AdminService:
                         "buyer_dialer_access": bool(buyer_dialer_access),
                         "manager_id": manager_id,
                         "receives_inbound_calls": True,
+                        "training_required": role != "admin",
+                        "program_ids": list(program_ids or []),
                     },
                 )
 
@@ -332,6 +422,17 @@ class AdminService:
                 operator_id,
             )
 
+        training_required_default = role != "admin"
+        training_fields = await _training_fields_for_employee(
+            self.db,
+            operator_id,
+            organization_id,
+            fallback=_default_training_fields(
+                training_required=training_required_default,
+                qualified_at=None,
+                retraining_required=False,
+            ),
+        )
         return {
             "id": operator_id,
             "first_name": first_name.strip(),
@@ -349,6 +450,7 @@ class AdminService:
             "manager_name": manager_name,
             "claimed_lists": [],
             "created_at": now,
+            **training_fields,
         }
 
     async def update_employee(
@@ -365,6 +467,9 @@ class AdminService:
         manager_id: Optional[str] = None,
         manager_id_set: bool = False,
         requesting_admin_username: Optional[str] = None,
+        program_ids: Optional[list[str]] = None,
+        training_required: Optional[bool] = None,
+        require_retraining: Optional[bool] = None,
     ) -> dict:
         """
         Update an employee's activation state, role, scopes, or manager.
@@ -560,6 +665,45 @@ class AdminService:
                     employee_id,
                 )
 
+        if program_ids is not None or training_required is not None:
+            from academy.service import AcademyError, AcademyService
+
+            try:
+                await AcademyService(self.db).admin_set_enrollments(
+                    employee_id,
+                    emp.get("organization_id") or organization_id,
+                    list(program_ids or []),
+                    training_required=training_required,
+                    assigned_by_operator_id=requesting_admin_id,
+                )
+            except AcademyError as exc:
+                raise ValueError(str(exc))
+        if require_retraining:
+            from academy.service import AcademyError, AcademyService
+
+            try:
+                await AcademyService(self.db).admin_require_retraining(
+                    employee_id,
+                    emp.get("organization_id") or organization_id,
+                    note="Retraining required by administrator.",
+                    actor_operator_id=requesting_admin_id,
+                )
+            except AcademyError as exc:
+                raise ValueError(str(exc))
+
+        training_fields = await _training_fields_for_employee(
+            self.db,
+            employee_id,
+            emp.get("organization_id") or organization_id,
+            fallback=_default_training_fields(
+                training_required=bool(emp.get("training_required", 0)),
+                qualified_at=emp.get("training_qualified_at"),
+                retraining_required=bool(
+                    emp.get("training_retraining_required", 0)
+                ),
+            ),
+        )
+
         return {
             "id": emp["id"],
             "first_name": emp.get("first_name"),
@@ -580,6 +724,7 @@ class AdminService:
                 for c in claim_rows
             ],
             "created_at": emp["created_at"],
+            **training_fields,
         }
 
     # ── Administrative audit trail (Task 0.8 §13) ────────────────────────────
