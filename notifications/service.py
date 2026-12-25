@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 import asyncpg
+from core.training import is_training_org
 
 from core.models import DEFAULT_ORG_ID
 from notifications.schemas import (
@@ -89,6 +90,10 @@ class NotificationService:
         reduce actual inserted rows inside the DB), or 0 when suppressed /
         unknown / failed — never raises.
         """
+        if is_training_org(organization_id):
+            # Training sandbox actions must never produce notifications for
+            # production operators.
+            return 0
         entry = NOTIFICATION_CATALOG.get(event_type)
         if entry is None:
             logger.warning(

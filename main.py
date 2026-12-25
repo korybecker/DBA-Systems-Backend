@@ -55,6 +55,7 @@ from sms.service import backfill_unknown_agent_conversations
 from facebook_leads.router import router as facebook_leads_router
 from marketing.router import router as marketing_router
 from sourcing.router import router as sourcing_router
+from academy.router import router as academy_router
 
 
 # Global database pool for the app
@@ -323,6 +324,7 @@ app.include_router(sms_router)
 app.include_router(facebook_leads_router)
 app.include_router(marketing_router)
 app.include_router(sourcing_router)
+app.include_router(academy_router)
 
 @app.get("/")
 async def root():

@@ -93,6 +93,7 @@ async def create_employee(
             manager_id=data.manager_id,
             created_by_operator_id=current_user.get("operator_id"),
             created_by_username=current_user.get("username") or current_user.get("sub"),
+            program_ids=data.program_ids,
         )
     except EmailTakenError:
         raise HTTPException(
@@ -164,6 +165,9 @@ async def update_employee(
             manager_id=patch_fields.get("manager_id"),
             manager_id_set="manager_id" in patch_fields,
             requesting_admin_username=current_user.get("username") or current_user.get("sub"),
+            program_ids=patch_fields.get("program_ids"),
+            training_required=patch_fields.get("training_required"),
+            require_retraining=patch_fields.get("require_retraining"),
         )
     except EmployeeNotFoundError:
         raise HTTPException(

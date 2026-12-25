@@ -82,6 +82,14 @@ class EmployeeCreateRequest(BaseModel):
             "operator with the manager or admin role in the same organization."
         ),
     )
+    program_ids: list[str] = Field(
+        default_factory=list,
+        description=(
+            "DBA Academy training programs to enroll the new employee in. "
+            "New non-admin employee accounts are always enrolled in mandatory "
+            "training; an empty list leaves them awaiting curriculum assignment."
+        ),
+    )
 
 
 class EmployeeUpdateRequest(BaseModel):
@@ -105,6 +113,26 @@ class EmployeeUpdateRequest(BaseModel):
     # explicit null = clear the assignment (see model_dump(exclude_unset=True)
     # in the router).
     manager_id: Optional[str] = None
+    program_ids: Optional[list[str]] = Field(
+        default=None,
+        description=(
+            "Optional replacement list of assigned DBA Academy programs. "
+            "Omit to leave enrollments untouched."
+        ),
+    )
+    training_required: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Whether mandatory DBA Academy training is required for this account."
+        ),
+    )
+    require_retraining: Optional[bool] = Field(
+        default=None,
+        description=(
+            "When true, increments the training cycle and requires retraining "
+            "while preserving prior results in history."
+        ),
+    )
 
 
 class ClaimedListInfo(BaseModel):
@@ -139,6 +167,16 @@ class EmployeeResponse(BaseModel):
     manager_name: Optional[str] = None
     claimed_lists: list[ClaimedListInfo] = []
     created_at: str
+    # DBA Academy training / qualification summary (Team Management column).
+    training_required: bool = False
+    training_status: str = "not_required"
+    training_status_label: str = "Not Required"
+    training_completion_percent: int = 0
+    training_qualified_at: Optional[str] = None
+    training_retraining_required: bool = False
+    training_awaiting_configuration: bool = False
+    training_restricted: bool = False
+    assigned_program_ids: list[str] = []
 
 
 class AuditLogEntry(BaseModel):

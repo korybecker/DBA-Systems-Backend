@@ -228,13 +228,57 @@ async def get_me(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    from core.training import is_training_restricted
+
+    role = profile.get("role", "admin")
+    training_required = bool(profile.get("training_required", 0))
+    training_qualified_at = profile.get("training_qualified_at")
+    training_retraining_required = bool(
+        profile.get("training_retraining_required", 0)
+    )
+    training_restricted = is_training_restricted(
+        role,
+        training_required,
+        training_qualified_at,
+        training_retraining_required,
+    )
+
+    training_status = "not_required"
+    training_completion_percent = 0
+    training_awaiting_configuration = False
+    if training_required:
+        # Full status comes from the Academy service for restricted/assigned
+        # employees. Best-effort: session/profile loading must still work if
+        # the Academy tables are not yet reachable (e.g. lightweight fakes).
+        training_status = (
+            "retraining_required"
+            if training_retraining_required
+            else ("completed" if training_qualified_at else "in_progress")
+        )
+        try:
+            from academy.service import AcademyService
+
+            academy = AcademyService(request.app.state.db)
+            summary = await academy.get_operator_training_status(
+                profile["id"],
+                profile.get("organization_id"),
+            )
+            training_status = summary["status"]
+            training_completion_percent = summary["completion_percent"]
+            training_awaiting_configuration = summary["awaiting_configuration"]
+            training_restricted = summary["restricted"]
+            training_qualified_at = summary["qualified_at"]
+            training_retraining_required = summary["retraining_required"]
+        except Exception:
+            pass
+
     return {
         "username": profile["username"],
         "id": profile["id"],
         "email": profile.get("email"),
         "first_name": profile.get("first_name"),
         "last_name": profile.get("last_name"),
-        "role": profile.get("role", "admin"),
+        "role": role,
         "manager_id": profile.get("manager_id"),
         "manager_name": profile.get("manager_name") or None,
         "prospect_dialer_access": bool(profile.get("prospect_dialer_access", 1)),
@@ -245,6 +289,14 @@ async def get_me(
         # Read-only demo organization flag (drives frontend demo-mode UI and
         # mirrors core.deps.require_not_demo on the backend).
         "is_demo": bool(profile.get("organization_is_demo", 0)),
+        # DBA Academy onboarding state (drives /training redirect and guard).
+        "training_required": training_required,
+        "training_qualified_at": training_qualified_at,
+        "training_retraining_required": training_retraining_required,
+        "training_restricted": training_restricted,
+        "training_status": training_status,
+        "training_completion_percent": training_completion_percent,
+        "training_awaiting_configuration": training_awaiting_configuration,
         "organization": {
             "id": profile.get("organization_id"),
             "name": profile.get("organization_name"),
