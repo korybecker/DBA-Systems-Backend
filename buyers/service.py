@@ -108,10 +108,19 @@ from core.address import parse_address_market  # re-exported canonical helper
 from core.db import transaction
 from core.demo import DEMO_ORG_ID, shared_org_visibility_sql
 from core.money import cents_to_dollars, dollars_to_cents
+from core.ownership import (
+    ENTITY_BUYER,
+    OwnershipForbiddenError,
+    assert_can_change_ownership,
+    auto_assign_ownership_if_unassigned,
+    apply_ownership_change,
+    record_ownership_history,
+)
 from core.phone import phone_key
 from db.system_lists import (
     BUYER_ACTIVE_DEALS_LIST_ID,
     BUYER_NO_ANSWER_LIST_ID,
+    BUYER_NURTURE_LIST_ID,
 )
 from markets.geography import (
     MARKET_PROVENANCE_CAMPAIGN_IMPORT,
@@ -816,7 +825,12 @@ class BuyerService:
             for b in buyers
             if b.get("assigned_representative_id")
         ]
-        rep_names = await self._get_representative_names(rep_ids)
+        notes_ids = [
+            b.get("notes_updated_by_operator_id")
+            for b in buyers
+            if b.get("notes_updated_by_operator_id")
+        ]
+        rep_names = await self._get_representative_names(rep_ids + notes_ids)
         for buyer in buyers:
             buyer_id = buyer.get("id")
             raw_q_status = str(buyer.get("qualification_status") or "").strip().lower()
@@ -846,7 +860,12 @@ class BuyerService:
             buyer["investment_strategies"] = strategies.get(buyer_id, [])
             buyer["funding_methods"] = funding.get(buyer_id, [])
             rep_id = buyer.get("assigned_representative_id")
-            buyer["assigned_representative_name"] = rep_names.get(rep_id) if rep_id else None
+            rep_name = rep_names.get(rep_id) if rep_id else None
+            buyer["assigned_representative_name"] = rep_name
+            buyer["owner_operator_id"] = rep_id
+            buyer["owner_name"] = rep_name
+            notes_id = buyer.get("notes_updated_by_operator_id")
+            buyer["notes_updated_by_name"] = rep_names.get(notes_id) if notes_id else None
 
     async def _record_qualification_history(
         self,
@@ -1032,6 +1051,104 @@ class BuyerService:
         reps.sort(key=lambda r: r["display_name"].lower())
         return reps
 
+    # ── Relationship ownership (buyers reuse assigned_representative_id) ───
+    async def update_buyer_ownership(
+        self,
+        buyer_id: str,
+        new_owner_operator_id: Optional[str],
+        *,
+        actor_operator_id: Optional[str],
+        actor_role: Optional[str],
+        organization_id: Optional[str] = None,
+        scoped_operator_ids: Optional[list[str]] = None,
+        trigger_source: str = "manual",
+    ) -> Optional[dict]:
+        """Assign, reassign, or remove a buyer's relationship owner."""
+        existing = await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+        if existing is None:
+            return None
+        await apply_ownership_change(
+            self.db,
+            entity_type=ENTITY_BUYER,
+            entity_id=buyer_id,
+            organization_id=organization_id or existing.get("organization_id"),
+            current_owner_operator_id=existing.get("assigned_representative_id"),
+            new_owner_operator_id=new_owner_operator_id,
+            actor_operator_id=actor_operator_id,
+            actor_role=actor_role,
+            scoped_operator_ids=scoped_operator_ids,
+            trigger_source=trigger_source,
+        )
+        return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+
+    async def bulk_update_buyer_ownership(
+        self,
+        buyer_ids: list[str],
+        new_owner_operator_id: Optional[str],
+        *,
+        actor_operator_id: Optional[str],
+        actor_role: Optional[str],
+        organization_id: Optional[str] = None,
+        scoped_operator_ids: Optional[list[str]] = None,
+        trigger_source: str = "bulk_manual",
+    ) -> dict:
+        """Bulk ownership update with the same role/scope gate per buyer."""
+        updated_ids: list[str] = []
+        for buyer_id in buyer_ids:
+            existing = await self.get_buyer_by_id(
+                buyer_id, organization_id=organization_id
+            )
+            if existing is None:
+                continue
+            result = await apply_ownership_change(
+                self.db,
+                entity_type=ENTITY_BUYER,
+                entity_id=buyer_id,
+                organization_id=organization_id or existing.get("organization_id"),
+                current_owner_operator_id=existing.get("assigned_representative_id"),
+                new_owner_operator_id=new_owner_operator_id,
+                actor_operator_id=actor_operator_id,
+                actor_role=actor_role,
+                scoped_operator_ids=scoped_operator_ids,
+                trigger_source=trigger_source,
+            )
+            if result.get("changed"):
+                updated_ids.append(buyer_id)
+        return {"updated": len(updated_ids), "entity_ids": updated_ids}
+
+    async def get_buyer_ownership_history(
+        self,
+        buyer_id: str,
+        organization_id: Optional[str] = None,
+    ) -> Optional[list[dict]]:
+        """Ownership audit trail for a buyer."""
+        existing = await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+        if existing is None:
+            return None
+        rows = await self.db.fetch(
+            """
+            SELECT h.id, h.entity_type, h.entity_id,
+                   h.previous_owner_operator_id, h.new_owner_operator_id,
+                   h.changed_by_operator_id, h.action, h.trigger_source,
+                   h.created_at,
+                   TRIM(COALESCE(prev.first_name, '') || ' ' || COALESCE(prev.last_name, ''))
+                       AS previous_owner_name,
+                   TRIM(COALESCE(next_op.first_name, '') || ' ' || COALESCE(next_op.last_name, ''))
+                       AS new_owner_name,
+                   TRIM(COALESCE(actor.first_name, '') || ' ' || COALESCE(actor.last_name, ''))
+                       AS changed_by_name
+            FROM relationship_ownership_history h
+            LEFT JOIN operators prev ON prev.id = h.previous_owner_operator_id
+            LEFT JOIN operators next_op ON next_op.id = h.new_owner_operator_id
+            LEFT JOIN operators actor ON actor.id = h.changed_by_operator_id
+            WHERE h.entity_type = 'buyer' AND h.entity_id = $1
+            ORDER BY h.created_at DESC, h.id DESC
+            LIMIT 200
+            """,
+            buyer_id,
+        )
+        return [dict(row) for row in rows]
+
     async def get_buyer_qualification_history(
         self, buyer_id: str, organization_id: Optional[str] = None
     ) -> Optional[list[dict]]:
@@ -1149,6 +1266,14 @@ class BuyerService:
             changes,
             note=note,
             created_at=now,
+        )
+        await auto_assign_ownership_if_unassigned(
+            self.db,
+            entity_type=ENTITY_BUYER,
+            entity_id=buyer_id,
+            organization_id=organization_id or buyer.get("organization_id"),
+            actor_operator_id=actor_operator_id,
+            trigger_source="buyer_verified",
         )
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
 
@@ -1307,6 +1432,7 @@ class BuyerService:
         lead_id: str,
         organization_id: Optional[str] = None,
         markets: Optional[list[dict]] = None,
+        actor_operator_id: Optional[str] = None,
     ) -> Optional[dict]:
         """
         Upgrade a prospect lead into a buyer ("Qualify to Buyer").
@@ -1438,6 +1564,23 @@ class BuyerService:
         await LeadService(self.db).soft_delete_lead(
             lead_id, organization_id=organization_id
         )
+
+        # Qualifying a prospect into a buyer is a meaningful relationship
+        # event: establish ownership for an unassigned buyer (never overwrite).
+        if buyer and buyer.get("id") and actor_operator_id:
+            await auto_assign_ownership_if_unassigned(
+                self.db,
+                entity_type=ENTITY_BUYER,
+                entity_id=buyer["id"],
+                organization_id=lead_org,
+                actor_operator_id=actor_operator_id,
+                trigger_source="buyer_qualified_from_lead",
+            )
+            refreshed_buyer = await self.get_buyer_by_id(
+                buyer["id"], organization_id=organization_id
+            )
+            if refreshed_buyer is not None:
+                buyer = refreshed_buyer
 
         return buyer
 
@@ -1632,6 +1775,7 @@ class BuyerService:
         investment_strategy: Optional[str] = None,
         funding_method: Optional[str] = None,
         assigned_representative_id: Optional[str] = None,
+        owner_filter: Optional[str] = None,
     ) -> tuple[list[dict], int]:
         """Paginated active buyers, each with markets, intelligence and call stats.
 
@@ -1736,6 +1880,14 @@ class BuyerService:
         if assigned_representative_id:
             where_clauses.append(f"assigned_representative_id = ${param_idx}")
             params.append(assigned_representative_id)
+            param_idx += 1
+
+        # Unified ownership filter (stored in assigned_representative_id).
+        if owner_filter == "__unassigned__":
+            where_clauses.append("assigned_representative_id IS NULL")
+        elif owner_filter:
+            where_clauses.append(f"assigned_representative_id = ${param_idx}")
+            params.append(owner_filter)
             param_idx += 1
 
         if investment_strategy:
@@ -1906,6 +2058,8 @@ class BuyerService:
         organization_id: Optional[str] = None,
         actor_operator_id: Optional[str] = None,
         actor_username: Optional[str] = None,
+        actor_role: Optional[str] = None,
+        scoped_operator_ids: Optional[list[str]] = None,
     ) -> Optional[dict]:
         """
         Update a buyer's contact/relationship fields and optionally replace
@@ -1969,6 +2123,15 @@ class BuyerService:
             fields["assigned_representative_id"] = representative_id
             if representative_id:
                 await self._validate_representative(representative_id, organization_id)
+            current_owner = buyer.get("assigned_representative_id")
+            if actor_role is not None and representative_id != current_owner:
+                assert_can_change_ownership(
+                    actor_role=actor_role,
+                    actor_operator_id=actor_operator_id,
+                    current_owner_operator_id=current_owner,
+                    new_owner_operator_id=representative_id,
+                    scoped_operator_ids=scoped_operator_ids,
+                )
 
         # Active buyers must keep unique emails when edited (create_buyer
         # enforces the same rule). The DB UNIQUE constraint is the backstop.
@@ -2091,6 +2254,15 @@ class BuyerService:
             params.append(None)
             param_idx += 1
 
+        # Notes attribution: who last edited the note (stable operator id).
+        if "notes" in fields and actor_operator_id:
+            set_clauses.append(f"notes_updated_by_operator_id = ${param_idx}")
+            params.append(actor_operator_id)
+            param_idx += 1
+            set_clauses.append(f"notes_updated_at = ${param_idx}")
+            params.append(now)
+            param_idx += 1
+
         set_clauses.append(f"updated_at = ${param_idx}")
         params.append(now)
         param_idx += 1
@@ -2137,6 +2309,42 @@ class BuyerService:
         ):
             # Preserve the durable Phase 0 first-qualification analytics signal.
             await self._mark_qualified(buyer_id, BUYER_QUALIFICATION_UPDATE, now)
+
+        # Ownership audit + automatic ownership on meaningful qualification.
+        # Never overwrite an existing owner.
+        old_owner = buyer.get("assigned_representative_id")
+        if (
+            "assigned_representative_id" in fields
+            and fields.get("assigned_representative_id") != old_owner
+        ):
+            new_owner = fields.get("assigned_representative_id")
+            if old_owner is None and new_owner is not None:
+                owner_action = "assigned"
+            elif new_owner is None:
+                owner_action = "removed"
+            else:
+                owner_action = "reassigned"
+            await record_ownership_history(
+                self.db,
+                organization_id=history_buyer_org,
+                entity_type=ENTITY_BUYER,
+                entity_id=buyer_id,
+                previous_owner_operator_id=old_owner,
+                new_owner_operator_id=new_owner,
+                changed_by_operator_id=actor_operator_id,
+                action=owner_action,
+                trigger_source="buyer_update",
+                created_at=now,
+            )
+        if fields.get("qualification_status") == BUYER_QUALIFICATION_QUALIFIED:
+            await auto_assign_ownership_if_unassigned(
+                self.db,
+                entity_type=ENTITY_BUYER,
+                entity_id=buyer_id,
+                organization_id=history_buyer_org,
+                actor_operator_id=actor_operator_id,
+                trigger_source="buyer_qualified",
+            )
 
         if "markets" in fields:
             # Acquire a connection from the pool
@@ -2300,6 +2508,7 @@ class BuyerService:
         list_id: str,
         organization_id: Optional[str] = None,
         notes: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
     ) -> Optional[dict]:
         """Move a buyer to another buyer list (dialer disposition).
 
@@ -2369,6 +2578,30 @@ class BuyerService:
         # helper only stamps rows whose qualified_at is still empty.
         if list_id == BUYER_ACTIVE_DEALS_LIST_ID:
             await self._mark_qualified(buyer_id, BUYER_QUALIFICATION_ACTIVE_DEALS, now)
+
+        if notes is not None and actor_operator_id:
+            await self.db.execute(
+                """
+                UPDATE buyers
+                SET notes_updated_by_operator_id = $1, notes_updated_at = $2
+                WHERE id = $3
+                """,
+                actor_operator_id,
+                now,
+                buyer_id,
+            )
+
+        # Moving to Nurture / Active Deals reflects a meaningful relationship:
+        # auto-establish ownership only when the buyer is unassigned.
+        if list_id in (BUYER_NURTURE_LIST_ID, BUYER_ACTIVE_DEALS_LIST_ID):
+            await auto_assign_ownership_if_unassigned(
+                self.db,
+                entity_type=ENTITY_BUYER,
+                entity_id=buyer_id,
+                organization_id=organization_id,
+                actor_operator_id=actor_operator_id,
+                trigger_source=f"list:{list_id}",
+            )
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
 
     async def record_no_answer(

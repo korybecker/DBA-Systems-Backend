@@ -38,7 +38,11 @@ async def transaction(db) -> AsyncIterator:
         async with db.acquire() as conn:
             async with conn.transaction():
                 yield conn
+    elif hasattr(db, "transaction"):
+        # Real asyncpg connection: run the block as an explicit transaction so
+        # advisory locks / multi-step atomic work behave identically to a pool.
+        async with db.transaction():
+            yield db
     else:
-        # Already a connection: asyncpg connections are not acquired, and the
-        # test doubles used in the suite are single-connection fakes.
+        # Test doubles that do not expose transactions: single-connection fakes.
         yield db

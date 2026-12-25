@@ -60,6 +60,12 @@ from core.db import transaction
 from core.deps import ROLE_ADMIN
 from core.images import extension_for, process_image
 from core.models import DEFAULT_ORG_ID
+from core.ownership import (
+    OwnershipForbiddenError,
+    OwnershipTargetInvalidError,
+    assert_can_change_ownership,
+    validate_owner_operator,
+)
 from core.phone import phone_key
 from core.storage import KeyNotFoundError, get_storage
 from facebook_leads.schemas import FACEBOOK_SOURCE
@@ -139,6 +145,41 @@ BATCH_SEND_CONCURRENCY = 5
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _relationship_owner_sql(alias: str = "c") -> str:
+    """
+    SQL expression resolving the relationship owner for a conversation's
+    contact: agents.owner_operator_id, buyers.assigned_representative_id, or
+    the owner of the agent linked to a prospect lead. NULL when unassigned or
+    unknown — conversation responsibility then falls back to the shared
+    unassigned inbox.
+    """
+    return f"""COALESCE(
+        CASE WHEN {alias}.entity_kind = 'agent' THEN (
+            SELECT a.owner_operator_id FROM agents a
+            WHERE a.id = {alias}.entity_id AND a.deleted_at IS NULL
+        ) END,
+        CASE WHEN {alias}.entity_kind = 'buyer' THEN (
+            SELECT b.assigned_representative_id FROM buyers b
+            WHERE b.id = {alias}.entity_id AND b.deleted_at IS NULL
+        ) END,
+        CASE WHEN {alias}.entity_kind = 'prospect' THEN (
+            SELECT a2.owner_operator_id FROM leads l
+            JOIN agents a2 ON a2.id = l.agent_id AND a2.deleted_at IS NULL
+            WHERE l.id = {alias}.entity_id AND l.deleted_at IS NULL
+        ) END
+    )"""
+
+
+def _effective_inbox_owner_sql(alias: str = "c") -> str:
+    """
+    SQL expression for the EFFECTIVE conversation responsibility: an explicit
+    conversation assignment (sms_conversations.assigned_operator_id) wins;
+    otherwise the relationship owner applies. Assigning a conversation never
+    writes the relationship owner columns.
+    """
+    return f"COALESCE({alias}.assigned_operator_id, {_relationship_owner_sql(alias)})"
 
 
 def _template_body() -> dict[str, str]:
@@ -2072,6 +2113,11 @@ class SmsService:
             contact_name=contact_name,
             last_message_at=now,
         )
+        # Route the notification to the conversation's responsible operator
+        # (explicit conversation assignee or relationship owner). Unassigned
+        # conversations fall back to the shared org-wide fan-out.
+        inbox_owner_id = await self._conversation_inbox_owner_id(conversation["id"])
+        owner_recipients = [inbox_owner_id] if inbox_owner_id else None
 
         message_id = await self._store_inbound_message(
             conversation_id=conversation["id"],
@@ -2104,6 +2150,7 @@ class SmsService:
                     entity_type="sms",
                     entity_id=message_sid or str(uuid.uuid4()),
                     link="/messages",
+                    recipient_operator_ids=owner_recipients,
                 )
             return
 
@@ -2156,7 +2203,7 @@ class SmsService:
             # The ingest task owns the sms.received emit for media.
             return
 
-        await self._emit(
+        emit_kwargs: dict[str, Any] = dict(
             event_type="sms.received",
             organization_id=org_id,
             title=f"New text from {contact_name or from_number}",
@@ -2168,6 +2215,9 @@ class SmsService:
             entity_id=message_sid or str(uuid.uuid4()),
             link="/messages",
         )
+        if owner_recipients:
+            emit_kwargs["recipient_operator_ids"] = owner_recipients
+        await self._emit(**emit_kwargs)
 
     async def ingest_inbound_media(
         self,
@@ -2240,7 +2290,8 @@ class SmsService:
 
         if emit_received:
             preview = body or MEDIA_ONLY_PLACEHOLDER
-            await self._emit(
+            inbox_owner_id = await self._conversation_inbox_owner_id(conversation_id)
+            emit_kwargs: dict[str, Any] = dict(
                 event_type="sms.received",
                 organization_id=organization_id,
                 title=f"New text from {contact_name or from_number}",
@@ -2249,6 +2300,9 @@ class SmsService:
                 entity_id=message_sid or str(uuid.uuid4()),
                 link="/messages",
             )
+            if inbox_owner_id:
+                emit_kwargs["recipient_operator_ids"] = [inbox_owner_id]
+            await self._emit(**emit_kwargs)
 
     async def _store_inbound_message(
         self,
@@ -2425,6 +2479,7 @@ class SmsService:
         entity_kind: Optional[str] = None,
         entity_id: Optional[str] = None,
         allowed_kinds: Optional[list[str]] = None,
+        inbox_filter: Optional[str] = None,
     ) -> tuple[list[dict], int]:
         """Paginated conversations, newest last_message_at first, each with
         the operator's unread count and the latest message preview.
@@ -2474,6 +2529,14 @@ class SmsService:
             """)
             params.append(operator_id)
             param_idx += 1
+        if inbox_filter:
+            owner_expr = _effective_inbox_owner_sql("c")
+            if inbox_filter == "__unassigned__":
+                where.append(f"({owner_expr}) IS NULL")
+            else:
+                where.append(f"({owner_expr}) = ${param_idx}")
+                params.append(inbox_filter)
+                param_idx += 1
         if entity_kind and entity_id:
             # Explicit thread lookup (deep link): bypass the reply-only rule.
             where.append(f"c.entity_kind = ${param_idx}")
@@ -2512,6 +2575,8 @@ class SmsService:
         )
 
         params.extend([operator_id, per_page, offset])
+        rel_owner_expr = _relationship_owner_sql("c")
+        eff_owner_expr = _effective_inbox_owner_sql("c")
         rows = await self.db.fetch(
             f"""
             SELECT
@@ -2521,6 +2586,21 @@ class SmsService:
                 last_msg.body AS last_message_body,
                 last_msg.direction AS last_message_direction,
                 last_msg.num_media AS last_message_num_media,
+                ({eff_owner_expr}) AS assigned_operator_id,
+                (
+                    SELECT TRIM(COALESCE(o.first_name, '') || ' ' || COALESCE(o.last_name, ''))
+                    FROM operators o
+                    WHERE o.id = ({eff_owner_expr}) AND o.deleted_at IS NULL
+                    LIMIT 1
+                ) AS assigned_operator_name,
+                (c.assigned_operator_id IS NOT NULL) AS conversation_assigned_manually,
+                ({rel_owner_expr}) AS relationship_owner_operator_id,
+                (
+                    SELECT TRIM(COALESCE(ro.first_name, '') || ' ' || COALESCE(ro.last_name, ''))
+                    FROM operators ro
+                    WHERE ro.id = ({rel_owner_expr}) AND ro.deleted_at IS NULL
+                    LIMIT 1
+                ) AS relationship_owner_name,
                 (
                     SELECT COUNT(*) FROM sms_messages m
                     LEFT JOIN sms_conversation_reads r
@@ -2548,12 +2628,166 @@ class SmsService:
             item["unread_count"] = item.get("unread_count") or 0
             item["entity_id"] = item.get("entity_id")
             item["contact_phone"] = item.get("contact_phone") or ""
+            manual = bool(item.get("conversation_assigned_manually"))
+            owner_id = item.get("assigned_operator_id")
+            item["assigned_operator_id"] = owner_id
+            item["assigned_operator_name"] = item.get("assigned_operator_name") or None
+            item["conversation_assigned_manually"] = manual
+            if manual and owner_id:
+                item["assignment_source"] = "conversation"
+            elif owner_id:
+                item["assignment_source"] = "relationship"
+            else:
+                item["assignment_source"] = "unassigned"
             # A media-only last message has an empty body — surface a placeholder
             # so the rail never shows a blank preview line.
             if not item.get("last_message_body") and item.get("last_message_num_media"):
                 item["last_message_body"] = MEDIA_ONLY_PLACEHOLDER
             items.append(item)
         return items, total or 0
+
+    async def _conversation_inbox_owner_id(self, conversation_id: str) -> Optional[str]:
+        """
+        Effective inbox owner (explicit conversation assignment or the
+        relationship owner). Best-effort so notification routing never breaks
+        the inbound webhook if the lookup fails.
+        """
+        try:
+            row = await self.db.fetchrow(
+                f"""
+                SELECT ({_effective_inbox_owner_sql('c')}) AS owner_id
+                FROM sms_conversations c
+                WHERE c.id = $1 AND c.deleted_at IS NULL
+                """,
+                conversation_id,
+            )
+            return row["owner_id"] if row else None
+        except Exception:
+            logger.debug("SMS inbox owner lookup failed (best-effort)", exc_info=True)
+            return None
+
+    async def _conversation_relationship_owner_id(self, conversation_id: str) -> Optional[str]:
+        try:
+            row = await self.db.fetchrow(
+                f"""
+                SELECT ({_relationship_owner_sql('c')}) AS owner_id
+                FROM sms_conversations c
+                WHERE c.id = $1 AND c.deleted_at IS NULL
+                """,
+                conversation_id,
+            )
+            return row["owner_id"] if row else None
+        except Exception:
+            return None
+
+    async def _operator_display_name_by_id(self, operator_id: Optional[str]) -> Optional[str]:
+        if not operator_id:
+            return None
+        try:
+            row = await self.db.fetchrow(
+                """
+                SELECT TRIM(COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')) AS name
+                FROM operators
+                WHERE id = $1 AND deleted_at IS NULL
+                """,
+                operator_id,
+            )
+            if not row:
+                return None
+            return row.get("name") or None
+        except Exception:
+            return None
+
+    async def assign_conversation(
+        self,
+        conversation_id: str,
+        new_operator_id: Optional[str],
+        *,
+        actor_operator_id: Optional[str],
+        actor_role: Optional[str],
+        organization_id: Optional[str],
+        scoped_operator_ids: Optional[list[str]] = None,
+        allowed_kinds: Optional[list[str]] = None,
+    ) -> Optional[dict]:
+        """
+        Assign or clear conversation responsibility. This writes only
+        sms_conversations.assigned_* — it never mutates the agent's or buyer's
+        relationship owner. Setting null clears the override so the inbox falls
+        back to the relationship owner.
+        """
+        query = (
+            "SELECT id, organization_id, entity_kind, assigned_operator_id "
+            "FROM sms_conversations WHERE id = $1 AND deleted_at IS NULL"
+        )
+        params: list[Any] = [conversation_id]
+        if organization_id:
+            query += " AND organization_id = $2"
+            params.append(organization_id)
+        row = await self.db.fetchrow(query, *params)
+        if not row:
+            return None
+        conv = dict(row)
+        if allowed_kinds is not None and conv.get("entity_kind") not in allowed_kinds:
+            return None
+
+        current_owner = conv.get("assigned_operator_id")
+        assert_can_change_ownership(
+            actor_role=actor_role,
+            actor_operator_id=actor_operator_id,
+            current_owner_operator_id=current_owner,
+            new_owner_operator_id=new_operator_id,
+            scoped_operator_ids=scoped_operator_ids,
+        )
+        if new_operator_id:
+            await validate_owner_operator(
+                self.db, new_operator_id, conv.get("organization_id") or organization_id
+            )
+
+        if new_operator_id != current_owner:
+            now = _now()
+            await self.db.execute(
+                """
+                UPDATE sms_conversations
+                SET assigned_operator_id = $1, assigned_at = $2,
+                    assigned_by_operator_id = $3
+                WHERE id = $4
+                """,
+                new_operator_id,
+                now,
+                actor_operator_id,
+                conversation_id,
+            )
+            await self.db.execute(
+                """
+                INSERT INTO sms_conversation_assignment_history (
+                    id, conversation_id, previous_operator_id,
+                    new_operator_id, assigned_by_operator_id, assigned_at
+                ) VALUES ($1, $2, $3, $4, $5, $6)
+                """,
+                str(uuid.uuid4()),
+                conversation_id,
+                current_owner,
+                new_operator_id,
+                actor_operator_id,
+                now,
+            )
+
+        if new_operator_id:
+            effective_owner = new_operator_id
+            manual = True
+            source = "conversation"
+        else:
+            effective_owner = await self._conversation_relationship_owner_id(conversation_id)
+            manual = False
+            source = "relationship" if effective_owner else "unassigned"
+
+        return {
+            "id": conversation_id,
+            "assigned_operator_id": effective_owner,
+            "assigned_operator_name": await self._operator_display_name_by_id(effective_owner),
+            "assignment_source": source,
+            "conversation_assigned_manually": manual,
+        }
 
     async def get_sms_messages(
         self,
@@ -2603,7 +2837,15 @@ class SmsService:
         )
         rows = await self.db.fetch(
             """
-            SELECT id, conversation_id, direction, body, status, created_at, num_media
+            SELECT id, conversation_id, direction, body, status, created_at,
+                   num_media, operator_id,
+                   (
+                       SELECT TRIM(COALESCE(o.first_name, '') || ' ' || COALESCE(o.last_name, ''))
+                       FROM operators o
+                       WHERE o.username = sms_messages.operator_id
+                         AND o.deleted_at IS NULL
+                       LIMIT 1
+                   ) AS operator_name
             FROM sms_messages
             WHERE conversation_id = $1
             ORDER BY created_at DESC
@@ -2612,7 +2854,12 @@ class SmsService:
             conversation_id, per_page, offset,
         )
         # Newest-first pagination, then reverse to oldest-first on the wire.
-        items = [dict(r) for r in reversed(rows)]
+        items = []
+        for r in reversed(rows):
+            item = dict(r)
+            item.setdefault("operator_id", None)
+            item["operator_name"] = item.get("operator_name") or None
+            items.append(item)
         await self._attach_media(items)
         return items, total or 0
 

@@ -53,7 +53,7 @@ class FakeEventsDB:
     async def execute(self, query, *params):
         self.queries.append((query, params))
         if query.strip().startswith("INSERT INTO events"):
-            if len(params) == 19:
+            if len(params) >= 19:
                 self.rows.append({
                     "id": params[0], "lead_id": params[1], "agent_id": params[2],
                     "buyer_id": params[3], "event_time": params[4],
@@ -65,6 +65,8 @@ class FakeEventsDB:
                     "recurrence_until": params[15], "recurrence_canceled_at": params[16],
                     "recurrence_occurrence_date": params[17],
                     "assigned_operator_id": params[18],
+                    "assigned_by_operator_id": params[19] if len(params) > 19 else None,
+                    "assigned_at": params[20] if len(params) > 20 else None,
                 })
             return "INSERT 0 1"
         if "SET recurrence_canceled_at = NULL" in query:
@@ -389,12 +391,13 @@ def test_create_plain_event_has_no_recurrence_columns():
             CreateEventRequest(lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="n"),
             organization_id="org-1",
         )
-        # Plain path inserts 12 columns (incl. buyer_id + assignee, no recurrence), then SELECTs back.
+        # Plain path inserts 14 columns (incl. buyer_id, assignee and
+        # migration-089 assigned_by/assigned_at, no recurrence), then SELECTs back.
         insert_query, params = next(
             (q, p) for q, p in db.queries if "INSERT INTO events" in q
         )
         assert "INSERT INTO events" in insert_query
-        assert len(params) == 12
+        assert len(params) == 14
         select_query, _ = next(
             (q, p) for q, p in db.queries if "recurrence_id" in q and q.lstrip().startswith("SELECT")
         )

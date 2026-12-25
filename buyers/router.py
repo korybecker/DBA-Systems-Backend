@@ -95,6 +95,7 @@ from buyers.service import (
 from core.deps import (
     ROLE_ADMIN,
     get_db,
+    get_scoped_operator_ids,
     require_admin,
     require_buyer_access,
     require_not_demo,
@@ -102,9 +103,57 @@ from core.deps import (
 )
 from core.errors import problem as create_problem_detail
 from core.models import BulkActionRequest
+from core.ownership import (
+    OwnershipForbiddenError,
+    OwnershipTargetInvalidError,
+)
 from core.ratelimit import rate_limit
+from agents.schemas import (
+    BulkOwnershipUpdateRequest as BuyerBulkOwnershipRequest,
+    BulkOwnershipUpdateResponse,
+    OwnershipHistoryEntry,
+    OwnershipUpdateRequest,
+)
 
 router = APIRouter(prefix="/api/buyers", tags=["buyers"])
+
+
+async def _resolve_buyer_owner_filter(
+    owner: Optional[str], current_user: dict, db
+) -> Optional[str]:
+    value = owner.strip() if isinstance(owner, str) else ""
+    if not value or value == "all":
+        return None
+    if value == "mine":
+        return current_user.get("operator_id")
+    if value == "unassigned":
+        return "__unassigned__"
+    scoped = await get_scoped_operator_ids(current_user, db)
+    if scoped is not None and value not in scoped:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail="You cannot filter by a representative outside your scope.",
+                instance="/api/buyers",
+            ),
+        )
+    return value
+
+
+def _buyer_ownership_forbidden(request: Request, detail: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=create_problem_detail(
+            status_code=403,
+            error_type="https://dba-system.example.com/errors/forbidden",
+            title="Forbidden",
+            detail=detail,
+            instance=request.url.path,
+        ),
+    )
 
 # BUYER_RELATIONSHIP_FIELDS (approved relationship/qualification fields a
 # buyer-scoped operator may edit; market matching configuration stays
@@ -208,6 +257,13 @@ async def list_buyers(
     investment_strategy: Optional[str] = None,
     funding_method: Optional[str] = None,
     assigned_representative_id: Optional[str] = None,
+    owner: Optional[str] = Query(
+        None,
+        description=(
+            "Relationship-ownership filter: all (default), mine, unassigned, "
+            "or an operator id in the caller's permitted scope."
+        ),
+    ),
     current_user: dict = Depends(require_buyer_access),
 ):
     """
@@ -224,6 +280,9 @@ async def list_buyers(
     market-scoped min-count floor server-side.
     """
     service = BuyerService(get_db(request))
+    owner_filter = await _resolve_buyer_owner_filter(
+        owner, current_user, request.app.state.db
+    )
     buyers, total = await service.list_buyers(
         page=page,
         per_page=per_page,
@@ -247,6 +306,7 @@ async def list_buyers(
         investment_strategy=investment_strategy,
         funding_method=funding_method,
         assigned_representative_id=assigned_representative_id,
+        owner_filter=owner_filter,
     )
     pages = math.ceil(total / per_page) if total > 0 else 0
     return BuyerListResponse(
@@ -337,7 +397,9 @@ async def create_buyer_from_lead(
     service = BuyerService(get_db(request))
     try:
         buyer = await service.create_buyer_from_lead(
-            lead_id, organization_id=current_user.get("organization_id")
+            lead_id,
+            organization_id=current_user.get("organization_id"),
+            actor_operator_id=current_user.get("operator_id"),
         )
     except BuyerLeadIncompleteError as exc:
         raise HTTPException(
@@ -776,6 +838,107 @@ async def list_buyer_representatives(
     return [BuyerRepresentativeResponse(**rep) for rep in reps]
 
 
+@router.post(
+    "/bulk-ownership",
+    response_model=BulkOwnershipUpdateResponse,
+    summary="Bulk assign, reassign, or remove buyer relationship ownership",
+)
+async def bulk_update_buyer_ownership(
+    request: Request,
+    data: BuyerBulkOwnershipRequest,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """POST /api/buyers/bulk-ownership — managers/admins and permitted self-assign."""
+    service = BuyerService(get_db(request))
+    ids = data.buyer_ids or []
+    if not ids:
+        return BulkOwnershipUpdateResponse(updated=0, entity_ids=[])
+    scoped = await get_scoped_operator_ids(current_user, request.app.state.db)
+    try:
+        result = await service.bulk_update_buyer_ownership(
+            ids,
+            data.owner_operator_id,
+            actor_operator_id=current_user.get("operator_id"),
+            actor_role=current_user.get("role"),
+            organization_id=current_user.get("organization_id"),
+            scoped_operator_ids=scoped,
+        )
+    except OwnershipForbiddenError as exc:
+        raise _buyer_ownership_forbidden(request, str(exc))
+    except OwnershipTargetInvalidError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Validation Error",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    return BulkOwnershipUpdateResponse(**result)
+
+
+@router.get(
+    "/{buyer_id}/ownership-history",
+    response_model=list[OwnershipHistoryEntry],
+    summary="Audited relationship-ownership history for a buyer",
+)
+async def get_buyer_ownership_history(
+    request: Request,
+    buyer_id: str,
+    current_user: dict = Depends(require_buyer_access),
+):
+    service = BuyerService(get_db(request))
+    history = await service.get_buyer_ownership_history(
+        buyer_id, organization_id=current_user.get("organization_id")
+    )
+    if history is None:
+        raise _buyer_not_found(request, buyer_id)
+    return [OwnershipHistoryEntry(**entry) for entry in history]
+
+
+@router.put(
+    "/{buyer_id}/owner",
+    response_model=BuyerResponse,
+    summary="Assign, reassign, or remove a buyer's relationship owner",
+)
+async def update_buyer_owner(
+    request: Request,
+    buyer_id: str,
+    data: OwnershipUpdateRequest,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """PUT /api/buyers/{buyer_id}/owner — writes the existing assigned_representative_id."""
+    service = BuyerService(get_db(request))
+    scoped = await get_scoped_operator_ids(current_user, request.app.state.db)
+    try:
+        buyer = await service.update_buyer_ownership(
+            buyer_id,
+            data.owner_operator_id,
+            actor_operator_id=current_user.get("operator_id"),
+            actor_role=current_user.get("role"),
+            organization_id=current_user.get("organization_id"),
+            scoped_operator_ids=scoped,
+        )
+    except OwnershipForbiddenError as exc:
+        raise _buyer_ownership_forbidden(request, str(exc))
+    except OwnershipTargetInvalidError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Validation Error",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    if buyer is None:
+        raise _buyer_not_found(request, buyer_id)
+    return BuyerResponse(**buyer)
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # BUYER TRASH (buyer scope)
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1013,6 +1176,7 @@ async def move_buyer(
             data.list_id,
             organization_id=current_user.get("organization_id"),
             notes=data.notes,
+            actor_operator_id=current_user.get("operator_id"),
         )
     except BuyerListInvalidError:
         raise HTTPException(
@@ -1113,14 +1277,20 @@ async def update_buyer(
                 ),
             )
 
-    try:
-        buyer = await service.update_buyer(
-            buyer_id,
-            fields,
-            organization_id=current_user.get("organization_id"),
-            actor_operator_id=current_user.get("operator_id"),
-            actor_username=current_user.get("username") or current_user.get("sub"),
+    update_kwargs = dict(
+        organization_id=current_user.get("organization_id"),
+        actor_operator_id=current_user.get("operator_id"),
+        actor_username=current_user.get("username") or current_user.get("sub"),
+    )
+    if "assigned_representative_id" in fields:
+        update_kwargs["actor_role"] = current_user.get("role")
+        update_kwargs["scoped_operator_ids"] = await get_scoped_operator_ids(
+            current_user, request.app.state.db
         )
+    try:
+        buyer = await service.update_buyer(buyer_id, fields, **update_kwargs)
+    except OwnershipForbiddenError as exc:
+        raise _buyer_ownership_forbidden(request, str(exc))
     except BuyerEmailTakenError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

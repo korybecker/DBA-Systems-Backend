@@ -667,6 +667,7 @@ class LeadService:
         operator_id: Optional[str] = None,
         organization_id: Optional[str] = None,
         background_tasks=None,
+        actor_operator_id: Optional[str] = None,
     ) -> Optional[dict]:
         """
         Transition a lead's kanban stage with one-way ratchet timestamp rules.
@@ -743,6 +744,29 @@ class LeadService:
                 """, str(uuid.uuid4()), lead_id, current_stage, kanban_stage, operator_id, now)
                 advanced_to_under_contract = kanban_stage == "Under Contract"
 
+        # Qualifying an agent-listed property into the active pipeline
+        # establishes ownership of the agent relationship when unassigned.
+        # Never overwrites an existing owner; never runs for the reverse move.
+        if (
+            current_stage == "Agent Listing"
+            and kanban_stage != "Agent Listing"
+            and current_lead.get("agent_id")
+            and actor_operator_id
+        ):
+            from core.ownership import (
+                ENTITY_AGENT,
+                auto_assign_ownership_if_unassigned,
+            )
+
+            await auto_assign_ownership_if_unassigned(
+                self.db,
+                entity_type=ENTITY_AGENT,
+                entity_id=current_lead["agent_id"],
+                organization_id=organization_id or current_lead.get("organization_id"),
+                actor_operator_id=actor_operator_id,
+                trigger_source=f"lead_qualified:{lead_id}",
+            )
+
         # Buyer blast approval queue: the moment a lead transitions INTO Under
         # Contract, every buyer whose markets contain this lead's market is
         # snapshotted into a blast awaiting admin approval. Nothing is emailed
@@ -792,7 +816,13 @@ class LeadService:
             if key in LEAD_PATCHABLE_FIELDS
         }
 
-    async def update_lead_fields(self, lead_id: str, fields: dict, organization_id: Optional[str] = None) -> Optional[dict]:
+    async def update_lead_fields(
+        self,
+        lead_id: str,
+        fields: dict,
+        organization_id: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
+    ) -> Optional[dict]:
         now = datetime.now(timezone.utc).isoformat()
 
         set_clauses = []
@@ -802,6 +832,15 @@ class LeadService:
         for key, value in fields.items():
             set_clauses.append(f"{key} = ${param_idx}")
             params.append(value)
+            param_idx += 1
+
+        # Notes attribution: current editor as a stable operator id.
+        if "notes" in fields and actor_operator_id:
+            set_clauses.append(f"notes_updated_by_operator_id = ${param_idx}")
+            params.append(actor_operator_id)
+            param_idx += 1
+            set_clauses.append(f"notes_updated_at = ${param_idx}")
+            params.append(now)
             param_idx += 1
 
         if not set_clauses:

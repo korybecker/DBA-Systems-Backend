@@ -244,6 +244,12 @@ class AgentResponse(BaseModel):
     # The Agent No-Answer list is a min-count rotation queue and the dialer
     # hides the No Answer action once this reaches AGENT_NO_ANSWER_COUNT_CAP.
     no_answer_count: int = 0
+    # Relationship ownership (migration 089). Stable operator id internally;
+    # the display name is hydrated from the operators join on list reads.
+    owner_operator_id: Optional[str] = None
+    owner_name: Optional[str] = None
+    notes_updated_by_operator_id: Optional[str] = None
+    notes_updated_by_name: Optional[str] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -304,3 +310,44 @@ class AgentListResponse(BaseModel):
     page: int
     per_page: int
     pages: int
+
+
+class OwnershipUpdateRequest(BaseModel):
+    """Body for PUT /api/agents/{id}/owner and /api/buyers/{id}/owner."""
+
+    owner_operator_id: Optional[str] = Field(
+        None,
+        description="Operator id to assign as relationship owner; null clears ownership.",
+    )
+
+
+class BulkOwnershipUpdateRequest(BaseModel):
+    """Body for POST /api/agents/bulk-ownership and buyers bulk ownership."""
+
+    agent_ids: Optional[list[str]] = None
+    buyer_ids: Optional[list[str]] = None
+    owner_operator_id: Optional[str] = None
+
+
+class BulkOwnershipUpdateResponse(BaseModel):
+    """Result of a bulk ownership assignment/reassignment."""
+
+    updated: int
+    entity_ids: list[str]
+
+
+class OwnershipHistoryEntry(BaseModel):
+    """One audited relationship-ownership change."""
+
+    id: str
+    entity_type: str
+    entity_id: str
+    previous_owner_operator_id: Optional[str] = None
+    previous_owner_name: Optional[str] = None
+    new_owner_operator_id: Optional[str] = None
+    new_owner_name: Optional[str] = None
+    changed_by_operator_id: Optional[str] = None
+    changed_by_name: Optional[str] = None
+    action: str
+    trigger_source: Optional[str] = None
+    created_at: str

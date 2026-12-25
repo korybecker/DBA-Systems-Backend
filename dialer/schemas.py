@@ -6,7 +6,7 @@ Pydantic models for the live-call monitoring & coaching endpoints.
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -41,3 +41,61 @@ class CoachingJoinResponse(BaseModel):
     conference: str                   # conf_{call_id} — the live Twilio room
     coach_call_sid: Optional[str] = None  # agent's browser leg (whisper target)
     token: str                        # Twilio Voice token for the manager's Device
+
+
+# ── Contact-level shared dialer queue (migration 089) ──────────────────────
+
+class NextContactRequest(BaseModel):
+    """POST /api/dialer/queue/next — atomically reserve the next contact."""
+
+    entity_type: Literal["lead", "agent", "buyer"]
+    list_id: Optional[str] = None
+    market: Optional[str] = None
+    mode: Literal["shared", "mine", "owner"] = "shared"
+    owner_operator_id: Optional[str] = None
+    exclude_ids: list[str] = Field(default_factory=list)
+    ad_hoc: bool = False
+    filters: Optional[dict[str, Any]] = None
+    ttl_seconds: Optional[int] = Field(None, ge=5, le=3600)
+
+
+class QueueReservationInfo(BaseModel):
+    """The active contact reservation returned with an allocated contact."""
+
+    id: str
+    entity_type: str
+    entity_id: str
+    operator_id: str
+    list_id: Optional[str] = None
+    acquired_at: str
+    expires_at: str
+
+
+class NextContactResponse(BaseModel):
+    """Result of a queue allocation; contact/reservation are null when empty."""
+
+    entity_type: str
+    contact: Optional[dict[str, Any]] = None
+    reservation: Optional[QueueReservationInfo] = None
+
+
+class ReleaseReservationRequest(BaseModel):
+    """Release by reservation id or by entity identity."""
+
+    reservation_id: Optional[str] = None
+    entity_type: Optional[Literal["lead", "agent", "buyer"]] = None
+    entity_id: Optional[str] = None
+    reason: Optional[str] = Field(None, max_length=64)
+
+
+class ReservationReleaseResponse(BaseModel):
+    """Whether an active reservation was released."""
+
+    released: bool
+
+
+class RenewReservationResponse(BaseModel):
+    """Renewed reservation expiry, if the caller still holds it."""
+
+    renewed: bool
+    expires_at: Optional[str] = None

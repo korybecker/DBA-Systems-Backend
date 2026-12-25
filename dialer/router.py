@@ -17,17 +17,73 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
-from core.deps import get_db, get_scoped_operator_ids, require_manager_or_admin
+from core.deps import (
+    ROLE_ADMIN,
+    ROLE_MANAGER,
+    get_current_user,
+    get_db,
+    get_scoped_operator_ids,
+    require_manager_or_admin,
+)
 from core.errors import problem as create_problem_detail
+from core.ownership import OwnershipTargetInvalidError, validate_owner_operator
 from dialer.schemas import (
     ActiveCallResponse,
     CoachingJoinRequest,
     CoachingJoinResponse,
+    NextContactRequest,
+    NextContactResponse,
+    QueueReservationInfo,
+    ReleaseReservationRequest,
+    RenewReservationResponse,
+    ReservationReleaseResponse,
 )
-from dialer.service import DialerService
+from dialer.service import DialerQueueService, DialerService
+from agents.schemas import AgentResponse
+from buyers.schemas import BuyerResponse
+from leads.schemas import LeadResponse
 
 
 router = APIRouter(prefix="/api/dialer", tags=["dialer"])
+
+_ENTITY_SCOPE_FIELD = {
+    "lead": ("prospect_dialer_access", "prospect"),
+    "agent": ("agent_dialer_access", "agent"),
+    "buyer": ("buyer_dialer_access", "buyer"),
+}
+
+
+def _forbidden(request: Request, detail: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=create_problem_detail(
+            status_code=403,
+            error_type="https://dba-system.example.com/errors/forbidden",
+            title="Forbidden",
+            detail=detail,
+            instance=request.url.path,
+        ),
+    )
+
+
+def _require_entity_scope(request: Request, user: dict, entity_type: str) -> None:
+    if user.get("role") == ROLE_ADMIN:
+        return
+    field, label = _ENTITY_SCOPE_FIELD[entity_type]
+    if not user.get(field):
+        raise _forbidden(
+            request,
+            f"You do not have {label} dialer access. Contact your administrator.",
+        )
+
+
+def _serialize_contact(entity_type: str, row: dict) -> dict:
+    """Normalize the allocated row through the domain response schema."""
+    if entity_type == "lead":
+        return LeadResponse(**row).model_dump()
+    if entity_type == "agent":
+        return AgentResponse(**row).model_dump()
+    return BuyerResponse(**row).model_dump()
 
 
 @router.get(
@@ -130,3 +186,178 @@ async def coaching_join(
 
     result = service.join_coaching(session, data.mode, current_user)
     return CoachingJoinResponse(**result)
+
+
+@router.post(
+    "/queue/next",
+    response_model=NextContactResponse,
+    summary="Atomically allocate the next eligible contact for this representative",
+)
+async def next_queue_contact(
+    request: Request,
+    data: NextContactRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    POST /api/dialer/queue/next
+
+    Shared Queue (mode=shared) allocates unassigned agents/buyers or eligible
+    prospects; My Queue (mode=mine) allocates contacts owned by the caller;
+    mode=owner lets managers/admins cover another representative's queue
+    without transferring ownership. Every returned contact carries an active
+    contact-level reservation held by the caller.
+    """
+    _require_entity_scope(request, current_user, data.entity_type)
+    db = request.app.state.db
+
+    if data.mode == "owner" and data.owner_operator_id != current_user.get("operator_id"):
+        if current_user.get("role") not in (ROLE_ADMIN, ROLE_MANAGER):
+            raise _forbidden(
+                request,
+                "Only a manager or administrator can work another representative's queue.",
+            )
+        if not data.owner_operator_id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=create_problem_detail(
+                    status_code=422,
+                    error_type="https://dba-system.example.com/errors/validation",
+                    title="Validation Error",
+                    detail="owner_operator_id is required when mode is 'owner'.",
+                    instance=request.url.path,
+                ),
+            )
+        try:
+            await validate_owner_operator(
+                db, data.owner_operator_id, current_user.get("organization_id")
+            )
+        except OwnershipTargetInvalidError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=create_problem_detail(
+                    status_code=422,
+                    error_type="https://dba-system.example.com/errors/validation",
+                    title="Validation Error",
+                    detail=str(exc),
+                    instance=request.url.path,
+                ),
+            )
+        scoped = await get_scoped_operator_ids(current_user, db)
+        if scoped is not None and data.owner_operator_id not in scoped:
+            raise _forbidden(request, "That representative is outside your team scope.")
+
+    try:
+        result = await DialerQueueService(db).acquire_next(
+            current_user=current_user,
+            entity_type=data.entity_type,
+            list_id=data.list_id,
+            market=data.market,
+            mode=data.mode,
+            owner_operator_id=data.owner_operator_id,
+            exclude_ids=data.exclude_ids,
+            ad_hoc=data.ad_hoc,
+            filters=data.filters,
+            ttl_seconds=data.ttl_seconds,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Validation Error",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+
+    if not result:
+        return NextContactResponse(entity_type=data.entity_type, contact=None, reservation=None)
+
+    return NextContactResponse(
+        entity_type=result["entity_type"],
+        contact=_serialize_contact(result["entity_type"], result["contact"]),
+        reservation=QueueReservationInfo(**result["reservation"]),
+    )
+
+
+@router.post(
+    "/reservations/{reservation_id}/release",
+    response_model=ReservationReleaseResponse,
+    summary="Release a contact reservation held by the caller",
+)
+async def release_reservation(
+    request: Request,
+    reservation_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    db = request.app.state.db
+    released = await DialerQueueService(db).release_reservation(
+        reservation_id,
+        operator_id=current_user.get("operator_id"),
+        is_admin=current_user.get("role") == ROLE_ADMIN,
+        reason="released",
+    )
+    return ReservationReleaseResponse(released=released)
+
+
+@router.post(
+    "/reservations/{reservation_id}/renew",
+    response_model=RenewReservationResponse,
+    summary="Renew a contact reservation held by the caller",
+)
+async def renew_reservation(
+    request: Request,
+    reservation_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    db = request.app.state.db
+    row = await DialerQueueService(db).renew_reservation(
+        reservation_id, operator_id=current_user.get("operator_id")
+    )
+    return RenewReservationResponse(
+        renewed=row is not None,
+        expires_at=row.get("expires_at") if row else None,
+    )
+
+
+@router.post(
+    "/reservations/release",
+    response_model=ReservationReleaseResponse,
+    summary="Release the active reservation for a contact",
+)
+async def release_entity_reservation(
+    request: Request,
+    data: ReleaseReservationRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    db = request.app.state.db
+    queue = DialerQueueService(db)
+    if data.reservation_id:
+        released = await queue.release_reservation(
+            data.reservation_id,
+            operator_id=current_user.get("operator_id"),
+            is_admin=current_user.get("role") == ROLE_ADMIN,
+            reason=data.reason or "released",
+        )
+        return ReservationReleaseResponse(released=released)
+    if not data.entity_type or not data.entity_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Validation Error",
+                detail="reservation_id or both entity_type and entity_id are required.",
+                instance=request.url.path,
+            ),
+        )
+    _require_entity_scope(request, current_user, data.entity_type)
+    released = await queue.release_active_for_entity(
+        data.entity_type,
+        data.entity_id,
+        operator_id=current_user.get("operator_id"),
+        is_admin=current_user.get("role") == ROLE_ADMIN,
+        reason=data.reason or "released",
+    )
+    return ReservationReleaseResponse(released=released)

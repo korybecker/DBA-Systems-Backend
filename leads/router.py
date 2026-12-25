@@ -665,6 +665,39 @@ async def get_lead(
             ),
         )
 
+    # Best-effort display enrichment for ownership + notes attribution. Never
+    # fabricates legacy attribution (missing ids stay None) and never fails
+    # the lead read if the lookup is unavailable.
+    db = get_db(request)
+    try:
+        notes_operator_id = lead.get("notes_updated_by_operator_id")
+        if notes_operator_id and not lead.get("notes_updated_by_name"):
+            op_row = await db.fetchrow(
+                """
+                SELECT TRIM(COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')) AS name
+                FROM operators WHERE id = $1 AND deleted_at IS NULL
+                """,
+                notes_operator_id,
+            )
+            if op_row and op_row.get("name"):
+                lead["notes_updated_by_name"] = op_row["name"]
+        if lead.get("agent_id") and not lead.get("agent_owner_operator_id"):
+            owner_row = await db.fetchrow(
+                """
+                SELECT a.owner_operator_id,
+                       TRIM(COALESCE(o.first_name, '') || ' ' || COALESCE(o.last_name, '')) AS owner_name
+                FROM agents a
+                LEFT JOIN operators o ON o.id = a.owner_operator_id AND o.deleted_at IS NULL
+                WHERE a.id = $1 AND a.deleted_at IS NULL
+                """,
+                lead["agent_id"],
+            )
+            if owner_row and owner_row.get("owner_operator_id"):
+                lead["agent_owner_operator_id"] = owner_row["owner_operator_id"]
+                lead["agent_owner_name"] = owner_row.get("owner_name") or None
+    except Exception:
+        pass
+
     return LeadResponse(**lead)
 
 
@@ -780,7 +813,12 @@ async def update_lead(
     fields_to_update = service.filter_patch_fields(explicit_fields)
 
     if fields_to_update:
-        lead = await service.update_lead_fields(lead_id, fields_to_update, organization_id=current_user.get("organization_id"))
+        lead = await service.update_lead_fields(
+            lead_id,
+            fields_to_update,
+            organization_id=current_user.get("organization_id"),
+            actor_operator_id=current_user.get("operator_id"),
+        )
         if lead is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -841,6 +879,7 @@ async def update_lead_stage(
             operator_id=current_user.get("sub"),
             organization_id=current_user.get("organization_id"),
             background_tasks=background_tasks,
+            actor_operator_id=current_user.get("operator_id"),
         )
     except ValueError:
         valid_stages = ", ".join(sorted(VALID_KANBAN_STAGES))

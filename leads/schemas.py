@@ -243,6 +243,13 @@ class LeadResponse(BaseModel):
     price_cuts: Optional[list[float]] = None  # dollars
     raw_description: Optional[str] = None
     notes: Optional[str] = None  # free-form operator notes (append-only by convention)
+    # Notes attribution (migration 089): stable operator id + hydrated name.
+    notes_updated_by_operator_id: Optional[str] = None
+    notes_updated_by_name: Optional[str] = None
+    # Related agent relationship owner (display convenience; populated when
+    # available from the linked agent — never mutates lead attribution).
+    agent_owner_operator_id: Optional[str] = None
+    agent_owner_name: Optional[str] = None
     kanban_stage: str
     estimated_repairs: Optional[float] = None  # dollars
     hvac_condition: Optional[str] = None

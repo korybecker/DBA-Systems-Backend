@@ -37,6 +37,21 @@ class CalendarDayItem(BaseModel):
     assigned_operator_name: Optional[str] = Field(
         None, description="Display name of the assigned operator"
     )
+    assigned_by_operator_id: Optional[str] = Field(
+        None, description="Operator UUID who assigned/reassigned the follow-up"
+    )
+    assigned_by_operator_name: Optional[str] = Field(
+        None, description="Display name of the assigning operator"
+    )
+    completed_by_operator_id: Optional[str] = Field(
+        None, description="Operator UUID who completed the follow-up"
+    )
+    completed_by_operator_name: Optional[str] = Field(
+        None, description="Display name of the completing operator"
+    )
+    created_by_operator_name: Optional[str] = Field(
+        None, description="Display name of the original creator"
+    )
 
     # Joined fields from leads table
     address: Optional[str] = Field(None, description="Property address (from lead)")
