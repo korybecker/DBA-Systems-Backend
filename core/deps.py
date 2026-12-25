@@ -14,10 +14,14 @@ Routers must NOT redefine these locally — import from here instead:
   row so deactivation/role/scope changes take effect immediately. Returns the
   identity dict: {"authenticated": True, "sub": <username>, "username": <username>,
   "operator_id", "role", "organization_id", "prospect_dialer_access",
-  "agent_dialer_access", "buyer_dialer_access", "first_name", "last_name"}.
+  "agent_dialer_access", "buyer_dialer_access", "first_name", "last_name", "is_demo"}.
 - require_admin: builds on get_current_user and rejects non-admin users (403).
 - require_manager_or_admin: builds on get_current_user and rejects employees
   (403) — gates team-performance surfaces.
+- require_not_demo: builds on get_current_user and rejects accounts in the
+  read-only demo organization (403) — gates outbound communication and other
+  side-effecting actions (calls, SMS, emails, contract envelopes, external
+  sourcing, API-key creation).
 - require_prospect_access / require_agent_access / require_buyer_access:
   domain-scope gates for the prospect, agent and buyer/disposition surfaces
   (/api/leads, /api/agents, /api/buyers, dialer endpoints). Admins bypass
@@ -39,6 +43,7 @@ from fastapi.security import HTTPBearer
 import asyncpg
 
 from auth.service import AuthService
+from core.demo import DEMO_ORG_ID
 
 # HTTP Bearer security scheme - auto_error=False allows manual 401 handling
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -154,6 +159,12 @@ async def get_current_user(request: Request) -> dict:
         "prospect_dialer_access": bool(operator["prospect_dialer_access"]),
         "agent_dialer_access": bool(operator["agent_dialer_access"]),
         "buyer_dialer_access": bool(operator.get("buyer_dialer_access", 0)),
+        # Demo organizations are sandboxed to seeded dummy data and blocked
+        # from outbound side effects (require_not_demo). The seeded demo org id
+        # is canonical; organization_is_demo allows fakes/rows that carry the
+        # flag explicitly without requiring a join in the hot auth query.
+        "is_demo": bool(operator.get("organization_is_demo", 0))
+        or operator.get("organization_id") == DEMO_ORG_ID,
     }
 
 
@@ -195,6 +206,33 @@ async def require_manager_or_admin(
                 "title": "Forbidden",
                 "status": 403,
                 "detail": "Manager or administrator role required.",
+                "instance": request.url.path,
+            },
+        )
+    return current_user
+
+
+async def require_not_demo(
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+) -> dict:
+    """
+    Dependency that rejects accounts in the read-only demo organization.
+
+    The demo account can browse seeded dummy data and perform local actions
+    (follow-ups, notes, stage/disposition updates), but every outbound side
+    effect — Twilio calls/SMS, Resend email, Documenso envelopes, marketing
+    sends, buyer blasts, external sourcing jobs, API-key minting — must be
+    blocked. Raises 403 (RFC 7807) with a dedicated demo-restricted type.
+    """
+    if current_user.get("is_demo"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "type": "https://dba-system.example.com/errors/demo-restricted",
+                "title": "Demo Account Restricted",
+                "status": 403,
+                "detail": "This action is disabled for the read-only demo account.",
                 "instance": request.url.path,
             },
         )

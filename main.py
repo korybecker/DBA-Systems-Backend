@@ -27,6 +27,7 @@ from auth.router import router as auth_router, bearer_scheme
 from auth.service import SECRET_KEY, ALGORITHM
 from db.connection import init_database, get_db_context, DATABASE_URL
 from db.seed import seed_operators_if_empty, seed_expense_items
+from db.demo_seed import seed_demo_tenant
 from leads.router import router as leads_router
 from loi.router import router as loi_router
 from agents.router import router as agents_router
@@ -142,6 +143,13 @@ async def lifespan(app: FastAPI):
         # Idempotent (ON CONFLICT DO NOTHING): safe to run on every startup,
         # and runs after init_database() so migration 009's table exists.
         await seed_expense_items(db)
+        # Read-only demo tenant: dummy fixtures + demo operator in an isolated
+        # organization flagged is_demo=1. Idempotent, best-effort (a seed
+        # failure must never block the real app from starting).
+        try:
+            await seed_demo_tenant(db)
+        except Exception:
+            logger.exception("Demo tenant seed failed")
         # Idempotent repair for existing Unknown SMS threads that are replies
         # from directory agents (call history + message hints). Best-effort:
         # a failure must never block startup.

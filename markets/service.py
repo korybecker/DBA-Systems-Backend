@@ -14,6 +14,8 @@ from typing import Any, Optional
 
 import asyncpg
 
+from core.demo import DEMO_ORG_ID
+
 
 def _decode_platform_config(value: Any) -> Optional[dict]:
     """Stored as JSON text (repo convention); validate to a dict or None."""
@@ -41,21 +43,36 @@ class MarketService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
 
-    async def get_markets(self) -> list[dict]:
+    async def get_markets(self, organization_id: Optional[str] = None) -> list[dict]:
         """
         Fetch all active (non-deleted) markets from the database.
+
+        The demo organization only ever sees its own seeded sandbox markets
+        (markets.organization_id = demo org). Real organizations keep the
+        shared platform market list (global rows + any org-owned rows).
 
         Returns:
             List of market dicts with keys: id, city, state, median_price, is_active.
         """
-        rows = await self.db.fetch(
-            """
-            SELECT id, city, state, median_price, is_active, platform_config
-            FROM markets
-            WHERE deleted_at IS NULL
-            ORDER BY state ASC, city ASC
-            """
-        )
+        if organization_id == DEMO_ORG_ID:
+            rows = await self.db.fetch(
+                """
+                SELECT id, city, state, median_price, is_active, platform_config
+                FROM markets
+                WHERE deleted_at IS NULL AND organization_id = $1
+                ORDER BY state ASC, city ASC
+                """,
+                organization_id,
+            )
+        else:
+            rows = await self.db.fetch(
+                """
+                SELECT id, city, state, median_price, is_active, platform_config
+                FROM markets
+                WHERE deleted_at IS NULL
+                ORDER BY state ASC, city ASC
+                """
+            )
         return [_row_to_market(row) for row in rows]
 
     async def get_market_by_id(self, market_id: str) -> Optional[dict]:
@@ -77,6 +94,7 @@ class MarketService:
         median_price: int,
         is_active: bool = False,
         platform_config: Optional[dict] = None,
+        organization_id: Optional[str] = None,
     ) -> dict:
         """
         Insert a new market and return it.
@@ -91,8 +109,8 @@ class MarketService:
         await self.db.execute(
             """
             INSERT INTO markets
-                (id, city, state, median_price, is_active, created_at, updated_at, platform_config)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                (id, city, state, median_price, is_active, created_at, updated_at, platform_config, organization_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             """,
             market_id,
             city,
@@ -102,6 +120,7 @@ class MarketService:
             now,
             now,
             config_text,
+            organization_id,
         )
         return {
             "id": market_id,

@@ -58,6 +58,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
 
+from core.demo import DEMO_ORG_ID
 from core.email import is_synthetic_placeholder_email
 from core.phone import phone_key
 
@@ -846,6 +847,18 @@ class CommunicationEligibilityService:
                 "ORDER BY created_at DESC",
                 address_key, channel,
             )
+        elif organization_id == DEMO_ORG_ID:
+            # Demo tenant only evaluates its own seeded dummy data — never
+            # the platform's global (organization_id NULL) suppressions.
+            rows = await self.db.fetch(
+                "SELECT id, organization_id, channel, scope, reason, source, "
+                "source_entity_type, source_entity_id, created_at, expires_at "
+                "FROM communication_suppressions "
+                "WHERE address_key = $1 AND channel IN ('all', $2) "
+                "AND organization_id = $3 AND revoked_at IS NULL "
+                "ORDER BY created_at DESC",
+                address_key, channel, organization_id,
+            )
         else:
             rows = await self.db.fetch(
                 "SELECT id, organization_id, channel, scope, reason, source, "
@@ -873,6 +886,15 @@ class CommunicationEligibilityService:
                 "AND organization_id IS NULL "
                 "ORDER BY created_at DESC LIMIT 1",
                 address_key, channel,
+            )
+        elif organization_id == DEMO_ORG_ID:
+            row = await self.db.fetchrow(
+                "SELECT id, status, source, evidence, granted_at, revoked_at "
+                "FROM communication_consents "
+                "WHERE address_key = $1 AND channel = $2 "
+                "AND organization_id = $3 "
+                "ORDER BY created_at DESC LIMIT 1",
+                address_key, channel, organization_id,
             )
         else:
             row = await self.db.fetchrow(
@@ -1012,7 +1034,10 @@ class CommunicationEligibilityService:
         org_clause = ""
         if organization_id is not None:
             params.append(organization_id)
-            org_clause = f" AND (organization_id IS NULL OR organization_id = ${len(params)})"
+            if organization_id == DEMO_ORG_ID:
+                org_clause = f" AND organization_id = ${len(params)}"
+            else:
+                org_clause = f" AND (organization_id IS NULL OR organization_id = ${len(params)})"
         else:
             org_clause = " AND organization_id IS NULL"
         result = await self.db.execute(

@@ -34,6 +34,7 @@ from twilio.jwt.access_token.grants import VoiceGrant
 from core.db import transaction
 from core.contact_guard import ContactGuard
 from core.deps import ROLE_ADMIN, ROLE_MANAGER
+from core.demo import DEMO_ORG_ID
 from core.models import DEFAULT_VOICEMAIL_TTS_MESSAGE
 from core.phone import phone_key
 from core.time import parse_iso_utc
@@ -1603,7 +1604,9 @@ class CallService:
             return VOICEMAIL_TWIML
         return VOICEMAIL_TWIML_NO_RECORD
 
-    async def caller_lookup(self, phone: str) -> dict:
+    async def caller_lookup(
+        self, phone: str, organization_id: str | None = None
+    ) -> dict:
         """
         Fast lookup for incoming WebRTC calls.
         Returns entity type, display name, and property/status details.
@@ -1615,6 +1618,10 @@ class CallService:
         equality (with only .strip()), so those two never matched. This is the
         one intentional behavior change in PR 4 and is isolated in its own
         commit (see test_phone_key_lookup.py).
+
+        organization_id scopes the lookup to the caller's tenant so the
+        read-only demo account (and every real org) cannot resolve another
+        organization's contacts by probing phone numbers.
         """
         clean_phone = phone.strip()
         key = phone_key(phone)
@@ -1623,8 +1630,11 @@ class CallService:
         agent = None
         if key is not None:
             agent = await self.db.fetchrow(
-                "SELECT id, full_name, connection_status FROM agents WHERE phone_key = $1 AND deleted_at IS NULL",
+                "SELECT id, full_name, connection_status FROM agents "
+                "WHERE phone_key = $1 AND deleted_at IS NULL "
+                "AND ($2::TEXT IS NULL OR organization_id = $2)",
                 key,
+                organization_id,
             )
         if agent:
             return {
@@ -1638,8 +1648,11 @@ class CallService:
         lead = None
         if key is not None:
             lead = await self.db.fetchrow(
-                "SELECT id, address, owner_name, kanban_stage FROM leads WHERE owner_phone_key = $1 AND deleted_at IS NULL",
+                "SELECT id, address, owner_name, kanban_stage FROM leads "
+                "WHERE owner_phone_key = $1 AND deleted_at IS NULL "
+                "AND ($2::TEXT IS NULL OR organization_id = $2)",
                 key,
+                organization_id,
             )
         if lead:
             return {
@@ -1790,8 +1803,8 @@ class CallService:
         if organization_id and entity_table:
             where.append(
                 f"EXISTS (SELECT 1 FROM {entity_table} e WHERE e.id = $1 "
-                "AND (e.organization_id IS NULL OR e.organization_id = "
-                f"${param_idx}))"
+                f"AND (e.organization_id = ${param_idx} "
+                f"OR (e.organization_id IS NULL AND ${param_idx} <> '{DEMO_ORG_ID}')))"
             )
             params.append(organization_id)
             param_idx += 1

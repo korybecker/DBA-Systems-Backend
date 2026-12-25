@@ -106,6 +106,7 @@ from buyers.tasks import (
 )
 from core.address import parse_address_market  # re-exported canonical helper
 from core.db import transaction
+from core.demo import DEMO_ORG_ID, shared_org_visibility_sql
 from core.money import cents_to_dollars, dollars_to_cents
 from core.phone import phone_key
 from db.system_lists import (
@@ -1038,7 +1039,7 @@ class BuyerService:
         org_clause = ""
         params: list = [buyer_id]
         if organization_id:
-            org_clause = " AND (organization_id IS NULL OR organization_id = $2)"
+            org_clause = f" AND {shared_org_visibility_sql('$2')}"
             params.append(organization_id)
         exists = await self.db.fetchrow(
             f"SELECT id FROM buyers WHERE id = $1 AND deleted_at IS NULL{org_clause}",
@@ -1105,7 +1106,7 @@ class BuyerService:
         ]
         org_clause = ""
         if organization_id:
-            org_clause = " AND (organization_id IS NULL OR organization_id = $8)"
+            org_clause = f" AND {shared_org_visibility_sql('$8')}"
             params.append(organization_id)
         # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
         status = await self.db.execute(
@@ -1454,7 +1455,7 @@ class BuyerService:
         org_clause = ""
         params: list = [buyer_id]
         if organization_id:
-            org_clause = " AND (organization_id IS NULL OR organization_id = $2)"
+            org_clause = f" AND {shared_org_visibility_sql('$2')}"
             params.append(organization_id)
         row = await self.db.fetchrow(
             f"""
@@ -1473,8 +1474,9 @@ class BuyerService:
         org_clause = ""
         params: list = [buyer_id]
         if organization_id:
-            # Shared-pool buyers (NULL org) are visible to every org.
-            org_clause = " AND (organization_id IS NULL OR organization_id = $2)"
+            # Shared-pool buyers (NULL org) are visible to every real org,
+            # but hidden from the read-only demo tenant.
+            org_clause = f" AND {shared_org_visibility_sql('$2')}"
             params.append(organization_id)
         row = await self.db.fetchrow(
             f"""
@@ -1689,8 +1691,8 @@ class BuyerService:
 
         if organization_id:
             where_clauses.append(
-                f"(${param_idx}::TEXT IS NULL OR organization_id IS NULL "
-                f"OR organization_id = ${param_idx})"
+                f"(${param_idx}::TEXT IS NULL OR organization_id = ${param_idx} "
+                f"OR (organization_id IS NULL AND ${param_idx} <> '{DEMO_ORG_ID}'))"
             )
             org_param_idx = param_idx
             params.append(organization_id)
@@ -1819,7 +1821,8 @@ class BuyerService:
             )
             if org_param_idx is not None:
                 floor += (
-                    f" AND (b2.organization_id IS NULL OR b2.organization_id = ${org_param_idx})"
+                    f" AND (b2.organization_id = ${org_param_idx} "
+                    f"OR (b2.organization_id IS NULL AND ${org_param_idx} <> '{DEMO_ORG_ID}'))"
                 )
             if market_city_idx is not None and market_state_idx is not None:
                 floor += " AND " + buyer_market_exists_condition(
@@ -2098,7 +2101,7 @@ class BuyerService:
 
         org_clause = ""
         if organization_id:
-            org_clause = f" AND (organization_id IS NULL OR organization_id = ${param_idx})"
+            org_clause = f" AND {shared_org_visibility_sql(f'${param_idx}')}"
             params.append(organization_id)
 
         try:
@@ -2200,12 +2203,12 @@ class BuyerService:
         """Distinct markets present on active buyers (filter picker)."""
         if organization_id:
             rows = await self.db.fetch(
-                """
+                f"""
                 SELECT DISTINCT INITCAP(BTRIM(bm.city)) AS city, UPPER(BTRIM(bm.state)) AS state
                 FROM buyer_markets bm
                 JOIN buyers b ON b.id = bm.buyer_id
                 WHERE b.deleted_at IS NULL
-                  AND (b.organization_id IS NULL OR b.organization_id = $1)
+                  AND {shared_org_visibility_sql('$1', 'b.organization_id')}
                 ORDER BY state, city NULLS FIRST
                 """,
                 organization_id,
@@ -2234,7 +2237,7 @@ class BuyerService:
         org_clause = ""
         params: list = []
         if organization_id:
-            org_clause = " AND (b.organization_id IS NULL OR b.organization_id = $1)"
+            org_clause = f" AND {shared_org_visibility_sql('$1', 'b.organization_id')}"
             params.append(organization_id)
         rows = await self.db.fetch(
             f"""
@@ -2262,7 +2265,7 @@ class BuyerService:
         org_clause = ""
         params: list = [market_id]
         if organization_id:
-            org_clause = " AND (b.organization_id IS NULL OR b.organization_id = $2)"
+            org_clause = f" AND {shared_org_visibility_sql('$2', 'b.organization_id')}"
             params.append(organization_id)
         row = await self.db.fetchrow(
             f"""
@@ -2308,10 +2311,10 @@ class BuyerService:
         preserves every scheduled callback and recurring reminder.
         """
         target = await self.db.fetchrow(
-            """
+            f"""
             SELECT id FROM campaign_lists
             WHERE id = $1 AND deleted_at IS NULL AND list_type = 'BUYER'
-              AND (organization_id IS NULL OR organization_id = $2)
+              AND {shared_org_visibility_sql('$2')}
             """,
             list_id,
             organization_id,
@@ -2322,11 +2325,11 @@ class BuyerService:
         now = datetime.now(timezone.utc).isoformat()
         if notes is not None and organization_id:
             status = await self.db.execute(
-                """
+                f"""
                 UPDATE buyers
                 SET list_id = $1, updated_at = $2, notes = $3
                 WHERE id = $4 AND deleted_at IS NULL
-                  AND (organization_id IS NULL OR organization_id = $5)
+                  AND {shared_org_visibility_sql('$5')}
                 """,
                 list_id, now, notes, buyer_id, organization_id,
             )
@@ -2341,11 +2344,11 @@ class BuyerService:
             )
         elif organization_id:
             status = await self.db.execute(
-                """
+                f"""
                 UPDATE buyers
                 SET list_id = $1, updated_at = $2
                 WHERE id = $3 AND deleted_at IS NULL
-                  AND (organization_id IS NULL OR organization_id = $4)
+                  AND {shared_org_visibility_sql('$4')}
                 """,
                 list_id, now, buyer_id, organization_id,
             )
@@ -2384,13 +2387,13 @@ class BuyerService:
         now = datetime.now(timezone.utc).isoformat()
         if notes is not None and organization_id:
             status = await self.db.execute(
-                """
+                f"""
                 UPDATE buyers
                 SET list_id = $1,
                     no_answer_count = no_answer_count + 1,
                     last_contacted_at = $2, updated_at = $2, notes = $3
                 WHERE id = $4 AND deleted_at IS NULL
-                  AND (organization_id IS NULL OR organization_id = $5)
+                  AND {shared_org_visibility_sql('$5')}
                 """,
                 BUYER_NO_ANSWER_LIST_ID, now, notes, buyer_id, organization_id,
             )
@@ -2407,13 +2410,13 @@ class BuyerService:
             )
         elif organization_id:
             status = await self.db.execute(
-                """
+                f"""
                 UPDATE buyers
                 SET list_id = $1,
                     no_answer_count = no_answer_count + 1,
                     last_contacted_at = $2, updated_at = $2
                 WHERE id = $3 AND deleted_at IS NULL
-                  AND (organization_id IS NULL OR organization_id = $4)
+                  AND {shared_org_visibility_sql('$4')}
                 """,
                 BUYER_NO_ANSWER_LIST_ID, now, buyer_id, organization_id,
             )
@@ -2890,11 +2893,11 @@ class BuyerService:
         now = datetime.now(timezone.utc).isoformat()
         if organization_id:
             status = await self.db.execute(
-                """
+                f"""
                 UPDATE buyers
                 SET deleted_at = $1, updated_at = $1
                 WHERE id = $2 AND deleted_at IS NULL
-                  AND (organization_id IS NULL OR organization_id = $3)
+                  AND {shared_org_visibility_sql('$3')}
                 """,
                 now, buyer_id, organization_id,
             )
@@ -2931,12 +2934,12 @@ class BuyerService:
         if organization_id:
             total = await self.db.fetchval(
                 "SELECT COUNT(*) FROM buyers WHERE deleted_at IS NOT NULL "
-                "AND (organization_id IS NULL OR organization_id = $1)",
+                f"AND {shared_org_visibility_sql('$1')}",
                 organization_id,
             )
             rows = await self.db.fetch(
                 "SELECT * FROM buyers WHERE deleted_at IS NOT NULL "
-                "AND (organization_id IS NULL OR organization_id = $3) "
+                f"AND {shared_org_visibility_sql('$3')} "
                 "ORDER BY deleted_at DESC, id ASC LIMIT $1 OFFSET $2",
                 per_page, offset, organization_id,
             )
@@ -2961,7 +2964,7 @@ class BuyerService:
             return 0
         now = datetime.now(timezone.utc).isoformat()
         if organization_id:
-            org_clause = " AND (organization_id IS NULL OR organization_id = $3)"
+            org_clause = f" AND {shared_org_visibility_sql('$3')}"
             params: list = [now, buyer_ids, organization_id]
         else:
             org_clause = ""
@@ -3013,7 +3016,7 @@ class BuyerService:
         async with self.db.acquire() as conn:
             async with conn.transaction():
                 if organization_id:
-                    org_clause = " AND (organization_id IS NULL OR organization_id = $2)"
+                    org_clause = f" AND {shared_org_visibility_sql('$2')}"
                     params: list = [buyer_ids, organization_id]
                 else:
                     org_clause = ""
@@ -3073,7 +3076,7 @@ class BuyerService:
         if organization_id:
             rows = await self.db.fetch(
                 "SELECT id FROM buyers WHERE deleted_at IS NOT NULL "
-                "AND (organization_id IS NULL OR organization_id = $1)",
+                f"AND {shared_org_visibility_sql('$1')}",
                 organization_id,
             )
         else:
@@ -3141,7 +3144,7 @@ class BuyerService:
             LEFT JOIN buyer_markets bm ON bm.buyer_id = b.id
             WHERE {buyer_sendable_condition("b")}
               AND {market_condition}
-              AND ($3::TEXT IS NULL OR b.organization_id IS NULL OR b.organization_id = $3)
+              AND ($3::TEXT IS NULL OR {shared_org_visibility_sql('$3', 'b.organization_id')})
             ORDER BY b.created_at ASC
             """,
             state, city, organization_id,
@@ -3178,10 +3181,10 @@ class BuyerService:
     ) -> Optional[dict]:
         """Find the active distribution covering a lead (primary or joint)."""
         row = await self.db.fetchrow(
-            """
+            f"""
             SELECT d.* FROM buyer_distributions d
             WHERE d.deleted_at IS NULL
-              AND ($2::TEXT IS NULL OR d.organization_id IS NULL OR d.organization_id = $2)
+              AND ($2::TEXT IS NULL OR {shared_org_visibility_sql('$2', 'd.organization_id')})
               AND (
                 d.lead_id = $1
                 OR EXISTS (
@@ -3231,12 +3234,12 @@ class BuyerService:
         if not lead_ids:
             return []
         rows = await self.db.fetch(
-            """
+            f"""
             SELECT id, title, kind, template_key, status, pdf_storage_key
             FROM documents
             WHERE deleted_at IS NULL
               AND lead_id = ANY($1::TEXT[])
-              AND ($2::TEXT IS NULL OR organization_id IS NULL OR organization_id = $2)
+              AND ($2::TEXT IS NULL OR {shared_org_visibility_sql('$2')})
             ORDER BY created_at DESC, id DESC
             """,
             lead_ids, organization_id,
@@ -3320,10 +3323,10 @@ class BuyerService:
     ) -> Optional[str]:
         """Latest envelope document for the lead, when one exists."""
         row = await self.db.fetchrow(
-            """
+            f"""
             SELECT id FROM documents
             WHERE lead_id = $1 AND deleted_at IS NULL AND kind = 'envelope'
-              AND ($2::TEXT IS NULL OR organization_id IS NULL OR organization_id = $2)
+              AND ($2::TEXT IS NULL OR {shared_org_visibility_sql('$2')})
             ORDER BY created_at DESC, id DESC
             LIMIT 1
             """,
@@ -5192,7 +5195,7 @@ class BuyerBuyBoxService:
         )
         params: list = [buyer_id]
         if organization_id:
-            query += " AND (organization_id IS NULL OR organization_id = $2)"
+            query += f" AND {shared_org_visibility_sql('$2')}"
             params.append(organization_id)
         row = await self.db.fetchrow(query, *params)
         return dict(row) if row is not None else None

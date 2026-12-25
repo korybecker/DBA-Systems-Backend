@@ -242,10 +242,14 @@ async def get_me(
         # Buyer access is a separately assigned scope; legacy/unknown profiles
         # default to False (migration 083 backfills existing operators).
         "buyer_dialer_access": bool(profile.get("buyer_dialer_access", 0)),
+        # Read-only demo organization flag (drives frontend demo-mode UI and
+        # mirrors core.deps.require_not_demo on the backend).
+        "is_demo": bool(profile.get("organization_is_demo", 0)),
         "organization": {
             "id": profile.get("organization_id"),
             "name": profile.get("organization_name"),
             "is_approved": bool(profile.get("organization_is_approved", 1)),
+            "is_demo": bool(profile.get("organization_is_demo", 0)),
         } if profile.get("organization_id") else None,
     }
 

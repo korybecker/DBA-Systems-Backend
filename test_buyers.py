@@ -70,6 +70,7 @@ from fastapi import HTTPException
 from fastapi import BackgroundTasks
 from types import SimpleNamespace
 
+from core.demo import DEMO_ORG_ID
 from buyers.schemas import (
     BlastTriggerRequest,
     BuyerCreateRequest,
@@ -330,6 +331,13 @@ class FakeDB:
     def _normalize(self, query: str) -> str:
         return " ".join(query.split())
 
+    def _org_visible(self, row_org, org_id) -> bool:
+        """Mirror shared_org_visibility_sql: shared NULL-org rows are hidden
+        from the demo organization but visible to real organizations."""
+        if org_id is None:
+            return True
+        return row_org == org_id or (row_org is None and org_id != DEMO_ORG_ID)
+
     def _filtered_buyer_rows(self, q: str, params) -> list[dict]:
         """Emulate the list_buyers WHERE clause (org + search/type/source/market).
 
@@ -339,7 +347,7 @@ class FakeDB:
         """
         if "1 = 0" in q:
             return []
-        has_org = "organization_id IS NULL OR organization_id = " in q
+        has_org = "organization_id = " in q and "organization_id IS NULL" in q
         has_list = "list_id = $" in q
         has_search = "full_name ILIKE" in q
         has_type = "buyer_type = " in q
@@ -433,7 +441,7 @@ class FakeDB:
         for b in self.buyers.values():
             if b.get("deleted_at") is not None:
                 continue
-            if org_id is not None and b.get("organization_id") not in (None, org_id):
+            if org_id is not None and not self._org_visible(b.get("organization_id"), org_id):
                 continue
             if list_filter and b.get("list_id") != list_filter:
                 continue
@@ -505,7 +513,7 @@ class FakeDB:
             buyer = self.buyers.get(m["buyer_id"])
             if not buyer or buyer.get("deleted_at") is not None:
                 return None
-            if len(params) > 1 and params[1] and buyer.get("organization_id") not in (None, params[1]):
+            if len(params) > 1 and params[1] and not self._org_visible(buyer.get("organization_id"), params[1]):
                 return None
             return {"id": m["id"], "provenance": m.get("provenance")}
         if q.startswith(
@@ -519,7 +527,7 @@ class FakeDB:
             row = self.buyers.get(params[0])
             if not row or row.get("deleted_at") is not None:
                 return None
-            if len(params) > 1 and params[1] and row.get("organization_id") not in (None, params[1]):
+            if len(params) > 1 and params[1] and not self._org_visible(row.get("organization_id"), params[1]):
                 return None
             return {"id": row["id"]}
         # central communication eligibility
@@ -587,7 +595,7 @@ class FakeDB:
             row = self.buyers.get(params[0])
             if not row or row.get("deleted_at") is not None:
                 return None
-            if len(params) > 1 and row.get("organization_id") not in (None, params[1]):
+            if len(params) > 1 and not self._org_visible(row.get("organization_id"), params[1]):
                 return None
             merged = dict(row)
             rows = [
@@ -693,7 +701,7 @@ class FakeDB:
             for d in self.buyer_distributions.values():
                 if d.get("deleted_at") is not None:
                     continue
-                if org_id is not None and d.get("organization_id") not in (None, org_id):
+                if org_id is not None and not self._org_visible(d.get("organization_id"), org_id):
                     continue
                 covered = any(
                     link["distribution_id"] == d["id"] and link["lead_id"] == lead_id
@@ -722,7 +730,7 @@ class FakeDB:
                 and doc.get("deleted_at") is None
                 and doc.get("kind") == "envelope"
                 and (len(params) < 2 or params[1] is None
-                     or doc.get("organization_id") in (None, params[1]))
+                     or self._org_visible(doc.get("organization_id"), params[1]))
             ]
             if not candidates:
                 return None

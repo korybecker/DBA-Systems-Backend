@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 
-from core.deps import get_db, require_admin
+from core.deps import get_db, require_admin, require_not_demo
 from core.errors import problem as create_problem_detail, not_found
 from core.ratelimit import rate_limit
 from billing.report import render_expense_report_csv
@@ -48,7 +48,13 @@ from billing.service import (
     TwilioSyncError,
 )
 
-router = APIRouter(prefix="/api/billing", tags=["billing"])
+# Platform-owner bookkeeping (real Twilio/Meta spend + expenses) is never
+# exposed to the read-only demo tenant, even if its operator role changes.
+router = APIRouter(
+    prefix="/api/billing",
+    tags=["billing"],
+    dependencies=[Depends(require_not_demo)],
+)
 
 ERROR_BASE = "https://dba-system.example.com/errors"
 

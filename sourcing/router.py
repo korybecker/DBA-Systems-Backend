@@ -34,7 +34,7 @@ from fastapi import (
     status,
 )
 
-from core.deps import get_db, require_prospect_access
+from core.deps import get_db, require_not_demo, require_prospect_access
 from core.errors import problem as create_problem_detail
 from core.ratelimit import rate_limit
 from sourcing.schemas import (
@@ -133,6 +133,7 @@ async def create_sourcing_job(
     data: SourcingJobCreateRequest,
     background_tasks: BackgroundTasks,
     current_user: dict = Depends(require_prospect_access),
+    _live: dict = Depends(require_not_demo),
 ):
     """POST /api/sourcing/jobs — queue a job (task-queue pattern)."""
     service = SourcingService(get_db(request))
