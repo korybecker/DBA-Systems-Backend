@@ -1335,3 +1335,229 @@ def test_training_status_vocabulary():
         "continuing_education",
         "optional",
     }
+
+# ── 7. Phase 2: flexible lesson content + home resume context ───────────
+
+
+def test_instructional_content_composition_and_legacy_compat():
+    svc = AcademyService(None)
+
+    # Legacy plain-markdown text lesson.
+    legacy = svc._extract_instructional("text", "## Heading\n\nBody")
+    assert legacy == {"markdown": "## Heading\n\nBody", "videos": [], "documents": []}
+
+    # Composed text lesson: Markdown + video + external documentation reference.
+    envelope = svc._normalize_lesson_content(
+        "text",
+        {
+            "markdown": "Read the reference then acknowledge.",
+            "videos": [
+                {"title": "Intro video", "url": "https://example.com/video"},
+                {"title": "Unsafe", "url": "javascript:alert(1)"},
+            ],
+            "documents": [
+                {
+                    "title": "Placeholder reading",
+                    "url": "https://example.com/reading",
+                    "instruction": "Read section 1.",
+                },
+                {"title": "Bad", "url": "data:text/html,hi"},
+            ],
+        },
+    )
+    assert isinstance(envelope, str)
+    exposed = svc._expose_lesson_content("text", envelope)
+    assert exposed["markdown"] == "Read the reference then acknowledge."
+    composed = svc._extract_instructional("text", envelope)
+    assert [v["url"] for v in composed["videos"]] == ["https://example.com/video"]
+    assert [d["url"] for d in composed["documents"]] == ["https://example.com/reading"]
+    assert composed["documents"][0]["instruction"] == "Read section 1."
+
+    # Legacy video lesson stays backwards compatible while exposing instructional.
+    video = svc._normalize_lesson_content(
+        "video", {"video_url": "https://example.com/v", "title": "Old", "supporting_text": "Notes"}
+    )
+    assert svc._expose_lesson_content("video", video)["video_url"] == "https://example.com/v"
+    video_instructional = svc._extract_instructional("video", video)
+    assert video_instructional["videos"] == [{"title": "Old", "url": "https://example.com/v"}]
+    assert video_instructional["markdown"] == "Notes"
+
+    # Legacy reading lesson maps to a documentation reference card.
+    reading = svc._normalize_lesson_content(
+        "reading",
+        {
+            "document_title": "Confluence Placeholder",
+            "document_url": "https://example.com/doc",
+            "instructions": "Read the SOP.",
+        },
+    )
+    reading_instructional = svc._extract_instructional("reading", reading)
+    assert reading_instructional["documents"] == [
+        {
+            "title": "Confluence Placeholder",
+            "url": "https://example.com/doc",
+            "instruction": "Read the SOP.",
+        }
+    ]
+
+    # Quiz/exercise lessons can carry instructional material alongside activity.
+    quiz_content = {"instructions": "Answer", "markdown": "### Context", "videos": [{"title": "Clip", "url": "https://example.com/c"}]}
+    quiz_instructional = svc._extract_instructional("quiz", quiz_content)
+    assert quiz_instructional["markdown"] == "### Context"
+    assert quiz_instructional["videos"][0]["url"] == "https://example.com/c"
+
+
+def test_instructional_content_url_validation():
+    svc = AcademyService(None)
+    svc._validate_structured_content(
+        "text",
+        {
+            "markdown": "ok",
+            "videos": [{"title": "V", "url": "https://example.com/v.mp4"}],
+            "documents": [{"title": "Doc", "url": "https://example.com/d"}],
+        },
+    )
+    with pytest.raises(AcademyValidationError):
+        svc._validate_structured_content(
+            "text", {"markdown": "ok", "videos": [{"title": "Bad", "url": "javascript:alert(1)"}]}
+        )
+    with pytest.raises(AcademyValidationError):
+        svc._validate_structured_content(
+            "quiz", {"markdown": "ok", "documents": [{"title": "Bad", "url": "ftp://example.com"}]}
+        )
+    with pytest.raises(AcademyValidationError):
+        svc._validate_structured_content("reading", {"document_url": "not-a-url"})
+    with pytest.raises(AcademyValidationError):
+        svc._validate_structured_content(
+            "video", {"video_url": "https://example.com/v", "documents": "not-a-list"}
+        )
+
+
+def test_training_home_resume_context_and_display_name():
+    svc = AcademyService(None)
+    lesson = _curriculum_lesson("l2", order=1)
+    program = {
+        "id": "p1",
+        "title": "Company Fundamentals",
+        "description": "Desc",
+        "display_order": 0,
+        "is_published": 1,
+        "is_archived": 0,
+        "is_ready_for_qualification": 1,
+    }
+    entry = {
+        "program": program,
+        "enrollment_id": "e1",
+        "cycle": 1,
+        "completed_at": None,
+        "assigned_at": "2026-01-01T00:00:00+00:00",
+        "curriculum": [
+            _curriculum_lesson("l1", order=0),
+            lesson,
+        ],
+        "progress_map": {
+            ("l1", 1): {"lesson_id": "l1", "cycle": 1, "status": "completed"}
+        },
+    }
+    summary = {
+        "id": "p1",
+        "title": "Company Fundamentals",
+        "description": "Desc",
+        "display_order": 0,
+        "is_published": True,
+        "is_ready_for_qualification": True,
+        "enrollment_id": "e1",
+        "cycle": 1,
+        "required_lessons": 2,
+        "completed_lessons": 1,
+        "qualification_lessons": 2,
+        "completed_qualification_lessons": 1,
+        "progress_percent": 50,
+        "qualification_progress_percent": 50,
+        "status": "in_progress",
+        "configured": True,
+        "completed_at": None,
+        "continuing_education_lessons": 0,
+        "completed_continuing_education_lessons": 0,
+        "outstanding_continuing_education": 0,
+        "overdue_continuing_education": 0,
+    }
+    state = {
+        "_entries": [entry],
+        "programs": [summary],
+    }
+
+    async def fake_ensure(org_id):
+        return None
+
+    async def fake_load(operator_id, org_id):
+        return {
+            "id": operator_id,
+            "organization_id": org_id,
+            "username": "new-employee",
+            "first_name": "Jordan",
+            "last_name": "Sample",
+            "role": "employee",
+            "training_required": 1,
+            "training_qualified_at": None,
+            "training_requalification_required": 0,
+        }
+
+    async def fake_compute(operator, persist):
+        return state
+
+    async def fake_sync(operator, s):
+        return None
+
+    svc._ensure_curriculum = fake_ensure
+    svc._load_operator = fake_load
+    svc._compute_status = fake_compute
+    svc._sync_ce_notifications = fake_sync
+    svc._public_status = lambda s: {"qualification_status": "in_progress"}
+
+    result = asyncio.run(svc.get_training_home("op-1", "org-1"))
+    assert result["display_name"] == "Jordan Sample"
+    assert result["resume_lesson_id"] == "l2"
+    assert result["resume_program_id"] == "p1"
+    assert result["resume_program_title"] == "Company Fundamentals"
+    assert result["resume_lesson_title"] == "Lesson l2"
+    assert result["resume_unit_title"] == "Unit u1"
+    assert result["programs"][0]["resume_unit_title"] == "Unit u1"
+
+
+def test_academy_sample_fixture_is_safe_dev_placeholder():
+    from db.academy_sample import (
+        SAMPLE_PROGRAM_KEY,
+        sample_curriculum_definition,
+        sample_id,
+    )
+
+    definition = sample_curriculum_definition()
+    assert definition["key"] == SAMPLE_PROGRAM_KEY
+    assert "placeholder" in definition["title"].lower()
+    assert len(definition["units"]) == 1
+    unit = definition["units"][0]
+    assert unit["title"].startswith("Company Fundamentals")
+    lessons = unit["lessons"]
+    assert [l["lesson_type"] for l in lessons] == ["text", "text", "quiz", "exercise"]
+    # Prerequisite chain: 1 -> 2 -> 3 -> 4.
+    assert lessons[0]["prerequisite_key"] is None
+    assert lessons[1]["prerequisite_key"] == lessons[0]["key"]
+    assert lessons[2]["prerequisite_key"] == lessons[1]["key"]
+    assert lessons[3]["prerequisite_key"] == lessons[2]["key"]
+    # No real Confluence links or company policies are fabricated.
+    serialized = str(definition)
+    assert "atlassian.net" not in serialized
+    assert "https://example.com/development-placeholder-reading" in serialized
+    assert "public sample clip" in serialized.lower()
+    # Sample definition must be valid for the existing backend validators.
+    svc = AcademyService(None)
+    for lesson in lessons:
+        svc._validate_structured_content(lesson["lesson_type"], lesson["content"])
+    # Deterministic ids per organization.
+    assert sample_id("org-a", "program", SAMPLE_PROGRAM_KEY) == sample_id(
+        "org-a", "program", SAMPLE_PROGRAM_KEY
+    )
+    assert sample_id("org-a", "program", SAMPLE_PROGRAM_KEY) != sample_id(
+        "org-b", "program", SAMPLE_PROGRAM_KEY
+    )
