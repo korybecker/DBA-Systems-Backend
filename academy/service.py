@@ -23,6 +23,7 @@ import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from academy.constants import (
     COMPLIANCE_STATUS_LABELS,
@@ -1489,6 +1490,11 @@ class AcademyService:
         programs: list[dict] = []
         resume_lesson_id: Optional[str] = None
         resume_program_id: Optional[str] = None
+        resume_program_title: Optional[str] = None
+        resume_lesson_title: Optional[str] = None
+        resume_lesson_type: Optional[str] = None
+        resume_requirement_type: Optional[str] = None
+        resume_unit_title: Optional[str] = None
         for entry in state["_entries"]:
             built = self._build_program_units(
                 entry["program"],
@@ -1514,6 +1520,7 @@ class AcademyService:
                 "resume_lesson_title": built["resume_lesson_title"],
                 "resume_lesson_type": built["resume_lesson_type"],
                 "resume_requirement_type": built["resume_requirement_type"],
+                "resume_unit_title": None,
                 "required_lessons": built["required_lessons"],
                 "completed_lessons": built["completed_lessons"],
                 "progress_percent": built["progress_percent"],
@@ -1541,18 +1548,43 @@ class AcademyService:
                 "configured": built["configured"],
                 "is_complete": built["is_complete"],
             }
+            resume_lesson_view: Optional[dict] = None
+            for unit in built["units"]:
+                for lesson in unit["lessons"]:
+                    if lesson["id"] == built["resume_lesson_id"]:
+                        resume_lesson_view = lesson
+                        program_view["resume_unit_title"] = unit["title"]
+                        break
+                if resume_lesson_view:
+                    break
             programs.append(program_view)
             if not resume_lesson_id and built["resume_lesson_id"]:
                 resume_lesson_id = built["resume_lesson_id"]
                 resume_program_id = entry["program"]["id"]
+                resume_program_title = entry["program"]["title"]
+                resume_lesson_title = built["resume_lesson_title"]
+                resume_lesson_type = built["resume_lesson_type"]
+                resume_requirement_type = built["resume_requirement_type"]
+                resume_unit_title = program_view["resume_unit_title"]
 
         await self._sync_ce_notifications(operator, state)
         result = self._public_status(state)
+        display_name = (
+            f"{operator.get('first_name') or ''} {operator.get('last_name') or ''}".strip()
+            or operator.get("username")
+            or ""
+        )
         result.update(
             {
+                "display_name": display_name,
                 "programs": programs,
                 "resume_lesson_id": resume_lesson_id,
                 "resume_program_id": resume_program_id,
+                "resume_program_title": resume_program_title,
+                "resume_lesson_title": resume_lesson_title,
+                "resume_lesson_type": resume_lesson_type,
+                "resume_requirement_type": resume_requirement_type,
+                "resume_unit_title": resume_unit_title,
             }
         )
         return result
@@ -1866,9 +1898,13 @@ class AcademyService:
         lesson_type = lesson.get("lesson_type") or "text"
         raw_content = lesson.get("content") or ""
         cycle = ctx["cycle"]
+        instructional = self._extract_instructional(lesson_type, raw_content)
 
         if lesson_type == "text":
-            return {"content": raw_content}
+            return {
+                "content": instructional["markdown"],
+                "instructional": instructional,
+            }
 
         if lesson_type == "video":
             cfg = self._parse_json_object(raw_content)
@@ -1877,7 +1913,8 @@ class AcademyService:
                     "video_url": cfg.get("video_url") or "",
                     "title": cfg.get("title") or lesson["title"],
                     "supporting_text": cfg.get("supporting_text") or "",
-                }
+                },
+                "instructional": instructional,
             }
 
         if lesson_type == "reading":
@@ -1887,7 +1924,8 @@ class AcademyService:
                     "document_title": cfg.get("document_title") or lesson["title"],
                     "document_url": cfg.get("document_url") or "",
                     "instructions": cfg.get("instructions") or "",
-                }
+                },
+                "instructional": instructional,
             }
 
         if lesson_type == "quiz":
@@ -1929,7 +1967,8 @@ class AcademyService:
                     "attempts_count": len(attempts),
                     "best_score": best_score,
                     "passed_before": passed_before,
-                }
+                },
+                "instructional": instructional,
             }
 
         # Practical exercise / independent assessment: expose the isolated
@@ -1976,7 +2015,8 @@ class AcademyService:
                     "completed_at": progress.get("completed_at") if progress else None,
                     "configured": bool(steps),
                     "sandbox": snapshot,
-                }
+                },
+                "instructional": instructional,
             }
 
         outcomes = []
@@ -2028,7 +2068,8 @@ class AcademyService:
                 "attempts_count": int(attempt_count or 0),
                 "attempts": attempt_views,
                 "sandbox": snapshot,
-            }
+            },
+            "instructional": instructional,
         }
 
     async def _load_quiz_questions(
@@ -2153,6 +2194,8 @@ class AcademyService:
         enrichment = {}
         if "content" in content_payload:
             enrichment["content"] = content_payload["content"]
+        if "instructional" in content_payload:
+            enrichment["instructional"] = content_payload["instructional"]
         return {
             "id": lesson["id"],
             "title": lesson["title"],
@@ -3212,6 +3255,212 @@ class AcademyService:
 
     # ── Academy administration ───────────────────────────────────────────
 
+    # ── Flexible lesson content (instructional material + completion activity) ──
+    #
+    # Phase 2 composition model: every lesson owns an "instructional" view
+    # (formatted Markdown, embedded/referenced videos, external documentation
+    # references) alongside its completion activity (which stays driven by
+    # lesson_type / completion_requirement). The composition is stored inside
+    # the existing `content` JSON column — no schema change — while legacy
+    # records (plain Markdown text, video_url/reading config dicts) keep
+    # rendering identically through the extraction below.
+
+    @staticmethod
+    def _is_safe_http_url(value: Any) -> bool:
+        if not isinstance(value, str):
+            return False
+        raw = value.strip()
+        if not raw or len(raw) > 2048:
+            return False
+        try:
+            parsed = urlparse(raw)
+        except ValueError:
+            return False
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+    @classmethod
+    def _parse_text_envelope(cls, raw: Any) -> tuple[bool, dict]:
+        """Return (is_envelope, parsed) for text lesson content.
+
+        A text lesson authored before Phase 2 is a plain Markdown string. A
+        Phase 2 text lesson that carries videos/documents is stored as a JSON
+        envelope object with at least one of the instructional keys.
+        """
+        if isinstance(raw, dict):
+            return any(key in raw for key in ("markdown", "videos", "documents")), raw
+        if not isinstance(raw, str):
+            return False, {}
+        stripped = raw.strip()
+        if not stripped.startswith("{"):
+            return False, {}
+        parsed = cls._safe_json_dict(stripped)
+        if not parsed:
+            return False, {}
+        if any(key in parsed for key in ("markdown", "videos", "documents")):
+            return True, parsed
+        return False, {}
+
+    @classmethod
+    def _extract_instructional(cls, lesson_type: str, raw_content: Any) -> dict:
+        """Normalize any lesson record into instructional material blocks.
+
+        Never raises and never exposes unsafe URLs: stored records from legacy
+        phases or manual DB edits degrade gracefully rather than breaking the
+        student lesson view.
+        """
+        cfg: dict
+        markdown = ""
+        if lesson_type == "text":
+            is_envelope, parsed = cls._parse_text_envelope(raw_content)
+            if is_envelope:
+                cfg = parsed
+                markdown = parsed.get("markdown") if isinstance(parsed.get("markdown"), str) else ""
+            else:
+                cfg = {}
+                markdown = raw_content if isinstance(raw_content, str) else ""
+        else:
+            if isinstance(raw_content, dict):
+                cfg = raw_content
+            elif isinstance(raw_content, str):
+                cfg = cls._safe_json_dict(raw_content)
+            else:
+                cfg = {}
+            markdown = cfg.get("markdown") if isinstance(cfg.get("markdown"), str) else ""
+            if lesson_type == "video" and not markdown and isinstance(cfg.get("supporting_text"), str):
+                markdown = cfg["supporting_text"]
+
+        videos: list[dict] = []
+        seen_video_urls: set[str] = set()
+        if lesson_type == "video":
+            legacy_url = cfg.get("video_url")
+            if isinstance(legacy_url, str) and legacy_url.strip():
+                url = legacy_url.strip()
+                if cls._is_safe_http_url(url):
+                    videos.append(
+                        {
+                            "title": str(cfg.get("title") or "").strip(),
+                            "url": url,
+                        }
+                    )
+                    seen_video_urls.add(url)
+        raw_videos = cfg.get("videos")
+        if isinstance(raw_videos, list):
+            for item in raw_videos:
+                if not isinstance(item, dict):
+                    continue
+                url = item.get("url")
+                if not isinstance(url, str):
+                    continue
+                url = url.strip()
+                if not url or url in seen_video_urls or not cls._is_safe_http_url(url):
+                    continue
+                videos.append(
+                    {
+                        "title": str(item.get("title") or "").strip(),
+                        "url": url,
+                    }
+                )
+                seen_video_urls.add(url)
+
+        documents: list[dict] = []
+        seen_document_urls: set[str] = set()
+        if lesson_type == "reading":
+            legacy_url = cfg.get("document_url")
+            if isinstance(legacy_url, str) and legacy_url.strip():
+                url = legacy_url.strip()
+                if cls._is_safe_http_url(url):
+                    documents.append(
+                        {
+                            "title": str(cfg.get("document_title") or "").strip(),
+                            "url": url,
+                            "instruction": str(cfg.get("instructions") or "").strip(),
+                        }
+                    )
+                    seen_document_urls.add(url)
+        raw_documents = cfg.get("documents")
+        if isinstance(raw_documents, list):
+            for item in raw_documents:
+                if not isinstance(item, dict):
+                    continue
+                url = item.get("url")
+                if not isinstance(url, str):
+                    continue
+                url = url.strip()
+                if not url or url in seen_document_urls or not cls._is_safe_http_url(url):
+                    continue
+                documents.append(
+                    {
+                        "title": str(item.get("title") or "").strip(),
+                        "url": url,
+                        "instruction": str(item.get("instruction") or "").strip(),
+                    }
+                )
+                seen_document_urls.add(url)
+
+        return {
+            "markdown": markdown,
+            "videos": videos,
+            "documents": documents,
+        }
+
+    @classmethod
+    def _validate_instructional_content(cls, lesson_type: str, content: Any) -> None:
+        if isinstance(content, dict):
+            cfg = content
+        elif isinstance(content, str) and content.strip().startswith("{"):
+            cfg = cls._safe_json_dict(content)
+        else:
+            cfg = {}
+        if lesson_type == "text" and not cfg:
+            # Plain Markdown text lesson (legacy + simple new lessons).
+            if content is not None and not isinstance(content, str):
+                raise AcademyValidationError("Text lesson content must be a Markdown string.")
+            if isinstance(content, str) and len(content) > 100000:
+                raise AcademyValidationError("Lesson content is too long.")
+            return
+
+        if lesson_type == "video" and cfg.get("video_url"):
+            if not cls._is_safe_http_url(cfg.get("video_url")):
+                raise AcademyValidationError("Video URL must be a valid http(s) URL.")
+        if lesson_type == "reading" and cfg.get("document_url"):
+            if not cls._is_safe_http_url(cfg.get("document_url")):
+                raise AcademyValidationError("Document URL must be a valid http(s) URL.")
+
+        markdown = cfg.get("markdown")
+        if markdown is not None:
+            if not isinstance(markdown, str):
+                raise AcademyValidationError("Instructional text must be a string.")
+            if len(markdown) > 100000:
+                raise AcademyValidationError("Instructional text is too long.")
+
+        for field, label in (("videos", "Video"), ("documents", "Documentation reference")):
+            items = cfg.get(field)
+            if items is None:
+                continue
+            if not isinstance(items, list):
+                raise AcademyValidationError(f"{label} entries must be a list.")
+            if len(items) > 25:
+                raise AcademyValidationError(f"At most 25 {label.lower()} entries are allowed.")
+            for index, item in enumerate(items, start=1):
+                if not isinstance(item, dict):
+                    raise AcademyValidationError(f"{label} {index} is invalid.")
+                url = item.get("url")
+                if not isinstance(url, str) or not cls._is_safe_http_url(url):
+                    raise AcademyValidationError(
+                        f"{label} {index} requires a valid http(s) URL."
+                    )
+                title = item.get("title")
+                if title is not None and (not isinstance(title, str) or len(title) > 300):
+                    raise AcademyValidationError(f"{label} {index} title is invalid.")
+                if field == "documents":
+                    instruction = item.get("instruction")
+                    if instruction is not None and (
+                        not isinstance(instruction, str) or len(instruction) > 2000
+                    ):
+                        raise AcademyValidationError(
+                            f"{label} {index} instruction is invalid."
+                        )
+
     @staticmethod
     def _normalize_lesson_content(lesson_type: str, content: Any) -> str:
         if content is None:
@@ -3234,6 +3483,9 @@ class AcademyService:
         if raw is None:
             raw = ""
         if lesson_type == "text":
+            is_envelope, parsed = AcademyService._parse_text_envelope(raw)
+            if is_envelope:
+                return parsed
             return raw if isinstance(raw, str) else json.dumps(raw)
         if isinstance(raw, dict):
             return raw
@@ -3249,6 +3501,7 @@ class AcademyService:
 
     @staticmethod
     def _validate_structured_content(lesson_type: str, content: Any) -> None:
+        AcademyService._validate_instructional_content(lesson_type, content)
         if lesson_type == "exercise":
             cfg = (
                 content
@@ -3439,6 +3692,9 @@ class AcademyService:
                 if lesson.get("passing_score") is not None
                 else DEFAULT_PASSING_SCORE
             )
+        serialized["instructional"] = self._extract_instructional(
+            lesson_type, lesson.get("content")
+        )
         return serialized
 
     async def _admin_fetch_program(
@@ -5463,8 +5719,12 @@ class AcademyService:
     ) -> dict:
         lesson_type = lesson.get("lesson_type") or "text"
         raw_content = lesson.get("content") or ""
+        instructional = self._extract_instructional(lesson_type, raw_content)
         if lesson_type == "text":
-            return {"content": raw_content}
+            return {
+                "content": instructional["markdown"],
+                "instructional": instructional,
+            }
         if lesson_type == "video":
             cfg = self._parse_json_object(raw_content)
             return {
@@ -5472,7 +5732,8 @@ class AcademyService:
                     "video_url": cfg.get("video_url") or "",
                     "title": cfg.get("title") or lesson["title"],
                     "supporting_text": cfg.get("supporting_text") or "",
-                }
+                },
+                "instructional": instructional,
             }
         if lesson_type == "reading":
             cfg = self._parse_json_object(raw_content)
@@ -5481,7 +5742,8 @@ class AcademyService:
                     "document_title": cfg.get("document_title") or lesson["title"],
                     "document_url": cfg.get("document_url") or "",
                     "instructions": cfg.get("instructions") or "",
-                }
+                },
+                "instructional": instructional,
             }
         if lesson_type == "quiz":
             cfg = self._parse_json_object(raw_content)
@@ -5501,7 +5763,8 @@ class AcademyService:
                     "attempts_count": 0,
                     "best_score": None,
                     "passed_before": False,
-                }
+                },
+                "instructional": instructional,
             }
         cfg = self._parse_json_object(raw_content)
         env = await ensure_training_environment(
@@ -5541,7 +5804,8 @@ class AcademyService:
                     "completed_at": None,
                     "configured": bool(steps),
                     "sandbox": snapshot,
-                }
+                },
+                "instructional": instructional,
             }
         outcomes = []
         raw_outcomes = (
@@ -5567,7 +5831,8 @@ class AcademyService:
                 "attempts_count": 0,
                 "attempts": [],
                 "sandbox": snapshot,
-            }
+            },
+            "instructional": instructional,
         }
 
     async def admin_preview_lesson(
