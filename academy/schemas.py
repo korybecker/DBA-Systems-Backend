@@ -13,7 +13,12 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
-from academy.constants import COMPLETION_REQUIREMENTS, LESSON_TYPES
+from academy.constants import (
+    COMPLETION_REQUIREMENTS,
+    DEADLINE_MODES,
+    LESSON_TYPES,
+    REQUIREMENT_TYPES,
+)
 
 
 class ProgramCreateRequest(BaseModel):
@@ -21,6 +26,10 @@ class ProgramCreateRequest(BaseModel):
     description: str = Field(default="", max_length=4000, description="Program description")
     display_order: int = Field(default=0, description="Ordering position")
     is_published: bool = Field(default=False, description="Published to assigned employees")
+    is_ready_for_qualification: bool = Field(
+        default=False,
+        description="Program qualification curriculum is complete and suitable for onboarding",
+    )
 
 
 class ProgramUpdateRequest(BaseModel):
@@ -29,6 +38,10 @@ class ProgramUpdateRequest(BaseModel):
     display_order: Optional[int] = None
     is_published: Optional[bool] = None
     is_archived: Optional[bool] = None
+    is_ready_for_qualification: Optional[bool] = Field(
+        default=None,
+        description="Declare the program's qualification curriculum complete/ready (or withdraw readiness)",
+    )
 
 
 class UnitCreateRequest(BaseModel):
@@ -97,9 +110,23 @@ class LessonCreateRequest(BaseModel):
     completion_requirement: Optional[str] = Field(None)
     passing_score: Optional[int] = Field(None, ge=0, le=100)
     prerequisite_lesson_id: Optional[str] = Field(None)
-    is_required: bool = Field(default=True)
+    requirement_type: str = Field(
+        default="qualification",
+        description="qualification, continuing_education, or optional",
+    )
     is_published: bool = Field(default=False)
     estimated_minutes: Optional[int] = Field(None, ge=1, le=10000)
+    deadline_mode: str = Field(default="none", description="none, fixed, or relative")
+    deadline_date: Optional[str] = Field(None, description="Fixed completion date/deadline")
+    deadline_days: Optional[int] = Field(None, ge=1, le=3650, description="Days after assignment")
+    assign_to_future_enrollees: bool = Field(
+        default=False,
+        description="Assign this continuing education lesson to future enrollees",
+    )
+    assign_to_current_enrollees: bool = Field(
+        default=False,
+        description="When published, assign to currently enrolled employees (CE obligations)",
+    )
 
     @field_validator("lesson_type")
     @classmethod
@@ -117,6 +144,22 @@ class LessonCreateRequest(BaseModel):
             )
         return value
 
+    @field_validator("requirement_type")
+    @classmethod
+    def validate_requirement_type(cls, value: str) -> str:
+        if value not in REQUIREMENT_TYPES:
+            raise ValueError(
+                f"Invalid requirement type. Valid: {', '.join(REQUIREMENT_TYPES)}"
+            )
+        return value
+
+    @field_validator("deadline_mode")
+    @classmethod
+    def validate_deadline_mode(cls, value: str) -> str:
+        if value not in DEADLINE_MODES:
+            raise ValueError(f"Invalid deadline mode. Valid: {', '.join(DEADLINE_MODES)}")
+        return value
+
 
 class LessonUpdateRequest(BaseModel):
     unit_id: Optional[str] = Field(None)
@@ -128,10 +171,15 @@ class LessonUpdateRequest(BaseModel):
     completion_requirement: Optional[str] = None
     passing_score: Optional[int] = Field(None, ge=0, le=100)
     prerequisite_lesson_id: Optional[str] = None
-    is_required: Optional[bool] = None
+    requirement_type: Optional[str] = None
     is_published: Optional[bool] = None
     is_archived: Optional[bool] = None
     estimated_minutes: Optional[int] = Field(None, ge=1, le=10000)
+    deadline_mode: Optional[str] = None
+    deadline_date: Optional[str] = None
+    deadline_days: Optional[int] = Field(None, ge=1, le=3650)
+    assign_to_future_enrollees: Optional[bool] = None
+    assign_to_current_enrollees: Optional[bool] = None
 
     @field_validator("lesson_type")
     @classmethod
@@ -149,6 +197,22 @@ class LessonUpdateRequest(BaseModel):
             )
         return value
 
+    @field_validator("requirement_type")
+    @classmethod
+    def validate_requirement_type(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and value not in REQUIREMENT_TYPES:
+            raise ValueError(
+                f"Invalid requirement type. Valid: {', '.join(REQUIREMENT_TYPES)}"
+            )
+        return value
+
+    @field_validator("deadline_mode")
+    @classmethod
+    def validate_deadline_mode(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and value not in DEADLINE_MODES:
+            raise ValueError(f"Invalid deadline mode. Valid: {', '.join(DEADLINE_MODES)}")
+        return value
+
 
 class ReorderRequest(BaseModel):
     ids: list[str] = Field(..., min_length=1)
@@ -160,7 +224,40 @@ class EnrollmentUpdateRequest(BaseModel):
 
 
 class RequireRetrainingRequest(BaseModel):
+    """Explicit administrator requalification trigger (revokes production access)."""
+
     note: Optional[str] = Field(None, max_length=1000)
+    confirm: bool = Field(
+        default=False,
+        description="Must be true when the action will revoke an employee's production access.",
+    )
+
+
+class LessonAssignmentCreateRequest(BaseModel):
+    lesson_id: str = Field(..., min_length=1)
+    deadline_mode: str = Field(default="none", description="none, fixed, or relative")
+    deadline_date: Optional[str] = Field(None, description="Fixed completion date/deadline")
+    deadline_days: Optional[int] = Field(None, ge=1, le=3650, description="Days after assignment")
+
+    @field_validator("deadline_mode")
+    @classmethod
+    def validate_deadline_mode(cls, value: str) -> str:
+        if value not in DEADLINE_MODES:
+            raise ValueError(f"Invalid deadline mode. Valid: {', '.join(DEADLINE_MODES)}")
+        return value
+
+
+class LessonAssignmentUpdateRequest(BaseModel):
+    deadline_mode: str = Field(..., description="none, fixed, or relative")
+    deadline_date: Optional[str] = Field(None, description="Fixed completion date/deadline")
+    deadline_days: Optional[int] = Field(None, ge=1, le=3650, description="Days after assignment")
+
+    @field_validator("deadline_mode")
+    @classmethod
+    def validate_deadline_mode(cls, value: str) -> str:
+        if value not in DEADLINE_MODES:
+            raise ValueError(f"Invalid deadline mode. Valid: {', '.join(DEADLINE_MODES)}")
+        return value
 
 
 class AcknowledgeRequest(BaseModel):

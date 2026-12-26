@@ -179,7 +179,7 @@ class AuthService:
                 o.id, o.username, o.email, o.first_name, o.last_name, o.role,
                 o.organization_id, o.is_active, o.manager_id,
                 o.training_required, o.training_qualified_at,
-                o.training_retraining_required,
+                o.training_requalification_required,
                 TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name,
                 o.prospect_dialer_access, o.agent_dialer_access,
                 o.buyer_dialer_access,

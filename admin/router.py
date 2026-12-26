@@ -167,7 +167,7 @@ async def update_employee(
             requesting_admin_username=current_user.get("username") or current_user.get("sub"),
             program_ids=patch_fields.get("program_ids"),
             training_required=patch_fields.get("training_required"),
-            require_retraining=patch_fields.get("require_retraining"),
+            require_requalification=patch_fields.get("require_requalification"),
         )
     except EmployeeNotFoundError:
         raise HTTPException(

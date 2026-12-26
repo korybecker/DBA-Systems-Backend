@@ -233,27 +233,34 @@ async def get_me(
     role = profile.get("role", "admin")
     training_required = bool(profile.get("training_required", 0))
     training_qualified_at = profile.get("training_qualified_at")
-    training_retraining_required = bool(
-        profile.get("training_retraining_required", 0)
+    training_requalification_required = bool(
+        profile.get("training_requalification_required", 0)
     )
     training_restricted = is_training_restricted(
         role,
         training_required,
         training_qualified_at,
-        training_retraining_required,
+        training_requalification_required,
     )
 
-    training_status = "not_required"
-    training_completion_percent = 0
+    qualification_status = "not_required"
+    qualification_status_label = "Not Required"
+    qualification_progress_percent = 0
+    qualification_lessons_total = 0
+    qualification_lessons_completed = 0
     training_awaiting_configuration = False
+    compliance_status = "not_applicable"
+    compliance_status_label = "Not Applicable"
+    ce_outstanding_lessons = 0
+    ce_overdue_lessons = 0
     if training_required:
-        # Full status comes from the Academy service for restricted/assigned
+        # Full status comes from the Academy service for qualification-gated
         # employees. Best-effort: session/profile loading must still work if
         # the Academy tables are not yet reachable (e.g. lightweight fakes).
-        training_status = (
-            "retraining_required"
-            if training_retraining_required
-            else ("completed" if training_qualified_at else "in_progress")
+        qualification_status = (
+            "requalification_required"
+            if training_requalification_required
+            else ("qualified" if training_qualified_at else "in_progress")
         )
         try:
             from academy.service import AcademyService
@@ -263,12 +270,19 @@ async def get_me(
                 profile["id"],
                 profile.get("organization_id"),
             )
-            training_status = summary["status"]
-            training_completion_percent = summary["completion_percent"]
+            qualification_status = summary["qualification_status"]
+            qualification_status_label = summary["qualification_status_label"]
+            qualification_progress_percent = summary["qualification_progress_percent"]
+            qualification_lessons_total = summary["qualification_lessons_total"]
+            qualification_lessons_completed = summary["qualification_lessons_completed"]
             training_awaiting_configuration = summary["awaiting_configuration"]
             training_restricted = summary["restricted"]
             training_qualified_at = summary["qualified_at"]
-            training_retraining_required = summary["retraining_required"]
+            training_requalification_required = summary["requalification_required"]
+            compliance_status = summary["compliance_status"]
+            compliance_status_label = summary["compliance_status_label"]
+            ce_outstanding_lessons = summary["ce_outstanding_lessons"]
+            ce_overdue_lessons = summary["ce_overdue_lessons"]
         except Exception:
             pass
 
@@ -292,11 +306,18 @@ async def get_me(
         # DBA Academy onboarding state (drives /training redirect and guard).
         "training_required": training_required,
         "training_qualified_at": training_qualified_at,
-        "training_retraining_required": training_retraining_required,
+        "training_requalification_required": training_requalification_required,
         "training_restricted": training_restricted,
-        "training_status": training_status,
-        "training_completion_percent": training_completion_percent,
         "training_awaiting_configuration": training_awaiting_configuration,
+        "qualification_status": qualification_status,
+        "qualification_status_label": qualification_status_label,
+        "qualification_progress_percent": qualification_progress_percent,
+        "qualification_lessons_total": qualification_lessons_total,
+        "qualification_lessons_completed": qualification_lessons_completed,
+        "compliance_status": compliance_status,
+        "compliance_status_label": compliance_status_label,
+        "ce_outstanding_lessons": ce_outstanding_lessons,
+        "ce_overdue_lessons": ce_overdue_lessons,
         "organization": {
             "id": profile.get("organization_id"),
             "name": profile.get("organization_name"),

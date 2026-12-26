@@ -233,9 +233,10 @@ async def seed_initial_academy_curriculum(db, organization_id: str) -> None:
             """
             INSERT INTO academy_programs (
                 id, organization_id, title, description, display_order,
-                is_published, is_archived, created_at, updated_at, deleted_at
+                is_published, is_archived, is_ready_for_qualification,
+                created_at, updated_at, deleted_at
             )
-            VALUES ($1, $2, $3, $4, $5, 1, 0, $6, $6, NULL)
+            VALUES ($1, $2, $3, $4, $5, 1, 0, 0, $6, $6, NULL)
             ON CONFLICT (id) DO NOTHING
             """,
             program_id,
@@ -276,12 +277,12 @@ async def seed_initial_academy_curriculum(db, organization_id: str) -> None:
                 INSERT INTO academy_lessons (
                     id, organization_id, program_id, unit_id, title, description,
                     display_order, lesson_type, content, completion_requirement,
-                    passing_score, prerequisite_lesson_id, is_required,
+                    passing_score, prerequisite_lesson_id, requirement_type,
                     is_published, is_archived, estimated_minutes,
                     created_at, updated_at, deleted_at
                 )
                 VALUES ($1, $2, $3, $4, $5, '', 0, 'text', $6, 'acknowledge',
-                        NULL, NULL, 1, 0, 0, NULL, $7, $7, NULL)
+                        NULL, NULL, 'qualification', 0, 0, NULL, $7, $7, NULL)
                 ON CONFLICT (id) DO NOTHING
                 """,
                 lesson_id,
@@ -332,12 +333,12 @@ async def _insert_poc_lessons(
         INSERT INTO academy_lessons (
             id, organization_id, program_id, unit_id, title, description,
             display_order, lesson_type, content, completion_requirement,
-            passing_score, prerequisite_lesson_id, is_required,
+            passing_score, prerequisite_lesson_id, requirement_type,
             is_published, is_archived, estimated_minutes,
             created_at, updated_at, deleted_at
         )
         VALUES ($1, $2, $3, $4, $5, $6, 1, 'exercise', $7, 'complete_exercise',
-                NULL, NULL, 1, 0, 0, NULL, $8, $8, NULL)
+                NULL, NULL, 'qualification', 0, 0, NULL, $8, $8, NULL)
         ON CONFLICT (id) DO NOTHING
         """,
         exercise_id,
@@ -360,12 +361,12 @@ async def _insert_poc_lessons(
         INSERT INTO academy_lessons (
             id, organization_id, program_id, unit_id, title, description,
             display_order, lesson_type, content, completion_requirement,
-            passing_score, prerequisite_lesson_id, is_required,
+            passing_score, prerequisite_lesson_id, requirement_type,
             is_published, is_archived, estimated_minutes,
             created_at, updated_at, deleted_at
         )
         VALUES ($1, $2, $3, $4, $5, $6, 2, 'assessment', $7, 'pass_assessment',
-                NULL, NULL, 1, 0, 0, NULL, $8, $8, NULL)
+                NULL, NULL, 'qualification', 0, 0, NULL, $8, $8, NULL)
         ON CONFLICT (id) DO NOTHING
         """,
         assessment_id,
@@ -395,12 +396,12 @@ async def _insert_draft_assessment(
         INSERT INTO academy_lessons (
             id, organization_id, program_id, unit_id, title, description,
             display_order, lesson_type, content, completion_requirement,
-            passing_score, prerequisite_lesson_id, is_required,
+            passing_score, prerequisite_lesson_id, requirement_type,
             is_published, is_archived, estimated_minutes,
             created_at, updated_at, deleted_at
         )
         VALUES ($1, $2, $3, $4, $5, $6, 2, 'assessment', $7, 'pass_assessment',
-                NULL, NULL, 1, 0, 0, NULL, $8, $8, NULL)
+                NULL, NULL, 'qualification', 0, 0, NULL, $8, $8, NULL)
         ON CONFLICT (id) DO NOTHING
         """,
         assessment_id,

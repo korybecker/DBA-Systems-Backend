@@ -126,11 +126,11 @@ class EmployeeUpdateRequest(BaseModel):
             "Whether mandatory DBA Academy training is required for this account."
         ),
     )
-    require_retraining: Optional[bool] = Field(
+    require_requalification: Optional[bool] = Field(
         default=None,
         description=(
-            "When true, increments the training cycle and requires retraining "
-            "while preserving prior results in history."
+            "When true, deliberately requires requalification (new cycle) while "
+            "preserving prior results in history."
         ),
     )
 
@@ -167,15 +167,24 @@ class EmployeeResponse(BaseModel):
     manager_name: Optional[str] = None
     claimed_lists: list[ClaimedListInfo] = []
     created_at: str
-    # DBA Academy training / qualification summary (Team Management column).
+    # DBA Academy qualification + continuing-education compliance summary
+    # (Team Management column). Every value is derived from the same
+    # AcademyService._compute_status used by Academy Administration.
     training_required: bool = False
-    training_status: str = "not_required"
-    training_status_label: str = "Not Required"
-    training_completion_percent: int = 0
+    qualification_status: str = "not_required"
+    qualification_status_label: str = "Not Required"
+    qualification_progress_percent: int = 0
+    qualification_lessons_total: int = 0
+    qualification_lessons_completed: int = 0
     training_qualified_at: Optional[str] = None
-    training_retraining_required: bool = False
-    training_awaiting_configuration: bool = False
-    training_restricted: bool = False
+    requalification_required: bool = False
+    awaiting_configuration: bool = False
+    restricted: bool = False
+    compliance_status: str = "not_applicable"
+    compliance_status_label: str = "Not Applicable"
+    ce_outstanding_lessons: int = 0
+    ce_overdue_lessons: int = 0
+    training_display_label: str = "Not Required"
     assigned_program_ids: list[str] = []
 
 

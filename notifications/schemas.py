@@ -120,6 +120,23 @@ NOTIFICATION_CATALOG: dict[str, dict[str, str]] = {
         "label": "Reporting line changed",
         "description": "Your manager assignment was updated.",
     },
+    # DBA Academy continuing-education notifications (Phase 1). Optional tier:
+    # each operator controls them; links jump directly to the lesson.
+    "training.ce_assigned": {
+        "tier": TIER_OPTIONAL,
+        "label": "New continuing education assigned",
+        "description": "A continuing education lesson was assigned to you.",
+    },
+    "training.ce_due_soon": {
+        "tier": TIER_OPTIONAL,
+        "label": "Continuing education deadline approaching",
+        "description": "A continuing education assignment is approaching its completion deadline.",
+    },
+    "training.ce_overdue": {
+        "tier": TIER_OPTIONAL,
+        "label": "Continuing education overdue",
+        "description": "A continuing education assignment passed its deadline (production access is not affected).",
+    },
     "sms.received": {
         "tier": TIER_MANDATORY,
         "label": "New text message",

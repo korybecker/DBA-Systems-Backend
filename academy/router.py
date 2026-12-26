@@ -17,14 +17,19 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from academy.constants import (
     COMPLETION_REQUIREMENTS,
+    COMPLIANCE_STATUSES,
+    DEADLINE_MODES,
     LESSON_TYPES,
+    QUALIFICATION_STATUSES,
+    REQUIREMENT_TYPES,
     SUPPORTED_ACTIONS,
     SUPPORTED_OUTCOME_VALIDATORS,
-    TRAINING_STATUSES,
 )
 from academy.schemas import (
     AcknowledgeRequest,
     EnrollmentUpdateRequest,
+    LessonAssignmentCreateRequest,
+    LessonAssignmentUpdateRequest,
     LessonCreateRequest,
     LessonUpdateRequest,
     PracticalActionRequest,
@@ -376,7 +381,12 @@ async def admin_get_action_catalog(
         ],
         "lesson_types": list(LESSON_TYPES),
         "completion_requirements": list(COMPLETION_REQUIREMENTS),
-        "training_statuses": list(TRAINING_STATUSES),
+        "requirement_types": list(REQUIREMENT_TYPES),
+        "deadline_modes": list(DEADLINE_MODES),
+        "qualification_statuses": list(QUALIFICATION_STATUSES),
+        "compliance_statuses": list(COMPLIANCE_STATUSES),
+        # Backward-compatible alias for the old single-status vocabulary.
+        "training_statuses": list(QUALIFICATION_STATUSES),
     }
 
 
@@ -535,7 +545,9 @@ async def admin_create_lesson(
     service = AcademyService(get_db(request))
     try:
         return await service.admin_create_lesson(
-            current_user["organization_id"], payload
+            current_user["organization_id"],
+            payload,
+            actor_operator_id=current_user.get("operator_id"),
         )
     except Exception as exc:  # noqa: BLE001
         if isinstance(exc, (AcademyNotFound, AcademyForbidden, AcademyValidationError, LessonLockedError)):
@@ -578,7 +590,94 @@ async def admin_update_lesson(
     service = AcademyService(get_db(request))
     try:
         return await service.admin_update_lesson(
-            current_user["organization_id"], lesson_id, payload
+            current_user["organization_id"],
+            lesson_id,
+            payload,
+            actor_operator_id=current_user.get("operator_id"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, (AcademyNotFound, AcademyForbidden, AcademyValidationError, LessonLockedError)):
+            raise _translate(exc, request.url.path)
+        raise
+
+
+@router.get(
+    "/admin/lessons/{lesson_id}/publish-impact",
+    response_model=dict[str, Any],
+    summary="Preview how publishing this lesson affects existing enrollees",
+)
+async def admin_lesson_publish_impact(
+    lesson_id: str,
+    request: Request,
+    current_user: dict = Depends(require_admin),
+):
+    service = AcademyService(get_db(request))
+    try:
+        return await service.admin_get_lesson_publish_impact(
+            current_user["organization_id"], lesson_id
+        )
+    except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, (AcademyNotFound, AcademyForbidden, AcademyValidationError, LessonLockedError)):
+            raise _translate(exc, request.url.path)
+        raise
+
+
+@router.get(
+    "/admin/lessons/{lesson_id}/preview",
+    response_model=dict[str, Any],
+    summary="Read-only admin preview of a lesson (published or draft)",
+)
+async def admin_preview_lesson(
+    lesson_id: str,
+    request: Request,
+    current_user: dict = Depends(require_admin),
+):
+    service = AcademyService(get_db(request))
+    try:
+        return await service.admin_preview_lesson(
+            current_user, current_user["organization_id"], lesson_id
+        )
+    except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, (AcademyNotFound, AcademyForbidden, AcademyValidationError, LessonLockedError)):
+            raise _translate(exc, request.url.path)
+        raise
+
+
+@router.get(
+    "/admin/lessons/{lesson_id}/preview/workspace",
+    response_model=dict[str, Any],
+    summary="Read-only admin preview of a practical exercise/assessment workspace",
+)
+async def admin_preview_workspace(
+    lesson_id: str,
+    request: Request,
+    current_user: dict = Depends(require_admin),
+):
+    service = AcademyService(get_db(request))
+    try:
+        return await service.admin_preview_workspace(
+            current_user, current_user["organization_id"], lesson_id
+        )
+    except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, (AcademyNotFound, AcademyForbidden, AcademyValidationError, LessonLockedError)):
+            raise _translate(exc, request.url.path)
+        raise
+
+
+@router.get(
+    "/admin/programs/{program_id}/preview",
+    response_model=dict[str, Any],
+    summary="Read-only admin preview of a program (published and draft content)",
+)
+async def admin_preview_program(
+    program_id: str,
+    request: Request,
+    current_user: dict = Depends(require_admin),
+):
+    service = AcademyService(get_db(request))
+    try:
+        return await service.admin_preview_program(
+            current_user["organization_id"], program_id
         )
     except Exception as exc:  # noqa: BLE001
         if isinstance(exc, (AcademyNotFound, AcademyForbidden, AcademyValidationError, LessonLockedError)):
@@ -669,11 +768,72 @@ async def admin_set_employee_programs(
 
 
 @router.post(
+    "/admin/employees/{operator_id}/assignments",
+    response_model=dict[str, Any],
+    summary="Assign an eligible continuing education lesson to an employee",
+)
+async def admin_assign_ce_lesson(
+    operator_id: str,
+    payload: LessonAssignmentCreateRequest,
+    request: Request,
+    current_user: dict = Depends(require_admin),
+):
+    service = AcademyService(get_db(request))
+    try:
+        return await service.admin_assign_ce_lesson(
+            operator_id,
+            current_user["organization_id"],
+            payload.lesson_id,
+            deadline_mode=payload.deadline_mode,
+            deadline_date=payload.deadline_date,
+            deadline_days=payload.deadline_days,
+            actor_operator_id=current_user.get("operator_id"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, (AcademyNotFound, AcademyForbidden, AcademyValidationError, LessonLockedError)):
+            raise _translate(exc, request.url.path)
+        raise
+
+
+@router.patch(
+    "/admin/employees/{operator_id}/assignments/{assignment_id}",
+    response_model=dict[str, Any],
+    summary="Adjust an individual continuing education deadline",
+)
+async def admin_update_assignment_deadline(
+    operator_id: str,
+    assignment_id: str,
+    payload: LessonAssignmentUpdateRequest,
+    request: Request,
+    current_user: dict = Depends(require_admin),
+):
+    service = AcademyService(get_db(request))
+    try:
+        return await service.admin_update_assignment_deadline(
+            operator_id,
+            current_user["organization_id"],
+            assignment_id,
+            deadline_mode=payload.deadline_mode,
+            deadline_date=payload.deadline_date,
+            deadline_days=payload.deadline_days,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, (AcademyNotFound, AcademyForbidden, AcademyValidationError, LessonLockedError)):
+            raise _translate(exc, request.url.path)
+        raise
+
+
+@router.post(
     "/admin/employees/{operator_id}/require-retraining",
     response_model=dict[str, Any],
-    summary="Require retraining while preserving prior results/history",
+    summary="Require requalification while preserving prior results/history (deprecated path alias)",
 )
-async def admin_require_retraining(
+@router.post(
+    "/admin/employees/{operator_id}/require-requalification",
+    response_model=dict[str, Any],
+    summary="Explicitly require requalification (confirmation required to revoke access)",
+)
+async def admin_require_requalification(
     operator_id: str,
     request: Request,
     payload: RequireRetrainingRequest | None = None,
@@ -681,11 +841,12 @@ async def admin_require_retraining(
 ):
     service = AcademyService(get_db(request))
     try:
-        return await service.admin_require_retraining(
+        return await service.admin_require_requalification(
             operator_id,
             current_user["organization_id"],
             note=payload.note if payload else None,
             actor_operator_id=current_user.get("operator_id"),
+            confirm=payload.confirm if payload else False,
         )
     except Exception as exc:  # noqa: BLE001
         if isinstance(exc, (AcademyNotFound, AcademyForbidden, AcademyValidationError, LessonLockedError)):
