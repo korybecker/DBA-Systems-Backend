@@ -134,7 +134,7 @@ async def get_current_user(request: Request) -> dict:
                prospect_dialer_access, agent_dialer_access,
                buyer_dialer_access,
                training_required, training_qualified_at,
-               training_retraining_required
+               training_requalification_required
         FROM operators
         WHERE LOWER(username) = LOWER($1) AND deleted_at IS NULL
         """,
@@ -156,14 +156,14 @@ async def get_current_user(request: Request) -> dict:
 
     training_required = bool(operator.get("training_required", 0))
     training_qualified_at = operator.get("training_qualified_at")
-    training_retraining_required = bool(
-        operator.get("training_retraining_required", 0)
+    training_requalification_required = bool(
+        operator.get("training_requalification_required", 0)
     )
     training_restricted = is_training_restricted(
         operator["role"],
         training_required,
         training_qualified_at,
-        training_retraining_required,
+        training_requalification_required,
     )
 
     # Return the decoded identity so downstream handlers can attribute
@@ -186,7 +186,7 @@ async def get_current_user(request: Request) -> dict:
         # default to training_required=0 so their access is unchanged.
         "training_required": training_required,
         "training_qualified_at": training_qualified_at,
-        "training_retraining_required": training_retraining_required,
+        "training_requalification_required": training_requalification_required,
         "training_restricted": training_restricted,
         "is_training_context": False,
         # Demo organizations are sandboxed to seeded dummy data and blocked

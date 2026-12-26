@@ -102,28 +102,57 @@ def _display_name(row: dict) -> str:
 def _default_training_fields(
     *,
     training_required: bool = False,
-    status: Optional[str] = None,
+    qualification_status: Optional[str] = None,
     qualified_at: Optional[str] = None,
-    retraining_required: bool = False,
+    requalification_required: bool = False,
+    compliance_status: Optional[str] = None,
+    ce_outstanding: int = 0,
+    ce_overdue: int = 0,
 ) -> dict:
-    effective_status = status or ("awaiting_configuration" if training_required else "not_required")
-    labels = {
-        "not_required": "Not Required",
-        "awaiting_configuration": "Awaiting Configuration",
-        "not_started": "Not Started",
-        "in_progress": "In Progress",
-        "completed": "Completed",
-        "retraining_required": "Retraining Required",
-    }
+    """Fallback Academy summary when the Academy tables are unavailable."""
+    from academy.constants import (
+        COMPLIANCE_STATUS_LABELS,
+        QUALIFICATION_STATUS_LABELS,
+    )
+
+    q_status = qualification_status or (
+        "awaiting_configuration" if training_required else "not_required"
+    )
+    c_status = compliance_status or "not_applicable"
+    if q_status == "not_required":
+        display = "Not Required"
+    elif q_status == "awaiting_configuration":
+        display = "Awaiting Configuration"
+    elif q_status == "requalification_required":
+        display = "Requalification Required"
+    elif q_status == "not_started" or q_status == "in_progress":
+        display = "Initial Training — 0%"
+    elif q_status == "qualified":
+        if ce_overdue:
+            display = f"Qualified — {ce_overdue} Overdue Lesson{'s' if ce_overdue != 1 else ''}"
+        elif ce_outstanding:
+            display = f"Qualified — {ce_outstanding} Outstanding Lesson{'s' if ce_outstanding != 1 else ''}"
+        else:
+            display = "Qualified — Up to Date"
+    else:
+        display = QUALIFICATION_STATUS_LABELS.get(q_status, "Not Required")
     return {
         "training_required": bool(training_required),
-        "training_status": effective_status,
-        "training_status_label": labels.get(effective_status, "Not Required"),
-        "training_completion_percent": 0,
+        "qualification_status": q_status,
+        "qualification_status_label": QUALIFICATION_STATUS_LABELS.get(q_status, "Not Required"),
+        "qualification_progress_percent": 0,
+        "qualification_lessons_total": 0,
+        "qualification_lessons_completed": 0,
         "training_qualified_at": qualified_at,
-        "training_retraining_required": bool(retraining_required),
-        "training_awaiting_configuration": effective_status == "awaiting_configuration",
-        "training_restricted": bool(training_required) and effective_status != "completed",
+        "requalification_required": bool(requalification_required),
+        "awaiting_configuration": q_status == "awaiting_configuration",
+        "restricted": bool(training_required)
+        and q_status not in ("qualified", "not_required"),
+        "compliance_status": c_status,
+        "compliance_status_label": COMPLIANCE_STATUS_LABELS.get(c_status, "Not Applicable"),
+        "ce_outstanding_lessons": int(ce_outstanding or 0),
+        "ce_overdue_lessons": int(ce_overdue or 0),
+        "training_display_label": display,
         "assigned_program_ids": [],
     }
 
@@ -144,13 +173,20 @@ async def _training_fields_for_employee(
         )
         return {
             "training_required": summary["training_required"],
-            "training_status": summary["status"],
-            "training_status_label": summary["status_label"],
-            "training_completion_percent": summary["completion_percent"],
+            "qualification_status": summary["qualification_status"],
+            "qualification_status_label": summary["qualification_status_label"],
+            "qualification_progress_percent": summary["qualification_progress_percent"],
+            "qualification_lessons_total": summary["qualification_lessons_total"],
+            "qualification_lessons_completed": summary["qualification_lessons_completed"],
             "training_qualified_at": summary["qualified_at"],
-            "training_retraining_required": summary["retraining_required"],
-            "training_awaiting_configuration": summary["awaiting_configuration"],
-            "training_restricted": summary["restricted"],
+            "requalification_required": summary["requalification_required"],
+            "awaiting_configuration": summary["awaiting_configuration"],
+            "restricted": summary["restricted"],
+            "compliance_status": summary["compliance_status"],
+            "compliance_status_label": summary["compliance_status_label"],
+            "ce_outstanding_lessons": summary["ce_outstanding_lessons"],
+            "ce_overdue_lessons": summary["ce_overdue_lessons"],
+            "training_display_label": summary["training_display_label"],
             "assigned_program_ids": [p["id"] for p in summary.get("programs", [])],
         }
     except Exception:
@@ -232,7 +268,7 @@ class AdminService:
                    o.buyer_dialer_access, o.receives_inbound_calls,
                    o.created_at, o.manager_id,
                    o.training_required, o.training_qualified_at,
-                   o.training_retraining_required,
+                   o.training_requalification_required,
                    TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name
             FROM operators o
             LEFT JOIN operators m ON m.id = o.manager_id
@@ -271,8 +307,8 @@ class AdminService:
                 fallback=_default_training_fields(
                     training_required=bool(emp.get("training_required", 0)),
                     qualified_at=emp.get("training_qualified_at"),
-                    retraining_required=bool(
-                        emp.get("training_retraining_required", 0)
+                    requalification_required=bool(
+                        emp.get("training_requalification_required", 0)
                     ),
                 ),
             )
@@ -430,7 +466,7 @@ class AdminService:
             fallback=_default_training_fields(
                 training_required=training_required_default,
                 qualified_at=None,
-                retraining_required=False,
+                requalification_required=False,
             ),
         )
         return {
@@ -469,7 +505,7 @@ class AdminService:
         requesting_admin_username: Optional[str] = None,
         program_ids: Optional[list[str]] = None,
         training_required: Optional[bool] = None,
-        require_retraining: Optional[bool] = None,
+        require_requalification: Optional[bool] = None,
     ) -> dict:
         """
         Update an employee's activation state, role, scopes, or manager.
@@ -678,15 +714,16 @@ class AdminService:
                 )
             except AcademyError as exc:
                 raise ValueError(str(exc))
-        if require_retraining:
+        if require_requalification:
             from academy.service import AcademyError, AcademyService
 
             try:
-                await AcademyService(self.db).admin_require_retraining(
+                await AcademyService(self.db).admin_require_requalification(
                     employee_id,
                     emp.get("organization_id") or organization_id,
-                    note="Retraining required by administrator.",
+                    note="Requalification required by administrator.",
                     actor_operator_id=requesting_admin_id,
+                    confirm=True,
                 )
             except AcademyError as exc:
                 raise ValueError(str(exc))
@@ -698,8 +735,8 @@ class AdminService:
             fallback=_default_training_fields(
                 training_required=bool(emp.get("training_required", 0)),
                 qualified_at=emp.get("training_qualified_at"),
-                retraining_required=bool(
-                    emp.get("training_retraining_required", 0)
+                requalification_required=bool(
+                    emp.get("training_requalification_required", 0)
                 ),
             ),
         )

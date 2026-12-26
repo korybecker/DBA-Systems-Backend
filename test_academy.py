@@ -22,9 +22,11 @@ from fastapi.testclient import TestClient
 
 from academy import service as academy_service_module
 from academy.constants import (
+    COMPLIANCE_STATUSES,
+    QUALIFICATION_STATUSES,
+    REQUIREMENT_TYPES,
     SUPPORTED_ACTIONS,
     SUPPORTED_OUTCOME_VALIDATORS,
-    TRAINING_STATUSES,
 )
 from academy.evaluation import (
     evaluate_validation,
@@ -32,7 +34,7 @@ from academy.evaluation import (
     validate_assessment_config,
     validate_exercise_config,
 )
-from academy.schemas import LessonCreateRequest
+from academy.schemas import LessonCreateRequest, ProgramUpdateRequest
 from academy.service import (
     AcademyService,
     AcademyValidationError,
@@ -325,7 +327,7 @@ def _operator_row(**overrides):
         "buyer_dialer_access": 0,
         "training_required": 1,
         "training_qualified_at": None,
-        "training_retraining_required": 0,
+        "training_requalification_required": 0,
     }
     row.update(overrides)
     return row
@@ -514,7 +516,16 @@ def test_notification_emit_skips_training_sandbox():
 # ── 5. Qualification rules & lesson locking (pure service logic) ────────
 
 
-def _curriculum_lesson(lesson_id, *, unit_id="u1", order=0, published=True, required=True, unit_published=True):
+def _curriculum_lesson(
+    lesson_id,
+    *,
+    unit_id="u1",
+    order=0,
+    published=True,
+    requirement_type="qualification",
+    unit_published=True,
+    requirement=None,
+):
     return {
         "id": lesson_id,
         "program_id": "p1",
@@ -527,7 +538,7 @@ def _curriculum_lesson(lesson_id, *, unit_id="u1", order=0, published=True, requ
         "completion_requirement": "acknowledge",
         "passing_score": None,
         "prerequisite_lesson_id": None,
-        "is_required": 1 if required else 0,
+        "requirement_type": requirement or requirement_type,
         "is_published": 1 if published else 0,
         "is_archived": 0,
         "estimated_minutes": None,
@@ -546,6 +557,7 @@ def test_unpublished_program_or_empty_curriculum_is_not_configured():
         "title": "Program",
         "is_published": 0,
         "is_archived": 0,
+        "is_ready_for_qualification": 1,
     }
     lesson = _curriculum_lesson("l1", published=True)
     built = svc._build_program_units(program, [lesson], {}, 1)
@@ -559,10 +571,26 @@ def test_unpublished_program_or_empty_curriculum_is_not_configured():
     assert built_draft["units"] == []
     assert built_draft["configured"] is False
 
+    # Published lessons alone are not enough: the program must be explicitly
+    # declared ready for qualification.
+    not_ready = {**published_program, "is_ready_for_qualification": 0}
+    built_not_ready = svc._build_program_units(not_ready, [lesson], {}, 1)
+    assert built_not_ready["configured"] is False
+    assert built_not_ready["required_lessons"] == 1
+
+    built_ready = svc._build_program_units(published_program, [lesson], {}, 1)
+    assert built_ready["configured"] is True
+
 
 def test_sequential_lesson_locking_and_completed_review():
     svc = AcademyService(None)
-    program = {"id": "p1", "title": "Program", "is_published": 1, "is_archived": 0}
+    program = {
+        "id": "p1",
+        "title": "Program",
+        "is_published": 1,
+        "is_archived": 0,
+        "is_ready_for_qualification": 1,
+    }
     lessons = [
         _curriculum_lesson("l1", order=0),
         _curriculum_lesson("l2", order=1),
@@ -586,16 +614,256 @@ def test_sequential_lesson_locking_and_completed_review():
     assert built2["resume_lesson_id"] == "l2"
 
 
-def test_compute_status_qualification_rules(monkeypatch):
+def test_requirement_type_ordering_and_non_qualification_never_blocks_qualification():
+    svc = AcademyService(None)
+    program = {
+        "id": "p1",
+        "title": "Program",
+        "is_published": 1,
+        "is_archived": 0,
+        "is_ready_for_qualification": 1,
+    }
+    optional_first = _curriculum_lesson(
+        "opt", order=0, requirement_type="optional"
+    )
+    ce_lesson = _curriculum_lesson(
+        "ce", order=1, requirement_type="continuing_education"
+    )
+    qualification = _curriculum_lesson(
+        "q1", order=2, requirement_type="qualification"
+    )
+    built_no_progress = svc._build_program_units(
+        program, [optional_first, ce_lesson, qualification], {}, 1
+    )
+    views = built_no_progress["units"][0]["lessons"]
+    # Qualification renders first despite later display_order.
+    assert [l["id"] for l in views] == ["q1", "ce", "opt"]
+    # Optional and CE lessons do not lock the qualification lesson.
+    assert views[0]["is_available"] is True
+    # Optional/CE without assignment are not obligations and not overdue.
+    assert views[1]["is_assigned"] is False
+    assert views[1]["is_overdue"] is False
+    assert built_no_progress["continuing_education_lessons"] == 0
+    assert built_no_progress["optional_lessons"] == 1
+
+    # A prerequisite that is optional must not block a qualification lesson.
+    q_with_optional_prereq = {
+        **qualification,
+        "prerequisite_lesson_id": "opt",
+    }
+    built = svc._build_program_units(
+        program, [optional_first, ce_lesson, q_with_optional_prereq], {}, 1
+    )
+    q_view = next(
+        l
+        for l in built["units"][0]["lessons"]
+        if l["id"] == "q1"
+    )
+    assert q_view["is_locked"] is False
+    assert q_view["is_available"] is True
+
+
+def test_qualification_lesson_assigned_to_qualified_employee_becomes_ce():
+    svc = AcademyService(None)
+    program = {
+        "id": "p1",
+        "title": "Program",
+        "is_published": 1,
+        "is_archived": 0,
+        "is_ready_for_qualification": 1,
+    }
+    lesson = _curriculum_lesson("l1", published=True)
+    assignment = {
+        "assignment_id": "a1",
+        "lesson_id": "l1",
+        "deadline_mode": "relative",
+        "deadline_at": "2020-01-01T00:00:00+00:00",
+    }
+    built = svc._build_program_units(
+        program,
+        [lesson],
+        {},
+        1,
+        context={
+            "qualified_current": True,
+            "assignments_by_lesson": {"l1": assignment},
+        },
+    )
+    view = built["units"][0]["lessons"][0]
+    assert view["requirement_type"] == "qualification"
+    assert view["effective_requirement_type"] == "continuing_education"
+    assert view["assignment_id"] == "a1"
+    assert view["is_overdue"] is True
+    assert view["training_state"] == "overdue"
+    assert built["qualification_progress_percent"] == 100
+    # Lesson remains accessible when overdue.
+    assert view["is_available"] is True
+
+
+def test_deadline_resolution_modes_and_future_fixed_rejection():
+    svc = AcademyService(None)
+    from datetime import datetime, timezone
+
+    anchor = datetime(2026, 1, 10, 12, 0, 0, tzinfo=timezone.utc)
+    assert svc._resolve_deadline("none", None, None) == ("none", None, None, None)
+    mode, date, days, at = svc._resolve_deadline("relative", None, 14, base=anchor)
+    assert (mode, date, days) == ("relative", None, 14)
+    assert at == "2026-01-24T12:00:00+00:00"
+    mode, date, days, at = svc._resolve_deadline("fixed", "2026-02-01", None)
+    assert (mode, date, days) == ("fixed", "2026-02-01", None)
+    assert at == "2026-02-01T23:59:59+00:00"
+    with pytest.raises(AcademyValidationError):
+        svc._resolve_deadline("fixed", None, None)
+    with pytest.raises(AcademyValidationError):
+        svc._resolve_deadline("relative", None, None)
+    with pytest.raises(AcademyValidationError):
+        svc._validate_future_deadline(True, "fixed")
+    # Relative and no deadlines are valid for future enrollees.
+    svc._validate_future_deadline(True, "relative")
+    svc._validate_future_deadline(True, "none")
+
+
+def test_ce_obligations_overdue_completion_and_optional_exclusion():
+    svc = AcademyService(None)
+    now = "2026-02-10T00:00:00+00:00"
+    assignments = [
+        {
+            "assignment_id": "a1",
+            "program_id": "p1",
+            "lesson_id": "l1",
+            "lesson_title": "Updated SOP",
+            "lesson_type": "text",
+            "lesson_requirement_type": "continuing_education",
+            "lesson_published": 1,
+            "lesson_archived": 0,
+            "lesson_deleted_at": None,
+            "unit_id": "u1",
+            "unit_title": "Unit",
+            "unit_published": 1,
+            "unit_archived": 0,
+            "unit_deleted_at": None,
+            "program_title": "Program",
+            "program_published": 1,
+            "program_archived": 0,
+            "program_deleted_at": None,
+            "deadline_mode": "fixed",
+            "deadline_at": "2026-02-01T23:59:59+00:00",
+            "assigned_at": "2026-01-20T00:00:00+00:00",
+            "source": "publishing",
+        },
+        {
+            "assignment_id": "a2",
+            "program_id": "p1",
+            "lesson_id": "l2",
+            "lesson_title": "Optional thing",
+            "lesson_type": "text",
+            "lesson_requirement_type": "optional",
+            "lesson_published": 1,
+            "lesson_archived": 0,
+            "lesson_deleted_at": None,
+            "unit_id": "u1",
+            "unit_title": "Unit",
+            "unit_published": 1,
+            "unit_archived": 0,
+            "unit_deleted_at": None,
+            "program_title": "Program",
+            "program_published": 1,
+            "program_archived": 0,
+            "program_deleted_at": None,
+            "deadline_mode": "none",
+            "deadline_at": None,
+            "assigned_at": "2026-01-20T00:00:00+00:00",
+            "source": "manual",
+        },
+        {
+            "assignment_id": "a3",
+            "program_id": "p1",
+            "lesson_id": "l3",
+            "lesson_title": "New qual lesson",
+            "lesson_type": "text",
+            "lesson_requirement_type": "qualification",
+            "lesson_published": 1,
+            "lesson_archived": 0,
+            "lesson_deleted_at": None,
+            "unit_id": "u1",
+            "unit_title": "Unit",
+            "unit_published": 1,
+            "unit_archived": 0,
+            "unit_deleted_at": None,
+            "program_title": "Program",
+            "program_published": 1,
+            "program_archived": 0,
+            "program_deleted_at": None,
+            "deadline_mode": "none",
+            "deadline_at": None,
+            "assigned_at": "2026-01-20T00:00:00+00:00",
+            "source": "publishing",
+        },
+    ]
+
+    obligations = svc._build_ce_obligations(
+        assignments, {"p1"}, {}, qualified=True, now=now
+    )
+    # Optional excluded; qualification-as-CE included for qualified employee.
+    assert {o["assignment_id"] for o in obligations} == {"a1", "a3"}
+    overdue = next(o for o in obligations if o["assignment_id"] == "a1")
+    assert overdue["is_overdue"] is True
+    assert overdue["training_state"] == "overdue"
+    assert overdue["deadline_at"] == "2026-02-01T23:59:59+00:00"
+
+    # While requalifying, the qualification lesson is an initial requirement,
+    # not a CE obligation.
+    requal = svc._build_ce_obligations(
+        assignments, {"p1"}, {}, qualified=False, now=now
+    )
+    assert {o["assignment_id"] for o in requal} == {"a1"}
+
+    # Completing the overdue lesson clears overdue but preserves deadline and
+    # completion timestamp for administrative review.
+    progress = {
+        ("l1", 1): {
+            "lesson_id": "l1",
+            "cycle": 1,
+            "status": "completed",
+            "completed_at": "2026-02-12T10:00:00+00:00",
+        }
+    }
+    completed = svc._build_ce_obligations(
+        assignments, {"p1"}, progress, qualified=True, now=now
+    )
+    done = next(o for o in completed if o["assignment_id"] == "a1")
+    assert done["is_completed"] is True
+    assert done["is_overdue"] is False
+    assert done["training_state"] == "completed"
+    assert done["deadline_at"] == "2026-02-01T23:59:59+00:00"
+    assert done["completed_at"] == "2026-02-12T10:00:00+00:00"
+
+
+def _async_return(value):
+    async def inner(*args, **kwargs):
+        return value
+
+    return inner
+
+
+def _record_qualified_stub(calls):
+    async def inner(operator, entries, now):
+        calls.append((operator["id"], now))
+        operator["training_qualified_at"] = now
+        operator["training_requalification_required"] = 0
+
+    return inner
+
+
+def test_compute_status_qualification_rules():
     svc = AcademyService(None)
     qualified_calls = []
     svc._load_progress_map = _async_return({})
+    svc._load_ce_assignments = _async_return([])
     svc._record_qualified = _record_qualified_stub(qualified_calls)
 
-    async def no_enrollments(*args, **kwargs):
-        return []
-
-    svc._load_required_enrollments = no_enrollments
+    enrollments = []
+    svc._load_active_enrollments = _async_return(enrollments)
     svc._load_all_program_curricula = _async_return({})
 
     base_operator = {
@@ -604,28 +872,26 @@ def test_compute_status_qualification_rules(monkeypatch):
         "organization_id": "org-1",
         "training_required": 1,
         "training_qualified_at": None,
-        "training_retraining_required": 0,
+        "training_requalification_required": 0,
     }
 
     state = asyncio.run(svc._compute_status(base_operator, persist=True))
-    assert state["status"] == "awaiting_configuration"
+    assert state["qualification_status"] == "awaiting_configuration"
     assert state["restricted"] is True
     assert state["awaiting_configuration"] is True
-    assert state["completion_percent"] == 0
+    assert state["qualification_progress_percent"] == 0
 
     existing = {**base_operator, "training_required": 0}
     state_existing = asyncio.run(svc._compute_status(existing))
-    assert state_existing["status"] == "not_required"
+    assert state_existing["qualification_status"] == "not_required"
     assert state_existing["restricted"] is False
 
-    # Assigned program: draft lessons only -> awaiting_configuration.
-    async def enrolled(*args, **kwargs):
+    def _enrollment():
         return [
             {
                 "enrollment_id": "e1",
                 "program_id": "p1",
                 "cycle": 1,
-                "is_required": 1,
                 "completed_at": None,
                 "assigned_at": "2026-01-01",
                 "title": "Program",
@@ -633,34 +899,63 @@ def test_compute_status_qualification_rules(monkeypatch):
                 "display_order": 0,
                 "is_published": 1,
                 "is_archived": 0,
+                "is_ready_for_qualification": 1,
                 "program_created_at": "2026-01-01",
             }
         ]
 
-    svc._load_required_enrollments = enrolled
+    svc._load_active_enrollments = _async_return(_enrollment())
+    # Not-ready program with published lessons must NOT qualify (readiness gap).
+    svc._load_all_program_curricula = _async_return(
+        {"p1": [_curriculum_lesson("l1", published=True)]}
+    )
+    not_ready_enrollment = {**_enrollment()[0], "is_ready_for_qualification": 0}
+    svc._load_active_enrollments = _async_return([not_ready_enrollment])
+    state_not_ready = asyncio.run(
+        svc._compute_status(base_operator, persist=True)
+    )
+    assert state_not_ready["qualification_status"] == "awaiting_configuration"
+    assert state_not_ready["restricted"] is True
+    assert qualified_calls == []
+
+    # Ready program + draft lessons only -> awaiting_configuration.
+    svc._load_active_enrollments = _async_return(_enrollment())
     svc._load_all_program_curricula = _async_return(
         {"p1": [_curriculum_lesson("l1", published=False)]}
     )
     state_draft = asyncio.run(svc._compute_status(base_operator, persist=True))
-    assert state_draft["status"] == "awaiting_configuration"
+    assert state_draft["qualification_status"] == "awaiting_configuration"
     assert state_draft["restricted"] is True
     assert qualified_calls == []
 
-    # Published required lesson, no progress -> not_started.
+    # Ready program, published qualification lesson, no progress -> not_started.
     svc._load_all_program_curricula = _async_return(
         {"p1": [_curriculum_lesson("l1", published=True)]}
     )
-    state_not_started = asyncio.run(svc._compute_status(base_operator, persist=True))
-    assert state_not_started["status"] == "not_started"
+    state_not_started = asyncio.run(
+        svc._compute_status(base_operator, persist=True)
+    )
+    assert state_not_started["qualification_status"] == "not_started"
     assert state_not_started["restricted"] is True
 
-    # All required published lessons complete -> qualified/restricted lifted.
+    # Continuing education / optional lessons never block qualification.
+    svc._load_all_program_curricula = _async_return(
+        {
+            "p1": [
+                _curriculum_lesson("l1", published=True),
+                _curriculum_lesson(
+                    "ce1", published=True, requirement_type="continuing_education", order=1
+                ),
+                _curriculum_lesson(
+                    "opt1", published=True, requirement_type="optional", order=2
+                ),
+            ]
+        }
+    )
     svc._load_progress_map = _async_return(
         {
             ("l1", 1): {
                 "lesson_id": "l1",
-                "program_id": "p1",
-                "unit_id": "u1",
                 "cycle": 1,
                 "status": "completed",
                 "completed_at": "2026-01-02",
@@ -668,12 +963,13 @@ def test_compute_status_qualification_rules(monkeypatch):
         }
     )
     state_done = asyncio.run(svc._compute_status(base_operator, persist=True))
-    assert state_done["status"] == "completed"
-    assert state_done["completion_percent"] == 100
+    assert state_done["qualification_status"] == "qualified"
+    assert state_done["qualification_progress_percent"] == 100
     assert state_done["restricted"] is False
     assert len(qualified_calls) == 1
 
-    # Already-qualified employee does not lose access when new lessons are published.
+    # Already-qualified employee retains qualification when new lessons are
+    # published (even uncompleted qualification lessons).
     svc._load_progress_map = _async_return(
         {
             ("l1", 1): {"lesson_id": "l1", "cycle": 1, "status": "completed"},
@@ -691,36 +987,307 @@ def test_compute_status_qualification_rules(monkeypatch):
         **base_operator,
         "training_qualified_at": "2026-01-02T00:00:00+00:00",
     }
-    state_grace = asyncio.run(svc._compute_status(qualified_operator, persist=True))
-    assert state_grace["status"] == "completed"
+    state_grace = asyncio.run(
+        svc._compute_status(qualified_operator, persist=True)
+    )
+    assert state_grace["qualification_status"] == "qualified"
     assert state_grace["restricted"] is False
     assert len(qualified_calls) == 1
 
-    # Explicit retraining restricts until new-cycle completion.
-    retraining_operator = {
+    # Explicit requalification restricts until new-cycle completion.
+    requal_operator = {
         **base_operator,
         "training_qualified_at": "2026-01-02T00:00:00+00:00",
-        "training_retraining_required": 1,
+        "training_requalification_required": 1,
     }
-    state_retrain = asyncio.run(svc._compute_status(retraining_operator, persist=True))
-    assert state_retrain["status"] == "retraining_required"
-    assert state_retrain["restricted"] is True
+    state_requal = asyncio.run(
+        svc._compute_status(requal_operator, persist=True)
+    )
+    assert state_requal["qualification_status"] == "requalification_required"
+    assert state_requal["restricted"] is True
 
 
-def _async_return(value):
-    async def inner(*args, **kwargs):
-        return value
+def test_compute_status_qualified_employee_can_be_overdue_on_ce():
+    svc = AcademyService(None)
+    svc._load_progress_map = _async_return(
+        {
+            ("l1", 1): {"lesson_id": "l1", "cycle": 1, "status": "completed"},
+        }
+    )
+    svc._load_all_program_curricula = _async_return(
+        {
+            "p1": [
+                _curriculum_lesson("l1", published=True),
+                _curriculum_lesson(
+                    "ce1", published=True, requirement_type="continuing_education", order=1
+                ),
+                _curriculum_lesson(
+                    "ce2", published=True, requirement_type="continuing_education", order=2
+                ),
+            ]
+        }
+    )
+    svc._load_active_enrollments = _async_return(
+        [
+            {
+                "enrollment_id": "e1",
+                "program_id": "p1",
+                "cycle": 1,
+                "completed_at": None,
+                "assigned_at": "2026-01-01",
+                "title": "Program",
+                "description": "",
+                "display_order": 0,
+                "is_published": 1,
+                "is_archived": 0,
+                "is_ready_for_qualification": 1,
+                "program_created_at": "2026-01-01",
+            }
+        ]
+    )
 
-    return inner
+    def _assignment(assignment_id, lesson_id, deadline_at):
+        return {
+            "assignment_id": assignment_id,
+            "program_id": "p1",
+            "lesson_id": lesson_id,
+            "lesson_title": f"Lesson {lesson_id}",
+            "lesson_type": "text",
+            "lesson_requirement_type": "continuing_education",
+            "lesson_published": 1,
+            "lesson_archived": 0,
+            "lesson_deleted_at": None,
+            "unit_id": "u1",
+            "unit_title": "Unit",
+            "unit_published": 1,
+            "unit_archived": 0,
+            "unit_deleted_at": None,
+            "program_title": "Program",
+            "program_published": 1,
+            "program_archived": 0,
+            "program_deleted_at": None,
+            "deadline_mode": "fixed",
+            "deadline_at": deadline_at,
+            "assigned_at": "2026-01-01T00:00:00+00:00",
+            "source": "publishing",
+        }
+
+    svc._load_ce_assignments = _async_return(
+        [
+            _assignment("a1", "ce1", "2020-01-01T00:00:00+00:00"),
+            _assignment("a2", "ce2", "2099-01-01T00:00:00+00:00"),
+        ]
+    )
+    qualified = {
+        "id": "emp-1",
+        "role": "employee",
+        "organization_id": "org-1",
+        "training_required": 1,
+        "training_qualified_at": "2026-01-02T00:00:00+00:00",
+        "training_requalification_required": 0,
+    }
+    state = asyncio.run(svc._compute_status(qualified, persist=True))
+    assert state["qualification_status"] == "qualified"
+    assert state["restricted"] is False
+    assert state["compliance_status"] == "overdue"
+    assert state["ce_overdue_lessons"] == 1
+    assert state["ce_outstanding_lessons"] == 2
+    assert state["training_display_label"] == "Qualified — 1 Overdue Lesson"
+
+    # Completing the overdue lesson updates compliance to outstanding.
+    svc._load_progress_map = _async_return(
+        {
+            ("l1", 1): {"lesson_id": "l1", "cycle": 1, "status": "completed"},
+            ("ce1", 1): {
+                "lesson_id": "ce1",
+                "cycle": 1,
+                "status": "completed",
+                "completed_at": "2026-02-01T00:00:00+00:00",
+            },
+        }
+    )
+    state2 = asyncio.run(svc._compute_status(qualified, persist=True))
+    assert state2["compliance_status"] == "outstanding"
+    assert state2["ce_overdue_lessons"] == 0
+    assert state2["ce_outstanding_lessons"] == 1
+    assert state2["training_display_label"] == "Qualified — 1 Outstanding Lesson"
 
 
-def _record_qualified_stub(calls):
-    async def inner(operator, entries, now):
-        calls.append((operator["id"], now))
-        operator["training_qualified_at"] = now
-        operator["training_retraining_required"] = 0
+def test_regression_enrollments_load_when_training_required_disabled():
+    """Regression: assigned programs must be retrieved even when mandatory
+    training is disabled (training_required=0)."""
+    svc = AcademyService(None)
+    calls = []
 
-    return inner
+    async def load_enrollments(operator_id, organization_id):
+        calls.append((operator_id, organization_id))
+        return [
+            {
+                "enrollment_id": "e1",
+                "program_id": "p1",
+                "cycle": 1,
+                "completed_at": None,
+                "assigned_at": "2026-01-01",
+                "title": "Optional Program",
+                "description": "",
+                "display_order": 0,
+                "is_published": 1,
+                "is_archived": 0,
+                "is_ready_for_qualification": 0,
+                "program_created_at": "2026-01-01",
+            }
+        ]
+
+    svc._load_active_enrollments = load_enrollments
+    svc._load_progress_map = _async_return({})
+    svc._load_ce_assignments = _async_return([])
+    svc._load_all_program_curricula = _async_return(
+        {
+            "p1": [
+                _curriculum_lesson(
+                    "l1", published=True, requirement_type="optional"
+                )
+            ]
+        }
+    )
+    operator = {
+        "id": "emp-1",
+        "role": "admin",
+        "organization_id": "org-1",
+        "training_required": 0,
+        "training_qualified_at": None,
+        "training_requalification_required": 0,
+    }
+    state = asyncio.run(svc._compute_status(operator, persist=True))
+    assert calls == [("emp-1", "org-1")]
+    assert state["qualification_status"] == "not_required"
+    assert [p["id"] for p in state["programs"]] == ["p1"]
+    assert state["programs_active"] == 1
+
+
+def test_admin_list_employees_passes_organization_id_to_status():
+    """Regression: the employee table summary must scope Academy lookups to
+    the operator's organization, otherwise CE assignments resolve empty and
+    Team/Academy statuses diverge."""
+
+    class FakeDb:
+        async def fetch(self, sql, *params):
+            return [
+                {
+                    "id": "emp-1",
+                    "username": "emp",
+                    "email": "emp@example.com",
+                    "first_name": "Emp",
+                    "last_name": "One",
+                    "role": "employee",
+                    "is_active": 1,
+                    "training_required": 1,
+                    "training_qualified_at": "2026-01-02T00:00:00+00:00",
+                    "training_requalification_required": 0,
+                }
+            ]
+
+    svc = AcademyService(FakeDb())
+    captured = []
+
+    async def compute_status(operator, persist=True):
+        captured.append(operator)
+        return {
+            "training_required": True,
+            "qualification_status": "qualified",
+            "qualification_status_label": "Qualified",
+            "qualification_progress_percent": 100,
+            "qualification_lessons_total": 2,
+            "qualification_lessons_completed": 2,
+            "qualified_at": "2026-01-02T00:00:00+00:00",
+            "requalification_required": False,
+            "awaiting_configuration": False,
+            "restricted": False,
+            "compliance_status": "overdue",
+            "compliance_status_label": "Overdue",
+            "ce_outstanding_lessons": 1,
+            "ce_overdue_lessons": 1,
+            "training_display_label": "Qualified — 1 Overdue Lesson",
+            "programs": [],
+        }
+
+    svc._compute_status = compute_status
+    rows = asyncio.run(svc.admin_list_employees("org-1"))
+    assert captured[0]["organization_id"] == "org-1"
+    assert rows[0]["training_display_label"] == "Qualified — 1 Overdue Lesson"
+    assert rows[0]["compliance_status"] == "overdue"
+
+
+def test_program_readiness_requires_published_qualification_lesson():
+    class FakeDb:
+        def __init__(self):
+            self.executed = False
+
+        async def fetchrow(self, sql, *params):
+            return {
+                "id": "p1",
+                "is_published": 1,
+                "is_ready_for_qualification": 0,
+            }
+
+        async def execute(self, sql, *params):
+            self.executed = True
+            return "UPDATE 1"
+
+    db = FakeDb()
+    svc = AcademyService(db)
+    payload = ProgramUpdateRequest(is_ready_for_qualification=True)
+
+    async def none_published(org_id, program_id):
+        return 0
+
+    svc._program_published_qualification_lesson_count = none_published
+    with pytest.raises(AcademyValidationError):
+        asyncio.run(svc.admin_update_program("org-1", "p1", payload))
+    assert db.executed is False
+
+    async def one_published(org_id, program_id):
+        return 1
+
+    async def fetch_program(program_id, organization_id):
+        return {"id": program_id, "is_ready_for_qualification": True}
+
+    svc._program_published_qualification_lesson_count = one_published
+    svc._admin_fetch_program = fetch_program
+    result = asyncio.run(svc.admin_update_program("org-1", "p1", payload))
+    assert db.executed is True
+    assert result["is_ready_for_qualification"] is True
+
+
+def test_team_display_label_representations():
+    assert (
+        AcademyService._team_display_label("qualified", 100, 0, 0)
+        == "Qualified — Up to Date"
+    )
+    assert (
+        AcademyService._team_display_label("qualified", 100, 2, 2)
+        == "Qualified — 2 Overdue Lessons"
+    )
+    assert (
+        AcademyService._team_display_label("qualified", 100, 0, 1)
+        == "Qualified — 1 Outstanding Lesson"
+    )
+    assert (
+        AcademyService._team_display_label("in_progress", 65, 0, 0)
+        == "Initial Training — 65%"
+    )
+    assert (
+        AcademyService._team_display_label("awaiting_configuration", 0, 0, 0)
+        == "Awaiting Configuration"
+    )
+    assert (
+        AcademyService._team_display_label("requalification_required", 0, 0, 0)
+        == "Requalification Required"
+    )
+    assert (
+        AcademyService._team_display_label("not_required", 0, 0, 0)
+        == "Not Required"
+    )
 
 
 # ── 6. Admin content normalization / exercise config rejection ──────────
@@ -749,11 +1316,22 @@ def test_admin_lesson_content_normalization_and_validation():
 
 
 def test_training_status_vocabulary():
-    assert set(TRAINING_STATUSES) == {
+    assert set(QUALIFICATION_STATUSES) == {
         "not_required",
         "awaiting_configuration",
         "not_started",
         "in_progress",
-        "completed",
-        "retraining_required",
+        "qualified",
+        "requalification_required",
+    }
+    assert set(COMPLIANCE_STATUSES) == {
+        "not_applicable",
+        "up_to_date",
+        "outstanding",
+        "overdue",
+    }
+    assert set(REQUIREMENT_TYPES) == {
+        "qualification",
+        "continuing_education",
+        "optional",
     }

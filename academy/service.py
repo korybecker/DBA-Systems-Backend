@@ -21,17 +21,21 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from academy.constants import (
+    COMPLIANCE_STATUS_LABELS,
     COMPLETION_REQUIREMENTS,
     DEFAULT_PASSING_SCORE,
+    DEADLINE_MODES,
     LESSON_TYPES,
+    QUALIFICATION_STATUS_LABELS,
+    REQUIREMENT_TYPES,
+    REQUIREMENT_TYPE_LABELS,
     SANDBOX_AGENT_NURTURE_LIST_KEY,
     SUPPORTED_ACTIONS,
     SUPPORTED_OUTCOME_VALIDATORS,
-    TRAINING_STATUS_LABELS,
 )
 from academy.evaluation import (
     evaluate_validation,
@@ -61,6 +65,17 @@ _DEFAULT_COMPLETION_BY_TYPE = {
     "exercise": "complete_exercise",
     "assessment": "pass_assessment",
 }
+
+# Curriculum ordering: qualification requirements first, then continuing
+# education, then optional learning (display_order remains the tiebreaker so
+# meaningful curriculum ordering is preserved within each band).
+_REQUIREMENT_RANK = {
+    "qualification": 0,
+    "continuing_education": 1,
+    "optional": 2,
+}
+
+_CE_DUE_SOON_DAYS = 7
 
 
 class AcademyError(Exception):
@@ -139,7 +154,7 @@ class AcademyService:
             SELECT id, username, email, first_name, last_name, role,
                    organization_id, is_active,
                    training_required, training_qualified_at,
-                   training_retraining_required
+                   training_requalification_required
             FROM operators
             WHERE id = $1
               AND ($2::TEXT IS NULL OR organization_id = $2)
@@ -156,6 +171,25 @@ class AcademyService:
     def _is_completed(progress_map: dict, lesson_id: str, cycle: int) -> bool:
         row = progress_map.get((lesson_id, cycle))
         return bool(row and row.get("status") == "completed")
+
+    @staticmethod
+    def _completed_any_ids(progress_map: dict) -> set[str]:
+        return {
+            lesson_id
+            for (lesson_id, _cycle), row in progress_map.items()
+            if row.get("status") == "completed"
+        }
+
+    @staticmethod
+    def _completed_row_any(progress_map: dict, lesson_id: str) -> Optional[dict]:
+        completed = [
+            row
+            for (lid, _cycle), row in progress_map.items()
+            if lid == lesson_id and row.get("status") == "completed"
+        ]
+        if not completed:
+            return None
+        return max(completed, key=lambda r: r.get("completed_at") or "")
 
     async def _load_progress_map(self, operator_id: str, organization_id: str) -> dict:
         rows = await self.db.fetch(
@@ -222,7 +256,9 @@ class AcademyService:
             SELECT l.id, l.organization_id, l.program_id, l.unit_id,
                    l.title, l.description, l.display_order, l.lesson_type,
                    l.content, l.completion_requirement, l.passing_score,
-                   l.prerequisite_lesson_id, l.is_required, l.is_published,
+                   l.prerequisite_lesson_id, l.requirement_type, l.is_published,
+                   l.deadline_mode, l.deadline_date, l.deadline_days,
+                   l.assign_to_future_enrollees,
                    l.is_archived, l.estimated_minutes, l.created_at, l.updated_at,
                    u.title AS unit_title, u.description AS unit_description,
                    u.display_order AS unit_order, u.is_published AS unit_published,
@@ -251,7 +287,9 @@ class AcademyService:
             SELECT l.id, l.organization_id, l.program_id, l.unit_id,
                    l.title, l.description, l.display_order, l.lesson_type,
                    l.content, l.completion_requirement, l.passing_score,
-                   l.prerequisite_lesson_id, l.is_required, l.is_published,
+                   l.prerequisite_lesson_id, l.requirement_type, l.is_published,
+                   l.deadline_mode, l.deadline_date, l.deadline_days,
+                   l.assign_to_future_enrollees,
                    l.is_archived, l.estimated_minutes, l.created_at, l.updated_at,
                    u.title AS unit_title, u.description AS unit_description,
                    u.display_order AS unit_order, u.is_published AS unit_published,
@@ -286,24 +324,62 @@ class AcademyService:
         curriculum: list[dict],
         progress_map: dict,
         cycle: int,
+        *,
+        context: Optional[dict] = None,
     ) -> dict:
-        """Build employee-visible units/lessons with completion + lock state."""
+        """Build employee-visible units/lessons with requirement types, CE
+        deadlines, completion state and lock rules.
+
+        Lock rules: explicit prerequisites always apply (except that optional or
+        continuing-education material can never block a qualification lesson),
+        and implicit sequential locking runs only across active qualification
+        lessons so non-qualification material never blocks onboarding.
+        """
+        context = context or {}
+        qualified_current = bool(context.get("qualified_current", False))
+        assignments_by_lesson = context.get("assignments_by_lesson") or {}
+        now = self._now()
+
         published = [
             lesson
             for lesson in curriculum
             if self._lesson_published(program, lesson) and not lesson.get("is_archived")
         ]
-        required_published = [lesson for lesson in published if lesson.get("is_required")]
-        completed_ids = {
-            lesson["id"]
-            for lesson in published
-            if self._is_completed(progress_map, lesson["id"], cycle)
-        }
+        completed_any = self._completed_any_ids(progress_map)
+
+        effective_map: dict[str, str] = {}
+        for lesson in published:
+            underlying = lesson.get("requirement_type") or "qualification"
+            assignment = assignments_by_lesson.get(lesson["id"])
+            if underlying == "qualification" and qualified_current and assignment is not None:
+                # A new qualification lesson assigned to an already-qualified
+                # employee becomes a continuing-education obligation for that
+                # employee only; the lesson's own classification is unchanged.
+                effective_map[lesson["id"]] = "continuing_education"
+            else:
+                effective_map[lesson["id"]] = underlying
+
+        def _is_lesson_completed(lesson: dict) -> bool:
+            effective = effective_map.get(lesson["id"], "qualification")
+            if effective == "qualification" and not qualified_current:
+                return self._is_completed(progress_map, lesson["id"], cycle)
+            return lesson["id"] in completed_any
+
+        completed_ids = {lesson["id"] for lesson in published if _is_lesson_completed(lesson)}
         lesson_by_id = {lesson["id"]: lesson for lesson in published}
+
+        ordered_lessons = sorted(
+            published,
+            key=lambda lesson: (
+                _REQUIREMENT_RANK.get(effective_map.get(lesson["id"], "qualification"), 9),
+                int(lesson.get("display_order") or 0),
+                lesson.get("created_at") or "",
+            ),
+        )
 
         units_by_id: dict[str, dict] = {}
         unit_order: list[str] = []
-        for lesson in published:
+        for lesson in ordered_lessons:
             uid = lesson["unit_id"]
             if uid not in units_by_id:
                 units_by_id[uid] = {
@@ -315,36 +391,96 @@ class AcademyService:
                 }
                 unit_order.append(uid)
             units_by_id[uid]["lessons"].append(lesson)
+        unit_order.sort(key=lambda uid: int(units_by_id[uid]["display_order"] or 0))
 
         units: list[dict] = []
         for uid in unit_order:
             unit = units_by_id[uid]
             unit_lessons = unit["lessons"]
-            unit_completion_basis = (
-                [l for l in unit_lessons if l.get("is_required")] or unit_lessons
-            )
-            previous_lesson: Optional[dict] = None
+            active_qual = [
+                l for l in unit_lessons if effective_map.get(l["id"]) == "qualification"
+            ]
+            assigned_ce = [
+                l
+                for l in unit_lessons
+                if effective_map.get(l["id"]) == "continuing_education"
+                and assignments_by_lesson.get(l["id"]) is not None
+            ]
+            if qualified_current:
+                # Qualified employees: unit progress follows assigned CE when
+                # present, otherwise retained qualification lessons — optional
+                # lessons never mark a unit incomplete.
+                unit_completion_basis = assigned_ce or active_qual or unit_lessons
+            else:
+                unit_completion_basis = active_qual or assigned_ce or unit_lessons
+
+            previous_qualification_lesson: Optional[dict] = None
             lesson_views: list[dict] = []
             for lesson in unit_lessons:
-                progress_row = progress_map.get((lesson["id"], cycle)) or {}
-                is_completed = progress_row.get("status") == "completed"
+                lesson_id = lesson["id"]
+                underlying = lesson.get("requirement_type") or "qualification"
+                effective = effective_map.get(lesson_id, underlying)
+                assignment = assignments_by_lesson.get(lesson_id)
+                ce_assigned = effective == "continuing_education" and assignment is not None
+                is_completed = lesson_id in completed_ids
+
+                if effective == "qualification" and not qualified_current:
+                    progress_row = progress_map.get((lesson_id, cycle)) or {}
+                else:
+                    progress_row = (
+                        self._completed_row_any(progress_map, lesson_id)
+                        or progress_map.get((lesson_id, cycle))
+                        or {}
+                    )
                 in_progress = (
-                    progress_row.get("status") == "in_progress"
-                    and not is_completed
+                    progress_row.get("status") == "in_progress" and not is_completed
                 )
+
+                deadline_at = assignment.get("deadline_at") if ce_assigned else None
+                deadline_mode = assignment.get("deadline_mode") if ce_assigned else None
+                is_overdue = bool(
+                    ce_assigned
+                    and not is_completed
+                    and deadline_at
+                    and deadline_at < now
+                )
+                if is_completed:
+                    training_state = "completed"
+                elif is_overdue:
+                    training_state = "overdue"
+                elif in_progress:
+                    training_state = "in_progress"
+                else:
+                    training_state = "not_started"
+
                 lock_reason: Optional[str] = None
                 prereq_id = lesson.get("prerequisite_lesson_id")
                 if prereq_id:
                     prereq = lesson_by_id.get(prereq_id)
                     if prereq and prereq["id"] not in completed_ids:
-                        lock_reason = f'Complete "{prereq["title"]}" first.'
-                elif previous_lesson is not None and previous_lesson["id"] not in completed_ids:
-                    lock_reason = f'Complete "{previous_lesson["title"]}" first.'
+                        prereq_effective = effective_map.get(prereq["id"], "qualification")
+                        ignore_for_qualification = (
+                            effective == "qualification"
+                            and not qualified_current
+                            and prereq_effective != "qualification"
+                        )
+                        if not ignore_for_qualification:
+                            lock_reason = f'Complete "{prereq["title"]}" first.'
+                elif (
+                    effective == "qualification"
+                    and not qualified_current
+                    and previous_qualification_lesson is not None
+                    and previous_qualification_lesson["id"] not in completed_ids
+                ):
+                    lock_reason = (
+                        f'Complete "{previous_qualification_lesson["title"]}" first.'
+                    )
                 is_locked = bool(lock_reason) and not is_completed
                 available = is_completed or not is_locked
+
                 lesson_views.append(
                     {
-                        "id": lesson["id"],
+                        "id": lesson_id,
                         "unit_id": uid,
                         "title": lesson["title"],
                         "description": lesson.get("description") or "",
@@ -352,7 +488,26 @@ class AcademyService:
                         "lesson_type": lesson.get("lesson_type") or "text",
                         "completion_requirement": lesson.get("completion_requirement"),
                         "passing_score": lesson.get("passing_score"),
-                        "is_required": bool(lesson.get("is_required")),
+                        "requirement_type": underlying,
+                        "requirement_type_label": REQUIREMENT_TYPE_LABELS.get(
+                            underlying, underlying.title()
+                        ),
+                        "effective_requirement_type": effective,
+                        "effective_requirement_type_label": REQUIREMENT_TYPE_LABELS.get(
+                            effective, effective.title()
+                        ),
+                        "qualification_retained": bool(
+                            underlying == "qualification"
+                            and qualified_current
+                            and effective == "qualification"
+                        ),
+                        "assignment_id": assignment.get("assignment_id") if ce_assigned else None,
+                        "deadline_mode": deadline_mode,
+                        "deadline_at": deadline_at,
+                        "is_assigned": ce_assigned,
+                        "is_overdue": is_overdue,
+                        "training_state": training_state,
+                        "is_published": bool(lesson.get("is_published")),
                         "estimated_minutes": lesson.get("estimated_minutes"),
                         "is_completed": is_completed,
                         "in_progress": in_progress,
@@ -366,7 +521,8 @@ class AcademyService:
                         "prerequisite_lesson_id": prereq_id,
                     }
                 )
-                previous_lesson = lesson
+                if effective == "qualification":
+                    previous_qualification_lesson = lesson
 
             completed_basis = sum(
                 1 for l in unit_completion_basis if l["id"] in completed_ids
@@ -389,12 +545,35 @@ class AcademyService:
                     if unit_completion_basis
                     else 0,
                     "required_lessons": sum(
-                        1 for l in unit_lessons if l.get("is_required")
+                        1 for l in unit_lessons if effective_map.get(l["id"]) == "qualification"
                     ),
                     "completed_lessons": sum(
                         1
                         for l in unit_lessons
-                        if l.get("is_required") and l["id"] in completed_ids
+                        if effective_map.get(l["id"]) == "qualification"
+                        and l["id"] in completed_ids
+                    ),
+                    "qualification_lessons": sum(
+                        1 for l in unit_lessons if effective_map.get(l["id"]) == "qualification"
+                    ),
+                    "completed_qualification_lessons": sum(
+                        1
+                        for l in unit_lessons
+                        if effective_map.get(l["id"]) == "qualification"
+                        and l["id"] in completed_ids
+                    ),
+                    "continuing_education_lessons": len(assigned_ce),
+                    "completed_continuing_education_lessons": sum(
+                        1 for l in assigned_ce if l["id"] in completed_ids
+                    ),
+                    "optional_lessons": sum(
+                        1 for l in unit_lessons if effective_map.get(l["id"]) == "optional"
+                    ),
+                    "completed_optional_lessons": sum(
+                        1
+                        for l in unit_lessons
+                        if effective_map.get(l["id"]) == "optional"
+                        and l["id"] in completed_ids
                     ),
                     "status": "upcoming",
                 }
@@ -410,55 +589,104 @@ class AcademyService:
             else:
                 unit["status"] = "upcoming"
 
-        required_count = len(required_published)
-        completed_required = sum(
-            1 for lesson in required_published if lesson["id"] in completed_ids
+        qualification_lessons = [
+            lesson
+            for lesson in published
+            if (lesson.get("requirement_type") or "qualification") == "qualification"
+        ]
+        required_count = len(qualification_lessons)
+        if qualified_current:
+            completed_required = required_count
+            progress_percent = 100 if required_count else 100
+        else:
+            completed_required = sum(
+                1 for lesson in qualification_lessons if lesson["id"] in completed_ids
+            )
+            progress_percent = (
+                100
+                if required_count and completed_required >= required_count
+                else (
+                    round(100 * completed_required / required_count)
+                    if required_count
+                    else 0
+                )
+            )
+
+        ce_assigned_lessons = [
+            lesson
+            for lesson in published
+            if effective_map.get(lesson["id"]) == "continuing_education"
+            and assignments_by_lesson.get(lesson["id"]) is not None
+        ]
+        ce_completed = sum(
+            1 for lesson in ce_assigned_lessons if lesson["id"] in completed_ids
         )
+        ce_overdue = sum(
+            1
+            for lesson in ce_assigned_lessons
+            if lesson["id"] not in completed_ids
+            and (assignments_by_lesson[lesson["id"]].get("deadline_at") or "") != ""
+            and assignments_by_lesson[lesson["id"]]["deadline_at"] < now
+        )
+        optional_lessons = [
+            lesson
+            for lesson in published
+            if effective_map.get(lesson["id"]) == "optional"
+        ]
+
         configured = bool(
             program.get("is_published")
             and not program.get("is_archived")
+            and program.get("is_ready_for_qualification")
             and required_count > 0
         )
-        if required_count:
-            progress_percent = (
-                100
-                if completed_required >= required_count
-                else round(100 * completed_required / required_count)
-            )
-        else:
-            progress_percent = 0
 
         resume_lesson: Optional[dict] = None
+        all_views = [lesson for unit in units for lesson in unit["lessons"]]
         in_progress_candidates = [
             lesson
-            for unit in units
-            for lesson in unit["lessons"]
-            if lesson["in_progress"]
+            for lesson in all_views
+            if lesson["in_progress"] and lesson["is_available"] and not lesson["is_completed"]
+        ]
+        qualification_candidates = [
+            lesson
+            for lesson in all_views
+            if lesson["effective_requirement_type"] == "qualification"
+            and not lesson["qualification_retained"]
             and lesson["is_available"]
             and not lesson["is_completed"]
         ]
-        incomplete_candidates = [
+        ce_candidates = [
             lesson
-            for unit in units
-            for lesson in unit["lessons"]
-            if lesson["is_required"]
+            for lesson in all_views
+            if lesson["effective_requirement_type"] == "continuing_education"
+            and lesson["is_assigned"]
             and lesson["is_available"]
             and not lesson["is_completed"]
         ]
         if in_progress_candidates:
             resume_lesson = in_progress_candidates[0]
-        elif incomplete_candidates:
-            resume_lesson = incomplete_candidates[0]
+        elif qualification_candidates and not qualified_current:
+            resume_lesson = qualification_candidates[0]
+        elif qualified_current and ce_candidates:
+            resume_lesson = ce_candidates[0]
+        elif qualification_candidates:
+            resume_lesson = qualification_candidates[0]
+        elif ce_candidates:
+            resume_lesson = ce_candidates[0]
         else:
             any_incomplete = [
                 lesson
-                for unit in units
-                for lesson in unit["lessons"]
+                for lesson in all_views
                 if lesson["is_available"] and not lesson["is_completed"]
             ]
             if any_incomplete:
                 resume_lesson = any_incomplete[0]
 
+        qualification_met = qualified_current or (
+            configured and required_count > 0 and completed_required >= required_count
+        )
+        ce_outstanding = len(ce_assigned_lessons) - ce_completed
         return {
             "units": units,
             "units_completed": [u for u in units if u["status"] == "completed"],
@@ -467,11 +695,25 @@ class AcademyService:
             "required_lessons": required_count,
             "completed_lessons": completed_required,
             "progress_percent": progress_percent,
+            "qualification_lessons": required_count,
+            "completed_qualification_lessons": completed_required,
+            "qualification_progress_percent": progress_percent,
+            "continuing_education_lessons": len(ce_assigned_lessons),
+            "completed_continuing_education_lessons": ce_completed,
+            "outstanding_continuing_education": ce_outstanding,
+            "overdue_continuing_education": ce_overdue,
+            "optional_lessons": len(optional_lessons),
+            "completed_optional_lessons": sum(
+                1 for lesson in optional_lessons if lesson["id"] in completed_ids
+            ),
             "configured": configured,
-            "is_complete": configured and completed_required >= required_count,
+            "is_complete": qualification_met and ce_outstanding == 0,
             "resume_lesson_id": resume_lesson["id"] if resume_lesson else None,
             "resume_lesson_title": resume_lesson["title"] if resume_lesson else None,
             "resume_lesson_type": resume_lesson["lesson_type"] if resume_lesson else None,
+            "resume_requirement_type": (
+                resume_lesson["effective_requirement_type"] if resume_lesson else None
+            ),
         }
 
     def _public_status(self, state: dict) -> dict:
@@ -483,20 +725,29 @@ class AcademyService:
 
     # ── Qualification / status computation ──────────────────────────────
 
-    async def _load_required_enrollments(
-        self, operator_id: str, organization_id: str
+    async def _load_active_enrollments(
+        self, operator_id: str, organization_id: Optional[str]
     ) -> list[dict]:
+        """All active enrollments regardless of training_required / legacy flags.
+
+        Regression fix: enrollment visibility must never depend on the
+        mandatory-training flag — programs assigned to an employee with
+        training_required disabled still load, persist and appear on the
+        Academy homepage and training detail.
+        """
         rows = await self.db.fetch(
             """
-            SELECT e.id AS enrollment_id, e.program_id, e.cycle, e.is_required,
+            SELECT e.id AS enrollment_id, e.program_id, e.cycle,
                    e.completed_at, e.assigned_at,
                    p.title, p.description, p.display_order, p.is_published,
-                   p.is_archived, p.created_at AS program_created_at
+                   p.is_archived, p.is_ready_for_qualification,
+                   p.created_at AS program_created_at
             FROM academy_enrollments e
             JOIN academy_programs p ON p.id = e.program_id
-            WHERE e.operator_id = $1 AND e.organization_id = $2
-              AND e.deleted_at IS NULL AND e.is_required = 1
-              AND p.organization_id = $2
+            WHERE e.operator_id = $1
+              AND ($2::TEXT IS NULL OR e.organization_id = $2)
+              AND e.deleted_at IS NULL
+              AND p.organization_id = e.organization_id
               AND p.deleted_at IS NULL AND p.is_archived = 0
             ORDER BY p.display_order ASC, p.created_at ASC
             """,
@@ -505,6 +756,101 @@ class AcademyService:
         )
         return [dict(row) for row in rows]
 
+    async def _load_ce_assignments(
+        self, operator_id: str, organization_id: str
+    ) -> list[dict]:
+        rows = await self.db.fetch(
+            """
+            SELECT a.id AS assignment_id, a.program_id, a.lesson_id,
+                   a.requirement_type AS assignment_type, a.deadline_mode,
+                   a.deadline_at, a.assigned_at, a.source, a.created_at,
+                   l.title AS lesson_title, l.lesson_type, l.unit_id,
+                   l.requirement_type AS lesson_requirement_type,
+                   l.is_published AS lesson_published,
+                   l.is_archived AS lesson_archived,
+                   l.deleted_at AS lesson_deleted_at,
+                   u.title AS unit_title,
+                   u.is_published AS unit_published,
+                   u.is_archived AS unit_archived,
+                   u.deleted_at AS unit_deleted_at,
+                   p.title AS program_title,
+                   p.is_published AS program_published,
+                   p.is_archived AS program_archived,
+                   p.deleted_at AS program_deleted_at
+            FROM academy_lesson_assignments a
+            JOIN academy_lessons l ON l.id = a.lesson_id
+            JOIN academy_units u ON u.id = l.unit_id
+            JOIN academy_programs p ON p.id = a.program_id
+            WHERE a.operator_id = $1 AND a.organization_id = $2
+              AND a.deleted_at IS NULL
+            ORDER BY a.created_at ASC
+            """,
+            operator_id,
+            organization_id,
+        )
+        return [dict(row) for row in rows]
+
+    @staticmethod
+    def _parse_deadline_date(value: Optional[str]) -> Optional[datetime]:
+        if not value:
+            return None
+        raw = str(value).strip()
+        if not raw:
+            return None
+        try:
+            if len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
+                return datetime.strptime(raw, "%Y-%m-%d").replace(
+                    hour=23, minute=59, second=59, tzinfo=timezone.utc
+                )
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+        except ValueError:
+            return None
+
+    def _resolve_deadline(
+        self,
+        deadline_mode: Optional[str],
+        deadline_date: Optional[str],
+        deadline_days: Optional[int],
+        *,
+        base: Optional[datetime] = None,
+    ) -> tuple[str, Optional[str], Optional[int], Optional[str]]:
+        """Validate deadline config and return (mode, date, days, effective ISO)."""
+        mode = deadline_mode or "none"
+        if mode not in DEADLINE_MODES:
+            raise AcademyValidationError(
+                f"Invalid deadline mode. Valid: {', '.join(DEADLINE_MODES)}"
+            )
+        if mode == "none":
+            return "none", None, None, None
+        if mode == "fixed":
+            parsed = self._parse_deadline_date(deadline_date)
+            if parsed is None:
+                raise AcademyValidationError(
+                    "A valid fixed completion date is required for a fixed deadline."
+                )
+            return "fixed", str(deadline_date).strip(), None, parsed.isoformat()
+        if deadline_days is None or int(deadline_days) < 1:
+            raise AcademyValidationError(
+                "Relative deadlines require a number of days of at least 1."
+            )
+        anchor = base or datetime.now(timezone.utc)
+        deadline_at = (anchor + timedelta(days=int(deadline_days))).isoformat()
+        return "relative", None, int(deadline_days), deadline_at
+
+    @staticmethod
+    def _validate_future_deadline(
+        assign_to_future: bool,
+        deadline_mode: str,
+    ) -> None:
+        if assign_to_future and deadline_mode == "fixed":
+            raise AcademyValidationError(
+                "A fixed deadline cannot be reused for future enrollees; choose a "
+                "relative deadline or no deadline for future enrollees."
+            )
+
     async def _record_qualified(
         self,
         operator: dict,
@@ -512,12 +858,12 @@ class AcademyService:
         now: str,
     ) -> None:
         organization_id = operator.get("organization_id")
-        operator_id = operator["id"]
+        operator_id = operator.get("id") or operator["operator_id"]
         await self.db.execute(
             """
             UPDATE operators
             SET training_qualified_at = $2,
-                training_retraining_required = 0
+                training_requalification_required = 0
             WHERE id = $1
             """,
             operator_id,
@@ -527,6 +873,7 @@ class AcademyService:
             program = entry["program"]
             if not (
                 program.get("is_published")
+                and program.get("is_ready_for_qualification")
                 and entry["required_count"] > 0
                 and entry["completed_count"] >= entry["required_count"]
             ):
@@ -580,10 +927,155 @@ class AcademyService:
             operator_id,
             now,
             max_cycle,
-            "Qualified after completing all mandatory published training.",
+            "Qualified after completing all mandatory qualification training.",
         )
         operator["training_qualified_at"] = now
-        operator["training_retraining_required"] = 0
+        operator["training_requalification_required"] = 0
+        # Keep the status-computation local flags in sync after persisting.
+        for entry in entries:
+            entry["program"]["is_ready_for_qualification"] = bool(
+                entry["program"].get("is_ready_for_qualification")
+            )
+
+    @staticmethod
+    def _obligation_sort_key(item: dict) -> tuple:
+        if item.get("is_completed"):
+            return (3, str(item.get("completed_at") or ""))
+        if item.get("is_overdue"):
+            return (0, str(item.get("deadline_at") or ""))
+        if item.get("deadline_at"):
+            return (1, str(item["deadline_at"]))
+        return (2, str(item.get("assigned_at") or ""))
+
+    def _build_ce_obligations(
+        self,
+        assignments: list[dict],
+        active_program_ids: set[str],
+        progress_map: dict,
+        *,
+        qualified: bool,
+        now: str,
+    ) -> list[dict]:
+        """Resolve effective continuing-education obligations for one employee.
+
+        Obligations exist only for published lessons in programs the employee
+        is actively enrolled in and only when a per-employee assignment record
+        exists. Optional lessons never become obligations. Qualification
+        lessons assigned to already-qualified employees are CE obligations for
+        those employees; while an employee is (re)qualifying they are part of
+        initial qualification instead.
+        """
+        completed_any = self._completed_any_ids(progress_map)
+        in_progress_any = {
+            lesson_id
+            for (lesson_id, _cycle), row in progress_map.items()
+            if row.get("status") == "in_progress"
+        }
+        obligations: list[dict] = []
+        for row in assignments:
+            if row.get("program_id") not in active_program_ids:
+                continue
+            if (
+                row.get("program_deleted_at") is not None
+                or row.get("lesson_deleted_at") is not None
+                or row.get("unit_deleted_at") is not None
+            ):
+                continue
+            if (
+                row.get("program_archived")
+                or row.get("lesson_archived")
+                or row.get("unit_archived")
+            ):
+                continue
+            if not (
+                row.get("program_published")
+                and row.get("lesson_published")
+                and row.get("unit_published")
+            ):
+                continue
+            lesson_type = row.get("lesson_requirement_type") or "qualification"
+            if lesson_type == "qualification":
+                if not qualified:
+                    continue
+            elif lesson_type != "continuing_education":
+                continue
+            lesson_id = row["lesson_id"]
+            is_completed = lesson_id in completed_any
+            progress_row = (
+                self._completed_row_any(progress_map, lesson_id)
+                or progress_map.get((lesson_id, 1))
+                or {}
+            )
+            deadline_at = row.get("deadline_at")
+            is_overdue = bool(
+                not is_completed and deadline_at and str(deadline_at) < now
+            )
+            in_progress = (not is_completed) and lesson_id in in_progress_any
+            if is_completed:
+                training_state = "completed"
+            elif is_overdue:
+                training_state = "overdue"
+            elif in_progress:
+                training_state = "in_progress"
+            else:
+                training_state = "not_started"
+            obligations.append(
+                {
+                    "assignment_id": row["assignment_id"],
+                    "lesson_id": lesson_id,
+                    "program_id": row["program_id"],
+                    "program_title": row.get("program_title") or "",
+                    "unit_id": row.get("unit_id"),
+                    "unit_title": row.get("unit_title") or "",
+                    "lesson_title": row.get("lesson_title") or "",
+                    "lesson_type": row.get("lesson_type") or "text",
+                    "requirement_type": "continuing_education",
+                    "requirement_type_label": REQUIREMENT_TYPE_LABELS[
+                        "continuing_education"
+                    ],
+                    "deadline_mode": row.get("deadline_mode") or "none",
+                    "deadline_at": deadline_at,
+                    "assigned_at": row.get("assigned_at"),
+                    "source": row.get("source"),
+                    "training_state": training_state,
+                    "is_completed": is_completed,
+                    "is_overdue": is_overdue,
+                    "in_progress": in_progress,
+                    "completed_at": progress_row.get("completed_at"),
+                    "score_percent": progress_row.get("score_percent"),
+                }
+            )
+        obligations.sort(key=self._obligation_sort_key)
+        return obligations
+
+    @staticmethod
+    def _team_display_label(
+        qualification_status: str,
+        completion_percent: int,
+        overdue_count: int,
+        outstanding_count: int,
+    ) -> str:
+        if qualification_status == "not_required":
+            if overdue_count:
+                plural = "s" if overdue_count != 1 else ""
+                return f"Not Required — {overdue_count} Overdue Lesson{plural}"
+            if outstanding_count:
+                plural = "s" if outstanding_count != 1 else ""
+                return f"Not Required — {outstanding_count} Outstanding Lesson{plural}"
+            return "Not Required"
+        if qualification_status == "awaiting_configuration":
+            return "Awaiting Configuration"
+        if qualification_status == "requalification_required":
+            return "Requalification Required"
+        if qualification_status in ("not_started", "in_progress"):
+            return f"Initial Training — {completion_percent}%"
+        if overdue_count:
+            plural = "s" if overdue_count != 1 else ""
+            return f"Qualified — {overdue_count} Overdue Lesson{plural}"
+        if outstanding_count:
+            plural = "s" if outstanding_count != 1 else ""
+            return f"Qualified — {outstanding_count} Outstanding Lesson{plural}"
+        return "Qualified — Up to Date"
 
     async def _compute_status(
         self,
@@ -591,149 +1083,240 @@ class AcademyService:
         *,
         persist: bool = True,
     ) -> dict:
+        """Compute the independent qualification and training-compliance state.
+
+        Qualification reflects qualification-requirement lessons only and is
+        gated by program readiness. Training compliance reflects assigned
+        continuing-education obligations/deadlines only and never restricts
+        production access.
+        """
         organization_id = operator.get("organization_id")
-        operator_id = operator["id"]
+        operator_id = operator.get("id") or operator["operator_id"]
         training_required = bool(operator.get("training_required", 0))
         role = operator.get("role") or "employee"
         qualified_at = operator.get("training_qualified_at")
-        retraining_required = bool(operator.get("training_retraining_required", 0))
+        requalification_required = bool(
+            operator.get("training_requalification_required", 0)
+        )
+        qualified_current = bool(qualified_at) and not requalification_required
+
+        # Enrollment loading is unconditional: programs assigned to an
+        # operator with mandatory training disabled must still be visible.
+        enrollments = await self._load_active_enrollments(operator_id, organization_id)
+        program_ids = [row["program_id"] for row in enrollments]
+        curricula = await self._load_all_program_curricula(organization_id, program_ids)
+        progress_map = await self._load_progress_map(operator_id, organization_id)
+        assignments = await self._load_ce_assignments(operator_id, organization_id)
 
         entries: list[dict] = []
-        if training_required:
-            enrollments = await self._load_required_enrollments(
-                operator_id, organization_id
+        for row in enrollments:
+            program = {
+                "id": row["program_id"],
+                "title": row["title"],
+                "description": row.get("description") or "",
+                "display_order": int(row.get("display_order") or 0),
+                "is_published": bool(row.get("is_published")),
+                "is_archived": bool(row.get("is_archived")),
+                "is_ready_for_qualification": bool(
+                    row.get("is_ready_for_qualification")
+                ),
+                "created_at": row.get("program_created_at"),
+            }
+            curriculum = curricula.get(row["program_id"], [])
+            cycle = int(row["cycle"])
+            published_qualification = [
+                lesson
+                for lesson in curriculum
+                if self._lesson_published(program, lesson)
+                and (lesson.get("requirement_type") or "qualification") == "qualification"
+                and not lesson.get("is_archived")
+            ]
+            completed = [
+                lesson
+                for lesson in published_qualification
+                if self._is_completed(progress_map, lesson["id"], cycle)
+            ]
+            program_configured = bool(
+                program["is_published"]
+                and not program["is_archived"]
+                and program["is_ready_for_qualification"]
+                and len(published_qualification) > 0
             )
-            program_ids = [row["program_id"] for row in enrollments]
-            curricula = await self._load_all_program_curricula(
-                organization_id, program_ids
-            )
-            progress_map = await self._load_progress_map(operator_id, organization_id)
-            for row in enrollments:
-                program = {
-                    "id": row["program_id"],
-                    "title": row["title"],
-                    "description": row.get("description") or "",
-                    "display_order": int(row.get("display_order") or 0),
-                    "is_published": bool(row.get("is_published")),
-                    "is_archived": bool(row.get("is_archived")),
-                    "created_at": row.get("program_created_at"),
+            entries.append(
+                {
+                    "program": program,
+                    "enrollment_id": row["enrollment_id"],
+                    "cycle": cycle,
+                    "completed_at": row.get("completed_at"),
+                    "assigned_at": row.get("assigned_at"),
+                    "curriculum": curriculum,
+                    "progress_map": progress_map,
+                    "required_lessons": [l["id"] for l in published_qualification],
+                    "required_count": len(published_qualification),
+                    "completed_count": len(completed),
+                    "program_configured": program_configured,
                 }
-                curriculum = curricula.get(row["program_id"], [])
-                cycle = int(row["cycle"])
-                published_required = [
-                    lesson
-                    for lesson in curriculum
-                    if self._lesson_published(program, lesson)
-                    and lesson.get("is_required")
-                    and not lesson.get("is_archived")
-                ]
-                completed = [
-                    lesson
-                    for lesson in published_required
-                    if self._is_completed(progress_map, lesson["id"], cycle)
-                ]
-                entries.append(
-                    {
-                        "program": program,
-                        "enrollment_id": row["enrollment_id"],
-                        "cycle": cycle,
-                        "completed_at": row.get("completed_at"),
-                        "curriculum": curriculum,
-                        "progress_map": progress_map,
-                        "required_lessons": [l["id"] for l in published_required],
-                        "required_count": len(published_required),
-                        "completed_count": len(completed),
-                    }
-                )
+            )
 
         required_total = sum(entry["required_count"] for entry in entries)
         completed_total = sum(entry["completed_count"] for entry in entries)
         configured = bool(entries) and all(
-            entry["required_count"] > 0 for entry in entries
+            entry["program_configured"] for entry in entries
         )
-        all_complete = (
-            configured
-            and required_total > 0
-            and completed_total >= required_total
+        all_complete = bool(
+            configured and required_total > 0 and completed_total >= required_total
         )
-        qualified_current = bool(qualified_at) and not retraining_required
         now = self._now()
 
-        if not training_required:
-            status = "not_required"
-            restricted = False
+        if not training_required and not requalification_required:
+            qualification_status = "not_required"
+            qualification_percent = 0
             qualified = False
-            completion_percent = 0
             awaiting_configuration = False
-        elif all_complete:
-            if not qualified_current:
-                if persist:
-                    await self._record_qualified(operator, entries, now)
-                qualified_at = now
-                retraining_required = False
-            status = "completed"
-            restricted = False
+            display_total = required_total
+            display_completed = 0
+        elif qualified_current:
+            qualification_status = "qualified"
+            qualification_percent = 100
             qualified = True
-            completion_percent = 100
             awaiting_configuration = False
-        elif retraining_required:
-            status = "retraining_required"
-            restricted = is_training_restricted(
-                role, True, qualified_at, True
-            )
-            qualified = False
-            completion_percent = (
+            display_total = required_total
+            display_completed = required_total
+        elif all_complete:
+            if persist:
+                await self._record_qualified(operator, entries, now)
+            qualified_at = now
+            requalification_required = False
+            qualified_current = True
+            qualification_status = "qualified"
+            qualification_percent = 100
+            qualified = True
+            awaiting_configuration = False
+            display_total = required_total
+            display_completed = required_total
+        elif requalification_required:
+            qualification_status = "requalification_required"
+            qualification_percent = (
                 round(100 * completed_total / required_total)
                 if configured and required_total
                 else 0
             )
+            qualified = False
             awaiting_configuration = not configured
-        elif qualified_current:
-            status = "completed"
-            restricted = False
-            qualified = True
-            completion_percent = 100
-            awaiting_configuration = False
+            display_total = required_total
+            display_completed = completed_total
         elif not configured:
-            status = "awaiting_configuration"
-            restricted = role != "admin"
+            qualification_status = "awaiting_configuration"
+            qualification_percent = 0
             qualified = False
-            completion_percent = 0
             awaiting_configuration = True
+            display_total = required_total
+            display_completed = 0
         elif completed_total == 0:
-            status = "not_started"
-            restricted = role != "admin"
+            qualification_status = "not_started"
+            qualification_percent = 0
             qualified = False
-            completion_percent = 0
             awaiting_configuration = False
+            display_total = required_total
+            display_completed = 0
         else:
-            status = "in_progress"
-            restricted = role != "admin"
+            qualification_status = "in_progress"
+            qualification_percent = round(100 * completed_total / required_total)
             qualified = False
-            completion_percent = round(100 * completed_total / required_total)
             awaiting_configuration = False
+            display_total = required_total
+            display_completed = completed_total
 
-        status_label = TRAINING_STATUS_LABELS[status]
-        if status == "in_progress":
-            status_label = f"In Progress — {completion_percent}%"
+        restricted = is_training_restricted(
+            role,
+            training_required or requalification_required,
+            qualified_at,
+            requalification_required,
+        )
+
+        active_program_ids = {entry["program"]["id"] for entry in entries}
+        obligations = self._build_ce_obligations(
+            assignments,
+            active_program_ids,
+            progress_map,
+            qualified=qualified,
+            now=now,
+        )
+        ce_total = len(obligations)
+        ce_completed = sum(1 for o in obligations if o["is_completed"])
+        ce_outstanding = ce_total - ce_completed
+        ce_overdue = sum(1 for o in obligations if o["is_overdue"])
+        if ce_total == 0:
+            compliance_status = "not_applicable"
+        elif ce_overdue:
+            compliance_status = "overdue"
+        elif ce_outstanding:
+            compliance_status = "outstanding"
+        else:
+            compliance_status = "up_to_date"
+
+        ce_upcoming_deadlines = [
+            obligation
+            for obligation in obligations
+            if not obligation["is_completed"]
+            and obligation.get("deadline_at")
+            and str(obligation["deadline_at"]) >= now
+        ][:10]
+
+        ce_by_program: dict[str, dict] = {}
+        for obligation in obligations:
+            stats = ce_by_program.setdefault(
+                obligation["program_id"],
+                {"total": 0, "completed": 0, "outstanding": 0, "overdue": 0},
+            )
+            stats["total"] += 1
+            if obligation["is_completed"]:
+                stats["completed"] += 1
+            else:
+                stats["outstanding"] += 1
+            if obligation["is_overdue"]:
+                stats["overdue"] += 1
+
+        qualification_label = QUALIFICATION_STATUS_LABELS[qualification_status]
+        compliance_label = COMPLIANCE_STATUS_LABELS[compliance_status]
+        display_label = self._team_display_label(
+            qualification_status,
+            qualification_percent,
+            ce_overdue,
+            ce_outstanding,
+        )
 
         program_summaries = []
         for entry in entries:
             program = entry["program"]
             required_count = entry["required_count"]
             completed_count = entry["completed_count"]
-            if required_count == 0 or not program.get("is_published"):
+            if qualified_current and required_count > 0:
+                shown_completed = required_count
+            else:
+                shown_completed = completed_count
+            if not training_required and not requalification_required and not qualified:
+                program_status = "not_required"
+            elif qualified_current:
+                program_status = "qualified"
+            elif not entry["program_configured"]:
                 program_status = "awaiting_configuration"
-                program_percent = 0
-            elif completed_count >= required_count:
-                program_status = "completed"
-                program_percent = 100
+            elif required_count > 0 and completed_count >= required_count:
+                program_status = "qualified"
             elif completed_count == 0:
                 program_status = "not_started"
-                program_percent = 0
             else:
                 program_status = "in_progress"
+            if qualified_current and required_count > 0:
+                program_percent = 100
+            elif required_count:
                 program_percent = round(100 * completed_count / required_count)
+            else:
+                program_percent = 0
+            ce_stats = ce_by_program.get(
+                program["id"],
+                {"total": 0, "completed": 0, "outstanding": 0, "overdue": 0},
+            )
             program_summaries.append(
                 {
                     "id": program["id"],
@@ -741,34 +1324,67 @@ class AcademyService:
                     "description": program.get("description") or "",
                     "display_order": program["display_order"],
                     "is_published": program["is_published"],
+                    "is_ready_for_qualification": program[
+                        "is_ready_for_qualification"
+                    ],
                     "enrollment_id": entry["enrollment_id"],
                     "cycle": entry["cycle"],
                     "required_lessons": required_count,
-                    "completed_lessons": completed_count,
+                    "completed_lessons": shown_completed,
+                    "qualification_lessons": required_count,
+                    "completed_qualification_lessons": shown_completed,
                     "progress_percent": program_percent,
+                    "qualification_progress_percent": program_percent,
                     "status": program_status,
-                    "configured": required_count > 0
-                    and bool(program.get("is_published")),
+                    "configured": entry["program_configured"],
                     "completed_at": entry.get("completed_at"),
+                    "continuing_education_lessons": ce_stats["total"],
+                    "completed_continuing_education_lessons": ce_stats["completed"],
+                    "outstanding_continuing_education": ce_stats["outstanding"],
+                    "overdue_continuing_education": ce_stats["overdue"],
                 }
             )
 
         return {
             "operator_id": operator_id,
             "training_required": training_required,
-            "status": status,
-            "status_label": status_label,
-            "completion_percent": completion_percent,
-            "awaiting_configuration": awaiting_configuration,
-            "restricted": restricted,
+            "qualification_required": training_required,
+            "qualification_status": qualification_status,
+            "qualification_status_label": qualification_label,
+            "qualification_progress_percent": qualification_percent,
+            "qualification_lessons_total": display_total,
+            "qualification_lessons_completed": display_completed,
             "qualified": qualified,
             "qualified_at": qualified_at,
-            "retraining_required": retraining_required,
-            "required_lessons": required_total,
-            "completed_lessons": completed_total,
+            "requalification_required": requalification_required,
+            "awaiting_configuration": awaiting_configuration,
+            "restricted": restricted,
             "configured": configured,
+            "compliance_status": compliance_status,
+            "compliance_status_label": compliance_label,
+            "ce_total_lessons": ce_total,
+            "ce_completed_lessons": ce_completed,
+            "ce_outstanding_lessons": ce_outstanding,
+            "ce_overdue_lessons": ce_overdue,
+            "ce_progress_percent": round(100 * ce_completed / ce_total)
+            if ce_total
+            else 0,
+            "ce_upcoming_deadlines": ce_upcoming_deadlines,
+            "continuing_education": obligations,
+            "training_display_label": display_label,
             "programs": program_summaries,
+            "programs_active": len(entries),
+            # Derived aliases (kept consistent with the canonical fields above)
+            "status": qualification_status,
+            "status_label": qualification_label,
+            "completion_percent": qualification_percent,
+            "required_lessons": display_total,
+            "completed_lessons": display_completed,
             "_entries": entries,
+            "_assignments_by_lesson": {
+                assignment["lesson_id"]: assignment for assignment in assignments
+            },
+            "_ce_obligations": obligations,
         }
 
     async def get_operator_training_status(
@@ -784,12 +1400,92 @@ class AcademyService:
 
     # ── Employee Academy home / program / lesson views ──────────────────
 
+    @staticmethod
+    def _build_context_from_state(state: dict) -> dict:
+        return {
+            "training_required": bool(state.get("training_required")),
+            "qualified_current": bool(
+                state.get("qualified_at")
+                and not state.get("requalification_required")
+            ),
+            "requalification_required": bool(state.get("requalification_required")),
+            "assignments_by_lesson": state.get("_assignments_by_lesson", {}),
+        }
+
+    async def _sync_ce_notifications(self, operator: dict, state: dict) -> None:
+        """Best-effort in-app notifications for approaching/overdue CE.
+
+        NotificationService.emit dedupes on (event_type, entity_type,
+        entity_id); the entity id includes the assignment plus effective
+        deadline, so routine page loads never create duplicates while an
+        adjusted deadline can notify again.
+        """
+        organization_id = operator.get("organization_id")
+        if not organization_id or is_training_org(organization_id):
+            return
+        obligations = state.get("continuing_education") or []
+        if not obligations:
+            return
+        try:
+            from notifications.service import NotificationService
+
+            notifications = NotificationService(self.db)
+            now_dt = datetime.now(timezone.utc)
+            for item in obligations:
+                if item.get("is_completed"):
+                    continue
+                deadline_at = item.get("deadline_at")
+                if not deadline_at:
+                    continue
+                try:
+                    deadline_dt = datetime.fromisoformat(
+                        str(deadline_at).replace("Z", "+00:00")
+                    )
+                    if deadline_dt.tzinfo is None:
+                        deadline_dt = deadline_dt.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    continue
+                entity_id = f"{item['assignment_id']}:{deadline_at}"
+                link = f"/training/lessons/{item['lesson_id']}"
+                if deadline_dt < now_dt:
+                    await notifications.emit(
+                        event_type="training.ce_overdue",
+                        organization_id=organization_id,
+                        title="Continuing education overdue",
+                        body=(
+                            f'"{item["lesson_title"]}" is overdue. Complete it to '
+                            "clear the overdue status (production access is unaffected)."
+                        ),
+                        entity_type="academy_assignment",
+                        entity_id=entity_id,
+                        recipient_operator_ids=[(operator.get("id") or operator["operator_id"])],
+                        link=link,
+                    )
+                elif deadline_dt <= now_dt + timedelta(days=_CE_DUE_SOON_DAYS):
+                    await notifications.emit(
+                        event_type="training.ce_due_soon",
+                        organization_id=organization_id,
+                        title="Continuing education deadline approaching",
+                        body=(
+                            f'"{item["lesson_title"]}" is due '
+                            f"{str(deadline_at)[:10]}."
+                        ),
+                        entity_type="academy_assignment",
+                        entity_id=entity_id,
+                        recipient_operator_ids=[(operator.get("id") or operator["operator_id"])],
+                        link=link,
+                    )
+        except Exception:
+            # Notifications are best-effort and must never break Academy views.
+            pass
+
     async def get_training_home(
         self, operator_id: str, organization_id: str
     ) -> dict:
         await self._ensure_curriculum(organization_id)
         operator = await self._load_operator(operator_id, organization_id)
         state = await self._compute_status(operator, persist=True)
+        context = self._build_context_from_state(state)
         programs: list[dict] = []
         resume_lesson_id: Optional[str] = None
         resume_program_id: Optional[str] = None
@@ -799,6 +1495,7 @@ class AcademyService:
                 entry["curriculum"],
                 entry["progress_map"],
                 entry["cycle"],
+                context=context,
             )
             summary = next(
                 (p for p in state["programs"] if p["id"] == entry["program"]["id"]),
@@ -816,16 +1513,40 @@ class AcademyService:
                 "resume_lesson_id": built["resume_lesson_id"],
                 "resume_lesson_title": built["resume_lesson_title"],
                 "resume_lesson_type": built["resume_lesson_type"],
+                "resume_requirement_type": built["resume_requirement_type"],
                 "required_lessons": built["required_lessons"],
                 "completed_lessons": built["completed_lessons"],
                 "progress_percent": built["progress_percent"],
+                "qualification_lessons": built["qualification_lessons"],
+                "completed_qualification_lessons": built[
+                    "completed_qualification_lessons"
+                ],
+                "qualification_progress_percent": built[
+                    "qualification_progress_percent"
+                ],
+                "continuing_education_lessons": built[
+                    "continuing_education_lessons"
+                ],
+                "completed_continuing_education_lessons": built[
+                    "completed_continuing_education_lessons"
+                ],
+                "outstanding_continuing_education": built[
+                    "outstanding_continuing_education"
+                ],
+                "overdue_continuing_education": built[
+                    "overdue_continuing_education"
+                ],
+                "optional_lessons": built["optional_lessons"],
+                "completed_optional_lessons": built["completed_optional_lessons"],
                 "configured": built["configured"],
+                "is_complete": built["is_complete"],
             }
             programs.append(program_view)
             if not resume_lesson_id and built["resume_lesson_id"]:
                 resume_lesson_id = built["resume_lesson_id"]
                 resume_program_id = entry["program"]["id"]
 
+        await self._sync_ce_notifications(operator, state)
         result = self._public_status(state)
         result.update(
             {
@@ -851,7 +1572,7 @@ class AcademyService:
         row = await self.db.fetchrow(
             """
             SELECT id, title, description, display_order, is_published,
-                   is_archived, created_at
+                   is_archived, is_ready_for_qualification, created_at
             FROM academy_programs
             WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL
             """,
@@ -863,6 +1584,9 @@ class AcademyService:
         program = dict(row)
         program["is_published"] = bool(program.get("is_published"))
         program["is_archived"] = bool(program.get("is_archived"))
+        program["is_ready_for_qualification"] = bool(
+            program.get("is_ready_for_qualification")
+        )
         enrollment = await self._get_active_enrollment(
             operator_id, organization_id, program_id
         )
@@ -878,27 +1602,51 @@ class AcademyService:
         )
         curriculum = await self._load_program_curriculum(program_id, organization_id)
         progress_map = await self._load_progress_map(operator_id, organization_id)
-        built = self._build_program_units(program, curriculum, progress_map, cycle)
         state = await self._compute_status(operator, persist=True)
+        built = self._build_program_units(
+            program,
+            curriculum,
+            progress_map,
+            cycle,
+            context=self._build_context_from_state(state),
+        )
         summary = next(
             (p for p in state["programs"] if p["id"] == program_id), None
-        ) or {
-            "status": "awaiting_configuration"
-            if not built["configured"]
-            else ("completed" if built["is_complete"] else "in_progress"),
-        }
+        ) or {"status": state.get("qualification_status", "not_required")}
         return {
             "id": program["id"],
             "title": program["title"],
             "description": program["description"],
             "display_order": int(program.get("display_order") or 0),
             "is_published": program["is_published"],
+            "is_ready_for_qualification": program["is_ready_for_qualification"],
             "enrollment_id": enrollment["id"] if enrollment else None,
             "cycle": cycle,
             "status": summary.get("status"),
             "progress_percent": built["progress_percent"],
             "required_lessons": built["required_lessons"],
             "completed_lessons": built["completed_lessons"],
+            "qualification_lessons": built["qualification_lessons"],
+            "completed_qualification_lessons": built[
+                "completed_qualification_lessons"
+            ],
+            "qualification_progress_percent": built[
+                "qualification_progress_percent"
+            ],
+            "continuing_education_lessons": built[
+                "continuing_education_lessons"
+            ],
+            "completed_continuing_education_lessons": built[
+                "completed_continuing_education_lessons"
+            ],
+            "outstanding_continuing_education": built[
+                "outstanding_continuing_education"
+            ],
+            "overdue_continuing_education": built[
+                "overdue_continuing_education"
+            ],
+            "optional_lessons": built["optional_lessons"],
+            "completed_optional_lessons": built["completed_optional_lessons"],
             "configured": built["configured"],
             "awaiting_configuration": not built["configured"],
             "units": built["units"],
@@ -922,14 +1670,16 @@ class AcademyService:
         require_unlocked: bool = True,
     ) -> dict:
         organization_id = operator["organization_id"]
-        operator_id = operator["id"]
+        operator_id = operator.get("id") or operator["operator_id"]
         is_admin = role == "admin"
         row = await self.db.fetchrow(
             """
             SELECT l.id, l.organization_id, l.program_id, l.unit_id,
                    l.title, l.description, l.display_order, l.lesson_type,
                    l.content, l.completion_requirement, l.passing_score,
-                   l.prerequisite_lesson_id, l.is_required, l.is_published,
+                   l.prerequisite_lesson_id, l.requirement_type, l.is_published,
+                   l.deadline_mode, l.deadline_date, l.deadline_days,
+                   l.assign_to_future_enrollees,
                    l.is_archived, l.estimated_minutes, l.created_at, l.updated_at,
                    u.title AS unit_title, u.description AS unit_description,
                    u.display_order AS unit_order, u.is_published AS unit_published,
@@ -938,6 +1688,7 @@ class AcademyService:
                    p.display_order AS program_order,
                    p.is_published AS program_is_published,
                    p.is_archived AS program_is_archived,
+                   p.is_ready_for_qualification AS program_is_ready,
                    p.deleted_at AS program_deleted_at
             FROM academy_lessons l
             JOIN academy_units u ON u.id = l.unit_id
@@ -957,6 +1708,7 @@ class AcademyService:
             "display_order": int(lesson.get("program_order") or 0),
             "is_published": bool(lesson.get("program_is_published")),
             "is_archived": bool(lesson.get("program_is_archived")),
+            "is_ready_for_qualification": bool(lesson.get("program_is_ready")),
         }
         unit = {
             "id": lesson["unit_id"],
@@ -992,7 +1744,21 @@ class AcademyService:
             lesson["program_id"], organization_id
         )
         progress_map = await self._load_progress_map(operator_id, organization_id)
-        built = self._build_program_units(program, curriculum, progress_map, cycle)
+        assignments = await self._load_ce_assignments(operator_id, organization_id)
+        context = {
+            "training_required": bool(operator.get("training_required", 0)),
+            "qualified_current": bool(operator.get("training_qualified_at"))
+            and not bool(operator.get("training_requalification_required", 0)),
+            "requalification_required": bool(
+                operator.get("training_requalification_required", 0)
+            ),
+            "assignments_by_lesson": {
+                assignment["lesson_id"]: assignment for assignment in assignments
+            },
+        }
+        built = self._build_program_units(
+            program, curriculum, progress_map, cycle, context=context
+        )
         built_lesson = None
         for unit_view in built["units"]:
             for candidate in unit_view["lessons"]:
@@ -1003,7 +1769,11 @@ class AcademyService:
                 break
 
         progress_row = dict(progress_map.get((lesson_id, cycle)) or {})
-        is_completed = progress_row.get("status") == "completed"
+        is_completed = (
+            bool(built_lesson.get("is_completed"))
+            if built_lesson is not None
+            else progress_row.get("status") == "completed"
+        )
         if not is_admin and not is_completed:
             await self._touch_lesson_started(
                 operator_id,
@@ -1131,7 +1901,7 @@ class AcademyService:
                 ORDER BY attempt_number DESC
                 LIMIT 20
                 """,
-                operator["id"],
+                (operator.get("id") or operator["operator_id"]),
                 lesson["id"],
                 cycle,
             )
@@ -1166,17 +1936,17 @@ class AcademyService:
         # sandbox workspace snapshot but never the validation rules.
         cfg = self._parse_json_object(raw_content)
         env = await ensure_training_environment(
-            self.db, operator["id"], organization_id
+            self.db, (operator.get("id") or operator["operator_id"]), organization_id
         )
         snapshot = await get_sandbox_snapshot(
             self.db,
-            operator["id"],
+            (operator.get("id") or operator["operator_id"]),
             env["sandbox_organization_id"],
             env.get("state") or {},
         )
         if lesson_type == "exercise":
             progress = await self._get_exercise_progress(
-                operator["id"], lesson["id"], cycle
+                (operator.get("id") or operator["operator_id"]), lesson["id"], cycle
             )
             raw_steps = cfg.get("steps") if isinstance(cfg.get("steps"), list) else []
             steps = []
@@ -1229,7 +1999,7 @@ class AcademyService:
             SELECT COUNT(*) FROM academy_assessment_attempts
             WHERE operator_id = $1 AND lesson_id = $2
             """,
-            operator["id"],
+            (operator.get("id") or operator["operator_id"]),
             lesson["id"],
         )
         attempts = await self.db.fetch(
@@ -1240,7 +2010,7 @@ class AcademyService:
             ORDER BY completed_at DESC
             LIMIT 10
             """,
-            operator["id"],
+            (operator.get("id") or operator["operator_id"]),
             lesson["id"],
         )
         attempt_views = []
@@ -1317,13 +2087,22 @@ class AcademyService:
         curriculum = ctx["curriculum"]
         lesson_id = ctx["lesson"]["id"]
         if ctx["is_admin"]:
-            ordered = curriculum
+            ordered = list(curriculum)
         else:
             ordered = [
                 lesson
                 for lesson in curriculum
                 if self._lesson_published(ctx["program"], lesson)
             ]
+        ordered = sorted(
+            ordered,
+            key=lambda l: (
+                int(l.get("unit_order") or 0),
+                _REQUIREMENT_RANK.get(l.get("requirement_type") or "qualification", 9),
+                int(l.get("display_order") or 0),
+                l.get("created_at") or "",
+            ),
+        )
         index = next(
             (i for i, lesson in enumerate(ordered) if lesson["id"] == lesson_id),
             None,
@@ -1357,12 +2136,16 @@ class AcademyService:
         content_payload = await self._build_lesson_content(ctx)
         previous, following = await self._ordered_lesson_nav(ctx)
         progress = ctx["progress"]
-        progress_status = (
-            "completed"
-            if progress.get("status") == "completed"
-            else ("in_progress" if progress.get("status") == "in_progress" else "not_started")
-        )
-        if ctx["is_admin"] and not progress.get("status"):
+        built_lesson = ctx.get("built_lesson") or {}
+        underlying = lesson.get("requirement_type") or "qualification"
+        effective = built_lesson.get("effective_requirement_type") or underlying
+        if ctx["is_completed"]:
+            progress_status = "completed"
+        elif progress.get("status") == "in_progress":
+            progress_status = "in_progress"
+        else:
+            progress_status = "not_started"
+        if ctx["is_admin"] and not progress.get("status") and not ctx["is_completed"]:
             progress_status = "not_started"
         status_state = await self._compute_status(
             ctx["operator"], persist=False
@@ -1376,7 +2159,21 @@ class AcademyService:
             "description": lesson.get("description") or "",
             "lesson_type": lesson.get("lesson_type") or "text",
             "display_order": int(lesson.get("display_order") or 0),
-            "is_required": bool(lesson.get("is_required")),
+            "requirement_type": underlying,
+            "requirement_type_label": REQUIREMENT_TYPE_LABELS.get(
+                underlying, underlying.title()
+            ),
+            "effective_requirement_type": effective,
+            "effective_requirement_type_label": REQUIREMENT_TYPE_LABELS.get(
+                effective, effective.title()
+            ),
+            "qualification_retained": bool(built_lesson.get("qualification_retained")),
+            "assignment_id": built_lesson.get("assignment_id"),
+            "deadline_mode": built_lesson.get("deadline_mode"),
+            "deadline_at": built_lesson.get("deadline_at"),
+            "is_overdue": bool(built_lesson.get("is_overdue")),
+            "training_state": built_lesson.get("training_state")
+            or ("completed" if ctx["is_completed"] else progress_status),
             "estimated_minutes": lesson.get("estimated_minutes"),
             "completion_requirement": lesson.get("completion_requirement"),
             "passing_score": lesson.get("passing_score"),
@@ -1385,6 +2182,7 @@ class AcademyService:
             "program": ctx["program"],
             "is_published": bool(lesson.get("is_published")),
             "preview": bool(ctx["is_admin"]),
+            "read_only_preview": False,
             "is_locked": bool(ctx["is_locked"]),
             "lock_reason": ctx["lock_reason"],
             "is_available": not ctx["is_locked"] or ctx["is_completed"],
@@ -1458,7 +2256,7 @@ class AcademyService:
             """,
             str(uuid.uuid4()),
             operator["organization_id"],
-            operator["id"],
+            (operator.get("id") or operator["operator_id"]),
             lesson["program_id"],
             lesson["unit_id"],
             lesson["id"],
@@ -1532,7 +2330,7 @@ class AcademyService:
             SELECT COUNT(*) FROM academy_quiz_attempts
             WHERE operator_id = $1 AND lesson_id = $2 AND cycle = $3
             """,
-            operator["id"],
+            (operator.get("id") or operator["operator_id"]),
             lesson_id,
             cycle,
         )
@@ -1560,7 +2358,7 @@ class AcademyService:
             """,
             attempt_id,
             operator["organization_id"],
-            operator["id"],
+            (operator.get("id") or operator["operator_id"]),
             lesson_id,
             cycle,
             attempt_number,
@@ -1577,7 +2375,7 @@ class AcademyService:
             )
         else:
             await self._touch_lesson_started(
-                operator["id"],
+                (operator.get("id") or operator["operator_id"]),
                 operator["organization_id"],
                 lesson,
                 ctx["enrollment"],
@@ -1632,13 +2430,13 @@ class AcademyService:
             """,
             str(uuid.uuid4()),
             operator["organization_id"],
-            operator["id"],
+            (operator.get("id") or operator["operator_id"]),
             lesson_id,
             cycle,
             now,
         )
         progress = await self._get_exercise_progress(
-            operator["id"], lesson_id, cycle
+            (operator.get("id") or operator["operator_id"]), lesson_id, cycle
         )
         return progress or {
             "id": None,
@@ -1779,7 +2577,7 @@ class AcademyService:
         state: dict,
     ) -> dict:
         organization_id = operator["organization_id"]
-        operator_id = operator["id"]
+        operator_id = (operator.get("id") or operator["operator_id"])
         if action_key not in SUPPORTED_ACTIONS:
             raise AcademyValidationError(f"Unsupported training action '{action_key}'.")
         if not isinstance(payload, dict):
@@ -2007,10 +2805,10 @@ class AcademyService:
         lesson_type = lesson.get("lesson_type")
         cfg = self._parse_json_object(lesson.get("content") or "")
         env = await ensure_training_environment(
-            self.db, operator["id"], organization_id
+            self.db, (operator.get("id") or operator["operator_id"]), organization_id
         )
         snapshot = await get_sandbox_snapshot(
-            self.db, operator["id"], env["sandbox_organization_id"], env.get("state") or {}
+            self.db, (operator.get("id") or operator["operator_id"]), env["sandbox_organization_id"], env.get("state") or {}
         )
         cycle = ctx["cycle"]
         workspace: dict = {
@@ -2034,7 +2832,7 @@ class AcademyService:
         }
         if lesson_type == "exercise":
             progress = await self._get_exercise_progress(
-                operator["id"], lesson["id"], cycle
+                (operator.get("id") or operator["operator_id"]), lesson["id"], cycle
             )
             raw_steps = cfg.get("steps") if isinstance(cfg.get("steps"), list) else []
             steps = []
@@ -2090,7 +2888,7 @@ class AcademyService:
                 SELECT COUNT(*) FROM academy_assessment_attempts
                 WHERE operator_id = $1 AND lesson_id = $2
                 """,
-                operator["id"],
+                (operator.get("id") or operator["operator_id"]),
                 lesson["id"],
             )
             workspace.update(
@@ -2142,7 +2940,7 @@ class AcademyService:
             )
         cycle = ctx["cycle"]
         env = await ensure_training_environment(
-            self.db, operator["id"], operator["organization_id"]
+            self.db, (operator.get("id") or operator["operator_id"]), operator["organization_id"]
         )
         state = env.get("state") or {}
         await self._apply_sandbox_action(
@@ -2185,7 +2983,7 @@ class AcademyService:
             }
 
         validation_context = await self._build_validation_context(
-            operator["id"],
+            (operator.get("id") or operator["operator_id"]),
             env["sandbox_organization_id"],
             state,
             lesson_id,
@@ -2214,7 +3012,7 @@ class AcademyService:
                     updated_at = $7
                 WHERE operator_id = $1 AND lesson_id = $2 AND cycle = $3
                 """,
-                operator["id"],
+                (operator.get("id") or operator["operator_id"]),
                 lesson_id,
                 cycle,
                 index,
@@ -2250,7 +3048,7 @@ class AcademyService:
                 SET updated_at = $4
                 WHERE operator_id = $1 AND lesson_id = $2 AND cycle = $3
                 """,
-                operator["id"],
+                (operator.get("id") or operator["operator_id"]),
                 lesson_id,
                 cycle,
                 now,
@@ -2285,7 +3083,7 @@ class AcademyService:
                 "This lesson is not a practical exercise or assessment."
             )
         await reset_training_environment(
-            self.db, operator["id"], operator["organization_id"]
+            self.db, (operator.get("id") or operator["operator_id"]), operator["organization_id"]
         )
         now = self._now()
         if ctx["lesson"].get("lesson_type") == "exercise":
@@ -2303,7 +3101,7 @@ class AcademyService:
                 """,
                 str(uuid.uuid4()),
                 operator["organization_id"],
-                operator["id"],
+                (operator.get("id") or operator["operator_id"]),
                 lesson_id,
                 ctx["cycle"],
                 now,
@@ -2331,11 +3129,11 @@ class AcademyService:
             raise AcademyValidationError("This lesson is not an independent assessment.")
         cycle = ctx["cycle"]
         env = await ensure_training_environment(
-            self.db, operator["id"], operator["organization_id"]
+            self.db, (operator.get("id") or operator["operator_id"]), operator["organization_id"]
         )
         state = env.get("state") or {}
         validation_context = await self._build_validation_context(
-            operator["id"],
+            (operator.get("id") or operator["operator_id"]),
             env["sandbox_organization_id"],
             state,
             lesson_id,
@@ -2376,7 +3174,7 @@ class AcademyService:
             """,
             attempt_id,
             operator["organization_id"],
-            operator["id"],
+            (operator.get("id") or operator["operator_id"]),
             lesson_id,
             cycle,
             1 if passed else 0,
@@ -2491,7 +3289,8 @@ class AcademyService:
         program_rows = await self.db.fetch(
             """
             SELECT p.id, p.title, p.description, p.display_order,
-                   p.is_published, p.is_archived, p.created_at, p.updated_at
+                   p.is_published, p.is_archived, p.is_ready_for_qualification,
+                   p.created_at, p.updated_at
             FROM academy_programs p
             WHERE p.organization_id = $1 AND p.deleted_at IS NULL
               AND ($2::BOOLEAN OR p.is_archived = 0)
@@ -2520,7 +3319,9 @@ class AcademyService:
             """
             SELECT id, program_id, unit_id, title, description, display_order,
                    lesson_type, content, completion_requirement, passing_score,
-                   prerequisite_lesson_id, is_required, is_published,
+                   prerequisite_lesson_id, requirement_type, is_published,
+                   deadline_mode, deadline_date, deadline_days,
+                   assign_to_future_enrollees,
                    is_archived, estimated_minutes, created_at, updated_at
             FROM academy_lessons
             WHERE organization_id = $1 AND program_id = ANY($2::TEXT[])
@@ -2590,6 +3391,9 @@ class AcademyService:
             program = dict(row)
             program["is_published"] = bool(program.get("is_published"))
             program["is_archived"] = bool(program.get("is_archived"))
+            program["is_ready_for_qualification"] = bool(
+                program.get("is_ready_for_qualification")
+            )
             program["display_order"] = int(program.get("display_order") or 0)
             program["units"] = units_by_program.get(program["id"], [])
             result.append(program)
@@ -2611,7 +3415,17 @@ class AcademyService:
             "completion_requirement": lesson.get("completion_requirement"),
             "passing_score": lesson.get("passing_score"),
             "prerequisite_lesson_id": lesson.get("prerequisite_lesson_id"),
-            "is_required": bool(lesson.get("is_required")),
+            "requirement_type": lesson.get("requirement_type") or "qualification",
+            "requirement_type_label": REQUIREMENT_TYPE_LABELS.get(
+                lesson.get("requirement_type") or "qualification",
+                "Qualification",
+            ),
+            "deadline_mode": lesson.get("deadline_mode") or "none",
+            "deadline_date": lesson.get("deadline_date"),
+            "deadline_days": lesson.get("deadline_days"),
+            "assign_to_future_enrollees": bool(
+                lesson.get("assign_to_future_enrollees")
+            ),
             "is_published": bool(lesson.get("is_published")),
             "is_archived": bool(lesson.get("is_archived")),
             "estimated_minutes": lesson.get("estimated_minutes"),
@@ -2643,7 +3457,9 @@ class AcademyService:
             """
             SELECT id, program_id, unit_id, title, description, display_order,
                    lesson_type, content, completion_requirement, passing_score,
-                   prerequisite_lesson_id, is_required, is_published,
+                   prerequisite_lesson_id, requirement_type, is_published,
+                   deadline_mode, deadline_date, deadline_days,
+                   assign_to_future_enrollees,
                    is_archived, estimated_minutes, created_at, updated_at
             FROM academy_lessons
             WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL
@@ -2662,15 +3478,21 @@ class AcademyService:
     async def admin_create_program(
         self, organization_id: str, payload
     ) -> dict:
+        if payload.is_ready_for_qualification:
+            raise AcademyValidationError(
+                "Create and publish the program's qualification lessons before "
+                "declaring it ready for qualification."
+            )
         program_id = str(uuid.uuid4())
         now = self._now()
         await self.db.execute(
             """
             INSERT INTO academy_programs (
                 id, organization_id, title, description, display_order,
-                is_published, is_archived, created_at, updated_at, deleted_at
+                is_published, is_archived, is_ready_for_qualification,
+                created_at, updated_at, deleted_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $7, NULL)
+            VALUES ($1, $2, $3, $4, $5, $6, 0, 0, $7, $7, NULL)
             """,
             program_id,
             organization_id,
@@ -2682,11 +3504,34 @@ class AcademyService:
         )
         return await self._admin_fetch_program(program_id, organization_id)
 
+    async def _program_published_qualification_lesson_count(
+        self, organization_id: str, program_id: str
+    ) -> int:
+        count = await self.db.fetchval(
+            """
+            SELECT COUNT(*)
+            FROM academy_lessons l
+            JOIN academy_units u ON u.id = l.unit_id
+            WHERE l.organization_id = $1 AND l.program_id = $2
+              AND l.deleted_at IS NULL AND l.is_archived = 0
+              AND l.is_published = 1 AND l.requirement_type = 'qualification'
+              AND u.deleted_at IS NULL AND u.is_archived = 0
+              AND u.is_published = 1
+            """,
+            organization_id,
+            program_id,
+        )
+        return int(count or 0)
+
     async def admin_update_program(
         self, organization_id: str, program_id: str, payload
     ) -> dict:
         existing = await self.db.fetchrow(
-            "SELECT id FROM academy_programs WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+            """
+            SELECT id, is_published, is_ready_for_qualification
+            FROM academy_programs
+            WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL
+            """,
             program_id,
             organization_id,
         )
@@ -2698,7 +3543,44 @@ class AcademyService:
         has_display_order = "display_order" in data and data["display_order"] is not None
         has_published = "is_published" in data and data["is_published"] is not None
         has_archived = "is_archived" in data and data["is_archived"] is not None
-        if has_title or has_description or has_display_order or has_published or has_archived:
+        has_ready = (
+            "is_ready_for_qualification" in data
+            and data["is_ready_for_qualification"] is not None
+        )
+        resulting_published = (
+            bool(data["is_published"])
+            if has_published
+            else bool(existing.get("is_published"))
+        )
+        if has_ready:
+            resulting_ready = bool(data["is_ready_for_qualification"])
+        elif not resulting_published:
+            # Unpublishing a program withdraws qualification readiness so a
+            # draft program is never advertised as onboarding-ready.
+            resulting_ready = False
+        else:
+            resulting_ready = bool(existing.get("is_ready_for_qualification"))
+        if resulting_ready:
+            if not resulting_published:
+                raise AcademyValidationError(
+                    "Publish the program before declaring it ready for qualification."
+                )
+            lesson_count = await self._program_published_qualification_lesson_count(
+                organization_id, program_id
+            )
+            if lesson_count == 0:
+                raise AcademyValidationError(
+                    "Add and publish at least one qualification lesson before "
+                    "declaring this program ready for qualification."
+                )
+        if (
+            has_title
+            or has_description
+            or has_display_order
+            or has_published
+            or has_archived
+            or has_ready
+        ):
             await self.db.execute(
                 """
                 UPDATE academy_programs
@@ -2707,7 +3589,8 @@ class AcademyService:
                     display_order = CASE WHEN $7 THEN $8 ELSE display_order END,
                     is_published = CASE WHEN $9 THEN $10 ELSE is_published END,
                     is_archived = CASE WHEN $11 THEN $12 ELSE is_archived END,
-                    updated_at = $13
+                    is_ready_for_qualification = $13,
+                    updated_at = $14
                 WHERE id = $1 AND organization_id = $2
                   AND deleted_at IS NULL
                 """,
@@ -2723,6 +3606,7 @@ class AcademyService:
                 1 if data.get("is_published") else 0,
                 has_archived,
                 1 if data.get("is_archived") else 0,
+                1 if resulting_ready else 0,
                 self._now(),
             )
         return await self._admin_fetch_program(program_id, organization_id)
@@ -2820,7 +3704,9 @@ class AcademyService:
             """
             SELECT id, program_id, unit_id, title, description, display_order,
                    lesson_type, content, completion_requirement, passing_score,
-                   prerequisite_lesson_id, is_required, is_published,
+                   prerequisite_lesson_id, requirement_type, is_published,
+                   deadline_mode, deadline_date, deadline_days,
+                   assign_to_future_enrollees,
                    is_archived, estimated_minutes, created_at, updated_at
             FROM academy_lessons
             WHERE unit_id = $1 AND organization_id = $2 AND deleted_at IS NULL
@@ -2933,8 +3819,221 @@ class AcademyService:
         fetched = [await self._admin_fetch_unit(uid, organization_id) for uid in unique_ids]
         return fetched
 
+    async def _emit_ce_assigned_notification(
+        self,
+        operator_id: str,
+        organization_id: str,
+        assignment_id: str,
+        lesson_id: str,
+        lesson_title: Optional[str],
+        deadline_at: Optional[str],
+    ) -> None:
+        try:
+            from notifications.service import NotificationService
+
+            deadline_suffix = (
+                f" Deadline: {str(deadline_at)[:10]}." if deadline_at else ""
+            )
+            await NotificationService(self.db).emit(
+                event_type="training.ce_assigned",
+                organization_id=organization_id,
+                title="New continuing education assigned",
+                body=(
+                    f'"{lesson_title or "Continuing education lesson"}" was assigned '
+                    f"to you.{deadline_suffix}"
+                ),
+                entity_type="academy_assignment",
+                entity_id=assignment_id,
+                recipient_operator_ids=[operator_id],
+                link=f"/training/lessons/{lesson_id}",
+            )
+        except Exception:
+            pass
+
+    async def _create_assignment_row(
+        self,
+        *,
+        operator_id: str,
+        organization_id: str,
+        program_id: str,
+        lesson_id: str,
+        deadline_mode: str,
+        deadline_at: Optional[str],
+        source: str,
+        assigned_by_operator_id: Optional[str],
+        now: Optional[str] = None,
+        lesson_title: Optional[str] = None,
+    ) -> bool:
+        """Insert one per-employee CE assignment; idempotent via the partial
+        unique index (operator_id, lesson_id) WHERE deleted_at IS NULL."""
+        created_at = now or self._now()
+        assignment_id = str(uuid.uuid4())
+        row = await self.db.fetchrow(
+            """
+            INSERT INTO academy_lesson_assignments (
+                id, organization_id, operator_id, program_id, lesson_id,
+                requirement_type, deadline_mode, deadline_at, assigned_at,
+                assigned_by_operator_id, source, created_at, updated_at,
+                deleted_at
+            )
+            VALUES ($1, $2, $3, $4, $5, 'continuing_education', $6, $7, $8, $9, $10, $8, $8, NULL)
+            ON CONFLICT (operator_id, lesson_id) WHERE deleted_at IS NULL
+            DO NOTHING
+            RETURNING id
+            """,
+            assignment_id,
+            organization_id,
+            operator_id,
+            program_id,
+            lesson_id,
+            deadline_mode,
+            deadline_at,
+            created_at,
+            assigned_by_operator_id,
+            source,
+        )
+        if not row:
+            return False
+        await self._emit_ce_assigned_notification(
+            operator_id,
+            organization_id,
+            row["id"],
+            lesson_id,
+            lesson_title,
+            deadline_at,
+        )
+        return True
+
+    async def _active_enrollees(
+        self, organization_id: str, program_id: str
+    ) -> list[dict]:
+        rows = await self.db.fetch(
+            """
+            SELECT e.operator_id, o.training_qualified_at,
+                   o.training_requalification_required
+            FROM academy_enrollments e
+            JOIN operators o ON o.id = e.operator_id
+            WHERE e.organization_id = $1 AND e.program_id = $2
+              AND e.deleted_at IS NULL
+              AND o.deleted_at IS NULL
+            ORDER BY e.assigned_at ASC
+            """,
+            organization_id,
+            program_id,
+        )
+        return [dict(row) for row in rows]
+
+    async def _assign_published_required_lesson(
+        self,
+        *,
+        organization_id: str,
+        program_id: str,
+        lesson: dict,
+        deadline_mode: str,
+        deadline_date: Optional[str],
+        deadline_days: Optional[int],
+        assigned_by_operator_id: Optional[str],
+        now: str,
+        source: str = "publishing",
+    ) -> int:
+        """Apply publish-time assignment to currently enrolled employees.
+
+        Continuing education lessons are assigned to every active enrollee.
+        Qualification lessons only become CE obligations for enrolled
+        employees who have already qualified — unqualified employees see them
+        as part of their qualification curriculum automatically.
+        """
+        requirement_type = lesson.get("requirement_type") or "qualification"
+        if requirement_type == "optional":
+            return 0
+        mode, _date, _days, deadline_at = self._resolve_deadline(
+            deadline_mode, deadline_date, deadline_days
+        )
+        enrollees = await self._active_enrollees(organization_id, program_id)
+        created = 0
+        for enrollee in enrollees:
+            qualified_current = bool(enrollee.get("training_qualified_at")) and not bool(
+                enrollee.get("training_requalification_required", 0)
+            )
+            if requirement_type == "qualification" and not qualified_current:
+                continue
+            was_created = await self._create_assignment_row(
+                operator_id=enrollee["operator_id"],
+                organization_id=organization_id,
+                program_id=program_id,
+                lesson_id=lesson["id"],
+                deadline_mode=mode,
+                deadline_at=deadline_at,
+                source=source,
+                assigned_by_operator_id=assigned_by_operator_id,
+                now=now,
+                lesson_title=lesson.get("title"),
+            )
+            if was_created:
+                created += 1
+        return created
+
+    async def _assign_future_ce_for_enrollment(
+        self,
+        *,
+        operator_id: str,
+        organization_id: str,
+        program_id: str,
+        now: str,
+        assigned_by_operator_id: Optional[str] = None,
+    ) -> int:
+        """Create CE assignment rows for a new/updated enrollment based on each
+        published CE lesson's future-enrollee configuration."""
+        rows = await self.db.fetch(
+            """
+            SELECT l.id, l.title, l.deadline_mode, l.deadline_days
+            FROM academy_lessons l
+            JOIN academy_units u ON u.id = l.unit_id
+            JOIN academy_programs p ON p.id = l.program_id
+            WHERE l.organization_id = $1 AND l.program_id = $2
+              AND l.deleted_at IS NULL AND l.is_archived = 0 AND l.is_published = 1
+              AND l.requirement_type = 'continuing_education'
+              AND l.assign_to_future_enrollees = 1
+              AND u.deleted_at IS NULL AND u.is_archived = 0 AND u.is_published = 1
+              AND p.deleted_at IS NULL AND p.is_archived = 0 AND p.is_published = 1
+            ORDER BY l.display_order ASC, l.created_at ASC
+            """,
+            organization_id,
+            program_id,
+        )
+        base = datetime.now(timezone.utc)
+        created = 0
+        for row in rows:
+            mode = row.get("deadline_mode") or "none"
+            deadline_at: Optional[str] = None
+            if mode == "relative" and row.get("deadline_days"):
+                deadline_at = (
+                    base + timedelta(days=int(row["deadline_days"]))
+                ).isoformat()
+            else:
+                # Fixed deadlines are never applied to future enrollees.
+                mode = "none"
+            was_created = await self._create_assignment_row(
+                operator_id=operator_id,
+                organization_id=organization_id,
+                program_id=program_id,
+                lesson_id=row["id"],
+                deadline_mode=mode,
+                deadline_at=deadline_at,
+                source="enrollment",
+                assigned_by_operator_id=assigned_by_operator_id,
+                now=now,
+                lesson_title=row.get("title"),
+            )
+            if was_created:
+                created += 1
+        return created
+
     async def admin_create_lesson(
-        self, organization_id: str, payload
+        self,
+        organization_id: str,
+        payload,
+        actor_operator_id: Optional[str] = None,
     ) -> dict:
         unit = await self.db.fetchrow(
             """
@@ -2960,6 +4059,22 @@ class AcademyService:
         passing_score = payload.passing_score
         if lesson_type == "quiz" and passing_score is None:
             passing_score = DEFAULT_PASSING_SCORE
+        if payload.requirement_type == "optional" and (
+            payload.assign_to_future_enrollees or payload.assign_to_current_enrollees
+        ):
+            raise AcademyValidationError(
+                "Optional lessons cannot be assigned as continuing education obligations."
+            )
+        mode, deadline_date, deadline_days, _effective = self._resolve_deadline(
+            payload.deadline_mode,
+            payload.deadline_date,
+            payload.deadline_days,
+        )
+        self._validate_future_deadline(
+            payload.assign_to_future_enrollees
+            and payload.requirement_type == "continuing_education",
+            mode,
+        )
         lesson_id = str(uuid.uuid4())
         now = self._now()
         await self.db.execute(
@@ -2967,12 +4082,14 @@ class AcademyService:
             INSERT INTO academy_lessons (
                 id, organization_id, program_id, unit_id, title, description,
                 display_order, lesson_type, content, completion_requirement,
-                passing_score, prerequisite_lesson_id, is_required,
+                passing_score, prerequisite_lesson_id, requirement_type,
+                deadline_mode, deadline_date, deadline_days,
+                assign_to_future_enrollees,
                 is_published, is_archived, estimated_minutes,
                 created_at, updated_at, deleted_at
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                    $14, 0, $15, $16, $16, NULL)
+                    $14, $15, $16, $17, $18, 0, $19, $20, $20, NULL)
             """,
             lesson_id,
             organization_id,
@@ -2986,11 +4103,27 @@ class AcademyService:
             completion_requirement,
             passing_score,
             payload.prerequisite_lesson_id,
-            1 if payload.is_required else 0,
+            payload.requirement_type,
+            mode,
+            deadline_date,
+            deadline_days,
+            1 if payload.assign_to_future_enrollees else 0,
             1 if payload.is_published else 0,
             payload.estimated_minutes,
             now,
         )
+        if payload.is_published and payload.assign_to_current_enrollees:
+            created = await self._admin_fetch_lesson(lesson_id, organization_id)
+            await self._assign_published_required_lesson(
+                organization_id=organization_id,
+                program_id=unit["program_id"],
+                lesson=created,
+                deadline_mode=mode,
+                deadline_date=deadline_date,
+                deadline_days=deadline_days,
+                assigned_by_operator_id=actor_operator_id,
+                now=now,
+            )
         return await self._admin_fetch_lesson(lesson_id, organization_id)
 
     async def _validate_prerequisite(
@@ -3015,14 +4148,19 @@ class AcademyService:
             raise AcademyValidationError("The selected prerequisite lesson was not found.")
 
     async def admin_update_lesson(
-        self, organization_id: str, lesson_id: str, payload
+        self,
+        organization_id: str,
+        lesson_id: str,
+        payload,
+        actor_operator_id: Optional[str] = None,
     ) -> dict:
         existing = await self.db.fetchrow(
             """
             SELECT id, program_id, unit_id, title, description, display_order,
                    lesson_type, content, completion_requirement, passing_score,
-                   prerequisite_lesson_id, is_required, is_published,
-                   is_archived, estimated_minutes
+                   prerequisite_lesson_id, requirement_type, deadline_mode,
+                   deadline_date, deadline_days, assign_to_future_enrollees,
+                   is_published, is_archived, estimated_minutes
             FROM academy_lessons
             WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL
             """,
@@ -3085,11 +4223,87 @@ class AcademyService:
             content_value = self._normalize_lesson_content(final_type, data["content"])
             self._validate_structured_content(final_type, data["content"])
         has_prereq = "prerequisite_lesson_id" in data
-        has_required = "is_required" in data and data["is_required"] is not None
+        has_requirement = (
+            "requirement_type" in data and data["requirement_type"] is not None
+        )
+        final_requirement = (
+            data.get("requirement_type")
+            or existing_lesson.get("requirement_type")
+            or "qualification"
+        )
+        has_deadline_input = any(
+            key in data for key in ("deadline_mode", "deadline_date", "deadline_days")
+        )
+        final_mode_input = (
+            data.get("deadline_mode")
+            if "deadline_mode" in data and data.get("deadline_mode")
+            else existing_lesson.get("deadline_mode") or "none"
+        )
+        if final_mode_input == "fixed":
+            final_date_input = (
+                data["deadline_date"]
+                if "deadline_date" in data
+                else existing_lesson.get("deadline_date")
+            )
+            final_days_input = None
+        elif final_mode_input == "relative":
+            final_days_input = (
+                data["deadline_days"]
+                if "deadline_days" in data
+                else existing_lesson.get("deadline_days")
+            )
+            final_date_input = None
+        else:
+            final_date_input = None
+            final_days_input = None
+        final_mode, final_deadline_date, final_deadline_days, _ = (
+            self._resolve_deadline(final_mode_input, final_date_input, final_days_input)
+        )
+        has_assign_future = (
+            "assign_to_future_enrollees" in data
+            and data["assign_to_future_enrollees"] is not None
+        )
+        final_assign_future = (
+            bool(data["assign_to_future_enrollees"])
+            if has_assign_future
+            else bool(existing_lesson.get("assign_to_future_enrollees"))
+        )
+        assign_to_current = bool(data.get("assign_to_current_enrollees"))
+        if final_requirement == "optional" and (
+            final_assign_future or assign_to_current
+        ):
+            raise AcademyValidationError(
+                "Optional lessons cannot be assigned as continuing education obligations."
+            )
+        if final_requirement == "optional":
+            has_assign_future = has_assign_future or bool(
+                existing_lesson.get("assign_to_future_enrollees")
+            )
+            final_assign_future = False
+            if existing_lesson.get("deadline_mode") not in (None, "none") or has_deadline_input:
+                has_deadline_input = True
+                final_mode = "none"
+                final_deadline_date = None
+                final_deadline_days = None
+        if (
+            final_requirement == "continuing_education"
+            and final_assign_future
+        ):
+            self._validate_future_deadline(True, final_mode)
         has_published = "is_published" in data and data["is_published"] is not None
+        resulting_published = (
+            bool(data["is_published"])
+            if has_published
+            else bool(existing_lesson.get("is_published"))
+        )
+        if assign_to_current and not resulting_published:
+            raise AcademyValidationError(
+                "Publish the lesson before assigning it to currently enrolled employees."
+            )
         has_archived = "is_archived" in data and data["is_archived"] is not None
         has_estimated = "estimated_minutes" in data
         title_value = data["title"].strip() if has_title else None
+        now = self._now()
         if any(
             (
                 has_unit,
@@ -3101,7 +4315,9 @@ class AcademyService:
                 has_completion,
                 has_passing,
                 has_prereq,
-                has_required,
+                has_requirement,
+                has_deadline_input,
+                has_assign_future,
                 has_published,
                 has_archived,
                 has_estimated,
@@ -3120,11 +4336,15 @@ class AcademyService:
                     completion_requirement = CASE WHEN $16 THEN $17 ELSE completion_requirement END,
                     passing_score = CASE WHEN $18 THEN $19 ELSE passing_score END,
                     prerequisite_lesson_id = CASE WHEN $20 THEN $21 ELSE prerequisite_lesson_id END,
-                    is_required = CASE WHEN $22 THEN $23 ELSE is_required END,
-                    is_published = CASE WHEN $24 THEN $25 ELSE is_published END,
-                    is_archived = CASE WHEN $26 THEN $27 ELSE is_archived END,
-                    estimated_minutes = CASE WHEN $28 THEN $29 ELSE estimated_minutes END,
-                    updated_at = $30
+                    requirement_type = CASE WHEN $22 THEN $23 ELSE requirement_type END,
+                    deadline_mode = CASE WHEN $24 THEN $25 ELSE deadline_mode END,
+                    deadline_date = CASE WHEN $26 THEN $27 ELSE deadline_date END,
+                    deadline_days = CASE WHEN $28 THEN $29 ELSE deadline_days END,
+                    assign_to_future_enrollees = CASE WHEN $30 THEN $31 ELSE assign_to_future_enrollees END,
+                    is_published = CASE WHEN $32 THEN $33 ELSE is_published END,
+                    is_archived = CASE WHEN $34 THEN $35 ELSE is_archived END,
+                    estimated_minutes = CASE WHEN $36 THEN $37 ELSE estimated_minutes END,
+                    updated_at = $38
                 WHERE id = $1 AND organization_id = $2
                   AND deleted_at IS NULL
                 """,
@@ -3149,15 +4369,38 @@ class AcademyService:
                 passing_value,
                 has_prereq,
                 data.get("prerequisite_lesson_id"),
-                has_required,
-                1 if data.get("is_required") else 0,
+                has_requirement,
+                final_requirement,
+                has_deadline_input,
+                final_mode,
+                has_deadline_input,
+                final_deadline_date,
+                has_deadline_input,
+                final_deadline_days,
+                has_assign_future,
+                1 if final_assign_future else 0,
                 has_published,
                 1 if data.get("is_published") else 0,
                 has_archived,
                 1 if data.get("is_archived") else 0,
                 has_estimated,
                 data.get("estimated_minutes"),
-                self._now(),
+                now,
+            )
+        if assign_to_current:
+            updated = await self._admin_fetch_lesson(lesson_id, organization_id)
+            await self._assign_published_required_lesson(
+                organization_id=organization_id,
+                program_id=updated.get("program_id") or new_program_id,
+                lesson=updated,
+                deadline_mode=final_mode,
+                deadline_date=final_deadline_date,
+                deadline_days=final_deadline_days,
+                assigned_by_operator_id=actor_operator_id,
+                now=now,
+                source="publishing"
+                if not existing_lesson.get("is_published")
+                else "manual_assignment",
             )
         return await self._admin_fetch_lesson(lesson_id, organization_id)
 
@@ -3269,7 +4512,7 @@ class AcademyService:
             """
             SELECT id, username, email, first_name, last_name, role, is_active,
                    training_required, training_qualified_at,
-                   training_retraining_required
+                   training_requalification_required
             FROM operators
             WHERE organization_id = $1 AND deleted_at IS NULL
             ORDER BY LOWER(COALESCE(last_name, '')), LOWER(username)
@@ -3279,6 +4522,7 @@ class AcademyService:
         result = []
         for row in rows:
             operator = dict(row)
+            operator["organization_id"] = organization_id
             state = await self._compute_status(operator, persist=False)
             display = (
                 f"{operator.get('first_name') or ''} {operator.get('last_name') or ''}".strip()
@@ -3286,20 +4530,33 @@ class AcademyService:
             )
             result.append(
                 {
-                    "id": operator["id"],
+                    "id": (operator.get("id") or operator["operator_id"]),
                     "username": operator["username"],
                     "display_name": display,
                     "email": operator.get("email"),
                     "role": operator["role"],
                     "is_active": bool(operator.get("is_active", 1)),
                     "training_required": state["training_required"],
-                    "training_status": state["status"],
-                    "training_status_label": state["status_label"],
-                    "training_completion_percent": state["completion_percent"],
+                    "qualification_status": state["qualification_status"],
+                    "qualification_status_label": state["qualification_status_label"],
+                    "qualification_progress_percent": state[
+                        "qualification_progress_percent"
+                    ],
+                    "qualification_lessons_total": state[
+                        "qualification_lessons_total"
+                    ],
+                    "qualification_lessons_completed": state[
+                        "qualification_lessons_completed"
+                    ],
                     "training_qualified_at": state["qualified_at"],
-                    "training_retraining_required": state["retraining_required"],
-                    "training_awaiting_configuration": state["awaiting_configuration"],
-                    "training_restricted": state["restricted"],
+                    "requalification_required": state["requalification_required"],
+                    "awaiting_configuration": state["awaiting_configuration"],
+                    "restricted": state["restricted"],
+                    "compliance_status": state["compliance_status"],
+                    "compliance_status_label": state["compliance_status_label"],
+                    "ce_outstanding_lessons": state["ce_outstanding_lessons"],
+                    "ce_overdue_lessons": state["ce_overdue_lessons"],
+                    "training_display_label": state["training_display_label"],
                     "assigned_programs": state["programs"],
                 }
             )
@@ -3312,15 +4569,21 @@ class AcademyService:
         operator = await self._load_operator(operator_id, organization_id)
         state = await self._compute_status(operator, persist=True)
         organization_id = operator.get("organization_id")
+        context = self._build_context_from_state(state)
+        qualified_current = bool(
+            state.get("qualified_at") and not state.get("requalification_required")
+        )
 
         assigned_programs = []
-        outstanding_lessons = []
+        outstanding_qualification_lessons = []
+        eligible_ce_map: dict[str, dict] = {}
         for entry in state["_entries"]:
             built = self._build_program_units(
                 entry["program"],
                 entry["curriculum"],
                 entry["progress_map"],
                 entry["cycle"],
+                context=context,
             )
             summary = next(
                 (p for p in state["programs"] if p["id"] == entry["program"]["id"]),
@@ -3329,21 +4592,62 @@ class AcademyService:
             assigned_programs.append(
                 {
                     **summary,
+                    "is_ready_for_qualification": entry["program"].get(
+                        "is_ready_for_qualification", False
+                    ),
                     "units": built["units"],
                     "units_completed": built["units_completed"],
                     "current_units": built["current_units"],
                     "upcoming_units": built["upcoming_units"],
                     "units_total": len(built["units"]),
+                    "resume_lesson_id": built["resume_lesson_id"],
+                    "resume_lesson_title": built["resume_lesson_title"],
+                    "required_lessons": built["required_lessons"],
+                    "completed_lessons": built["completed_lessons"],
+                    "progress_percent": built["progress_percent"],
+                    "qualification_lessons": built["qualification_lessons"],
+                    "completed_qualification_lessons": built[
+                        "completed_qualification_lessons"
+                    ],
+                    "qualification_progress_percent": built[
+                        "qualification_progress_percent"
+                    ],
+                    "continuing_education_lessons": built[
+                        "continuing_education_lessons"
+                    ],
+                    "completed_continuing_education_lessons": built[
+                        "completed_continuing_education_lessons"
+                    ],
+                    "outstanding_continuing_education": built[
+                        "outstanding_continuing_education"
+                    ],
+                    "overdue_continuing_education": built[
+                        "overdue_continuing_education"
+                    ],
+                    "optional_lessons": built["optional_lessons"],
+                    "completed_optional_lessons": built[
+                        "completed_optional_lessons"
+                    ],
+                    "configured": built["configured"],
+                    "is_complete": built["is_complete"],
                 }
             )
             for unit in built["units"]:
                 for lesson in unit["lessons"]:
-                    if lesson["is_required"] and not lesson["is_completed"]:
-                        outstanding_lessons.append(
+                    if (
+                        lesson["effective_requirement_type"] == "qualification"
+                        and not lesson["qualification_retained"]
+                        and not lesson["is_completed"]
+                    ):
+                        outstanding_qualification_lessons.append(
                             {
                                 "id": lesson["id"],
                                 "title": lesson["title"],
                                 "lesson_type": lesson["lesson_type"],
+                                "requirement_type": lesson["requirement_type"],
+                                "effective_requirement_type": lesson[
+                                    "effective_requirement_type"
+                                ],
                                 "program_id": entry["program"]["id"],
                                 "program_title": entry["program"]["title"],
                                 "unit_id": unit["id"],
@@ -3352,10 +4656,31 @@ class AcademyService:
                                 "lock_reason": lesson["lock_reason"],
                             }
                         )
+                    if not lesson["is_published"]:
+                        continue
+                    eligible = False
+                    if (
+                        lesson["effective_requirement_type"] == "continuing_education"
+                        and not lesson["is_assigned"]
+                    ):
+                        eligible = True
+                    if lesson["qualification_retained"]:
+                        eligible = True
+                    if eligible:
+                        eligible_ce_map[lesson["id"]] = {
+                            "lesson_id": lesson["id"],
+                            "title": lesson["title"],
+                            "program_id": entry["program"]["id"],
+                            "program_title": entry["program"]["title"],
+                            "unit_id": unit["id"],
+                            "unit_title": unit["title"],
+                            "requirement_type": lesson["requirement_type"],
+                        }
 
         program_rows = await self.db.fetch(
             """
-            SELECT id, title, description, display_order, is_published, is_archived
+            SELECT id, title, description, display_order, is_published,
+                   is_archived, is_ready_for_qualification
             FROM academy_programs
             WHERE organization_id = $1 AND deleted_at IS NULL
             ORDER BY display_order ASC, created_at ASC
@@ -3370,6 +4695,9 @@ class AcademyService:
                 "display_order": int(row.get("display_order") or 0),
                 "is_published": bool(row.get("is_published")),
                 "is_archived": bool(row.get("is_archived")),
+                "is_ready_for_qualification": bool(
+                    row.get("is_ready_for_qualification")
+                ),
             }
             for row in program_rows
             if not row.get("is_archived")
@@ -3491,13 +4819,17 @@ class AcademyService:
         )
         qualification_history = [dict(row) for row in qualification_rows]
 
+        continuing_education = state.get("continuing_education") or []
+        overdue_lessons = [
+            item for item in continuing_education if item.get("is_overdue")
+        ]
         display_name = (
             f"{operator.get('first_name') or ''} {operator.get('last_name') or ''}".strip()
             or operator["username"]
         )
         return {
             "employee": {
-                "id": operator["id"],
+                "id": (operator.get("id") or operator["operator_id"]),
                 "username": operator["username"],
                 "display_name": display_name,
                 "email": operator.get("email"),
@@ -3507,7 +4839,7 @@ class AcademyService:
                 "is_active": bool(operator.get("is_active", 1)),
                 "training_required": state["training_required"],
                 "training_qualified_at": state["qualified_at"],
-                "training_retraining_required": state["retraining_required"],
+                "requalification_required": state["requalification_required"],
             },
             "training_status": self._public_status(state),
             "assigned_programs": assigned_programs,
@@ -3515,13 +4847,222 @@ class AcademyService:
             "completed_lessons": [
                 row for row in lesson_progress_history if row["status"] == "completed"
             ],
-            "outstanding_lessons": outstanding_lessons,
+            "outstanding_lessons": outstanding_qualification_lessons,
+            "outstanding_qualification_lessons": outstanding_qualification_lessons,
+            "continuing_education": continuing_education,
+            "eligible_ce_lessons": sorted(
+                eligible_ce_map.values(),
+                key=lambda item: (
+                    item.get("program_title") or "",
+                    item.get("title") or "",
+                ),
+            ),
+            "overdue_lessons": overdue_lessons,
             "lesson_progress_history": lesson_progress_history,
             "quiz_attempts": quiz_attempts,
             "assessment_attempts": assessment_attempts,
             "exercise_progress": exercise_progress,
             "qualification_history": qualification_history,
         }
+
+    async def admin_get_lesson_publish_impact(
+        self, organization_id: str, lesson_id: str
+    ) -> dict:
+        """Preview how publishing a lesson affects existing enrollees."""
+        lesson = await self._admin_fetch_lesson(lesson_id, organization_id)
+        enrollees = await self._active_enrollees(
+            organization_id, lesson["program_id"]
+        )
+        qualified_count = sum(
+            1
+            for enrollee in enrollees
+            if enrollee.get("training_qualified_at")
+            and not enrollee.get("training_requalification_required")
+        )
+        program_row = await self.db.fetchrow(
+            """
+            SELECT id, title, is_published, is_ready_for_qualification
+            FROM academy_programs
+            WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL
+            """,
+            lesson["program_id"],
+            organization_id,
+        )
+        program = dict(program_row) if program_row else {}
+        requirement_type = lesson.get("requirement_type") or "qualification"
+        if requirement_type == "qualification":
+            effect = (
+                "This lesson will be required for future employee qualification. "
+                "Previously qualified employees will retain their qualification "
+                "and receive this lesson as continuing education if assigned."
+            )
+        elif requirement_type == "continuing_education":
+            effect = (
+                "This lesson will be mandatory continuing education for currently "
+                "enrolled employees if assigned now, and for future enrollees if "
+                "enabled. Overdue status never revokes production access."
+            )
+        else:
+            effect = (
+                "This optional lesson is supplementary and will not affect "
+                "qualification or training compliance."
+            )
+        return {
+            "lesson_id": lesson["id"],
+            "lesson_title": lesson["title"],
+            "requirement_type": requirement_type,
+            "is_published": bool(lesson.get("is_published")),
+            "assign_to_future_enrollees": bool(
+                lesson.get("assign_to_future_enrollees")
+            ),
+            "program_id": lesson["program_id"],
+            "program_title": program.get("title") or "",
+            "program_is_published": bool(program.get("is_published")),
+            "program_is_ready_for_qualification": bool(
+                program.get("is_ready_for_qualification")
+            ),
+            "qualified_enrollees": qualified_count,
+            "unqualified_enrollees": len(enrollees) - qualified_count,
+            "total_enrollees": len(enrollees),
+            "effect_message": effect,
+        }
+
+    async def admin_assign_ce_lesson(
+        self,
+        operator_id: str,
+        organization_id: str,
+        lesson_id: str,
+        *,
+        deadline_mode: str = "none",
+        deadline_date: Optional[str] = None,
+        deadline_days: Optional[int] = None,
+        actor_operator_id: Optional[str] = None,
+    ) -> dict:
+        operator = await self._load_operator(operator_id, organization_id)
+        row = await self.db.fetchrow(
+            """
+            SELECT l.id, l.title, l.program_id, l.requirement_type,
+                   l.is_published, l.is_archived, l.deleted_at,
+                   u.is_published AS unit_published,
+                   u.is_archived AS unit_archived,
+                   u.deleted_at AS unit_deleted_at,
+                   p.is_published AS program_published,
+                   p.is_archived AS program_archived,
+                   p.deleted_at AS program_deleted_at
+            FROM academy_lessons l
+            JOIN academy_units u ON u.id = l.unit_id
+            JOIN academy_programs p ON p.id = l.program_id
+            WHERE l.id = $1 AND l.organization_id = $2 AND l.deleted_at IS NULL
+            """,
+            lesson_id,
+            organization_id,
+        )
+        if not row:
+            raise AcademyNotFound("Training lesson not found.")
+        lesson = dict(row)
+        if (
+            not lesson.get("is_published")
+            or not lesson.get("unit_published")
+            or not lesson.get("program_published")
+            or lesson.get("is_archived")
+            or lesson.get("unit_archived")
+            or lesson.get("program_archived")
+        ):
+            raise AcademyValidationError(
+                "Only published lessons from active programs can be assigned as continuing education."
+            )
+        enrollment = await self._get_active_enrollment(
+            operator_id, organization_id, lesson["program_id"]
+        )
+        if not enrollment:
+            raise AcademyValidationError(
+                "The lesson's program is not assigned to this employee."
+            )
+        qualified_current = bool(operator.get("training_qualified_at")) and not bool(
+            operator.get("training_requalification_required", 0)
+        )
+        lesson_type = lesson.get("requirement_type") or "qualification"
+        if lesson_type == "optional":
+            raise AcademyValidationError(
+                "Optional lessons cannot be assigned as continuing education."
+            )
+        if lesson_type == "qualification" and not qualified_current:
+            raise AcademyValidationError(
+                "Qualification lessons are already part of this employee's qualification curriculum."
+            )
+        existing = await self.db.fetchval(
+            """
+            SELECT 1 FROM academy_lesson_assignments
+            WHERE operator_id = $1 AND lesson_id = $2 AND deleted_at IS NULL
+            """,
+            operator_id,
+            lesson_id,
+        )
+        if existing:
+            raise AcademyValidationError(
+                "This lesson is already assigned to the employee as continuing education."
+            )
+        mode, _date, _days, deadline_at = self._resolve_deadline(
+            deadline_mode, deadline_date, deadline_days
+        )
+        now = self._now()
+        created = await self._create_assignment_row(
+            operator_id=operator_id,
+            organization_id=organization_id,
+            program_id=lesson["program_id"],
+            lesson_id=lesson_id,
+            deadline_mode=mode,
+            deadline_at=deadline_at,
+            source="manual",
+            assigned_by_operator_id=actor_operator_id,
+            now=now,
+            lesson_title=lesson.get("title"),
+        )
+        if not created:
+            raise AcademyValidationError(
+                "This lesson is already assigned to the employee as continuing education."
+            )
+        return await self.admin_get_employee_detail(operator_id, organization_id)
+
+    async def admin_update_assignment_deadline(
+        self,
+        operator_id: str,
+        organization_id: str,
+        assignment_id: str,
+        *,
+        deadline_mode: str,
+        deadline_date: Optional[str] = None,
+        deadline_days: Optional[int] = None,
+    ) -> dict:
+        await self._load_operator(operator_id, organization_id)
+        existing = await self.db.fetchrow(
+            """
+            SELECT id FROM academy_lesson_assignments
+            WHERE id = $1 AND operator_id = $2 AND organization_id = $3
+              AND deleted_at IS NULL
+            """,
+            assignment_id,
+            operator_id,
+            organization_id,
+        )
+        if not existing:
+            raise AcademyNotFound("Continuing education assignment not found.")
+        mode, _date, _days, deadline_at = self._resolve_deadline(
+            deadline_mode, deadline_date, deadline_days
+        )
+        await self.db.execute(
+            """
+            UPDATE academy_lesson_assignments
+            SET deadline_mode = $3, deadline_at = $4, updated_at = $5
+            WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL
+            """,
+            assignment_id,
+            organization_id,
+            mode,
+            deadline_at,
+            self._now(),
+        )
+        return await self.admin_get_employee_detail(operator_id, organization_id)
 
     async def admin_set_enrollments(
         self,
@@ -3550,14 +5091,6 @@ class AcademyService:
                 raise AcademyValidationError("One or more selected programs were not found.")
             if any(row.get("is_archived") for row in found.values()):
                 raise AcademyValidationError("Archived programs cannot be assigned.")
-
-        existing_training_required = bool(operator.get("training_required", 0))
-        if training_required is not None:
-            new_training_required = bool(training_required)
-        elif desired_ids and not existing_training_required:
-            new_training_required = True
-        else:
-            new_training_required = existing_training_required
 
         active_rows = await self.db.fetch(
             """
@@ -3610,58 +5143,78 @@ class AcademyService:
             )
             added_programs.append(program_id)
 
-        # Qualification changes require deliberate completion of newly assigned
-        # programs; previous qualification rows remain in history.
-        clear_qualification = bool(added_programs) or (
-            new_training_required and not existing_training_required
-        )
-        if not new_training_required:
-            await self.db.execute(
-                """
-                UPDATE operators
-                SET training_required = 0,
-                    training_retraining_required = 0
-                WHERE id = $1
-                """,
-                operator_id,
-            )
-        elif clear_qualification:
-            await self.db.execute(
-                """
-                UPDATE operators
-                SET training_required = 1,
-                    training_qualified_at = NULL,
-                    training_retraining_required = 0
-                WHERE id = $1
-                """,
-                operator_id,
-            )
-        elif new_training_required != existing_training_required:
-            await self.db.execute(
-                "UPDATE operators SET training_required = 1 WHERE id = $1",
-                operator_id,
+        # Assign future-enrollee continuing education lessons for newly added
+        # programs (per lesson config, relative to enrollment).
+        for program_id in added_programs:
+            await self._assign_future_ce_for_enrollment(
+                operator_id=operator_id,
+                organization_id=organization_id,
+                program_id=program_id,
+                now=now,
+                assigned_by_operator_id=assigned_by_operator_id,
             )
 
-        # Re-evaluate and persist qualification state after enrollment changes.
+        # Assignment/enrollment alone NEVER clears qualification or changes
+        # training_required implicitly. Qualification is only revoked by the
+        # explicit requalification action.
+        if training_required is not None:
+            if bool(training_required):
+                await self.db.execute(
+                    "UPDATE operators SET training_required = 1 WHERE id = $1",
+                    operator_id,
+                )
+            else:
+                await self.db.execute(
+                    """
+                    UPDATE operators
+                    SET training_required = 0,
+                        training_requalification_required = 0
+                    WHERE id = $1
+                    """,
+                    operator_id,
+                )
+
         fresh_operator = await self._load_operator(operator_id, organization_id)
         await self._compute_status(fresh_operator, persist=True)
         return await self.admin_get_employee_detail(operator_id, organization_id)
 
-    async def admin_require_retraining(
+    async def admin_require_requalification(
         self,
         operator_id: str,
         organization_id: str,
         *,
         note: Optional[str] = None,
         actor_operator_id: Optional[str] = None,
+        confirm: bool = False,
     ) -> dict:
+        """Explicitly require requalification (revokes production access).
+
+        Only qualification programs get a new cycle; unrelated continuing
+        education/optional programs are left untouched. Historical progress,
+        quiz attempts, assessments and qualification rows are preserved.
+        """
         operator = await self._load_operator(operator_id, organization_id)
-        now = self._now()
+        current_state = await self._compute_status(operator, persist=False)
+        role = operator.get("role") or "employee"
+        will_revoke = role != "admin" and not bool(current_state.get("restricted"))
+        if will_revoke and not confirm:
+            raise AcademyValidationError(
+                "Confirmation is required because requiring requalification revokes "
+                "this employee's production access until they qualify again."
+            )
         await self.db.execute(
             """
             UPDATE academy_enrollments
             SET cycle = cycle + 1, completed_at = NULL
-            WHERE operator_id = $1 AND organization_id = $2 AND deleted_at IS NULL
+            WHERE operator_id = $1 AND organization_id = $2
+              AND deleted_at IS NULL
+              AND EXISTS (
+                  SELECT 1 FROM academy_lessons l
+                  WHERE l.program_id = academy_enrollments.program_id
+                    AND l.organization_id = academy_enrollments.organization_id
+                    AND l.deleted_at IS NULL AND l.is_archived = 0
+                    AND l.requirement_type = 'qualification'
+              )
             """,
             operator_id,
             organization_id,
@@ -3670,12 +5223,593 @@ class AcademyService:
             """
             UPDATE operators
             SET training_required = 1,
-                training_retraining_required = 1
+                training_requalification_required = 1
             WHERE id = $1
             """,
             operator_id,
         )
+        max_cycle = await self.db.fetchval(
+            """
+            SELECT COALESCE(MAX(cycle), 1) FROM academy_enrollments
+            WHERE operator_id = $1 AND organization_id = $2
+            """,
+            operator_id,
+            organization_id,
+        )
+        await self.db.execute(
+            """
+            INSERT INTO academy_qualifications
+                (id, organization_id, operator_id, qualified_at,
+                 qualification_type, program_id, cycle, note)
+            VALUES ($1, $2, $3, $4, 'requalification_required', NULL, $5, $6)
+            """,
+            str(uuid.uuid4()),
+            organization_id,
+            operator_id,
+            self._now(),
+            int(max_cycle or 1),
+            note or "Requalification required by administrator.",
+        )
         await reset_training_environment(self.db, operator_id, organization_id)
-        # Preserve previous results: old cycle progress/completions/attempts
-        # remain in place and are shown in the employee detail history.
         return await self.admin_get_employee_detail(operator_id, organization_id)
+
+    # ── Administrator preview mode (read-only) ──────────────────────────
+
+    async def admin_preview_program(
+        self, organization_id: str, program_id: str
+    ) -> dict:
+        program = await self._admin_fetch_program(program_id, organization_id)
+        units: list[dict] = []
+        published_lessons = 0
+        draft_lessons = 0
+        for unit in program.get("units", []):
+            if unit.get("is_archived"):
+                continue
+            lessons = [
+                lesson
+                for lesson in unit.get("lessons", [])
+                if not lesson.get("is_archived")
+            ]
+            lessons_sorted = sorted(
+                lessons,
+                key=lambda lesson: (
+                    _REQUIREMENT_RANK.get(
+                        lesson.get("requirement_type") or "qualification", 9
+                    ),
+                    int(lesson.get("display_order") or 0),
+                    lesson.get("created_at") or "",
+                ),
+            )
+            lesson_views = []
+            for lesson in lessons_sorted:
+                requirement = lesson.get("requirement_type") or "qualification"
+                is_published = bool(lesson.get("is_published"))
+                if is_published:
+                    published_lessons += 1
+                else:
+                    draft_lessons += 1
+                lesson_views.append(
+                    {
+                        "id": lesson["id"],
+                        "unit_id": unit["id"],
+                        "title": lesson["title"],
+                        "description": lesson.get("description") or "",
+                        "display_order": int(lesson.get("display_order") or 0),
+                        "lesson_type": lesson.get("lesson_type") or "text",
+                        "completion_requirement": lesson.get("completion_requirement"),
+                        "passing_score": lesson.get("passing_score"),
+                        "requirement_type": requirement,
+                        "requirement_type_label": REQUIREMENT_TYPE_LABELS.get(
+                            requirement, requirement.title()
+                        ),
+                        "effective_requirement_type": requirement,
+                        "effective_requirement_type_label": REQUIREMENT_TYPE_LABELS.get(
+                            requirement, requirement.title()
+                        ),
+                        "qualification_retained": False,
+                        "assignment_id": None,
+                        "deadline_mode": lesson.get("deadline_mode") or "none",
+                        "deadline_at": None,
+                        "is_assigned": False,
+                        "is_overdue": False,
+                        "training_state": "not_started",
+                        "is_published": is_published,
+                        "is_draft": not is_published,
+                        "estimated_minutes": lesson.get("estimated_minutes"),
+                        "is_completed": False,
+                        "in_progress": False,
+                        "is_available": True,
+                        "is_locked": False,
+                        "lock_reason": None,
+                        "started_at": None,
+                        "completed_at": None,
+                        "completion_method": None,
+                        "score_percent": None,
+                        "prerequisite_lesson_id": lesson.get("prerequisite_lesson_id"),
+                    }
+                )
+            unit_published = bool(unit.get("is_published"))
+            units.append(
+                {
+                    "id": unit["id"],
+                    "title": unit["title"],
+                    "description": unit.get("description") or "",
+                    "display_order": int(unit.get("display_order") or 0),
+                    "is_published": unit_published,
+                    "is_draft": not unit_published,
+                    "lessons": lesson_views,
+                    "is_complete": False,
+                    "progress_percent": 0,
+                    "required_lessons": sum(
+                        1
+                        for lesson in lesson_views
+                        if lesson["requirement_type"] == "qualification"
+                    ),
+                    "completed_lessons": 0,
+                    "qualification_lessons": sum(
+                        1
+                        for lesson in lesson_views
+                        if lesson["requirement_type"] == "qualification"
+                    ),
+                    "completed_qualification_lessons": 0,
+                    "continuing_education_lessons": sum(
+                        1
+                        for lesson in lesson_views
+                        if lesson["requirement_type"] == "continuing_education"
+                    ),
+                    "completed_continuing_education_lessons": 0,
+                    "optional_lessons": sum(
+                        1
+                        for lesson in lesson_views
+                        if lesson["requirement_type"] == "optional"
+                    ),
+                    "completed_optional_lessons": 0,
+                    "status": "current" if not units else "upcoming",
+                }
+            )
+        qualification_count = sum(
+            1
+            for unit in units
+            for lesson in unit["lessons"]
+            if lesson["requirement_type"] == "qualification"
+        )
+        ce_count = sum(
+            1
+            for unit in units
+            for lesson in unit["lessons"]
+            if lesson["requirement_type"] == "continuing_education"
+        )
+        optional_count = sum(
+            1
+            for unit in units
+            for lesson in unit["lessons"]
+            if lesson["requirement_type"] == "optional"
+        )
+        configured = bool(
+            program.get("is_published")
+            and program.get("is_ready_for_qualification")
+            and qualification_count > 0
+        )
+        return {
+            "id": program["id"],
+            "title": program["title"],
+            "description": program.get("description") or "",
+            "display_order": int(program.get("display_order") or 0),
+            "is_published": bool(program.get("is_published")),
+            "is_archived": bool(program.get("is_archived")),
+            "is_ready_for_qualification": bool(
+                program.get("is_ready_for_qualification")
+            ),
+            "preview": True,
+            "read_only_preview": True,
+            "status": "awaiting_configuration" if not configured else "in_progress",
+            "progress_percent": 0,
+            "required_lessons": qualification_count,
+            "completed_lessons": 0,
+            "qualification_lessons": qualification_count,
+            "completed_qualification_lessons": 0,
+            "qualification_progress_percent": 0,
+            "continuing_education_lessons": ce_count,
+            "completed_continuing_education_lessons": 0,
+            "outstanding_continuing_education": 0,
+            "overdue_continuing_education": 0,
+            "optional_lessons": optional_count,
+            "completed_optional_lessons": 0,
+            "configured": configured,
+            "awaiting_configuration": not configured,
+            "units": units,
+            "units_completed": [],
+            "current_units": [unit for unit in units if unit["status"] == "current"],
+            "upcoming_units": [unit for unit in units if unit["status"] == "upcoming"],
+            "resume_lesson_id": None,
+            "resume_lesson_title": None,
+            "published_lessons": published_lessons,
+            "draft_lessons": draft_lessons,
+            "total_lessons": published_lessons + draft_lessons,
+            "training_status": None,
+        }
+
+    async def _preview_program_lesson_rows(
+        self, organization_id: str, program_id: str
+    ) -> list[dict]:
+        rows = await self.db.fetch(
+            """
+            SELECT l.id, l.title, l.lesson_type, l.display_order, l.created_at,
+                   l.requirement_type, l.is_published, l.unit_id,
+                   u.display_order AS unit_order, u.is_published AS unit_published,
+                   u.is_archived AS unit_archived, u.deleted_at AS unit_deleted_at
+            FROM academy_lessons l
+            JOIN academy_units u ON u.id = l.unit_id
+            WHERE l.organization_id = $1 AND l.program_id = $2
+              AND l.deleted_at IS NULL AND l.is_archived = 0
+              AND u.deleted_at IS NULL AND u.is_archived = 0
+            ORDER BY u.display_order ASC, l.display_order ASC, l.created_at ASC
+            """,
+            organization_id,
+            program_id,
+        )
+        return sorted(
+            [dict(row) for row in rows],
+            key=lambda row: (
+                int(row.get("unit_order") or 0),
+                _REQUIREMENT_RANK.get(row.get("requirement_type") or "qualification", 9),
+                int(row.get("display_order") or 0),
+                row.get("created_at") or "",
+            ),
+        )
+
+    async def _build_preview_lesson_content(
+        self, operator: dict, lesson: dict
+    ) -> dict:
+        lesson_type = lesson.get("lesson_type") or "text"
+        raw_content = lesson.get("content") or ""
+        if lesson_type == "text":
+            return {"content": raw_content}
+        if lesson_type == "video":
+            cfg = self._parse_json_object(raw_content)
+            return {
+                "content": {
+                    "video_url": cfg.get("video_url") or "",
+                    "title": cfg.get("title") or lesson["title"],
+                    "supporting_text": cfg.get("supporting_text") or "",
+                }
+            }
+        if lesson_type == "reading":
+            cfg = self._parse_json_object(raw_content)
+            return {
+                "content": {
+                    "document_title": cfg.get("document_title") or lesson["title"],
+                    "document_url": cfg.get("document_url") or "",
+                    "instructions": cfg.get("instructions") or "",
+                }
+            }
+        if lesson_type == "quiz":
+            cfg = self._parse_json_object(raw_content)
+            questions = await self._load_quiz_questions(
+                lesson["id"], include_correct=False
+            )
+            return {
+                "content": {
+                    "instructions": cfg.get("instructions") or "",
+                    "passing_score": int(
+                        lesson.get("passing_score")
+                        if lesson.get("passing_score") is not None
+                        else DEFAULT_PASSING_SCORE
+                    ),
+                    "questions": questions,
+                    "attempts": [],
+                    "attempts_count": 0,
+                    "best_score": None,
+                    "passed_before": False,
+                }
+            }
+        cfg = self._parse_json_object(raw_content)
+        env = await ensure_training_environment(
+            self.db,
+            operator.get("id") or operator["operator_id"],
+            operator.get("organization_id"),
+        )
+        snapshot = await get_sandbox_snapshot(
+            self.db,
+            operator.get("id") or operator["operator_id"],
+            env["sandbox_organization_id"],
+            env.get("state") or {},
+        )
+        if lesson_type == "exercise":
+            raw_steps = cfg.get("steps") if isinstance(cfg.get("steps"), list) else []
+            steps = []
+            for idx, step in enumerate(raw_steps):
+                if not isinstance(step, dict):
+                    continue
+                steps.append(
+                    {
+                        "index": idx,
+                        "id": step.get("id"),
+                        "instruction": step.get("instruction") or "",
+                        "expected_actions": step.get("expected_actions") or [],
+                        "highlight": step.get("highlight"),
+                    }
+                )
+            return {
+                "content": {
+                    "scenario": cfg.get("scenario") or "",
+                    "steps": steps,
+                    "total_steps": len(steps),
+                    "current_step_index": 0,
+                    "completed": False,
+                    "started_at": None,
+                    "completed_at": None,
+                    "configured": bool(steps),
+                    "sandbox": snapshot,
+                }
+            }
+        outcomes = []
+        raw_outcomes = (
+            cfg.get("required_outcomes")
+            if isinstance(cfg.get("required_outcomes"), list)
+            else []
+        )
+        for idx, outcome in enumerate(raw_outcomes):
+            if not isinstance(outcome, dict):
+                continue
+            outcomes.append(
+                {
+                    "id": outcome.get("id") or f"outcome_{idx + 1}",
+                    "description": outcome.get("description") or "",
+                }
+            )
+        return {
+            "content": {
+                "scenario": cfg.get("scenario") or "",
+                "outcomes": outcomes,
+                "required_outcomes": len(outcomes),
+                "configured": bool((cfg.get("scenario") or "").strip() and outcomes),
+                "attempts_count": 0,
+                "attempts": [],
+                "sandbox": snapshot,
+            }
+        }
+
+    async def admin_preview_lesson(
+        self, operator: dict, organization_id: str, lesson_id: str
+    ) -> dict:
+        row = await self.db.fetchrow(
+            """
+            SELECT l.id, l.organization_id, l.program_id, l.unit_id,
+                   l.title, l.description, l.display_order, l.lesson_type,
+                   l.content, l.completion_requirement, l.passing_score,
+                   l.prerequisite_lesson_id, l.requirement_type, l.is_published,
+                   l.deadline_mode, l.deadline_date, l.deadline_days,
+                   l.assign_to_future_enrollees,
+                   l.is_archived, l.estimated_minutes, l.created_at, l.updated_at,
+                   u.title AS unit_title, u.description AS unit_description,
+                   u.display_order AS unit_order, u.is_published AS unit_published,
+                   u.is_archived AS unit_archived, u.created_at AS unit_created_at,
+                   p.title AS program_title, p.description AS program_description,
+                   p.display_order AS program_order,
+                   p.is_published AS program_is_published,
+                   p.is_archived AS program_is_archived,
+                   p.is_ready_for_qualification AS program_is_ready
+            FROM academy_lessons l
+            JOIN academy_units u ON u.id = l.unit_id
+            JOIN academy_programs p ON p.id = l.program_id
+            WHERE l.id = $1 AND l.organization_id = $2 AND l.deleted_at IS NULL
+              AND u.deleted_at IS NULL AND p.deleted_at IS NULL
+            """,
+            lesson_id,
+            organization_id,
+        )
+        if not row:
+            raise AcademyNotFound("Training lesson not found.")
+        lesson = dict(row)
+        program = {
+            "id": lesson["program_id"],
+            "title": lesson["program_title"],
+            "description": lesson.get("program_description") or "",
+            "display_order": int(lesson.get("program_order") or 0),
+            "is_published": bool(lesson.get("program_is_published")),
+            "is_archived": bool(lesson.get("program_is_archived")),
+            "is_ready_for_qualification": bool(lesson.get("program_is_ready")),
+        }
+        unit = {
+            "id": lesson["unit_id"],
+            "title": lesson.get("unit_title") or "",
+            "description": lesson.get("unit_description") or "",
+            "display_order": int(lesson.get("unit_order") or 0),
+            "is_published": bool(lesson.get("unit_published")),
+            "is_draft": not bool(lesson.get("unit_published")),
+        }
+        nav_rows = await self._preview_program_lesson_rows(
+            organization_id, lesson["program_id"]
+        )
+        index = next(
+            (i for i, item in enumerate(nav_rows) if item["id"] == lesson_id), None
+        )
+        to_ref = lambda item: {  # noqa: E731
+            "id": item["id"],
+            "title": item["title"],
+            "lesson_type": item.get("lesson_type"),
+            "is_published": bool(item.get("is_published")),
+            "is_draft": not bool(item.get("is_published")),
+        }
+        previous = (
+            to_ref(nav_rows[index - 1]) if index is not None and index > 0 else None
+        )
+        following = (
+            to_ref(nav_rows[index + 1])
+            if index is not None and index + 1 < len(nav_rows)
+            else None
+        )
+        content_payload = await self._build_preview_lesson_content(operator, lesson)
+        requirement = lesson.get("requirement_type") or "qualification"
+        return {
+            "id": lesson["id"],
+            "title": lesson["title"],
+            "description": lesson.get("description") or "",
+            "lesson_type": lesson.get("lesson_type") or "text",
+            "display_order": int(lesson.get("display_order") or 0),
+            "requirement_type": requirement,
+            "requirement_type_label": REQUIREMENT_TYPE_LABELS.get(
+                requirement, requirement.title()
+            ),
+            "effective_requirement_type": requirement,
+            "effective_requirement_type_label": REQUIREMENT_TYPE_LABELS.get(
+                requirement, requirement.title()
+            ),
+            "qualification_retained": False,
+            "assignment_id": None,
+            "deadline_mode": lesson.get("deadline_mode") or "none",
+            "deadline_at": None,
+            "is_overdue": False,
+            "training_state": "not_started",
+            "estimated_minutes": lesson.get("estimated_minutes"),
+            "completion_requirement": lesson.get("completion_requirement"),
+            "passing_score": lesson.get("passing_score"),
+            "prerequisite_lesson_id": lesson.get("prerequisite_lesson_id"),
+            "unit": unit,
+            "program": program,
+            "is_published": bool(lesson.get("is_published")),
+            "is_draft": not bool(lesson.get("is_published")),
+            "preview": True,
+            "read_only_preview": True,
+            "is_locked": False,
+            "lock_reason": None,
+            "is_available": True,
+            "is_completed": False,
+            "in_progress": False,
+            "completion": {
+                "status": "not_started",
+                "completed_at": None,
+                "completion_method": None,
+                "score_percent": None,
+            },
+            "previous_lesson": previous,
+            "next_lesson": following,
+            "training_status": None,
+            **content_payload,
+        }
+
+    async def admin_preview_workspace(
+        self, operator: dict, organization_id: str, lesson_id: str
+    ) -> dict:
+        row = await self.db.fetchrow(
+            """
+            SELECT l.id, l.title, l.lesson_type, l.content, l.unit_id, l.program_id,
+                   u.title AS unit_title, u.description AS unit_description,
+                   u.display_order AS unit_order,
+                   p.title AS program_title, p.description AS program_description,
+                   p.display_order AS program_order,
+                   p.is_published AS program_is_published,
+                   p.is_archived AS program_is_archived
+            FROM academy_lessons l
+            JOIN academy_units u ON u.id = l.unit_id
+            JOIN academy_programs p ON p.id = l.program_id
+            WHERE l.id = $1 AND l.organization_id = $2 AND l.deleted_at IS NULL
+            """,
+            lesson_id,
+            organization_id,
+        )
+        if not row:
+            raise AcademyNotFound("Training lesson not found.")
+        lesson = dict(row)
+        lesson_type = lesson.get("lesson_type")
+        if lesson_type not in ("exercise", "assessment"):
+            raise AcademyValidationError(
+                "This lesson is not a practical exercise or assessment."
+            )
+        cfg = self._parse_json_object(lesson.get("content") or "")
+        env = await ensure_training_environment(
+            self.db, operator.get("id") or operator["operator_id"], organization_id
+        )
+        snapshot = await get_sandbox_snapshot(
+            self.db,
+            operator.get("id") or operator["operator_id"],
+            env["sandbox_organization_id"],
+            env.get("state") or {},
+        )
+        workspace: dict = {
+            "lesson_id": lesson["id"],
+            "lesson_type": lesson_type,
+            "title": lesson["title"],
+            "program": {
+                "id": lesson["program_id"],
+                "title": lesson["program_title"],
+                "description": lesson.get("program_description") or "",
+                "display_order": int(lesson.get("program_order") or 0),
+                "is_published": bool(lesson.get("program_is_published")),
+                "is_archived": bool(lesson.get("program_is_archived")),
+            },
+            "unit": {
+                "id": lesson["unit_id"],
+                "title": lesson.get("unit_title") or "",
+                "description": lesson.get("unit_description") or "",
+                "display_order": int(lesson.get("unit_order") or 0),
+            },
+            "is_completed": False,
+            "completion": {
+                "status": "not_started",
+                "completed_at": None,
+                "score_percent": None,
+            },
+            "sandbox": snapshot,
+            "preview": True,
+            "read_only_preview": True,
+            "training_status": self._public_status(
+                await self._compute_status(operator, persist=False)
+            ),
+        }
+        if lesson_type == "exercise":
+            raw_steps = cfg.get("steps") if isinstance(cfg.get("steps"), list) else []
+            steps = []
+            for idx, step in enumerate(raw_steps):
+                if not isinstance(step, dict):
+                    continue
+                steps.append(
+                    {
+                        "index": idx,
+                        "id": step.get("id"),
+                        "instruction": step.get("instruction") or "",
+                        "expected_actions": step.get("expected_actions") or [],
+                        "highlight": step.get("highlight"),
+                    }
+                )
+            workspace.update(
+                {
+                    "scenario": cfg.get("scenario") or "",
+                    "steps": steps,
+                    "total_steps": len(steps),
+                    "current_step_index": 0,
+                    "current_step": steps[0] if steps else None,
+                    "steps_completed": 0,
+                    "completed": False,
+                    "started_at": None,
+                    "completed_at": None,
+                    "configured": bool(steps),
+                }
+            )
+        else:
+            outcomes = []
+            raw_outcomes = (
+                cfg.get("required_outcomes")
+                if isinstance(cfg.get("required_outcomes"), list)
+                else []
+            )
+            for idx, outcome in enumerate(raw_outcomes):
+                if not isinstance(outcome, dict):
+                    continue
+                outcomes.append(
+                    {
+                        "id": outcome.get("id") or f"outcome_{idx + 1}",
+                        "description": outcome.get("description") or "",
+                    }
+                )
+            workspace.update(
+                {
+                    "scenario": cfg.get("scenario") or "",
+                    "outcomes": outcomes,
+                    "required_outcomes": len(outcomes),
+                    "configured": bool((cfg.get("scenario") or "").strip() and outcomes),
+                    "attempts_count": 0,
+                }
+            )
+        return workspace

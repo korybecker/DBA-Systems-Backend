@@ -47,16 +47,18 @@ def is_training_restricted(
     role: str | None,
     training_required: bool,
     training_qualified_at: str | None,
-    training_retraining_required: bool,
+    training_requalification_required: bool,
 ) -> bool:
     """Whether the operator is currently blocked from production surfaces.
 
-    Admins are never restricted so the organization administrator can always
-    configure and administer the Academy. Existing accounts default to
-    training_required=0, so they are unaffected by the migration.
+    Only initial qualification (or an explicit administrator requalification)
+    restricts access; continuing education never restricts. Admins are never
+    restricted so the organization administrator can always configure and
+    administer the Academy. Existing accounts default to training_required=0,
+    so they are unaffected by the migration.
     """
     if role == "admin":
         return False
     if not training_required:
         return False
-    return (not training_qualified_at) or bool(training_retraining_required)
+    return (not training_qualified_at) or bool(training_requalification_required)

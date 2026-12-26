@@ -26,23 +26,63 @@ COMPLETION_REQUIREMENTS: tuple[str, ...] = (
     "pass_assessment",
 )
 
-TRAINING_STATUSES: tuple[str, ...] = (
+# Requirement types mirror the academy_lessons.requirement_type CHECK
+# constraint (migration 091). Qualification = required before production
+# access; continuing_education = mandatory but never blocks production access;
+# optional = supplementary material that never affects status.
+REQUIREMENT_TYPES: tuple[str, ...] = (
+    "qualification",
+    "continuing_education",
+    "optional",
+)
+
+REQUIREMENT_TYPE_LABELS: dict[str, str] = {
+    "qualification": "Qualification",
+    "continuing_education": "Continuing Education",
+    "optional": "Optional",
+}
+
+# Qualification status (initial access gate) mirrors QUALIFICATION_STATUSES
+# CHECK/constants; independent from continuing-education compliance.
+QUALIFICATION_STATUSES: tuple[str, ...] = (
     "not_required",
     "awaiting_configuration",
     "not_started",
     "in_progress",
-    "completed",
-    "retraining_required",
+    "qualified",
+    "requalification_required",
 )
 
-TRAINING_STATUS_LABELS: dict[str, str] = {
+QUALIFICATION_STATUS_LABELS: dict[str, str] = {
     "not_required": "Not Required",
     "awaiting_configuration": "Awaiting Configuration",
     "not_started": "Not Started",
     "in_progress": "In Progress",
-    "completed": "Completed",
-    "retraining_required": "Retraining Required",
+    "qualified": "Qualified",
+    "requalification_required": "Requalification Required",
 }
+
+# Continuing-education training compliance status (never blocks access).
+COMPLIANCE_STATUSES: tuple[str, ...] = (
+    "not_applicable",
+    "up_to_date",
+    "outstanding",
+    "overdue",
+)
+
+COMPLIANCE_STATUS_LABELS: dict[str, str] = {
+    "not_applicable": "Not Applicable",
+    "up_to_date": "Up to Date",
+    "outstanding": "Outstanding Training",
+    "overdue": "Overdue",
+}
+
+DEADLINE_MODES: tuple[str, ...] = ("none", "fixed", "relative")
+
+# Backward-compatible aliases (pre-Phase-1 names) — qualification status is
+# the successor of the old single training status vocabulary.
+TRAINING_STATUSES = QUALIFICATION_STATUSES
+TRAINING_STATUS_LABELS = QUALIFICATION_STATUS_LABELS
 
 DEFAULT_PASSING_SCORE = 80
 
