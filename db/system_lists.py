@@ -59,7 +59,9 @@ SYSTEM_LIST_IDS: tuple[tuple[str, str, str], ...] = (
     # (long-term parking).
     ("agent-call-again-list", "Agent: Call Again", "AGENT"),
     ("agent-nurture-list", "Agent: Nurture", "AGENT"),
-    ("agent-active-deals-list", "Agent: Active Deals", "AGENT"),
+    # Legacy list id preserved; the user-facing label reflects that this
+    # list mirrors the Active relationship status (Phase 1).
+    ("agent-active-deals-list", "Agent: Active Relationships", "AGENT"),
     # Source-based agent pipelines: agents created with these sources are
     # auto-assigned here (see agents/service.py SOURCE_TO_SYSTEM_LIST), so they
     # are power-dialable from the Agents page. 'Website' holds every agent that
@@ -74,7 +76,7 @@ SYSTEM_LIST_IDS: tuple[tuple[str, str, str], ...] = (
     # Buyer dialer queues (migration 073). Buyers are first-class dialer
     # entities: the old PROSPECT + is_buyer_list arrangement is converted to
     # these lists so buyers never share a queue with sellers.
-    ("buyer-active-deals-list", "Buyer: Active Deals", "BUYER"),
+    ("buyer-active-deals-list", "Buyer: Active Relationships", "BUYER"),
     ("buyer-nurture-list", "Buyer: Nurture", "BUYER"),
     ("buyer-no-answer-list", "Buyer: No Answer", "BUYER"),
     ("buyer-call-again-list", "Buyer: Call Again", "BUYER"),

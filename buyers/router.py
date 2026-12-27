@@ -105,14 +105,18 @@ from core.errors import problem as create_problem_detail
 from core.models import BulkActionRequest
 from core.ownership import (
     OwnershipForbiddenError,
+    OwnershipReasonRequiredError,
     OwnershipTargetInvalidError,
 )
 from core.ratelimit import rate_limit
 from agents.schemas import (
+    AgentRelationshipUpdateRequest as BuyerRelationshipUpdateRequest,
     BulkOwnershipUpdateRequest as BuyerBulkOwnershipRequest,
     BulkOwnershipUpdateResponse,
+    MeaningfulInteractionRequest as BuyerMeaningfulInteractionRequest,
     OwnershipHistoryEntry,
     OwnershipUpdateRequest,
+    RelationshipHistoryEntry,
 )
 
 router = APIRouter(prefix="/api/buyers", tags=["buyers"])
@@ -128,6 +132,8 @@ async def _resolve_buyer_owner_filter(
         return current_user.get("operator_id")
     if value == "unassigned":
         return "__unassigned__"
+    if value == "inactive":
+        return "__inactive__"
     scoped = await get_scoped_operator_ids(current_user, db)
     if scoped is not None and value not in scoped:
         raise HTTPException(
@@ -201,6 +207,9 @@ async def signup_buyer(
             mailing_city=data.mailing_city,
             mailing_state=data.mailing_state,
             mailing_zip=data.mailing_zip,
+            acquisition_method="website_registration",
+            acquisition_source="Driven By Assets",
+            acquisition_evidence_key=f"buyer-signup:{data.email or data.phone}",
         )
     except BuyerEmailTakenError:
         raise HTTPException(
@@ -261,8 +270,16 @@ async def list_buyers(
         None,
         description=(
             "Relationship-ownership filter: all (default), mine, unassigned, "
-            "or an operator id in the caller's permitted scope."
+            "inactive, or an operator id in the caller's permitted scope."
         ),
+    ),
+    relationship_status: Optional[str] = Query(
+        None,
+        description="Relationship status filter: Cold, Nurture, Active, Dormant, Disqualified (legacy alias 'Active Deals' accepted).",
+    ),
+    acquisition_method: Optional[str] = Query(
+        None,
+        description="Acquisition attribution filter (csv_import, website_registration, directory_scrape, ...).",
     ),
     current_user: dict = Depends(require_buyer_access),
 ):
@@ -307,6 +324,8 @@ async def list_buyers(
         funding_method=funding_method,
         assigned_representative_id=assigned_representative_id,
         owner_filter=owner_filter,
+        relationship_status=relationship_status if isinstance(relationship_status, str) else None,
+        acquisition_method=acquisition_method if isinstance(acquisition_method, str) else None,
     )
     pages = math.ceil(total / per_page) if total > 0 else 0
     return BuyerListResponse(
@@ -337,21 +356,22 @@ async def create_buyer(
     """
     service = BuyerService(get_db(request))
     try:
-        buyer = await service.create_buyer(
-            full_name=data.full_name,
-            phone=data.phone,
-            email=data.email,
-            markets=[m.model_dump() for m in data.markets],
-            source="manual",
-            buyer_type=data.buyer_type,
-            is_nationwide=data.is_nationwide,
-            organization_id=current_user.get("organization_id"),
-            facebook_url=data.facebook_url,
-            mailing_address=data.mailing_address,
-            mailing_city=data.mailing_city,
-            mailing_state=data.mailing_state,
-            mailing_zip=data.mailing_zip,
-        )
+            buyer = await service.create_buyer(
+                full_name=data.full_name,
+                phone=data.phone,
+                email=data.email,
+                markets=[m.model_dump() for m in data.markets],
+                source="manual",
+                buyer_type=data.buyer_type,
+                is_nationwide=data.is_nationwide,
+                organization_id=current_user.get("organization_id"),
+                facebook_url=data.facebook_url,
+                mailing_address=data.mailing_address,
+                mailing_city=data.mailing_city,
+                mailing_state=data.mailing_state,
+                mailing_zip=data.mailing_zip,
+                acquired_by_operator_id=current_user.get("operator_id"),
+            )
     except BuyerEmailTakenError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -862,9 +882,21 @@ async def bulk_update_buyer_ownership(
             actor_role=current_user.get("role"),
             organization_id=current_user.get("organization_id"),
             scoped_operator_ids=scoped,
+            reason=data.reason,
         )
     except OwnershipForbiddenError as exc:
         raise _buyer_ownership_forbidden(request, str(exc))
+    except OwnershipReasonRequiredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Validation Error",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
     except OwnershipTargetInvalidError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -920,9 +952,21 @@ async def update_buyer_owner(
             actor_role=current_user.get("role"),
             organization_id=current_user.get("organization_id"),
             scoped_operator_ids=scoped,
+            reason=data.reason,
         )
     except OwnershipForbiddenError as exc:
         raise _buyer_ownership_forbidden(request, str(exc))
+    except OwnershipReasonRequiredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Validation Error",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
     except OwnershipTargetInvalidError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -934,6 +978,91 @@ async def update_buyer_owner(
                 instance=request.url.path,
             ),
         )
+    if buyer is None:
+        raise _buyer_not_found(request, buyer_id)
+    return BuyerResponse(**buyer)
+
+
+@router.patch(
+    "/{buyer_id}/relationship",
+    response_model=BuyerResponse,
+    summary="Explicitly change a buyer's relationship status",
+)
+async def update_buyer_relationship(
+    request: Request,
+    buyer_id: str,
+    data: BuyerRelationshipUpdateRequest,
+    current_user: dict = Depends(require_buyer_access),
+):
+    """Explicit relationship action — independent of qualification and availability."""
+    service = BuyerService(get_db(request))
+    kwargs = {"reason": data.reason, "notes": data.notes}
+    if "next_check_in_at" in data.model_fields_set:
+        kwargs["next_check_in_at"] = data.next_check_in_at
+    try:
+        buyer = await service.update_buyer_relationship(
+            buyer_id,
+            data.status,
+            organization_id=current_user.get("organization_id"),
+            actor_operator_id=current_user.get("operator_id"),
+            actor_username=current_user.get("sub"),
+            actor_role=current_user.get("role"),
+            **kwargs,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Validation Error",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    if buyer is None:
+        raise _buyer_not_found(request, buyer_id)
+    return BuyerResponse(**buyer)
+
+
+@router.get(
+    "/{buyer_id}/relationship-history",
+    response_model=list[RelationshipHistoryEntry],
+    summary="Audited relationship status history for a buyer",
+)
+async def get_buyer_relationship_history(
+    request: Request,
+    buyer_id: str,
+    current_user: dict = Depends(require_buyer_access),
+):
+    service = BuyerService(get_db(request))
+    history = await service.get_buyer_relationship_history(
+        buyer_id, organization_id=current_user.get("organization_id")
+    )
+    if history is None:
+        raise _buyer_not_found(request, buyer_id)
+    return [RelationshipHistoryEntry(**entry) for entry in history]
+
+
+@router.post(
+    "/{buyer_id}/meaningful-interaction",
+    response_model=BuyerResponse,
+    summary="Explicitly record a meaningful conversation with a buyer",
+)
+async def record_buyer_meaningful_interaction(
+    request: Request,
+    buyer_id: str,
+    data: BuyerMeaningfulInteractionRequest,
+    current_user: dict = Depends(require_buyer_access),
+):
+    service = BuyerService(get_db(request))
+    buyer = await service.record_buyer_meaningful_interaction(
+        buyer_id,
+        notes=data.notes,
+        call_sid=data.call_sid,
+        organization_id=current_user.get("organization_id"),
+        actor_operator_id=current_user.get("operator_id"),
+    )
     if buyer is None:
         raise _buyer_not_found(request, buyer_id)
     return BuyerResponse(**buyer)
@@ -1282,7 +1411,7 @@ async def update_buyer(
         actor_operator_id=current_user.get("operator_id"),
         actor_username=current_user.get("username") or current_user.get("sub"),
     )
-    if "assigned_representative_id" in fields:
+    if "assigned_representative_id" in fields or "ownership_reason" in fields:
         update_kwargs["actor_role"] = current_user.get("role")
         update_kwargs["scoped_operator_ids"] = await get_scoped_operator_ids(
             current_user, request.app.state.db
@@ -1291,6 +1420,17 @@ async def update_buyer(
         buyer = await service.update_buyer(buyer_id, fields, **update_kwargs)
     except OwnershipForbiddenError as exc:
         raise _buyer_ownership_forbidden(request, str(exc))
+    except OwnershipReasonRequiredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Validation Error",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
     except BuyerEmailTakenError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

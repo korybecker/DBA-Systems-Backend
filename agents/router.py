@@ -25,6 +25,7 @@ from core.errors import problem as create_problem_detail
 from core.models import BulkActionRequest
 from core.ownership import (
     OwnershipForbiddenError,
+    OwnershipReasonRequiredError,
     OwnershipTargetInvalidError,
 )
 from core.ratelimit import rate_limit
@@ -40,6 +41,9 @@ from agents.schemas import (
     BulkOwnershipUpdateRequest,
     BulkOwnershipUpdateResponse,
     OwnershipHistoryEntry,
+    AgentRelationshipUpdateRequest,
+    RelationshipHistoryEntry,
+    MeaningfulInteractionRequest,
 )
 from agents.service import AgentService, AgentValidationError
 
@@ -63,6 +67,8 @@ async def _resolve_owner_filter(
         return current_user.get("operator_id")
     if value == "unassigned":
         return "__unassigned__"
+    if value == "inactive":
+        return "__inactive__"
     scoped = await get_scoped_operator_ids(current_user, db)
     if scoped is not None and value not in scoped:
         raise HTTPException(
@@ -195,8 +201,9 @@ async def create_agent(
         agent_id = await service.create_agent(
             data.model_dump(),
             organization_id=current_user.get("organization_id"),
+            acquired_by_operator_id=current_user.get("operator_id"),
         )
-        agent = await service.get_agent_by_id(agent_id, organization_id=current_user.get("organization_id"))
+        agent = await service.get_agent_detail(agent_id, organization_id=current_user.get("organization_id"))
         return AgentResponse(**agent)
     except AgentValidationError as e:
         raise HTTPException(
@@ -257,7 +264,15 @@ async def list_agents(
         None,
         description=(
             "Relationship-ownership filter: all (default), mine, unassigned, "
-            "or an operator id in the caller's permitted scope."
+            "inactive, or an operator id in the caller's permitted scope."
+        ),
+    ),
+    acquisition_method: Optional[str] = Query(
+        None,
+        description=(
+            "Acquisition attribution filter: listing_scrape, directory_scrape, "
+            "csv_import, website_registration, referral, inbound, manual_entry, "
+            "prospect_conversion, other, unknown, or directory (Directory-origin agents)."
         ),
     ),
     current_user: dict = Depends(require_agent_access)
@@ -290,6 +305,7 @@ async def list_agents(
         per_page=per_page,
         organization_id=current_user.get("organization_id"),
         owner_filter=owner_filter,
+        acquisition_method=acquisition_method if isinstance(acquisition_method, str) else None,
     )
 
     pages = ceil(total / per_page) if per_page > 0 else 0
@@ -395,9 +411,21 @@ async def bulk_update_agent_ownership(
             actor_role=current_user.get("role"),
             organization_id=current_user.get("organization_id"),
             scoped_operator_ids=scoped,
+            reason=data.reason,
         )
     except OwnershipForbiddenError as exc:
         raise _ownership_forbidden(request, str(exc))
+    except OwnershipReasonRequiredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Validation Error",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
     except OwnershipTargetInvalidError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -462,9 +490,21 @@ async def update_agent_owner(
             actor_role=current_user.get("role"),
             organization_id=current_user.get("organization_id"),
             scoped_operator_ids=scoped,
+            reason=data.reason,
         )
     except OwnershipForbiddenError as exc:
         raise _ownership_forbidden(request, str(exc))
+    except OwnershipReasonRequiredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Validation Error",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
     except OwnershipTargetInvalidError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -595,6 +635,117 @@ async def set_agent_personal_phone(
     return AgentResponse(**agent)
 
 
+@router.patch(
+    "/{agent_id}/relationship",
+    response_model=AgentResponse,
+    summary="Explicitly change an agent's relationship status",
+)
+async def update_agent_relationship(
+    request: Request,
+    agent_id: str,
+    data: AgentRelationshipUpdateRequest,
+    current_user: dict = Depends(require_agent_access),
+):
+    """Explicit relationship action: status, structured reason, notes, check-in override."""
+    service = AgentService(request.app.state.db)
+    kwargs = {"reason": data.reason, "notes": data.notes}
+    if "next_check_in_at" in data.model_fields_set:
+        kwargs["next_check_in_at"] = data.next_check_in_at
+    try:
+        agent = await service.update_agent_relationship(
+            agent_id,
+            data.status,
+            organization_id=current_user.get("organization_id"),
+            actor_operator_id=current_user.get("operator_id"),
+            actor_username=current_user.get("sub"),
+            actor_role=current_user.get("role"),
+            **kwargs,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Validation Error",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    if agent is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Agent with id '{agent_id}' not found",
+                instance=request.url.path,
+            ),
+        )
+    return AgentResponse(**agent)
+
+
+@router.get(
+    "/{agent_id}/relationship-history",
+    response_model=list[RelationshipHistoryEntry],
+    summary="Audited relationship status history for an agent",
+)
+async def get_agent_relationship_history(
+    request: Request,
+    agent_id: str,
+    current_user: dict = Depends(require_agent_access),
+):
+    service = AgentService(request.app.state.db)
+    history = await service.get_agent_relationship_history(
+        agent_id, organization_id=current_user.get("organization_id")
+    )
+    if history is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Agent with id '{agent_id}' not found",
+                instance=request.url.path,
+            ),
+        )
+    return [RelationshipHistoryEntry(**entry) for entry in history]
+
+
+@router.post(
+    "/{agent_id}/meaningful-interaction",
+    response_model=AgentResponse,
+    summary="Explicitly record a meaningful conversation with an agent",
+)
+async def record_agent_meaningful_interaction(
+    request: Request,
+    agent_id: str,
+    data: MeaningfulInteractionRequest,
+    current_user: dict = Depends(require_agent_access),
+):
+    service = AgentService(request.app.state.db)
+    agent = await service.record_agent_meaningful_interaction(
+        agent_id,
+        notes=data.notes,
+        call_sid=data.call_sid,
+        organization_id=current_user.get("organization_id"),
+    )
+    if agent is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Agent with id '{agent_id}' not found",
+                instance=request.url.path,
+            ),
+        )
+    return AgentResponse(**agent)
+
+
 @router.get(
     "/{agent_id}",
     response_model=AgentResponse,
@@ -614,7 +765,7 @@ async def get_agent(
     Per SYSTEM_DESIGN.md Section 3.6 GET /api/agents/{id}.
     """
     service = AgentService(request.app.state.db)
-    agent = await service.get_agent_by_id(agent_id, organization_id=current_user.get("organization_id"))
+    agent = await service.get_agent_detail(agent_id, organization_id=current_user.get("organization_id"))
 
     if agent is None:
         raise HTTPException(
@@ -655,6 +806,8 @@ async def update_agent(
     # exclude_unset so omitted fields are ignored, but explicit nulls
     # (e.g. list_id=null to clear a list assignment) still reach the service.
     update_data = data.model_dump(exclude_unset=True)
+    update_data["_actor_role"] = current_user.get("role")
+    update_data["_trigger_source"] = "agent_patch"
 
     try:
         agent = await service.update_agent(
@@ -698,7 +851,8 @@ async def update_agent(
             },
         )
 
-    return AgentResponse(**agent)
+    detail = await service.get_agent_detail(agent_id, organization_id=current_user.get("organization_id"))
+    return AgentResponse(**(detail or agent))
 
 
 @router.post(

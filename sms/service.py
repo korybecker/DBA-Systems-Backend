@@ -2181,6 +2181,26 @@ class SmsService:
             # re-emit.
             return
 
+        # Phase 1 maintenance: a substantive inbound SMS (non-keyword, stored
+        # message) is meaningful interaction evidence for the relationship and
+        # satisfies an outstanding maintenance check-in.
+        if entity_kind in ("agent", "buyer") and entity_id:
+            table = "agents" if entity_kind == "agent" else "buyers"
+            try:
+                await self.db.execute(
+                    f"""
+                    UPDATE {table}
+                    SET last_meaningful_interaction_at = $1,
+                        last_contacted_at = COALESCE(last_contacted_at, $1),
+                        updated_at = $1
+                    WHERE id = $2 AND deleted_at IS NULL
+                    """,
+                    now,
+                    entity_id,
+                )
+            except Exception:
+                pass
+
         # Ingest attachments out-of-band; the notification is emitted from that
         # task so the preview reflects stored media.
         if media_items:

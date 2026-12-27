@@ -25,6 +25,20 @@ from typing import Optional
 import asyncpg
 
 from agents.service import AgentService
+from core.acquisition import (
+    ACQUISITION_CSV_IMPORT,
+    ACQUISITION_DIRECTORY_SCRAPE,
+    ACQUISITION_INBOUND,
+    ACQUISITION_LISTING_SCRAPE,
+    ACQUISITION_MANUAL_ENTRY,
+    ACQUISITION_OTHER,
+    ACQUISITION_UNKNOWN,
+    ACQUISITION_WEBSITE_REGISTRATION,
+    append_acquisition_event,
+    record_original_acquisition,
+    record_original_acquisition_many,
+    record_supplementary_acquisition,
+)
 from core.address import parse_address_market
 from core.db import transaction
 from core.demo import DEMO_ORG_ID
@@ -35,7 +49,18 @@ from core.email import (
     normalize_email_value,
 )
 from core.models import ADDRESS_FALLBACK, DEFAULT_ORG_ID
+from core.ownership import (
+    ENTITY_LEAD,
+    apply_ownership_change,
+    assert_can_change_ownership,
+)
 from core.phone import phone_key
+from lists.memberships import (
+    add_membership_for_list_if_durable,
+    attach_memberships,
+    membership_queue_condition,
+    prune_empty_auto_list as prune_empty_auto_list_central,
+)
 from core.lead_events import record_initial_stage
 from leads.constants import DRAFT_SENT_ADVANCEABLE_STAGES, STAGE_ORDER
 from leads.schemas import (
@@ -101,6 +126,30 @@ def _get_stage_index(stage: str) -> int:
         return -1
 
 
+def _infer_lead_acquisition(
+    lead_source: Optional[str],
+    address: Optional[str] = None,
+) -> tuple[str, Optional[str]]:
+    """Conservative acquisition inference from existing lead evidence."""
+    source = (lead_source or "").strip()
+    lowered = source.lower()
+    if lowered == "facebook":
+        return ACQUISITION_INBOUND, "Facebook"
+    if lowered in ("website", "driven by assets"):
+        return ACQUISITION_WEBSITE_REGISTRATION, "Driven By Assets"
+    if lowered == "zillow":
+        return ACQUISITION_LISTING_SCRAPE, "Zillow"
+    if lowered == "agent listing":
+        return ACQUISITION_LISTING_SCRAPE, None
+    if "propwire" in lowered:
+        return ACQUISITION_CSV_IMPORT, "PropWire"
+    if lowered == "other" and str(address or "").startswith("Inbound Call ("):
+        return ACQUISITION_INBOUND, "Phone"
+    if source:
+        return ACQUISITION_OTHER, source
+    return ACQUISITION_UNKNOWN, None
+
+
 def _normalize_address(value: Optional[str]) -> str:
     """Collapse case + whitespace so equivalent address strings share a key."""
     return " ".join(str(value or "").strip().lower().split())
@@ -127,6 +176,10 @@ async def insert_leads_into_list(
     list_type: Optional[str],
     leads_data: list[dict],
     import_request_id: Optional[str] = None,
+    acquisition_method: Optional[str] = None,
+    acquisition_source: Optional[str] = None,
+    acquired_by_operator_id: Optional[str] = None,
+    acquisition_evidence_prefix: Optional[str] = None,
 ) -> tuple[str, list[str]]:
     """
     Create a campaign_list plus its leads with the guarded NOT EXISTS(address)
@@ -308,6 +361,78 @@ async def insert_leads_into_list(
             """,
             [(str(uuid.uuid4()), lid, now) for lid in lead_ids],
         )
+        # Durable acquisition attribution + campaign memberships for the
+        # imported batch (idempotent via unique evidence key / active index).
+        try:
+            resolved_method = acquisition_method or ACQUISITION_CSV_IMPORT
+            resolved_source = acquisition_source or list_name
+            evidence_prefix = acquisition_evidence_prefix or (
+                f"import-list:{list_id}"
+            )
+            await conn.execute(
+                """
+                UPDATE leads
+                SET acquisition_method = $1,
+                    acquisition_source = $2,
+                    acquired_by_operator_id = $3,
+                    acquired_at = $4
+                WHERE id = ANY($5::TEXT[])
+                  AND (acquisition_method IS NULL OR acquisition_method = ''
+                       OR acquisition_method = 'unknown')
+                """,
+                resolved_method,
+                resolved_source,
+                acquired_by_operator_id,
+                now,
+                lead_ids,
+            )
+            await conn.executemany(
+                """
+                INSERT INTO contact_acquisition_events (
+                    id, organization_id, entity_type, entity_id,
+                    acquisition_method, acquisition_source,
+                    acquired_by_operator_id, acquired_at, metadata,
+                    evidence_key, created_at
+                ) VALUES ($1, $2, 'lead', $3, $4, $5, $6, $7, NULL, $8, $9)
+                ON CONFLICT DO NOTHING
+                """,
+                [
+                    (
+                        str(uuid.uuid4()),
+                        organization_id,
+                        lid,
+                        resolved_method,
+                        resolved_source,
+                        acquired_by_operator_id,
+                        now,
+                        f"{evidence_prefix}:{lid}",
+                        now,
+                    )
+                    for lid in lead_ids
+                ],
+            )
+            await conn.executemany(
+                """
+                INSERT INTO campaign_memberships (
+                    id, organization_id, entity_type, entity_id, campaign_list_id,
+                    added_at, added_by_operator_id, membership_origin
+                ) VALUES ($1, $2, 'lead', $3, $4, $5, $6, 'import')
+                ON CONFLICT DO NOTHING
+                """,
+                [
+                    (
+                        str(uuid.uuid4()),
+                        organization_id,
+                        lid,
+                        list_id,
+                        now,
+                        acquired_by_operator_id,
+                    )
+                    for lid in lead_ids
+                ],
+            )
+        except (AssertionError, KeyError, AttributeError):
+            pass
     return list_id, lead_ids
 
 
@@ -323,9 +448,45 @@ class LeadService:
         data: dict,
         organization_id: Optional[str] = None,
         ingest_key: Optional[str] = None,
+        *,
+        acquisition_method: Optional[str] = None,
+        acquisition_source: Optional[str] = None,
+        acquired_by_operator_id: Optional[str] = None,
+        acquisition_evidence_key: Optional[str] = None,
+        referring_operator_id: Optional[str] = None,
+        referring_external: Optional[str] = None,
+        acquisition_metadata: Optional[dict] = None,
     ) -> tuple[str, bool]:
         lead_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
+        inferred_method, inferred_source = _infer_lead_acquisition(
+            data.get("lead_source"), data.get("address")
+        )
+        resolved_method = acquisition_method or inferred_method
+        resolved_source = (
+            acquisition_source
+            if acquisition_source is not None
+            else inferred_source
+        )
+
+        async def _record_acquisition(target_lead_id: str) -> None:
+            try:
+                await record_original_acquisition(
+                    self.db,
+                    entity_type=ENTITY_LEAD,
+                    entity_id=target_lead_id,
+                    organization_id=organization_id,
+                    method=resolved_method,
+                    source=resolved_source,
+                    acquired_by_operator_id=acquired_by_operator_id,
+                    acquired_at=now,
+                    metadata=acquisition_metadata,
+                    referring_operator_id=referring_operator_id,
+                    referring_external=referring_external,
+                    evidence_key=acquisition_evidence_key or ingest_key,
+                )
+            except AttributeError:
+                pass
 
         # A pocket listing always has a listing source; if a legacy caller omits
         # it, attribute the lead rather than writing a NULL that would later be
@@ -376,8 +537,23 @@ class LeadService:
                     "SELECT id FROM leads WHERE ingest_key = $1", ingest_key
                 )
                 if existing:
+                    # Rediscovery of an existing listing: preserve original
+                    # acquisition and append idempotent supplementary evidence.
+                    await record_original_acquisition(
+                        self.db,
+                        entity_type=ENTITY_LEAD,
+                        entity_id=existing["id"],
+                        organization_id=organization_id,
+                        method=resolved_method,
+                        source=resolved_source,
+                        acquired_by_operator_id=acquired_by_operator_id,
+                        acquired_at=now,
+                        metadata=acquisition_metadata,
+                        evidence_key=ingest_key,
+                    )
                     return existing["id"], False
                 return lead_id, False
+            await _record_acquisition(str(row["id"]))
             # Fresh ingest: seed the lane entry (Ingested, or Agent Listing for
             # the bookmarklet's pocket-listing mode) as the funnel base.
             await record_initial_stage(
@@ -420,6 +596,7 @@ class LeadService:
         await record_initial_stage(
             self.db, lead_id, data.get("kanban_stage", "Ingested"), now
         )
+        await _record_acquisition(lead_id)
         return lead_id, True
 
     async def get_lead_by_id(self, lead_id: str, organization_id: Optional[str] = None) -> Optional[dict]:
@@ -432,6 +609,146 @@ class LeadService:
             *params
         )
         return dict(row) if row else None
+
+    async def get_lead_detail(
+        self, lead_id: str, organization_id: Optional[str] = None
+    ) -> Optional[dict]:
+        """Single lead with memberships and hydrated operator display names."""
+        lead = await self.get_lead_by_id(lead_id, organization_id=organization_id)
+        if lead is None:
+            return None
+        rows = [lead]
+        try:
+            await attach_memberships(self.db, entity_type=ENTITY_LEAD, rows=rows)
+            names = await self.db.fetch(
+                """
+                SELECT id,
+                       TRIM(COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')) AS full_name
+                FROM operators
+                WHERE id = ANY($1::TEXT[])
+                """,
+                [
+                    op_id
+                    for op_id in (
+                        lead.get("assigned_representative_id"),
+                        lead.get("acquired_by_operator_id"),
+                    )
+                    if op_id
+                ],
+            )
+            name_map = {row["id"]: row["full_name"] for row in names}
+            lead["assigned_representative_name"] = name_map.get(
+                lead.get("assigned_representative_id")
+            )
+            lead["acquired_by_name"] = name_map.get(lead.get("acquired_by_operator_id"))
+        except Exception:
+            pass
+        return lead
+
+    async def update_lead_assignment(
+        self,
+        lead_id: str,
+        assigned_representative_id: Optional[str],
+        *,
+        actor_operator_id: Optional[str] = None,
+        actor_role: Optional[str] = None,
+        organization_id: Optional[str] = None,
+        scoped_operator_ids: Optional[list[str]] = None,
+        trigger_source: str = "manual",
+        reason: Optional[str] = None,
+        operation_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Assign, reassign, or clear a seller prospect's assigned representative."""
+        existing = await self.get_lead_by_id(lead_id, organization_id=organization_id)
+        if existing is None:
+            return None
+        await apply_ownership_change(
+            self.db,
+            entity_type=ENTITY_LEAD,
+            entity_id=lead_id,
+            organization_id=organization_id or existing.get("organization_id"),
+            current_owner_operator_id=existing.get("assigned_representative_id"),
+            new_owner_operator_id=assigned_representative_id,
+            actor_operator_id=actor_operator_id,
+            actor_role=actor_role,
+            scoped_operator_ids=scoped_operator_ids,
+            trigger_source=trigger_source,
+            reason=reason,
+            operation_id=operation_id,
+        )
+        return await self.get_lead_detail(lead_id, organization_id=organization_id)
+
+    async def bulk_update_lead_assignment(
+        self,
+        lead_ids: list[str],
+        assigned_representative_id: Optional[str],
+        *,
+        actor_operator_id: Optional[str] = None,
+        actor_role: Optional[str] = None,
+        organization_id: Optional[str] = None,
+        scoped_operator_ids: Optional[list[str]] = None,
+        trigger_source: str = "bulk_manual",
+        reason: Optional[str] = None,
+    ) -> dict:
+        operation_id = str(uuid.uuid4())
+        updated_ids: list[str] = []
+        for lead_id in lead_ids:
+            existing = await self.get_lead_by_id(lead_id, organization_id=organization_id)
+            if existing is None:
+                continue
+            result = await apply_ownership_change(
+                self.db,
+                entity_type=ENTITY_LEAD,
+                entity_id=lead_id,
+                organization_id=organization_id or existing.get("organization_id"),
+                current_owner_operator_id=existing.get("assigned_representative_id"),
+                new_owner_operator_id=assigned_representative_id,
+                actor_operator_id=actor_operator_id,
+                actor_role=actor_role,
+                scoped_operator_ids=scoped_operator_ids,
+                trigger_source=trigger_source,
+                reason=reason,
+                operation_id=operation_id,
+            )
+            if result.get("changed"):
+                updated_ids.append(lead_id)
+        return {
+            "updated": len(updated_ids),
+            "entity_ids": updated_ids,
+            "operation_id": operation_id,
+        }
+
+    async def get_lead_ownership_history(
+        self,
+        lead_id: str,
+        *,
+        organization_id: Optional[str] = None,
+    ) -> Optional[list[dict]]:
+        existing = await self.get_lead_by_id(lead_id, organization_id=organization_id)
+        if existing is None:
+            return None
+        rows = await self.db.fetch(
+            """
+            SELECT h.id, h.entity_type, h.entity_id,
+                   h.previous_owner_operator_id, h.new_owner_operator_id,
+                   h.changed_by_operator_id, h.action, h.trigger_source,
+                   h.reason, h.operation_id, h.created_at,
+                   TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, ''))
+                       AS changed_by_name,
+                   TRIM(COALESCE(prev.first_name, '') || ' ' || COALESCE(prev.last_name, ''))
+                       AS previous_owner_name,
+                   TRIM(COALESCE(next_op.first_name, '') || ' ' || COALESCE(next_op.last_name, ''))
+                       AS new_owner_name
+            FROM relationship_ownership_history h
+            LEFT JOIN operators op ON op.id = h.changed_by_operator_id AND op.deleted_at IS NULL
+            LEFT JOIN operators prev ON prev.id = h.previous_owner_operator_id AND prev.deleted_at IS NULL
+            LEFT JOIN operators next_op ON next_op.id = h.new_owner_operator_id AND next_op.deleted_at IS NULL
+            WHERE h.entity_type = 'lead' AND h.entity_id = $1
+            ORDER BY h.created_at DESC, h.id DESC
+            """,
+            lead_id,
+        )
+        return [dict(row) for row in rows]
 
     async def get_lead_by_phone(self, phone: str, organization_id: Optional[str] = None) -> Optional[dict]:
         """
@@ -481,6 +798,8 @@ class LeadService:
         buyer_intent: Optional[bool] = None,
         sort_by: Optional[str] = None,
         sort_dir: Optional[str] = None,
+        assigned_representative_id: Optional[str] = None,
+        acquisition_method: Optional[str] = None,
     ) -> tuple[list[dict], int]:
         per_page = min(max(1, per_page), 100)
         offset = (page - 1) * per_page
@@ -538,8 +857,34 @@ class LeadService:
             param_idx += 1
 
         if list_id:
-            where_clauses.append(f"leads.list_id = ${param_idx}")
+            where_clauses.append(
+                membership_queue_condition("leads", ENTITY_LEAD, f"${param_idx}")
+            )
             params.append(list_id)
+            param_idx += 1
+
+        if acquisition_method:
+            if str(acquisition_method).strip().lower() == "directory":
+                where_clauses.append("leads.acquisition_method = 'directory_scrape'")
+            else:
+                where_clauses.append(f"leads.acquisition_method = ${param_idx}")
+                params.append(str(acquisition_method).strip().lower())
+                param_idx += 1
+
+        # Assigned Representative filter (Phase 1 seller-prospect assignment).
+        if assigned_representative_id == "__unassigned__":
+            where_clauses.append("leads.assigned_representative_id IS NULL")
+        elif assigned_representative_id == "__inactive__":
+            where_clauses.append(
+                "leads.assigned_representative_id IN ("
+                "SELECT o.id FROM operators o "
+                "WHERE (o.is_active = 0 OR o.deleted_at IS NOT NULL))"
+            )
+        elif assigned_representative_id:
+            where_clauses.append(
+                f"leads.assigned_representative_id = ${param_idx}"
+            )
+            params.append(assigned_representative_id)
             param_idx += 1
 
         if agent_id:
@@ -616,16 +961,31 @@ class LeadService:
             )
             SELECT leads.*, cs.last_inbound_call_at,
                    COALESCE(cs.call_count, 0) AS call_count,
-                   COALESCE(cs.answered_count, 0) AS answered_count
+                   COALESCE(cs.answered_count, 0) AS answered_count,
+                   TRIM(COALESCE(rep_op.first_name, '') || ' ' || COALESCE(rep_op.last_name, ''))
+                       AS assigned_representative_name,
+                   TRIM(COALESCE(acq_op.first_name, '') || ' ' || COALESCE(acq_op.last_name, ''))
+                       AS acquired_by_name
             FROM leads
             LEFT JOIN call_stats cs ON cs.lead_id = leads.id
+            LEFT JOIN operators rep_op
+              ON rep_op.id = leads.assigned_representative_id AND rep_op.deleted_at IS NULL
+            LEFT JOIN operators acq_op
+              ON acq_op.id = leads.acquired_by_operator_id AND acq_op.deleted_at IS NULL
             WHERE {where_sql}
             ORDER BY {order_clause} LIMIT ${param_idx} OFFSET ${param_idx + 1}
             """,
             *params
         )
-
-        return [dict(row) for row in rows], total or 0
+        result_rows = [dict(row) for row in rows]
+        for row in result_rows:
+            if not row.get("acquired_by_name"):
+                row["acquired_by_name"] = None
+        try:
+            await attach_memberships(self.db, entity_type=ENTITY_LEAD, rows=result_rows)
+        except AttributeError:
+            pass
+        return result_rows, total or 0
 
     async def get_board_leads(self, organization_id: Optional[str] = None) -> list[dict]:
         """
@@ -744,28 +1104,9 @@ class LeadService:
                 """, str(uuid.uuid4()), lead_id, current_stage, kanban_stage, operator_id, now)
                 advanced_to_under_contract = kanban_stage == "Under Contract"
 
-        # Qualifying an agent-listed property into the active pipeline
-        # establishes ownership of the agent relationship when unassigned.
-        # Never overwrites an existing owner; never runs for the reverse move.
-        if (
-            current_stage == "Agent Listing"
-            and kanban_stage != "Agent Listing"
-            and current_lead.get("agent_id")
-            and actor_operator_id
-        ):
-            from core.ownership import (
-                ENTITY_AGENT,
-                auto_assign_ownership_if_unassigned,
-            )
-
-            await auto_assign_ownership_if_unassigned(
-                self.db,
-                entity_type=ENTITY_AGENT,
-                entity_id=current_lead["agent_id"],
-                organization_id=organization_id or current_lead.get("organization_id"),
-                actor_operator_id=actor_operator_id,
-                trigger_source=f"lead_qualified:{lead_id}",
-            )
+        # Phase 1 (Q2/Q6.1): qualifying an agent-listed property does NOT
+        # automatically establish relationship ownership. Ownership is
+        # explicit or established only through the relationship service.
 
         # Buyer blast approval queue: the moment a lead transitions INTO Under
         # Contract, every buyer whose markets contain this lead's market is
@@ -868,6 +1209,24 @@ class LeadService:
 
         if int(status.split()[-1]) == 0:
             return None
+
+        if "list_id" in fields:
+            # Compatibility: a generic campaign move preserves durable
+            # memberships and only adds one when the target is a durable
+            # campaign list (never changes relationship-like state).
+            old_lead = await self.get_lead_by_id(lead_id, organization_id=organization_id)
+            old_list_id = old_lead.get("list_id") if old_lead else None
+            await add_membership_for_list_if_durable(
+                self.db,
+                entity_type=ENTITY_LEAD,
+                entity_id=lead_id,
+                list_id=fields.get("list_id"),
+                organization_id=organization_id,
+                actor_operator_id=actor_operator_id,
+                origin="list_move",
+            )
+            if old_list_id and old_list_id != fields.get("list_id"):
+                await prune_empty_auto_list_central(self.db, old_list_id)
 
         return await self.get_lead_by_id(lead_id, organization_id=organization_id)
 
@@ -1185,6 +1544,7 @@ class LeadService:
         investment_markets: Optional[list] = None,
         market_city: Optional[str] = None,
         market_state: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
     ) -> dict:
         """
         Create a campaign list and import validated lead/buyer rows.
@@ -1267,6 +1627,11 @@ class LeadService:
                 investment_markets=investment_markets,
                 market_city=market_city,
                 market_state=market_state,
+                actor_operator_id=actor_operator_id,
+                acquisition_method=ACQUISITION_CSV_IMPORT,
+                acquisition_batch_key=(
+                    f"import-batch:{request_id}" if request_id else None
+                ),
             )
             invalid_count = int(stats.get("invalid_count", 0))
             duplicate_count = int(stats.get("duplicate_count", 0))
@@ -1298,6 +1663,12 @@ class LeadService:
                     list_type=None,
                     leads_data=leads_data,
                     import_request_id=request_id,
+                    acquisition_method=ACQUISITION_CSV_IMPORT,
+                    acquisition_source=None,
+                    acquired_by_operator_id=actor_operator_id,
+                    acquisition_evidence_prefix=(
+                        f"import-batch:{request_id}" if request_id else None
+                    ),
                 )
 
         return {
@@ -1461,6 +1832,7 @@ class LeadService:
         self,
         data: DirectoryAgentsIngestRequest,
         organization_id: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
     ) -> dict:
         """
         Import one page of directory agents (Homes.com agent directory).
@@ -1523,6 +1895,23 @@ class LeadService:
                         "reason": "agent is in trash",
                     })
                     continue
+                # Directory rediscovery evidence: never overwrite a known
+                # original acquisition; append an idempotent supplementary
+                # event keyed on the profile URL / phone.
+                evidence = item.profile_url or f"{source}:{phone}:{name.lower()}"
+                try:
+                    await record_supplementary_acquisition(
+                        self.db,
+                        entity_type="agent",
+                        entity_id=existing["id"],
+                        organization_id=existing.get("organization_id") or org_id,
+                        method=ACQUISITION_DIRECTORY_SCRAPE,
+                        source=source,
+                        acquired_by_operator_id=actor_operator_id,
+                        evidence_key=f"directory:{evidence}",
+                    )
+                except Exception:
+                    pass
                 existing_count += 1
                 results.append({
                     "name": existing.get("full_name") or name,
@@ -1567,6 +1956,19 @@ class LeadService:
                         "is_scraped": 1,
                     },
                     organization_id=org_id,
+                    acquisition_method=ACQUISITION_DIRECTORY_SCRAPE,
+                    acquisition_source=source,
+                    acquired_by_operator_id=actor_operator_id,
+                    acquisition_evidence_key=(
+                        f"directory:{item.profile_url}"
+                        if item.profile_url
+                        else f"directory:{source}:{phone_key(item.phone or '')}:{name.lower()}"
+                    ),
+                    acquisition_metadata={
+                        "directory_list_id": list_id,
+                        "profile_url": item.profile_url,
+                        "source_url": data.source_url,
+                    },
                 )
             except ValueError:
                 skipped_count += 1
@@ -1603,6 +2005,7 @@ class LeadService:
         address: Optional[str] = None,
         source: str = "Zillow",
         organization_id: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
     ) -> dict:
         """
         Resolve a scraped listing agent to one canonical agents row and return
@@ -1680,6 +2083,20 @@ class LeadService:
             )
             if existing_agent:
                 matched_by = "name_brokerage_restore"
+
+        list_name = "Agent List - Unknown Market"
+        if address and address != "Address not available":
+            parts = [p.strip() for p in address.split(",")]
+            if len(parts) >= 3:
+                city = parts[-2].strip().title()
+                state_zip = parts[-1].strip()
+                state = state_zip.split(" ")[0].upper()
+                list_name = f"{city}, {state}"
+
+        listing_evidence = (
+            f"listing:{source or 'listing'}:"
+            f"{_normalize_address(address) if address else agent_name}"
+        )
 
         if existing_agent:
             restored = False
@@ -1759,6 +2176,42 @@ class LeadService:
                             existing_agent["id"], updates, organization_id=organization_id
                         )
 
+            # Directory rediscovery / listing association: never overwrite
+            # original acquisition (a directory agent stays directory-origin),
+            # append supplementary listing evidence, and add the listing
+            # campaign membership without moving the agent's operational queue.
+            try:
+                await record_supplementary_acquisition(
+                    self.db,
+                    entity_type="agent",
+                    entity_id=existing_agent["id"],
+                    organization_id=organization_id
+                    or existing_agent.get("organization_id"),
+                    method=ACQUISITION_LISTING_SCRAPE,
+                    source=source or "Zillow",
+                    acquired_by_operator_id=actor_operator_id,
+                    metadata={"listing_address": address},
+                    evidence_key=listing_evidence,
+                )
+                listing_list_id = await self.get_or_create_agent_campaign_list(
+                    list_name, organization_id
+                )
+                await add_membership_for_list_if_durable(
+                    self.db,
+                    entity_type="agent",
+                    entity_id=existing_agent["id"],
+                    list_id=listing_list_id,
+                    organization_id=organization_id
+                    or existing_agent.get("organization_id"),
+                    actor_operator_id=actor_operator_id,
+                    origin="listing_rediscovery",
+                )
+            except Exception:
+                logger.debug(
+                    "supplementary listing acquisition failed for agent %s",
+                    existing_agent.get("id"),
+                )
+
             return {
                 "agent_id": existing_agent["id"],
                 "created": False,
@@ -1780,15 +2233,6 @@ class LeadService:
         secondary_phone = None
         if direct_key and broker_key and direct_key != broker_key:
             secondary_phone = agent_broker_phone
-
-        list_name = "Agent List - Unknown Market"
-        if address and address != "Address not available":
-            parts = [p.strip() for p in address.split(",")]
-            if len(parts) >= 3:
-                city = parts[-2].strip().title()
-                state_zip = parts[-1].strip()
-                state = state_zip.split(" ")[0].upper()
-                list_name = f"{city}, {state}"
 
         list_id = await self.get_or_create_agent_campaign_list(list_name, organization_id)
 
@@ -1812,6 +2256,11 @@ class LeadService:
                 "is_scraped": 1,
             },
             organization_id=organization_id or DEFAULT_ORG_ID,
+            acquisition_method=ACQUISITION_LISTING_SCRAPE,
+            acquisition_source=source or "Zillow",
+            acquired_by_operator_id=actor_operator_id,
+            acquisition_evidence_key=listing_evidence,
+            acquisition_metadata={"listing_address": address},
         )
         return {
             "agent_id": agent_id,
@@ -1843,7 +2292,10 @@ class LeadService:
         return result["agent_id"]
 
     async def ingest_webhook_lead(
-        self, data: WebhookIngestRequest, organization_id: Optional[str] = None
+        self,
+        data: WebhookIngestRequest,
+        organization_id: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
     ) -> dict:
         """
         Ingest a new lead from the bookmarklet webhook.
@@ -1904,6 +2356,7 @@ class LeadService:
                 address=data.address,
                 source=source or "Zillow",
                 organization_id=organization_id,
+                actor_operator_id=actor_operator_id,
             )
             lead_data["agent_id"] = agent_result["agent_id"]
 
@@ -1919,6 +2372,14 @@ class LeadService:
             lead_data,
             organization_id=organization_id or DEFAULT_ORG_ID,
             ingest_key=ingest_key,
+            acquisition_method=ACQUISITION_LISTING_SCRAPE,
+            acquisition_source=source or "Zillow",
+            acquired_by_operator_id=actor_operator_id,
+            acquisition_evidence_key=ingest_key,
+            acquisition_metadata={
+                "source_url": data.source_url,
+                "ingest_key": ingest_key,
+            },
         )
 
         # In-app notification (best-effort): every active operator in the org
@@ -2080,6 +2541,20 @@ class LeadService:
             lead_id,
         )
 
+        try:
+            await record_supplementary_acquisition(
+                self.db,
+                entity_type=ENTITY_LEAD,
+                entity_id=lead_id,
+                organization_id=match.get("organization_id") or DEFAULT_ORG_ID,
+                method=ACQUISITION_WEBSITE_REGISTRATION,
+                source="Driven By Assets",
+                metadata={"form": "website_cash_offer"},
+                evidence_key=f"website-form:{lead_id}:{_normalize_address(address)}",
+            )
+        except Exception:
+            pass
+
         # Mandatory-tier alert: the Facebook lead is now actionable (address in
         # hand). Best-effort; the emit never raises.
         try:
@@ -2151,6 +2626,10 @@ class LeadService:
                 "kanban_stage": "Ingested",
             },
             organization_id=org_id,
+            acquisition_method=ACQUISITION_WEBSITE_REGISTRATION,
+            acquisition_source="Driven By Assets",
+            acquisition_evidence_key=f"website-form:{_normalize_address(address)}:{phone_key(phone) or ''}",
+            acquisition_metadata={"form": "website_cash_offer"},
         )
 
         # create_lead does not insert owner_email/notes; stamp them separately

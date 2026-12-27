@@ -29,7 +29,7 @@ class _FakeAgentService:
     async def get_scraped_agent_by_name_and_brokerage(self, name, brokerage):
         return None
 
-    async def create_agent(self, data, organization_id=None):
+    async def create_agent(self, data, organization_id=None, **kwargs):
         assert data["phone_type"] == "directory"
         assert data["list_id"] == "directory-list-1"
         _FakeAgentService.created_data.append(dict(data))

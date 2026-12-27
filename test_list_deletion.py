@@ -60,29 +60,30 @@ class MockConnection:
         raise AssertionError(f"Unexpected fetchrow: {query}")
 
     async def execute(self, query, *params):
-        if "UPDATE leads" in query and "SET deleted_at = $1, updated_at = $1" in query:
-            # Soft-delete every live lead on the list.
+        if "UPDATE campaign_memberships" in query:
+            return "UPDATE 0"
+        if "UPDATE leads" in query and "SET list_id = NULL" in query:
             now, list_id = params[0], params[1]
             count = 0
             for lead in self.db.leads.values():
-                if lead["list_id"] == list_id and lead["deleted_at"] is None:
-                    lead["deleted_at"] = now
+                if lead.get("list_id") == list_id:
+                    lead["list_id"] = None
                     count += 1
             return f"UPDATE {count}"
-        if "UPDATE agents" in query and "SET deleted_at = $1, updated_at = $1" in query:
+        if "UPDATE agents" in query and "SET list_id = NULL" in query:
             now, list_id = params[0], params[1]
             count = 0
             for agent in self.db.agents.values():
-                if agent["list_id"] == list_id and agent["deleted_at"] is None:
-                    agent["deleted_at"] = now
+                if agent.get("list_id") == list_id:
+                    agent["list_id"] = None
                     count += 1
             return f"UPDATE {count}"
-        if "UPDATE buyers" in query and "SET deleted_at = $1, updated_at = $1" in query:
+        if "UPDATE buyers" in query and "SET list_id = NULL" in query:
             now, list_id = params[0], params[1]
             count = 0
             for buyer in self.db.buyers.values():
-                if buyer["list_id"] == list_id and buyer["deleted_at"] is None:
-                    buyer["deleted_at"] = now
+                if buyer.get("list_id") == list_id:
+                    buyer["list_id"] = None
                     count += 1
             return f"UPDATE {count}"
         if "SET deleted_at = $1, claimed_by_user_id = NULL, claimed_at = NULL" in query:
@@ -186,17 +187,23 @@ async def _delete_trashes_members_and_list():
     result = await service.delete_list("list-a", admin())
 
     assert result["list_id"] == "list-a"
-    assert result["trashed_prospects"] == 2
-    assert result["trashed_agents"] == 2
-    assert result["trashed_buyers"] == 1
-    # Members moved to trash (restorable from the Trash pages)...
-    assert db.leads["lead-1"]["deleted_at"] is not None
-    assert db.leads["lead-2"]["deleted_at"] is not None
-    assert db.agents["agent-1"]["deleted_at"] is not None
-    assert db.agents["agent-2"]["deleted_at"] is not None
-    assert db.buyers["buyer-1"]["deleted_at"] is not None
-    # ...while members of other lists are untouched.
+    # Phase 1: deleting a campaign NEVER deletes contacts or their history;
+    # contacts are detached from the retired campaign and preserved.
+    assert result["trashed_prospects"] == 0
+    assert result["trashed_agents"] == 0
+    assert "preserved" in result["message"].lower()
+    assert db.leads["lead-1"]["deleted_at"] is None
+    assert db.leads["lead-2"]["deleted_at"] is None
+    assert db.agents["agent-1"]["deleted_at"] is None
+    assert db.agents["agent-2"]["deleted_at"] is None
+    assert db.buyers["buyer-1"]["deleted_at"] is None
+    # Retired-campaign pointers are detached safely.
+    assert db.leads["lead-1"]["list_id"] is None
+    assert db.agents["agent-1"]["list_id"] is None
+    assert db.buyers["buyer-1"]["list_id"] is None
+    # Members of other lists are untouched.
     assert db.leads["lead-other"]["deleted_at"] is None
+    assert db.leads["lead-other"]["list_id"] == "list-b"
     # The list itself is soft-deleted and its claim released.
     assert db.lists["list-a"]["deleted_at"] is not None
     assert db.lists["list-a"]["claimed_by_user_id"] is None
@@ -277,8 +284,13 @@ async def _already_trashed_members_not_double_counted():
 
     result = await service.delete_list("list-a", admin())
 
-    assert result["trashed_prospects"] == 1
+    # Neither soft-deleted nor live contacts are ever trashed by campaign
+    # deletion; nothing is counted as trashed.
+    assert result["trashed_prospects"] == 0
     assert result["trashed_agents"] == 0
+    assert db.leads["lead-1"]["deleted_at"] is None
+    assert db.leads["lead-2"]["deleted_at"] == "2026-08-01T00:00:00+00:00"
+    assert db.agents["agent-1"]["deleted_at"] == "2026-08-01T00:00:00+00:00"
 
 
 # Sync wrappers so the tests run under plain pytest (no pytest-asyncio dependency)

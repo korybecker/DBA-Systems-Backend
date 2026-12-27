@@ -54,11 +54,6 @@ from datetime import date, datetime, timedelta, timezone
 import asyncpg
 
 from buyers.service import BuyerService
-from core.ownership import (
-    ENTITY_AGENT,
-    ENTITY_BUYER,
-    auto_assign_ownership_if_unassigned,
-)
 from events.schemas import CreateEventRequest, UpdateEventRequest
 
 logger = logging.getLogger(__name__)
@@ -317,9 +312,8 @@ class EventService:
                 data, operator_id, organization_id, assignee_id,
                 actor_operator_id=actor_operator_id,
             )
-            await self._auto_own_relationship_on_followup(
-                data, organization_id, actor_operator_id
-            )
+            # Phase 1: creating/scheduling a follow-up NEVER establishes or
+            # transfers relationship ownership or changes relationship status.
             return result
 
         event_id = str(uuid.uuid4())
@@ -338,6 +332,14 @@ class EventService:
             assignee_id, actor_operator_id, now_utc,
         )
 
+        await self._record_followup_assignment(
+            event_id,
+            organization_id=organization_id,
+            previous_assigned_operator_id=None,
+            new_assigned_operator_id=assignee_id,
+            assigned_by_operator_id=actor_operator_id,
+            created_at=now_utc,
+        )
         row = await self.db.fetchrow(
             f"""
             SELECT {_EVENT_COLS}
@@ -345,39 +347,42 @@ class EventService:
             """,
             event_id
         )
-        await self._auto_own_relationship_on_followup(
-            data, organization_id, actor_operator_id
-        )
         return await self._attach_assignee_name(dict(row) if row else None)
 
-    async def _auto_own_relationship_on_followup(
+    async def _record_followup_assignment(
         self,
-        data: CreateEventRequest,
+        event_id: str,
+        *,
         organization_id: str | None,
-        actor_operator_id: str | None,
+        previous_assigned_operator_id: str | None,
+        new_assigned_operator_id: str | None,
+        assigned_by_operator_id: str | None,
+        operation_id: str | None = None,
+        created_at: str | None = None,
     ) -> None:
-        """Scheduling a substantive follow-up establishes ownership of an
-        unassigned agent/buyer relationship; never overwrites an existing owner."""
-        if not actor_operator_id:
-            return
-        if data.agent_id:
-            await auto_assign_ownership_if_unassigned(
-                self.db,
-                entity_type=ENTITY_AGENT,
-                entity_id=data.agent_id,
-                organization_id=organization_id,
-                actor_operator_id=actor_operator_id,
-                trigger_source="follow_up_created",
+        """Audit follow-up assignment/reassignment without touching ownership.
+
+        Reuses the existing event_assignment_history table (migration 089);
+        `events.operator_id` keeps the original creator, `assigned_by_operator_id`
+        the latest assigner, and `completed_by_operator_id` completion.
+        """
+        try:
+            await self.db.execute(
+                """
+                INSERT INTO event_assignment_history (
+                    id, event_id, previous_assignee_operator_id,
+                    new_assignee_operator_id, assigned_by_operator_id, assigned_at
+                ) VALUES ($1, $2, $3, $4, $5, $6)
+                """,
+                str(uuid.uuid4()),
+                event_id,
+                previous_assigned_operator_id,
+                new_assigned_operator_id,
+                assigned_by_operator_id,
+                created_at or datetime.now(timezone.utc).isoformat(),
             )
-        elif data.buyer_id:
-            await auto_assign_ownership_if_unassigned(
-                self.db,
-                entity_type=ENTITY_BUYER,
-                entity_id=data.buyer_id,
-                organization_id=organization_id,
-                actor_operator_id=actor_operator_id,
-                trigger_source="follow_up_created",
-            )
+        except Exception:
+            logger.debug("follow-up assignment history insert failed", exc_info=True)
 
     async def _create_recurring_series(
         self,

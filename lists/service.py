@@ -393,13 +393,24 @@ class ListClaimService:
                 if lst["id"] in SYSTEM_LIST_IDS:
                     raise SystemListProtectedError(lst["id"])
 
-                # Members are soft-deleted so the Trash pages can restore
-                # them; updated_at is stamped alongside for parity with the
-                # per-row soft-delete flows.
+                # Phase 1 (campaign deletion semantics): deleting/retiring a
+                # campaign NEVER deletes contacts, relationships, ownership,
+                # history or other memberships. Contacts pointing at the
+                # retired list as their legacy operational pointer are
+                # detached safely; durable memberships are deactivated with
+                # history preserved; the list itself is soft-deleted.
+                await conn.execute(
+                    """
+                    UPDATE campaign_memberships
+                    SET removed_at = $1, removal_reason = 'campaign_deleted'
+                    WHERE campaign_list_id = $2 AND removed_at IS NULL
+                    """,
+                    now, list_id,
+                )
                 prospects = await conn.execute(
                     """
                     UPDATE leads
-                    SET deleted_at = $1, updated_at = $1
+                    SET list_id = NULL, updated_at = $1
                     WHERE list_id = $2 AND deleted_at IS NULL
                     """,
                     now, list_id,
@@ -407,7 +418,7 @@ class ListClaimService:
                 agents = await conn.execute(
                     """
                     UPDATE agents
-                    SET deleted_at = $1, updated_at = $1
+                    SET list_id = NULL, updated_at = $1
                     WHERE list_id = $2 AND deleted_at IS NULL
                     """,
                     now, list_id,
@@ -415,7 +426,7 @@ class ListClaimService:
                 buyers = await conn.execute(
                     """
                     UPDATE buyers
-                    SET deleted_at = $1, updated_at = $1
+                    SET list_id = NULL, updated_at = $1
                     WHERE list_id = $2 AND deleted_at IS NULL
                     """,
                     now, list_id,
@@ -432,16 +443,19 @@ class ListClaimService:
                     now, list_id,
                 )
 
+        detached_total = int(prospects.split()[-1]) + int(agents.split()[-1]) + int(buyers.split()[-1])
         return {
             "list_id": lst["id"],
             "list_name": lst["name"],
-            "trashed_prospects": int(prospects.split()[-1]),
-            "trashed_agents": int(agents.split()[-1]),
-            "trashed_buyers": int(buyers.split()[-1]),
+            "trashed_prospects": 0,
+            "trashed_agents": 0,
             "message": (
-                f"Deleted list \"{lst['name']}\" and moved "
-                f"{int(prospects.split()[-1])} prospect(s), "
-                f"{int(agents.split()[-1])} agent(s), and "
-                f"{int(buyers.split()[-1])} buyer(s) to trash."
+                f"Deleted list \"{lst['name']}\". All contacts, relationships, "
+                f"ownership and history were preserved"
+                + (
+                    f"; {detached_total} contact(s) were detached from this retired campaign."
+                    if detached_total
+                    else "."
+                )
             ),
         }

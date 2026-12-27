@@ -19,6 +19,16 @@ import anyio
 import asyncpg
 
 from auth.service import AuthService
+from core.departments import (
+    DEPARTMENT_LABELS,
+    PRESETS,
+    RESPONSIBILITY_DEPARTMENT,
+    RESPONSIBILITY_LABELS,
+    responsibilities_for_departments,
+    validate_department,
+    validate_departments,
+    validate_responsibilities,
+)
 from core.deps import VALID_ROLES
 from facebook_leads.alerts import parse_sms_numbers
 from lists.service import ListClaimService
@@ -46,6 +56,205 @@ class SelfModificationError(Exception):
 
 class LastAdminError(Exception):
     """Raised when an update would remove the organization's last active admin."""
+
+
+class PresetChangeConfirmationRequiredError(ValueError):
+    """Raised when replacing customized responsibilities via a preset needs confirmation."""
+
+
+async def _load_affiliations(
+    db,
+    operator_ids: list[str],
+) -> dict[str, dict]:
+    """Bulk-load department memberships and responsibilities per operator."""
+    result: dict[str, dict] = {
+        op_id: {"departments": [], "responsibilities": []} for op_id in operator_ids
+    }
+    if not operator_ids:
+        return result
+    try:
+        dept_rows = await db.fetch(
+            """
+            SELECT operator_id, department_id
+            FROM operator_departments
+            WHERE operator_id = ANY($1::TEXT[])
+            ORDER BY department_id
+            """,
+            operator_ids,
+        )
+        for row in dept_rows:
+            entry = result.setdefault(
+                row["operator_id"], {"departments": [], "responsibilities": []}
+            )
+            entry["departments"].append(row["department_id"])
+    except Exception:
+        pass
+    try:
+        resp_rows = await db.fetch(
+            """
+            SELECT operator_id, responsibility_id
+            FROM operator_responsibilities
+            WHERE operator_id = ANY($1::TEXT[])
+            ORDER BY responsibility_id
+            """,
+            operator_ids,
+        )
+        for row in resp_rows:
+            entry = result.setdefault(
+                row["operator_id"], {"departments": [], "responsibilities": []}
+            )
+            entry["responsibilities"].append(row["responsibility_id"])
+    except Exception:
+        pass
+    return result
+
+
+def _affiliation_payload(
+    primary_department: Optional[str],
+    departments: list[str],
+    responsibilities: list[str],
+) -> dict:
+    ordered_departments = list(dict.fromkeys(departments))
+    if primary_department and primary_department not in ordered_departments:
+        ordered_departments.insert(0, primary_department)
+    return {
+        "primary_department": primary_department,
+        "primary_department_label": (
+            DEPARTMENT_LABELS.get(primary_department) if primary_department else None
+        ),
+        "departments": ordered_departments,
+        "department_labels": [
+            DEPARTMENT_LABELS.get(d, d) for d in ordered_departments
+        ],
+        "responsibilities": list(dict.fromkeys(responsibilities)),
+        "responsibility_labels": [
+            RESPONSIBILITY_LABELS.get(r, r) for r in dict.fromkeys(responsibilities)
+        ],
+    }
+
+
+def _resolve_affiliation_update(
+    *,
+    existing_primary: Optional[str],
+    existing_departments: list[str],
+    existing_responsibilities: list[str],
+    primary_department: Optional[str],
+    primary_department_set: bool,
+    additional_departments: Optional[list[str]],
+    responsibilities: Optional[list[str]],
+    responsibility_preset: Optional[str],
+    confirm_preset_change: bool,
+    require_primary: bool,
+) -> tuple[Optional[str], list[str], list[str]]:
+    """
+    Validate and resolve an operator's department/responsibility configuration.
+
+    - A preset expands to its default department + responsibility list unless
+      the caller explicitly supplies primary_department/responsibilities.
+    - Replacing existing customized responsibilities with a preset requires
+      confirm_preset_change=true.
+    - The primary department is always included in the memberships.
+    - Selecting responsibilities from other departments implicitly adds those
+      departments as memberships (multi-department employees are valid).
+    """
+    if responsibility_preset is not None:
+        preset = PRESETS.get(responsibility_preset)
+        if preset is None:
+            raise ValueError(
+                f"Unknown responsibility preset '{responsibility_preset}'."
+            )
+
+    primary = (
+        validate_department(primary_department)
+        if primary_department_set
+        else validate_department(existing_primary)
+    )
+    depts = (
+        validate_departments(additional_departments)
+        if additional_departments is not None
+        else list(existing_departments)
+    )
+    resp = (
+        validate_responsibilities(responsibilities)
+        if responsibilities is not None
+        else list(existing_responsibilities)
+    )
+
+    if responsibility_preset is not None:
+        preset = PRESETS[responsibility_preset]
+        preset_responsibilities = list(preset["responsibilities"])
+        existing_customized = bool(existing_responsibilities) and (
+            list(existing_responsibilities) != preset_responsibilities
+        )
+        explicitly_overriding = (
+            responsibilities is not None
+            or primary_department_set
+            or additional_departments is not None
+        )
+        if (
+            existing_customized
+            and not confirm_preset_change
+            and not explicitly_overriding
+        ):
+            raise PresetChangeConfirmationRequiredError(
+                "This employee has customized responsibilities. Confirm the preset "
+                "change to replace them."
+            )
+        if not primary_department_set:
+            primary = preset["default_department"]
+        if responsibilities is None:
+            resp = preset_responsibilities
+        if additional_departments is None:
+            depts = []
+
+    if primary is None:
+        if depts or resp or require_primary:
+            raise ValueError(
+                "A primary department is required for configured employees."
+            )
+        return None, [], []
+
+    # Primary department is always included in the memberships.
+    all_depts = [primary] + [d for d in depts if d != primary]
+    # Responsibilities imply membership in their owning department.
+    for resp_id in resp:
+        dept_id = RESPONSIBILITY_DEPARTMENT.get(resp_id)
+        if dept_id and dept_id not in all_depts:
+            all_depts.append(dept_id)
+    return primary, list(dict.fromkeys(all_depts)), list(dict.fromkeys(resp))
+
+
+async def _save_affiliations(
+    conn: asyncpg.Connection,
+    operator_id: str,
+    primary_department: Optional[str],
+    departments: list[str],
+    responsibilities: list[str],
+    now: str,
+) -> None:
+    await conn.execute(
+        "UPDATE operators SET primary_department = $1 WHERE id = $2",
+        primary_department,
+        operator_id,
+    )
+    await conn.execute(
+        "DELETE FROM operator_departments WHERE operator_id = $1", operator_id
+    )
+    await conn.execute(
+        "DELETE FROM operator_responsibilities WHERE operator_id = $1", operator_id
+    )
+    if departments:
+        await conn.executemany(
+            "INSERT INTO operator_departments (operator_id, department_id, created_at) "
+            "VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            [(operator_id, dept_id, now) for dept_id in departments],
+        )
+    if responsibilities:
+        await conn.executemany(
+            "INSERT INTO operator_responsibilities (operator_id, responsibility_id, created_at) "
+            "VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            [(operator_id, resp_id, now) for resp_id in responsibilities],
+        )
 
 
 # Administrative fields whose changes are recorded in admin_audit_log
@@ -269,6 +478,7 @@ class AdminService:
                    o.created_at, o.manager_id,
                    o.training_required, o.training_qualified_at,
                    o.training_requalification_required,
+                   o.primary_department,
                    TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name
             FROM operators o
             LEFT JOIN operators m ON m.id = o.manager_id
@@ -277,6 +487,9 @@ class AdminService:
             ORDER BY o.created_at ASC
             """,
             organization_id,
+        )
+        affiliations = await _load_affiliations(
+            self.db, [row["id"] for row in rows]
         )
 
         claim_rows = await self.db.fetch(
@@ -330,6 +543,11 @@ class AdminService:
                     "manager_name": emp.get("manager_name") or None,
                     "claimed_lists": claims_by_user.get(emp["id"], []),
                     "created_at": emp["created_at"],
+                    **_affiliation_payload(
+                        emp.get("primary_department"),
+                        affiliations.get(emp["id"], {}).get("departments", []),
+                        affiliations.get(emp["id"], {}).get("responsibilities", []),
+                    ),
                     **training,
                 }
             )
@@ -350,6 +568,10 @@ class AdminService:
         created_by_operator_id: Optional[str] = None,
         created_by_username: Optional[str] = None,
         program_ids: Optional[list[str]] = None,
+        primary_department: Optional[str] = None,
+        additional_departments: Optional[list[str]] = None,
+        responsibility_preset: Optional[str] = None,
+        responsibilities: Optional[list[str]] = None,
     ) -> dict:
         """Create an employee account in the admin's organization."""
         email = email.strip().lower()
@@ -358,6 +580,21 @@ class AdminService:
             raise ValueError("A valid email address is required.")
         if role not in VALID_ROLES:
             raise ValueError("Role must be admin, manager, or employee.")
+
+        resolved_primary, resolved_departments, resolved_responsibilities = (
+            _resolve_affiliation_update(
+                existing_primary=None,
+                existing_departments=[],
+                existing_responsibilities=[],
+                primary_department=primary_department,
+                primary_department_set=primary_department is not None,
+                additional_departments=additional_departments,
+                responsibilities=responsibilities,
+                responsibility_preset=responsibility_preset,
+                confirm_preset_change=True,
+                require_primary=True,
+            )
+        )
 
         existing = await self.db.fetchval(
             """
@@ -390,12 +627,13 @@ class AdminService:
                         id, username, password_hash, created_at, deleted_at,
                         email, first_name, last_name, role, organization_id,
                         is_active, prospect_dialer_access, agent_dialer_access,
-                        manager_id, buyer_dialer_access, training_required
+                        manager_id, buyer_dialer_access, training_required,
+                        primary_department
                     )
                     VALUES ($1, $2, $3, $4, NULL,
                             $5, $6, $7, $8, $9,
                             1, $10, $11, $12, $13,
-                            CASE WHEN $8 = 'admin' THEN 0 ELSE 1 END)
+                            CASE WHEN $8 = 'admin' THEN 0 ELSE 1 END, $14)
                     """,
                     operator_id, email, password_hash, now,
                     email, first_name.strip(), last_name.strip(), role, organization_id,
@@ -403,6 +641,15 @@ class AdminService:
                     1 if agent_dialer_access else 0,
                     manager_id,
                     1 if buyer_dialer_access else 0,
+                    resolved_primary,
+                )
+                await _save_affiliations(
+                    conn,
+                    operator_id,
+                    resolved_primary,
+                    resolved_departments,
+                    resolved_responsibilities,
+                    now,
                 )
                 if program_ids:
                     # New employee accounts are enrolled in mandatory training
@@ -435,6 +682,9 @@ class AdminService:
                         "receives_inbound_calls": True,
                         "training_required": role != "admin",
                         "program_ids": list(program_ids or []),
+                        "primary_department": resolved_primary,
+                        "departments": resolved_departments,
+                        "responsibilities": resolved_responsibilities,
                     },
                 )
 
@@ -486,8 +736,90 @@ class AdminService:
             "manager_name": manager_name,
             "claimed_lists": [],
             "created_at": now,
+            **_affiliation_payload(
+                resolved_primary, resolved_departments, resolved_responsibilities
+            ),
             **training_fields,
         }
+
+    async def get_deactivation_impact(
+        self, employee_id: str, organization_id: Optional[str] = None
+    ) -> dict:
+        """Counts of relationships/responsibilities that survive deactivation."""
+        row = await self.db.fetchrow(
+            """
+            SELECT id FROM operators
+            WHERE id = $1 AND deleted_at IS NULL
+              AND ($2::TEXT IS NULL OR organization_id = $2)
+            """,
+            employee_id,
+            organization_id,
+        )
+        if not row:
+            raise EmployeeNotFoundError(employee_id)
+        counts = {
+            "owned_agents": 0,
+            "owned_buyers": 0,
+            "assigned_leads": 0,
+            "assigned_prospects": 0,
+            "outstanding_follow_ups": 0,
+            "assigned_conversations": 0,
+        }
+        try:
+            counts["owned_agents"] = int(
+                await self.db.fetchval(
+                    "SELECT COUNT(*) FROM agents WHERE owner_operator_id = $1 "
+                    "AND deleted_at IS NULL",
+                    employee_id,
+                )
+                or 0
+            )
+            counts["owned_buyers"] = int(
+                await self.db.fetchval(
+                    "SELECT COUNT(*) FROM buyers WHERE assigned_representative_id = $1 "
+                    "AND deleted_at IS NULL",
+                    employee_id,
+                )
+                or 0
+            )
+            counts["assigned_leads"] = int(
+                await self.db.fetchval(
+                    "SELECT COUNT(*) FROM leads WHERE assigned_representative_id = $1 "
+                    "AND deleted_at IS NULL",
+                    employee_id,
+                )
+                or 0
+            )
+            counts["assigned_prospects"] = int(
+                await self.db.fetchval(
+                    "SELECT COUNT(*) FROM leads WHERE assigned_representative_id = $1 "
+                    "AND deleted_at IS NULL AND kanban_stage = 'Prospect'",
+                    employee_id,
+                )
+                or 0
+            )
+            counts["outstanding_follow_ups"] = int(
+                await self.db.fetchval(
+                    "SELECT COUNT(*) FROM events WHERE assigned_operator_id = $1 "
+                    "AND status = 'Pending' AND deleted_at IS NULL",
+                    employee_id,
+                )
+                or 0
+            )
+        except Exception:
+            pass
+        try:
+            counts["assigned_conversations"] = int(
+                await self.db.fetchval(
+                    "SELECT COUNT(*) FROM sms_conversations "
+                    "WHERE assigned_operator_id = $1 AND deleted_at IS NULL",
+                    employee_id,
+                )
+                or 0
+            )
+        except Exception:
+            pass
+        return {"employee_id": employee_id, **counts}
 
     async def update_employee(
         self,
@@ -506,6 +838,12 @@ class AdminService:
         program_ids: Optional[list[str]] = None,
         training_required: Optional[bool] = None,
         require_requalification: Optional[bool] = None,
+        primary_department: Optional[str] = None,
+        primary_department_set: bool = False,
+        additional_departments: Optional[list[str]] = None,
+        responsibility_preset: Optional[str] = None,
+        responsibilities: Optional[list[str]] = None,
+        confirm_preset_change: bool = False,
     ) -> dict:
         """
         Update an employee's activation state, role, scopes, or manager.
@@ -533,6 +871,7 @@ class AdminService:
                            o.agent_dialer_access, o.buyer_dialer_access,
                            o.receives_inbound_calls,
                            o.created_at, o.manager_id,
+                           o.primary_department,
                            TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name
                     FROM operators o
                     LEFT JOIN operators m ON m.id = o.manager_id
@@ -545,6 +884,39 @@ class AdminService:
                     raise EmployeeNotFoundError(employee_id)
 
                 emp = dict(row)
+                existing_affiliations = await _load_affiliations(
+                    conn, [employee_id]
+                )
+                existing_depts = existing_affiliations.get(employee_id, {}).get(
+                    "departments", []
+                ) or ([emp.get("primary_department")] if emp.get("primary_department") else [])
+                existing_resps = existing_affiliations.get(employee_id, {}).get(
+                    "responsibilities", []
+                )
+                affiliations_provided = (
+                    primary_department_set
+                    or additional_departments is not None
+                    or responsibility_preset is not None
+                    or responsibilities is not None
+                )
+                resolved_primary = emp.get("primary_department")
+                resolved_depts = list(existing_depts)
+                resolved_resps = list(existing_resps)
+                if affiliations_provided:
+                    resolved_primary, resolved_depts, resolved_resps = (
+                        _resolve_affiliation_update(
+                            existing_primary=emp.get("primary_department"),
+                            existing_departments=existing_depts,
+                            existing_responsibilities=existing_resps,
+                            primary_department=primary_department,
+                            primary_department_set=primary_department_set,
+                            additional_departments=additional_departments,
+                            responsibilities=responsibilities,
+                            responsibility_preset=responsibility_preset,
+                            confirm_preset_change=confirm_preset_change,
+                            require_primary=False,
+                        )
+                    )
 
                 new_is_active = emp["is_active"] if is_active is None else (1 if is_active else 0)
                 new_role = role if role is not None else (emp.get("role") or "admin")
@@ -617,12 +989,40 @@ class AdminService:
                     SET is_active = $1, role = $2,
                         prospect_dialer_access = $3, agent_dialer_access = $4,
                         buyer_dialer_access = $5,
-                        receives_inbound_calls = $6, manager_id = $7
+                        receives_inbound_calls = $6, manager_id = $7,
+                        primary_department = $9
                     WHERE id = $8
                     """,
                     new_is_active, new_role, new_prospect, new_agent, new_buyer,
                     new_receives_calls, new_manager_id, employee_id,
+                    resolved_primary,
                 )
+                if affiliations_provided:
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    await _save_affiliations(
+                        conn,
+                        employee_id,
+                        resolved_primary,
+                        resolved_depts,
+                        resolved_resps,
+                        now_iso,
+                    )
+                    audit_changes_affiliations = {
+                        "primary_department": {
+                            "from": emp.get("primary_department"),
+                            "to": resolved_primary,
+                        },
+                        "departments": {
+                            "from": existing_depts,
+                            "to": resolved_depts,
+                        },
+                        "responsibilities": {
+                            "from": existing_resps,
+                            "to": resolved_resps,
+                        },
+                    }
+                else:
+                    audit_changes_affiliations = {}
 
                 # Audit trail (Task 0.8 §13): record only actual changes to
                 # role, scopes, activation, manager assignment or call routing.
@@ -651,6 +1051,7 @@ class AdminService:
                             "from": previous_values[field],
                             "to": updated_values[field],
                         }
+                audit_changes.update(audit_changes_affiliations)
                 if audit_changes:
                     await _record_admin_audit(
                         conn,
@@ -664,8 +1065,39 @@ class AdminService:
                     )
 
                 # A deactivated caller must never keep lists locked.
-                if not new_is_active:
+                deactivated = not new_is_active and old_is_active
+                if deactivated:
                     await ListClaimService(self.db).release_all_for_operator(conn, employee_id)
+                    # Safely release unused contact reservations while
+                    # protecting genuinely in-progress calls (reservation has a
+                    # call_sid tied to an active call session).
+                    try:
+                        await conn.execute(
+                            """
+                            UPDATE contact_reservations cr
+                            SET status = 'released',
+                                released_at = $1,
+                                release_reason = 'operator_deactivated'
+                            WHERE cr.operator_id = $2
+                              AND cr.status = 'active'
+                              AND (
+                                  cr.call_sid IS NULL
+                                  OR NOT EXISTS (
+                                      SELECT 1 FROM active_call_sessions acs
+                                      WHERE acs.status = 'active'
+                                        AND acs.deleted_at IS NULL
+                                        AND acs.agent_call_sid = cr.call_sid
+                                  )
+                              )
+                            """,
+                            datetime.now(timezone.utc).isoformat(),
+                            employee_id,
+                        )
+                    except Exception:
+                        logger.debug(
+                            "reservation release on deactivation failed",
+                            exc_info=True,
+                        )
 
                 claim_rows = await conn.fetch(
                     """
@@ -761,6 +1193,9 @@ class AdminService:
                 for c in claim_rows
             ],
             "created_at": emp["created_at"],
+            **_affiliation_payload(
+                resolved_primary, resolved_depts, resolved_resps
+            ),
             **training_fields,
         }
 
