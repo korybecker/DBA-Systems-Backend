@@ -132,7 +132,7 @@ async def get_current_user(request: Request) -> dict:
         SELECT id, username, role, organization_id, is_active,
                first_name, last_name, email,
                prospect_dialer_access, agent_dialer_access,
-               buyer_dialer_access,
+               buyer_dialer_access, receives_inbound_calls,
                training_required, training_qualified_at,
                training_requalification_required
         FROM operators
@@ -182,6 +182,7 @@ async def get_current_user(request: Request) -> dict:
         "prospect_dialer_access": bool(operator["prospect_dialer_access"]),
         "agent_dialer_access": bool(operator["agent_dialer_access"]),
         "buyer_dialer_access": bool(operator.get("buyer_dialer_access", 0)),
+        "receives_inbound_calls": bool(operator.get("receives_inbound_calls", 0)),
         # DBA Academy onboarding state (migration 090). Existing accounts
         # default to training_required=0 so their access is unchanged.
         "training_required": training_required,

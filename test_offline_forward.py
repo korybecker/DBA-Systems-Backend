@@ -168,6 +168,29 @@ class MockDB:
         if "SELECT organization_id FROM leads WHERE id = $1" in q:
             lead = self.leads.get(str(params[0]))
             return {"organization_id": lead.get("organization_id")} if lead else None
+        # Phase 2A entity snapshot helper.
+        if "FROM leads l LEFT JOIN agents la" in q and "relationship_owner_operator_id" in q:
+            lead = self.leads.get(str(params[0]))
+            if not lead:
+                return None
+            return {
+                "organization_id": lead.get("organization_id"),
+                "relationship_owner_operator_id": None,
+                "contact_phone": lead.get("owner_phone"),
+                "contact_name": lead.get("owner_name") or lead.get("address"),
+            }
+        if "relationship_owner_operator_id" in q and "FROM agents WHERE id = $1" in q:
+            agent = self.agents.get(str(params[0]))
+            if not agent:
+                return None
+            return {
+                "organization_id": agent.get("organization_id"),
+                "relationship_owner_operator_id": None,
+                "contact_phone": agent.get("phone"),
+                "contact_name": agent.get("full_name"),
+            }
+        if "relationship_owner_operator_id" in q and "FROM buyers WHERE id = $1" in q:
+            return None
         if "SELECT organization_id FROM agents WHERE id = $1" in q:
             agent = self.agents.get(str(params[0]))
             return {"organization_id": agent.get("organization_id")} if agent else None
