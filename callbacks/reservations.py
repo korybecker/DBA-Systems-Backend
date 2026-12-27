@@ -71,21 +71,53 @@ class ReservationService:
         )
         await conn.execute(
             """
-            WITH released AS (
-                UPDATE contact_reservations
+            WITH candidates AS (
+                SELECT cr.id,
+                       cl.id AS call_log_id,
+                       cl.outbound_dispatch_state AS dispatch_state
+                FROM contact_reservations cr
+                LEFT JOIN call_logs cl
+                  ON cl.outbound_dispatch_reservation_id = cr.id
+                  OR (
+                      cl.outbound_dispatch_reservation_id IS NULL
+                      AND cr.initiation_call_sid IS NOT NULL
+                      AND cl.call_sid = cr.initiation_call_sid
+                  )
+                WHERE cr.status = 'active' AND cr.confirmed_at IS NULL
+                  AND cr.expires_at IS NOT NULL AND cr.expires_at <= $1
+                  AND ($2::TEXT IS NULL OR cr.organization_id = $2)
+            ),
+            transitioned AS (
+                UPDATE call_logs cl
+                SET outbound_dispatch_state = 'interrupted',
+                    outbound_dispatch_interrupted_at = COALESCE(cl.outbound_dispatch_interrupted_at, $1),
+                    outbound_dispatch_failure_reason = 'interrupted_dispatch'
+                FROM candidates c
+                WHERE cl.id = c.call_log_id
+                  AND cl.outbound_dispatch_state = 'dispatching'
+                RETURNING cl.id
+            ),
+            released AS (
+                UPDATE contact_reservations cr
                 SET status = 'released', released_at = $1, release_reason = 'expired',
                     initiation_call_sid = NULL, initiation_started_at = NULL
-                WHERE status = 'active' AND confirmed_at IS NULL
-                  AND expires_at IS NOT NULL AND expires_at <= $1
-                  AND ($2::TEXT IS NULL OR organization_id = $2)
-                RETURNING id
+                WHERE cr.id IN (
+                    SELECT c.id
+                    FROM candidates c
+                    WHERE c.call_log_id IS NULL
+                       OR c.dispatch_state IS NULL
+                       OR c.dispatch_state IN ('failed', 'initiating')
+                )
+                RETURNING cr.id
             )
             UPDATE call_logs cl
             SET outbound_dispatch_state = 'failed',
                 outbound_dispatch_failed_at = $1,
-                outbound_dispatch_failure_reason = 'abandoned_initiation'
-            WHERE cl.outbound_dispatch_state = 'initiating'
-              AND cl.outbound_dispatch_reservation_id IN (SELECT id FROM released)
+                outbound_dispatch_failure_reason = 'expired_before_dispatch'
+            FROM candidates c
+            WHERE cl.id = c.call_log_id
+              AND cl.outbound_dispatch_state = 'initiating'
+              AND c.id IN (SELECT id FROM released)
             """,
             now, organization_id,
         )
@@ -675,7 +707,7 @@ class ReservationService:
                     outbound_dispatch_failed_at = $1,
                     outbound_dispatch_failure_reason = $2
                 WHERE $4::BOOLEAN
-                  AND cl.outbound_dispatch_state = 'initiating'
+                  AND cl.outbound_dispatch_state IN ('initiating', 'dispatching')
                   AND cl.outbound_dispatch_reservation_id IN (SELECT id FROM released)
                 """,
                 _now_iso(), reason, reservation_id, clear_dispatch,
@@ -703,6 +735,39 @@ class ReservationService:
             )
             await target_conn.execute(
                 "DELETE FROM operator_call_occupancy WHERE call_sid = $1", call_sid
+            )
+            # Call termination is provider evidence that the call existed. If
+            # the dispatch was still pending/uncertain/interrupted, resolve it
+            # conservatively: a pre-dispatch claim becomes failed (no provider
+            # request was ever sent), while any potentially-sent claim becomes
+            # initiated so the same CallSid can never dial a second leg.
+            await target_conn.execute(
+                """
+                UPDATE call_logs
+                SET outbound_dispatch_state = CASE
+                        WHEN outbound_dispatch_state = 'initiating' THEN 'failed'
+                        ELSE 'initiated'
+                    END,
+                    outbound_dispatch_failed_at = CASE
+                        WHEN outbound_dispatch_state = 'initiating' THEN $1
+                        ELSE outbound_dispatch_failed_at
+                    END,
+                    outbound_dispatch_failure_reason = CASE
+                        WHEN outbound_dispatch_state = 'initiating' THEN $2
+                        ELSE NULL
+                    END,
+                    outbound_dispatch_initiated_at = CASE
+                        WHEN outbound_dispatch_state = 'initiating' THEN outbound_dispatch_initiated_at
+                        ELSE COALESCE(outbound_dispatch_initiated_at, $1)
+                    END,
+                    outbound_dispatch_reconciled_at = $1,
+                    outbound_dispatch_reconciliation_source = 'call_termination_webhook'
+                WHERE call_sid = $3
+                  AND outbound_dispatch_state IN (
+                      'initiating', 'dispatching', 'uncertain', 'interrupted'
+                  )
+                """,
+                now, reason, call_sid,
             )
 
         if conn is not None:
@@ -752,6 +817,30 @@ class ReservationService:
             # Confirmed live call protection: active outbound session or inbound
             # occupancy. Also covers an in-flight initiation whose call_sid has
             # not been confirmed yet (session is keyed by the agent call SID).
+            # An unconfirmed reservation whose durable dispatch outcome is
+            # uncertain/interrupted may use audited management release after
+            # expiry to clean up a ghost session; the dispatch guard itself
+            # stays blocked for the old CallSid.
+            dispatch_row = await target_conn.fetchrow(
+                """
+                SELECT id, outbound_dispatch_state
+                FROM call_logs
+                WHERE outbound_dispatch_reservation_id = $1
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                reservation_id,
+            )
+            dispatch_state = (dispatch_row or {}).get("outbound_dispatch_state")
+            dispatch_uncertain = dispatch_state in ("dispatching", "uncertain", "interrupted")
+            reservation_expired = bool(
+                res.get("expires_at") and res.get("expires_at") <= now
+            )
+            ghost_session_bypass = bool(
+                not res.get("confirmed_at")
+                and not res.get("call_sid")
+                and dispatch_uncertain
+                and reservation_expired
+            )
             live_call_sid = res.get("call_sid") or res.get("initiation_call_sid")
             live_session = await target_conn.fetchval(
                 """
@@ -769,7 +858,7 @@ class ReservationService:
                 """,
                 live_call_sid, now,
             ) if live_call_sid else None
-            if live_session or live_occupancy:
+            if live_occupancy or (live_session and not ghost_session_bypass):
                 raise ObligationConflict(
                     "This reservation belongs to a confirmed live call and cannot be force-released"
                 )
@@ -803,17 +892,52 @@ class ReservationService:
                 """,
                 reservation_id, now, reason, actor_operator_id, notes.strip(),
             )
-            if updated and res.get("initiation_call_sid") and not res.get("confirmed_at"):
+            if updated and dispatch_row and dispatch_state in (
+                "initiating", "dispatching", "uncertain", "interrupted"
+            ):
                 await target_conn.execute(
                     """
                     UPDATE call_logs
-                    SET outbound_dispatch_state = 'failed',
-                        outbound_dispatch_failed_at = $2,
-                        outbound_dispatch_failure_reason = $3
-                    WHERE outbound_dispatch_state = 'initiating'
-                      AND outbound_dispatch_reservation_id = $1
+                    SET outbound_dispatch_state = CASE
+                            WHEN outbound_dispatch_state = 'initiating' THEN 'failed'
+                            WHEN outbound_dispatch_state = 'dispatching' THEN 'interrupted'
+                            ELSE outbound_dispatch_state
+                        END,
+                        outbound_dispatch_failed_at = CASE
+                            WHEN outbound_dispatch_state = 'initiating' THEN $2
+                            ELSE outbound_dispatch_failed_at
+                        END,
+                        outbound_dispatch_failure_reason = CASE
+                            WHEN outbound_dispatch_state = 'initiating' THEN $3
+                            ELSE COALESCE(
+                                outbound_dispatch_failure_reason,
+                                'inconclusive_dispatch_audited_release'
+                            )
+                        END,
+                        outbound_dispatch_interrupted_at = CASE
+                            WHEN outbound_dispatch_state = 'dispatching'
+                                THEN COALESCE(outbound_dispatch_interrupted_at, $2)
+                            ELSE outbound_dispatch_interrupted_at
+                        END,
+                        outbound_dispatch_reconciled_at = $2,
+                        outbound_dispatch_reconciliation_source = 'management_audited_release',
+                        outbound_dispatch_resolved_by_operator_id = $4,
+                        outbound_dispatch_resolution_notes = $5
+                    WHERE outbound_dispatch_reservation_id = $1
+                      AND outbound_dispatch_state IN (
+                          'initiating', 'dispatching', 'uncertain', 'interrupted'
+                      )
                     """,
-                    reservation_id, now, reason,
+                    reservation_id, now, reason, actor_operator_id, notes.strip(),
+                )
+            if updated and ghost_session_bypass and res.get("initiation_call_sid"):
+                await target_conn.execute(
+                    """
+                    UPDATE active_call_sessions
+                    SET status = 'ended', ended_at = $2
+                    WHERE agent_call_sid = $1 AND status = 'active' AND deleted_at IS NULL
+                    """,
+                    res["initiation_call_sid"], now,
                 )
             return dict(updated)
 

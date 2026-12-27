@@ -63,7 +63,7 @@ from communications.eligibility import (
 )
 from communications.identity import CommunicationOrganizationService, PhoneIdentityService
 from callbacks.service import CallbackService, callback_workflow_enabled, get_ring_config
-from callbacks.reservations import DEFAULT_RESERVATION_TTL_SECONDS, ReservationService
+from callbacks.reservations import ReservationService
 from communications.obligations import ObligationConflict
 from core.lead_events import record_initial_stage
 
@@ -122,6 +122,61 @@ def _display_name(row: dict) -> str:
     """Operator display name: 'First Last', falling back to the username."""
     full = f"{row.get('first_name') or ''} {row.get('last_name') or ''}".strip()
     return full or row.get("username") or "Unknown"
+
+
+# ── Dispatch exception classification (Phase 2C uncertain outcomes) ──────────
+# A timeout or network error after the provider request was sent does NOT prove
+# the customer participant was not created: the provider may have accepted the
+# REST request before the response was lost. Only classify an exception as a
+# confirmed failure when it is clearly a request-shape/validation error or an
+# explicit provider rejection; everything else is uncertain and must be
+# reconciled against provider evidence before any retry is authorized.
+_AMBIGUOUS_DISPATCH_KEYWORDS = (
+    "timeout", "timed out", "time out", "deadline", "connection", "connect",
+    "reset", "broken pipe", "network", "socket", "ssl", "tls", "read error",
+    "gateway", "bad gateway", "service unavailable", "temporarily unavailable",
+    "upstream", "transport", "httpx", "urllib3", "requests", "502", "503",
+    "504", "408", "429", "stream", "incomplete", "eof",
+)
+_CONFIRMED_DISPATCH_KEYWORDS = (
+    "before customer leg", "pre-dispatch", "predispatch", "not dispatched",
+    "not sent", "validation", "invalid", "rejected", "bad request",
+    "unauthorized", "forbidden", "not found", "unprocessable", "400", "401",
+    "403", "404", "422",
+)
+
+
+def _classify_provider_dispatch_exception(exc: BaseException) -> tuple[str, str]:
+    """Return ``(outcome, reason)`` for an exception from participant create.
+
+    ``outcome`` is ``"failed"`` only when the error is a confirmed pre-dispatch
+    or provider-rejection failure that could not have created a customer leg;
+    otherwise ``"uncertain"`` (the request may have succeeded upstream).
+    """
+    status = getattr(exc, "status", None) or getattr(exc, "status_code", None)
+    try:
+        status_code = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status_code = None
+    if status_code is not None:
+        if status_code in (408, 425, 429) or status_code >= 500:
+            return "uncertain", f"provider_ambiguous_http_{status_code}"
+        if 400 <= status_code < 500:
+            return "failed", f"provider_rejected_http_{status_code}"
+
+    name = type(exc).__name__.lower()
+    text = str(exc).lower()
+    combined = f"{name} {text}"
+    if isinstance(
+        exc,
+        (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError),
+    ) or any(keyword in combined for keyword in _AMBIGUOUS_DISPATCH_KEYWORDS):
+        return "uncertain", "provider_response_ambiguous"
+    if isinstance(exc, (ValueError, TypeError, KeyError)):
+        return "failed", "provider_request_invalid"
+    if any(keyword in combined for keyword in _CONFIRMED_DISPATCH_KEYWORDS):
+        return "failed", "provider_rejected_before_dispatch"
+    return "uncertain", "provider_outcome_unknown"
 
 
 # Self-healing ceiling for the live-calls list. A session is flipped to
@@ -1082,10 +1137,17 @@ class CallService:
 </Response>"""
         return self._empty_twiml()
 
+    @staticmethod
+    def _execute_rowcount(status: object) -> int:
+        try:
+            return int(str(status).split()[-1])
+        except (ValueError, IndexError):
+            return 0
+
     async def _fail_outbound_dispatch(
         self, call_sid: str | None, reservation_id: str | None, reason: str
     ) -> None:
-        """Release only this request's uninitiated durable dispatch claim."""
+        """Mark a confirmed pre-dispatch/rejected claim as failed (retryable)."""
         if not call_sid:
             return
         await self.db.execute(
@@ -1095,12 +1157,386 @@ class CallService:
                 outbound_dispatch_failed_at = $3,
                 outbound_dispatch_failure_reason = $4
             WHERE call_sid = $1
-              AND outbound_dispatch_state = 'initiating'
+              AND outbound_dispatch_state IN ('initiating', 'dispatching')
               AND outbound_dispatch_reservation_id IS NOT DISTINCT FROM $2
             """,
             call_sid, reservation_id,
             datetime.now(timezone.utc).isoformat(), reason,
         )
+
+    async def _mark_outbound_dispatching(
+        self, db, call_sid: str, reservation_id: str | None
+    ) -> bool:
+        """Durably record that the provider request is about to be sent.
+
+        This commit MUST happen before the provider network call so a crash
+        after the provider accepted the participant leaves a non-retryable
+        ``dispatching`` marker instead of the pre-dispatch ``initiating`` state.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        result = await db.execute(
+            """
+            UPDATE call_logs
+            SET outbound_dispatch_state = 'dispatching',
+                outbound_dispatch_requested_at = $3
+            WHERE call_sid = $1
+              AND outbound_dispatch_state = 'initiating'
+              AND outbound_dispatch_reservation_id IS NOT DISTINCT FROM $2
+            """,
+            call_sid, reservation_id, now,
+        )
+        return self._execute_rowcount(result) > 0
+
+    async def _mark_dispatch_initiated_from_evidence(
+        self, agent_call_sid: str | None, source: str
+    ) -> None:
+        """Resolve a pending/uncertain dispatch when webhook evidence proves a leg."""
+        if not agent_call_sid:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        await self.db.execute(
+            """
+            UPDATE call_logs
+            SET outbound_dispatch_state = 'initiated',
+                outbound_dispatch_initiated_at = COALESCE(outbound_dispatch_initiated_at, $2),
+                outbound_dispatch_failed_at = NULL,
+                outbound_dispatch_failure_reason = NULL,
+                outbound_dispatch_reconciled_at = $2,
+                outbound_dispatch_reconciliation_source = $3
+            WHERE call_sid = $1
+              AND outbound_dispatch_state IN (
+                  'initiating', 'dispatching', 'uncertain', 'interrupted'
+              )
+            """,
+            agent_call_sid, now, source,
+        )
+
+    async def _end_sessions_for_agent_call_sid(
+        self, agent_call_sid: str | None, now: str
+    ) -> None:
+        if not agent_call_sid:
+            return
+        await self.db.execute(
+            """
+            UPDATE active_call_sessions
+            SET status = 'ended', ended_at = COALESCE(ended_at, $2)
+            WHERE agent_call_sid = $1 AND status = 'active' AND deleted_at IS NULL
+            """,
+            agent_call_sid, now,
+        )
+
+    @staticmethod
+    def _participant_field(participant: object, name: str):
+        if isinstance(participant, dict):
+            return participant.get(name)
+        value = getattr(participant, name, None)
+        if value is None and name == "to":
+            value = getattr(participant, "to", None)
+        return value
+
+    async def _provider_participant_evidence(
+        self, log: dict, session: dict | None
+    ) -> tuple[str, str, str | None, str]:
+        """Gather available provider evidence for a potentially-sent dispatch.
+
+        Returns ``(outcome, source, customer_call_sid, detail)`` where outcome
+        is ``leg_exists``, ``no_leg``, or ``inconclusive``.
+        """
+        if (log.get("provider_status") or "").lower() == "completed":
+            return "leg_exists", "call_log_provider_status", None, "call log completed"
+        if not session:
+            return (
+                "inconclusive", "no_session", None,
+                "No call session available for provider evidence lookup",
+            )
+        if session.get("customer_call_sid"):
+            return (
+                "leg_exists", "call_session_customer_call_sid",
+                session["customer_call_sid"], "customer leg SID recorded",
+            )
+        conference_ref = session.get("conference_sid") or f"conf_{session['id']}"
+        try:
+            participants_api = self.twilio.client.conferences(conference_ref).participants
+            list_fn = getattr(participants_api, "list", None)
+            if not callable(list_fn):
+                return (
+                    "inconclusive", "provider_list_unavailable", None,
+                    "Provider participants list API unavailable",
+                )
+            items = await asyncio.to_thread(lambda: list(list_fn()))
+        except Exception as exc:
+            return (
+                "inconclusive", "provider_list_failed", None,
+                f"{type(exc).__name__}: {exc}"[:200],
+            )
+        target_key = log.get("to_phone_key") or log.get("contact_phone_key")
+        agent_sid = session.get("agent_call_sid")
+        for item in items:
+            call_sid_val = self._participant_field(item, "call_sid")
+            if call_sid_val and agent_sid and call_sid_val == agent_sid:
+                continue
+            to_val = self._participant_field(item, "to")
+            to_key = phone_key(str(to_val)) if to_val else None
+            if target_key and to_key and to_key != target_key:
+                continue
+            status = str(self._participant_field(item, "status") or "").lower()
+            return (
+                "leg_exists", "provider_participants", call_sid_val,
+                f"participant present (status={status or 'unknown'})",
+            )
+        return (
+            "no_leg", "provider_participants_empty", None,
+            f"{len(items)} participant(s), no customer participant found",
+        )
+
+    async def reconcile_outbound_dispatch(
+        self, call_sid: str, *, reason: str = "reconcile"
+    ) -> dict:
+        """Reconcile an uncertain/interrupted dispatch using provider evidence.
+
+        - Confirmed leg existence -> ``initiated`` (same CallSid never redials);
+          an expired stale reservation/session is released so contacts are not
+          permanently stranded, while a fresh reservation is confirmed.
+        - Provider evidence proves no leg -> ``failed`` + release; the same
+          CallSid may be legitimately retried.
+        - Inconclusive -> stays ``uncertain``/``interrupted``; reservation stays
+          protected and no redispatch is authorized. Management audited release
+          is the explicit recovery mechanism for this case.
+        """
+        row = await self.db.fetchrow(
+            "SELECT * FROM call_logs WHERE call_sid = $1", call_sid
+        )
+        if not row:
+            return {"status": "not_found", "state": None, "call_sid": call_sid}
+        log = dict(row)
+        state = log.get("outbound_dispatch_state")
+        now = datetime.now(timezone.utc).isoformat()
+        if state in (None, "failed", "initiated"):
+            return {
+                "status": state or "none", "state": state,
+                "call_sid": call_sid, "reason": reason,
+            }
+
+        reservation = None
+        reservation_id = log.get("outbound_dispatch_reservation_id")
+        if reservation_id:
+            res_row = await self.db.fetchrow(
+                "SELECT * FROM contact_reservations WHERE id = $1", reservation_id
+            )
+            reservation = dict(res_row) if res_row else None
+
+        if state == "initiating":
+            res_active = bool(reservation and reservation.get("status") == "active")
+            res_unexpired = bool(
+                res_active
+                and reservation.get("expires_at")
+                and reservation["expires_at"] > now
+            )
+            if res_unexpired:
+                return {
+                    "status": "in_progress", "state": state, "call_sid": call_sid,
+                    "reason": reason,
+                }
+            await self.db.execute(
+                """
+                UPDATE call_logs
+                SET outbound_dispatch_state = 'failed',
+                    outbound_dispatch_failed_at = $2,
+                    outbound_dispatch_failure_reason = 'abandoned_before_dispatch',
+                    outbound_dispatch_reconciled_at = $2,
+                    outbound_dispatch_reconciliation_source = 'pre_dispatch_expiry'
+                WHERE call_sid = $1
+                  AND outbound_dispatch_state = 'initiating'
+                """,
+                call_sid, now,
+            )
+            if res_active and reservation_id:
+                await ReservationService(self.db).release_unused_by_id(
+                    reservation_id,
+                    reason="abandoned_before_dispatch",
+                    clear_dispatch=False,
+                )
+            return {
+                "status": "reconciled_no_leg", "state": "failed",
+                "call_sid": call_sid, "reason": reason,
+            }
+
+        if state not in ("dispatching", "uncertain", "interrupted"):
+            return {
+                "status": "noop", "state": state,
+                "call_sid": call_sid, "reason": reason,
+            }
+
+        session = await self.db.fetchrow(
+            """
+            SELECT * FROM active_call_sessions
+            WHERE agent_call_sid = $1 AND deleted_at IS NULL
+            ORDER BY started_at DESC LIMIT 1
+            """,
+            call_sid,
+        )
+        session_row = dict(session) if session else None
+
+        if (
+            state == "dispatching"
+            and reservation
+            and reservation.get("status") == "active"
+            and reservation.get("expires_at")
+            and reservation["expires_at"] > now
+        ):
+            return {
+                "status": "in_progress", "state": state,
+                "call_sid": call_sid, "reason": reason,
+            }
+
+        outcome, source, customer_sid, detail = (
+            await self._provider_participant_evidence(log, session_row)
+        )
+        if outcome == "leg_exists":
+            await self.db.execute(
+                """
+                UPDATE call_logs
+                SET outbound_dispatch_state = 'initiated',
+                    outbound_dispatch_initiated_at = COALESCE(outbound_dispatch_initiated_at, $2),
+                    outbound_dispatch_failed_at = NULL,
+                    outbound_dispatch_failure_reason = NULL,
+                    outbound_dispatch_reconciled_at = $2,
+                    outbound_dispatch_reconciliation_source = $3
+                WHERE call_sid = $1
+                  AND outbound_dispatch_state IN (
+                      'dispatching', 'uncertain', 'interrupted'
+                  )
+                """,
+                call_sid, now, source,
+            )
+            if session_row and customer_sid:
+                await self.set_customer_call_sid(session_row["id"], customer_sid)
+            if (
+                reservation
+                and reservation.get("status") == "active"
+                and not reservation.get("confirmed_at")
+                and reservation_id
+            ):
+                expired = bool(
+                    reservation.get("expires_at")
+                    and reservation["expires_at"] <= now
+                )
+                if expired:
+                    await ReservationService(self.db).release_unused_by_id(
+                        reservation_id,
+                        reason="reconciled_existing_leg",
+                        clear_dispatch=False,
+                    )
+                    await self._end_sessions_for_agent_call_sid(call_sid, now)
+                else:
+                    await ReservationService(self.db).confirm_started(
+                        call_sid=call_sid, reservation_id=reservation_id
+                    )
+            return {
+                "status": "reconciled_existing_leg", "state": "initiated",
+                "source": source, "customer_call_sid": customer_sid,
+                "detail": detail, "call_sid": call_sid, "reason": reason,
+            }
+
+        if outcome == "no_leg":
+            await self.db.execute(
+                """
+                UPDATE call_logs
+                SET outbound_dispatch_state = 'failed',
+                    outbound_dispatch_failed_at = $2,
+                    outbound_dispatch_failure_reason = 'provider_evidence_no_leg',
+                    outbound_dispatch_reconciled_at = $2,
+                    outbound_dispatch_reconciliation_source = $3
+                WHERE call_sid = $1
+                  AND outbound_dispatch_state IN (
+                      'dispatching', 'uncertain', 'interrupted'
+                  )
+                """,
+                call_sid, now, source,
+            )
+            if (
+                reservation
+                and reservation.get("status") == "active"
+                and not reservation.get("confirmed_at")
+                and reservation_id
+            ):
+                await ReservationService(self.db).release_unused_by_id(
+                    reservation_id,
+                    reason="provider_evidence_no_leg",
+                    clear_dispatch=False,
+                )
+            if session_row and session_row.get("status") == "active":
+                await self.close_active_call(session_row["id"])
+            return {
+                "status": "reconciled_no_leg", "state": "failed",
+                "source": source, "detail": detail,
+                "call_sid": call_sid, "reason": reason,
+            }
+
+        # Inconclusive: never rewrite to failed and never release the
+        # reservation because the provider request may have succeeded.
+        new_state = state
+        if state == "dispatching":
+            await self.db.execute(
+                """
+                UPDATE call_logs
+                SET outbound_dispatch_state = 'interrupted',
+                    outbound_dispatch_interrupted_at = COALESCE(outbound_dispatch_interrupted_at, $2),
+                    outbound_dispatch_failure_reason = 'interrupted_dispatch'
+                WHERE call_sid = $1
+                  AND outbound_dispatch_state = 'dispatching'
+                """,
+                call_sid, now,
+            )
+            new_state = "interrupted"
+        return {
+            "status": "inconclusive", "state": new_state,
+            "source": source, "detail": detail,
+            "call_sid": call_sid, "reason": reason,
+        }
+
+    async def _precheck_outbound_dispatch_guard(self, call_sid: str) -> str:
+        """Consult the durable dispatch record before reservation/eligibility.
+
+        Returns ``proceed`` only when no potentially-successful provider request
+        exists for this CallSid, or reconciliation has proven no leg was created.
+        """
+        row = await self.db.fetchrow(
+            "SELECT * FROM call_logs WHERE call_sid = $1", call_sid
+        )
+        if not row:
+            return "proceed"
+        data = dict(row)
+        state = data.get("outbound_dispatch_state")
+        if not state or state in ("failed", "initiating"):
+            return "proceed"
+        if state == "initiated":
+            return "duplicate"
+        if state in ("dispatching", "uncertain", "interrupted"):
+            reservation = None
+            reservation_id = data.get("outbound_dispatch_reservation_id")
+            if reservation_id:
+                res_row = await self.db.fetchrow(
+                    "SELECT * FROM contact_reservations WHERE id = $1", reservation_id
+                )
+                reservation = dict(res_row) if res_row else None
+            now = datetime.now(timezone.utc).isoformat()
+            in_flight = bool(
+                state == "dispatching"
+                and reservation
+                and reservation.get("status") == "active"
+                and reservation.get("expires_at")
+                and reservation["expires_at"] > now
+            )
+            if in_flight:
+                return "duplicate"
+            result = await self.reconcile_outbound_dispatch(
+                call_sid, reason="retry_precheck"
+            )
+            if result.get("state") == "failed":
+                return "proceed"
+            return "duplicate"
+        return "duplicate"
 
     async def prepare_outbound_call(
         self,
@@ -1118,6 +1554,16 @@ class CallService:
         create the initial call_logs record, and return the bridging TwiML.
         """
         db = self.db
+        # Durable dispatch guard: consult any existing record for this agent
+        # CallSid before touching eligibility or reservations. Both confirmed
+        # successes and unresolved possibly-successful dispatches are blocked
+        # here; only provider evidence proving no leg (or an audited management
+        # override recorded on the dispatch row) can turn a pending claim into
+        # a retryable `failed` state.
+        if call_sid:
+            guard_action = await self._precheck_outbound_dispatch_guard(call_sid)
+            if guard_action == "duplicate":
+                return await self._duplicate_outbound_twiml(call_sid)
         callback_obligation_ready = False
         callback_phone: str | None = None
         callback_operator_uuid: str | None = None
@@ -1132,6 +1578,22 @@ class CallService:
                     )
                 except Exception:
                     logger.exception("Failed to release callback reservation after %s", reason)
+
+        async def _record_callback_attempt() -> None:
+            if callback_obligation_ready and callback_obligation_id and call_sid:
+                call_row = await db.fetchrow(
+                    "SELECT id, organization_id FROM call_logs WHERE call_sid = $1",
+                    call_sid,
+                )
+                if call_row:
+                    await CallbackService(db).record_callback_attempt(
+                        obligation_id=callback_obligation_id,
+                        call_log_id=str(call_row["id"]),
+                        call_sid=call_sid,
+                        actor_operator_id=callback_operator_uuid,
+                        organization_id=call_row.get("organization_id")
+                        or (scope_row or {}).get("organization_id"),
+                    )
         active_numbers = self.twilio.get_active_caller_ids()
         caller_id = None
 
@@ -1516,13 +1978,9 @@ class CallService:
             # Durable dispatch guard: a previously initiated call SID must never
             # dial a second customer leg, even after its reservation is released
             # and its conference ended. The claim is atomic on the unique
-            # call_logs.call_sid row; it is cleared only by a verified
-            # pre-initiation failure/abandonment, and an 'initiated' claim is
-            # permanent.
-            stale_cutoff = (
-                datetime.now(timezone.utc)
-                - timedelta(seconds=DEFAULT_RESERVATION_TTL_SECONDS)
-            ).isoformat()
+            # call_logs.call_sid row; only confirmed pre-dispatch/provider
+            # rejection failures become retryable `failed`; potentially-sent or
+            # ambiguous attempts are never reclaimed by elapsed time alone.
             duplicate_dispatch = False
             # Call-log upsert and the agent's last-contacted stamp are one unit
             # of work (a crash between them leaves "Last Contacted" stale on an
@@ -1559,20 +2017,31 @@ class CallService:
                         outbound_dispatch_state = 'initiating',
                         outbound_dispatch_reservation_id = EXCLUDED.outbound_dispatch_reservation_id,
                         outbound_dispatch_claimed_at = EXCLUDED.outbound_dispatch_claimed_at,
+                        outbound_dispatch_requested_at = NULL,
+                        outbound_dispatch_uncertain_at = NULL,
+                        outbound_dispatch_interrupted_at = NULL,
                         outbound_dispatch_initiated_at = NULL,
                         outbound_dispatch_failed_at = NULL,
-                        outbound_dispatch_failure_reason = NULL
+                        outbound_dispatch_failure_reason = NULL,
+                        outbound_dispatch_reconciled_at = NULL,
+                        outbound_dispatch_reconciliation_source = NULL,
+                        outbound_dispatch_resolved_by_operator_id = NULL,
+                        outbound_dispatch_resolution_notes = NULL
                     WHERE call_logs.outbound_dispatch_state IS NULL
                        OR call_logs.outbound_dispatch_state = 'failed'
                        OR (
                            call_logs.outbound_dispatch_state = 'initiating'
                            AND (
-                               call_logs.outbound_dispatch_claimed_at IS NULL
-                               OR call_logs.outbound_dispatch_claimed_at <= $17
+                               call_logs.outbound_dispatch_reservation_id IS NULL
+                               OR NOT EXISTS (
+                                   SELECT 1 FROM contact_reservations cr
+                                   WHERE cr.id = call_logs.outbound_dispatch_reservation_id
+                                     AND cr.status = 'active'
+                               )
                            )
                        )
                     RETURNING id
-                """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, str(buyer_id) if buyer_id else None, operator_id, now, effective_org, contact_phone, contact_phone_key, contact_name_snapshot, phone_key(caller_id) if caller_id else None, phone_key(to_number) if to_number else None, initiated_by, owner_at_call, reservation_id, stale_cutoff)
+                """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, str(buyer_id) if buyer_id else None, operator_id, now, effective_org, contact_phone, contact_phone_key, contact_name_snapshot, phone_key(caller_id) if caller_id else None, phone_key(to_number) if to_number else None, initiated_by, owner_at_call, reservation_id)
 
                 if claimed_row is None:
                     duplicate_dispatch = True
@@ -1675,6 +2144,7 @@ class CallService:
         )
         provider_attempted = bool(to_number and self.twilio.is_configured())
         customer_leg_initiated = False
+        dispatch_requested = False
         if provider_attempted:
             try:
                 # AMD + the voicemail drop are armed only for PROSPECT calls in
@@ -1748,6 +2218,24 @@ class CallService:
                     participant_params["record"] = True
                     participant_params["recording_status_callback"] = f"{base_url}{recording_callback}"
 
+                # Durable in-flight marker MUST commit BEFORE the provider
+                # network call. A crash after the provider accepted the leg then
+                # leaves `dispatching` (potentially successful), never the
+                # pre-dispatch `initiating` state.
+                if call_sid:
+                    marked = await self._mark_outbound_dispatching(
+                        db, call_sid, reservation_id
+                    )
+                    if not marked:
+                        if reservation_id:
+                            await reservation_service.release_unused_by_id(
+                                reservation_id,
+                                reason="dispatch_claim_lost",
+                                clear_dispatch=False,
+                            )
+                        return await self._duplicate_outbound_twiml(call_sid)
+                dispatch_requested = True
+
                 # The Twilio REST SDK is synchronous — run the participant
                 # dial in a worker thread so the event loop is never blocked on
                 # the network round-trip (AGENTS.md async rule).
@@ -1766,7 +2254,8 @@ class CallService:
                             outbound_dispatch_initiated_at = $2,
                             outbound_dispatch_failed_at = NULL,
                             outbound_dispatch_failure_reason = NULL
-                        WHERE call_sid = $1 AND outbound_dispatch_state = 'initiating'
+                        WHERE call_sid = $1
+                          AND outbound_dispatch_state IN ('initiating', 'dispatching')
                         """,
                         call_sid, datetime.now(timezone.utc).isoformat(),
                     )
@@ -1775,39 +2264,94 @@ class CallService:
                         call_sid=call_sid,
                         reservation_id=reservation_id,
                     )
-                if callback_obligation_ready and callback_obligation_id and call_sid:
-                    call_row = await db.fetchrow(
-                        "SELECT id, organization_id FROM call_logs WHERE call_sid = $1",
-                        call_sid,
-                    )
-                    if call_row:
-                        await CallbackService(db).record_callback_attempt(
-                            obligation_id=callback_obligation_id,
-                            call_log_id=str(call_row["id"]),
-                            call_sid=call_sid,
-                            actor_operator_id=callback_operator_uuid,
-                            organization_id=call_row.get("organization_id")
-                            or (scope_row or {}).get("organization_id"),
-                        )
-            except Exception:
+                await _record_callback_attempt()
+            except Exception as exc:
                 logger.exception(
                     "[ERROR] Failed to dial customer participant into conference (CallSid: %s)",
                     call_sid,
                 )
-                await self.close_active_call(call_id)
-                if not customer_leg_initiated:
-                    # Verified provider pre-initiation failure: release the
-                    # unused hold and clear the matching durable claim so the
-                    # same call SID can be legitimately retried.
+                if not dispatch_requested or not call_sid:
+                    # Failure happened before the provider request was sent (or
+                    # legacy no-CallSid path): confirmed pre-dispatch failure.
+                    await self.close_active_call(call_id)
                     if reservation_id:
                         await reservation_service.release_unused_by_id(
                             reservation_id, reason="provider_dial_failed"
                         )
                     elif call_sid:
                         await self._fail_outbound_dispatch(
-                            call_sid, None, "provider_dial_failed"
+                            call_sid, reservation_id, "provider_dial_failed"
                         )
-                await _release_cb_reservation("provider_dial_failed")
+                    await _release_cb_reservation("provider_dial_failed")
+                elif customer_leg_initiated:
+                    # Provider leg exists and its success marker is durable;
+                    # post-initiation bookkeeping failed. Never release the
+                    # reservation/dispatch guard for a live customer leg.
+                    await self.close_active_call(call_id)
+                    await _release_cb_reservation("provider_post_initiation_failed")
+                else:
+                    outcome, reason = _classify_provider_dispatch_exception(exc)
+                    if outcome == "failed":
+                        # Confirmed provider rejection/request-shape failure: no
+                        # customer leg was created, safe to retry same CallSid.
+                        await self.close_active_call(call_id)
+                        if reservation_id:
+                            await reservation_service.release_unused_by_id(
+                                reservation_id, reason=reason
+                            )
+                        else:
+                            await self._fail_outbound_dispatch(
+                                call_sid, reservation_id, reason
+                            )
+                        await _release_cb_reservation(reason)
+                    else:
+                        # Ambiguous provider response (timeout/network/5xx):
+                        # the request may have succeeded. Persist `uncertain`,
+                        # keep the reservation protected, and reconcile against
+                        # provider evidence before any retry is allowed.
+                        now_iso = datetime.now(timezone.utc).isoformat()
+                        await db.execute(
+                            """
+                            UPDATE call_logs
+                            SET outbound_dispatch_state = 'uncertain',
+                                outbound_dispatch_uncertain_at = $2,
+                                outbound_dispatch_failure_reason = $3
+                            WHERE call_sid = $1
+                              AND outbound_dispatch_state IN ('initiating', 'dispatching')
+                              AND outbound_dispatch_reservation_id IS NOT DISTINCT FROM $4
+                            """,
+                            call_sid, now_iso, reason, reservation_id,
+                        )
+                        reconciled = await self.reconcile_outbound_dispatch(
+                            call_sid, reason="provider_exception"
+                        )
+                        if reconciled.get("state") == "initiated":
+                            # Provider evidence confirmed the customer leg exists:
+                            # complete success bookkeeping, never redial.
+                            customer_leg_initiated = True
+                            try:
+                                if reservation_id:
+                                    await reservation_service.confirm_started(
+                                        call_sid=call_sid,
+                                        reservation_id=reservation_id,
+                                    )
+                                await _record_callback_attempt()
+                            except Exception:
+                                logger.exception(
+                                    "Post-reconciliation bookkeeping failed for CallSid %s",
+                                    call_sid,
+                                )
+                        elif reconciled.get("state") == "failed":
+                            # Provider evidence proved no leg exists (already
+                            # released by reconciliation); clean local state.
+                            await self.close_active_call(call_id)
+                            await _release_cb_reservation(reason)
+                        else:
+                            logger.warning(
+                                "[DISPATCH UNCERTAIN] CallSid %s outcome unresolved (%s); "
+                                "reservation retained and redispatch blocked",
+                                call_sid, reconciled.get("status"),
+                            )
 
         if not provider_attempted:
             if reservation_id:
@@ -1817,7 +2361,7 @@ class CallService:
                 )
             elif call_sid:
                 await self._fail_outbound_dispatch(
-                    call_sid, None, "provider_not_configured"
+                    call_sid, reservation_id, "provider_not_configured"
                 )
         # 4. Return the browser TwiML: operator enters the conference silently and hears the early_media ringing
         return f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -3295,6 +3839,9 @@ class CallService:
             await self.set_conference_sid(call_id, conference_sid)
         elif event == "participant-join" and call_sid and call_sid != session.get("agent_call_sid"):
             await self.set_customer_call_sid(call_id, call_sid)
+            await self._mark_dispatch_initiated_from_evidence(
+                session.get("agent_call_sid"), "conference_participant_join"
+            )
         elif event == "conference-end":
             await self.close_active_call(call_id)
             try:
@@ -3347,6 +3894,12 @@ class CallService:
         # machine that was dropped before its early media bridged).
         if call_sid and not session.get("customer_call_sid"):
             await self.set_customer_call_sid(str(call_id), call_sid)
+        # A completed customer-leg status callback is provider evidence that a
+        # customer leg existed; resolve any pending/uncertain dispatch marker
+        # to initiated so that CallSid can never redial.
+        await self._mark_dispatch_initiated_from_evidence(
+            session.get("agent_call_sid"), "customer_call_status_completed"
+        )
 
         # Talk time: the completed customer leg carries CallDuration. The
         # call_logs row is keyed by the BROWSER leg's CallSid (agent_call_sid),

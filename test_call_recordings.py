@@ -635,6 +635,8 @@ class MockDB:
                 }
                 self.call_logs[sid] = row
             return "INSERT 0 1"
+        if q.startswith("UPDATE call_logs SET outbound_dispatch_state"):
+            return "UPDATE 1"
         # Real talk-time capture (handle_customer_call_status for outbound,
         # handle_voice_fallback for an answered inbound call): record the
         # (duration, call_sid) pair so tests can assert it.

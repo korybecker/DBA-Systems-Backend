@@ -195,10 +195,19 @@ class DialerQueueService:
         """
         await conn.execute(
             """
-            WITH expired AS (
-                UPDATE contact_reservations cr
-                SET status = 'expired', released_at = $1, release_reason = 'expired',
-                    initiation_call_sid = NULL, initiation_started_at = NULL
+            WITH candidates AS (
+                SELECT cr.id,
+                       cr.confirmed_at,
+                       cl.id AS call_log_id,
+                       cl.outbound_dispatch_state AS dispatch_state
+                FROM contact_reservations cr
+                LEFT JOIN call_logs cl
+                  ON cl.outbound_dispatch_reservation_id = cr.id
+                  OR (
+                      cl.outbound_dispatch_reservation_id IS NULL
+                      AND cr.initiation_call_sid IS NOT NULL
+                      AND cl.call_sid = cr.initiation_call_sid
+                  )
                 WHERE cr.status = 'active'
                   AND cr.expires_at <= $1
                   AND NOT EXISTS (
@@ -216,14 +225,39 @@ class DialerQueueService:
                             )
                         )
                   )
-                RETURNING id
+            ),
+            transitioned AS (
+                UPDATE call_logs cl
+                SET outbound_dispatch_state = 'interrupted',
+                    outbound_dispatch_interrupted_at = COALESCE(cl.outbound_dispatch_interrupted_at, $1),
+                    outbound_dispatch_failure_reason = 'interrupted_dispatch'
+                FROM candidates c
+                WHERE cl.id = c.call_log_id
+                  AND cl.outbound_dispatch_state = 'dispatching'
+                RETURNING cl.id
+            ),
+            expired AS (
+                UPDATE contact_reservations cr
+                SET status = 'expired', released_at = $1, release_reason = 'expired',
+                    initiation_call_sid = NULL, initiation_started_at = NULL
+                WHERE cr.id IN (
+                    SELECT c.id
+                    FROM candidates c
+                    WHERE c.confirmed_at IS NOT NULL
+                       OR c.call_log_id IS NULL
+                       OR c.dispatch_state IS NULL
+                       OR c.dispatch_state IN ('failed', 'initiating')
+                )
+                RETURNING cr.id
             )
             UPDATE call_logs cl
             SET outbound_dispatch_state = 'failed',
                 outbound_dispatch_failed_at = $1,
-                outbound_dispatch_failure_reason = 'abandoned_initiation'
-            WHERE cl.outbound_dispatch_state = 'initiating'
-              AND cl.outbound_dispatch_reservation_id IN (SELECT id FROM expired)
+                outbound_dispatch_failure_reason = 'expired_before_dispatch'
+            FROM candidates c
+            WHERE cl.id = c.call_log_id
+              AND cl.outbound_dispatch_state = 'initiating'
+              AND c.id IN (SELECT id FROM expired)
             """,
             now_iso,
         )
@@ -1194,6 +1228,7 @@ class DialerQueueService:
         """Release the reservation attached to a call when the call ends."""
         if not call_sid:
             return
+        now_iso = _now().isoformat()
         await self.db.execute(
             """
             UPDATE contact_reservations
@@ -1201,10 +1236,38 @@ class DialerQueueService:
                 initiation_call_sid = NULL, initiation_started_at = NULL
             WHERE (call_sid = $3 OR initiation_call_sid = $3) AND status = 'active'
             """,
-            _now().isoformat(), reason, call_sid,
+            now_iso, reason, call_sid,
         )
         await self.db.execute(
             "DELETE FROM operator_call_occupancy WHERE call_sid = $1", call_sid
+        )
+        await self.db.execute(
+            """
+            UPDATE call_logs
+            SET outbound_dispatch_state = CASE
+                    WHEN outbound_dispatch_state = 'initiating' THEN 'failed'
+                    ELSE 'initiated'
+                END,
+                outbound_dispatch_failed_at = CASE
+                    WHEN outbound_dispatch_state = 'initiating' THEN $1
+                    ELSE outbound_dispatch_failed_at
+                END,
+                outbound_dispatch_failure_reason = CASE
+                    WHEN outbound_dispatch_state = 'initiating' THEN $2
+                    ELSE NULL
+                END,
+                outbound_dispatch_initiated_at = CASE
+                    WHEN outbound_dispatch_state = 'initiating' THEN outbound_dispatch_initiated_at
+                    ELSE COALESCE(outbound_dispatch_initiated_at, $1)
+                END,
+                outbound_dispatch_reconciled_at = $1,
+                outbound_dispatch_reconciliation_source = 'call_termination_webhook'
+            WHERE call_sid = $3
+              AND outbound_dispatch_state IN (
+                  'initiating', 'dispatching', 'uncertain', 'interrupted'
+              )
+            """,
+            now_iso, reason, call_sid,
         )
 
     async def list_active_reservations(

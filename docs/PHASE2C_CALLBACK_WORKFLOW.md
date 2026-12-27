@@ -322,10 +322,84 @@ service fixes:
   same-SID recovery after abandoned initiation expiry, and normal campaign plus callback
   return flows, asserting actual mocked provider participant-creation counts.
 
+## Fourth correction-pass hardening (uncertain dispatch outcomes)
+
+Two remaining duplicate-dialing cases (provider accepted the participant but the
+SDK raised a timeout; provider accepted but the process crashed before success
+was persisted) are addressed by additive migration
+`100_phase2c_uncertain_dispatch_reconciliation.py` and the following durable
+state machine:
+
+- **Dispatch states** on `call_logs`: `initiating` (claim acquired, provider
+  request NOT sent yet), `dispatching` (durably committed immediately BEFORE
+  `participants.create`; a crash here is potentially successful), `uncertain`
+  (ambiguous provider response such as timeout/connection/5xx),
+  `interrupted` (interrupted dispatch discovered on expiry/reconciliation),
+  `initiated` (provider customer leg confirmed; permanent), and `failed`
+  (confirmed pre-dispatch/request-rejection failure only, retryable). New audit
+  columns record request/uncertain/interrupted/reconciled timestamps, the
+  reconciliation evidence source, and the operator/notes for audited recovery.
+- **Confirmed failure vs ambiguous outcome.** `_classify_provider_dispatch_exception`
+  treats only request-shape/validation errors and explicit provider 4xx
+  rejections (plus explicit pre-dispatch failures before the `dispatching`
+  marker) as `failed`. Timeouts, connection/network errors, HTTP 408/429/5xx,
+  and unknown exceptions after the provider request are `uncertain`; the
+  reservation is NOT released, the session is NOT closed, and the same CallSid
+  is never redispatched. Only a confirmed provider leg is marked `initiated`.
+- **Provider-evidence reconciliation.** `CallService.reconcile_outbound_dispatch`
+  uses durable session evidence (`customer_call_sid`), completed call logs,
+  and the provider conference participants list (run off the event loop):
+  - leg confirmed -> `initiated` with source recorded; a fresh unconfirmed
+    reservation is confirmed, while an expired stale reservation/session is
+    released so it is not permanently stranded;
+  - provider evidence proves no participant exists -> `failed` + release, so a
+    legitimate same-SID retry can proceed;
+  - inconclusive/unavailable evidence -> remains `uncertain`/`interrupted`,
+    reservation stays protected, and redispatch is blocked.
+  Reconciliation runs on ambiguous provider exceptions, on retry precheck for
+  pending/uncertain dispatches, and is exposed as a service method for
+  operations.
+- **Expiry no longer authorizes redispatch.** `release_expired` and
+  `_expire_stale_reservations` transition `dispatching` to `interrupted`; they
+  release only unused/pre-dispatch (`initiating`) holds, marking those
+  `failed`, and never release/rewrite potentially-successful dispatches on
+  elapsed time alone. Confirmed stale-call cleanup (no active session) and
+  call-termination webhooks still release normally.
+- **Terminal call evidence.** Conference participant-join, completed customer
+  call-status callbacks, and call-termination release paths resolve pending/
+  uncertain/interrupted dispatches to `initiated` (provider leg existed) and
+  release the reservation, so contact holds are not stranded. Mock call end
+  remains unchanged.
+- **Safe audited recovery when inconclusive.** The existing audited
+  `management_release` path (notes + actor required, manager/admin scoped)
+  may release an expired, unconfirmed reservation whose dispatch is
+  `dispatching`/`uncertain`/`interrupted`, even if a ghost active session
+  remains; it closes that ghost session and records
+  `outbound_dispatch_reconciliation_source = 'management_audited_release'`,
+  resolved-by operator, and notes. The old CallSid's dispatch guard stays
+  blocked (conservative), while the reservation is released so the contact is
+  not permanently stranded and a genuinely new SID can dial normally.
+- **Regression coverage.** `test_phase2c_duplicate_dialing_db.py` now includes
+  PostgreSQL-backed tests with mocked provider participant-creation counts for
+  timeout-after-acceptance with provider evidence, inconclusive timeout +
+  expiry protection + audited management recovery, crash-after-acceptance with
+  expiry claiming no duplicate + provider-evidence reconciliation/stale
+  release, pre-dispatch abandonment retry, plus the earlier release/reservation
+  and normal campaign/callback return tests.
+
 ## Verification status (kept distinct)
 
 ### Automated verification run in development
 
+- Backend (fourth correction pass final): full `pytest` suite (all `test_*.py`, paid
+  keys blanked, dummy secrets, `CALLBACK_WORKFLOW_ENABLED=false` in the process env so
+  legacy default tests exercise rollback behavior while Phase 2C tests enable it via
+  monkeypatch) — **1245 passed, 242 warnings in 509.23s**, including 10 PostgreSQL-backed
+  tests in `test_phase2c_duplicate_dialing_db.py`; the fourth pass adds mocked-provider
+  participant-count regressions for timeout-after-acceptance (provider evidence and
+  inconclusive/audited recovery), crash-after-acceptance (expiry must not redispatch,
+  provider-evidence reconciliation releases stale reservation/session), and pre-dispatch
+  abandonment recovery.
 - Backend (third correction pass final): full `pytest` suite (all `test_*.py`, paid keys
   blanked, dummy secrets, `CALLBACK_WORKFLOW_ENABLED=false` in the process env so legacy
   default tests exercise rollback behavior while Phase 2C tests enable it via monkeypatch)

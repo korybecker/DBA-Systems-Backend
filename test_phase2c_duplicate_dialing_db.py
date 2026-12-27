@@ -387,23 +387,63 @@ def test_retry_same_sid_after_verified_provider_failure():
     _run(run())
 
 
-class _SimulatedAbandon(BaseException):
+class _SimulatedCrash(BaseException):
     pass
 
 
-class _AbandoningParticipants:
+def _provider_participant_rows(calls: list[dict]) -> list[dict]:
+    return [
+        {
+            "call_sid": f"CA-provider-cust-{i}",
+            "to": call.get("to"),
+            "status": "in-progress",
+        }
+        for i, call in enumerate(calls)
+    ]
+
+
+class _TimeoutAfterAcceptParticipants:
+    """Provider accepts the participant, then the SDK raises a timeout."""
+
+    def __init__(self, twilio, *, expose_list: bool = False):
+        self.twilio = twilio
+        self.expose_list = expose_list
+
     def create(self, **kwargs):
-        raise _SimulatedAbandon()
+        self.twilio.participant_calls.append(kwargs)
+        raise TimeoutError("simulated SDK timeout after provider accepted participant")
+
+    def list(self):
+        if not self.expose_list:
+            raise AttributeError("participants.list unavailable")
+        return _provider_participant_rows(self.twilio.participant_calls)
 
 
-def test_retry_same_sid_after_abandoned_initiation_is_recovered_by_expiry():
+class _CrashAfterAcceptParticipants:
+    """Provider accepts the participant, then the app crashes before persisting."""
+
+    def __init__(self, twilio, *, expose_list: bool = False):
+        self.twilio = twilio
+        self.expose_list = expose_list
+
+    def create(self, **kwargs):
+        self.twilio.participant_calls.append(kwargs)
+        raise _SimulatedCrash()
+
+    def list(self):
+        if not self.expose_list:
+            raise AttributeError("participants.list unavailable")
+        return _provider_participant_rows(self.twilio.participant_calls)
+
+
+def test_timeout_after_provider_acceptance_reconciles_by_provider_evidence():
     async def run():
         conn = await _connect()
         fx = await Fixture(conn).setup()
         try:
             rep_a = fx.user("rep-a")
             lead_id = await fx.add_lead(
-                "retry-after-abandon", phone="6155558615", owner=rep_a["operator_id"],
+                "timeout-evidence", phone="6155558615", owner=rep_a["operator_id"],
                 list_id=fx.list_id,
             )
             await DialerQueueService(conn).acquire_next(
@@ -411,26 +451,317 @@ def test_retry_same_sid_after_abandoned_initiation_is_recovered_by_expiry():
                 mode="mine", owner_operator_id=rep_a["operator_id"],
             )
             twilio = MockProviderTwilio()
-            twilio.client.participants = _AbandoningParticipants()
+            twilio.client.participants = _TimeoutAfterAcceptParticipants(
+                twilio, expose_list=True
+            )
             call_svc = TwilioCallService(conn, twilio=twilio)
-            sid = f"CA-retry-abandoned-{fx.tag}"
-            with pytest.raises(_SimulatedAbandon):
-                await call_svc.prepare_outbound_call(
-                    lead_id=lead_id, agent_id=None, to_number="+16155558615",
-                    operator_id=rep_a["username"], call_sid=sid, dial_mode="queue",
-                )
-            abandoned_claim = await conn.fetchrow(
+            sid = f"CA-timeout-evidence-{fx.tag}"
+
+            await call_svc.prepare_outbound_call(
+                lead_id=lead_id, agent_id=None, to_number="+16155558615",
+                operator_id=rep_a["username"], call_sid=sid, dial_mode="queue",
+            )
+            assert len(twilio.participant_calls) == 1
+            state = await conn.fetchrow(
+                "SELECT outbound_dispatch_state, outbound_dispatch_reconciliation_source "
+                "FROM call_logs WHERE call_sid = $1", sid,
+            )
+            assert state["outbound_dispatch_state"] == "initiated"
+            assert state["outbound_dispatch_reconciliation_source"] == "provider_participants"
+            res = await conn.fetchrow(
+                "SELECT * FROM contact_reservations WHERE initiation_call_sid = $1 AND status = 'active'",
+                sid,
+            )
+            assert res and res["confirmed_at"] is not None
+
+            # Retrying the same CallSid never creates a second customer leg.
+            await call_svc.prepare_outbound_call(
+                lead_id=lead_id, agent_id=None, to_number="+16155558615",
+                operator_id=rep_a["username"], call_sid=sid, dial_mode="queue",
+            )
+            assert len(twilio.participant_calls) == 1
+
+            # Provider call-end webhook releases the reservation (no strand).
+            session = await conn.fetchrow(
+                "SELECT id FROM active_call_sessions WHERE agent_call_sid = $1 AND status = 'active'",
+                sid,
+            )
+            await call_svc.handle_conference_event(
+                session["id"], "conference-end", sid, f"CF-{fx.tag}",
+            )
+            assert await conn.fetchval(
+                "SELECT COUNT(*) FROM contact_reservations WHERE initiation_call_sid = $1 AND status = 'active'",
+                sid,
+            ) == 0
+            # Same SID stays blocked; a genuinely new SID can dial normally.
+            await call_svc.prepare_outbound_call(
+                lead_id=lead_id, agent_id=None, to_number="+16155558615",
+                operator_id=rep_a["username"], call_sid=sid, dial_mode="queue",
+            )
+            assert len(twilio.participant_calls) == 1
+            twilio.client.participants = FakeParticipants(twilio)
+            await call_svc.prepare_outbound_call(
+                lead_id=lead_id, agent_id=None, to_number="+16155558615",
+                operator_id=rep_a["username"], call_sid=f"CA-timeout-next-{fx.tag}",
+                dial_mode="queue",
+            )
+            assert len(twilio.participant_calls) == 2
+        finally:
+            await _extra_cleanup(conn, fx)
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_inconclusive_timeout_keeps_reservation_protected_until_audited_release():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            rep_a = fx.user("rep-a")
+            mgr = fx.user("mgr")
+            lead_id = await fx.add_lead(
+                "timeout-inconclusive", phone="6155558616",
+                owner=rep_a["operator_id"], list_id=fx.list_id,
+            )
+            await DialerQueueService(conn).acquire_next(
+                current_user=rep_a, entity_type="lead", list_id=fx.list_id,
+                mode="mine", owner_operator_id=rep_a["operator_id"],
+            )
+            twilio = MockProviderTwilio()
+            twilio.client.participants = _TimeoutAfterAcceptParticipants(
+                twilio, expose_list=False
+            )
+            call_svc = TwilioCallService(conn, twilio=twilio)
+            sid = f"CA-timeout-inconclusive-{fx.tag}"
+
+            await call_svc.prepare_outbound_call(
+                lead_id=lead_id, agent_id=None, to_number="+16155558616",
+                operator_id=rep_a["username"], call_sid=sid, dial_mode="queue",
+            )
+            assert len(twilio.participant_calls) == 1
+            state = await conn.fetchrow(
                 "SELECT outbound_dispatch_state FROM call_logs WHERE call_sid = $1", sid,
             )
-            assert abandoned_claim["outbound_dispatch_state"] == "initiating"
+            assert state["outbound_dispatch_state"] == "uncertain"
             res = await conn.fetchrow(
                 "SELECT * FROM contact_reservations WHERE initiation_call_sid = $1 AND status = 'active'",
                 sid,
             )
             assert res and res["confirmed_at"] is None
 
-            # Stale verification: close the stranded session and expire the
-            # abandoned initiation (the normal stale-recovery path).
+            # Retry is blocked while inconclusive.
+            await call_svc.prepare_outbound_call(
+                lead_id=lead_id, agent_id=None, to_number="+16155558616",
+                operator_id=rep_a["username"], call_sid=sid, dial_mode="queue",
+            )
+            assert len(twilio.participant_calls) == 1
+
+            # Expiry must not release a potentially-successful dispatch.
+            past = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+            await conn.execute(
+                "UPDATE contact_reservations SET expires_at = $2 WHERE id = $1",
+                res["id"], past,
+            )
+            await ReservationService(conn).release_expired(conn, fx.org_id)
+            still = await conn.fetchrow(
+                "SELECT * FROM contact_reservations WHERE id = $1", res["id"],
+            )
+            assert still["status"] == "active"
+            assert (await conn.fetchrow(
+                "SELECT outbound_dispatch_state FROM call_logs WHERE call_sid = $1", sid,
+            ))["outbound_dispatch_state"] == "uncertain"
+
+            # Safe audited recovery unblocks the contact (reservation released,
+            # stale session closed) without authorizing same-SID redispatch.
+            released = await ReservationService(conn).management_release(
+                res["id"], actor_operator_id=mgr["operator_id"],
+                actor_role="admin", team_ids=[rep_a["operator_id"]],
+                notes="Provider evidence inconclusive; verified stale and releasing hold",
+            )
+            assert released["status"] == "released"
+            audit = await conn.fetchrow(
+                "SELECT outbound_dispatch_state, outbound_dispatch_reconciliation_source, "
+                "outbound_dispatch_resolved_by_operator_id, outbound_dispatch_resolution_notes "
+                "FROM call_logs WHERE call_sid = $1", sid,
+            )
+            assert audit["outbound_dispatch_state"] == "uncertain"
+            assert audit["outbound_dispatch_reconciliation_source"] == "management_audited_release"
+            assert audit["outbound_dispatch_resolved_by_operator_id"] == mgr["operator_id"]
+            assert "inconclusive" in (audit["outbound_dispatch_resolution_notes"] or "")
+            assert await conn.fetchval(
+                "SELECT COUNT(*) FROM active_call_sessions "
+                "WHERE agent_call_sid = $1 AND status = 'active'", sid,
+            ) == 0
+
+            await call_svc.prepare_outbound_call(
+                lead_id=lead_id, agent_id=None, to_number="+16155558616",
+                operator_id=rep_a["username"], call_sid=sid, dial_mode="queue",
+            )
+            assert len(twilio.participant_calls) == 1
+            # A genuinely new SID is a legitimate subsequent call.
+            twilio.client.participants = FakeParticipants(twilio)
+            await call_svc.prepare_outbound_call(
+                lead_id=lead_id, agent_id=None, to_number="+16155558616",
+                operator_id=rep_a["username"], call_sid=f"CA-timeout-new-{fx.tag}",
+                dial_mode="queue",
+            )
+            assert len(twilio.participant_calls) == 2
+        finally:
+            await _extra_cleanup(conn, fx)
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_crash_after_provider_acceptance_is_not_retried_on_expiry():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            rep_a = fx.user("rep-a")
+            lead_id = await fx.add_lead(
+                "crash-after-accept", phone="6155558617",
+                owner=rep_a["operator_id"], list_id=fx.list_id,
+            )
+            await DialerQueueService(conn).acquire_next(
+                current_user=rep_a, entity_type="lead", list_id=fx.list_id,
+                mode="mine", owner_operator_id=rep_a["operator_id"],
+            )
+            twilio = MockProviderTwilio()
+            participants = _CrashAfterAcceptParticipants(twilio, expose_list=False)
+            twilio.client.participants = participants
+            call_svc = TwilioCallService(conn, twilio=twilio)
+            sid = f"CA-crash-accept-{fx.tag}"
+
+            with pytest.raises(_SimulatedCrash):
+                await call_svc.prepare_outbound_call(
+                    lead_id=lead_id, agent_id=None, to_number="+16155558617",
+                    operator_id=rep_a["username"], call_sid=sid, dial_mode="queue",
+                )
+            assert len(twilio.participant_calls) == 1
+            crash_state = await conn.fetchrow(
+                "SELECT outbound_dispatch_state FROM call_logs WHERE call_sid = $1", sid,
+            )
+            assert crash_state["outbound_dispatch_state"] == "dispatching"
+            res = await conn.fetchrow(
+                "SELECT * FROM contact_reservations WHERE initiation_call_sid = $1 AND status = 'active'",
+                sid,
+            )
+            assert res and res["confirmed_at"] is None
+
+            # Backdate expiry; expiry transitions dispatching -> interrupted and
+            # MUST NOT release the potentially-live hold or allow redispatch.
+            past = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+            await conn.execute(
+                "UPDATE contact_reservations SET expires_at = $2 WHERE id = $1",
+                res["id"], past,
+            )
+            await ReservationService(conn).release_expired(conn, fx.org_id)
+            after_expiry = await conn.fetchrow(
+                "SELECT outbound_dispatch_state FROM call_logs WHERE call_sid = $1", sid,
+            )
+            assert after_expiry["outbound_dispatch_state"] == "interrupted"
+            held = await conn.fetchrow(
+                "SELECT * FROM contact_reservations WHERE id = $1", res["id"],
+            )
+            assert held["status"] == "active"
+
+            # Retry with inconclusive provider evidence is blocked (count stays 1).
+            await call_svc.prepare_outbound_call(
+                lead_id=lead_id, agent_id=None, to_number="+16155558617",
+                operator_id=rep_a["username"], call_sid=sid, dial_mode="queue",
+            )
+            assert len(twilio.participant_calls) == 1
+
+            # Provider evidence reconciliation confirms the leg exists and
+            # releases the stale reservation/session without stranding them.
+            participants.expose_list = True
+            reconciled = await call_svc.reconcile_outbound_dispatch(
+                sid, reason="test_provider_evidence"
+            )
+            assert reconciled["status"] == "reconciled_existing_leg"
+            assert reconciled["state"] == "initiated"
+            final_state = await conn.fetchrow(
+                "SELECT outbound_dispatch_state, outbound_dispatch_reconciliation_source "
+                "FROM call_logs WHERE call_sid = $1", sid,
+            )
+            assert final_state["outbound_dispatch_state"] == "initiated"
+            assert final_state["outbound_dispatch_reconciliation_source"] == "provider_participants"
+            assert (await conn.fetchrow(
+                "SELECT status FROM contact_reservations WHERE id = $1", res["id"],
+            ))["status"] == "released"
+            assert await conn.fetchval(
+                "SELECT COUNT(*) FROM active_call_sessions "
+                "WHERE agent_call_sid = $1 AND status = 'active'", sid,
+            ) == 0
+
+            # Old SID stays permanently blocked; new SID dials normally.
+            await call_svc.prepare_outbound_call(
+                lead_id=lead_id, agent_id=None, to_number="+16155558617",
+                operator_id=rep_a["username"], call_sid=sid, dial_mode="queue",
+            )
+            assert len(twilio.participant_calls) == 1
+            twilio.client.participants = FakeParticipants(twilio)
+            await call_svc.prepare_outbound_call(
+                lead_id=lead_id, agent_id=None, to_number="+16155558617",
+                operator_id=rep_a["username"], call_sid=f"CA-crash-next-{fx.tag}",
+                dial_mode="queue",
+            )
+            assert len(twilio.participant_calls) == 2
+        finally:
+            await _extra_cleanup(conn, fx)
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_retry_same_sid_after_pre_dispatch_abandonment_is_recovered_by_expiry():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            rep_a = fx.user("rep-a")
+            lead_id = await fx.add_lead(
+                "retry-after-abandon", phone="6155558618", owner=rep_a["operator_id"],
+                list_id=fx.list_id,
+            )
+            await DialerQueueService(conn).acquire_next(
+                current_user=rep_a, entity_type="lead", list_id=fx.list_id,
+                mode="mine", owner_operator_id=rep_a["operator_id"],
+            )
+            twilio = MockProviderTwilio()
+            call_svc = TwilioCallService(conn, twilio=twilio)
+            sid = f"CA-retry-predispatch-{fx.tag}"
+
+            async def _crash_before_dispatch(*args, **kwargs):
+                raise _SimulatedCrash()
+
+            original_marker = call_svc._mark_outbound_dispatching
+            call_svc._mark_outbound_dispatching = _crash_before_dispatch
+            try:
+                with pytest.raises(_SimulatedCrash):
+                    await call_svc.prepare_outbound_call(
+                        lead_id=lead_id, agent_id=None, to_number="+16155558618",
+                        operator_id=rep_a["username"], call_sid=sid, dial_mode="queue",
+                    )
+            finally:
+                call_svc._mark_outbound_dispatching = original_marker
+
+            assert twilio.participant_calls == []
+            claim = await conn.fetchrow(
+                "SELECT outbound_dispatch_state FROM call_logs WHERE call_sid = $1", sid,
+            )
+            assert claim["outbound_dispatch_state"] == "initiating"
+            res = await conn.fetchrow(
+                "SELECT * FROM contact_reservations WHERE initiation_call_sid = $1 AND status = 'active'",
+                sid,
+            )
+            assert res and res["confirmed_at"] is None
+
             await conn.execute(
                 "UPDATE active_call_sessions SET status = 'ended', ended_at = $2 "
                 "WHERE agent_call_sid = $1 AND status = 'active'",
@@ -451,10 +782,9 @@ def test_retry_same_sid_after_abandoned_initiation_is_recovered_by_expiry():
             )
             assert failed_claim["outbound_dispatch_state"] == "failed"
 
-            # Legitimate retry with the same SID now succeeds exactly once.
-            twilio.client.participants = FakeParticipants(twilio)
+            # Provider request was never sent, so same-SID retry is legitimate.
             await call_svc.prepare_outbound_call(
-                lead_id=lead_id, agent_id=None, to_number="+16155558615",
+                lead_id=lead_id, agent_id=None, to_number="+16155558618",
                 operator_id=rep_a["username"], call_sid=sid, dial_mode="queue",
             )
             assert len(twilio.participant_calls) == 1

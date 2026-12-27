@@ -311,6 +311,8 @@ class MockDB:
             }
         if "FROM leads WHERE owner_phone = $1" in q or "FROM agents WHERE phone = $1" in q:
             return None
+        if "FROM call_logs WHERE call_sid = $1" in q:
+            return None
         if q.startswith("INSERT INTO call_logs"):
             return {"id": str(params[0])}
         raise AssertionError(f"Unexpected fetchrow: {q}")
