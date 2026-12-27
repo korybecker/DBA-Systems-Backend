@@ -287,10 +287,54 @@ Rollback is a controlled emergency action, not a data deletion.
   in memory and absent from URL; `CallbackActionModals.test.tsx` verifies preserved note
   prefill and supporting call SID submission.
 
+## Third correction-pass hardening (duplicate dialing)
+
+Two duplicate-dialing edge cases independently reproduced after the second pass are
+covered by additive migration `099_phase2c_outbound_dispatch_durability.py` and scoped
+service fixes:
+
+- **Initiation-marker protection on every ordinary release path.** `release_reservation`
+  (owner and admin), `release_active_for_entity` (owner and admin), employee deactivation,
+  and unused-hold release paths now refuse to release a reservation while
+  `initiation_call_sid` is set. Legitimate provider failure (`release_unused_by_id`),
+  confirmed call termination (`release_for_call_sid` matching `call_sid` or
+  `initiation_call_sid`), and verified stale recovery (expiry / audited management release
+  of expired holds, with live-session/occupancy checks now keyed by the initiation SID
+  too) still release and clear the marker. `_expire_stale_reservations` also protects an
+  in-flight initiation session and records abandoned initiation failures.
+- **Durable per-call-SID dispatch guard.** `call_logs` stores
+  `outbound_dispatch_state` (`initiating` / `initiated` / `failed`),
+  `outbound_dispatch_reservation_id`, and claim/initiation/failure timestamps. The
+  outbound request claims the `call_logs.call_sid` row atomically in a short transaction
+  before any provider network call. Once the provider customer participant creation
+  succeeds, the row is marked `initiated` permanently; a replayed request with the same
+  agent CallSid (including after conference-end/reservation release) returns idempotent
+  empty/join-conference TwiML and never creates a second customer leg. Verified
+  pre-initiation failures (provider exception, not configured, eligibility/reservation
+  failure before claim) and abandoned initiations cleared by expiry/management stale
+  release may be retried with the same SID; a genuinely new SID dials normally.
+- **No transaction spans provider I/O.** Claim, success marker, failure marker, and release
+  updates are short separate statements/transactions around the mocked/provider call.
+- **Regression coverage.** `test_phase2c_duplicate_dialing_db.py` adds PostgreSQL-backed
+  tests for release-by-ID and release-by-entity during delayed provider initiation,
+  same-SID replay after actual conference-end completion (sequential and concurrent),
+  new-SID call after completion, same-SID retry after verified provider failure,
+  same-SID recovery after abandoned initiation expiry, and normal campaign plus callback
+  return flows, asserting actual mocked provider participant-creation counts.
+
 ## Verification status (kept distinct)
 
 ### Automated verification run in development
 
+- Backend (third correction pass final): full `pytest` suite (all `test_*.py`, paid keys
+  blanked, dummy secrets, `CALLBACK_WORKFLOW_ENABLED=false` in the process env so legacy
+  default tests exercise rollback behavior while Phase 2C tests enable it via monkeypatch)
+  — **1242 passed, 242 warnings in 491.26s**, including 7 new PostgreSQL-backed tests in
+  `test_phase2c_duplicate_dialing_db.py` covering release-by-ID and release-by-entity during
+  provider initiation, same-SID replay after actual conference-end completion (sequential
+  and concurrent), new-SID subsequent calls, retry after verified provider failure,
+  abandoned-initiation expiry recovery, and normal campaign/callback returns with mocked
+  participant-creation counts.
 - Backend (second correction pass final): full `pytest` suite (all `test_*.py`, paid keys
   blanked, dummy secrets) — **1235 passed, 242 warnings in 446.80s**, including 31 Phase 2C
   tests in `test_phase2c_callbacks_db.py`, `test_phase2c_telephony_db.py`, and

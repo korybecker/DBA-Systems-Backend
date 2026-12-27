@@ -195,21 +195,35 @@ class DialerQueueService:
         """
         await conn.execute(
             """
-            UPDATE contact_reservations cr
-            SET status = 'expired', released_at = $1, release_reason = 'expired'
-            WHERE cr.status = 'active'
-              AND cr.expires_at <= $1
-              AND NOT EXISTS (
-                  SELECT 1 FROM active_call_sessions acs
-                  WHERE acs.status = 'active'
-                    AND acs.deleted_at IS NULL
-                    AND (
-                        (cr.entity_type = 'lead' AND acs.lead_id = cr.entity_id)
-                        OR (cr.entity_type = 'agent' AND acs.agent_id = cr.entity_id)
-                        OR (cr.entity_type = 'buyer' AND acs.buyer_id = cr.entity_id)
-                        OR (cr.call_sid IS NOT NULL AND acs.agent_call_sid = cr.call_sid)
-                    )
-              )
+            WITH expired AS (
+                UPDATE contact_reservations cr
+                SET status = 'expired', released_at = $1, release_reason = 'expired',
+                    initiation_call_sid = NULL, initiation_started_at = NULL
+                WHERE cr.status = 'active'
+                  AND cr.expires_at <= $1
+                  AND NOT EXISTS (
+                      SELECT 1 FROM active_call_sessions acs
+                      WHERE acs.status = 'active'
+                        AND acs.deleted_at IS NULL
+                        AND (
+                            (cr.entity_type = 'lead' AND acs.lead_id = cr.entity_id)
+                            OR (cr.entity_type = 'agent' AND acs.agent_id = cr.entity_id)
+                            OR (cr.entity_type = 'buyer' AND acs.buyer_id = cr.entity_id)
+                            OR (cr.call_sid IS NOT NULL AND acs.agent_call_sid = cr.call_sid)
+                            OR (
+                                cr.initiation_call_sid IS NOT NULL
+                                AND acs.agent_call_sid = cr.initiation_call_sid
+                            )
+                        )
+                  )
+                RETURNING id
+            )
+            UPDATE call_logs cl
+            SET outbound_dispatch_state = 'failed',
+                outbound_dispatch_failed_at = $1,
+                outbound_dispatch_failure_reason = 'abandoned_initiation'
+            WHERE cl.outbound_dispatch_state = 'initiating'
+              AND cl.outbound_dispatch_reservation_id IN (SELECT id FROM expired)
             """,
             now_iso,
         )
@@ -1033,6 +1047,7 @@ class DialerQueueService:
                     released_by_operator_id = $4
                 WHERE id = $3 AND status = 'active'
                   AND confirmed_at IS NULL AND call_sid IS NULL
+                  AND initiation_call_sid IS NULL
                 """,
                 now_iso, reason, reservation_id, operator_id,
             )
@@ -1044,6 +1059,7 @@ class DialerQueueService:
                     released_by_operator_id = $4
                 WHERE id = $3 AND operator_id = $4 AND status = 'active'
                   AND confirmed_at IS NULL AND call_sid IS NULL
+                  AND initiation_call_sid IS NULL
                 """,
                 now_iso, reason, reservation_id, operator_id,
             )
@@ -1072,6 +1088,7 @@ class DialerQueueService:
                     released_by_operator_id = $5
                 WHERE entity_type = $3 AND entity_id = $4 AND status = 'active'
                   AND confirmed_at IS NULL AND call_sid IS NULL
+                  AND initiation_call_sid IS NULL
                 """,
                 now_iso, reason, etype, entity_id, operator_id,
             )
@@ -1084,6 +1101,7 @@ class DialerQueueService:
                 WHERE entity_type = $3 AND entity_id = $4
                   AND operator_id = $5 AND status = 'active'
                   AND confirmed_at IS NULL AND call_sid IS NULL
+                  AND initiation_call_sid IS NULL
                 """,
                 now_iso, reason, etype, entity_id, operator_id,
             )
@@ -1179,8 +1197,9 @@ class DialerQueueService:
         await self.db.execute(
             """
             UPDATE contact_reservations
-            SET status = 'released', released_at = $1, release_reason = $2
-            WHERE call_sid = $3 AND status = 'active'
+            SET status = 'released', released_at = $1, release_reason = $2,
+                initiation_call_sid = NULL, initiation_started_at = NULL
+            WHERE (call_sid = $3 OR initiation_call_sid = $3) AND status = 'active'
             """,
             _now().isoformat(), reason, call_sid,
         )

@@ -311,6 +311,8 @@ class MockDB:
             }
         if "FROM leads WHERE owner_phone = $1" in q or "FROM agents WHERE phone = $1" in q:
             return None
+        if q.startswith("INSERT INTO call_logs"):
+            return {"id": str(params[0])}
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetchval(self, query, *params):
@@ -377,6 +379,8 @@ class MockDB:
         q = " ".join(query.split())
         if q.startswith("INSERT INTO call_logs"):
             return "INSERT 0 1"
+        if q.startswith("UPDATE call_logs"):
+            return "UPDATE 1"
         if q.startswith("INSERT INTO active_call_sessions"):
             # params: call_id, operator_id, org, agent_call_sid, lead_id,
             # agent_id, buyer_id, lead_type, started_at

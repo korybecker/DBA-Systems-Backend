@@ -63,7 +63,7 @@ from communications.eligibility import (
 )
 from communications.identity import CommunicationOrganizationService, PhoneIdentityService
 from callbacks.service import CallbackService, callback_workflow_enabled, get_ring_config
-from callbacks.reservations import ReservationService
+from callbacks.reservations import DEFAULT_RESERVATION_TTL_SECONDS, ReservationService
 from communications.obligations import ObligationConflict
 from core.lead_events import record_initial_stage
 
@@ -1054,6 +1054,54 @@ class CallService:
             return dict(row) if row else {}
         return {}
 
+    async def _duplicate_outbound_twiml(self, call_sid: str | None) -> str:
+        """Idempotent TwiML for a replayed outbound request.
+
+        A previously processed agent CallSid must never create a second
+        customer leg. If the original session is still live the browser joins
+        the existing conference; otherwise empty TwiML is returned.
+        """
+        if call_sid:
+            existing_session = await self.db.fetchrow(
+                """
+                SELECT id FROM active_call_sessions
+                WHERE agent_call_sid = $1 AND status = 'active' AND deleted_at IS NULL
+                ORDER BY started_at DESC LIMIT 1
+                """,
+                call_sid,
+            )
+            if existing_session:
+                conf_name = f"conf_{existing_session['id']}"
+                return f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Dial>
+        <Conference startConferenceOnEnter="true" endConferenceOnExit="true" waitUrl="" beep="false">
+            {conf_name}
+        </Conference>
+    </Dial>
+</Response>"""
+        return self._empty_twiml()
+
+    async def _fail_outbound_dispatch(
+        self, call_sid: str | None, reservation_id: str | None, reason: str
+    ) -> None:
+        """Release only this request's uninitiated durable dispatch claim."""
+        if not call_sid:
+            return
+        await self.db.execute(
+            """
+            UPDATE call_logs
+            SET outbound_dispatch_state = 'failed',
+                outbound_dispatch_failed_at = $3,
+                outbound_dispatch_failure_reason = $4
+            WHERE call_sid = $1
+              AND outbound_dispatch_state = 'initiating'
+              AND outbound_dispatch_reservation_id IS NOT DISTINCT FROM $2
+            """,
+            call_sid, reservation_id,
+            datetime.now(timezone.utc).isoformat(), reason,
+        )
+
     async def prepare_outbound_call(
         self,
         lead_id: str | None,
@@ -1395,25 +1443,7 @@ class CallService:
                 # Idempotent duplicate provider/browser request for the same
                 # call SID: never dial a second customer leg. Join the existing
                 # conference when the original request already created it.
-                existing_session = await db.fetchrow(
-                    """
-                    SELECT id FROM active_call_sessions
-                    WHERE agent_call_sid = $1 AND status = 'active' AND deleted_at IS NULL
-                    ORDER BY started_at DESC LIMIT 1
-                    """,
-                    call_sid,
-                )
-                if existing_session:
-                    conf_name = f"conf_{existing_session['id']}"
-                    return f"""<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-    <Dial>
-        <Conference startConferenceOnEnter="true" endConferenceOnExit="true" waitUrl="" beep="false">
-            {conf_name}
-        </Conference>
-    </Dial>
-</Response>"""
-                return self._empty_twiml()
+                return await self._duplicate_outbound_twiml(call_sid)
 
         # 4. Final Fallback if unlinked call
         if not caller_id:
@@ -1483,20 +1513,34 @@ class CallService:
                 )
             )
             owner_at_call = snapshot.get("relationship_owner_operator_id")
+            # Durable dispatch guard: a previously initiated call SID must never
+            # dial a second customer leg, even after its reservation is released
+            # and its conference ended. The claim is atomic on the unique
+            # call_logs.call_sid row; it is cleared only by a verified
+            # pre-initiation failure/abandonment, and an 'initiated' claim is
+            # permanent.
+            stale_cutoff = (
+                datetime.now(timezone.utc)
+                - timedelta(seconds=DEFAULT_RESERVATION_TTL_SECONDS)
+            ).isoformat()
+            duplicate_dispatch = False
             # Call-log upsert and the agent's last-contacted stamp are one unit
             # of work (a crash between them leaves "Last Contacted" stale on an
             # attempt that did connect).
             async with transaction(db) as conn:
-                await conn.execute("""
+                claimed_row = await conn.fetchrow("""
                     INSERT INTO call_logs (
                         id, call_sid, lead_id, agent_id, buyer_id, direction,
                         operator_id, created_at, organization_id,
                         contact_phone, contact_phone_key, contact_name_snapshot,
                         from_phone_key, to_phone_key, provider_status,
-                        initiated_by_operator_id, relationship_owner_operator_id_at_call
+                        initiated_by_operator_id, relationship_owner_operator_id_at_call,
+                        outbound_dispatch_state, outbound_dispatch_reservation_id,
+                        outbound_dispatch_claimed_at
                     )
                     VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, $8, $9, $10, $11,
-                            $12, $13, 'initiated', $14, $15)
+                            $12, $13, 'initiated', $14, $15,
+                            'initiating', $16, $7)
                     ON CONFLICT (call_sid) DO UPDATE
                     SET lead_id = EXCLUDED.lead_id, agent_id = EXCLUDED.agent_id,
                         buyer_id = EXCLUDED.buyer_id,
@@ -1511,21 +1555,52 @@ class CallService:
                         relationship_owner_operator_id_at_call = COALESCE(
                             call_logs.relationship_owner_operator_id_at_call,
                             EXCLUDED.relationship_owner_operator_id_at_call
-                        )
-                """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, str(buyer_id) if buyer_id else None, operator_id, now, effective_org, contact_phone, contact_phone_key, contact_name_snapshot, phone_key(caller_id) if caller_id else None, phone_key(to_number) if to_number else None, initiated_by, owner_at_call)
+                        ),
+                        outbound_dispatch_state = 'initiating',
+                        outbound_dispatch_reservation_id = EXCLUDED.outbound_dispatch_reservation_id,
+                        outbound_dispatch_claimed_at = EXCLUDED.outbound_dispatch_claimed_at,
+                        outbound_dispatch_initiated_at = NULL,
+                        outbound_dispatch_failed_at = NULL,
+                        outbound_dispatch_failure_reason = NULL
+                    WHERE call_logs.outbound_dispatch_state IS NULL
+                       OR call_logs.outbound_dispatch_state = 'failed'
+                       OR (
+                           call_logs.outbound_dispatch_state = 'initiating'
+                           AND (
+                               call_logs.outbound_dispatch_claimed_at IS NULL
+                               OR call_logs.outbound_dispatch_claimed_at <= $17
+                           )
+                       )
+                    RETURNING id
+                """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, str(buyer_id) if buyer_id else None, operator_id, now, effective_org, contact_phone, contact_phone_key, contact_name_snapshot, phone_key(caller_id) if caller_id else None, phone_key(to_number) if to_number else None, initiated_by, owner_at_call, reservation_id, stale_cutoff)
 
-                # Stamp the agent's "Last Contacted" on every outbound attempt —
-                # the agents list and details modal surface this timestamp.
-                if agent_id:
-                    await conn.execute(
-                        "UPDATE agents SET last_contacted_at = $2, updated_at = $2 WHERE id = $1",
-                        agent_id, now
+                if claimed_row is None:
+                    duplicate_dispatch = True
+                else:
+                    # Stamp the agent's "Last Contacted" on every outbound attempt —
+                    # the agents list and details modal surface this timestamp.
+                    if agent_id:
+                        await conn.execute(
+                            "UPDATE agents SET last_contacted_at = $2, updated_at = $2 WHERE id = $1",
+                            agent_id, now
+                        )
+                    elif buyer_id:
+                        await conn.execute(
+                            "UPDATE buyers SET last_contacted_at = $2, updated_at = $2 WHERE id = $1",
+                            buyer_id, now
+                        )
+
+            if duplicate_dispatch:
+                # This request acquired a fresh reservation only to reach the
+                # durable check; undo only that reservation without touching the
+                # existing dispatch state.
+                if reservation_id:
+                    await reservation_service.release_unused_by_id(
+                        reservation_id,
+                        reason="duplicate_call_sid",
+                        clear_dispatch=False,
                     )
-                elif buyer_id:
-                    await conn.execute(
-                        "UPDATE buyers SET last_contacted_at = $2, updated_at = $2 WHERE id = $1",
-                        buyer_id, now
-                    )
+                return await self._duplicate_outbound_twiml(call_sid)
 
         # 2. Start tracking the conference for the browser leg
         call_id = str(uuid.uuid4())
@@ -1598,7 +1673,9 @@ class CallService:
         record_calls = await self._recordings_enabled(
             operator_row["organization_id"] if operator_row else None
         )
-        if to_number and self.twilio.is_configured():
+        provider_attempted = bool(to_number and self.twilio.is_configured())
+        customer_leg_initiated = False
+        if provider_attempted:
             try:
                 # AMD + the voicemail drop are armed only for PROSPECT calls in
                 # an org that has the auto-TTS voicemail drop enabled. Two gates:
@@ -1678,6 +1755,21 @@ class CallService:
                     lambda: self.twilio.client.conferences(conference_name)
                     .participants.create(**participant_params)
                 )
+                # Durable success marker MUST commit immediately after the
+                # provider customer leg exists, before any bookkeeping below.
+                customer_leg_initiated = True
+                if call_sid:
+                    await db.execute(
+                        """
+                        UPDATE call_logs
+                        SET outbound_dispatch_state = 'initiated',
+                            outbound_dispatch_initiated_at = $2,
+                            outbound_dispatch_failed_at = NULL,
+                            outbound_dispatch_failure_reason = NULL
+                        WHERE call_sid = $1 AND outbound_dispatch_state = 'initiating'
+                        """,
+                        call_sid, datetime.now(timezone.utc).isoformat(),
+                    )
                 if reservation_id and call_sid:
                     await reservation_service.confirm_started(
                         call_sid=call_sid,
@@ -1703,17 +1795,30 @@ class CallService:
                     call_sid,
                 )
                 await self.close_active_call(call_id)
-                if reservation_id:
-                    await reservation_service.release_unused_by_id(
-                        reservation_id, reason="provider_dial_failed"
-                    )
+                if not customer_leg_initiated:
+                    # Verified provider pre-initiation failure: release the
+                    # unused hold and clear the matching durable claim so the
+                    # same call SID can be legitimately retried.
+                    if reservation_id:
+                        await reservation_service.release_unused_by_id(
+                            reservation_id, reason="provider_dial_failed"
+                        )
+                    elif call_sid:
+                        await self._fail_outbound_dispatch(
+                            call_sid, None, "provider_dial_failed"
+                        )
                 await _release_cb_reservation("provider_dial_failed")
 
-        if reservation_id and not (to_number and self.twilio.is_configured()):
-            await self.close_active_call(call_id)
-            await reservation_service.release_unused_by_id(
-                reservation_id, reason="provider_not_configured"
-            )
+        if not provider_attempted:
+            if reservation_id:
+                await self.close_active_call(call_id)
+                await reservation_service.release_unused_by_id(
+                    reservation_id, reason="provider_not_configured"
+                )
+            elif call_sid:
+                await self._fail_outbound_dispatch(
+                    call_sid, None, "provider_not_configured"
+                )
         # 4. Return the browser TwiML: operator enters the conference silently and hears the early_media ringing
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>

@@ -71,11 +71,21 @@ class ReservationService:
         )
         await conn.execute(
             """
-            UPDATE contact_reservations
-            SET status = 'released', released_at = $1, release_reason = 'expired'
-            WHERE status = 'active' AND confirmed_at IS NULL
-              AND expires_at IS NOT NULL AND expires_at <= $1
-              AND ($2::TEXT IS NULL OR organization_id = $2)
+            WITH released AS (
+                UPDATE contact_reservations
+                SET status = 'released', released_at = $1, release_reason = 'expired',
+                    initiation_call_sid = NULL, initiation_started_at = NULL
+                WHERE status = 'active' AND confirmed_at IS NULL
+                  AND expires_at IS NOT NULL AND expires_at <= $1
+                  AND ($2::TEXT IS NULL OR organization_id = $2)
+                RETURNING id
+            )
+            UPDATE call_logs cl
+            SET outbound_dispatch_state = 'failed',
+                outbound_dispatch_failed_at = $1,
+                outbound_dispatch_failure_reason = 'abandoned_initiation'
+            WHERE cl.outbound_dispatch_state = 'initiating'
+              AND cl.outbound_dispatch_reservation_id IN (SELECT id FROM released)
             """,
             now, organization_id,
         )
@@ -350,6 +360,7 @@ class ReservationService:
                     existing.get("operator_id") == operator_id
                     and existing.get("confirmed_at") is None
                     and not existing.get("call_sid")
+                    and not existing.get("initiation_call_sid")
                 )
                 same_phone = (
                     not existing.get("phone_key")
@@ -632,20 +643,42 @@ class ReservationService:
         )
 
     async def release_unused_by_id(
-        self, reservation_id: Optional[str], *, reason: str = "dial_failed"
+        self,
+        reservation_id: Optional[str],
+        *,
+        reason: str = "dial_failed",
+        clear_dispatch: bool = True,
     ) -> None:
+        """Release an unconfirmed reservation (provider failure / duplicate guard).
+
+        ``clear_dispatch=False`` is used when the caller is only undoing a
+        reservation it just acquired because a durable dispatch claim already
+        belongs to another/completed request; the dispatch row must keep its
+        existing state. Provider-failure cleanup clears only the matching
+        in-flight dispatch claim so the same call SID can be retried.
+        """
         if not reservation_id:
             return
         async with transaction(self.db) as conn:
             await conn.execute(
                 """
-                UPDATE contact_reservations
-                SET status = 'released', released_at = $1, release_reason = $2,
-                    initiation_call_sid = NULL, initiation_started_at = NULL
-                WHERE id = $3 AND status = 'active'
-                  AND confirmed_at IS NULL AND call_sid IS NULL
+                WITH released AS (
+                    UPDATE contact_reservations
+                    SET status = 'released', released_at = $1, release_reason = $2,
+                        initiation_call_sid = NULL, initiation_started_at = NULL
+                    WHERE id = $3 AND status = 'active'
+                      AND confirmed_at IS NULL AND call_sid IS NULL
+                    RETURNING id
+                )
+                UPDATE call_logs cl
+                SET outbound_dispatch_state = 'failed',
+                    outbound_dispatch_failed_at = $1,
+                    outbound_dispatch_failure_reason = $2
+                WHERE $4::BOOLEAN
+                  AND cl.outbound_dispatch_state = 'initiating'
+                  AND cl.outbound_dispatch_reservation_id IN (SELECT id FROM released)
                 """,
-                _now_iso(), reason, reservation_id,
+                _now_iso(), reason, reservation_id, clear_dispatch,
             )
 
     async def release_for_call_sid(
@@ -716,23 +749,26 @@ class ReservationService:
                     raise ObligationForbidden(
                         "You may only release reservations within your management scope"
                     )
-            # Confirmed live call protection: active outbound session or inbound occupancy.
+            # Confirmed live call protection: active outbound session or inbound
+            # occupancy. Also covers an in-flight initiation whose call_sid has
+            # not been confirmed yet (session is keyed by the agent call SID).
+            live_call_sid = res.get("call_sid") or res.get("initiation_call_sid")
             live_session = await target_conn.fetchval(
                 """
                 SELECT 1 FROM active_call_sessions
                 WHERE agent_call_sid = $1 AND status = 'active' AND deleted_at IS NULL
                 LIMIT 1
                 """,
-                res.get("call_sid"),
-            ) if res.get("call_sid") else None
+                live_call_sid,
+            ) if live_call_sid else None
             live_occupancy = await target_conn.fetchval(
                 """
                 SELECT 1 FROM operator_call_occupancy
                 WHERE call_sid = $1 AND expires_at > $2
                 LIMIT 1
                 """,
-                res.get("call_sid"), now,
-            ) if res.get("call_sid") else None
+                live_call_sid, now,
+            ) if live_call_sid else None
             if live_session or live_occupancy:
                 raise ObligationConflict(
                     "This reservation belongs to a confirmed live call and cannot be force-released"
@@ -759,12 +795,26 @@ class ReservationService:
                     released_at = $2,
                     release_reason = $3,
                     released_by_operator_id = $4,
-                    release_notes = $5
+                    release_notes = $5,
+                    initiation_call_sid = NULL,
+                    initiation_started_at = NULL
                 WHERE id = $1 AND status = 'active'
                 RETURNING *
                 """,
                 reservation_id, now, reason, actor_operator_id, notes.strip(),
             )
+            if updated and res.get("initiation_call_sid") and not res.get("confirmed_at"):
+                await target_conn.execute(
+                    """
+                    UPDATE call_logs
+                    SET outbound_dispatch_state = 'failed',
+                        outbound_dispatch_failed_at = $2,
+                        outbound_dispatch_failure_reason = $3
+                    WHERE outbound_dispatch_state = 'initiating'
+                      AND outbound_dispatch_reservation_id = $1
+                    """,
+                    reservation_id, now, reason,
+                )
             return dict(updated)
 
         if conn is not None:

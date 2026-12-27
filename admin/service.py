@@ -1098,6 +1098,7 @@ class AdminService:
                                 release_reason = 'operator_deactivated'
                             WHERE cr.operator_id = $2
                               AND cr.status = 'active'
+                              AND cr.initiation_call_sid IS NULL
                               AND (
                                   cr.call_sid IS NULL
                                   OR NOT EXISTS (
