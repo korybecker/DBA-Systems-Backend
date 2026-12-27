@@ -142,6 +142,40 @@ class MockDB:
             or "communication_suppressions" in q
         ):
             return None
+        if "FROM communication_phone_classifications" in q:
+            return None
+        if "FROM contact_reservations" in q and q.startswith("SELECT"):
+            return None
+        if q.startswith("INSERT INTO contact_reservations"):
+            row = {
+                "id": str(params[0]), "organization_id": params[1],
+                "entity_type": params[2], "entity_id": params[3],
+                "phone_key": params[4], "operator_id": params[5],
+                "call_sid": None, "status": "active", "acquired_at": params[6],
+                "expires_at": params[7], "purpose": params[8],
+                "obligation_id": params[9], "confirmed_at": None,
+            }
+            if not hasattr(self, "_mock_reservations"):
+                self._mock_reservations = {}
+            self._mock_reservations[row["id"]] = row
+            return row
+        if "UPDATE contact_reservations" in q and "RETURNING *" in q:
+            row = self._mock_reservations.get(params[0]) if hasattr(self, "_mock_reservations") else None
+            if row is not None:
+                row["call_sid"] = row.get("call_sid") or params[1]
+                row["confirmed_at"] = row.get("confirmed_at") or params[2]
+                return dict(row)
+            return {
+                "id": str(params[0]) if params else "res", "status": "active",
+                "phone_key": None, "entity_type": None, "entity_id": None,
+                "operator_id": None, "call_sid": params[1] if len(params) > 1 else None,
+                "confirmed_at": params[2] if len(params) > 2 else "2026-01-01T00:00:00+00:00",
+                "purpose": "direct", "obligation_id": None,
+            }
+        if "FROM leads WHERE owner_phone = $1" in q or "FROM agents WHERE phone = $1" in q:
+            return None
+        if "FROM active_call_sessions" in q:
+            return None
         raise NotImplementedError(f"MockDB.fetchrow: {q[:100]}")
 
     async def fetch(self, query, *params):
@@ -166,6 +200,8 @@ class MockDB:
                 "duration": 0,
                 "created_at": params[6],
             }
+        elif "contact_reservations" in q or "operator_call_occupancy" in q or "active_call_sessions" in q:
+            pass
         elif q.startswith("UPDATE call_logs SET operator_id"):
             row = self.call_logs.get(params[1])
             if row:

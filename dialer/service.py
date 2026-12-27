@@ -1029,17 +1029,21 @@ class DialerQueueService:
             result = await self.db.execute(
                 """
                 UPDATE contact_reservations
-                SET status = 'released', released_at = $1, release_reason = $2
+                SET status = 'released', released_at = $1, release_reason = $2,
+                    released_by_operator_id = $4
                 WHERE id = $3 AND status = 'active'
+                  AND confirmed_at IS NULL AND call_sid IS NULL
                 """,
-                now_iso, reason, reservation_id,
+                now_iso, reason, reservation_id, operator_id,
             )
         else:
             result = await self.db.execute(
                 """
                 UPDATE contact_reservations
-                SET status = 'released', released_at = $1, release_reason = $2
+                SET status = 'released', released_at = $1, release_reason = $2,
+                    released_by_operator_id = $4
                 WHERE id = $3 AND operator_id = $4 AND status = 'active'
+                  AND confirmed_at IS NULL AND call_sid IS NULL
                 """,
                 now_iso, reason, reservation_id, operator_id,
             )
@@ -1064,18 +1068,22 @@ class DialerQueueService:
             result = await self.db.execute(
                 """
                 UPDATE contact_reservations
-                SET status = 'released', released_at = $1, release_reason = $2
+                SET status = 'released', released_at = $1, release_reason = $2,
+                    released_by_operator_id = $5
                 WHERE entity_type = $3 AND entity_id = $4 AND status = 'active'
+                  AND confirmed_at IS NULL AND call_sid IS NULL
                 """,
-                now_iso, reason, etype, entity_id,
+                now_iso, reason, etype, entity_id, operator_id,
             )
         else:
             result = await self.db.execute(
                 """
                 UPDATE contact_reservations
-                SET status = 'released', released_at = $1, release_reason = $2
+                SET status = 'released', released_at = $1, release_reason = $2,
+                    released_by_operator_id = $5
                 WHERE entity_type = $3 AND entity_id = $4
                   AND operator_id = $5 AND status = 'active'
+                  AND confirmed_at IS NULL AND call_sid IS NULL
                 """,
                 now_iso, reason, etype, entity_id, operator_id,
             )
@@ -1131,11 +1139,13 @@ class DialerQueueService:
         result = await self.db.execute(
             """
             UPDATE contact_reservations
-            SET call_sid = $1, expires_at = $2
+            SET call_sid = COALESCE(call_sid, $1),
+                confirmed_at = COALESCE(confirmed_at, $6),
+                expires_at = $2
             WHERE entity_type = $3 AND entity_id = $4
               AND operator_id = $5 AND status = 'active'
             """,
-            call_sid, expires_iso, etype, entity_id, operator_id,
+            call_sid, expires_iso, etype, entity_id, operator_id, now_iso,
         )
         try:
             updated = int(str(result).split()[-1])
@@ -1148,11 +1158,11 @@ class DialerQueueService:
                 """
                 INSERT INTO contact_reservations (
                     id, organization_id, entity_type, entity_id, list_id,
-                    operator_id, status, call_sid, acquired_at, expires_at
+                    operator_id, status, call_sid, acquired_at, expires_at,
+                    confirmed_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9)
-                ON CONFLICT (entity_type, entity_id) WHERE status = 'active'
-                DO NOTHING
+                VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $8)
+                ON CONFLICT DO NOTHING
                 """,
                 str(uuid.uuid4()), organization_id, etype, entity_id, list_id,
                 operator_id, call_sid, now_iso, expires_iso,
@@ -1173,6 +1183,9 @@ class DialerQueueService:
             WHERE call_sid = $3 AND status = 'active'
             """,
             _now().isoformat(), reason, call_sid,
+        )
+        await self.db.execute(
+            "DELETE FROM operator_call_occupancy WHERE call_sid = $1", call_sid
         )
 
     async def list_active_reservations(

@@ -893,10 +893,18 @@ class EventService:
             values.append(organization_id)
 
         query = f"""
+            WITH previous_event AS (
+                SELECT event_time AS previous_event_time,
+                       assigned_operator_id AS previous_assigned_operator_id
+                FROM events
+                WHERE id = ${id_idx}
+            )
             UPDATE events
             SET {', '.join(updates)}
             WHERE id = ${id_idx} AND deleted_at IS NULL{org_clause}{buyer_clause}
-            RETURNING {_EVENT_COLS}
+            RETURNING {_EVENT_COLS},
+                      (SELECT previous_event_time FROM previous_event) AS previous_event_time,
+                      (SELECT previous_assigned_operator_id FROM previous_event) AS previous_assigned_operator_id
         """
         
         changed_fields = set(getattr(data, "model_fields_set", set()))
@@ -925,9 +933,16 @@ class EventService:
                 from callbacks.service import CallbackService
 
                 row_dict = dict(row)
+                event_before = {
+                    **row_dict,
+                    "event_time": row_dict.get("previous_event_time", row_dict.get("event_time")),
+                    "assigned_operator_id": row_dict.get(
+                        "previous_assigned_operator_id", row_dict.get("assigned_operator_id")
+                    ),
+                }
                 await CallbackService(conn).sync_event_after_update(
                     conn,
-                    event_before=row_dict,
+                    event_before=event_before,
                     event_after=row_dict,
                     actor_id=actor_operator_id,
                     actor_username=None,

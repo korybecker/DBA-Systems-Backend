@@ -10,6 +10,10 @@ remain untouched and update 096 is additive.
   snapshot, expanded source/event/review vocabularies, phone-level + entity-level
   reservations, operator occupancy for routing availability, call handling/review/
   recording-duration columns.
+- Migration 097 (correction pass): reservation confirmation/audited-release fields
+  (`confirmed_at`, `released_by_operator_id`, `release_notes`), scheduled-attempt
+  occurrence marker (`last_attempt_scheduled_for`), and missing sticky caller-ID
+  columns on leads/agents used by the real outbound dialing path.
 - Backend callbacks domain (`backend/callbacks/`): authorized lifecycle mutations
   (claim/assign/release/schedule/reschedule/cancel/note/resolve/dismiss/reopen),
   association/correction/creation, persistent phone classifications, forwarded-call
@@ -153,16 +157,96 @@ Rollback is a controlled emergency action, not a data deletion.
    rely on them). Disabling the flag is the supported rollback; schema rollback is not
    needed for operational safety.
 
+
+## Correction-pass hardening (independent review)
+
+- **Universal dialing reservations:** every outbound customer leg (callback return,
+  campaign queue, direct/manual contact-detail dial, and legacy unlinked bridge) now
+  atomically checks/acquires phone-level and applicable entity-level protection via
+  `callbacks/reservations.py` BEFORE the provider customer leg is initiated. Compatible
+  same-operator campaign/prepare holds are reused; any other active hold conflicts.
+  Mock-call bootstrap uses the same reservation path; `/api/twilio/mock-call/{call_sid}/end`
+  is the simulated provider end path. Direct/manual reservations populate `phone_key`.
+- **Inbound protection for every answered call:** `on_inbound_call_answered` creates an
+  inbound phone/entity hold even when no callback obligation matches (ordinary
+  conversations), and releases it on the provider call-end path.
+- **Confirmed-call release protection:** frontend disconnect/unused-release requests and
+  dialer skip/release endpoints can free only unconfirmed, no-call-SID holds. Confirmed
+  reservations are protected while an active call session or inbound occupancy exists,
+  independent of short TTL expiry. Authorized management can view active reservations
+  (`GET /api/callbacks/reservations`) and perform an audited stale release
+  (`POST /api/callbacks/reservations/{id}/release`, required notes, actor/reason recorded,
+  blocks confirmed live calls). Provider call-end webhooks release by call SID.
+- **Accurate successful-contact attribution:** the post-call prompt no longer submits
+  unconditional `successful_contact: true` for Keep Outstanding/Schedule Next/Resolve;
+  a lightweight “I spoke with the contact” checkbox defaults false. Resolution/scheduling
+  forms default contact confirmation false; forwarded-unconfirmed/voicemail evidence is
+  rejected for successful contact. Browser conference acceptance is call connectivity,
+  not proof the customer answered.
+- **Scheduled commitment occurrence safety:** `record_callback_attempt` records
+  `last_attempt_scheduled_for` for the current scheduled occurrence and reschedule clears
+  it. Keep Outstanding consumes a schedule only when a recorded attempt belongs to the
+  CURRENT occurrence and occurred at/after the deadline; there is no current-time fallback.
+  Technical failures before customer-leg initiation record no attempt and preserve the
+  schedule. Outcome notes distinguish confirmed human contact vs no confirmed contact.
+- **Inbound routing authorization:** preferred/pool availability filters known agent/buyer/
+  seller contacts by the matching agent/buyer/prospect dialer-access scope (admins bypass
+  domain flags), while unknown callers retain the authorized general inbound pool. Employee
+  availability still requires active account, inbound enabled, fresh browser presence and
+  no active call session/occupancy. Explicitly assigned unknown callback responsibility is
+  preferred when the unknown caller context is unambiguous (no ambiguous/shared candidates).
+- **Activation state contract:** `GET /api/callbacks/config` exposes effective
+  `enabled`, ring timings, overdue grace and worker state. Frontend sidebar callback links
+  redirect to Calls only when enabled; when disabled they remain legacy callback lists,
+  Calls shows a rollback banner while existing migrated obligations stay visible/actionable,
+  legacy list dialing is restored, and overdue notifications pause without consuming
+  markers. Deactivated employees still release existing callback work during rollback.
+- **Timezone consistency:** reschedule forms initialize from authoritative UTC
+  `scheduled_for` converted to the viewer's local timezone (never naive `event_time`);
+  unchanged Calendar/contact reschedules (same displayed local time) keep the original UTC
+  deadline; changed reschedules convert with explicit IANA timezone (DST-safe). Backend
+  tests cover Central scheduling / Eastern viewing and DST boundary conversion.
+- **Calls workspace usability:** outer tab renamed **Callbacks**, inner **Outstanding**;
+  summary cards renamed **My Callbacks** / **Unassigned** and made actionable filters
+  (`state=actionable` combines needs-callback + overdue scheduled). Tables render full
+  width when nothing is selected; details open in a responsive right-side overlay drawer
+  so tables are never compressed at 1280/1366/1440/1920 widths. Rows show elapsed
+  outstanding age plus exact timestamp, nowrap badges, visible primary actions, and
+  restriction indicators before action buttons. Legacy/provider technical call fields moved
+  into secondary “Administrative & technical details”.
+- **Maintainability:** callback orchestration extracted cohesive modules:
+  `callbacks/reservations.py` (reservation service), `callbacks/scheduling.py` (timezone +
+  scheduling mixin), `callbacks/notifications.py` (notification recipient/emit mixin),
+  `callbacks/legacy.py` (reconciliation/review mixin), while `CallbackService` retains its
+  public methods and transactional guarantees.
+
+### Admin stale-reservation procedure
+
+1. Manager/admin opens active reservations in scope (`GET /api/callbacks/reservations`).
+2. Confirm the reservation is unconfirmed/unused OR expired with no active call session /
+   occupancy. A live confirmed call cannot be force-released; wait for provider call-end or
+   call disconnection webhook.
+3. Release with required notes (`POST /api/callbacks/reservations/{id}/release`); the row
+   records `released_by_operator_id`, `release_reason='management_stale_release'`, and notes.
+   Linked callback obligations also receive a `state_changed` audit event.
+
 ## Verification status (kept distinct)
 
 ### Automated verification run in development
 
-- Backend: full `pytest` suite (all `test_*.py`, paid keys blanked, dummy secrets) including
-  new `test_phase2c_callbacks_db.py` and `test_phase2c_telephony_db.py` (Postgres-backed
-  lifecycle, authorization, event sync, reservations/campaign hold, notifications/overdue
-  concurrency, legacy reconciliation/review, staged ring/forward/voicemail/out-of-order).
-- Frontend: `npx tsc --noEmit --pretty false`, `npm run test:run` (including new
-  `useCallbackWorkspace.test.tsx` and `CallbackResolutionPrompt.test.tsx`), `npm run build`.
+- Backend (correction pass final): full `pytest` suite (all `test_*.py`, paid keys blanked,
+  dummy secrets) — **1231 passed, 242 warnings in 420.48s**, including 27 Phase 2C tests in
+  `test_phase2c_callbacks_db.py`, `test_phase2c_telephony_db.py`, and
+  `test_phase2c_corrections_db.py` covering universal reservations (callback/manual/campaign/
+  inbound/shared-phone), confirmed-call release protection, management stale release,
+  attempted-schedule occurrence rules, failed provider initiation, inbound scope routing,
+  unknown-callback assignee preference, activation disabled/enabled/rollback, timezone/DST
+  unchanged-reschedule preservation, legacy reconciliation, signed webhook sequences and
+  concurrent workers/claims.
+- Frontend (correction pass final): `npx tsc --noEmit --pretty false`, `npm run test:run`
+  — **73 files / 521 tests passed** (including new CallbackResolutionPrompt explicit-contact
+  tests, CallbackWorkspace usability/rollback tests, CallbackActionModals timezone/default
+  success tests), `npm run build` passed.
 - Local QA dataset: `backend/scripts/seed_phase2_qa.py`; Playwright dev login and Calls
   workspace exercise with mocked communications (no real calls/texts/emails).
 
@@ -179,6 +263,13 @@ Rollback is a controlled emergency action, not a data deletion.
 - Ran `callback_numbers.py validate`, `reconcile_callbacks.py --dry-run`, and
   `process_callback_overdue.py` against the local dev database; reset QA data with
   `seed_phase2_qa.py` before handoff.
+- Correction-pass Playwright checks at 1280x720, 1366x768, 1440x900 and 1920x1080 confirmed:
+  tables full width with no detail panel when unselected, primary row actions visible within
+  the viewport, no page-level horizontal overflow, nowrap badges, and details opening in a
+  fixed right-side 460px drawer without compressing the table. Verified rollback mode
+  (`CALLBACK_WORKFLOW_ENABLED=false`): Calls shows the rollback banner with existing migrated
+  obligations still visible, and sidebar Callbacks entries open legacy lists instead of Calls;
+  with activation enabled, sidebar Callbacks redirects to filtered Calls.
 
 ### Outstanding real-device / staging verification (not claimed as verified)
 

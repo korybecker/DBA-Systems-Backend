@@ -23,6 +23,18 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from calls.service import CallService, CallsForbidden, CallsNotFound
+from callbacks.reservations import ReservationService
+from callbacks.scheduling import (
+    SchedulingMixin,
+    _parse_aware_utc,
+    _parse_iso,
+    _to_utc_iso,
+    _zone,
+    local_wall_clock_from_utc,
+    utc_from_local_wall_clock,
+)
+from callbacks.notifications import NotificationMixin
+from callbacks.legacy import LegacyReconciliationMixin, LEGACY_CALLBACK_LIST_IDS
 from communications.eligibility import (
     CHANNEL_CALL,
     CommunicationEligibilityService,
@@ -54,14 +66,6 @@ from db.system_lists import (
 )
 
 logger = logging.getLogger(__name__)
-
-AGENT_CALLBACKS_LIST_ID = "agent-callbacks-list"
-LEGACY_CALLBACK_LIST_IDS: tuple[str, ...] = (
-    AGENT_CALLBACKS_LIST_ID,
-    BUYER_CALLBACKS_LIST_ID,
-    PROSPECT_CALLBACKS_LIST_ID,
-    PROSPECT_CALLBACKS_UNKNOWN_LIST_ID,
-)
 
 DEFAULT_PRIORITY_RING_SECONDS = 10
 DEFAULT_POOL_RING_SECONDS = 15
@@ -132,65 +136,6 @@ def overdue_worker_interval_seconds() -> int:
     )
 
 
-def _parse_iso(value: Optional[str]) -> Optional[datetime]:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(timezone.utc)
-
-
-def _parse_aware_utc(raw: str, field_name: str = "scheduled_for") -> datetime:
-    """Parse a required timezone-aware ISO instant into UTC (never assume local)."""
-    text = str(raw or "").strip()
-    if not text:
-        raise ObligationInvalid(f"{field_name} is required")
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise ObligationInvalid(f"{field_name} must be a valid ISO-8601 timestamp") from exc
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise ObligationInvalid(f"{field_name} must include an explicit timezone offset or UTC 'Z'")
-    return parsed.astimezone(timezone.utc)
-
-
-def _to_utc_iso(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).isoformat()
-
-
-def _zone(name: str) -> ZoneInfo:
-    try:
-        return ZoneInfo(str(name).strip())
-    except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
-        raise ObligationInvalid("A valid IANA timezone is required for scheduling") from exc
-
-
-def local_wall_clock_from_utc(utc_dt: datetime, timezone_name: str) -> str:
-    """Convert a UTC instant to the wall-clock local string used by Calendar events."""
-    local = utc_dt.astimezone(_zone(timezone_name))
-    return local.replace(tzinfo=None).isoformat(timespec="seconds")
-
-
-def utc_from_local_wall_clock(local_iso: str, timezone_name: str) -> datetime:
-    """Convert a Calendar local wall-clock string to UTC using an explicit IANA zone."""
-    zone = _zone(timezone_name)
-    text = str(local_iso or "").strip()
-    if not text:
-        raise ObligationInvalid("event_time is required")
-    try:
-        naive = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise ObligationInvalid("event_time is not a valid ISO-8601 timestamp") from exc
-    if naive.tzinfo is not None:
-        # Already aware: trust the explicit offset, then normalize to UTC.
-        return naive.astimezone(timezone.utc)
-    return naive.replace(tzinfo=zone).astimezone(timezone.utc)
-
-
 def _operator_display_name(row: dict) -> str:
     return (
         " ".join(
@@ -201,7 +146,7 @@ def _operator_display_name(row: dict) -> str:
     )
 
 
-class CallbackService:
+class CallbackService(SchedulingMixin, NotificationMixin, LegacyReconciliationMixin):
     def __init__(self, db):
         self.db = db
         self._context_service = CallService(db)
@@ -209,6 +154,7 @@ class CallbackService:
         self._orgs = CommunicationOrganizationService(db)
         self._eligibility = CommunicationEligibilityService(db)
         self._notes = CommunicationNoteService(db)
+        self._reservations = ReservationService(db)
 
     # ── Context / authorization helpers ────────────────────────────────
 
@@ -488,6 +434,11 @@ class CallbackService:
             state_clause = "o.state = 'scheduled'"
         elif state_filter == "overdue":
             state_clause = "o.state = 'scheduled' AND o.scheduled_for IS NOT NULL AND o.scheduled_for < $2"
+        elif state_filter == "actionable":
+            state_clause = (
+                "(o.state = 'needs_callback' OR "
+                "(o.state = 'scheduled' AND o.scheduled_for IS NOT NULL AND o.scheduled_for < $2))"
+            )
         elif state_filter == "resolved":
             state_clause = "o.state = 'resolved'"
         elif state_filter == "dismissed":
@@ -689,8 +640,8 @@ class CallbackService:
     def _validate_list_state(self, state: str) -> str:
         value = (state or "active").strip().lower()
         if value not in (
-            "active", "needs_callback", "scheduled", "overdue", "resolved",
-            "dismissed", "terminal", "all",
+            "active", "needs_callback", "scheduled", "overdue", "actionable",
+            "resolved", "dismissed", "terminal", "all",
         ):
             raise ObligationInvalid("Unsupported callback state filter")
         return value
@@ -781,7 +732,7 @@ class CallbackService:
             enriched = [r for r in enriched if not r.get("is_restricted")]
         elif restriction_filter == "all":
             pass
-        elif state_filter in ("active", "needs_callback", "scheduled", "overdue"):
+        elif state_filter in ("active", "needs_callback", "scheduled", "overdue", "actionable"):
             # Default active tabs keep restricted obligations out of the
             # immediately dialable list; the dedicated Restricted tab requests
             # restricted=true explicitly.
@@ -952,25 +903,27 @@ class CallbackService:
                 continue
             if state == "needs_callback":
                 counts["needs_callback"] += 1
-                if is_mine or eligible_unassigned:
-                    counts["actionable"] += 1
-                    counts["badge"] += 1
                 if is_mine:
                     counts["personal"] += 1
+                    counts["actionable"] += 1
+                    counts["badge"] += 1
                 elif eligible_unassigned:
                     counts["unassigned"] += 1
+                    counts["actionable"] += 1
+                    counts["badge"] += 1
             elif state == "scheduled":
-                overdue = bool(row.get("is_overdue"))
-                if is_mine or eligible_unassigned:
-                    counts["scheduled"] += 1
-                    if overdue:
-                        counts["overdue"] += 1
+                if row.get("is_overdue"):
+                    counts["overdue"] += 1
+                    if is_mine:
+                        counts["personal"] += 1
                         counts["actionable"] += 1
                         counts["badge"] += 1
-                    elif is_mine:
-                        counts["personal"] += 1
                     elif eligible_unassigned:
                         counts["unassigned"] += 1
+                        counts["actionable"] += 1
+                        counts["badge"] += 1
+                elif is_mine or eligible_unassigned:
+                    counts["scheduled"] += 1
         return counts
 
     # ── Small write helpers ─────────────────────────────────────────────
@@ -1505,302 +1458,6 @@ class CallbackService:
                 now,
             )
 
-    # ── Scheduling / rescheduling / cancel schedule ─────────────────────
-
-    async def schedule_callback(
-        self,
-        obligation_id: str,
-        current_user: dict,
-        *,
-        scheduled_for: str,
-        timezone_name: str,
-        event_id: Optional[str] = None,
-        notes: Optional[str] = None,
-        assigned_operator_id: Optional[str] = None,
-        successful_contact: bool = False,
-        reschedule: bool = False,
-    ) -> dict:
-        ctx = await self._ctx(current_user)
-        actor_id = ctx["operator_id"]
-        deadline_utc = _parse_aware_utc(scheduled_for, "scheduled_for")
-        zone = _zone(timezone_name)
-        deadline_iso = deadline_utc.isoformat()
-        local_time = local_wall_clock_from_utc(deadline_utc, str(zone))
-
-        async with transaction(self.db) as conn:
-            base_ob = await self._get_obligation(conn, obligation_id, ctx["organization_id"])
-            await self._identity_lock(
-                conn, ctx["organization_id"], base_ob["phone_key"], base_ob.get("context_key") or ""
-            )
-            ob = await self._get_obligation(conn, obligation_id, ctx["organization_id"], for_update=True)
-            info = await self.restriction_info_for_obligation(conn, ob)
-            if info["is_restricted"]:
-                raise ObligationConflict("This callback is restricted and cannot be scheduled for outbound communication")
-            self._require_act(ctx, ob)
-            state = ob.get("state")
-            if reschedule:
-                if state != "scheduled":
-                    raise ObligationConflict("Only a scheduled callback can be rescheduled")
-                deleted = False
-            else:
-                if state == "scheduled":
-                    # Treat a second schedule call as an idempotent reschedule.
-                    reschedule = True
-                elif state != "needs_callback":
-                    raise ObligationConflict("Only outstanding callbacks can be scheduled")
-            if ob.get("scheduled_event_id"):
-                linked = await conn.fetchrow(
-                    "SELECT * FROM events WHERE id = $1 AND deleted_at IS NULL",
-                    ob["scheduled_event_id"],
-                )
-                linked = dict(linked) if linked else None
-            else:
-                linked = None
-
-            # Resolve, validate, and possibly update assignment atomically.
-            previous_assignee = ob.get("assigned_operator_id")
-            target_assignee = previous_assignee
-            if assigned_operator_id and assigned_operator_id.strip():
-                requested = assigned_operator_id.strip()
-                if requested != previous_assignee:
-                    if not self._can_manage_assignment(ctx, ob):
-                        raise ObligationForbidden("You are not authorized to change the callback's assignee")
-                    if previous_assignee is None and not ctx["is_admin"] and not ctx.get("is_manager"):
-                        if requested != actor_id:
-                            raise ObligationForbidden(
-                                "Employees must claim an unassigned callback themselves"
-                            )
-                    await self._validate_assignee(conn, requested, ob["organization_id"], ob)
-                    target_assignee = requested
-            elif previous_assignee is None:
-                # Scheduling unassigned work requires an owner: default to the
-                # acting employee if eligible.
-                actor_row = await self._operator_row(conn, actor_id)
-                if not actor_row or not self._operator_has_domain(actor_row, ob.get("contact_type")):
-                    raise ObligationForbidden(
-                        "An eligible responsible employee is required to schedule this callback"
-                    )
-                target_assignee = actor_id
-
-            now = _now_iso()
-            if target_assignee != previous_assignee:
-                source = (
-                    "queue" if previous_assignee is None
-                    else ("delegated" if previous_assignee == actor_id else "manual")
-                )
-                await conn.execute(
-                    """
-                    UPDATE communication_obligations
-                    SET assigned_operator_id = $2, assignment_source = $3,
-                        assigned_at = $4, assigned_by_operator_id = $5
-                    WHERE id = $1
-                    """,
-                    ob["id"], target_assignee, source, now, actor_id,
-                )
-                await self._event(
-                    conn, ob,
-                    "assigned" if previous_assignee is None else "reassigned",
-                    actor_id,
-                    from_state=ob["state"], to_state=ob["state"],
-                    previous_assignee_operator_id=previous_assignee,
-                    new_assignee_operator_id=target_assignee,
-                    reason=source,
-                    metadata={"via": "schedule"},
-                )
-                ob["assigned_operator_id"] = target_assignee
-
-            # Require a real contact before a Calendar-linked commitment.
-            if not (ob.get("contact_type") and ob.get("contact_id")):
-                raise ObligationInvalid(
-                    "Associate the caller with an existing contact or create a contact before scheduling"
-                )
-
-            previous_event_id = ob.get("scheduled_event_id")
-            previous_scheduled_for = ob.get("scheduled_for")
-            if reschedule and linked is not None:
-                if linked.get("status") != "Pending" or linked.get("deleted_at"):
-                    raise ObligationConflict("The linked follow-up is no longer pending; schedule a new callback")
-                if linked.get("recurrence_id"):
-                    raise ObligationInvalid("Recurring follow-ups cannot be linked to callback obligations")
-                if not self._event_matches_contact(linked, ob):
-                    raise ObligationInvalid("The linked follow-up belongs to a different contact")
-                if event_id and event_id != previous_event_id:
-                    raise ObligationInvalid("Rescheduling must update the existing linked follow-up")
-                target_event_id = previous_event_id
-                await conn.execute(
-                    """
-                    UPDATE events
-                    SET event_time = $2,
-                        outcome_notes = COALESCE($3, outcome_notes),
-                        updated_at = $4
-                    WHERE id = $1
-                    """,
-                    target_event_id, local_time, notes, now,
-                )
-                if target_assignee != linked.get("assigned_operator_id"):
-                    await self._sync_event_assignee(
-                        conn, ob=ob, event_id=target_event_id,
-                        previous=linked.get("assigned_operator_id"),
-                        new=target_assignee, actor_id=actor_id,
-                        actor_username=ctx.get("username"), now=now,
-                    )
-            elif event_id:
-                target_event_id = event_id
-                ev = await conn.fetchrow(
-                    """
-                    SELECT * FROM events
-                    WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL
-                    FOR UPDATE
-                    """,
-                    event_id, ob["organization_id"],
-                )
-                if ev is None:
-                    raise ObligationInvalid("Selected follow-up event was not found")
-                ev = dict(ev)
-                if ev.get("status") != "Pending":
-                    raise ObligationInvalid("Only pending follow-up events can be linked to callbacks")
-                if ev.get("recurrence_id"):
-                    raise ObligationInvalid("Recurring follow-ups cannot be linked to callback obligations")
-                if not self._event_matches_contact(ev, ob):
-                    raise ObligationInvalid("The selected follow-up belongs to a different contact")
-                conflict = await conn.fetchrow(
-                    """
-                    SELECT id FROM communication_obligations
-                    WHERE scheduled_event_id = $1 AND state = 'scheduled' AND id <> $2
-                    LIMIT 1
-                    """,
-                    event_id, ob["id"],
-                )
-                if conflict:
-                    raise ObligationConflict("That follow-up is already linked to another scheduled callback")
-                await conn.execute(
-                    """
-                    UPDATE events
-                    SET event_time = $2,
-                        outcome_notes = COALESCE($3, outcome_notes),
-                        updated_at = $4
-                    WHERE id = $1
-                    """,
-                    target_event_id, local_time, notes, now,
-                )
-                if target_assignee != ev.get("assigned_operator_id"):
-                    await self._sync_event_assignee(
-                        conn, ob=ob, event_id=target_event_id,
-                        previous=ev.get("assigned_operator_id"),
-                        new=target_assignee, actor_id=actor_id,
-                        actor_username=ctx.get("username"), now=now,
-                    )
-            else:
-                default_notes = notes if notes is not None else (
-                    f"Callback follow-up for {ob.get('phone_key') or 'caller'}"
-                )
-                target_event_id = await self._create_followup_event(
-                    conn, ob=ob, actor_id=actor_id,
-                    actor_username=ctx.get("username"),
-                    event_time_local=local_time,
-                    notes=default_notes,
-                    assigned_operator_id=target_assignee,
-                    now=now,
-                )
-
-            await self._link_source(
-                conn, ob,
-                source_type="event",
-                source_id=target_event_id,
-                source_role="scheduled_event",
-                occurred_at=local_time,
-                actor_id=actor_id,
-            )
-            updated = await conn.fetchrow(
-                """
-                UPDATE communication_obligations
-                SET state = 'scheduled',
-                    scheduled_event_id = $2,
-                    scheduled_for = $3,
-                    scheduled_by_operator_id = $4,
-                    overdue_notified_at = NULL,
-                    last_activity_at = COALESCE(last_activity_at, $5),
-                    updated_at = $5
-                WHERE id = $1 AND state IN ('needs_callback', 'scheduled')
-                RETURNING *
-                """,
-                ob["id"], target_event_id, deadline_iso, actor_id, now,
-            )
-            if updated is None:
-                raise ObligationConflict("Callback state changed concurrently; refresh and try again")
-            if successful_contact:
-                await conn.execute(
-                    """
-                    UPDATE communication_obligations
-                    SET first_successful_contact_at = COALESCE(first_successful_contact_at, $2),
-                        first_successful_contact_by_operator_id = CASE
-                            WHEN first_successful_contact_at IS NULL THEN $3
-                            ELSE first_successful_contact_by_operator_id END
-                    WHERE id = $1
-                    """,
-                    ob["id"], now, actor_id,
-                )
-            event_type = "rescheduled" if reschedule else "scheduled"
-            await self._event(
-                conn, ob, event_type, actor_id,
-                from_state=state, to_state="scheduled",
-                source_type="event", source_id=target_event_id,
-                reason="rescheduled" if reschedule else "scheduled",
-                metadata={
-                    "scheduled_for": deadline_iso,
-                    "scheduled_for_previous": previous_scheduled_for,
-                    "event_id": target_event_id,
-                    "event_id_previous": previous_event_id,
-                    "timezone": str(zone),
-                    "local_event_time": local_time,
-                },
-            )
-            # Return a fully hydrated detail view (outside the transaction).
-            result_id = ob["id"]
-            assignment_changed = target_assignee != previous_assignee
-
-        if assignment_changed:
-            try:
-                await self.notify_assignment(
-                    self.db, updated, previous=previous_assignee,
-                    new=target_assignee, actor_id=actor_id,
-                )
-            except Exception:
-                logger.exception("Callback schedule assignment notification failed")
-        return await self._detail_response(result_id, current_user)
-
-    async def cancel_schedule(self, obligation_id: str, current_user: dict) -> dict:
-        ctx = await self._ctx(current_user)
-        actor_id = ctx["operator_id"]
-        async with transaction(self.db) as conn:
-            ob = await self._get_obligation(conn, obligation_id, ctx["organization_id"], for_update=True)
-            if ob.get("state") != "scheduled":
-                raise ObligationConflict("This callback is not scheduled")
-            self._require_act(ctx, ob)
-            now = _now_iso()
-            await self._finish_linked_event(conn, ob, actor_id=actor_id, now=now, outcome="canceled")
-            await conn.execute(
-                """
-                UPDATE communication_obligations
-                SET state = 'needs_callback',
-                    scheduled_event_id = NULL,
-                    scheduled_for = NULL,
-                    scheduled_by_operator_id = NULL,
-                    overdue_notified_at = NULL,
-                    updated_at = $2
-                WHERE id = $1
-                """,
-                ob["id"], now,
-            )
-            await self._event(
-                conn, ob, "schedule_cleared", actor_id,
-                from_state="scheduled", to_state="needs_callback",
-                source_type="event", source_id=ob.get("scheduled_event_id"),
-                reason="schedule_canceled",
-                metadata={"scheduled_for": ob.get("scheduled_for")},
-            )
-        return await self._detail_response(obligation_id, current_user)
-
     # ── Resolution / dismissal / reopen ────────────────────────────────
 
     def _can_bypass_restriction(self, ctx: dict) -> bool:
@@ -1916,6 +1573,7 @@ class CallbackService:
                     scheduled_for = NULL,
                     scheduled_by_operator_id = NULL,
                     overdue_notified_at = NULL,
+                    last_attempt_scheduled_for = NULL,
                     last_activity_at = $2,
                     updated_at = $2
                 WHERE id = $1 AND state IN ('needs_callback', 'scheduled')
@@ -1946,15 +1604,8 @@ class CallbackService:
                     "channel": resolved_channel,
                 },
             )
-            await conn.execute(
-                """
-                UPDATE contact_reservations
-                SET status = 'released',
-                    released_at = COALESCE(released_at, $2),
-                    release_reason = 'callback_resolved'
-                WHERE obligation_id = $1 AND status = 'active'
-                """,
-                ob["id"], now,
+            await self._reservations.release_unused_for_obligation(
+                ob["id"], reason="callback_resolved", conn=conn
             )
         return await self._detail_response(obligation_id, current_user)
 
@@ -1982,6 +1633,7 @@ class CallbackService:
                 scheduled_for = NULL,
                 scheduled_by_operator_id = NULL,
                 overdue_notified_at = NULL,
+                last_attempt_scheduled_for = NULL,
                 last_activity_at = $2,
                 updated_at = $2
             WHERE id = $1 AND state IN ('needs_callback', 'scheduled')
@@ -1994,15 +1646,8 @@ class CallbackService:
             reason=reason,
             metadata={"notes": notes, "source": source},
         )
-        await conn.execute(
-            """
-            UPDATE contact_reservations
-            SET status = 'released',
-                released_at = COALESCE(released_at, $2),
-                release_reason = 'callback_dismissed'
-            WHERE obligation_id = $1 AND status = 'active'
-            """,
-            ob["id"], now,
+        await self._reservations.release_unused_for_obligation(
+            ob["id"], reason="callback_dismissed", conn=conn
         )
 
     async def dismiss(
@@ -3364,16 +3009,7 @@ class CallbackService:
     # ── Dialing reservations and callback attempts ──────────────────────
 
     async def _release_expired_reservations(self, conn, organization_id: Optional[str], now: str) -> None:
-        await conn.execute(
-            """
-            UPDATE contact_reservations
-            SET status = 'released', released_at = COALESCE(released_at, $2),
-                release_reason = 'expired'
-            WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= $2
-              AND ($1::TEXT IS NULL OR organization_id = $1)
-            """,
-            organization_id, now,
-        )
+        await self._reservations.release_expired(conn, organization_id)
 
     async def _acquire_reservation(
         self,
@@ -3385,89 +3021,23 @@ class CallbackService:
         call_sid: Optional[str] = None,
         purpose: str = "callback",
     ) -> dict:
-        org = ob.get("organization_id")
-        pk = ob.get("phone_key")
-        await self._release_expired_reservations(conn, org, now)
-        expires = _to_utc_iso(datetime.now(timezone.utc) + timedelta(seconds=DEFAULT_RESERVATION_TTL_SECONDS))
-        # Existing active lock on the contact entity or phone number?
-        entity_type = ob.get("contact_type")
-        entity_id = ob.get("contact_id")
-        params: list[Any] = [org, pk, now]
-        entity_clause = ""
-        if entity_type in ("lead", "agent", "buyer") and entity_id:
-            params.extend([entity_type, entity_id])
-            entity_clause = " OR (entity_type = $4 AND entity_id = $5)"
-        existing = await conn.fetchrow(
-            f"""
-            SELECT * FROM contact_reservations
-            WHERE status = 'active'
-              AND (expires_at IS NULL OR expires_at > $3)
-              AND (COALESCE(organization_id, '') = COALESCE($1, ''))
-              AND (phone_key = $2 {entity_clause})
-            ORDER BY acquired_at ASC
-            LIMIT 1
-            """,
-            *params,
+        reservation = await self._reservations.acquire_outbound(
+            conn=conn,
+            organization_id=ob.get("organization_id"),
+            operator_id=actor_id,
+            phone=ob.get("phone_key") or ob.get("contact_phone"),
+            entity_type=ob.get("contact_type"),
+            entity_id=ob.get("contact_id"),
+            purpose=purpose,
+            obligation_id=ob["id"] if purpose == "callback" else None,
         )
-        if existing is not None:
-            existing = dict(existing)
-            same_holder = (
-                existing.get("operator_id") == actor_id
-                and existing.get("obligation_id") == ob["id"]
-                and existing.get("purpose") == purpose
-                and (call_sid is None or existing.get("call_sid") in (None, call_sid))
-            )
-            if same_holder:
-                if call_sid:
-                    await conn.execute(
-                        "UPDATE contact_reservations SET call_sid = $2, expires_at = $3 WHERE id = $1",
-                        existing["id"], call_sid, expires,
-                    )
-                return existing
-            holder = await conn.fetchrow(
-                """
-                SELECT COALESCE(NULLIF(TRIM(CONCAT_WS(' ', first_name, last_name)), ''), username) AS name
-                FROM operators WHERE id = $1
-                """,
-                existing.get("operator_id"),
-            )
-            holder_name = (holder or {}).get("name") or "another employee"
-            state_label = {
-                "callback": "returning this callback",
-                "inbound": "handling an inbound call",
-                "campaign": "dialing this contact from a campaign",
-                "direct": "on a direct call",
-                "contact": "calling this contact",
-            }.get(existing.get("purpose") or "contact", "handling this contact")
-            raise ObligationConflict(
-                f"{holder_name} is currently {state_label}. Refresh to see the latest state."
-            )
-        reservation_id = str(uuid.uuid4())
-        try:
-            await conn.execute(
-                """
-                INSERT INTO contact_reservations (
-                    id, organization_id, entity_type, entity_id, phone_key,
-                    operator_id, call_sid, status, acquired_at, expires_at,
-                    purpose, obligation_id
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,$9,$10,$11)
-                """,
-                reservation_id, org,
-                entity_type if entity_type in ("lead", "agent", "buyer") else None,
-                entity_id if entity_type in ("lead", "agent", "buyer") else None,
-                pk, actor_id, call_sid, now, expires, purpose, ob["id"],
-            )
-        except Exception as exc:
-            if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
-                raise ObligationConflict(
-                    "This contact or phone number is already being handled by another employee. Refresh and try again."
-                ) from exc
-            raise
-        return {
-            "id": reservation_id, "organization_id": org, "phone_key": pk,
-            "operator_id": actor_id, "call_sid": call_sid, "status": "active",
-            "purpose": purpose, "obligation_id": ob["id"], "expires_at": expires,
-        }
+        if call_sid:
+            reservation = await self._reservations.confirm_started(
+                call_sid=call_sid,
+                reservation_id=reservation["id"],
+                conn=conn,
+            ) or reservation
+        return reservation
 
     async def prepare_return_call(self, obligation_id: str, current_user: dict) -> dict:
         """Atomically claim (if needed), validate, and reserve a callback return."""
@@ -3537,11 +3107,14 @@ class CallbackService:
         }
 
     async def release_unused_reservation(self, obligation_id: str, current_user: dict) -> dict:
+        """Frontend/unused release: only unconfirmed holds; never a live call."""
         ctx = await self._ctx(current_user)
-        await self.release_reservation_for_operator(
-            obligation_id, operator_id=ctx["operator_id"], reason="unused_attempt"
+        released = await self._reservations.release_unused(
+            operator_id=ctx["operator_id"],
+            obligation_id=obligation_id,
+            reason="unused_attempt",
         )
-        return {"released": True}
+        return {"released": bool(released)}
 
     async def release_reservation_for_operator(
         self,
@@ -3551,18 +3124,11 @@ class CallbackService:
         call_sid: Optional[str] = None,
         reason: str = "unused_attempt",
     ) -> None:
-        async with transaction(self.db) as conn:
-            await conn.execute(
-                """
-                UPDATE contact_reservations
-                SET status = 'released', released_at = $2, release_reason = $3
-                WHERE obligation_id = $1
-                  AND status = 'active'
-                  AND ($4::TEXT IS NULL OR operator_id = $4)
-                  AND ($5::TEXT IS NULL OR call_sid = $5)
-                """,
-                obligation_id, _now_iso(), reason, operator_id, call_sid,
-            )
+        await self._reservations.release_unused(
+            operator_id=operator_id,
+            obligation_id=obligation_id,
+            reason=reason,
+        )
 
     async def record_callback_attempt(
         self,
@@ -3573,7 +3139,11 @@ class CallbackService:
         actor_operator_id: Optional[str],
         organization_id: Optional[str],
     ) -> dict:
-        """Record one provider-initiated callback attempt idempotently."""
+        """Record one provider-initiated callback attempt idempotently.
+
+        The attempt marks the current scheduled occurrence (if any) and confirms
+        the reservation once the customer leg has actually been initiated.
+        """
         if not obligation_id or not call_log_id:
             return {"recorded": False}
         async with transaction(self.db) as conn:
@@ -3588,16 +3158,20 @@ class CallbackService:
             )
             if existing:
                 if call_sid:
-                    await conn.execute(
+                    active_res = await conn.fetchrow(
                         """
-                        UPDATE contact_reservations
-                        SET call_sid = COALESCE(call_sid, $2),
-                            expires_at = $3
+                        SELECT id FROM contact_reservations
                         WHERE obligation_id = $1 AND status = 'active'
+                        ORDER BY acquired_at DESC LIMIT 1
                         """,
-                        obligation_id, call_sid,
-                        _to_utc_iso(datetime.now(timezone.utc) + timedelta(hours=4)),
+                        obligation_id,
                     )
+                    if active_res:
+                        await self._reservations.confirm_started(
+                            call_sid=call_sid,
+                            reservation_id=active_res["id"],
+                            conn=conn,
+                        )
                 return {"recorded": False, "obligation_id": obligation_id, "duplicate": True}
             now = _now_iso()
             inserted = await self._link_source(
@@ -3613,6 +3187,9 @@ class CallbackService:
                 SET attempt_count = attempt_count + 1,
                     last_attempt_at = $2,
                     last_attempt_by_operator_id = $3,
+                    last_attempt_scheduled_for = CASE
+                        WHEN state = 'scheduled' THEN scheduled_for
+                        ELSE NULL END,
                     first_addressed_at = COALESCE(first_addressed_at, $2),
                     first_addressed_by_operator_id = CASE
                         WHEN first_addressed_at IS NULL THEN $3
@@ -3632,16 +3209,21 @@ class CallbackService:
                 reason="call_initiated",
                 metadata={"call_sid": call_sid},
             )
-            await conn.execute(
-                """
-                UPDATE contact_reservations
-                SET call_sid = COALESCE(call_sid, $2),
-                    expires_at = $3
-                WHERE obligation_id = $1 AND status = 'active'
-                """,
-                obligation_id, call_sid,
-                _to_utc_iso(datetime.now(timezone.utc) + timedelta(hours=4)),
-            )
+            if call_sid:
+                active_res = await conn.fetchrow(
+                    """
+                    SELECT id FROM contact_reservations
+                    WHERE obligation_id = $1 AND status = 'active'
+                    ORDER BY acquired_at DESC LIMIT 1
+                    """,
+                    obligation_id,
+                )
+                if active_res:
+                    await self._reservations.confirm_started(
+                        call_sid=call_sid,
+                        reservation_id=active_res["id"],
+                        conn=conn,
+                    )
             return {"recorded": True, "obligation_id": obligation_id, "duplicate": False}
 
     async def keep_outstanding(
@@ -3655,6 +3237,22 @@ class CallbackService:
             now = _now_iso()
             if req.note and req.note.strip():
                 await self._add_note_internal(conn, ob, req.note.strip(), actor_id)
+            if req.successful_contact and req.call_sid:
+                evidence_call = await conn.fetchrow(
+                    """
+                    SELECT inbound_handling, direction FROM call_logs
+                    WHERE call_sid = $1 AND organization_id = $2
+                    """,
+                    req.call_sid, ob.get("organization_id"),
+                )
+                if evidence_call is None:
+                    raise ObligationInvalid("Supporting call was not found for this callback")
+                if evidence_call.get("inbound_handling") in (
+                    "forwarded_unconfirmed", "forwarded_confirmed", "voicemail"
+                ):
+                    raise ObligationInvalid(
+                        "Voicemail or forwarded-unconfirmed calls cannot confirm successful human contact"
+                    )
             if req.successful_contact and ob.get("state") in ("needs_callback", "scheduled"):
                 await conn.execute(
                     """
@@ -3681,12 +3279,27 @@ class CallbackService:
                     reason="successful_contact_confirmed",
                     metadata={"employee_confirmed": True},
                 )
-            # Unsuccessful attempt at or after the scheduled deadline records
-            # the attempted commitment and returns the callback to Needs Callback.
+            # Only a recorded attempt that belongs to the CURRENT scheduled
+            # occurrence and occurred at/after its deadline may consume the
+            # commitment. Never fall back to current time; early attempts and
+            # technical pre-initiation failures preserve the future schedule.
             if ob.get("state") == "scheduled" and ob.get("scheduled_for"):
-                attempt_at = _parse_iso(ob.get("last_attempt_at")) or _parse_iso(now)
-                scheduled_at = _parse_iso(ob.get("scheduled_for"))
-                if attempt_at and scheduled_at and attempt_at >= scheduled_at:
+                scheduled_for = ob.get("scheduled_for")
+                attempt_marker = ob.get("last_attempt_scheduled_for")
+                attempt_at = _parse_iso(ob.get("last_attempt_at"))
+                scheduled_at = _parse_iso(scheduled_for)
+                qualifies = bool(
+                    attempt_marker == scheduled_for
+                    and attempt_at is not None
+                    and scheduled_at is not None
+                    and attempt_at >= scheduled_at
+                )
+                if qualifies:
+                    outcome_label = (
+                        "Scheduled callback attempted - confirmed human contact; follow-up outstanding"
+                        if req.successful_contact
+                        else "Scheduled callback attempted - no confirmed contact"
+                    )
                     event = await conn.fetchrow(
                         "SELECT * FROM events WHERE id = $1 AND deleted_at IS NULL",
                         ob.get("scheduled_event_id"),
@@ -3699,13 +3312,13 @@ class CallbackService:
                                 completed_at = $2,
                                 completed_by_operator_id = $3,
                                 outcome_notes = CASE
-                                    WHEN outcome_notes IS NULL OR outcome_notes = '' THEN 'Scheduled callback attempted — no confirmed contact'
-                                    ELSE outcome_notes || E'\n' || 'Scheduled callback attempted — no confirmed contact'
+                                    WHEN outcome_notes IS NULL OR outcome_notes = '' THEN $4
+                                    ELSE outcome_notes || E'\n' || $4
                                 END,
                                 updated_at = $2
                             WHERE id = $1 AND status = 'Pending'
                             """,
-                            ob["scheduled_event_id"], now, actor_id,
+                            ob["scheduled_event_id"], now, actor_id, outcome_label,
                         )
                     await conn.execute(
                         """
@@ -3715,6 +3328,7 @@ class CallbackService:
                             scheduled_for = NULL,
                             scheduled_by_operator_id = NULL,
                             overdue_notified_at = NULL,
+                            last_attempt_scheduled_for = NULL,
                             last_activity_at = $2,
                             updated_at = $2
                         WHERE id = $1 AND state = 'scheduled'
@@ -3726,29 +3340,17 @@ class CallbackService:
                         from_state="scheduled", to_state="needs_callback",
                         source_type="event", source_id=ob.get("scheduled_event_id"),
                         reason="attempt_at_or_after_scheduled_time",
-                        metadata={"scheduled_for": ob.get("scheduled_for"), "attempt_at": ob.get("last_attempt_at")},
+                        metadata={
+                            "scheduled_for": scheduled_for,
+                            "attempt_at": ob.get("last_attempt_at"),
+                            "confirmed_contact": bool(req.successful_contact),
+                        },
                     )
         return await self._detail_response(obligation_id, current_user)
 
     async def release_active_call_reservation(self, call_sid: str, reason: str = "call_ended") -> None:
-        """Release a callback/inbound reservation when the live call ends."""
-        if not call_sid:
-            return
-        async with transaction(self.db) as conn:
-            await conn.execute(
-                """
-                UPDATE contact_reservations
-                SET status = 'released',
-                    released_at = COALESCE(released_at, $2),
-                    release_reason = $3
-                WHERE call_sid = $1 AND status = 'active'
-                """,
-                call_sid, _now_iso(), reason,
-            )
-            await conn.execute(
-                "DELETE FROM operator_call_occupancy WHERE call_sid = $1",
-                call_sid,
-            )
+        """Provider call-end path: release a confirmed/held reservation by call SID."""
+        await self._reservations.release_for_call_sid(call_sid, reason=reason)
 
     # ── Forwarded call review ───────────────────────────────────────────
 
@@ -3896,191 +3498,6 @@ class CallbackService:
                     logger.exception("Forward-review callback notification failed")
         return result
 
-    # ── Notifications ───────────────────────────────────────────────────
-
-    async def _eligible_pool(
-        self, conn, organization_id: Optional[str], contact_type: Optional[str], *, include_management: bool = True
-    ) -> list[str]:
-        rows = await conn.fetch(
-            """
-            SELECT id, username, first_name, last_name, role, organization_id,
-                   is_active, deleted_at, receives_inbound_calls,
-                   prospect_dialer_access, agent_dialer_access, buyer_dialer_access
-            FROM operators
-            WHERE deleted_at IS NULL AND is_active = 1
-              AND ($1::TEXT IS NULL OR organization_id = $1)
-            """,
-            organization_id,
-        )
-        recipients: list[str] = []
-        for raw in rows or []:
-            row = dict(raw)
-            role = str(row.get("role") or "").lower()
-            if self._operator_has_domain(row, contact_type) or (
-                include_management and role in (ROLE_ADMIN, ROLE_MANAGER)
-            ):
-                recipients.append(row["id"])
-        return list(dict.fromkeys(recipients))
-
-    async def _management_recipients(
-        self, conn, organization_id: Optional[str], contact_type: Optional[str] = None
-    ) -> list[str]:
-        rows = await conn.fetch(
-            """
-            SELECT id, role, organization_id, receives_inbound_calls,
-                   prospect_dialer_access, agent_dialer_access, buyer_dialer_access
-            FROM operators
-            WHERE deleted_at IS NULL AND is_active = 1
-              AND LOWER(role) IN ($2, $3)
-              AND ($1::TEXT IS NULL OR organization_id = $1)
-            """,
-            organization_id, ROLE_ADMIN, ROLE_MANAGER,
-        )
-        recipients: list[str] = []
-        for raw in rows or []:
-            row = dict(raw)
-            role = str(row.get("role") or "").lower()
-            if role == ROLE_ADMIN:
-                recipients.append(row["id"])
-                continue
-            if contact_type is not None:
-                if self._operator_has_domain(row, contact_type):
-                    recipients.append(row["id"])
-            elif (
-                row.get("prospect_dialer_access")
-                or row.get("agent_dialer_access")
-                or row.get("buyer_dialer_access")
-                or row.get("receives_inbound_calls")
-            ):
-                recipients.append(row["id"])
-        return recipients
-
-    async def _recipients_for_work(self, conn, ob: dict, *, restricted: bool = False) -> list[str]:
-        org = ob.get("organization_id")
-        if restricted:
-            return await self._management_recipients(conn, org, ob.get("contact_type"))
-        assignee = ob.get("assigned_operator_id")
-        if assignee:
-            row = await self._operator_row(conn, assignee)
-            if row and row.get("is_active") and not row.get("deleted_at"):
-                if self._operator_has_domain(row, ob.get("contact_type")):
-                    return [assignee]
-        pool = await self._eligible_pool(conn, org, ob.get("contact_type"))
-        return pool or await self._management_recipients(conn, org, ob.get("contact_type"))
-
-    async def notify_inbound_callback(self, result: dict, *, source_role: str = "missed_call") -> None:
-        obligation_id = result.get("obligation_id")
-        if not obligation_id:
-            return
-        conn = self.db
-        ob = await self._get_obligation(conn, obligation_id, None)
-        info = await self.restriction_info_for_obligation(conn, ob)
-        if info["is_restricted"]:
-            # Restricted callbacks are discoverable in the dedicated Restricted
-            # view; they are not reported as immediately actionable new work.
-            return
-        recipients = await self._recipients_for_work(conn, ob, restricted=False)
-        if not recipients:
-            return
-        from notifications.service import NotificationService
-
-        display = "Unknown caller"
-        if ob.get("contact_type") and ob.get("contact_id"):
-            try:
-                contact = await self._load_contact_for_association(
-                    conn, ob["contact_type"], ob["contact_id"], ob["organization_id"]
-                )
-                display = contact.get("name") or display
-            except Exception:
-                pass
-        count = int(ob.get("source_count") or 0)
-        created = bool(result.get("created", True))
-        if created:
-            title = f"New callback from {display}"
-            body = "A missed inbound call needs callback follow-up."
-        else:
-            title = f"Callback from {display} needs attention"
-            body = (
-                f"Another inbound call was missed; {count} call source"
-                f"{'s' if count != 1 else ''} are now linked to this callback."
-            )
-        await NotificationService(conn).emit(
-            event_type="callback.new",
-            organization_id=ob.get("organization_id"),
-            title=title,
-            body=body,
-            entity_type="callback_obligation",
-            entity_id=obligation_id,
-            link=f"/calls?obligation={obligation_id}",
-            recipient_operator_ids=recipients,
-            dedupe_suffix=obligation_id,
-            update_existing=not created,
-            raise_on_error=True,
-        )
-
-    async def notify_assignment(
-        self, conn, ob: dict, *, previous: Optional[str], new: Optional[str], actor_id: Optional[str]
-    ) -> None:
-        info = await self.restriction_info_for_obligation(conn, ob)
-        if info["is_restricted"]:
-            return
-        from notifications.service import NotificationService
-
-        if new and new != previous:
-            recipient = [new]
-            if new == actor_id:
-                # Self-claim/self-schedule needs no "assigned to you" bell.
-                return
-            await NotificationService(conn).emit(
-                event_type="callback.assigned",
-                organization_id=ob.get("organization_id"),
-                title="Callback assigned to you",
-                body="A callback obligation is now your responsibility.",
-                entity_type="callback_obligation",
-                entity_id=ob["id"],
-                link=f"/calls?obligation={ob['id']}",
-                recipient_operator_ids=recipient,
-                dedupe_suffix=f"{ob['id']}:{new}:{_now_iso()}",
-                raise_on_error=True,
-            )
-        elif new is None and previous:
-            # Optional general pool activity on release.
-            pool = await self._recipients_for_work(conn, ob, restricted=False)
-            if pool:
-                await NotificationService(conn).emit(
-                    event_type="callback.pool_activity",
-                    organization_id=ob.get("organization_id"),
-                    title="Callback returned to the queue",
-                    body="A callback is available for an authorized representative.",
-                    entity_type="callback_obligation",
-                    entity_id=ob["id"],
-                    link=f"/calls?obligation={ob['id']}",
-                    recipient_operator_ids=pool,
-                    dedupe_suffix=f"{ob['id']}:released:{_now_iso()}",
-                )
-
-    async def notify_reopened(self, conn, ob: dict, actor_id: Optional[str]) -> None:
-        info = await self.restriction_info_for_obligation(conn, ob)
-        if info["is_restricted"]:
-            return
-        from notifications.service import NotificationService
-
-        recipients = await self._recipients_for_work(conn, ob, restricted=False)
-        if not recipients:
-            return
-        await NotificationService(conn).emit(
-            event_type="callback.reopened",
-            organization_id=ob.get("organization_id"),
-            title="Callback reopened",
-            body="A previously resolved or dismissed callback needs attention again.",
-            entity_type="callback_obligation",
-            entity_id=ob["id"],
-            link=f"/calls?obligation={ob['id']}",
-            recipient_operator_ids=recipients,
-            dedupe_suffix=f"{ob['id']}:{_now_iso()}",
-            raise_on_error=True,
-        )
-
     # ── Calendar event synchronization hooks ────────────────────────────
 
     async def _release_schedule_for_event(
@@ -4103,6 +3520,7 @@ class CallbackService:
                 scheduled_for = NULL,
                 scheduled_by_operator_id = NULL,
                 overdue_notified_at = NULL,
+                last_attempt_scheduled_for = NULL,
                 last_activity_at = $2,
                 updated_at = $2
             WHERE id = $1 AND state = 'scheduled'
@@ -4193,7 +3611,7 @@ class CallbackService:
         new_time = event_after.get("event_time")
         old_assignee = event_before.get("assigned_operator_id")
         new_assignee = event_after.get("assigned_operator_id")
-        if new_time and (_changed("event_time") or new_time != old_time):
+        if new_time and new_time != old_time:
             if not timezone_name:
                 raise ObligationInvalid(
                     "A timezone is required to reschedule an event linked to a callback"
@@ -4436,7 +3854,15 @@ class CallbackService:
     async def process_overdue_callbacks(
         self, *, now: Optional[datetime] = None, limit: int = 500
     ) -> dict:
-        """Idempotent overdue notifier; safe for concurrent workers/cron."""
+        """Idempotent overdue notifier; safe for concurrent workers/cron.
+
+        Activation-consistent: while Phase 2C is disabled (rollback), existing
+        obligations stay visible/actionable in Calls but overdue notifications
+        are not emitted; they resume safely on re-activation because the
+        occurrence dedupe/overdue marker was not consumed.
+        """
+        if not callback_workflow_enabled():
+            return {"enabled": False, "examined": 0, "notified": 0, "skipped": 0, "failed": 0}
         now_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         grace_cutoff = now_dt - timedelta(minutes=overdue_grace_minutes())
         now_iso = now_dt.isoformat()
@@ -4516,7 +3942,7 @@ class CallbackService:
             except Exception:
                 failed += 1
                 logger.exception("Overdue callback processing failed for %s", ob.get("id"))
-        return {"examined": len(candidates or []), "notified": notified, "skipped": skipped, "failed": failed}
+        return {"enabled": True, "examined": len(candidates or []), "notified": notified, "skipped": skipped, "failed": failed}
 
     # ── Inbound answered call linking & call occupancy ──────────────────
 
@@ -4565,12 +3991,10 @@ class CallbackService:
             contact_id = call_row.get("lead_id") or call_row.get("agent_id") or call_row.get("buyer_id")
             phone = call_row.get("contact_phone") or call_row.get("from_phone_key")
             pk = phone_key(phone)
-            if not pk:
-                return None
 
             # Canonical identity check when the call log had no linked contact.
             identity_ambiguous = False
-            if not contact_type:
+            if not contact_type and pk:
                 resolved = await self._identity.resolve(pk, organization_id=org)
                 matches = resolved.get("matches") or []
                 selected = resolved.get("selected") if resolved.get("unambiguous") else None
@@ -4580,18 +4004,20 @@ class CallbackService:
                 elif matches:
                     identity_ambiguous = True
 
-            active = await conn.fetch(
-                """
-                SELECT * FROM communication_obligations
-                WHERE organization_id = $1 AND phone_key = $2 AND kind = 'callback'
-                  AND state IN ('needs_callback', 'scheduled')
-                ORDER BY CASE WHEN state = 'scheduled' THEN 0 ELSE 1 END,
-                         created_at ASC
-                FOR UPDATE
-                """,
-                org, pk,
-            )
-            candidates = [dict(r) for r in active or []]
+            candidates: list[dict] = []
+            if pk:
+                active = await conn.fetch(
+                    """
+                    SELECT * FROM communication_obligations
+                    WHERE organization_id = $1 AND phone_key = $2 AND kind = 'callback'
+                      AND state IN ('needs_callback', 'scheduled')
+                    ORDER BY CASE WHEN state = 'scheduled' THEN 0 ELSE 1 END,
+                             created_at ASC
+                    FOR UPDATE
+                    """,
+                    org, pk,
+                )
+                candidates = [dict(r) for r in active or []]
             matched: Optional[dict] = None
             if not identity_ambiguous and candidates:
                 if contact_type and contact_id:
@@ -4605,6 +4031,19 @@ class CallbackService:
                     unknown = [c for c in candidates if (c.get("context_key") or "") == ""]
                     if len(unknown) == 1:
                         matched = unknown[0]
+
+            # Always protect the phone/contact for every answered inbound call,
+            # even when no callback obligation matches (ordinary conversations).
+            await self._reservations.ensure_inbound_hold(
+                conn,
+                organization_id=org,
+                phone=phone,
+                contact_type=contact_type,
+                contact_id=contact_id,
+                operator_id=operator_id,
+                call_sid=call_sid,
+                obligation_id=matched["id"] if matched else None,
+            )
             if matched is None:
                 return None
             inserted = await self._link_source(
@@ -4632,22 +4071,6 @@ class CallbackService:
                     reason="inbound_answered",
                     metadata={"call_sid": call_sid, "answered_by_operator_id": operator_id},
                 )
-            # Add an inbound phone/contact reservation if none is active so
-            # manual/campaign returns cannot dial concurrently.
-            entity_type = contact_type if contact_type in ("lead", "agent", "buyer") else None
-            entity_id = contact_id if entity_type else None
-            await conn.execute(
-                """
-                INSERT INTO contact_reservations (
-                    id, organization_id, entity_type, entity_id, phone_key,
-                    operator_id, call_sid, status, acquired_at, expires_at,
-                    purpose, obligation_id
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,$9,'inbound',$10)
-                ON CONFLICT DO NOTHING
-                """,
-                str(uuid.uuid4()), org, entity_type, entity_id, pk,
-                operator_id, call_sid, now, expires, matched["id"],
-            )
             return {
                 "obligation_id": matched["id"],
                 "state": matched["state"],
@@ -4657,6 +4080,74 @@ class CallbackService:
                 "call_sid": call_sid,
                 "source_role": "inbound_answered",
             }
+
+
+    async def list_reservations(self, current_user: dict) -> dict:
+        """Management view of active dialing reservations in scope."""
+        ctx = await self._ctx(current_user)
+        if not (ctx["is_admin"] or ctx.get("is_manager")):
+            raise ObligationForbidden("Only managers or administrators can view active reservations")
+        rows = await self.db.fetch(
+            """
+            SELECT cr.*,
+                   COALESCE(NULLIF(TRIM(CONCAT_WS(' ', o.first_name, o.last_name)), ''), o.username) AS operator_name,
+                   CASE WHEN cr.call_sid IS NOT NULL THEN (
+                       SELECT 1 FROM active_call_sessions s
+                       WHERE s.agent_call_sid = cr.call_sid AND s.status = 'active' AND s.deleted_at IS NULL
+                       LIMIT 1
+                   ) ELSE NULL END AS has_active_session,
+                   CASE WHEN cr.call_sid IS NOT NULL THEN (
+                       SELECT 1 FROM operator_call_occupancy oc
+                       WHERE oc.call_sid = cr.call_sid AND oc.expires_at > $2
+                       LIMIT 1
+                   ) ELSE NULL END AS has_occupancy
+            FROM contact_reservations cr
+            LEFT JOIN operators o ON o.id = cr.operator_id
+            WHERE cr.status = 'active'
+              AND ($1::TEXT IS NULL OR cr.organization_id = $1)
+            ORDER BY cr.acquired_at DESC
+            """,
+            ctx["organization_id"], _now_iso(),
+        )
+        team = set(ctx.get("team_ids") or [])
+        items = []
+        for raw in rows or []:
+            row = dict(raw)
+            if not ctx["is_admin"] and row.get("operator_id") not in team:
+                continue
+            row["is_live_confirmed"] = bool(
+                row.get("confirmed_at") and (row.get("has_active_session") or row.get("has_occupancy"))
+            )
+            items.append(row)
+        return {"items": items, "total": len(items)}
+
+    async def release_stale_reservation(
+        self, reservation_id: str, current_user: dict, notes: str
+    ) -> dict:
+        """Authorized audited management release of a genuinely stale reservation."""
+        ctx = await self._ctx(current_user)
+        if not (ctx["is_admin"] or ctx.get("is_manager")):
+            raise ObligationForbidden("Only managers or administrators can release stale reservations")
+        released = await self._reservations.management_release(
+            reservation_id,
+            actor_operator_id=ctx["operator_id"],
+            actor_role=ctx.get("role"),
+            team_ids=ctx.get("team_ids") or [],
+            notes=notes,
+        )
+        if released.get("obligation_id"):
+            async with transaction(self.db) as conn:
+                ob = await self._get_obligation(
+                    conn, released["obligation_id"], ctx["organization_id"]
+                )
+                await self._event(
+                    conn, ob, "state_changed", ctx["operator_id"],
+                    from_state=ob["state"], to_state=ob["state"],
+                    source_type="reservation", source_id=reservation_id,
+                    reason="stale_reservation_released",
+                    metadata={"notes": notes, "reservation_id": reservation_id},
+                )
+        return {"released": True, "reservation": released}
 
     # ── Open callback lookup for contact-detail dialing ─────────────────
 
@@ -4724,708 +4215,3 @@ class CallbackService:
             }
         }
 
-    # ── Administrative legacy review ────────────────────────────────────
-
-    def _require_management(self, ctx: dict) -> None:
-        if not (ctx["is_admin"] or ctx.get("is_manager")):
-            raise ObligationForbidden("Only managers or administrators can review legacy callback entries")
-
-    async def list_legacy_review(
-        self,
-        current_user: dict,
-        *,
-        status_filter: str = "pending",
-        page: int = 1,
-        per_page: int = 25,
-    ) -> dict:
-        ctx = await self._ctx(current_user)
-        self._require_management(ctx)
-        page = max(1, int(page or 1))
-        per_page = max(1, min(100, int(per_page or 25)))
-        status_value = (status_filter or "pending").strip().lower()
-        if status_value not in ("pending", "converted", "dismissed", "all"):
-            raise ObligationInvalid("Unsupported legacy review status filter")
-        where = ["(organization_id = $1 OR organization_id IS NULL)"]
-        params: list[Any] = [ctx["organization_id"]]
-        if status_value != "all":
-            params.append(status_value)
-            where.append(f"status = ${len(params)}")
-        where_sql = " AND ".join(where)
-        total_row = await self.db.fetchrow(
-            f"SELECT COUNT(*)::INTEGER AS total FROM communication_legacy_review WHERE {where_sql}",
-            *params,
-        )
-        total = int((total_row or {}).get("total") or 0)
-        params.extend([per_page, (page - 1) * per_page])
-        rows = await self.db.fetch(
-            f"""
-            SELECT r.* FROM communication_legacy_review r
-            WHERE {where_sql}
-            ORDER BY r.created_at ASC, r.id ASC
-            LIMIT ${len(params) - 1} OFFSET ${len(params)}
-            """,
-            *params,
-        )
-        items = []
-        for raw in rows or []:
-            row = dict(raw)
-            # Enrich with contact name/phone if missing.
-            if row.get("entity_type") and row.get("entity_id"):
-                try:
-                    contact = await self._load_contact_for_association(
-                        self.db, row["entity_type"], row["entity_id"],
-                        row.get("organization_id") or ctx["organization_id"],
-                    )
-                    row["contact_name"] = row.get("contact_name") or contact.get("name")
-                    row["contact_phone"] = row.get("contact_phone") or contact.get("phone")
-                except Exception:
-                    pass
-            items.append(row)
-        return {
-            "items": items,
-            "total": total,
-            "page": page,
-            "per_page": per_page,
-            "pages": (total + per_page - 1) // per_page if total else 0,
-        }
-
-
-    async def _clear_legacy_list_pointer(
-        self, conn, entity_type: str, entity_id: str, legacy_list_id: str
-    ) -> None:
-        """Clear only the scalar legacy list pointer, using static SQL per entity."""
-        if entity_type == "lead":
-            await conn.execute(
-                "UPDATE leads SET list_id = NULL WHERE id = $1 AND list_id = $2",
-                entity_id, legacy_list_id,
-            )
-        elif entity_type == "agent":
-            await conn.execute(
-                "UPDATE agents SET list_id = NULL WHERE id = $1 AND list_id = $2",
-                entity_id, legacy_list_id,
-            )
-        elif entity_type == "buyer":
-            await conn.execute(
-                "UPDATE buyers SET list_id = NULL WHERE id = $1 AND list_id = $2",
-                entity_id, legacy_list_id,
-            )
-
-    async def resolve_legacy_review(
-        self, review_id: str, current_user: dict, *, action: str, contact_type=None, contact_id=None, notes=None
-    ) -> dict:
-        ctx = await self._ctx(current_user)
-        self._require_management(ctx)
-        actor_id = ctx["operator_id"]
-        if action not in ("convert", "dismiss"):
-            raise ObligationInvalid("Unsupported legacy review action")
-        merged_into = None
-        obligation_id = None
-        async with transaction(self.db) as conn:
-            row = await conn.fetchrow(
-                """
-                SELECT * FROM communication_legacy_review
-                WHERE id = $1 AND (organization_id = $2 OR organization_id IS NULL)
-                FOR UPDATE
-                """,
-                review_id, ctx["organization_id"],
-            )
-            if row is None:
-                raise ObligationNotFound("Legacy review entry not found")
-            entry = dict(row)
-            if entry.get("status") != "pending":
-                raise ObligationConflict("This legacy review entry was already resolved")
-            now = _now_iso()
-            org = entry.get("organization_id") or ctx["organization_id"]
-            if action == "dismiss":
-                # Remove only the legacy callback-list pointer; durable campaign
-                # memberships and the underlying contact remain untouched.
-                await self._clear_legacy_list_pointer(
-                    conn, entry["entity_type"], entry["entity_id"], entry["legacy_list_id"]
-                )
-                await conn.execute(
-                    """
-                    UPDATE communication_legacy_review
-                    SET status = 'dismissed', reviewed_by_operator_id = $2,
-                        reviewed_at = $3, updated_at = $3,
-                        evidence = CASE WHEN $4::TEXT IS NULL THEN evidence
-                                        ELSE COALESCE(evidence || E'\n', '') || $4 END
-                    WHERE id = $1
-                    """,
-                    review_id, actor_id, now, (notes or "").strip() or None,
-                )
-                return {"status": "dismissed", "review_id": review_id, "action": action}
-
-            if not org:
-                raise ObligationInvalid("Review entry has no organization context")
-            target_type = contact_type or entry.get("entity_type")
-            target_id = contact_id or entry.get("entity_id")
-            if target_type not in ("lead", "agent", "buyer") or not target_id:
-                raise ObligationInvalid("A valid contact is required to convert this legacy entry")
-            contact = await self._load_contact_for_association(conn, target_type, target_id, org)
-            phone_value = entry.get("contact_phone") or contact.get("phone")
-            if not phone_key(phone_value):
-                raise ObligationInvalid("This legacy entry has no usable phone evidence; dismiss it or correct the contact phone first")
-            # Gather actual historical missed-call evidence for this contact,
-            # preferring calls whose phone matches the legacy/contact number.
-            pk = phone_key(phone_value)
-            pk_match = await conn.fetch(
-                """
-                SELECT cl.id, cl.created_at, cl.contact_phone_key, cl.from_phone_key
-                FROM call_logs cl
-                WHERE cl.direction = 'inbound'
-                  AND cl.organization_id = $1
-                  AND (
-                    (cl.lead_id = $2 AND $3 = 'lead')
-                    OR (cl.agent_id = $2 AND $3 = 'agent')
-                    OR (cl.buyer_id = $2 AND $3 = 'buyer')
-                  )
-                  AND cl.provider_status IS DISTINCT FROM 'completed'
-                  AND COALESCE(cl.answered_at, '') = ''
-                  AND (
-                    COALESCE(cl.contact_phone_key, cl.from_phone_key, '') = ''
-                    OR COALESCE(cl.contact_phone_key, cl.from_phone_key, '') = $4
-                  )
-                ORDER BY cl.created_at ASC
-                """,
-                org, target_id, target_type, pk,
-            )
-            missed_ids = [str(r["id"]) for r in pk_match or []]
-            latest_missed = (
-                str(pk_match[-1]["created_at"]) if pk_match else entry.get("latest_missed_at")
-            )
-            owner_id = contact.get("owner_operator_id")
-            source_id = missed_ids[-1] if missed_ids else review_id
-            source_type = "call_log" if missed_ids else "legacy_list_entry"
-            result = await self._create_or_merge_callback_on_conn(
-                conn,
-                organization_id=org,
-                phone=pk,
-                contact_type=target_type,
-                contact_id=target_id,
-                context_key=f"{target_type}:{target_id}",
-                owner_operator_id=owner_id,
-                assignment_source="relationship_owner",
-                source_type=source_type,
-                source_id=source_id,
-                source_role="manual",
-                occurred_at=latest_missed or entry.get("created_at") or now,
-                origin="legacy_callback_list",
-                actor_id=actor_id,
-                metadata={
-                    "legacy_list_id": entry.get("legacy_list_id"),
-                    "legacy_review_id": review_id,
-                    "historical_missed_call_count": len(missed_ids),
-                },
-            )
-            if result.get("skipped"):
-                raise ObligationConflict("This number is excluded from actionable callback creation by classification")
-            obligation_id = result["obligation_id"]
-            merged_into = obligation_id if not result.get("created") else None
-            # Link all matching historical missed calls as sources (phones and
-            # entity IDs are the actual evidence; no fabricated events).
-            ob = await self._get_obligation(conn, obligation_id, org)
-            for cl in pk_match or []:
-                inserted = await self._link_source(
-                    conn, ob,
-                    source_type="call_log", source_id=str(cl["id"]),
-                    source_role="missed_call",
-                    occurred_at=str(cl["created_at"]),
-                    actor_id=actor_id,
-                )
-                if inserted:
-                    await self._event(
-                        conn, ob, "source_linked", actor_id,
-                        from_state="needs_callback" if result.get("created") else None,
-                        to_state=None, source_type="call_log",
-                        source_id=str(cl["id"]), reason="legacy_reconciliation",
-                    )
-            await self._recompute_source_aggregates(conn, obligation_id, org)
-            # Ensure first attention reflects the earliest historical miss if
-            # that is earlier than the creation timestamp.
-            if pk_match:
-                earliest = str(pk_match[0]["created_at"])
-                await conn.execute(
-                    """
-                    UPDATE communication_obligations
-                    SET first_required_attention_at = LEAST(first_required_attention_at, $2),
-                        first_source_at = LEAST(COALESCE(first_source_at, $2), $2),
-                        last_source_at = GREATEST(COALESCE(last_source_at, $2), $2)
-                    WHERE id = $1
-                    """,
-                    obligation_id, earliest,
-                )
-            if notes and notes.strip():
-                await self._add_note_internal(conn, ob, notes.strip(), actor_id)
-            await conn.execute(
-                """
-                UPDATE communication_legacy_review
-                SET organization_id = $2, status = 'converted',
-                    reviewed_by_operator_id = $3, reviewed_at = $4,
-                    obligation_id = $5, updated_at = $4,
-                    evidence = CASE WHEN $6::TEXT IS NULL THEN evidence
-                                    ELSE COALESCE(evidence || E'\n', '') || $6 END
-                WHERE id = $1
-                """,
-                review_id, org, actor_id, now, obligation_id, (notes or "").strip() or None,
-            )
-        if obligation_id:
-            try:
-                fresh = await self._get_obligation(self.db, obligation_id, ctx["organization_id"])
-                await self.notify_inbound_callback(
-                    {
-                        "obligation_id": obligation_id,
-                        "created": merged_into is None,
-                        "restricted": (await self.restriction_info_for_obligation(self.db, fresh))["is_restricted"],
-                    },
-                    source_role="legacy_reconciliation",
-                )
-            except Exception:
-                logger.exception("Legacy conversion notification failed for %s", obligation_id)
-        return {
-            "status": "converted",
-            "review_id": review_id,
-            "obligation_id": obligation_id,
-            "action": action,
-            "merged": merged_into is not None,
-        }
-
-
-
-
-
-
-    # ── Legacy reconciliation (Phase 2C activation) ─────────────────────
-
-    async def _upsert_legacy_review(
-        self,
-        conn,
-        *,
-        organization_id: Optional[str],
-        legacy_list_id: Optional[str],
-        entity_type: Optional[str],
-        entity_id: Optional[str],
-        contact_name: Optional[str],
-        contact_phone: Optional[str],
-        latest_missed_at: Optional[str],
-        reason: str,
-        status: str = "pending",
-        evidence: Optional[str] = None,
-        obligation_id: Optional[str] = None,
-        reviewer_id: Optional[str] = None,
-    ) -> None:
-        now = _now_iso()
-        existing = await conn.fetchrow(
-            """
-            SELECT id FROM communication_legacy_review
-            WHERE COALESCE(organization_id, '') = COALESCE($1, '')
-              AND COALESCE(legacy_list_id, '') = COALESCE($2, '')
-              AND COALESCE(entity_type, '') = COALESCE($3, '')
-              AND COALESCE(entity_id, '') = COALESCE($4, '')
-              AND reason = $5
-            LIMIT 1
-            """,
-            organization_id, legacy_list_id, entity_type, entity_id, reason,
-        )
-        if existing:
-            await conn.execute(
-                """
-                UPDATE communication_legacy_review
-                SET contact_name = COALESCE($2, contact_name),
-                    contact_phone = COALESCE($3, contact_phone),
-                    latest_missed_at = COALESCE($4, latest_missed_at),
-                    status = $5,
-                    evidence = CASE WHEN $6::TEXT IS NULL THEN evidence
-                                    ELSE COALESCE(evidence || E'\n', '') || $6 END,
-                    obligation_id = COALESCE($7, obligation_id),
-                    reviewed_by_operator_id = COALESCE($8, reviewed_by_operator_id),
-                    reviewed_at = CASE WHEN $5 <> 'pending' THEN $9 ELSE reviewed_at END,
-                    updated_at = $9
-                WHERE id = $1
-                """,
-                existing["id"], contact_name, contact_phone, latest_missed_at,
-                status, evidence, obligation_id, reviewer_id, now,
-            )
-        else:
-            await conn.execute(
-                """
-                INSERT INTO communication_legacy_review (
-                    id, organization_id, legacy_list_id, entity_type, entity_id,
-                    contact_name, contact_phone, latest_missed_at, reason, status,
-                    evidence, obligation_id, reviewed_by_operator_id, reviewed_at,
-                    created_at, updated_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15)
-                """,
-                str(uuid.uuid4()), organization_id, legacy_list_id, entity_type,
-                entity_id, contact_name, contact_phone, latest_missed_at, reason,
-                status, evidence, obligation_id, reviewer_id,
-                now if reviewer_id else None, now,
-            )
-
-    async def reconcile_legacy_callbacks(self, *, apply: bool = False) -> dict:
-        """Idempotent legacy callback reconciliation for Phase 2C activation.
-
-        Converts entries with reliable historical missed-call/phone evidence,
-        records ambiguous entries in communication_legacy_review, cleans
-        addressed entries, and clears legacy callback-list pointers in favor of
-        Calls. Campaign memberships and contact rows are preserved.
-        Dry-run makes no writes.
-        """
-        callback_lists = list(LEGACY_CALLBACK_LIST_IDS)
-        conn = self.db
-        summary = {
-            "dry_run": not apply,
-            "candidates": 0,
-            "converted": 0,
-            "merged": 0,
-            "already_open": 0,
-            "addressed_cleaned": 0,
-            "review_created": 0,
-            "skipped": 0,
-            "samples": [],
-        }
-        rows = await conn.fetch(
-            """
-            SELECT 'lead'::TEXT AS entity_type, l.id AS id, l.organization_id AS organization_id,
-                   COALESCE(NULLIF(l.owner_name, ''), l.address) AS contact_name,
-                   l.owner_phone AS contact_phone, l.owner_phone_key AS phone_key,
-                   COALESCE(NULLIF(l.assigned_representative_id, ''), la.owner_operator_id) AS owner_operator_id,
-                   l.list_id AS legacy_list_id
-            FROM leads l
-            LEFT JOIN agents la ON la.id = l.agent_id
-            WHERE l.list_id = ANY($1::TEXT[])
-            UNION ALL
-            SELECT 'agent'::TEXT, id, organization_id, full_name,
-                   phone, phone_key, owner_operator_id, list_id
-            FROM agents WHERE list_id = ANY($1::TEXT[])
-            UNION ALL
-            SELECT 'buyer'::TEXT, id, organization_id, full_name,
-                   phone, phone_key, assigned_representative_id, list_id
-            FROM buyers WHERE list_id = ANY($1::TEXT[])
-            ORDER BY entity_type, id
-            """,
-            callback_lists,
-        )
-        for raw in rows or []:
-            entry = dict(raw)
-            summary["candidates"] += 1
-            entity_type = entry["entity_type"]
-            entity_id = str(entry["id"])
-            legacy_list_id = entry["legacy_list_id"]
-            org = entry.get("organization_id")
-            async def _run_entry(target_conn) -> None:
-                nonlocal summary
-                contact_phone = entry.get("contact_phone")
-                pk = phone_key(contact_phone) or entry.get("phone_key")
-                if not org or not pk:
-                    reason = "legacy_list_organization_missing" if not org else "legacy_list_phone_missing"
-                    summary["review_created"] += 1
-                    if len(summary["samples"]) < 25:
-                        summary["samples"].append({
-                            "entity_type": entity_type, "entity_id": entity_id,
-                            "outcome": "review", "reason": reason,
-                        })
-                    if apply:
-                        await self._upsert_legacy_review(
-                            target_conn, organization_id=org, legacy_list_id=legacy_list_id,
-                            entity_type=entity_type, entity_id=entity_id,
-                            contact_name=entry.get("contact_name"), contact_phone=contact_phone,
-                            latest_missed_at=None, reason=reason,
-                            evidence="Legacy callback-list entry missing usable organization/phone.",
-                        )
-                    return
-
-                # Gather actual contact phone keys (primary/secondary/manual
-                # associations) for evidence matching, while always using the
-                # historical call phone as the obligation phone evidence.
-                contact = await self._load_contact_for_association(
-                    target_conn, entity_type, entity_id, org
-                )
-                phones = set(await self._load_contact_phones(target_conn, entity_type, entity_id))
-                if pk:
-                    phones.add(pk)
-                assoc_rows = await target_conn.fetch(
-                    """
-                    SELECT phone_key FROM contact_phone_associations
-                    WHERE organization_id = $1 AND entity_type = $2
-                      AND entity_id = $3 AND deleted_at IS NULL
-                    """,
-                    org, entity_type, entity_id,
-                )
-                phones.update(str(r["phone_key"]) for r in assoc_rows or [] if r.get("phone_key"))
-                phones = {p for p in phones if p}
-
-                # Historical missed calls: explicit entity linkage OR actual
-                # matched phone evidence (including secondary numbers).
-                missed_rows = await target_conn.fetch(
-                    """
-                    SELECT cl.id, cl.created_at, cl.contact_phone, cl.contact_phone_key,
-                           cl.from_phone_key, cl.provider_status, cl.answered_at,
-                           cl.duration
-                    FROM call_logs cl
-                    WHERE cl.direction = 'inbound'
-                      AND cl.organization_id = $1
-                      AND cl.answered_at IS NULL
-                      AND cl.answered_by_operator_id IS NULL
-                      AND COALESCE(cl.duration, 0) = 0
-                      AND COALESCE(cl.provider_status, '') <> 'completed'
-                      AND (
-                            ($2 = 'lead' AND cl.lead_id = $3)
-                         OR ($2 = 'agent' AND cl.agent_id = $3)
-                         OR ($2 = 'buyer' AND cl.buyer_id = $3)
-                         OR COALESCE(cl.contact_phone_key, cl.from_phone_key, '') = ANY($4::TEXT[])
-                      )
-                    ORDER BY cl.created_at ASC
-                    """,
-                    org, entity_type, entity_id, list(phones),
-                )
-                missed = []
-                phone_evidence: set[str] = set()
-                for r in missed_rows or []:
-                    row = dict(r)
-                    call_pk = phone_key(row.get("contact_phone")) or row.get("contact_phone_key") or row.get("from_phone_key")
-                    missed.append(row)
-                    if call_pk:
-                        phone_evidence.add(str(call_pk))
-                latest_missed = str(missed[-1]["created_at"]) if missed else None
-
-                # Addressed after latest miss? Check answered call/meaningful
-                # activity for this entity/phone set after the last miss.
-                addressed = False
-                if missed:
-                    addressed_row = await target_conn.fetchrow(
-                        """
-                        SELECT cl.id FROM call_logs cl
-                        WHERE cl.organization_id = $1
-                          AND cl.direction = 'inbound'
-                          AND cl.created_at > $2
-                          AND (
-                              cl.answered_at IS NOT NULL
-                              OR COALESCE(cl.provider_status, '') = 'completed'
-                              OR COALESCE(cl.duration, 0) > 0
-                          )
-                          AND (
-                                ($3 = 'lead' AND cl.lead_id = $4)
-                             OR ($3 = 'agent' AND cl.agent_id = $4)
-                             OR ($3 = 'buyer' AND cl.buyer_id = $4)
-                             OR COALESCE(cl.contact_phone_key, cl.from_phone_key, '') = ANY($5::TEXT[])
-                          )
-                        LIMIT 1
-                        """,
-                        org, latest_missed, entity_type, entity_id, list(phones),
-                    )
-                    addressed = addressed_row is not None
-                if not missed:
-                    # No missed evidence: if answered history exists it was
-                    # already addressed; otherwise ambiguous manual list entry.
-                    answered_row = await target_conn.fetchrow(
-                        """
-                        SELECT cl.id FROM call_logs cl
-                        WHERE cl.organization_id = $1
-                          AND cl.direction = 'inbound'
-                          AND (
-                              cl.answered_at IS NOT NULL
-                              OR COALESCE(cl.provider_status, '') = 'completed'
-                              OR COALESCE(cl.duration, 0) > 0
-                          )
-                          AND (
-                                ($2 = 'lead' AND cl.lead_id = $3)
-                             OR ($2 = 'agent' AND cl.agent_id = $3)
-                             OR ($2 = 'buyer' AND cl.buyer_id = $3)
-                             OR COALESCE(cl.contact_phone_key, cl.from_phone_key, '') = ANY($4::TEXT[])
-                          )
-                        LIMIT 1
-                        """,
-                        org, entity_type, entity_id, list(phones),
-                    )
-                    addressed = answered_row is not None
-                if addressed:
-                    summary["addressed_cleaned"] += 1
-                    if len(summary["samples"]) < 25:
-                        summary["samples"].append({
-                            "entity_type": entity_type, "entity_id": entity_id,
-                            "outcome": "addressed_cleaned",
-                        })
-                    if apply:
-                        await self._clear_legacy_list_pointer(
-                            target_conn, entity_type, entity_id, legacy_list_id
-                        )
-                        await self._upsert_legacy_review(
-                            target_conn, organization_id=org, legacy_list_id=legacy_list_id,
-                            entity_type=entity_type, entity_id=entity_id,
-                            contact_name=entry.get("contact_name") or contact.get("name"),
-                            contact_phone=contact_phone, latest_missed_at=latest_missed,
-                            reason="legacy_already_addressed", status="dismissed",
-                            evidence="Entry had later answered/meaningful communication; cleaned.",
-                        )
-                    return
-
-                if not missed:
-                    summary["review_created"] += 1
-                    if len(summary["samples"]) < 25:
-                        summary["samples"].append({
-                            "entity_type": entity_type, "entity_id": entity_id,
-                            "outcome": "review", "reason": "legacy_list_without_missed_call",
-                        })
-                    if apply:
-                        await self._upsert_legacy_review(
-                            target_conn, organization_id=org, legacy_list_id=legacy_list_id,
-                            entity_type=entity_type, entity_id=entity_id,
-                            contact_name=entry.get("contact_name") or contact.get("name"),
-                            contact_phone=contact_phone, latest_missed_at=None,
-                            reason="legacy_list_without_missed_call",
-                            evidence="No reliable missed-call evidence found for this legacy callback entry.",
-                        )
-                    return
-
-                if len(phone_evidence) > 1:
-                    summary["review_created"] += 1
-                    if len(summary["samples"]) < 25:
-                        summary["samples"].append({
-                            "entity_type": entity_type, "entity_id": entity_id,
-                            "outcome": "review", "reason": "legacy_secondary_phone_evidence",
-                            "phones": sorted(phone_evidence),
-                        })
-                    if apply:
-                        await self._upsert_legacy_review(
-                            target_conn, organization_id=org, legacy_list_id=legacy_list_id,
-                            entity_type=entity_type, entity_id=entity_id,
-                            contact_name=entry.get("contact_name") or contact.get("name"),
-                            contact_phone=contact_phone, latest_missed_at=latest_missed,
-                            reason="legacy_secondary_phone_evidence",
-                            evidence=f"Missed-call history spans multiple phones: {sorted(phone_evidence)}",
-                        )
-                    return
-
-                actual_phone_key = next(iter(phone_evidence)) if phone_evidence else pk
-                owner_id = contact.get("owner_operator_id") or entry.get("owner_operator_id")
-                existing_open = await target_conn.fetchrow(
-                    """
-                    SELECT id FROM communication_obligations
-                    WHERE organization_id = $1 AND phone_key = $2
-                      AND context_key = $3 AND kind = 'callback'
-                      AND state IN ('needs_callback', 'scheduled')
-                    LIMIT 1
-                    """,
-                    org, actual_phone_key, f"{entity_type}:{entity_id}",
-                )
-                if existing_open:
-                    summary["already_open"] += 1
-                    if len(summary["samples"]) < 25:
-                        summary["samples"].append({
-                            "entity_type": entity_type, "entity_id": entity_id,
-                            "outcome": "already_open", "obligation_id": existing_open["id"],
-                        })
-                    if apply:
-                        # Ensure all evidence is linked, clear legacy list pointer.
-                        ob = await self._get_obligation(target_conn, existing_open["id"], org)
-                        for m in missed:
-                            await self._link_source(
-                                target_conn, ob, source_type="call_log", source_id=str(m["id"]),
-                                source_role="missed_call", occurred_at=str(m["created_at"]),
-                                actor_id=None,
-                            )
-                        await self._recompute_source_aggregates(target_conn, ob["id"], org)
-                        await self._clear_legacy_list_pointer(
-                            target_conn, entity_type, entity_id, legacy_list_id
-                        )
-                        await self._upsert_legacy_review(
-                            target_conn, organization_id=org, legacy_list_id=legacy_list_id,
-                            entity_type=entity_type, entity_id=entity_id,
-                            contact_name=entry.get("contact_name") or contact.get("name"),
-                            contact_phone=contact_phone, latest_missed_at=latest_missed,
-                            reason="legacy_list_ambiguous", status="converted",
-                            evidence="Reconciled into an existing open callback obligation.",
-                            obligation_id=existing_open["id"],
-                        )
-                    return
-
-                if not apply:
-                    summary["converted"] += 1
-                    if len(summary["samples"]) < 25:
-                        summary["samples"].append({
-                            "entity_type": entity_type, "entity_id": entity_id,
-                            "outcome": "convert", "phone_key": actual_phone_key,
-                            "missed_count": len(missed),
-                            "latest_missed_at": latest_missed,
-                        })
-                    return
-
-                result = await self._create_or_merge_callback_on_conn(
-                    target_conn,
-                    organization_id=org,
-                    phone=format_phone(actual_phone_key) or actual_phone_key,
-                    contact_type=entity_type,
-                    contact_id=entity_id,
-                    context_key=f"{entity_type}:{entity_id}",
-                    owner_operator_id=owner_id,
-                    assignment_source="relationship_owner",
-                    source_type="call_log",
-                    source_id=str(missed[0]["id"]),
-                    source_role="missed_call",
-                    occurred_at=str(missed[0]["created_at"]),
-                    origin="legacy_callback_list",
-                    metadata={
-                        "legacy_list_id": legacy_list_id,
-                        "historical_missed_call_count": len(missed),
-                        "reconciliation": "phase2c",
-                    },
-                )
-                if result.get("skipped"):
-                    summary["skipped"] += 1
-                    return
-                ob = await self._get_obligation(target_conn, result["obligation_id"], org)
-                for m in missed[1:]:
-                    inserted = await self._link_source(
-                        target_conn, ob, source_type="call_log", source_id=str(m["id"]),
-                        source_role="missed_call", occurred_at=str(m["created_at"]),
-                        actor_id=None,
-                    )
-                    if inserted:
-                        await self._event(
-                            target_conn, ob, "source_linked", None,
-                            from_state=ob["state"], to_state=ob["state"],
-                            source_type="call_log", source_id=str(m["id"]),
-                            reason="legacy_reconciliation",
-                        )
-                await self._recompute_source_aggregates(target_conn, ob["id"], org)
-                await target_conn.execute(
-                    """
-                    UPDATE communication_obligations
-                    SET first_required_attention_at = LEAST(first_required_attention_at, $2),
-                        first_source_at = LEAST(COALESCE(first_source_at, $2), $2),
-                        last_source_at = GREATEST(COALESCE(last_source_at, $2), $2)
-                    WHERE id = $1
-                    """,
-                    ob["id"], str(missed[0]["created_at"]),
-                )
-                await self._clear_legacy_list_pointer(
-                    target_conn, entity_type, entity_id, legacy_list_id
-                )
-                await self._upsert_legacy_review(
-                    target_conn, organization_id=org, legacy_list_id=legacy_list_id,
-                    entity_type=entity_type, entity_id=entity_id,
-                    contact_name=entry.get("contact_name") or contact.get("name"),
-                    contact_phone=contact_phone, latest_missed_at=latest_missed,
-                    reason="legacy_list_ambiguous", status="converted",
-                    evidence=f"Converted from {len(missed)} historical missed-call record(s) using phone {actual_phone_key}.",
-                    obligation_id=ob["id"],
-                )
-                if result.get("created"):
-                    summary["converted"] += 1
-                    outcome = "convert"
-                else:
-                    summary["merged"] += 1
-                    outcome = "merge"
-                if len(summary["samples"]) < 25:
-                    summary["samples"].append({
-                        "entity_type": entity_type, "entity_id": entity_id,
-                        "outcome": outcome, "obligation_id": ob["id"],
-                        "missed_count": len(missed),
-                    })
-
-            if apply:
-                async with transaction(self.db) as entry_conn:
-                    await _run_entry(entry_conn)
-            else:
-                await _run_entry(conn)
-        return summary

@@ -84,7 +84,10 @@ def test_staged_ringing_priority_reject_to_pool_to_voicemail_and_consolidation()
         try:
             rep_a = fx.user("rep-a")
             inbound = fx.user("inbound")
-            await conn.execute("UPDATE operators SET receives_inbound_calls = 1 WHERE id = $1", rep_a["operator_id"])
+            await conn.execute(
+                "UPDATE operators SET receives_inbound_calls = 1, prospect_dialer_access = 1 WHERE id = ANY($1::TEXT[])",
+                [rep_a["operator_id"], inbound["operator_id"]],
+            )
             lead_id = await fx.add_lead("tel-a", phone="6155559101", owner=rep_a["operator_id"])
             await _map_number(conn, fx, "6155559900")
             await _presence(conn, fx, "rep-a", online=True)
@@ -197,6 +200,10 @@ def test_busy_preferred_is_skipped_and_stage_config_is_centralized():
         try:
             rep_a = fx.user("rep-a")
             inbound = fx.user("inbound")
+            await conn.execute(
+                "UPDATE operators SET receives_inbound_calls = 1, prospect_dialer_access = 1 WHERE id = ANY($1::TEXT[])",
+                [rep_a["operator_id"], inbound["operator_id"]],
+            )
             await fx.add_lead("tel-b", phone="6155559102", owner=rep_a["operator_id"])
             await _map_number(conn, fx, "6155559901")
             await _presence(conn, fx, "rep-a", online=True)
@@ -276,6 +283,10 @@ def test_forwarded_completed_is_unconfirmed_and_delayed_fallback_cannot_downgrad
             # Browser answered call: zero-duration completed still finalizes, and
             # a delayed fallback cannot turn it into missed callback work.
             inbound = fx.user("inbound")
+            await conn.execute(
+                "UPDATE operators SET receives_inbound_calls = 1, prospect_dialer_access = 1 WHERE id = $1",
+                inbound["operator_id"],
+            )
             await _presence(conn, fx, "inbound", online=True)
             # Remove forwarding so the browser pool rings.
             await conn.execute(
@@ -411,8 +422,8 @@ def test_signed_provider_webhook_sequence_ring_fallback_and_duplicate():
             rep_a = fx.user("rep-a")
             inbound = fx.user("inbound")
             await conn.execute(
-                "UPDATE operators SET receives_inbound_calls = 1 WHERE id = $1",
-                rep_a["operator_id"],
+                "UPDATE operators SET receives_inbound_calls = 1, prospect_dialer_access = 1 WHERE id = ANY($1::TEXT[])",
+                [rep_a["operator_id"], inbound["operator_id"]],
             )
             await fx.add_lead("signed-a", phone="6155559040", owner=rep_a["operator_id"])
             await _map_number(conn, fx, "6155559904")

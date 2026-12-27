@@ -588,6 +588,7 @@ async def initiate_mock_call(
             # on the analytics operator leaderboard.
             operator_id=current_user.get("username"),
             callback_obligation_id=req.callback_obligation_id,
+            to_number=req.to_number,
         )
     except CommunicationSuppressed as exc:
         raise HTTPException(
@@ -633,6 +634,25 @@ async def initiate_mock_call(
             ),
         )
 
+
+@router.post("/mock-call/{call_sid}/end")
+async def end_mock_call(
+    call_sid: str,
+    request: Request,
+    current_user: dict = Depends(require_not_demo),
+):
+    """Simulated provider call-end for dev mock calls; releases confirmed reservations."""
+    service = CallService(get_db(request))
+    try:
+        return await service.end_mock_call(call_sid)
+    except ObligationNotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                404, "https://dba-system.example.com/errors/not-found",
+                "Resource Not Found", "Mock call not found.", request.url.path,
+            ),
+        )
 
 @router.post("/calls/attribute")
 async def attribute_inbound_call(

@@ -63,6 +63,8 @@ from communications.eligibility import (
 )
 from communications.identity import CommunicationOrganizationService, PhoneIdentityService
 from callbacks.service import CallbackService, callback_workflow_enabled, get_ring_config
+from callbacks.reservations import ReservationService
+from communications.obligations import ObligationConflict
 from core.lead_events import record_initial_stage
 
 logger = logging.getLogger(__name__)
@@ -772,13 +774,18 @@ class CallService:
         except Exception:
             logger.exception("Failed to emit unmapped intake alert")
 
-    async def _available_inbound_operators(self, organization_id: str | None) -> list[dict]:
-        """Inbound-enabled, online, idle operators with fresh presence.
+    async def _available_inbound_operators(
+        self, organization_id: str | None, contact_type: str | None = None
+    ) -> list[dict]:
+        """Inbound-enabled, online, idle operators with fresh presence, filtered
+        by applicable communication access scopes for known contacts.
 
-        Availability is evaluated centrally: active account, deleted_at NULL,
-        receives_inbound_calls=1, presence heartbeat within PRESENCE_TTL_SECONDS,
-        no active outbound call session, and no unexpired inbound/return
-        occupancy lock. Organization is always explicit (never cross-org).
+        Unknown callers (contact_type None) preserve authorized general inbound
+        handling: active account + inbound enabled + available browser + idle.
+        Known agent/buyer/seller contacts additionally require the matching
+        agent/buyer/prospect dialer access scope (admins bypass domain flags).
+        Availability includes fresh browser presence and not already on a call
+        (active outbound session or inbound/return occupancy lock).
         """
         if not organization_id:
             return []
@@ -794,7 +801,9 @@ class CallService:
         )
         rows = await self.db.fetch(
             """
-            SELECT o.id, o.username, o.first_name, o.last_name, o.role
+            SELECT o.id, o.username, o.first_name, o.last_name, o.role,
+                   o.prospect_dialer_access, o.agent_dialer_access,
+                   o.buyer_dialer_access, o.receives_inbound_calls
             FROM operators o
             JOIN operator_presence p ON p.operator_id = o.id
             WHERE o.organization_id = $1
@@ -819,7 +828,24 @@ class CallService:
             """,
             organization_id, cutoff, now_iso,
         )
-        return [dict(r) for r in rows or []]
+        available: list[dict] = []
+        for raw in rows or []:
+            row = dict(raw)
+            role = str(row.get("role") or "").lower()
+            if role == ROLE_ADMIN:
+                available.append(row)
+                continue
+            if contact_type == "agent":
+                allowed = bool(row.get("agent_dialer_access"))
+            elif contact_type == "buyer":
+                allowed = bool(row.get("buyer_dialer_access"))
+            elif contact_type == "lead":
+                allowed = bool(row.get("prospect_dialer_access"))
+            else:
+                allowed = True  # general inbound handling for unknown callers
+            if allowed:
+                available.append(row)
+        return available
 
     async def _open_callback_assignee_for_inbound(
         self,
@@ -828,12 +854,13 @@ class CallService:
         phone: str | None,
         contact_type: str | None,
         contact_id: str | None,
+        allow_unknown_context: bool = False,
     ) -> str | None:
         if not organization_id or not phone:
             return None
         pk = phone_key(phone)
         context_key = f"{contact_type}:{contact_id}" if contact_type and contact_id else ""
-        if not context_key:
+        if not context_key and not allow_unknown_context:
             return None
         row = await self.db.fetchrow(
             """
@@ -859,18 +886,19 @@ class CallService:
         contact_id: str | None,
         relationship_owner_id: str | None,
         available: list[dict],
+        allow_unknown_context: bool = False,
     ) -> str | None:
-        """First available preferred individual (callback assignee → owner)."""
+        """First available preferred individual (callback assignee -> owner)."""
         if not available:
             return None
         available_by_id = {str(r["id"]): r for r in available}
-        if contact_type and contact_id:
-            assignee = await self._open_callback_assignee_for_inbound(
-                organization_id=organization_id, phone=phone,
-                contact_type=contact_type, contact_id=contact_id,
-            )
-            if assignee and assignee in available_by_id:
-                return available_by_id[assignee]["username"]
+        assignee = await self._open_callback_assignee_for_inbound(
+            organization_id=organization_id, phone=phone,
+            contact_type=contact_type, contact_id=contact_id,
+            allow_unknown_context=allow_unknown_context,
+        )
+        if assignee and assignee in available_by_id:
+            return available_by_id[assignee]["username"]
         if relationship_owner_id and relationship_owner_id in available_by_id:
             return available_by_id[relationship_owner_id]["username"]
         return None
@@ -1308,6 +1336,56 @@ class CallService:
                     await _release_cb_reservation("domain_scope")
                     return SCOPE_REJECT_TWIML
 
+        # 3c. Universal outbound dialing reservation: enforce phone-level and
+        # applicable entity-level protection BEFORE initiating any customer leg
+        # (campaign, direct/manual, callback return, or unlinked/legacy bridge).
+        reservation_id: str | None = None
+        reservation_service = ReservationService(db)
+        if dial_phone:
+            res_operator = (
+                scope_row.get("id")
+                if scope_row and scope_row.get("id")
+                else (str(operator_id) if operator_id else "system")
+            )
+            res_org = (
+                (scope_row or {}).get("organization_id")
+                or sender_org
+                or (entity_row or {}).get("organization_id")
+            )
+            res_entity_type = (
+                "lead" if lead_id else ("agent" if agent_id else ("buyer" if buyer_id else None))
+            )
+            res_entity_id = lead_id or agent_id or buyer_id
+            res_purpose = (
+                "callback" if callback_obligation_id
+                else ("campaign" if dial_mode == "queue" else "direct")
+            )
+            try:
+                reservation = await reservation_service.acquire_outbound(
+                    organization_id=res_org,
+                    operator_id=res_operator,
+                    phone=dial_phone,
+                    entity_type=res_entity_type,
+                    entity_id=str(res_entity_id) if res_entity_id else None,
+                    purpose=res_purpose,
+                    obligation_id=callback_obligation_id,
+                )
+                reservation_id = reservation["id"]
+            except ObligationConflict:
+                logger.warning(
+                    "[BLOCKED] Outbound call rejected: active dialing reservation conflict (CallSid: %s)",
+                    call_sid,
+                )
+                await _release_cb_reservation("reservation_conflict")
+                return SCOPE_REJECT_TWIML
+            except Exception:
+                logger.exception(
+                    "[BLOCKED] Outbound call rejected: unable to acquire dialing reservation (CallSid: %s)",
+                    call_sid,
+                )
+                await _release_cb_reservation("reservation_error")
+                return SCOPE_REJECT_TWIML
+
         # 4. Final Fallback if unlinked call
         if not caller_id:
             caller_id = self.twilio.get_next_caller_id()
@@ -1452,30 +1530,6 @@ class CallService:
                 "agent" if agent_id else ("buyer" if buyer_id else "prospect"), datetime.now(timezone.utc).isoformat(),
             )
 
-            # Protect the contact's dialer reservation for the duration of the
-            # live call: link the call_sid and extend expiry so an expired TTL
-            # can never release a contact that is actively being called.
-            try:
-                from dialer.service import DialerQueueService
-
-                entity_type = (
-                    "lead" if lead_id else ("agent" if agent_id else ("buyer" if buyer_id else None))
-                )
-                entity_id = str(lead_id or agent_id or buyer_id) if entity_type else None
-                if entity_type and entity_id and call_sid:
-                    await DialerQueueService(db).attach_active_call(
-                        entity_type=entity_type,
-                        entity_id=entity_id,
-                        operator_id=operator_row["id"],
-                        call_sid=call_sid,
-                        organization_id=operator_row.get("organization_id"),
-                    )
-            except Exception:
-                logger.exception(
-                    "Failed to attach dialer reservation to call %s (best-effort)",
-                    call_sid,
-                )
-
             # In-app notification (best-effort): managers/admins learn a team
             # member is on a live call, so the Live Call Monitor never depends
             # on the caller being on the dashboard. The caller is excluded,
@@ -1595,6 +1649,11 @@ class CallService:
                     lambda: self.twilio.client.conferences(conference_name)
                     .participants.create(**participant_params)
                 )
+                if reservation_id and call_sid:
+                    await reservation_service.confirm_started(
+                        call_sid=call_sid,
+                        reservation_id=reservation_id,
+                    )
                 if callback_obligation_ready and callback_obligation_id and call_sid:
                     call_row = await db.fetchrow(
                         "SELECT id, organization_id FROM call_logs WHERE call_sid = $1",
@@ -1614,8 +1673,18 @@ class CallService:
                     "[ERROR] Failed to dial customer participant into conference (CallSid: %s)",
                     call_sid,
                 )
+                await self.close_active_call(call_id)
+                if reservation_id:
+                    await reservation_service.release_unused_by_id(
+                        reservation_id, reason="provider_dial_failed"
+                    )
                 await _release_cb_reservation("provider_dial_failed")
 
+        if reservation_id and not (to_number and self.twilio.is_configured()):
+            await self.close_active_call(call_id)
+            await reservation_service.release_unused_by_id(
+                reservation_id, reason="provider_not_configured"
+            )
         # 4. Return the browser TwiML: operator enters the conference silently and hears the early_media ringing
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
@@ -1828,11 +1897,14 @@ class CallService:
         agent_id = None
         buyer_id = None
         relationship_owner_id = None
+        identity_ambiguous = False
         if from_number:
             resolved = await PhoneIdentityService(db).resolve(
                 from_number, organization_id=organization_id
             )
             selected = resolved.get("selected") if resolved.get("unambiguous") else None
+            if not selected and (resolved.get("matches") or []):
+                identity_ambiguous = True
             if selected:
                 if selected.get("entity_type") == "lead":
                     lead_id = selected.get("entity_id")
@@ -1885,7 +1957,7 @@ class CallService:
 
         contact_type = "lead" if lead_id else "agent" if agent_id else "buyer" if buyer_id else None
         contact_id = lead_id or agent_id or buyer_id
-        available = await self._available_inbound_operators(organization_id)
+        available = await self._available_inbound_operators(organization_id, contact_type)
         preferred_username = await self._preferred_inbound_username(
             organization_id=organization_id,
             phone=from_number,
@@ -1893,6 +1965,7 @@ class CallService:
             contact_id=contact_id,
             relationship_owner_id=relationship_owner_id,
             available=available,
+            allow_unknown_context=not identity_ambiguous,
         )
         record_calls = await self._recordings_enabled(organization_id)
         recording_callback = self._recording_callback_url(lead_id, agent_id, buyer_id)
@@ -2623,7 +2696,14 @@ class CallService:
         )
 
         if stage_norm == "priority":
-            available = await self._available_inbound_operators(call.get("organization_id"))
+            fallback_contact_type = (
+                "lead" if call.get("lead_id")
+                else ("agent" if call.get("agent_id")
+                      else ("buyer" if call.get("buyer_id") else None))
+            )
+            available = await self._available_inbound_operators(
+                call.get("organization_id"), fallback_contact_type
+            )
             primary_username = call.get("inbound_primary_username")
             remaining = [
                 r["username"] for r in available
@@ -3339,6 +3419,7 @@ class CallService:
         buyer_id: str | None = None,
         operator_id: str | None = None,
         callback_obligation_id: str | None = None,
+        to_number: str | None = None,
     ) -> dict:
         """
         Simulated outbound call bootstrap for dev environments (no Twilio).
@@ -3428,7 +3509,8 @@ class CallService:
             self.db, lead_id=lead_id, agent_id=agent_id, buyer_id=buyer_id
         )
         contact_phone = (
-            snapshot.get("contact_phone")
+            to_number
+            or snapshot.get("contact_phone")
             or (entity_row or {}).get("phone")
             or (entity_row or {}).get("owner_phone")
             or callback_phone_value
@@ -3446,6 +3528,27 @@ class CallService:
         operator_uuid = await self._operator_uuid(
             self.db, operator_id, organization_id
         )
+        reservation_service = ReservationService(self.db)
+        mock_reservation = None
+        try:
+            if contact_phone or lead_id or agent_id or buyer_id or callback_obligation_id:
+                mock_reservation = await reservation_service.acquire_outbound(
+                    organization_id=organization_id,
+                    operator_id=str(operator_uuid or operator_id or "system"),
+                    phone=contact_phone,
+                    entity_type=("lead" if lead_id else ("agent" if agent_id else ("buyer" if buyer_id else None))),
+                    entity_id=str(lead_id or agent_id or buyer_id) if (lead_id or agent_id or buyer_id) else None,
+                    purpose="callback" if callback_obligation_id else "direct",
+                    obligation_id=callback_obligation_id,
+                )
+        except Exception:
+            if callback_obligation_id and callback_user:
+                await CallbackService(self.db).release_reservation_for_operator(
+                    callback_obligation_id,
+                    operator_id=callback_user["operator_id"],
+                    reason="mock_reservation_conflict",
+                )
+            raise
         await self.db.execute(
             """
             INSERT INTO call_logs (
@@ -3463,6 +3566,11 @@ class CallService:
             contact_phone_key, operator_uuid,
             snapshot.get("relationship_owner_operator_id"),
         )
+        if mock_reservation:
+            await reservation_service.confirm_started(
+                call_sid=call_sid,
+                reservation_id=mock_reservation["id"],
+            )
         if callback_obligation_id and callback_user:
             await CallbackService(self.db).record_callback_attempt(
                 obligation_id=callback_obligation_id,
@@ -3476,7 +3584,33 @@ class CallService:
             "id": call_id,
             "created_at": now,
             "callback_obligation_id": callback_obligation_id,
+            "reservation_id": mock_reservation["id"] if mock_reservation else None,
         }
+
+    async def end_mock_call(self, call_sid: str) -> dict:
+        """Complete a simulated call and release its confirmed reservation via the
+        provider call-end path (never via a frontend unused-release request)."""
+        if not call_sid or not call_sid.startswith("mock_"):
+            raise ObligationNotFound("Mock call not found")
+        row = await self.db.fetchrow(
+            "SELECT id, direction FROM call_logs WHERE call_sid = $1", call_sid
+        )
+        if row is None:
+            raise ObligationNotFound("Mock call not found")
+        now = datetime.now(timezone.utc).isoformat()
+        await self.db.execute(
+            """
+            UPDATE call_logs
+            SET provider_status = 'completed',
+                ended_at = COALESCE(ended_at, $2)
+            WHERE call_sid = $1
+            """,
+            call_sid, now,
+        )
+        await ReservationService(self.db).release_for_call_sid(
+            call_sid, reason="mock_call_ended"
+        )
+        return {"status": "completed", "call_sid": call_sid, "ended_at": now}
 
     async def apply_disposition(self, call_sid: str, disposition: str) -> dict:
         """

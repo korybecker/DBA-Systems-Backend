@@ -280,3 +280,26 @@ class LegacyReviewResolutionResponse(BaseModel):
 
 class OpenCallbackMatchResponse(BaseModel):
     match: Optional[dict] = None
+
+
+class ReleaseStaleReservationRequest(BaseModel):
+    notes: str = Field(..., min_length=1, max_length=2000, description="Audit reason for releasing a stale reservation")
+
+
+class ReservationListResponse(BaseModel):
+    items: list[dict] = Field(default_factory=list)
+    total: int = 0
+
+
+class ReservationReleaseDetailResponse(BaseModel):
+    released: bool = True
+    reservation: dict = Field(default_factory=dict)
+
+
+class CallbackWorkflowConfigResponse(BaseModel):
+    enabled: bool = Field(..., description="Effective callback workflow activation state")
+    priority_ring_seconds: int = Field(..., description="Stage 1 preferred representative ring timeout")
+    pool_ring_seconds: int = Field(..., description="Stage 2 fallback pool ring timeout")
+    overdue_grace_minutes: int = Field(..., description="Overdue notification grace period")
+    overdue_worker_enabled: bool = Field(..., description="Whether the in-process overdue worker is enabled")
+

@@ -20,6 +20,10 @@ from callbacks.schemas import (
     CallbackDetailResponse,
     CallbackListResponse,
     CallbackSummaryResponse,
+    CallbackWorkflowConfigResponse,
+    ReservationListResponse,
+    ReleaseStaleReservationRequest,
+    ReservationReleaseDetailResponse,
     ClassifyPhoneRequest,
     ClearClassificationRequest,
     CreateContactFromCallbackRequest,
@@ -41,7 +45,7 @@ from callbacks.schemas import (
     ScheduleCallbackRequest,
     TimelineResponse,
 )
-from callbacks.service import CallbackService
+from callbacks.service import CallbackService, get_ring_config, overdue_grace_minutes, overdue_worker_enabled
 from calls.service import CallsForbidden, CallsNotFound
 from communications.obligations import (
     ObligationConflict,
@@ -108,6 +112,51 @@ async def callback_summary(
     service = CallbackService(get_db(request))
     try:
         return await service.get_summary(current_user)
+    except Exception as exc:
+        raise _map_error(exc, request.url.path) from exc
+
+
+@router.get("/config", response_model=CallbackWorkflowConfigResponse, status_code=status.HTTP_200_OK, summary="Effective callback workflow activation configuration")
+async def callback_workflow_config(
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    """Expose the effective activation state so navigation and legacy fallbacks
+    stay consistent with backend routing/ingestion behavior."""
+    from callbacks.service import callback_workflow_enabled
+
+    ring = get_ring_config()
+    return {
+        "enabled": callback_workflow_enabled(),
+        "priority_ring_seconds": ring["priority_seconds"],
+        "pool_ring_seconds": ring["pool_seconds"],
+        "overdue_grace_minutes": overdue_grace_minutes(),
+        "overdue_worker_enabled": overdue_worker_enabled(),
+    }
+
+
+@router.get("/reservations", response_model=ReservationListResponse, status_code=status.HTTP_200_OK, summary="List active dialing reservations in management scope")
+async def list_callback_reservations(
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    service = CallbackService(get_db(request))
+    try:
+        return await service.list_reservations(current_user)
+    except Exception as exc:
+        raise _map_error(exc, request.url.path) from exc
+
+
+@router.post("/reservations/{reservation_id}/release", response_model=ReservationReleaseDetailResponse, status_code=status.HTTP_200_OK, summary="Audited management release of a stale dialing reservation")
+async def release_stale_reservation(
+    reservation_id: str,
+    req: ReleaseStaleReservationRequest,
+    request: Request,
+    current_user: dict = Depends(require_not_demo),
+):
+    service = CallbackService(get_db(request))
+    try:
+        return await service.release_stale_reservation(reservation_id, current_user, req.notes)
     except Exception as exc:
         raise _map_error(exc, request.url.path) from exc
 

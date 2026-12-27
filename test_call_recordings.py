@@ -403,11 +403,41 @@ class MockDB:
             or "communication_suppressions" in q
         ):
             return None
+        if "FROM communication_phone_classifications" in q:
+            return None
+        if "FROM contact_reservations" in q and q.startswith("SELECT"):
+            return None
+        if q.startswith("INSERT INTO contact_reservations"):
+            return {
+                "id": str(params[0]), "organization_id": params[1],
+                "entity_type": params[2], "entity_id": params[3],
+                "phone_key": params[4], "operator_id": params[5],
+                "call_sid": None, "status": "active", "acquired_at": params[6],
+                "expires_at": params[7], "purpose": params[8],
+                "obligation_id": params[9], "confirmed_at": None,
+            }
+        if "UPDATE contact_reservations" in q and "RETURNING *" in q:
+            return {
+                "id": str(params[0]) if params else "res", "status": "active",
+                "phone_key": None, "entity_type": None, "entity_id": None,
+                "operator_id": None, "call_sid": params[0] if params else None,
+                "confirmed_at": params[1] if len(params) > 1 else _now().isoformat(),
+                "purpose": "direct", "obligation_id": None,
+            }
+        if "SELECT id FROM communication_obligations" in q:
+            return None
+        if "SELECT id, organization_id FROM call_logs WHERE call_sid" in q:
+            row = self.call_logs.get(str(params[0]))
+            if row:
+                return {"id": row.get("id", str(params[0])), "organization_id": row.get("organization_id")}
+            return None
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetchval(self, query, *params):
         q = " ".join(query.split())
         if "SELECT 1 FROM email_unsubscribes" in q:
+            return None
+        if "contact_reservations" in q or "operator_call_occupancy" in q:
             return None
         raise AssertionError(f"Unexpected fetchval: {q}")
 
@@ -421,6 +451,9 @@ class MockDB:
             or "FROM leads WHERE LOWER(owner_email)" in q
             or "FROM agents WHERE LOWER(email)" in q
             or "FROM buyers WHERE LOWER(email)" in q
+            or "FROM contact_reservations" in q
+            or "FROM operator_call_occupancy" in q
+            or "FROM active_call_sessions" in q
         ):
             return []
         raise AssertionError(f"Unexpected fetch: {q}")
@@ -608,6 +641,13 @@ class MockDB:
         if q.startswith("UPDATE call_logs SET duration"):
             self.duration_updates.append((int(params[0]), str(params[1])))
             return "UPDATE 1"
+        # Phase 2C reservation lifecycle statements are no-ops in this fake.
+        if (
+            "operator_call_occupancy" in q
+            or "contact_reservations" in q
+            or "active_call_sessions" in q and ("UPDATE" in q or "INSERT" in q or "DELETE" in q)
+        ):
+            return "UPDATE 0"
         # prepare_outbound_call: agent sticky caller-id assignment.
         if q.startswith("UPDATE agents SET assigned_caller_id"):
             agent = self.agents.get(str(params[1]))

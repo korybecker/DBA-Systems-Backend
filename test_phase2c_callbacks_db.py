@@ -427,6 +427,7 @@ def test_overdue_processor_dedupes_for_concurrent_workers_and_reschedules():
                 ob_id, rep_a, scheduled_for=deadline, timezone_name="America/Chicago"
             )
             # Two concurrent processors must not duplicate notifications.
+            os.environ["CALLBACK_WORKFLOW_ENABLED"] = "true"
             conn2 = await _connect()
             try:
                 results = await asyncio.gather(
@@ -438,7 +439,7 @@ def test_overdue_processor_dedupes_for_concurrent_workers_and_reschedules():
             total_notified = sum(r["notified"] for r in results)
             # Notification delivery is deduped at the DB level; a racing worker
             # may also attempt the same occurrence but cannot insert a duplicate.
-            assert total_notified >= 1
+            assert total_notified >= 1, results
             notif_count = await conn.fetchval(
                 "SELECT COUNT(*) FROM notifications WHERE entity_type = 'callback_obligation' AND entity_id = $1 AND event_type = 'callback.overdue'",
                 ob_id,
@@ -662,12 +663,24 @@ def test_return_call_reservation_attempt_dedupe_and_campaign_hold():
             await svc.release_reservation_for_operator(
                 ob_id, operator_id=rep_a["operator_id"], call_sid=out_sid
             )
-            # Reservation has been bound to the call SID and is released.
+            # Unused/frontend release requests must NOT release a confirmed call.
             active = await conn.fetchval(
                 "SELECT COUNT(*) FROM contact_reservations WHERE obligation_id = $1 AND status = 'active'",
                 ob_id,
             )
-            assert active == 0
+            assert active == 1
+            confirmed = await conn.fetchval(
+                "SELECT confirmed_at FROM contact_reservations WHERE obligation_id = $1 AND status = 'active'",
+                ob_id,
+            )
+            assert confirmed is not None
+            # Only the provider call-end path releases the confirmed reservation.
+            await svc.release_active_call_reservation(out_sid, reason="call_completed")
+            active_end = await conn.fetchval(
+                "SELECT COUNT(*) FROM contact_reservations WHERE obligation_id = $1 AND status = 'active'",
+                ob_id,
+            )
+            assert active_end == 0
 
             # Successful resolution may reference the recorded attempt call.
             resolved = await svc.resolve(
@@ -739,7 +752,7 @@ def test_attempt_schedule_rules_and_keep_outstanding():
             assert kept["obligation"]["first_successful_contact_at"] is not None
             ev = await conn.fetchrow("SELECT * FROM events WHERE id = $1", ev_id)
             assert ev["status"] == "Completed"
-            assert "no confirmed contact" in (ev["outcome_notes"] or "").lower()
+            assert "confirmed human contact" in (ev["outcome_notes"] or "").lower()
 
             # An early unsuccessful attempt preserves a future schedule.
             future = (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat()
