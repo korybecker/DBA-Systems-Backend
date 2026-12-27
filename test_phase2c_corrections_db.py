@@ -39,13 +39,21 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+class SimulatedProviderRejection(RuntimeError):
+    """Definitive structured provider rejection (HTTP 400) for retry tests."""
+
+    status = 400
+
+
 class FakeParticipants:
     def __init__(self, twilio):
         self.twilio = twilio
 
     def create(self, **kwargs):
         if self.twilio.fail_participant:
-            raise RuntimeError("simulated provider failure before customer leg")
+            raise SimulatedProviderRejection(
+                "simulated definitive provider rejection before customer leg"
+            )
         if self.twilio.participant_delay:
             time.sleep(self.twilio.participant_delay)
         self.twilio.participant_calls.append(kwargs)

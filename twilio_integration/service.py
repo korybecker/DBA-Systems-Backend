@@ -125,57 +125,49 @@ def _display_name(row: dict) -> str:
 
 
 # ── Dispatch exception classification (Phase 2C uncertain outcomes) ──────────
-# A timeout or network error after the provider request was sent does NOT prove
-# the customer participant was not created: the provider may have accepted the
-# REST request before the response was lost. Only classify an exception as a
-# confirmed failure when it is clearly a request-shape/validation error or an
-# explicit provider rejection; everything else is uncertain and must be
-# reconciled against provider evidence before any retry is authorized.
-_AMBIGUOUS_DISPATCH_KEYWORDS = (
-    "timeout", "timed out", "time out", "deadline", "connection", "connect",
-    "reset", "broken pipe", "network", "socket", "ssl", "tls", "read error",
-    "gateway", "bad gateway", "service unavailable", "temporarily unavailable",
-    "upstream", "transport", "httpx", "urllib3", "requests", "502", "503",
-    "504", "408", "429", "stream", "incomplete", "eof",
-)
-_CONFIRMED_DISPATCH_KEYWORDS = (
-    "before customer leg", "pre-dispatch", "predispatch", "not dispatched",
-    "not sent", "validation", "invalid", "rejected", "bad request",
-    "unauthorized", "forbidden", "not found", "unprocessable", "400", "401",
-    "403", "404", "422",
-)
+# ONLY positively established pre-dispatch failures (handled by call-phase
+# checks before the provider request) or definitive provider rejections with a
+# structured HTTP status (4xx other than timeout/conflict/rate-limit) may mark
+# a dispatch retryable. Exception class names and message text are NOT proof:
+# JSON decode errors (ValueError), TypeError/KeyError, timeouts, connection
+# errors, and arbitrary provider/parsing exceptions after the request was sent
+# are always ambiguous and must be reconciled conservatively.
+_AMBIGUOUS_HTTP_STATUSES = (408, 409, 425, 429)
+
+
+def _extract_provider_http_status(exc: BaseException) -> int | None:
+    for attr in ("status", "status_code", "http_status"):
+        value = getattr(exc, attr, None)
+        if value is not None:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                pass
+    response = getattr(exc, "response", None)
+    if response is not None:
+        for attr in ("status_code", "status"):
+            value = getattr(response, attr, None)
+            if value is not None:
+                try:
+                    return int(value)
+                except (TypeError, ValueError):
+                    pass
+    return None
 
 
 def _classify_provider_dispatch_exception(exc: BaseException) -> tuple[str, str]:
     """Return ``(outcome, reason)`` for an exception from participant create.
 
-    ``outcome`` is ``"failed"`` only when the error is a confirmed pre-dispatch
-    or provider-rejection failure that could not have created a customer leg;
-    otherwise ``"uncertain"`` (the request may have succeeded upstream).
+    Called only AFTER the durable ``dispatching`` marker means the provider
+    request may have reached Twilio. ``"failed"`` is returned solely for a
+    definitive structured provider rejection (HTTP 4xx excluding ambiguous
+    statuses); every other exception is ``"uncertain"``.
     """
-    status = getattr(exc, "status", None) or getattr(exc, "status_code", None)
-    try:
-        status_code = int(status) if status is not None else None
-    except (TypeError, ValueError):
-        status_code = None
+    status_code = _extract_provider_http_status(exc)
     if status_code is not None:
-        if status_code in (408, 425, 429) or status_code >= 500:
-            return "uncertain", f"provider_ambiguous_http_{status_code}"
-        if 400 <= status_code < 500:
+        if 400 <= status_code < 500 and status_code not in _AMBIGUOUS_HTTP_STATUSES:
             return "failed", f"provider_rejected_http_{status_code}"
-
-    name = type(exc).__name__.lower()
-    text = str(exc).lower()
-    combined = f"{name} {text}"
-    if isinstance(
-        exc,
-        (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError),
-    ) or any(keyword in combined for keyword in _AMBIGUOUS_DISPATCH_KEYWORDS):
-        return "uncertain", "provider_response_ambiguous"
-    if isinstance(exc, (ValueError, TypeError, KeyError)):
-        return "failed", "provider_request_invalid"
-    if any(keyword in combined for keyword in _CONFIRMED_DISPATCH_KEYWORDS):
-        return "failed", "provider_rejected_before_dispatch"
+        return "uncertain", f"provider_ambiguous_http_{status_code}"
     return "uncertain", "provider_outcome_unknown"
 
 
@@ -1236,57 +1228,121 @@ class CallService:
 
     async def _provider_participant_evidence(
         self, log: dict, session: dict | None
-    ) -> tuple[str, str, str | None, str]:
-        """Gather available provider evidence for a potentially-sent dispatch.
+    ) -> tuple[str, str, str | None, str, str]:
+        """Gather provider evidence; absence is never proof of dispatch failure.
 
-        Returns ``(outcome, source, customer_call_sid, detail)`` where outcome
-        is ``leg_exists``, ``no_leg``, or ``inconclusive``.
+        Twilio's Participants API only exposes current participants and retains
+        no historical participation records. An empty participant list or the
+        absence of a matching participant is therefore ``inconclusive``; only a
+        present customer participant or recorded customer-leg/completed-call
+        evidence establishes ``leg_exists``. The fifth tuple item is ``active``
+        or ``terminal`` for an existing leg (``unknown`` otherwise); callers
+        treat unknown activity as active to retain reservation protection.
         """
-        if (log.get("provider_status") or "").lower() == "completed":
-            return "leg_exists", "call_log_provider_status", None, "call log completed"
-        if not session:
+        provider_status = (log.get("provider_status") or "").lower()
+        if provider_status == "completed":
             return (
-                "inconclusive", "no_session", None,
-                "No call session available for provider evidence lookup",
+                "leg_exists", "call_log_provider_status", None,
+                "call log completed", "terminal",
             )
-        if session.get("customer_call_sid"):
+        if provider_status in {
+            "queued", "ringing", "in-progress", "in_progress", "answered",
+        }:
+            return (
+                "leg_exists", "call_log_provider_status", None,
+                f"call log provider_status={provider_status}", "active",
+            )
+        if provider_status in {
+            "busy", "failed", "no-answer", "no_answer", "canceled", "cancelled",
+        }:
+            return (
+                "leg_exists", "call_log_provider_status", None,
+                f"call log provider_status={provider_status}", "terminal",
+            )
+
+        db_customer_sid = session.get("customer_call_sid") if session else None
+        session_leg_state = "active"
+        if session and str(session.get("status") or "").lower() in {
+            "ended", "completed", "closed",
+        }:
+            session_leg_state = "terminal"
+
+        if session:
+            conference_ref = session.get("conference_sid") or f"conf_{session['id']}"
+            try:
+                participants_api = self.twilio.client.conferences(conference_ref).participants
+                list_fn = getattr(participants_api, "list", None)
+                if not callable(list_fn):
+                    if db_customer_sid:
+                        return (
+                            "leg_exists", "call_session_customer_call_sid",
+                            db_customer_sid, "customer leg SID recorded",
+                            session_leg_state,
+                        )
+                    return (
+                        "inconclusive", "provider_list_unavailable", None,
+                        "Provider participants list API unavailable", "unknown",
+                    )
+                items = await asyncio.to_thread(lambda: list(list_fn()))
+            except Exception as exc:
+                if db_customer_sid:
+                    return (
+                        "leg_exists", "call_session_customer_call_sid",
+                        db_customer_sid, "customer leg SID recorded",
+                        session_leg_state,
+                    )
+                return (
+                    "inconclusive", "provider_list_failed", None,
+                    f"{type(exc).__name__}: {exc}"[:200], "unknown",
+                )
+
+            target_key = log.get("to_phone_key") or log.get("contact_phone_key")
+            agent_sid = session.get("agent_call_sid")
+            for item in items:
+                call_sid_val = self._participant_field(item, "call_sid")
+                if call_sid_val and agent_sid and call_sid_val == agent_sid:
+                    continue
+                to_val = self._participant_field(item, "to")
+                to_key = phone_key(str(to_val)) if to_val else None
+                if target_key and to_key and to_key != target_key:
+                    continue
+                status = str(self._participant_field(item, "status") or "").lower()
+                terminal = status in {
+                    "completed", "busy", "failed", "no-answer", "no_answer",
+                    "canceled", "cancelled", "ended",
+                }
+                return (
+                    "leg_exists", "provider_participants", call_sid_val,
+                    f"participant present (status={status or 'unknown'})",
+                    "terminal" if terminal else "active",
+                )
+            if db_customer_sid:
+                return (
+                    "leg_exists", "call_session_customer_call_sid",
+                    db_customer_sid, "customer leg SID recorded",
+                    session_leg_state,
+                )
+            if not items:
+                return (
+                    "inconclusive", "provider_participants_empty", None,
+                    "Participants list is empty (current-only API; absence is not proof)",
+                    "unknown",
+                )
+            return (
+                "inconclusive", "provider_participants_no_match", None,
+                f"{len(items)} participant(s), no matching customer participant "
+                "(current-only API; absence is not proof)",
+                "unknown",
+            )
+
+        if db_customer_sid:
             return (
                 "leg_exists", "call_session_customer_call_sid",
-                session["customer_call_sid"], "customer leg SID recorded",
-            )
-        conference_ref = session.get("conference_sid") or f"conf_{session['id']}"
-        try:
-            participants_api = self.twilio.client.conferences(conference_ref).participants
-            list_fn = getattr(participants_api, "list", None)
-            if not callable(list_fn):
-                return (
-                    "inconclusive", "provider_list_unavailable", None,
-                    "Provider participants list API unavailable",
-                )
-            items = await asyncio.to_thread(lambda: list(list_fn()))
-        except Exception as exc:
-            return (
-                "inconclusive", "provider_list_failed", None,
-                f"{type(exc).__name__}: {exc}"[:200],
-            )
-        target_key = log.get("to_phone_key") or log.get("contact_phone_key")
-        agent_sid = session.get("agent_call_sid")
-        for item in items:
-            call_sid_val = self._participant_field(item, "call_sid")
-            if call_sid_val and agent_sid and call_sid_val == agent_sid:
-                continue
-            to_val = self._participant_field(item, "to")
-            to_key = phone_key(str(to_val)) if to_val else None
-            if target_key and to_key and to_key != target_key:
-                continue
-            status = str(self._participant_field(item, "status") or "").lower()
-            return (
-                "leg_exists", "provider_participants", call_sid_val,
-                f"participant present (status={status or 'unknown'})",
+                db_customer_sid, "customer leg SID recorded", session_leg_state,
             )
         return (
-            "no_leg", "provider_participants_empty", None,
-            f"{len(items)} participant(s), no customer participant found",
+            "inconclusive", "no_session", None,
+            "No call session available for provider evidence lookup", "unknown",
         )
 
     async def reconcile_outbound_dispatch(
@@ -1294,11 +1350,15 @@ class CallService:
     ) -> dict:
         """Reconcile an uncertain/interrupted dispatch using provider evidence.
 
-        - Confirmed leg existence -> ``initiated`` (same CallSid never redials);
-          an expired stale reservation/session is released so contacts are not
-          permanently stranded, while a fresh reservation is confirmed.
-        - Provider evidence proves no leg -> ``failed`` + release; the same
-          CallSid may be legitimately retried.
+        - Confirmed leg existence -> ``initiated`` (same CallSid never redials).
+          While provider evidence reports an ACTIVE customer call, an existing
+          expired/unconfirmed reservation is retained and renewed via
+          ``confirm_started`` so new-SID dialing is blocked until terminal
+          evidence or audited recovery. Terminal provider evidence releases the
+          reservation/session safely.
+        - Authoritative evidence of no leg -> ``failed`` + release; the same
+          CallSid may be legitimately retried. Empty/missing participant lists
+          are NOT authoritative and stay inconclusive.
         - Inconclusive -> stays ``uncertain``/``interrupted``; reservation stays
           protected and no redispatch is authorized. Management audited release
           is the explicit recovery mechanism for this case.
@@ -1389,7 +1449,7 @@ class CallService:
                 "call_sid": call_sid, "reason": reason,
             }
 
-        outcome, source, customer_sid, detail = (
+        outcome, source, customer_sid, detail, leg_state = (
             await self._provider_participant_evidence(log, session_row)
         )
         if outcome == "leg_exists":
@@ -1411,30 +1471,29 @@ class CallService:
             )
             if session_row and customer_sid:
                 await self.set_customer_call_sid(session_row["id"], customer_sid)
-            if (
+            if leg_state == "terminal":
+                # Provider reports the customer call is over: safe to release
+                # the reservation/session and allow a new SID later.
+                await ReservationService(self.db).release_for_call_sid(
+                    call_sid, reason="provider_evidence_terminal"
+                )
+                await self._end_sessions_for_agent_call_sid(call_sid, now)
+            elif (
                 reservation
                 and reservation.get("status") == "active"
-                and not reservation.get("confirmed_at")
                 and reservation_id
             ):
-                expired = bool(
-                    reservation.get("expires_at")
-                    and reservation["expires_at"] <= now
+                # Provider reports an ACTIVE customer call: retain/renew phone
+                # and entity reservation protection (including an expired
+                # stale hold and its ghost session) so no new SID can dial
+                # until terminal evidence or verified safe recovery.
+                await ReservationService(self.db).confirm_started(
+                    call_sid=call_sid, reservation_id=reservation_id
                 )
-                if expired:
-                    await ReservationService(self.db).release_unused_by_id(
-                        reservation_id,
-                        reason="reconciled_existing_leg",
-                        clear_dispatch=False,
-                    )
-                    await self._end_sessions_for_agent_call_sid(call_sid, now)
-                else:
-                    await ReservationService(self.db).confirm_started(
-                        call_sid=call_sid, reservation_id=reservation_id
-                    )
             return {
                 "status": "reconciled_existing_leg", "state": "initiated",
                 "source": source, "customer_call_sid": customer_sid,
+                "leg_state": leg_state,
                 "detail": detail, "call_sid": call_sid, "reason": reason,
             }
 

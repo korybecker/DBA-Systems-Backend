@@ -349,12 +349,11 @@ state machine:
 - **Provider-evidence reconciliation.** `CallService.reconcile_outbound_dispatch`
   uses durable session evidence (`customer_call_sid`), completed call logs,
   and the provider conference participants list (run off the event loop):
-  - leg confirmed -> `initiated` with source recorded; a fresh unconfirmed
-    reservation is confirmed, while an expired stale reservation/session is
-    released so it is not permanently stranded;
-  - provider evidence proves no participant exists -> `failed` + release, so a
-    legitimate same-SID retry can proceed;
-  - inconclusive/unavailable evidence -> remains `uncertain`/`interrupted`,
+  - leg confirmed -> `initiated` with source recorded; provider-reported
+    active legs retain/renew reservation protection (see fifth correction
+    below), while terminal legs or verified safe recovery release stale holds;
+  - inconclusive/unavailable evidence (including empty/no-match participant
+    lists per the fifth correction) -> remains `uncertain`/`interrupted`,
     reservation stays protected, and redispatch is blocked.
   Reconciliation runs on ambiguous provider exceptions, on retry precheck for
   pending/uncertain dispatches, and is exposed as a service method for
@@ -387,10 +386,68 @@ state machine:
   release, pre-dispatch abandonment retry, plus the earlier release/reservation
   and normal campaign/callback return tests.
 
+## Fifth correction-pass hardening (conservative evidence and active-leg hold)
+
+Three remaining duplicate-dialing assumptions reported against commit
+`26843b5` are fixed without changing the stacked PR structure:
+
+- **Participant-list absence is never proof of failure.** Twilio's Participants
+  API exposes only current participants and keeps no historical participation
+  record. `_provider_participant_evidence` now returns `inconclusive` for an
+  empty list (`provider_participants_empty`) and for a non-empty list with no
+  matching customer participant (`provider_participants_no_match`), including
+  agent-only or destination-mismatched lists. Only a present customer
+  participant, recorded `customer_call_sid`, or provider call-status/completed
+  log evidence establishes `leg_exists`. The `no_leg` reconciliation branch is
+  reserved for explicit authoritative evidence and is no longer reachable from
+  participant-list absence; same-SID replay protection and the reservation hold
+  remain in place.
+- **Only structured definitive rejections auto-fail.** The dispatch exception
+  classifier no longer treats `ValueError`, `TypeError`, `KeyError` (including
+  `json.JSONDecodeError`) or exception-message keywords as confirmed
+  pre-dispatch failures. `failed` is returned only for a structured provider
+  HTTP rejection (`status` / `status_code` / `response.status_code` 4xx except
+  ambiguous 408/409/425/429). Pre-dispatch failures established by code phase
+  before the durable `dispatching` marker remain retryable, and the simulated
+  provider-rejection test double now raises a structured HTTP 400 error.
+- **Active provider legs retain phone/entity protection.** Reconciliation
+  classifies participant evidence as `active` vs `terminal` (unknown status is
+  treated as active). For a provider-reported active customer call, an active
+  reservation (even expired/unconfirmed, with its ghost session) is retained
+  and renewed via `confirm_started` (confirmed_at + 4h expiry) so new-SID and
+  same-SID dialing remain blocked. Terminal evidence releases via
+  `release_for_call_sid` and closes the local session; terminal webhooks and
+  audited `management_release` recovery continue to work. The dispatch outcome
+  is still marked `initiated` permanently.
+- **Transition audit and data backfill.** All state transitions that mark
+  `failed` were reviewed: only pre-dispatch `initiating` expiry/abandonment,
+  structured provider rejections, provider-not-configured, or explicit
+  audited/terminal paths remain. Migration
+  `101_phase2c_dispatch_evidence_conservative_backfill.py` moves legacy
+  `failed` rows created by the old empty-list or generic-exception classifier
+  back to `uncertain` so they cannot authorize duplicate redispatch; rows with
+  structured HTTP rejections remain retryable.
+- **Regression coverage.** Added PostgreSQL-backed tests in
+  `test_phase2c_duplicate_dialing_db.py` for empty/agent-only/mismatched
+  participant evidence staying inconclusive with same-SID and new-SID blocked,
+  JSON-decode/keyword parsing failures after provider acceptance remaining
+  uncertain with no duplicate participant, classifier positive/negative cases,
+  and expired reservation with an in-progress provider leg remaining
+  confirmed/renewed and blocking new SID until the actual conference-end
+  terminal handler, after which a new SID dials normally.
+
 ## Verification status (kept distinct)
 
 ### Automated verification run in development
 
+- Backend (fifth correction pass final): full `pytest` suite (all `test_*.py`, paid
+  keys blanked, dummy secrets, `CALLBACK_WORKFLOW_ENABLED=false` in the process env so
+  legacy default tests exercise rollback behavior while Phase 2C tests enable it via
+  monkeypatch) — **1252 passed, 242 warnings in 540.30s**, including 17 PostgreSQL-backed
+  tests in `test_phase2c_duplicate_dialing_db.py`; the fifth pass adds empty/agent-only/
+  mismatched participant-evidence inconclusiveness, JSON-decode/keyword parsing-error
+  ambiguity, classifier structured-rejection cases, and expired-reservation active-leg
+  protection through terminal conference-end release.
 - Backend (fourth correction pass final): full `pytest` suite (all `test_*.py`, paid
   keys blanked, dummy secrets, `CALLBACK_WORKFLOW_ENABLED=false` in the process env so
   legacy default tests exercise rollback behavior while Phase 2C tests enable it via
