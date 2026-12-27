@@ -34,6 +34,12 @@ from .schemas import (
 from .security import verify_twilio_signature
 from .service import CallService, get_twilio_service, get_voice_token_ttl_seconds
 from communications.eligibility import CommunicationSuppressed
+from communications.obligations import (
+    ObligationConflict,
+    ObligationForbidden,
+    ObligationInvalid,
+    ObligationNotFound,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -289,6 +295,10 @@ async def outbound_voice_webhook(
     dial_mode = form_data.get("dial_mode") or form_data.get("dialMode")
     if dial_mode not in ("queue", "adhoc"):
         dial_mode = "queue"
+    callback_obligation_id = (
+        form_data.get("callback_obligation_id")
+        or form_data.get("callbackObligationId")
+    )
 
     xml_response = await service.prepare_outbound_call(
         lead_id=lead_id,
@@ -298,6 +308,7 @@ async def outbound_voice_webhook(
         operator_id=operator_id,
         call_sid=call_sid,
         dial_mode=dial_mode,
+        callback_obligation_id=callback_obligation_id,
     )
 
     return Response(content=xml_response, media_type="application/xml")
@@ -378,6 +389,7 @@ async def voice_fallback_webhook(
         dial_status=form_data.get("DialCallStatus", ""),
         # Real talk time for an answered inbound call (seconds); 0 when absent.
         dial_duration=int(form_data.get("DialCallDuration", 0) or 0),
+        stage=request.query_params.get("stage"),
     )
 
     return Response(content=xml_response, media_type="application/xml")
@@ -575,6 +587,7 @@ async def initiate_mock_call(
             # just like the real Twilio bridge does, or dev calls never appear
             # on the analytics operator leaderboard.
             operator_id=current_user.get("username"),
+            callback_obligation_id=req.callback_obligation_id,
         )
     except CommunicationSuppressed as exc:
         raise HTTPException(
@@ -585,6 +598,38 @@ async def initiate_mock_call(
                 "Communication Suppressed",
                 exc.detail,
                 request.url.path,
+            ),
+        )
+    except ObligationForbidden as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                403, "https://dba-system.example.com/errors/forbidden",
+                "Forbidden", str(exc), request.url.path,
+            ),
+        )
+    except ObligationNotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                404, "https://dba-system.example.com/errors/not-found",
+                "Resource Not Found", str(exc), request.url.path,
+            ),
+        )
+    except ObligationConflict as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=create_problem_detail(
+                409, "https://dba-system.example.com/errors/callback-conflict",
+                "Callback Conflict", str(exc), request.url.path,
+            ),
+        )
+    except ObligationInvalid as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                422, "https://dba-system.example.com/errors/validation-error",
+                "Validation Error", str(exc), request.url.path,
             ),
         )
 

@@ -118,6 +118,67 @@ def _clamp_retry_minutes(value: Optional[int]) -> int:
     return max(1, min(int(value or DEFAULT_RETRY_INTERVAL_MINUTES), 24 * 60))
 
 
+def _callback_hold_clause(alias: str, entity_type: str, phone_expr: str) -> str:
+    """Phase 2C: exclude contacts/phones with outstanding callback obligations.
+
+    Applies across every queue mode (shared/mine/coverage) and to future
+    scheduled callbacks as well as pending Needs Callback work. Deliberate
+    returns happen through the Calls workspace, not automated campaign queues.
+    """
+    return f"""
+        NOT EXISTS (
+            SELECT 1 FROM communication_obligations co
+            WHERE co.kind = 'callback'
+              AND co.state IN ('needs_callback', 'scheduled')
+              AND (
+                    co.organization_id IS NULL
+                    OR {alias}.organization_id IS NULL
+                    OR co.organization_id = {alias}.organization_id
+              )
+              AND (
+                    (co.contact_type = '{entity_type}' AND co.contact_id = {alias}.id)
+                    OR (
+                        co.phone_key IS NOT NULL AND co.phone_key <> ''
+                        AND co.phone_key = {phone_expr}
+                    )
+              )
+        )
+    """
+
+
+def _phone_reservation_clause(alias: str, phone_expr: str) -> str:
+    """Block dialing a phone already held by any callback/inbound/campaign lock."""
+    return f"""
+        NOT EXISTS (
+            SELECT 1 FROM contact_reservations cr_phone
+            WHERE cr_phone.status = 'active'
+              AND cr_phone.phone_key IS NOT NULL AND cr_phone.phone_key <> ''
+              AND cr_phone.phone_key = {phone_expr}
+              AND (
+                    cr_phone.organization_id IS NULL
+                    OR {alias}.organization_id IS NULL
+                    OR cr_phone.organization_id = {alias}.organization_id
+              )
+        )
+    """
+
+
+def _is_legacy_callback_list(list_id: Optional[str]) -> bool:
+    if not list_id:
+        return False
+    try:
+        from callbacks.service import LEGACY_CALLBACK_LIST_IDS
+
+        return list_id in LEGACY_CALLBACK_LIST_IDS
+    except Exception:
+        return list_id in {
+            "agent-callbacks-list",
+            "buyer-callbacks-list",
+            "prospect-callbacks-list",
+            "prospect-callbacks-unknown-list",
+        }
+
+
 class DialerQueueService:
     """Atomic shared-queue allocation and reservation lifecycle."""
 
@@ -164,6 +225,7 @@ class DialerQueueService:
         operator_id: str,
         now_iso: str,
         expires_at: str,
+        phone_key: Optional[str] = None,
     ) -> Optional[str]:
         reservation_id = str(uuid.uuid4())
         try:
@@ -171,9 +233,10 @@ class DialerQueueService:
                 """
                 INSERT INTO contact_reservations (
                     id, organization_id, entity_type, entity_id, list_id,
-                    operator_id, status, acquired_at, expires_at
+                    operator_id, status, acquired_at, expires_at, phone_key,
+                    purpose
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8)
+                VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, 'campaign')
                 """,
                 reservation_id,
                 organization_id,
@@ -183,6 +246,7 @@ class DialerQueueService:
                 operator_id,
                 now_iso,
                 expires_at,
+                phone_key,
             )
         except Exception as exc:
             # Unique partial index uq_contact_reservations_active: another
@@ -283,6 +347,8 @@ class DialerQueueService:
             )
             """
         )
+        where.append(_callback_hold_clause("l", "lead", "l.owner_phone_key"))
+        where.append(_phone_reservation_clause("l", "l.owner_phone_key"))
         if list_id not in _EXEMPT_RETRY_LIST_IDS:
             where.append(
                 f"""
@@ -454,6 +520,8 @@ class DialerQueueService:
             )
             """
         )
+        where.append(_callback_hold_clause("a", "agent", "a.phone_key"))
+        where.append(_phone_reservation_clause("a", "a.phone_key"))
         if list_id != "agent-call-again-list":
             where.append(
                 f"""
@@ -747,6 +815,8 @@ class DialerQueueService:
             )
             """
         )
+        where.append(_callback_hold_clause("b", "buyer", "b.phone_key"))
+        where.append(_phone_reservation_clause("b", "b.phone_key"))
         if list_id != BUYER_CALL_AGAIN_LIST_ID:
             where.append(
                 f"""
@@ -822,6 +892,18 @@ class DialerQueueService:
             raise ValueError("mode must be shared, mine, or owner")
         if not ad_hoc and not list_id:
             raise ValueError("list_id is required for list-based shared queues")
+        if not ad_hoc and _is_legacy_callback_list(list_id):
+            try:
+                from callbacks.service import callback_workflow_enabled
+
+                if callback_workflow_enabled():
+                    raise ValueError(
+                        "Legacy callback lists are read-only; manage callbacks in the Calls workspace"
+                    )
+            except ImportError:
+                raise ValueError(
+                    "Legacy callback lists are read-only; manage callbacks in the Calls workspace"
+                )
 
         organization_id = current_user.get("organization_id")
         operator_id = current_user.get("operator_id")
@@ -900,6 +982,11 @@ class DialerQueueService:
             if contact is None:
                 return None
 
+            phone_key_value = (
+                contact.get("owner_phone_key")
+                if etype == ENTITY_TYPE_LEAD
+                else contact.get("phone_key")
+            )
             reservation_id = await self._insert_reservation(
                 conn,
                 organization_id=organization_id,
@@ -909,6 +996,7 @@ class DialerQueueService:
                 operator_id=operator_id,
                 now_iso=now_iso,
                 expires_at=expires_iso,
+                phone_key=phone_key_value,
             )
             if reservation_id is None:
                 return None
@@ -921,6 +1009,7 @@ class DialerQueueService:
                     "entity_id": str(contact["id"]),
                     "operator_id": operator_id,
                     "list_id": list_id,
+                    "phone_key": phone_key_value,
                     "acquired_at": now_iso,
                     "expires_at": expires_iso,
                 },

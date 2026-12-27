@@ -239,6 +239,7 @@ class PhoneIdentityService:
               AND ($1::TEXT IS NULL OR organization_id = $1)
               AND (
                 owner_phone_key = $2
+                OR RIGHT(REGEXP_REPLACE(COALESCE(owner_phone, ''), '[^0-9]', '', 'g'), 10) = $2
                 OR (potential_contacts IS NOT NULL AND BTRIM(potential_contacts) <> '')
               )
             ORDER BY created_at ASC
@@ -344,13 +345,36 @@ class PhoneIdentityService:
                     row.get("assigned_representative_id"),
                 )
 
-        candidates = list(matches.values())
+        # Phase 2C: exclude contact-number associations explicitly classified
+        # as wrong numbers for that entity only (a shared number remains valid
+        # for every other legitimate contact).
+        wrong_number_rows = await self.db.fetch(
+            """
+            SELECT entity_type, entity_id
+            FROM communication_phone_classifications
+            WHERE phone_key = $2
+              AND classification = 'wrong_number'
+              AND cleared_at IS NULL
+              AND entity_type IS NOT NULL
+              AND entity_id IS NOT NULL
+              AND ($1::TEXT IS NULL OR organization_id = $1)
+            """,
+            organization_id,
+            key,
+        )
+        wrong_number_keys = {
+            f"{r['entity_type']}:{r['entity_id']}" for r in wrong_number_rows or []
+        }
+        candidates = [
+            c for c in matches.values()
+            if f"{c['entity_type']}:{c['entity_id']}" not in wrong_number_keys
+        ]
         for candidate in candidates:
             candidate["context_key"] = (
                 f"{candidate['entity_type']}:{candidate['entity_id']}"
             )
 
-        shared_line = agent_match_count > 1
+        shared_line = sum(1 for c in candidates if c["entity_type"] == "agent") > 1
         selected = None
         if context_entity:
             context_key = f"{context_entity[0]}:{context_entity[1]}"

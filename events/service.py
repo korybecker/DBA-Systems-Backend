@@ -54,6 +54,7 @@ from datetime import date, datetime, timedelta, timezone
 import asyncpg
 
 from buyers.service import BuyerService
+from core.db import transaction
 from events.schemas import CreateEventRequest, UpdateEventRequest
 
 logger = logging.getLogger(__name__)
@@ -579,16 +580,37 @@ class EventService:
         rows = await self.db.fetch(query, *params)
         return await self._attach_assignee_names([dict(row) for row in rows])
     
-    async def soft_delete_event(self, event_id: str, organization_id: str | None = None, include_buyer_events: bool = True, include_lead_events: bool = True, include_agent_events: bool = True) -> bool:
+    async def soft_delete_event(
+        self, event_id: str, organization_id: str | None = None,
+        include_buyer_events: bool = True, include_lead_events: bool = True,
+        include_agent_events: bool = True, actor_operator_id: str | None = None,
+        actor_username: str | None = None,
+    ) -> bool:
         now = datetime.now(timezone.utc).isoformat()
         org_clause = " AND organization_id = $4" if organization_id else ""
         buyer_clause = _event_domain_clause(include_lead_events, include_agent_events, include_buyer_events)
         params = [now, now, event_id, organization_id] if organization_id else [now, now, event_id]
-        status = await self.db.execute(
-            f"UPDATE events SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL{org_clause}{buyer_clause}",
-            *params
-        )
-        return int(status.split()[-1]) > 0
+        lookup_org_clause = " AND organization_id = $2" if organization_id else ""
+        lookup_params = [event_id, organization_id] if organization_id else [event_id]
+        async with transaction(self.db) as conn:
+            existing = await conn.fetchrow(
+                f"SELECT id FROM events WHERE id = $1 AND deleted_at IS NULL{lookup_org_clause}{buyer_clause}",
+                *lookup_params,
+            )
+            if existing is None:
+                return False
+            await conn.execute(
+                f"UPDATE events SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL{org_clause}{buyer_clause}",
+                *params
+            )
+            from callbacks.service import CallbackService
+
+            await CallbackService(conn).release_for_deleted_events(
+                conn, event_ids=[event_id], organization_id=organization_id,
+                actor_id=actor_operator_id, actor_username=actor_username,
+                reason="event_trashed",
+            )
+        return True
 
     async def restore_event(self, event_id: str, organization_id: str | None = None, include_buyer_events: bool = True, include_lead_events: bool = True, include_agent_events: bool = True) -> dict | None:
         now = datetime.now(timezone.utc).isoformat()
@@ -613,14 +635,18 @@ class EventService:
         return await self._attach_assignee_name(dict(row) if row else None)
 
     async def permanent_delete_event(self, event_id: str, organization_id: str | None = None, include_buyer_events: bool = True, include_lead_events: bool = True, include_agent_events: bool = True) -> bool:
-        """Permanently deletes a single event."""
+        """Permanently deletes a single event (blocked while linked to a scheduled callback)."""
         org_clause = " AND organization_id = $2" if organization_id else ""
         buyer_clause = _event_domain_clause(include_lead_events, include_agent_events, include_buyer_events)
         params = [event_id, organization_id] if organization_id else [event_id]
-        status = await self.db.execute(
-            f"DELETE FROM events WHERE id = $1 AND deleted_at IS NOT NULL{org_clause}{buyer_clause}",
-            *params
-        )
+        async with transaction(self.db) as conn:
+            from callbacks.service import CallbackService
+
+            await CallbackService(conn).guard_event_delete(conn, [event_id], organization_id)
+            status = await conn.execute(
+                f"DELETE FROM events WHERE id = $1 AND deleted_at IS NOT NULL{org_clause}{buyer_clause}",
+                *params
+            )
         return int(status.split()[-1]) > 0
 
     async def bulk_permanent_delete(self, event_ids: list[str], organization_id: str | None = None, include_buyer_events: bool = True, include_lead_events: bool = True, include_agent_events: bool = True) -> int:
@@ -628,15 +654,26 @@ class EventService:
 
         A trash id may be a recurrence_id (a collapsed series entry), so match
         on the event id OR the recurrence_id — deleting a series entry wipes
-        every instance of that series.
+        every instance of that series. Active scheduled-callback links block
+        permanent deletion.
         """
         org_clause = " AND organization_id = $2" if organization_id else ""
         buyer_clause = _event_domain_clause(include_lead_events, include_agent_events, include_buyer_events)
         params = [event_ids, organization_id] if organization_id else [event_ids]
-        status = await self.db.execute(
-            f"DELETE FROM events WHERE (id = ANY($1) OR recurrence_id = ANY($1)) AND deleted_at IS NOT NULL{org_clause}{buyer_clause}",
-            *params
-        )
+        async with transaction(self.db) as conn:
+            matching = await conn.fetch(
+                f"SELECT id FROM events WHERE (id = ANY($1) OR recurrence_id = ANY($1)) AND deleted_at IS NOT NULL{org_clause}{buyer_clause}",
+                *params,
+            )
+            from callbacks.service import CallbackService
+
+            await CallbackService(conn).guard_event_delete(
+                conn, [str(r["id"]) for r in matching or []], organization_id
+            )
+            status = await conn.execute(
+                f"DELETE FROM events WHERE (id = ANY($1) OR recurrence_id = ANY($1)) AND deleted_at IS NOT NULL{org_clause}{buyer_clause}",
+                *params
+            )
         return int(status.split()[-1])
 
     async def bulk_restore(self, event_ids: list[str], organization_id: str | None = None, include_buyer_events: bool = True, include_lead_events: bool = True, include_agent_events: bool = True) -> int:
@@ -656,14 +693,28 @@ class EventService:
         return int(status.split()[-1])
 
     async def empty_trash(self, organization_id: str | None = None, include_buyer_events: bool = True, include_lead_events: bool = True, include_agent_events: bool = True) -> int:
-        """Directly wipes all soft-deleted events in one database transaction."""
+        """Directly wipes all soft-deleted events in one database transaction.
+
+        Blocked if any trashed event is still actively linked to a scheduled
+        callback obligation (should be impossible via normal trash flow).
+        """
         org_clause = " AND organization_id = $1" if organization_id else ""
         buyer_clause = _event_domain_clause(include_lead_events, include_agent_events, include_buyer_events)
         params = [organization_id] if organization_id else []
-        status = await self.db.execute(
-            f"DELETE FROM events WHERE deleted_at IS NOT NULL{org_clause}{buyer_clause}",
-            *params
-        )
+        async with transaction(self.db) as conn:
+            matching = await conn.fetch(
+                f"SELECT id FROM events WHERE deleted_at IS NOT NULL{org_clause}{buyer_clause}",
+                *params,
+            )
+            from callbacks.service import CallbackService
+
+            await CallbackService(conn).guard_event_delete(
+                conn, [str(r["id"]) for r in matching or []], organization_id
+            )
+            status = await conn.execute(
+                f"DELETE FROM events WHERE deleted_at IS NOT NULL{org_clause}{buyer_clause}",
+                *params
+            )
         return int(status.split()[-1])
 
     async def get_trashed_events(self, page: int = 1, per_page: int = 50, organization_id: str | None = None, include_buyer_events: bool = True, include_lead_events: bool = True, include_agent_events: bool = True) -> tuple[list[dict], int]:
@@ -848,36 +899,57 @@ class EventService:
             RETURNING {_EVENT_COLS}
         """
         
-        row = await self.db.fetchrow(query, *values)
-        if row and reassign_requested and previous_assignee != data.assigned_operator_id:
-            # Record the reassignment actor/timestamp without altering the
-            # original creation attribution.
-            await self.db.execute(
-                """
-                INSERT INTO event_assignment_history (
-                    id, event_id, previous_assignee_operator_id,
-                    new_assignee_operator_id, assigned_by_operator_id, assigned_at
-                ) VALUES ($1, $2, $3, $4, $5, $6)
-                """,
-                str(uuid.uuid4()),
-                event_id,
-                previous_assignee,
-                data.assigned_operator_id,
-                actor_operator_id,
-                now_utc,
-            )
-        if row and recurrence_id_to_revive:
-            # Resurrect the series: without this, a restored instance would show
-            # as Pending while the series stayed permanently dead.
-            org_clause = " AND organization_id = $3" if organization_id else ""
-            params = [now_utc, recurrence_id_to_revive, organization_id] if organization_id else [now_utc, recurrence_id_to_revive]
-            await self.db.execute(
-                f"""UPDATE events
-                    SET recurrence_canceled_at = NULL, updated_at = $1
-                    WHERE recurrence_id = $2 AND recurrence_canceled_at IS NOT NULL
-                    {org_clause}{buyer_clause}""",
-                *params
-            )
+        changed_fields = set(getattr(data, "model_fields_set", set()))
+        async with transaction(self.db) as conn:
+            row = await conn.fetchrow(query, *values)
+            if row and reassign_requested and previous_assignee != data.assigned_operator_id:
+                # Record the reassignment actor/timestamp without altering the
+                # original creation attribution.
+                await conn.execute(
+                    """
+                    INSERT INTO event_assignment_history (
+                        id, event_id, previous_assignee_operator_id,
+                        new_assignee_operator_id, assigned_by_operator_id, assigned_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6)
+                    """,
+                    str(uuid.uuid4()),
+                    event_id,
+                    previous_assignee,
+                    data.assigned_operator_id,
+                    actor_operator_id,
+                    now_utc,
+                )
+            if row:
+                # Phase 2C: keep linked callback obligations (time, assignee,
+                # cancel/complete, trash) synchronized in the same transaction.
+                from callbacks.service import CallbackService
+
+                row_dict = dict(row)
+                await CallbackService(conn).sync_event_after_update(
+                    conn,
+                    event_before=row_dict,
+                    event_after=row_dict,
+                    actor_id=actor_operator_id,
+                    actor_username=None,
+                    timezone_name=getattr(data, "timezone", None),
+                    changed_fields=changed_fields,
+                )
+            if row and recurrence_id_to_revive:
+                # Resurrect the series: without this, a restored instance would show
+                # as Pending while the series stayed permanently dead.
+                revive_org_clause = " AND organization_id = $3" if organization_id else ""
+                revive_params = (
+                    [now_utc, recurrence_id_to_revive, organization_id]
+                    if organization_id
+                    else [now_utc, recurrence_id_to_revive]
+                )
+                await conn.execute(
+                    f"""UPDATE events
+                        SET recurrence_canceled_at = NULL, updated_at = $1
+                        WHERE recurrence_id = $2 AND recurrence_canceled_at IS NOT NULL
+                        {revive_org_clause}{buyer_clause}""",
+                    *revive_params
+                )
         return await self._attach_assignee_name(dict(row) if row else None)
 
     # ── Recurring series: lazy expansion + whole-series stop ────────────────

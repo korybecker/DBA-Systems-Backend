@@ -37,6 +37,7 @@ class MockCallRequest(BaseModel):
     lead_id: str | None = None
     agent_id: str | None = None
     buyer_id: str | None = None
+    callback_obligation_id: str | None = None
 
 
 class PresenceRequest(BaseModel):

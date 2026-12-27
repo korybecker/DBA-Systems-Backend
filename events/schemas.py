@@ -25,7 +25,7 @@ import re
 from datetime import date
 from typing import Optional
 
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # Mirrors the events.status CHECK constraint in db/connection.py and the
 # frontend EventStatus union (lib/types.ts) — update every copy together.
@@ -175,6 +175,13 @@ class UpdateEventRequest(BaseModel):
     # Reassignment: explicit field presence (including null) changes the
     # assignee. Creation attribution lives in operator_id and is never touched.
     assigned_operator_id: Optional[str] = None
+    # Phase 2C: timezone-aware conversion for events linked to callback
+    # obligations. Unrelated Calendar events remain backwards compatible when
+    # omitted; linked callback reschedules require this field.
+    timezone: Optional[str] = Field(
+        None, max_length=80,
+        description="IANA timezone for converting local event_time to a callback UTC deadline",
+    )
 
     @field_validator("status")
     @classmethod

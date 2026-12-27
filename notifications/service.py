@@ -52,6 +52,22 @@ INSERT INTO notifications (
 ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
 """
 
+_UPSERT_NOTIFICATION_SQL = """
+INSERT INTO notifications (
+    id, organization_id, recipient_operator_id, event_type,
+    title, body, entity_type, entity_id, link, dedupe_key, created_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO UPDATE SET
+    title = EXCLUDED.title,
+    body = EXCLUDED.body,
+    entity_type = EXCLUDED.entity_type,
+    entity_id = EXCLUDED.entity_id,
+    link = EXCLUDED.link,
+    read_at = NULL,
+    created_at = EXCLUDED.created_at,
+    deleted_at = NULL
+"""
+
 
 class NotificationPreferenceError(Exception):
     """Raised when a preference update targets the wrong tier."""
@@ -82,13 +98,19 @@ class NotificationService:
         recipient_operator_ids: Optional[list[str]] = None,
         recipient_roles: Optional[list[str]] = None,
         exclude_operator_ids: Optional[list[str]] = None,
+        dedupe_suffix: Optional[str] = None,
+        update_existing: bool = False,
+        raise_on_error: bool = False,
     ) -> int:
         """
         Fan out one notification to the resolved recipients, honoring tier
-        preferences and dedupe keys. Best-effort: returns the number of
-        recipients fanned out after preference filtering (dedupe may still
+        preferences and dedupe keys. By default best-effort: returns the number
+        of recipients fanned out after preference filtering (dedupe may still
         reduce actual inserted rows inside the DB), or 0 when suppressed /
-        unknown / failed — never raises.
+        unknown / failed — never raises. Callers with retryable delivery
+        requirements (callback overdue processing) pass raise_on_error=True so
+        failures are surfaced for a safe retry, and update_existing=True to
+        refresh one existing notification instead of inserting another row.
         """
         if is_training_org(organization_id):
             # Training sandbox actions must never produce notifications for
@@ -152,21 +174,26 @@ class NotificationService:
                 return 0
 
             now = datetime.now(timezone.utc).isoformat()
-            dedupe_suffix = None
-            if entity_type and entity_id:
-                dedupe_suffix = f"{event_type}:{entity_type}:{entity_id}"
+            final_suffix = None
+            if dedupe_suffix:
+                final_suffix = f"{event_type}:{dedupe_suffix}"
+            elif entity_type and entity_id:
+                final_suffix = f"{event_type}:{entity_type}:{entity_id}"
 
             rows = []
             for recipient in recipients:
                 rows.append((
                     str(uuid.uuid4()), org_id, recipient, event_type,
                     title, body, entity_type, entity_id, link,
-                    f"{recipient}:{dedupe_suffix}" if dedupe_suffix else None,
+                    f"{recipient}:{final_suffix}" if final_suffix else None,
                     now,
                 ))
-            await self.db.executemany(_INSERT_NOTIFICATION_SQL, rows)
+            sql = _UPSERT_NOTIFICATION_SQL if update_existing else _INSERT_NOTIFICATION_SQL
+            await self.db.executemany(sql, rows)
             return len(rows)
         except Exception:
+            if raise_on_error:
+                raise
             # Best-effort contract: a failing emit must never break the
             # caller (webhook ACK, background blast, Twilio fallback).
             logger.exception("Notification emit failed for %s (best-effort)", event_type)

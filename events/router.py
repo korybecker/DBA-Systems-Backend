@@ -32,6 +32,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from fastapi.responses import Response
 from typing import Optional
 
+from communications.obligations import ObligationConflict, ObligationForbidden, ObligationInvalid
 from core.deps import (
     get_db,
     get_current_user,
@@ -66,6 +67,32 @@ def _event_scope_kwargs(user: dict) -> dict:
         "include_agent_events": has_agent_access(user),
         "include_buyer_events": has_buyer_access(user),
     }
+
+
+def _callback_exception_to_http(exc: Exception, instance: str) -> HTTPException:
+    if isinstance(exc, ObligationConflict):
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=create_problem_detail(
+                409, "https://dba-system.example.com/errors/callback-conflict",
+                "Callback Conflict", str(exc), instance,
+            ),
+        )
+    if isinstance(exc, ObligationForbidden):
+        return HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                403, "https://dba-system.example.com/errors/forbidden",
+                "Forbidden", str(exc), instance,
+            ),
+        )
+    return HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail=create_problem_detail(
+            422, "https://dba-system.example.com/errors/validation-error",
+            "Validation Error", str(exc), instance,
+        ),
+    )
 
 
 def _require_event_domain_scope(request: Request, user: dict, *, lead_id=None, agent_id=None, buyer_id=None) -> None:
@@ -230,11 +257,14 @@ async def update_event(
 ):
     """PATCH /api/events/{id} - Update event notes or time."""
     service = EventService(get_db(request))
-    event = await service.update_event(
-        event_id, data, organization_id=current_user.get("organization_id"),
-        actor_operator_id=current_user.get("operator_id"),
-        **_event_scope_kwargs(current_user),
-    )
+    try:
+        event = await service.update_event(
+            event_id, data, organization_id=current_user.get("organization_id"),
+            actor_operator_id=current_user.get("operator_id"),
+            **_event_scope_kwargs(current_user),
+        )
+    except (ObligationConflict, ObligationForbidden, ObligationInvalid) as exc:
+        raise _callback_exception_to_http(exc, f"/api/events/{event_id}") from exc
 
     if not event:
         raise not_found("Event not found", f"/api/events/{event_id}")
@@ -259,6 +289,8 @@ async def delete_event(
     service = EventService(get_db(request))
     deleted = await service.soft_delete_event(
         event_id, organization_id=current_user.get("organization_id"),
+        actor_operator_id=current_user.get("operator_id"),
+        actor_username=current_user.get("username"),
         **_event_scope_kwargs(current_user),
     )
 
@@ -327,10 +359,13 @@ async def permanent_delete_event(
     Permanently delete a soft-deleted event from trash.
     """
     service = EventService(get_db(request))
-    deleted = await service.permanent_delete_event(
-        event_id, organization_id=current_user.get("organization_id"),
-        **_event_scope_kwargs(current_user),
-    )
+    try:
+        deleted = await service.permanent_delete_event(
+            event_id, organization_id=current_user.get("organization_id"),
+            **_event_scope_kwargs(current_user),
+        )
+    except (ObligationConflict, ObligationForbidden, ObligationInvalid) as exc:
+        raise _callback_exception_to_http(exc, f"/api/events/{event_id}/permanent") from exc
 
     if not deleted:
         raise HTTPException(
@@ -396,10 +431,13 @@ async def bulk_permanent_delete_events(
     current_user: dict = Depends(get_current_user)
 ):
     service = EventService(get_db(request))
-    count = await service.bulk_permanent_delete(
-        data.ids, organization_id=current_user.get("organization_id"),
-        **_event_scope_kwargs(current_user),
-    )
+    try:
+        count = await service.bulk_permanent_delete(
+            data.ids, organization_id=current_user.get("organization_id"),
+            **_event_scope_kwargs(current_user),
+        )
+    except (ObligationConflict, ObligationForbidden, ObligationInvalid) as exc:
+        raise _callback_exception_to_http(exc, "/api/events/trash/bulk-permanent-delete") from exc
     return {"deleted_count": count}
 
 @router.post("/events/trash/empty", summary="Empty the trash for events")
@@ -408,8 +446,11 @@ async def empty_events_trash(
     current_user: dict = Depends(get_current_user)
 ):
     service = EventService(get_db(request))
-    count = await service.empty_trash(
-        organization_id=current_user.get("organization_id"),
-        **_event_scope_kwargs(current_user),
-    )
+    try:
+        count = await service.empty_trash(
+            organization_id=current_user.get("organization_id"),
+            **_event_scope_kwargs(current_user),
+        )
+    except (ObligationConflict, ObligationForbidden, ObligationInvalid) as exc:
+        raise _callback_exception_to_http(exc, "/api/events/trash/empty") from exc
     return {"deleted_count": count}

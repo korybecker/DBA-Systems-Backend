@@ -150,6 +150,28 @@ class CommunicationObligationService:
                 )
             earliest = earliest or _now_iso()
             now = _now_iso()
+            relationship_owner_id = None
+            if contact_type and contact_id:
+                if contact_type == "agent":
+                    relationship_owner_id = await conn.fetchval(
+                        "SELECT owner_operator_id FROM agents WHERE id = $1", contact_id
+                    )
+                elif contact_type == "buyer":
+                    relationship_owner_id = await conn.fetchval(
+                        "SELECT assigned_representative_id FROM buyers WHERE id = $1",
+                        contact_id,
+                    )
+                elif contact_type == "lead":
+                    relationship_owner_id = await conn.fetchval(
+                        """
+                        SELECT COALESCE(
+                            NULLIF(l.assigned_representative_id, ''), la.owner_operator_id
+                        )
+                        FROM leads l LEFT JOIN agents la ON la.id = l.agent_id
+                        WHERE l.id = $1
+                        """,
+                        contact_id,
+                    )
 
             existing = await conn.fetchrow(
                 """
@@ -164,6 +186,12 @@ class CommunicationObligationService:
             )
             if existing:
                 obligation = dict(existing)
+                if relationship_owner_id and not obligation.get("relationship_owner_id"):
+                    await conn.execute(
+                        "UPDATE communication_obligations SET relationship_owner_id = $2 WHERE id = $1",
+                        obligation["id"], relationship_owner_id,
+                    )
+                    obligation["relationship_owner_id"] = relationship_owner_id
                 await self._add_sources(
                     conn,
                     obligation,
@@ -177,7 +205,8 @@ class CommunicationObligationService:
                 """
                 INSERT INTO communication_obligations (
                     id, organization_id, kind, channel, state, phone_key, context_key,
-                    contact_type, contact_id, origin, legacy_source_list_id,
+                    contact_type, contact_id, relationship_owner_id, origin,
+                    legacy_source_list_id,
                     assigned_operator_id, assignment_source, assigned_at,
                     first_required_attention_at, last_activity_at,
                     source_count, first_source_at, last_source_at,
@@ -185,7 +214,7 @@ class CommunicationObligationService:
                 )
                 VALUES (
                     $1,$2,'callback','call','needs_callback',$3,$4,
-                    $5,$6,$7,$8,
+                    $5,$6,$16,$7,$8,
                     $9,$10,$11,
                     $12,$13,
                     0,NULL,NULL,
@@ -209,6 +238,7 @@ class CommunicationObligationService:
                 now,
                 actor_operator_id,
                 now,
+                relationship_owner_id,
             )
             if row is None:
                 # A concurrent writer created the same open obligation.

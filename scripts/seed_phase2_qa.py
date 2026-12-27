@@ -32,6 +32,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(BACKEND_DIR / ".env.test")
 sys.path.insert(0, str(BACKEND_DIR))
 
+from callbacks.service import CallbackService  # noqa: E402
 from communications.notes import CommunicationNoteService  # noqa: E402
 from communications.obligations import CommunicationObligationService  # noqa: E402
 from core.phone import phone_key  # noqa: E402
@@ -93,6 +94,14 @@ async def main() -> None:
         ]
         if qa_ob_ids:
             await conn.execute(
+                "DELETE FROM contact_reservations WHERE obligation_id = ANY($1::TEXT[])",
+                qa_ob_ids,
+            )
+            await conn.execute(
+                "DELETE FROM notifications WHERE entity_id = ANY($1::TEXT[]) OR entity_id LIKE $2",
+                qa_ob_ids, f"{PREFIX}%",
+            )
+            await conn.execute(
                 "DELETE FROM communication_notes WHERE obligation_id = ANY($1::TEXT[]) "
                 "OR call_log_id = ANY($2::TEXT[])",
                 qa_ob_ids, qa_call_ids,
@@ -151,7 +160,16 @@ async def main() -> None:
             "DELETE FROM sms_conversations WHERE id LIKE $1", f"{PREFIX}%"
         )
         await conn.execute(
-            "DELETE FROM contact_reservations WHERE entity_id LIKE $1",
+            "DELETE FROM contact_reservations WHERE entity_id LIKE $1 OR operator_id LIKE $1 OR call_sid LIKE $2",
+            f"{PREFIX}%", f"{PREFIX}%",
+        )
+        await conn.execute(
+            "DELETE FROM event_assignment_history WHERE event_id IN "
+            "(SELECT id FROM events WHERE lead_id LIKE $1 OR agent_id LIKE $1 OR buyer_id LIKE $1)",
+            f"{PREFIX}%",
+        )
+        await conn.execute(
+            "DELETE FROM events WHERE lead_id LIKE $1 OR agent_id LIKE $1 OR buyer_id LIKE $1",
             f"{PREFIX}%",
         )
         await conn.execute(
@@ -173,6 +191,10 @@ async def main() -> None:
         await conn.execute(
             "DELETE FROM operator_presence WHERE operator_id LIKE $1",
             f"{PREFIX}%",
+        )
+        await conn.execute(
+            "DELETE FROM operator_call_occupancy WHERE operator_id LIKE $1 OR call_sid LIKE $2",
+            f"{PREFIX}%", f"{PREFIX}%",
         )
         await conn.execute(
             "DELETE FROM operators WHERE id LIKE $1", f"{PREFIX}%"
@@ -591,6 +613,114 @@ async def main() -> None:
             obligation_id=ob_agent_a["id"],
             contact_type="agent",
             contact_id=agent_a,
+        )
+
+        # ── Phase 2C callback operations QA scenarios ─────────────────────
+        def qa_user(username: str, op_id: str, role: str, *, prospect: int, agent: int, buyer: int, inbound: int) -> dict:
+            return {
+                "sub": username,
+                "username": username,
+                "operator_id": op_id,
+                "role": role,
+                "organization_id": ORG_ID,
+                "prospect_dialer_access": bool(prospect),
+                "agent_dialer_access": bool(agent),
+                "buyer_dialer_access": bool(buyer),
+                "receives_inbound_calls": bool(inbound),
+            }
+
+        rep_a_user = qa_user(
+            "phase2.qa.rep.a", rep_a_id, "employee",
+            prospect=1, agent=1, buyer=1, inbound=1,
+        )
+        rep_b_user = qa_user(
+            "phase2.qa.rep.b", rep_b_id, "employee",
+            prospect=1, agent=1, buyer=1, inbound=1,
+        )
+        mgr_user = qa_user(
+            "phase2.qa.manager", mgr_id, "manager",
+            prospect=1, agent=1, buyer=1, inbound=1,
+        )
+        cb_svc = CallbackService(conn)
+
+        # Scheduled-overdue callback for rep A (existing grouped agent callback).
+        await cb_svc.schedule_callback(
+            ob_agent_a["id"], rep_a_user,
+            scheduled_for=ago(minutes=30),
+            timezone_name="America/Chicago",
+            notes="Phase 2C QA overdue callback follow-up",
+        )
+
+        # Upcoming scheduled callback for rep B on lead B.
+        lead_b_missed = await add_call(
+            "cb-lead-b-missed", direction="inbound", contact_type="lead",
+            contact_id=lead_b, contact_phone="6155559302", contact_name="QA Seller Two",
+            created_at=ago(minutes=25), disposition="missed", provider_status="missed",
+            owner_at_call=rep_b_id,
+        )
+        lead_b_cb = await cb_svc.handle_missed_inbound_call(
+            call_log_id=lead_b_missed, organization_id=ORG_ID,
+            from_number="6155559302", occurred_at=ago(minutes=25),
+        )
+        await cb_svc.schedule_callback(
+            lead_b_cb["obligation_id"], rep_b_user,
+            scheduled_for=iso(now + timedelta(hours=2)),
+            timezone_name="America/Chicago",
+            notes="Phase 2C QA upcoming callback follow-up",
+        )
+
+        # Restricted (DNC) contact with a missed call: visible in Restricted tab,
+        # disabled for outbound communication.
+        restricted_lead = f"{PREFIX}lead-restricted"
+        await conn.execute(
+            """
+            INSERT INTO leads (
+                id, source_url, address, owner_name, owner_phone,
+                kanban_stage, created_at, updated_at, organization_id, list_id,
+                buyer_intent, do_not_contact, agent_id, assigned_representative_id,
+                city, state
+            ) VALUES (
+                $1,'https://example.test/qa-restricted','303 QA Lane, Nashville, TN',
+                'QA Restricted Seller','6155559303','Prospect',$2,$2,$3,$4,0,1,NULL,$5,
+                'Nashville','TN'
+            )
+            """,
+            restricted_lead, iso(now), ORG_ID, CAMPAIGN_ID, rep_a_id,
+        )
+        restricted_call = await add_call(
+            "cb-restricted-missed", direction="inbound", contact_type="lead",
+            contact_id=restricted_lead, contact_phone="6155559303",
+            contact_name="QA Restricted Seller", created_at=ago(minutes=15),
+            disposition="missed", provider_status="missed", owner_at_call=rep_a_id,
+        )
+        await cb_svc.handle_missed_inbound_call(
+            call_log_id=restricted_call, organization_id=ORG_ID,
+            from_number="6155559303", occurred_at=ago(minutes=15),
+        )
+
+        # Forwarded — Handling Unconfirmed call awaiting review.
+        fwd_call = await add_call(
+            "cb-forwarded-unconfirmed", direction="inbound", contact_type="lead",
+            contact_id=lead_b, contact_phone="6155559302", contact_name="QA Seller Two",
+            created_at=ago(minutes=12), duration=18, disposition=None,
+            provider_status="completed", owner_at_call=rep_b_id,
+        )
+        await conn.execute(
+            "UPDATE call_logs SET inbound_handling = 'forwarded_unconfirmed' WHERE id = $1",
+            fwd_call,
+        )
+
+        # Ambiguous legacy callback entry for the manager/admin review queue.
+        await conn.execute(
+            """
+            INSERT INTO communication_legacy_review (
+                id, organization_id, legacy_list_id, entity_type, entity_id,
+                contact_name, contact_phone, latest_missed_at, reason, status,
+                evidence, created_at, updated_at
+            ) VALUES ($1,$2,'prospect-callbacks-list','lead',$3,'QA Legacy Seller',
+                      '6155559303',$4,'legacy_list_ambiguous','pending','Phase 2C QA seed',$5,$5)
+            """,
+            f"{PREFIX}legacy-review", ORG_ID, restricted_lead, ago(days=3), iso(now),
         )
 
         print("Phase 2 QA seed complete.")

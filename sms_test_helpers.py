@@ -284,6 +284,8 @@ class MockDB:
             ]
             matches.sort(key=lambda r: r.get("created_at") or "", reverse=True)
             return matches[0] if matches else None
+        if "FROM communication_phone_classifications" in q:
+            return None
         if q.startswith("SELECT do_not_contact FROM leads WHERE id = $1"):
             row = self.leads.get(str(params[0]))
             if row is None or row.get("deleted_at"):

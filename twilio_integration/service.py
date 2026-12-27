@@ -61,6 +61,8 @@ from communications.eligibility import (
     CommunicationEligibilityService,
     CommunicationSuppressed,
 )
+from communications.identity import CommunicationOrganizationService, PhoneIdentityService
+from callbacks.service import CallbackService, callback_workflow_enabled, get_ring_config
 from core.lead_events import record_initial_stage
 
 logger = logging.getLogger(__name__)
@@ -697,7 +699,9 @@ class CallService:
         return (row["offline_forward_number"] or "").strip() or None
 
     @staticmethod
-    def _offline_forward_twiml(to_number: str | None, forward_number: str) -> str:
+    def _offline_forward_twiml(
+        to_number: str | None, forward_number: str, *, stage: str | None = None
+    ) -> str:
         """
         TwiML that dials the offline-forward number (a PSTN cell) directly.
 
@@ -708,12 +712,221 @@ class CallService:
         and lands the caller on the Callbacks list.
         """
         caller_id_attr = f' callerId="{_xml_attr(to_number)}"' if to_number else ""
+        action = "/api/twilio/webhooks/voice/fallback"
+        if stage:
+            action += f"?stage={_xml_attr(stage)}"
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Dial{caller_id_attr} timeout="{OFFLINE_FORWARD_TIMEOUT_SECONDS}" action="/api/twilio/webhooks/voice/fallback">
+    <Dial{caller_id_attr} timeout="{OFFLINE_FORWARD_TIMEOUT_SECONDS}" action="{action}">
         <Number>{_xml_attr(forward_number)}</Number>
     </Dial>
 </Response>"""
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # Phase 2C staged inbound routing / availability
+    # ══════════════════════════════════════════════════════════════════════════
+
+    async def _resolve_receiving_organization(self, to_number: str | None) -> str | None:
+        return await CommunicationOrganizationService(self.db).resolve_inbound(to_number)
+
+    async def _record_unmapped_intake(
+        self, *, call_sid: str | None, from_number: str | None, to_number: str | None
+    ) -> None:
+        """Persist a restricted intake exception and alert platform admins."""
+        try:
+            await CommunicationOrganizationService(self.db).record_intake_exception(
+                channel="call",
+                reason="unmapped_or_ambiguous_receiving_number",
+                provider_sid=call_sid,
+                from_phone=from_number,
+                to_phone=to_number,
+            )
+        except Exception:
+            logger.exception("Failed to record unmapped receiving-number intake exception")
+        try:
+            from notifications.service import NotificationService
+            from db.seed import DEFAULT_ORG_ID
+
+            admin_rows = await self.db.fetch(
+                """
+                SELECT id FROM operators
+                WHERE deleted_at IS NULL AND is_active = 1
+                  AND LOWER(role) = 'admin'
+                """
+            )
+            recipients = [str(r["id"]) for r in admin_rows or []]
+            if recipients:
+                await NotificationService(self.db).emit(
+                    event_type="communication.intake_exception",
+                    organization_id=DEFAULT_ORG_ID,
+                    title="Unmapped inbound phone number",
+                    body=(
+                        "An inbound call reached a receiving number without a verified "
+                        "organization mapping and was not routed. Review the intake exception."
+                    ),
+                    entity_type="call",
+                    entity_id=call_sid or str(uuid.uuid4()),
+                    link="/calls?tab=restricted",
+                    recipient_operator_ids=recipients,
+                )
+        except Exception:
+            logger.exception("Failed to emit unmapped intake alert")
+
+    async def _available_inbound_operators(self, organization_id: str | None) -> list[dict]:
+        """Inbound-enabled, online, idle operators with fresh presence.
+
+        Availability is evaluated centrally: active account, deleted_at NULL,
+        receives_inbound_calls=1, presence heartbeat within PRESENCE_TTL_SECONDS,
+        no active outbound call session, and no unexpired inbound/return
+        occupancy lock. Organization is always explicit (never cross-org).
+        """
+        if not organization_id:
+            return []
+        now = datetime.now(timezone.utc)
+        cutoff = (now - timedelta(seconds=PRESENCE_TTL_SECONDS)).isoformat()
+        now_iso = now.isoformat()
+        await self.db.execute(
+            """
+            DELETE FROM operator_call_occupancy
+            WHERE expires_at IS NOT NULL AND expires_at <= $1
+            """,
+            now_iso,
+        )
+        rows = await self.db.fetch(
+            """
+            SELECT o.id, o.username, o.first_name, o.last_name, o.role
+            FROM operators o
+            JOIN operator_presence p ON p.operator_id = o.id
+            WHERE o.organization_id = $1
+              AND o.deleted_at IS NULL
+              AND COALESCE(o.is_active, 1) = 1
+              AND COALESCE(o.receives_inbound_calls, 1) = 1
+              AND p.organization_id = $1
+              AND p.is_online = 1
+              AND p.last_seen_at > $2
+              AND NOT EXISTS (
+                  SELECT 1 FROM active_call_sessions s
+                  WHERE s.operator_id = o.id
+                    AND s.status = 'active'
+                    AND s.deleted_at IS NULL
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM operator_call_occupancy oc
+                  WHERE oc.operator_id = o.id
+                    AND oc.expires_at > $3
+              )
+            ORDER BY o.username ASC
+            """,
+            organization_id, cutoff, now_iso,
+        )
+        return [dict(r) for r in rows or []]
+
+    async def _open_callback_assignee_for_inbound(
+        self,
+        *,
+        organization_id: str | None,
+        phone: str | None,
+        contact_type: str | None,
+        contact_id: str | None,
+    ) -> str | None:
+        if not organization_id or not phone:
+            return None
+        pk = phone_key(phone)
+        context_key = f"{contact_type}:{contact_id}" if contact_type and contact_id else ""
+        if not context_key:
+            return None
+        row = await self.db.fetchrow(
+            """
+            SELECT assigned_operator_id
+            FROM communication_obligations
+            WHERE organization_id = $1 AND phone_key = $2 AND context_key = $3
+              AND kind = 'callback'
+              AND state IN ('needs_callback', 'scheduled')
+              AND assigned_operator_id IS NOT NULL
+            ORDER BY CASE WHEN state = 'scheduled' THEN 0 ELSE 1 END, created_at ASC
+            LIMIT 1
+            """,
+            organization_id, pk, context_key,
+        )
+        return row.get("assigned_operator_id") if row else None
+
+    async def _preferred_inbound_username(
+        self,
+        *,
+        organization_id: str | None,
+        phone: str | None,
+        contact_type: str | None,
+        contact_id: str | None,
+        relationship_owner_id: str | None,
+        available: list[dict],
+    ) -> str | None:
+        """First available preferred individual (callback assignee → owner)."""
+        if not available:
+            return None
+        available_by_id = {str(r["id"]): r for r in available}
+        if contact_type and contact_id:
+            assignee = await self._open_callback_assignee_for_inbound(
+                organization_id=organization_id, phone=phone,
+                contact_type=contact_type, contact_id=contact_id,
+            )
+            if assignee and assignee in available_by_id:
+                return available_by_id[assignee]["username"]
+        if relationship_owner_id and relationship_owner_id in available_by_id:
+            return available_by_id[relationship_owner_id]["username"]
+        return None
+
+    async def _stage_dial_twiml(
+        self,
+        usernames: list[str],
+        *,
+        timeout_seconds: int,
+        stage: str,
+        to_number: str | None,
+        record_calls: bool,
+        recording_callback: str,
+    ) -> str:
+        action = f"/api/twilio/webhooks/voice/fallback?stage={_xml_attr(stage)}"
+        record_attr = ""
+        if record_calls:
+            record_attr = (
+                f' record="record-from-answer"'
+                f' recordingStatusCallback="{_xml_attr(recording_callback)}"'
+            )
+        clients = "\n".join(
+            f'        <Client>{_xml_attr(username)}</Client>'
+            for username in usernames if username
+        )
+        return f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Dial timeout="{int(timeout_seconds)}" action="{action}"{record_attr}>
+{clients}
+    </Dial>
+</Response>"""
+
+    @staticmethod
+    def _empty_twiml() -> str:
+        return '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'
+
+    @staticmethod
+    def _unavailable_twiml() -> str:
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Response><Say>This number is not configured to receive calls.</Say><Hangup/></Response>'
+        )
+
+    def _recording_callback_url(
+        self, lead_id: str | None, agent_id: str | None, buyer_id: str | None
+    ) -> str:
+        params = []
+        if lead_id:
+            params.append(f"lead_id={lead_id}")
+        if agent_id:
+            params.append(f"agent_id={agent_id}")
+        if buyer_id:
+            params.append(f"buyer_id={buyer_id}")
+        query_str = f"?{'&'.join(params)}" if params else ""
+        base_url = os.getenv("BACKEND_URL", "https://dba-systems-backend.onrender.com").rstrip("/")
+        return f"{base_url}/api/twilio/webhooks/recording{query_str}"
 
     async def opt_out_by_phone(self, from_number: str) -> None:
         """Permanently flag a lead as do-not-contact (Rule 4)."""
@@ -822,12 +1035,27 @@ class CallService:
         call_sid: str | None,
         buyer_id: str | None = None,
         dial_mode: str = "queue",
+        callback_obligation_id: str | None = None,
     ) -> str:
         """
         Resolve (or assign) the Sticky Caller ID for an outbound WebRTC call,
         create the initial call_logs record, and return the bridging TwiML.
         """
         db = self.db
+        callback_obligation_ready = False
+        callback_phone: str | None = None
+        callback_operator_uuid: str | None = None
+
+        async def _release_cb_reservation(reason: str) -> None:
+            if callback_obligation_ready and callback_obligation_id and callback_operator_uuid:
+                try:
+                    await CallbackService(db).release_reservation_for_operator(
+                        callback_obligation_id,
+                        operator_id=callback_operator_uuid,
+                        reason=reason,
+                    )
+                except Exception:
+                    logger.exception("Failed to release callback reservation after %s", reason)
         active_numbers = self.twilio.get_active_caller_ids()
         caller_id = None
 
@@ -908,14 +1136,73 @@ class CallService:
         if operator_id and (lead_id or agent_id or buyer_id or to_number):
             scope_row = await db.fetchrow(
                 """
-                SELECT id, role, prospect_dialer_access, agent_dialer_access,
-                       buyer_dialer_access, organization_id, is_active
+                SELECT id, username, role, prospect_dialer_access, agent_dialer_access,
+                       buyer_dialer_access, receives_inbound_calls, organization_id,
+                       is_active, deleted_at, first_name, last_name
                 FROM operators
                 WHERE (id = $1 OR LOWER(username) = LOWER($1))
                   AND deleted_at IS NULL
                 """,
                 str(operator_id),
             )
+
+        # Phase 2C callback return: atomically claim (if needed), validate
+        # restrictions/eligibility, and acquire the phone/contact reservation.
+        if callback_obligation_id:
+            if not scope_row or not scope_row.get("is_active"):
+                logger.warning(
+                    "[BLOCKED] Callback return rejected: inactive or unknown operator (CallSid: %s)",
+                    call_sid,
+                )
+                return SCOPE_REJECT_TWIML
+            cb_user = {
+                "operator_id": scope_row["id"],
+                "username": scope_row.get("username"),
+                "sub": scope_row.get("username"),
+                "role": scope_row.get("role"),
+                "organization_id": scope_row.get("organization_id"),
+                "prospect_dialer_access": bool(scope_row.get("prospect_dialer_access")),
+                "agent_dialer_access": bool(scope_row.get("agent_dialer_access")),
+                "buyer_dialer_access": bool(scope_row.get("buyer_dialer_access")),
+                "receives_inbound_calls": bool(scope_row.get("receives_inbound_calls")),
+            }
+            try:
+                prepared_cb = await CallbackService(db).prepare_return_call(
+                    callback_obligation_id, cb_user
+                )
+            except Exception:
+                logger.warning(
+                    "[BLOCKED] Callback return rejected by state/authorization/reservation (CallSid: %s)",
+                    call_sid,
+                )
+                return SCOPE_REJECT_TWIML
+            ob_data = prepared_cb.get("obligation") or {}
+            expected_key = ob_data.get("phone_key")
+            supplied_key = phone_key(to_number) if to_number else None
+            if not supplied_key:
+                to_number = prepared_cb.get("phone")
+                supplied_key = phone_key(to_number) if to_number else None
+            if not supplied_key or (expected_key and supplied_key != expected_key):
+                await CallbackService(db).release_reservation_for_operator(
+                    callback_obligation_id,
+                    operator_id=scope_row["id"], reason="phone_mismatch",
+                )
+                logger.warning(
+                    "[BLOCKED] Callback return rejected: dialed number does not match obligation (CallSid: %s)",
+                    call_sid,
+                )
+                return SCOPE_REJECT_TWIML
+            callback_obligation_ready = True
+            callback_phone = prepared_cb.get("phone")
+            callback_operator_uuid = scope_row["id"]
+            contact_type = ob_data.get("contact_type")
+            contact_id = ob_data.get("contact_id")
+            if contact_type == "lead" and contact_id and not lead_id:
+                lead_id = contact_id
+            elif contact_type == "agent" and contact_id and not agent_id:
+                agent_id = contact_id
+            elif contact_type == "buyer" and contact_id and not buyer_id:
+                buyer_id = contact_id
 
         entity_kind = None
         entity_id = None
@@ -950,6 +1237,7 @@ class CallService:
                         "[BLOCKED] Outbound call rejected: organization mismatch (CallSid: %s)",
                         call_sid,
                     )
+                    await _release_cb_reservation("eligibility_org_mismatch")
                     return SCOPE_REJECT_TWIML
                 if entity_row is None and not to_number:
                     pass  # legacy unlinked fall-through
@@ -966,17 +1254,21 @@ class CallService:
                     REASON_CAMPAIGN_RESTRICTED,
                 ):
                     logger.info("[BLOCKED] DNC/suppressed (CallSid: %s)", call_sid)
+                    await _release_cb_reservation("eligibility_blocked")
                     return DNC_BLOCKED_TWIML
                 elif decision.reason != REASON_NOT_FOUND:
                     logger.info("[BLOCKED] Ineligible call target (CallSid: %s)", call_sid)
+                    await _release_cb_reservation("eligibility_ineligible")
                     return DNC_BLOCKED_TWIML
         elif entity_row is not None:
             # No dialable number on the resolved row: still honor hard flags.
             if entity_row.get("deleted_at"):
                 logger.info("[BLOCKED] Deleted call target (CallSid: %s)", call_sid)
+                await _release_cb_reservation("entity_deleted")
                 return DNC_BLOCKED_TWIML
             if entity_row.get("do_not_contact"):
                 logger.info("[BLOCKED] DNC (CallSid: %s)", call_sid)
+                await _release_cb_reservation("dnc_blocked")
                 return DNC_BLOCKED_TWIML
 
         # Domain-scope backstop at dial time: list claiming and the dialer
@@ -995,6 +1287,7 @@ class CallService:
                     "[BLOCKED] Outbound call rejected: inactive or unknown operator (CallSid: %s)",
                     call_sid,
                 )
+                await _release_cb_reservation("operator_inactive")
                 return SCOPE_REJECT_TWIML
             if scope_row["role"] != ROLE_ADMIN:
                 if agent_id:
@@ -1012,6 +1305,7 @@ class CallService:
                         "[BLOCKED] Outbound call rejected: operator lacks %s dialer scope (CallSid: %s)",
                         domain, call_sid,
                     )
+                    await _release_cb_reservation("domain_scope")
                     return SCOPE_REJECT_TWIML
 
         # 4. Final Fallback if unlinked call
@@ -1301,11 +1595,26 @@ class CallService:
                     lambda: self.twilio.client.conferences(conference_name)
                     .participants.create(**participant_params)
                 )
+                if callback_obligation_ready and callback_obligation_id and call_sid:
+                    call_row = await db.fetchrow(
+                        "SELECT id, organization_id FROM call_logs WHERE call_sid = $1",
+                        call_sid,
+                    )
+                    if call_row:
+                        await CallbackService(db).record_callback_attempt(
+                            obligation_id=callback_obligation_id,
+                            call_log_id=str(call_row["id"]),
+                            call_sid=call_sid,
+                            actor_operator_id=callback_operator_uuid,
+                            organization_id=call_row.get("organization_id")
+                            or (scope_row or {}).get("organization_id"),
+                        )
             except Exception:
                 logger.exception(
                     "[ERROR] Failed to dial customer participant into conference (CallSid: %s)",
                     call_sid,
                 )
+                await _release_cb_reservation("provider_dial_failed")
 
         # 4. Return the browser TwiML: operator enters the conference silently and hears the early_media ringing
         return f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -1327,6 +1636,10 @@ class CallService:
         Resolve the calling entity, lock the Sticky Caller ID, log the call,
         and return the TwiML bridging the call to the WebRTC browser client.
         """
+        if callback_workflow_enabled():
+            return await self._handle_inbound_voice_phase2c(
+                from_number=from_number, to_number=to_number, call_sid=call_sid
+            )
         db = self.db
         lead_id = None
         agent_id = None
@@ -1477,6 +1790,175 @@ class CallService:
 {client_twiml}
     </Dial>
 </Response>"""
+
+    async def _handle_inbound_voice_phase2c(
+        self,
+        *,
+        from_number: str | None,
+        to_number: str | None,
+        call_sid: str | None,
+    ) -> str:
+        """Phase 2C inbound routing: receiving-number org → canonical caller
+        identity → staged availability ring → forwarding/voicemail.
+        """
+        db = self.db
+        organization_id = await self._resolve_receiving_organization(to_number)
+        now = datetime.now(timezone.utc).isoformat()
+
+        if not organization_id:
+            if call_sid:
+                await db.execute(
+                    """
+                    INSERT INTO call_logs (
+                        id, call_sid, direction, created_at, provider_status,
+                        from_phone_key, to_phone_key
+                    ) VALUES ($1,$2,'inbound',$3,'failed',$4,$5)
+                    ON CONFLICT (call_sid) DO NOTHING
+                    """,
+                    str(uuid.uuid4()), call_sid, now,
+                    phone_key(from_number) if from_number else None,
+                    phone_key(to_number) if to_number else None,
+                )
+            await self._record_unmapped_intake(
+                call_sid=call_sid, from_number=from_number, to_number=to_number
+            )
+            return self._unavailable_twiml()
+
+        lead_id = None
+        agent_id = None
+        buyer_id = None
+        relationship_owner_id = None
+        if from_number:
+            resolved = await PhoneIdentityService(db).resolve(
+                from_number, organization_id=organization_id
+            )
+            selected = resolved.get("selected") if resolved.get("unambiguous") else None
+            if selected:
+                if selected.get("entity_type") == "lead":
+                    lead_id = selected.get("entity_id")
+                elif selected.get("entity_type") == "agent":
+                    agent_id = selected.get("entity_id")
+                elif selected.get("entity_type") == "buyer":
+                    buyer_id = selected.get("entity_id")
+                relationship_owner_id = selected.get("owner_operator_id")
+
+        # Sticky Caller ID is preserved for matched entities.
+        if from_number and to_number and (lead_id or agent_id or buyer_id):
+            if to_number in self.twilio.get_active_caller_ids():
+                table = "leads" if lead_id else "agents" if agent_id else "buyers"
+                entity_id = lead_id or agent_id or buyer_id
+                row = await db.fetchrow(
+                    f"SELECT assigned_caller_id FROM {table} WHERE id = $1", entity_id
+                )
+                if row and not row.get("assigned_caller_id"):
+                    await db.execute(
+                        f"UPDATE {table} SET assigned_caller_id = $1 WHERE id = $2",
+                        to_number, entity_id,
+                    )
+
+        snapshot = await self._entity_snapshot(
+            db, lead_id=lead_id, agent_id=agent_id, buyer_id=buyer_id
+        )
+        if snapshot.get("relationship_owner_operator_id"):
+            relationship_owner_id = snapshot["relationship_owner_operator_id"]
+        contact_phone = from_number or snapshot.get("contact_phone")
+
+        if call_sid:
+            await db.execute(
+                """
+                INSERT INTO call_logs (
+                    id, call_sid, lead_id, agent_id, buyer_id, direction, created_at,
+                    organization_id, contact_phone, contact_phone_key,
+                    contact_name_snapshot, from_phone_key, to_phone_key,
+                    provider_status, relationship_owner_operator_id_at_call
+                ) VALUES ($1,$2,$3,$4,$5,'inbound',$6,$7,$8,$9,$10,$11,$12,'ringing',$13)
+                ON CONFLICT (call_sid) DO NOTHING
+                """,
+                str(uuid.uuid4()), call_sid, lead_id, agent_id, buyer_id, now,
+                organization_id, contact_phone,
+                phone_key(contact_phone) if contact_phone else None,
+                snapshot.get("contact_name"),
+                phone_key(from_number) if from_number else None,
+                phone_key(to_number) if to_number else None,
+                relationship_owner_id,
+            )
+
+        contact_type = "lead" if lead_id else "agent" if agent_id else "buyer" if buyer_id else None
+        contact_id = lead_id or agent_id or buyer_id
+        available = await self._available_inbound_operators(organization_id)
+        preferred_username = await self._preferred_inbound_username(
+            organization_id=organization_id,
+            phone=from_number,
+            contact_type=contact_type,
+            contact_id=contact_id,
+            relationship_owner_id=relationship_owner_id,
+            available=available,
+        )
+        record_calls = await self._recordings_enabled(organization_id)
+        recording_callback = self._recording_callback_url(lead_id, agent_id, buyer_id)
+        ring_cfg = get_ring_config()
+
+        if preferred_username:
+            if call_sid:
+                await db.execute(
+                    """
+                    UPDATE call_logs
+                    SET inbound_primary_username = $2, runtime_routing_stage = 'priority'
+                    WHERE call_sid = $1
+                    """,
+                    call_sid, preferred_username,
+                )
+            return await self._stage_dial_twiml(
+                [preferred_username],
+                timeout_seconds=ring_cfg["priority_seconds"],
+                stage="priority",
+                to_number=to_number,
+                record_calls=record_calls,
+                recording_callback=recording_callback,
+            )
+
+        pool = [r["username"] for r in available if r.get("username")]
+        if pool:
+            if call_sid:
+                await db.execute(
+                    "UPDATE call_logs SET runtime_routing_stage = 'pool' WHERE call_sid = $1",
+                    call_sid,
+                )
+            return await self._stage_dial_twiml(
+                pool,
+                timeout_seconds=ring_cfg["pool_seconds"],
+                stage="pool",
+                to_number=to_number,
+                record_calls=record_calls,
+                recording_callback=recording_callback,
+            )
+
+        # No available browser representative: forward if configured, otherwise
+        # voicemail now. A call that reaches voicemail without an answer is
+        # genuinely missed and creates callback work immediately (no <Dial>
+        # action callback will fire when no Dial verb was returned).
+        forward_number = await self._offline_forward_number(organization_id)
+        if forward_number:
+            if call_sid:
+                await db.execute(
+                    "UPDATE call_logs SET runtime_routing_stage = 'forward' WHERE call_sid = $1",
+                    call_sid,
+                )
+            logger.info(
+                "[OFFLINE FORWARD] Routing inbound call directly to offline forward number (CallSid: %s)",
+                call_sid,
+            )
+            return self._offline_forward_twiml(to_number, forward_number, stage="forward")
+
+        if call_sid:
+            await self._finalize_missed_inbound_phase2c(
+                call_sid=call_sid,
+                status="no-answer",
+                stage="voicemail",
+                from_number=from_number,
+                to_number=to_number,
+            )
+        return VOICEMAIL_TWIML if record_calls else VOICEMAIL_TWIML_NO_RECORD
 
     async def _relationship_owner_username(
         self,
@@ -1656,6 +2138,7 @@ class CallService:
         call_sid: str | None,
         dial_status: str,
         dial_duration: int = 0,
+        stage: str | None = None,
     ) -> str:
         """
         Handle an unanswered/busy/rejected inbound call: move the caller to the
@@ -1666,9 +2149,18 @@ class CallService:
 
         DialCallStatus from Twilio after <Dial>: completed | busy | no-answer |
         failed | canceled. When every Client rejects (Option A soft-reject or
-        single default identity busy), status is busy → disposition "busy";
+        single default identity busy), status is busy â†’ disposition "busy";
         mixed offline/timeout remains "missed".
         """
+        if callback_workflow_enabled():
+            return await self._handle_voice_fallback_phase2c(
+                from_number=from_number,
+                to_number=to_number,
+                call_sid=call_sid,
+                dial_status=dial_status,
+                dial_duration=dial_duration,
+                stage=stage,
+            )
         db = self.db
         lead_id = None
         agent_id = None
@@ -1988,6 +2480,295 @@ class CallService:
             return VOICEMAIL_TWIML
         return VOICEMAIL_TWIML_NO_RECORD
 
+    async def _get_or_create_inbound_call_for_fallback(
+        self,
+        *,
+        call_sid: str,
+        from_number: str | None,
+        to_number: str | None,
+    ) -> dict | None:
+        if not call_sid:
+            return None
+        row = await self.db.fetchrow("SELECT * FROM call_logs WHERE call_sid = $1", call_sid)
+        if row:
+            return dict(row)
+        organization_id = await self._resolve_receiving_organization(to_number)
+        now = datetime.now(timezone.utc).isoformat()
+        call_id = str(uuid.uuid4())
+        await self.db.execute(
+            """
+            INSERT INTO call_logs (
+                id, call_sid, direction, created_at, organization_id, contact_phone,
+                contact_phone_key, from_phone_key, to_phone_key, provider_status
+            ) VALUES ($1,$2,'inbound',$3,$4,$5,$6,$7,$8,'ringing')
+            ON CONFLICT (call_sid) DO NOTHING
+            """,
+            call_id, call_sid, now, organization_id, from_number,
+            phone_key(from_number) if from_number else None,
+            phone_key(from_number) if from_number else None,
+            phone_key(to_number) if to_number else None,
+        )
+        row = await self.db.fetchrow("SELECT * FROM call_logs WHERE call_sid = $1", call_sid)
+        return dict(row) if row else None
+
+    @staticmethod
+    def _call_is_confirmed_answered(call: dict) -> bool:
+        if call.get("answered_at") or call.get("answered_by_operator_id"):
+            return True
+        if str(call.get("provider_status") or "").lower() in ("completed", "in_progress"):
+            return True
+        return call.get("inbound_handling") in (
+            "answered_employee", "forwarded_unconfirmed", "forwarded_confirmed"
+        )
+
+    async def _handle_voice_fallback_phase2c(
+        self,
+        *,
+        from_number: str | None,
+        to_number: str | None,
+        call_sid: str | None,
+        dial_status: str,
+        dial_duration: int,
+        stage: str | None,
+    ) -> str:
+        """Idempotent Phase 2C fallback: staged ringing, forwarding, voicemail,
+        missed-call obligation creation, and terminal-state precedence."""
+        db = self.db
+        status_norm = (dial_status or "").strip().lower()
+        stage_norm = (stage or "").strip().lower() or None
+        call = await self._get_or_create_inbound_call_for_fallback(
+            call_sid=call_sid or "", from_number=from_number, to_number=to_number
+        )
+        if call is None:
+            return self._empty_twiml()
+        call_id = str(call["id"])
+        effective_stage = stage_norm or call.get("runtime_routing_stage")
+
+        if status_norm == "completed":
+            duration = max(0, int(dial_duration or 0))
+            now_iso = datetime.now(timezone.utc).isoformat()
+            if effective_stage == "forward":
+                # Provider-completed forwarded call: preserve provider result,
+                # mark handling unconfirmed, never attribute/resolve.
+                await db.execute(
+                    """
+                    UPDATE call_logs
+                    SET provider_status = 'completed',
+                        duration = CASE
+                            WHEN duration IS NULL OR duration < $2 THEN $2
+                            ELSE duration END,
+                        ended_at = COALESCE(ended_at, $3),
+                        runtime_routing_stage = 'forward',
+                        inbound_handling = CASE
+                            WHEN inbound_handling = 'forwarded_confirmed'
+                            THEN inbound_handling
+                            ELSE 'forwarded_unconfirmed' END
+                    WHERE id = $1
+                    """,
+                    call_id, duration, now_iso,
+                )
+                await CallbackService(db).release_active_call_reservation(
+                    call_sid or "", reason="forwarded_completed"
+                )
+                return self._empty_twiml()
+
+            # Confirmed browser/employee answer. Delayed duplicate fallback
+            # events must never downgrade this terminal answer to missed.
+            await db.execute(
+                """
+                UPDATE call_logs
+                SET provider_status = 'completed',
+                    duration = CASE
+                        WHEN duration IS NULL OR duration < $2 THEN $2
+                        ELSE duration END,
+                    answered_at = COALESCE(answered_at, $3),
+                    ended_at = COALESCE(ended_at, $3),
+                    inbound_handling = CASE
+                        WHEN inbound_handling = 'forwarded_confirmed'
+                             OR inbound_handling = 'forwarded_unconfirmed'
+                        THEN inbound_handling
+                        ELSE 'answered_employee' END
+                WHERE id = $1
+                """,
+                call_id, duration, now_iso,
+            )
+            await CallbackService(db).release_active_call_reservation(
+                call_sid or "", reason="call_ended"
+            )
+            return self._empty_twiml()
+
+        # Never let a delayed non-answer callback downgrade a confirmed answer.
+        if self._call_is_confirmed_answered(call):
+            await CallbackService(db).release_active_call_reservation(
+                call_sid or "", reason="stale_fallback_ignored"
+            )
+            return self._empty_twiml()
+
+        if status_norm == "canceled":
+            # Caller abandoned before any answer: genuinely missed, no voicemail.
+            if call.get("organization_id"):
+                await self._finalize_missed_inbound_phase2c(
+                    call_sid=call_sid or call.get("call_sid"),
+                    status="canceled",
+                    stage=effective_stage or "abandoned",
+                    from_number=from_number,
+                    to_number=to_number,
+                )
+            return self._empty_twiml()
+
+        ring_cfg = get_ring_config()
+        record_calls = await self._recordings_enabled(call.get("organization_id"))
+        recording_callback = self._recording_callback_url(
+            call.get("lead_id"), call.get("agent_id"), call.get("buyer_id")
+        )
+
+        if stage_norm == "priority":
+            available = await self._available_inbound_operators(call.get("organization_id"))
+            primary_username = call.get("inbound_primary_username")
+            remaining = [
+                r["username"] for r in available
+                if r.get("username")
+                and str(r.get("username") or "").lower() != str(primary_username or "").lower()
+            ]
+            if remaining:
+                await db.execute(
+                    "UPDATE call_logs SET runtime_routing_stage = 'pool' WHERE id = $1",
+                    call_id,
+                )
+                return await self._stage_dial_twiml(
+                    remaining,
+                    timeout_seconds=ring_cfg["pool_seconds"],
+                    stage="pool",
+                    to_number=to_number,
+                    record_calls=record_calls,
+                    recording_callback=recording_callback,
+                )
+            # No remaining pool → stage 3 (forward or voicemail).
+        elif stage_norm == "pool":
+            # Pool exhausted/rejected → stage 3.
+            pass
+        elif stage_norm == "forward":
+            # Forward leg did not complete → voicemail + missed work.
+            if call.get("organization_id"):
+                await self._finalize_missed_inbound_phase2c(
+                    call_sid=call_sid or call.get("call_sid"),
+                    status=status_norm or "no-answer",
+                    stage="forward",
+                    from_number=from_number,
+                    to_number=to_number,
+                )
+            return VOICEMAIL_TWIML if record_calls else VOICEMAIL_TWIML_NO_RECORD
+        elif stage_norm is None:
+            # Legacy in-flight Dial started before activation: terminate in
+            # voicemail and create callback work; never jump backward to forward.
+            if call.get("organization_id"):
+                await self._finalize_missed_inbound_phase2c(
+                    call_sid=call_sid or call.get("call_sid"),
+                    status=status_norm or "no-answer",
+                    stage="legacy_final",
+                    from_number=from_number,
+                    to_number=to_number,
+                )
+            return VOICEMAIL_TWIML if record_calls else VOICEMAIL_TWIML_NO_RECORD
+
+        # Stage 3: existing forwarding configuration, else voicemail.
+        forward_number = await self._offline_forward_number(call.get("organization_id"))
+        if forward_number and effective_stage != "forward":
+            await db.execute(
+                "UPDATE call_logs SET runtime_routing_stage = 'forward' WHERE id = $1",
+                call_id,
+            )
+            logger.info(
+                "[OFFLINE FORWARD] Routing unanswered inbound call to forward number (CallSid: %s)",
+                call_sid,
+            )
+            return self._offline_forward_twiml(
+                to_number or (call.get("to_phone_key") or None),
+                forward_number,
+                stage="forward",
+            )
+
+        if call.get("organization_id"):
+            await self._finalize_missed_inbound_phase2c(
+                call_sid=call_sid or call.get("call_sid"),
+                status=status_norm or "no-answer",
+                stage=effective_stage or "voicemail",
+                from_number=from_number,
+                to_number=to_number,
+            )
+        return VOICEMAIL_TWIML if record_calls else VOICEMAIL_TWIML_NO_RECORD
+
+    async def _finalize_missed_inbound_phase2c(
+        self,
+        *,
+        call_sid: str | None,
+        status: str,
+        stage: str,
+        from_number: str | None = None,
+        to_number: str | None = None,
+    ) -> None:
+        """Finalize a genuinely missed inbound call and create/merge callback work."""
+        if not call_sid:
+            return
+        disposition = "busy" if (status or "").lower() == "busy" else "missed"
+        now = datetime.now(timezone.utc).isoformat()
+        async with transaction(self.db) as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM call_logs WHERE call_sid = $1 FOR UPDATE", call_sid
+            )
+            if row is None:
+                return
+            call = dict(row)
+            if self._call_is_confirmed_answered(call):
+                return
+            already_final = (
+                call.get("inbound_handling") in ("missed", "voicemail")
+                and str(call.get("provider_status") or "").lower() in ("missed", "busy")
+            )
+            if not already_final:
+                await conn.execute(
+                    """
+                    UPDATE call_logs
+                    SET provider_status = $2,
+                        disposition = $2,
+                        inbound_handling = 'missed',
+                        runtime_routing_stage = COALESCE($3, runtime_routing_stage),
+                        ended_at = COALESCE(ended_at, $4),
+                        from_phone_key = COALESCE(from_phone_key, $5),
+                        to_phone_key = COALESCE(to_phone_key, $6)
+                    WHERE id = $1
+                    """,
+                    call["id"], disposition, stage, now,
+                    phone_key(from_number) if from_number else None,
+                    phone_key(to_number) if to_number else None,
+                )
+                call["provider_status"] = disposition
+                call["disposition"] = disposition
+                call["inbound_handling"] = "missed"
+
+            caller_phone = (
+                from_number
+                or call.get("contact_phone")
+                or call.get("from_phone_key")
+            )
+            if call.get("organization_id") and caller_phone:
+                await CallbackService(conn).handle_missed_inbound_call(
+                    call_log_id=str(call["id"]),
+                    organization_id=call.get("organization_id"),
+                    from_number=caller_phone,
+                    occurred_at=call.get("created_at") or now,
+                    source_role="missed_call",
+                    origin="missed_call",
+                    metadata={
+                        "call_sid": call_sid,
+                        "dial_status": status,
+                        "stage": stage,
+                    },
+                )
+        await CallbackService(self.db).release_active_call_reservation(
+            call_sid, reason="inbound_missed"
+        )
+
     async def caller_lookup(
         self, phone: str, organization_id: str | None = None
     ) -> dict:
@@ -2132,14 +2913,26 @@ class CallService:
         recording_url: str | None,
         duration: int,
     ) -> None:
-        """Attach an inbound voicemail recording to its call_logs entry."""
+        """Attach an inbound voicemail recording to its call_logs entry.
+
+        Phase 2C correction: recording duration is stored separately from live
+        conversation duration. Positive recording length must never convert a
+        missed/voicemail call into an answered call.
+        """
         if call_sid and recording_url:
             mp3_url = f"{recording_url}.mp3"
             await self.db.execute("""
                 UPDATE call_logs
-                SET recording_sid = $1, recording_url = $2, duration = $3
+                SET recording_sid = $1,
+                    recording_url = $2,
+                    recording_duration = $3,
+                    duration = COALESCE(duration, 0),
+                    inbound_handling = CASE
+                        WHEN inbound_handling IN ('forwarded_confirmed', 'forwarded_unconfirmed')
+                        THEN inbound_handling
+                        ELSE 'voicemail' END
                 WHERE call_sid = $4
-            """, recording_sid, mp3_url, duration, call_sid)
+            """, recording_sid, mp3_url, max(0, int(duration or 0)), call_sid)
 
     async def get_call_logs(
         self,
@@ -2545,6 +3338,7 @@ class CallService:
         agent_id: str | None = None,
         buyer_id: str | None = None,
         operator_id: str | None = None,
+        callback_obligation_id: str | None = None,
     ) -> dict:
         """
         Simulated outbound call bootstrap for dev environments (no Twilio).
@@ -2555,12 +3349,49 @@ class CallService:
 
         operator_id (the calling operator's username) is stored like the real
         Twilio bridge stores it, so the analytics leaderboard credits the
-        operator for dev calls too — without it every mock call is invisible
+        operator for dev calls too â€” without it every mock call is invisible
         to the operator leaderboard.
         """
         call_id = str(uuid.uuid4())
         call_sid = f"mock_{call_id}"
         now = datetime.now(timezone.utc).isoformat()
+        callback_user = None
+        callback_phone_value = None
+        if callback_obligation_id:
+            operator_row = await self.db.fetchrow(
+                """
+                SELECT id, username, role, organization_id, is_active, deleted_at,
+                       prospect_dialer_access, agent_dialer_access,
+                       buyer_dialer_access, receives_inbound_calls
+                FROM operators
+                WHERE (id = $1 OR LOWER(username) = LOWER($1)) AND deleted_at IS NULL
+                """,
+                str(operator_id or ""),
+            )
+            if not operator_row or not operator_row.get("is_active"):
+                raise ObligationForbidden("Your account is not active")
+            callback_user = {
+                "operator_id": operator_row["id"],
+                "username": operator_row["username"],
+                "sub": operator_row["username"],
+                "role": operator_row["role"],
+                "organization_id": operator_row["organization_id"],
+                "prospect_dialer_access": bool(operator_row["prospect_dialer_access"]),
+                "agent_dialer_access": bool(operator_row["agent_dialer_access"]),
+                "buyer_dialer_access": bool(operator_row["buyer_dialer_access"]),
+                "receives_inbound_calls": bool(operator_row["receives_inbound_calls"]),
+            }
+            prepared = await CallbackService(self.db).prepare_return_call(
+                callback_obligation_id, callback_user
+            )
+            ob = prepared["obligation"]
+            callback_phone_value = prepared.get("phone")
+            if not lead_id and ob.get("contact_type") == "lead":
+                lead_id = ob.get("contact_id")
+            if not agent_id and ob.get("contact_type") == "agent":
+                agent_id = ob.get("contact_id")
+            if not buyer_id and ob.get("contact_type") == "buyer":
+                buyer_id = ob.get("contact_id")
         # Simulated calls are still outbound dispatch: apply the same central
         # eligibility gate when the entity row resolves. Unknown/mock-only
         # fixtures without a stored entity keep the legacy dev behavior.
@@ -2576,11 +3407,17 @@ class CallService:
                     purpose=PURPOSE_PROMOTIONAL,
                     entity_type=entity_kind,
                     entity_id=entity_id,
-                    phone=entity_row.get("phone"),
+                    phone=callback_phone_value or entity_row.get("phone"),
                     entity=entity_row,
                     sender_identity=operator_id,
                 )
                 if not decision.eligible:
+                    if callback_obligation_id and callback_user:
+                        await CallbackService(self.db).release_reservation_for_operator(
+                            callback_obligation_id,
+                            operator_id=callback_user["operator_id"],
+                            reason="mock_eligibility_blocked",
+                        )
                     raise CommunicationSuppressed(
                         decision.reason,
                         decision.detail,
@@ -2594,6 +3431,7 @@ class CallService:
             snapshot.get("contact_phone")
             or (entity_row or {}).get("phone")
             or (entity_row or {}).get("owner_phone")
+            or callback_phone_value
         )
         contact_phone_key = phone_key(contact_phone) if contact_phone else None
         contact_name = (
@@ -2625,7 +3463,20 @@ class CallService:
             contact_phone_key, operator_uuid,
             snapshot.get("relationship_owner_operator_id"),
         )
-        return {"call_sid": call_sid, "id": call_id, "created_at": now}
+        if callback_obligation_id and callback_user:
+            await CallbackService(self.db).record_callback_attempt(
+                obligation_id=callback_obligation_id,
+                call_log_id=call_id,
+                call_sid=call_sid,
+                actor_operator_id=callback_user["operator_id"],
+                organization_id=organization_id or callback_user.get("organization_id"),
+            )
+        return {
+            "call_sid": call_sid,
+            "id": call_id,
+            "created_at": now,
+            "callback_obligation_id": callback_obligation_id,
+        }
 
     async def apply_disposition(self, call_sid: str, disposition: str) -> dict:
         """
@@ -2719,12 +3570,35 @@ class CallService:
                     WHEN provider_status IN ('initiated', 'ringing') OR provider_status IS NULL
                     THEN 'in_progress'
                     ELSE provider_status
+                END,
+                inbound_handling = CASE
+                    WHEN inbound_handling IN ('forwarded_unconfirmed', 'forwarded_confirmed')
+                    THEN inbound_handling
+                    ELSE 'answered_employee'
                 END
             WHERE call_sid = $2
             """,
             operator_id, call_sid, resolved_uuid, now,
         )
-        return {"status": "attributed", "operator_id": operator_id}
+        callback_obligation = None
+        if callback_workflow_enabled():
+            try:
+                fresh = await self.db.fetchrow(
+                    "SELECT * FROM call_logs WHERE call_sid = $1", call_sid
+                )
+                if fresh:
+                    callback_obligation = await CallbackService(self.db).on_inbound_call_answered(
+                        call_sid=call_sid,
+                        call_row=dict(fresh),
+                        operator_id=resolved_uuid,
+                        now=now,
+                    )
+            except Exception:
+                logger.exception("Inbound callback association failed for CallSid %s", call_sid)
+        response = {"status": "attributed", "operator_id": operator_id}
+        if callback_obligation:
+            response["callback_obligation"] = callback_obligation
+        return response
 
     async def handle_amd(
         self,

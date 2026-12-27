@@ -47,6 +47,48 @@ NOTIFICATION_CATALOG: dict[str, dict[str, str]] = {
         "label": "Missed call",
         "description": "An inbound call was missed or went to voicemail.",
     },
+    # Phase 2C callback obligations. Mandatory items cover directly assigned
+    # or newly actionable work; optional items cover pool/general activity.
+    "callback.new": {
+        "tier": TIER_MANDATORY,
+        "label": "New callback",
+        "description": "A new actionable callback obligation needs follow-up.",
+    },
+    "callback.assigned": {
+        "tier": TIER_MANDATORY,
+        "label": "Callback assigned to you",
+        "description": "A callback obligation was assigned or delegated to you.",
+    },
+    "callback.reopened": {
+        "tier": TIER_MANDATORY,
+        "label": "Callback reopened",
+        "description": "A resolved or dismissed callback was reopened and needs attention.",
+    },
+    "callback.overdue": {
+        "tier": TIER_MANDATORY,
+        "label": "Scheduled callback overdue",
+        "description": "A scheduled callback passed its deadline by at least 15 minutes.",
+    },
+    "callback.reassignment_required": {
+        "tier": TIER_MANDATORY,
+        "label": "Callback needs reassignment",
+        "description": "An employee was deactivated with outstanding callback responsibility.",
+    },
+    "callback.pool_activity": {
+        "tier": TIER_OPTIONAL,
+        "label": "Callback queue activity",
+        "description": "A callback was returned to the authorized pool or otherwise changed without being assigned to you.",
+    },
+    "callback.claim_release": {
+        "tier": TIER_OPTIONAL,
+        "label": "Callback claim or release acknowledgement",
+        "description": "A callback you claimed was released, or your claim was acknowledged.",
+    },
+    "communication.intake_exception": {
+        "tier": TIER_MANDATORY,
+        "label": "Unmapped inbound communication",
+        "description": "An inbound call or message reached a receiving number without a verified organization mapping.",
+    },
     "blast.zero_recipients": {
         "tier": TIER_MANDATORY,
         "label": "Blast: no matching buyers",

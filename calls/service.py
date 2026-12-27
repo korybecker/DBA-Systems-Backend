@@ -296,6 +296,8 @@ class CallService:
         """
         result_code_expr = """
             CASE
+                WHEN cl.inbound_handling = 'forwarded_unconfirmed' THEN 'forwarded_unconfirmed'
+                WHEN cl.inbound_handling = 'forwarded_confirmed' THEN 'forwarded_confirmed'
                 WHEN cl.business_outcome IS NOT NULL THEN cl.business_outcome
                 WHEN cl.disposition = 'No Answer (VM Drop)' THEN 'voicemail'
                 WHEN cl.disposition IN ('Answered', 'Follow-up') THEN 'answered'
@@ -315,13 +317,18 @@ class CallService:
         """
         is_answered_expr = """
             COALESCE((
-                cl.answered_at IS NOT NULL
-                OR cl.answered_by_operator_id IS NOT NULL
-                OR COALESCE(cl.duration, 0) > 0
-                OR COALESCE(cl.disposition, '') IN ('Answered', 'Follow-up')
-                OR COALESCE(cl.business_outcome, '') IN (
-                    'brief_contact', 'productive_conversation', 'requested_callback',
-                    'not_interested', 'do_not_contact', 'wrong_number'
+                COALESCE(cl.inbound_handling, '') NOT IN (
+                    'forwarded_unconfirmed', 'forwarded_confirmed', 'voicemail'
+                )
+                AND (
+                    cl.answered_at IS NOT NULL
+                    OR cl.answered_by_operator_id IS NOT NULL
+                    OR COALESCE(cl.duration, 0) > 0
+                    OR COALESCE(cl.disposition, '') IN ('Answered', 'Follow-up')
+                    OR COALESCE(cl.business_outcome, '') IN (
+                        'brief_contact', 'productive_conversation', 'requested_callback',
+                        'not_interested', 'do_not_contact', 'wrong_number'
+                    )
                 )
             ), FALSE)
         """
@@ -340,6 +347,11 @@ class CallService:
                 cl.provider_status,
                 cl.disposition AS legacy_disposition,
                 cl.recording_sid,
+                cl.recording_duration,
+                cl.inbound_handling,
+                cl.forward_reviewed_at,
+                cl.forward_reviewed_by_operator_id,
+                cl.runtime_routing_stage,
                 cl.meaningful_interaction,
                 cl.contact_name_snapshot,
                 cl.context_list_id,
@@ -914,7 +926,7 @@ class CallService:
 
     # ── Needs callback grouped list (read-only) ──────────────────────────
 
-    def _obligation_cte(self) -> str:
+    def _obligation_cte(self, *, include_terminal: bool = False) -> str:
         rel_owner_expr = """
             CASE
                 WHEN o.contact_type = 'agent' THEN a.owner_operator_id
@@ -939,7 +951,6 @@ class CallService:
                     WHEN o.contact_type = 'buyer' THEN b.relationship_status
                     ELSE NULL
                 END AS relationship_status,
-                ({rel_owner_expr}) AS relationship_owner_id,
                 l.city AS lead_city,
                 l.state AS lead_state,
                 a.licensed_city AS agent_city,
@@ -953,7 +964,7 @@ class CallService:
             LEFT JOIN agents la ON la.id = l.agent_id
             LEFT JOIN operators t_assigned ON t_assigned.id = o.assigned_operator_id
             WHERE o.kind = 'callback'
-              AND o.state IN {CALLBACK_ACTIVE_SQL}
+              {"AND o.state IN ('needs_callback', 'scheduled')" if not include_terminal else "AND o.state IN ('needs_callback', 'scheduled', 'resolved', 'dismissed')"}
               AND ($1::TEXT IS NULL OR o.organization_id = $1)
         ),
         obligation_rows AS (
@@ -984,6 +995,14 @@ class CallService:
         return f"""(
             ({alias}.contact_type IS NULL AND {inbound})
             OR {alias}.assigned_operator_id = ANY({team_ids}::TEXT[])
+            OR (
+                {alias}.relationship_owner_id = ANY({team_ids}::TEXT[])
+                AND (
+                    ({alias}.contact_type = 'agent' AND {agent_scope})
+                    OR ({alias}.contact_type = 'buyer' AND {buyer_scope})
+                    OR ({alias}.contact_type = 'lead' AND {prospect_scope})
+                )
+            )
             OR (
                 (
                     ({alias}.contact_type = 'agent' AND {agent_scope})
@@ -1210,7 +1229,7 @@ class CallService:
         pb = self._Params([ctx["organization_id"], _now_iso()])
         visibility = self._obligation_visibility_clause(pb, ctx, "o")
         id_p = pb.add(obligation_id)
-        cte = self._obligation_cte()
+        cte = self._obligation_cte(include_terminal=True)
         row = await self.db.fetchrow(
             f"""
             {cte}
@@ -1399,6 +1418,15 @@ class CallService:
         recording_authorized = recording_available and self._recording_allowed(
             row, ctx
         )
+        inbound_handling = row.get("inbound_handling")
+        if result_code == "forwarded_unconfirmed":
+            result_label = "Forwarded — Handling Unconfirmed"
+        elif result_code == "forwarded_confirmed":
+            result_label = "Forwarded — Handling Confirmed"
+        else:
+            result_label = CALL_OUTCOME_LABELS.get(
+                result_code, result_code.replace("_", " ").title()
+            )
         return {
             "id": row["id"],
             "direction": row.get("direction") or "outbound",
@@ -1426,12 +1454,18 @@ class CallService:
                 CALL_OUTCOME_LABELS.get(business_outcome) if business_outcome else None
             ),
             "result_code": result_code,
-            "result_label": CALL_OUTCOME_LABELS.get(
-                result_code, result_code.replace("_", " ").title()
-            ),
+            "result_label": result_label,
             "legacy_disposition": row.get("legacy_disposition"),
             "provider_status": row.get("provider_status"),
-            "meaningful_interaction": _bool(row.get("meaningful_interaction")),
+            "inbound_handling": inbound_handling,
+            "forward_reviewed_at": row.get("forward_reviewed_at"),
+            "forward_reviewed_by_operator_id": row.get("forward_reviewed_by_operator_id"),
+            "runtime_routing_stage": row.get("runtime_routing_stage"),
+            "recording_duration": int(row.get("recording_duration") or 0),
+            "meaningful_interaction": bool(
+                _bool(row.get("meaningful_interaction"))
+                and inbound_handling not in ("forwarded_unconfirmed", "forwarded_confirmed", "voicemail")
+            ),
             "recording_available": recording_available,
             "recording_authorized": recording_authorized,
             "recording_sid": row.get("recording_sid") if recording_authorized else None,
