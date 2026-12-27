@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -45,6 +46,8 @@ class FakeParticipants:
     def create(self, **kwargs):
         if self.twilio.fail_participant:
             raise RuntimeError("simulated provider failure before customer leg")
+        if self.twilio.participant_delay:
+            time.sleep(self.twilio.participant_delay)
         self.twilio.participant_calls.append(kwargs)
         return SimpleNamespace(sid=f"CA-cust-{uuid.uuid4().hex[:8]}")
 
@@ -59,9 +62,13 @@ class FakeTwilioClient:
 
 
 class MockProviderTwilio:
-    def __init__(self, *, fail_participant: bool = False, configured: bool = True):
+    def __init__(
+        self, *, fail_participant: bool = False, configured: bool = True,
+        participant_delay: float = 0.0,
+    ):
         self.configured = configured
         self.fail_participant = fail_participant
+        self.participant_delay = participant_delay
         self.participant_calls: list[dict] = []
         self.client = FakeTwilioClient(self)
 
@@ -725,6 +732,339 @@ def test_management_stale_release_blocked_while_confirmed_live_and_audited_when_
                 phone="+16155558409", purpose="direct",
             )
             assert res2["id"] != res["id"]
+        finally:
+            await _extra_cleanup(conn, fx)
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_inbound_answer_supersedes_unused_campaign_reservation():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            rep_a = fx.user("rep-a")
+            rep_b = fx.user("rep-b")
+            lead_id = await fx.add_lead(
+                "inb-camp", phone="6155558501", owner=rep_b["operator_id"],
+                list_id=fx.list_id,
+            )
+            await conn.execute(
+                "UPDATE operators SET receives_inbound_calls = 1, prospect_dialer_access = 1 WHERE id = $1",
+                rep_a["operator_id"],
+            )
+            await _map_number(conn, fx, "6155559908")
+            await _presence(conn, fx, "rep-a", online=True)
+            # rep B reserves via campaign queue but does not initiate a call.
+            campaign = await DialerQueueService(conn).acquire_next(
+                current_user=rep_b, entity_type="lead", list_id=fx.list_id,
+                mode="mine", owner_operator_id=rep_b["operator_id"],
+            )
+            assert campaign and campaign["reservation"]
+            orig_res_id = campaign["reservation"]["id"]
+
+            # rep A answers an inbound call from the same contact.
+            inbound_sid = f"CA-inb-supersede-{fx.tag}"
+            svc = TwilioCallService(conn, twilio=MockProviderTwilio())
+            xml = await svc.handle_inbound_voice("6155558501", "6155559908", inbound_sid)
+            assert f"<Client>{rep_a['username']}</Client>" in xml
+            await svc.attribute_inbound_call(
+                inbound_sid, rep_a["username"], fx.org_id,
+                operator_uuid=rep_a["operator_id"],
+            )
+            res = await conn.fetchrow(
+                "SELECT * FROM contact_reservations WHERE phone_key = '6155558501' AND status = 'active'"
+            )
+            assert res["id"] == orig_res_id  # same row superseded
+            assert res["purpose"] == "inbound"
+            assert res["operator_id"] == rep_a["operator_id"]
+            assert res["call_sid"] == inbound_sid
+            assert res["confirmed_at"] is not None
+            assert res["initiation_call_sid"] is None
+
+            # rep B's previously reserved outbound call cannot initiate.
+            twilio = MockProviderTwilio()
+            out_svc = TwilioCallService(conn, twilio=twilio)
+            blocked = await out_svc.prepare_outbound_call(
+                lead_id=lead_id, agent_id=None, to_number="+16155558501",
+                operator_id=rep_b["username"], call_sid=f"CA-out-after-inb-{fx.tag}",
+                dial_mode="queue",
+            )
+            assert blocked == SCOPE_REJECT_TWIML
+            assert twilio.participant_calls == []
+        finally:
+            await _extra_cleanup(conn, fx)
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_concurrent_same_operator_outbound_initiation_consumes_reservation_once():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            rep_a = fx.user("rep-a")
+            lead_id = await fx.add_lead(
+                "conc-out", phone="6155558502", owner=rep_a["operator_id"],
+                list_id=fx.list_id,
+            )
+            campaign = await DialerQueueService(conn).acquire_next(
+                current_user=rep_a, entity_type="lead", list_id=fx.list_id,
+                mode="mine", owner_operator_id=rep_a["operator_id"],
+            )
+            assert campaign and campaign["reservation"]
+            res_id = campaign["reservation"]["id"]
+            twilio = MockProviderTwilio(participant_delay=0.35)
+            svc = TwilioCallService(conn, twilio=twilio)
+            sid1 = f"CA-overlap-1-{fx.tag}"
+            sid2 = f"CA-overlap-2-{fx.tag}"
+            conn2 = await _connect()
+            try:
+                svc2 = TwilioCallService(conn2, twilio=twilio)
+                results = await asyncio.gather(
+                    svc.prepare_outbound_call(
+                        lead_id=lead_id, agent_id=None, to_number="+16155558502",
+                        operator_id=rep_a["username"], call_sid=sid1, dial_mode="queue",
+                    ),
+                    svc2.prepare_outbound_call(
+                        lead_id=lead_id, agent_id=None, to_number="+16155558502",
+                        operator_id=rep_a["username"], call_sid=sid2, dial_mode="queue",
+                    ),
+                )
+            finally:
+                await conn2.close()
+            blocked = [r for r in results if r == SCOPE_REJECT_TWIML]
+            allowed = [r for r in results if r != SCOPE_REJECT_TWIML]
+            assert len(blocked) == 1 and len(allowed) == 1, results
+            assert len(twilio.participant_calls) == 1
+            winning_sid = sid1 if results[0] != SCOPE_REJECT_TWIML else sid2
+            res = await conn.fetchrow("SELECT * FROM contact_reservations WHERE id = $1", res_id)
+            assert res["confirmed_at"] is not None
+            assert res["call_sid"] == winning_sid
+            assert res["initiation_call_sid"] == winning_sid
+            # Duplicate request for the same winning call SID is idempotent: no
+            # second customer leg is initiated.
+            duplicate = await svc.prepare_outbound_call(
+                lead_id=lead_id, agent_id=None, to_number="+16155558502",
+                operator_id=rep_a["username"], call_sid=winning_sid, dial_mode="queue",
+            )
+            assert duplicate != SCOPE_REJECT_TWIML
+            assert len(twilio.participant_calls) == 1
+        finally:
+            await _extra_cleanup(conn, fx)
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_voicemail_and_negative_call_evidence_rejected_for_successful_contact():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            rep_a = fx.user("rep-a")
+            lead_id = await fx.add_lead("vm-evidence", phone="6155558503", owner=rep_a["operator_id"])
+            call_in = await fx.add_call(
+                direction="inbound", contact_type="lead", contact_id=lead_id,
+                contact_phone="6155558503", from_phone="6155558503",
+                disposition="missed", provider_status="missed", org=fx.org_id,
+            )
+            svc = CallbackService(conn)
+            ob_id = (await svc.handle_missed_inbound_call(
+                call_log_id=call_in, organization_id=fx.org_id, from_number="6155558503"
+            ))["obligation_id"]
+            vm_call_id = str(uuid.uuid4())
+            vm_sid = f"CA-vm-{fx.tag}"
+            await conn.execute(
+                """
+                INSERT INTO call_logs (
+                    id, call_sid, direction, created_at, organization_id,
+                    lead_id, contact_phone, contact_phone_key, from_phone_key,
+                    to_phone_key, provider_status, disposition, duration,
+                    initiated_by_operator_id, answered_at
+                ) VALUES ($1,$2,'outbound',$3,$4,$5,'6155558503','6155558503',NULL,
+                          '6155558503','completed','No Answer (VM Drop)',30,$6,NULL)
+                """,
+                vm_call_id, vm_sid, _now(), fx.org_id, lead_id, rep_a["operator_id"],
+            )
+            from callbacks.schemas import KeepOutstandingRequest
+
+            # Keep Outstanding rejects VM drop despite completed provider status.
+            with pytest.raises(ObligationInvalid):
+                await svc.keep_outstanding(
+                    ob_id, rep_a,
+                    KeepOutstandingRequest(call_sid=vm_sid, successful_contact=True),
+                )
+            # Resolve with the VM-drop call as source rejects successful contact.
+            with pytest.raises(ObligationInvalid):
+                await svc.resolve(
+                    ob_id, rep_a, channel="call", source_type="call_log",
+                    source_id=vm_sid, successful_contact=True, reason="spoke",
+                )
+            # Schedule Next rejects the VM-drop supporting call.
+            with pytest.raises(ObligationInvalid):
+                await svc.schedule_callback(
+                    ob_id, rep_a, scheduled_for=_future(2),
+                    timezone_name="America/Chicago", successful_contact=True,
+                    successful_contact_call_sid=vm_sid,
+                )
+            ob = await conn.fetchrow(
+                "SELECT state, first_successful_contact_at FROM communication_obligations WHERE id = $1",
+                ob_id,
+            )
+            assert ob["state"] == "needs_callback"
+            assert ob["first_successful_contact_at"] is None
+
+            # Additional negative technical/disposition cases are rejected.
+            negatives = [
+                ("No Answer", "completed", None, 0),
+                (None, "no_answer", None, 0),
+                ("busy", "completed", None, 10),
+                (None, "failed", None, 0),
+                (None, "completed", "forwarded_unconfirmed", 20),
+            ]
+            for disp, status, handling, dur in negatives:
+                await conn.execute(
+                    """
+                    UPDATE call_logs
+                    SET disposition = $2, provider_status = $3,
+                        inbound_handling = $4, duration = $5,
+                        answered_at = NULL, answered_by_operator_id = NULL
+                    WHERE id = $1
+                    """,
+                    vm_call_id, disp, status, handling, dur,
+                )
+                with pytest.raises(ObligationInvalid):
+                    await svc.keep_outstanding(
+                        ob_id, rep_a,
+                        KeepOutstandingRequest(call_sid=vm_sid, successful_contact=True),
+                    )
+
+            # Explicit confirmation on a legitimate answered call succeeds.
+            await conn.execute(
+                """
+                UPDATE call_logs
+                SET disposition = 'Answered', provider_status = 'completed',
+                    inbound_handling = NULL, duration = 45,
+                    answered_at = $2
+                WHERE id = $1
+                """,
+                vm_call_id, _now(),
+            )
+            kept = await svc.keep_outstanding(
+                ob_id, rep_a,
+                KeepOutstandingRequest(call_sid=vm_sid, successful_contact=True),
+            )
+            assert kept["obligation"]["first_successful_contact_at"] is not None
+            assert kept["obligation"]["state"] == "needs_callback"
+
+            # Wrong phone/contact context is rejected even with answered status.
+            other_lead = await fx.add_lead("vm-other", phone="6155558599", owner=rep_a["operator_id"])
+            await conn.execute(
+                "UPDATE call_logs SET lead_id = $2, contact_phone = '6155558599', contact_phone_key = '6155558599', to_phone_key = '6155558599' WHERE id = $1",
+                vm_call_id, other_lead,
+            )
+            with pytest.raises(ObligationInvalid):
+                await svc.resolve(
+                    ob_id, rep_a, channel="call", source_type="call_log",
+                    source_id=vm_sid, successful_contact=True, reason="spoke",
+                )
+        finally:
+            await _extra_cleanup(conn, fx)
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_calendar_reschedule_invalidates_attempt_marker_across_away_and_back():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            rep_a = fx.user("rep-a")
+            lead_id = await fx.add_lead("cal-marker", phone="6155558504", owner=rep_a["operator_id"])
+            call_in = await fx.add_call(
+                direction="inbound", contact_type="lead", contact_id=lead_id,
+                contact_phone="6155558504", from_phone="6155558504",
+                disposition="missed", provider_status="missed", org=fx.org_id,
+            )
+            svc = CallbackService(conn)
+            ob_id = (await svc.handle_missed_inbound_call(
+                call_log_id=call_in, organization_id=fx.org_id, from_number="6155558504"
+            ))["obligation_id"]
+            d1_iso = (datetime.now(timezone.utc) - timedelta(minutes=10)).replace(microsecond=0).isoformat()
+            detail = await svc.schedule_callback(
+                ob_id, rep_a, scheduled_for=d1_iso, timezone_name="America/Chicago"
+            )
+            event_id = detail["obligation"]["scheduled_event_id"]
+            ev = await conn.fetchrow("SELECT event_time FROM events WHERE id = $1", event_id)
+            original_event_time = ev["event_time"]
+            original_scheduled_for = (await conn.fetchrow(
+                "SELECT scheduled_for FROM communication_obligations WHERE id = $1", ob_id
+            ))["scheduled_for"]
+
+            # Record a qualifying attempt for occurrence D1.
+            out_id = str(uuid.uuid4())
+            await conn.execute(
+                """
+                INSERT INTO call_logs (
+                    id, call_sid, direction, created_at, organization_id,
+                    lead_id, contact_phone, contact_phone_key, provider_status,
+                    initiated_by_operator_id
+                ) VALUES ($1,$2,'outbound',$3,$4,$5,'6155558504','6155558504','initiated',$6)
+                """,
+                out_id, f"CA-cal-{fx.tag}", _now(), fx.org_id, lead_id, rep_a["operator_id"],
+            )
+            await svc.record_callback_attempt(
+                obligation_id=ob_id, call_log_id=out_id,
+                call_sid=f"CA-cal-{fx.tag}", actor_operator_id=rep_a["operator_id"],
+                organization_id=fx.org_id,
+            )
+            marker = await conn.fetchval(
+                "SELECT last_attempt_scheduled_for FROM communication_obligations WHERE id = $1", ob_id
+            )
+            assert marker == original_scheduled_for
+
+            # Calendar reschedule away invalidates marker.
+            from zoneinfo import ZoneInfo
+            future_local = (datetime.now(timezone.utc) + timedelta(hours=3)).astimezone(
+                ZoneInfo("America/Chicago")
+            ).replace(tzinfo=None).isoformat(timespec="seconds")
+            events = EventService(conn)
+            await events.update_event(
+                event_id, UpdateEventRequest(event_time=future_local, timezone="America/Chicago"),
+                organization_id=fx.org_id, actor_operator_id=rep_a["operator_id"],
+            )
+            ob = await conn.fetchrow(
+                "SELECT scheduled_for, last_attempt_scheduled_for FROM communication_obligations WHERE id = $1",
+                ob_id,
+            )
+            assert ob["scheduled_for"] != original_scheduled_for
+            assert ob["last_attempt_scheduled_for"] is None
+
+            # Calendar reschedule back to the original deadline must not resurrect old attempt.
+            await events.update_event(
+                event_id, UpdateEventRequest(event_time=original_event_time, timezone="America/Chicago"),
+                organization_id=fx.org_id, actor_operator_id=rep_a["operator_id"],
+            )
+            ob_back = await conn.fetchrow(
+                "SELECT scheduled_for, last_attempt_scheduled_for FROM communication_obligations WHERE id = $1",
+                ob_id,
+            )
+            assert ob_back["scheduled_for"] == original_scheduled_for
+            assert ob_back["last_attempt_scheduled_for"] is None
+            from callbacks.schemas import KeepOutstandingRequest
+
+            kept = await svc.keep_outstanding(
+                ob_id, rep_a, KeepOutstandingRequest(successful_contact=False)
+            )
+            assert kept["obligation"]["state"] == "scheduled"
         finally:
             await _extra_cleanup(conn, fx)
             await fx.cleanup()

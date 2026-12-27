@@ -55,6 +55,10 @@ class ScheduleCallbackRequest(BaseModel):
     successful_contact: bool = Field(
         False, description="Employee confirms successful human contact occurred before scheduling next"
     )
+    successful_contact_call_sid: Optional[str] = Field(
+        None,
+        description="Optional supporting call SID/id used to validate successful human contact evidence",
+    )
 
     @field_validator("scheduled_for", "timezone", mode="before")
     @classmethod

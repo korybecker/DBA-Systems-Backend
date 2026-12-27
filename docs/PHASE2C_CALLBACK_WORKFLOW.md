@@ -14,6 +14,8 @@ remain untouched and update 096 is additive.
   (`confirmed_at`, `released_by_operator_id`, `release_notes`), scheduled-attempt
   occurrence marker (`last_attempt_scheduled_for`), and missing sticky caller-ID
   columns on leads/agents used by the real outbound dialing path.
+- Migration 098 (second correction pass): atomic outbound initiation marker
+  (`contact_reservations.initiation_call_sid`, `initiation_started_at`).
 - Backend callbacks domain (`backend/callbacks/`): authorized lifecycle mutations
   (claim/assign/release/schedule/reschedule/cancel/note/resolve/dismiss/reopen),
   association/correction/creation, persistent phone classifications, forwarded-call
@@ -230,23 +232,80 @@ Rollback is a controlled emergency action, not a data deletion.
    records `released_by_operator_id`, `release_reason='management_stale_release'`, and notes.
    Linked callback obligations also receive a `state_changed` audit event.
 
+
+## Second correction-pass hardening (follow-up review)
+
+- **Inbound supersedes unused outbound holds:** `ReservationService.ensure_inbound_hold`
+  locks matching active reservations. Confirmed live calls and an outbound initiation
+  already underway are preserved; an UNUSED campaign/direct/prepare hold (no call SID,
+  not confirmed, no initiation marker) is converted in place into confirmed inbound
+  protection (purpose `inbound`, inbound operator/call SID, `confirmed_at`). The previous
+  holder's later outbound request conflicts before any provider customer leg. Overlapping
+  initiation is treated as active and preserved.
+- **Atomic outbound initiation claim:** every provider customer leg (Twilio
+  `prepare_outbound_call` and mock-call bootstrap) calls
+  `ReservationService.begin_outbound_initiation` in a short transaction BEFORE the
+  external provider request, then commits; no DB transaction is held across provider
+  network I/O. Only one request can transition a reservation into
+  `initiation_call_sid`/`initiation_started_at`; competing requests (including the same
+  operator) conflict. Legitimate campaign/prepare holds transition cleanly for their
+  owner. Duplicate requests for the same provider/agent `call_sid` are idempotent
+  (`duplicate_in_progress`/`already_confirmed`) and return existing conference TwiML
+  without dialing another customer leg. Provider failure releases the unconfirmed hold
+  by reservation id, clearing initiation markers so retries work; confirmed active calls
+  remain protected.
+- **Centralized successful-contact evidence:** new `callbacks/contact_evidence.py` is used
+  by Resolve, Keep Outstanding, Schedule Next/Reschedule, and callback completion paths.
+  Supporting call evidence must match organization, callback phone/normalized phone key,
+  and contact context; explicitly identified voicemail drops (`No Answer (VM Drop)`,
+  voicemail), known machine dispositions, failed/busy/no-answer/missed/canceled/ringing/
+  queued calls, and unconfirmed forwarding are rejected even when
+  `successful_contact=True`. Provider completion/browser acceptance alone never records
+  success; explicit employee confirmation remains required for legitimate conversations.
+  `KeepOutstandingRequest` for voice/resolve validates the supporting `call_sid`; Schedule
+  Next carries an optional `successful_contact_call_sid` for validation.
+- **Prompt note preservation:** Schedule Next stores the internal note, supporting call
+  SID, and explicit-contact flag in an in-memory signal
+  (`frontend/src/hooks/callbackPromptContext.ts`), never in URL parameters; Calls consumes
+  it to prefill the Schedule modal notes and submit supporting call evidence.
+- **Calendar attempt-marker invalidation:** Event/Calendar reschedule synchronization sets
+  `last_attempt_scheduled_for = NULL` whenever the linked deadline changes, matching the
+  dedicated scheduling service. Rescheduling away from and back to the original deadline
+  cannot reuse an old attempt.
+
+### Second-pass regression tests
+
+- `test_phase2c_corrections_db.py` now reproduces via actual telephony/mocked provider
+  participant creation:
+  inbound answer superseding an unused campaign reservation; two overlapping same-operator
+  outbound requests with delayed provider response (distinct call SIDs) plus duplicate
+  same-call-SID idempotency; failed provider initiation preserving schedule/releasing
+  hold; voicemail-drop/negative-evidence rejection across Keep Outstanding, Resolve and
+  Schedule Next with a legitimate answered-call positive case and wrong-context rejection;
+  Calendar reschedule invalidating the attempt marker away and back.
+- Frontend: `CallbackResolutionPrompt.test.tsx` verifies notes/call context are preserved
+  in memory and absent from URL; `CallbackActionModals.test.tsx` verifies preserved note
+  prefill and supporting call SID submission.
+
 ## Verification status (kept distinct)
 
 ### Automated verification run in development
 
-- Backend (correction pass final): full `pytest` suite (all `test_*.py`, paid keys blanked,
-  dummy secrets) — **1231 passed, 242 warnings in 420.48s**, including 27 Phase 2C tests in
-  `test_phase2c_callbacks_db.py`, `test_phase2c_telephony_db.py`, and
-  `test_phase2c_corrections_db.py` covering universal reservations (callback/manual/campaign/
-  inbound/shared-phone), confirmed-call release protection, management stale release,
-  attempted-schedule occurrence rules, failed provider initiation, inbound scope routing,
-  unknown-callback assignee preference, activation disabled/enabled/rollback, timezone/DST
-  unchanged-reschedule preservation, legacy reconciliation, signed webhook sequences and
-  concurrent workers/claims.
-- Frontend (correction pass final): `npx tsc --noEmit --pretty false`, `npm run test:run`
-  — **73 files / 521 tests passed** (including new CallbackResolutionPrompt explicit-contact
-  tests, CallbackWorkspace usability/rollback tests, CallbackActionModals timezone/default
-  success tests), `npm run build` passed.
+- Backend (second correction pass final): full `pytest` suite (all `test_*.py`, paid keys
+  blanked, dummy secrets) — **1235 passed, 242 warnings in 446.80s**, including 31 Phase 2C
+  tests in `test_phase2c_callbacks_db.py`, `test_phase2c_telephony_db.py`, and
+  `test_phase2c_corrections_db.py` covering universal reservations, inbound supersede of
+  unused campaign holds, overlapping same-operator outbound initiation with delayed mocked
+  provider responses and duplicate-call-SID idempotency, centralized successful-contact
+  evidence (voicemail drop/negative rejection + legitimate positive), calendar attempt-
+  marker invalidation away/back, confirmed-call release protection, management stale
+  release, occurrence rules, inbound scope routing, activation disabled/enabled/rollback,
+  timezone/DST, legacy reconciliation, signed webhook sequences and concurrent workers.
+- Frontend (second correction pass final): `npx tsc --noEmit --pretty false`, `npm run test:run`
+  — **73 files / 522 tests passed** (including CallbackResolutionPrompt explicit-contact and
+  in-memory Schedule Next note preservation tests, CallbackWorkspace usability/rollback
+  tests, CallbackActionModals timezone/default-success/note-prefill/supporting-call-SID
+  tests), `npm run build` passed.
 - Local QA dataset: `backend/scripts/seed_phase2_qa.py`; Playwright dev login and Calls
   workspace exercise with mocked communications (no real calls/texts/emails).
 

@@ -117,6 +117,34 @@ class ReservationService:
         label = _PURPOSE_LABELS.get(purpose or "contact", "handling this contact")
         return f"{holder_name} is currently {label}. Refresh to see the latest state."
 
+    async def _find_active_rows(
+        self,
+        conn,
+        *,
+        organization_id: Optional[str],
+        pk: Optional[str],
+        entity_type: Optional[str],
+        entity_id: Optional[str],
+        for_update: bool = False,
+    ) -> list[dict]:
+        etype = entity_type if entity_type in _VALID_ENTITY_TYPES else None
+        eid = str(entity_id) if etype and entity_id else None
+        rows = await conn.fetch(
+            f"""
+            SELECT * FROM contact_reservations
+            WHERE status = 'active'
+              AND COALESCE(organization_id, '') = COALESCE($1, '')
+              AND (
+                  ($2::TEXT IS NOT NULL AND phone_key = $2)
+                  OR ($3::TEXT IS NOT NULL AND entity_type = $3 AND entity_id = $4)
+              )
+            ORDER BY confirmed_at NULLS LAST, acquired_at ASC
+            {'FOR UPDATE' if for_update else ''}
+            """,
+            organization_id, pk, etype, eid,
+        )
+        return [dict(r) for r in rows or []]
+
     async def _find_active(
         self,
         conn,
@@ -125,27 +153,151 @@ class ReservationService:
         pk: Optional[str],
         entity_type: Optional[str],
         entity_id: Optional[str],
+        for_update: bool = False,
     ) -> Optional[dict]:
-        params: list[Any] = [organization_id, pk]
-        entity_clause = ""
-        if entity_type in _VALID_ENTITY_TYPES and entity_id:
-            params.extend([entity_type, entity_id])
-            entity_clause = " OR (entity_type = $3 AND entity_id = $4)"
-        row = await conn.fetchrow(
-            f"""
-            SELECT * FROM contact_reservations
-            WHERE status = 'active'
-              AND COALESCE(organization_id, '') = COALESCE($1, '')
-              AND (
-                  ($2::TEXT IS NOT NULL AND phone_key = $2)
-                  {entity_clause}
-              )
-            ORDER BY confirmed_at NULLS LAST, acquired_at ASC
-            LIMIT 1
-            """,
-            *params,
+        rows = await self._find_active_rows(
+            conn, organization_id=organization_id, pk=pk,
+            entity_type=entity_type, entity_id=entity_id,
+            for_update=for_update,
         )
-        return dict(row) if row else None
+        return rows[0] if rows else None
+
+    async def begin_outbound_initiation(
+        self,
+        *,
+        organization_id: Optional[str],
+        operator_id: str,
+        phone: Optional[str],
+        call_sid: str,
+        entity_type: Optional[str] = None,
+        entity_id: Optional[str] = None,
+        purpose: str = "direct",
+        obligation_id: Optional[str] = None,
+        ttl_seconds: int = DEFAULT_RESERVATION_TTL_SECONDS,
+    ) -> dict:
+        """Atomically acquire/transition a reservation for ONE provider initiation.
+
+        Must be called before the provider customer leg is created. The short DB
+        transaction ends before external provider calls. A reservation can be
+        claimed for initiation only once; competing requests (including the same
+        operator) get conflict, unless they are an idempotent duplicate for the
+        same provider/agent `call_sid`, which returns duplicate/already_confirmed
+        without initiating another leg. Campaign/prepare holds transition cleanly
+        for their owner; failed provider initiation releases the hold separately.
+        """
+        pk = phone_key(phone) if phone else None
+        if not pk and not (entity_type in _VALID_ENTITY_TYPES and entity_id):
+            raise ObligationInvalid("A phone number or contact is required to reserve dialing")
+        if not operator_id:
+            raise ObligationForbidden("An active operator is required to reserve dialing")
+        if not call_sid:
+            raise ObligationInvalid("A provider/agent call SID is required to begin dialing")
+        etype = entity_type if entity_type in _VALID_ENTITY_TYPES else None
+        eid = str(entity_id) if etype and entity_id else None
+
+        async def _run() -> dict:
+            async with transaction(self.db) as conn:
+                await self.release_expired(conn, organization_id)
+                rows = await self._find_active_rows(
+                    conn, organization_id=organization_id, pk=pk,
+                    entity_type=etype, entity_id=eid, for_update=True,
+                )
+                now = _now_iso()
+                expires = self._utc_after(ttl_seconds)
+                if rows:
+                    # Confirmed active calls are preserved. Only exact duplicate
+                    # provider requests for the same call_sid are idempotent.
+                    confirmed_rows = [r for r in rows if r.get("confirmed_at")]
+                    if confirmed_rows:
+                        for r in confirmed_rows:
+                            if r.get("call_sid") == call_sid:
+                                return {"status": "already_confirmed", "reservation": r}
+                        holder = await self._holder_name(conn, confirmed_rows[0].get("operator_id"))
+                        raise ObligationConflict(
+                            self._conflict_message(holder, confirmed_rows[0].get("purpose"))
+                        )
+                    initiating_rows = [r for r in rows if r.get("initiation_call_sid")]
+                    if initiating_rows:
+                        for r in initiating_rows:
+                            if r.get("initiation_call_sid") == call_sid:
+                                return {"status": "duplicate_in_progress", "reservation": r}
+                        holder = await self._holder_name(conn, initiating_rows[0].get("operator_id"))
+                        raise ObligationConflict(
+                            self._conflict_message(holder, initiating_rows[0].get("purpose"))
+                        )
+                    # Unused reservations: only the owning operator can transition
+                    # a compatible campaign/direct/contact hold or its callback hold.
+                    for r in rows:
+                        same_phone = not r.get("phone_key") or not pk or r.get("phone_key") == pk
+                        same_entity = bool(
+                            etype and r.get("entity_type") == etype
+                            and str(r.get("entity_id") or "") == str(eid)
+                        )
+                        same_obligation = bool(
+                            obligation_id and r.get("obligation_id") == obligation_id
+                        )
+                        compatible_purpose = (
+                            not obligation_id
+                            and r.get("purpose") in ("campaign", "direct", "contact")
+                        )
+                        if (
+                            r.get("operator_id") == operator_id
+                            and same_phone
+                            and (same_obligation or compatible_purpose or same_entity)
+                        ):
+                            updated = await conn.fetchrow(
+                                """
+                                UPDATE contact_reservations
+                                SET initiation_call_sid = $2,
+                                    initiation_started_at = $3,
+                                    expires_at = $4,
+                                    phone_key = COALESCE(phone_key, $5),
+                                    purpose = CASE
+                                        WHEN $6::TEXT IS NOT NULL THEN $7
+                                        ELSE purpose END,
+                                    obligation_id = COALESCE($6, obligation_id)
+                                WHERE id = $1 AND status = 'active'
+                                  AND confirmed_at IS NULL
+                                  AND initiation_call_sid IS NULL
+                                RETURNING *
+                                """,
+                                r["id"], call_sid, now, expires, pk,
+                                obligation_id, purpose,
+                            )
+                            if updated is None:
+                                raise ObligationConflict(
+                                    "This reservation is already being initiated by another request"
+                                )
+                            return {"status": "initiated", "reservation": dict(updated)}
+                    holder = await self._holder_name(conn, rows[0].get("operator_id"))
+                    raise ObligationConflict(
+                        self._conflict_message(holder, rows[0].get("purpose"))
+                    )
+
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO contact_reservations (
+                        id, organization_id, entity_type, entity_id, phone_key,
+                        operator_id, call_sid, status, acquired_at, expires_at,
+                        purpose, obligation_id, initiation_call_sid,
+                        initiation_started_at
+                    ) VALUES ($1,$2,$3,$4,$5,$6,NULL,'active',$7,$8,$9,$10,$11,$7)
+                    RETURNING *
+                    """,
+                    str(uuid.uuid4()), organization_id, etype, eid, pk,
+                    operator_id, now, expires, purpose, obligation_id, call_sid,
+                )
+                return {"status": "initiated", "reservation": dict(row)}
+
+        # A concurrent first-time insert may race on the unique active-phone /
+        # entity index; retry once after the winning transaction commits so the
+        # loser sees duplicate/already-confirmed or conflict deterministically.
+        try:
+            return await _run()
+        except Exception as exc:
+            if "unique" not in str(exc).lower() and "duplicate" not in str(exc).lower():
+                raise
+            return await _run()
 
     async def acquire_outbound(
         self,
@@ -297,8 +449,11 @@ class ReservationService:
                     UPDATE contact_reservations
                     SET call_sid = COALESCE(call_sid, $2),
                         confirmed_at = COALESCE(confirmed_at, $3),
+                        initiation_call_sid = COALESCE(initiation_call_sid, $2),
+                        initiation_started_at = COALESCE(initiation_started_at, $3),
                         expires_at = $4
                     WHERE id = $1 AND status = 'active'
+                      AND (initiation_call_sid IS NULL OR initiation_call_sid = $2)
                     RETURNING *
                     """,
                     reservation_id, call_sid, now, expires,
@@ -325,8 +480,11 @@ class ReservationService:
                 UPDATE contact_reservations
                 SET call_sid = COALESCE(call_sid, $1),
                     confirmed_at = COALESCE(confirmed_at, $2),
+                    initiation_call_sid = COALESCE(initiation_call_sid, $1),
+                    initiation_started_at = COALESCE(initiation_started_at, $2),
                     expires_at = $3
                 WHERE {' AND '.join(clauses)}
+                  AND (initiation_call_sid IS NULL OR initiation_call_sid = $1)
                 RETURNING *
                 """,
                 *params,
@@ -352,44 +510,80 @@ class ReservationService:
     ) -> Optional[dict]:
         """Protect a phone/contact during any answered inbound call.
 
-        Runs even when no callback obligation matches. If an outbound/other
-        active reservation already protects the phone, inbound answer is not
-        blocked and that existing protection remains in force.
+        - Preserves genuinely active calls (confirmed live calls) and an
+          outbound initiation already in progress.
+        - Supersedes UNUSED outbound reservations (campaign/direct/prepare
+          holds with no call_sid/confirmed/initiation marker) so the inbound
+          conversation owns confirmed phone/contact protection and the previous
+          holder cannot later initiate a conflicting outbound customer leg.
+        - Creates a confirmed inbound hold even when no callback matches.
         """
         pk = phone_key(phone) if phone else None
         if not pk and not (contact_type in _VALID_ENTITY_TYPES and contact_id):
             return None
         etype = contact_type if contact_type in _VALID_ENTITY_TYPES else None
         eid = str(contact_id) if etype and contact_id else None
-        existing = await self._find_active(
+        now = _now_iso()
+        expires = self._utc_after(CONFIRMED_CALL_RESERVATION_SECONDS)
+        await self.release_expired(conn, organization_id)
+        rows = await self._find_active_rows(
+            conn, organization_id=organization_id, pk=pk,
+            entity_type=etype, entity_id=eid, for_update=True,
+        )
+        if rows:
+            # Preserve active calls and initiation already underway; they may
+            # represent another live conversation on the same phone.
+            for r in rows:
+                if r.get("confirmed_at") or r.get("initiation_call_sid"):
+                    return r
+            # Supersede an unused outbound hold (campaign/manual/prepare) by
+            # converting the same row into confirmed inbound protection.
+            target = rows[0]
+            updated = await conn.fetchrow(
+                """
+                UPDATE contact_reservations
+                SET operator_id = $2,
+                    call_sid = $3,
+                    confirmed_at = $4,
+                    initiation_call_sid = NULL,
+                    initiation_started_at = NULL,
+                    expires_at = $5,
+                    purpose = 'inbound',
+                    obligation_id = COALESCE($6, obligation_id),
+                    phone_key = COALESCE(phone_key, $7)
+                WHERE id = $1 AND status = 'active'
+                  AND confirmed_at IS NULL
+                  AND initiation_call_sid IS NULL
+                RETURNING *
+                """,
+                target["id"], operator_id, call_sid, now, expires,
+                obligation_id, pk,
+            )
+            if updated is not None:
+                return dict(updated)
+            return await self._find_active(
+                conn, organization_id=organization_id, pk=pk,
+                entity_type=etype, entity_id=eid,
+            )
+        row = await conn.fetchrow(
+            """
+            INSERT INTO contact_reservations (
+                id, organization_id, entity_type, entity_id, phone_key,
+                operator_id, call_sid, status, acquired_at, expires_at,
+                purpose, obligation_id, confirmed_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,$9,'inbound',$10,$8)
+            ON CONFLICT DO NOTHING
+            RETURNING *
+            """,
+            str(uuid.uuid4()), organization_id, etype, eid, pk,
+            operator_id, call_sid, now, expires, obligation_id,
+        )
+        if row is not None:
+            return dict(row)
+        return await self._find_active(
             conn, organization_id=organization_id, pk=pk,
             entity_type=etype, entity_id=eid,
         )
-        if existing:
-            return existing
-        now = _now_iso()
-        expires = self._utc_after(CONFIRMED_CALL_RESERVATION_SECONDS)
-        try:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO contact_reservations (
-                    id, organization_id, entity_type, entity_id, phone_key,
-                    operator_id, call_sid, status, acquired_at, expires_at,
-                    purpose, obligation_id, confirmed_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,$9,'inbound',$10,$8)
-                RETURNING *
-                """,
-                str(uuid.uuid4()), organization_id, etype, eid, pk,
-                operator_id, call_sid, now, expires, obligation_id,
-            )
-            return dict(row)
-        except Exception as exc:
-            if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
-                return await self._find_active(
-                    conn, organization_id=organization_id, pk=pk,
-                    entity_type=etype, entity_id=eid,
-                )
-            raise
 
     async def release_unused(
         self,
@@ -406,10 +600,12 @@ class ReservationService:
                 """
                 UPDATE contact_reservations
                 SET status = 'released', released_at = $1, release_reason = $2,
-                    released_by_operator_id = $3
+                    released_by_operator_id = $3,
+                    initiation_call_sid = NULL, initiation_started_at = NULL
                 WHERE status = 'active'
                   AND confirmed_at IS NULL
                   AND call_sid IS NULL
+                  AND initiation_call_sid IS NULL
                   AND ($3::TEXT IS NULL OR operator_id = $3)
                   AND ($4::TEXT IS NULL OR obligation_id = $4)
                   AND ($5::TEXT IS NULL OR id = $5)
@@ -444,7 +640,8 @@ class ReservationService:
             await conn.execute(
                 """
                 UPDATE contact_reservations
-                SET status = 'released', released_at = $1, release_reason = $2
+                SET status = 'released', released_at = $1, release_reason = $2,
+                    initiation_call_sid = NULL, initiation_started_at = NULL
                 WHERE id = $3 AND status = 'active'
                   AND confirmed_at IS NULL AND call_sid IS NULL
                 """,
@@ -464,8 +661,10 @@ class ReservationService:
                 """
                 UPDATE contact_reservations
                 SET status = 'released', released_at = COALESCE(released_at, $1),
-                    release_reason = $2
-                WHERE call_sid = $3 AND status = 'active'
+                    release_reason = $2,
+                    initiation_call_sid = NULL, initiation_started_at = NULL
+                WHERE (call_sid = $3 OR initiation_call_sid = $3)
+                  AND status = 'active'
                 """,
                 now, reason, call_sid,
             )
@@ -539,6 +738,14 @@ class ReservationService:
                     "This reservation belongs to a confirmed live call and cannot be force-released"
                 )
             expires = res.get("expires_at")
+            if (
+                not res.get("confirmed_at")
+                and res.get("initiation_call_sid")
+                and expires and expires > now
+            ):
+                raise ObligationConflict(
+                    "This reservation is in the middle of an outbound initiation and cannot be force-released"
+                )
             if res.get("confirmed_at") and expires and expires > now:
                 raise ObligationConflict(
                     "Confirmed reservations cannot be force-released before expiry"

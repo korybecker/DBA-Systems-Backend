@@ -1340,6 +1340,7 @@ class CallService:
         # applicable entity-level protection BEFORE initiating any customer leg
         # (campaign, direct/manual, callback return, or unlinked/legacy bridge).
         reservation_id: str | None = None
+        reservation_init_status = "none"
         reservation_service = ReservationService(db)
         if dial_phone:
             res_operator = (
@@ -1360,17 +1361,21 @@ class CallService:
                 "callback" if callback_obligation_id
                 else ("campaign" if dial_mode == "queue" else "direct")
             )
+            initiation_sid = call_sid or f"preinit-{uuid.uuid4()}"
             try:
-                reservation = await reservation_service.acquire_outbound(
+                begin_result = await reservation_service.begin_outbound_initiation(
                     organization_id=res_org,
                     operator_id=res_operator,
                     phone=dial_phone,
+                    call_sid=initiation_sid,
                     entity_type=res_entity_type,
                     entity_id=str(res_entity_id) if res_entity_id else None,
                     purpose=res_purpose,
                     obligation_id=callback_obligation_id,
                 )
+                reservation = begin_result["reservation"]
                 reservation_id = reservation["id"]
+                reservation_init_status = begin_result["status"]
             except ObligationConflict:
                 logger.warning(
                     "[BLOCKED] Outbound call rejected: active dialing reservation conflict (CallSid: %s)",
@@ -1385,6 +1390,30 @@ class CallService:
                 )
                 await _release_cb_reservation("reservation_error")
                 return SCOPE_REJECT_TWIML
+
+            if reservation_init_status in ("duplicate_in_progress", "already_confirmed"):
+                # Idempotent duplicate provider/browser request for the same
+                # call SID: never dial a second customer leg. Join the existing
+                # conference when the original request already created it.
+                existing_session = await db.fetchrow(
+                    """
+                    SELECT id FROM active_call_sessions
+                    WHERE agent_call_sid = $1 AND status = 'active' AND deleted_at IS NULL
+                    ORDER BY started_at DESC LIMIT 1
+                    """,
+                    call_sid,
+                )
+                if existing_session:
+                    conf_name = f"conf_{existing_session['id']}"
+                    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Dial>
+        <Conference startConferenceOnEnter="true" endConferenceOnExit="true" waitUrl="" beep="false">
+            {conf_name}
+        </Conference>
+    </Dial>
+</Response>"""
+                return self._empty_twiml()
 
         # 4. Final Fallback if unlinked call
         if not caller_id:
@@ -3532,15 +3561,19 @@ class CallService:
         mock_reservation = None
         try:
             if contact_phone or lead_id or agent_id or buyer_id or callback_obligation_id:
-                mock_reservation = await reservation_service.acquire_outbound(
+                begin_mock = await reservation_service.begin_outbound_initiation(
                     organization_id=organization_id,
                     operator_id=str(operator_uuid or operator_id or "system"),
                     phone=contact_phone,
+                    call_sid=call_sid,
                     entity_type=("lead" if lead_id else ("agent" if agent_id else ("buyer" if buyer_id else None))),
                     entity_id=str(lead_id or agent_id or buyer_id) if (lead_id or agent_id or buyer_id) else None,
                     purpose="callback" if callback_obligation_id else "direct",
                     obligation_id=callback_obligation_id,
                 )
+                if begin_mock["status"] not in ("initiated", "already_confirmed"):
+                    raise ObligationConflict("This number is already being dialed by another request")
+                mock_reservation = begin_mock["reservation"]
         except Exception:
             if callback_obligation_id and callback_user:
                 await CallbackService(self.db).release_reservation_for_operator(
@@ -3602,6 +3635,8 @@ class CallService:
             """
             UPDATE call_logs
             SET provider_status = 'completed',
+                duration = GREATEST(COALESCE(duration, 0), 1),
+                answered_at = COALESCE(answered_at, $2),
                 ended_at = COALESCE(ended_at, $2)
             WHERE call_sid = $1
             """,

@@ -20,6 +20,7 @@ from communications.obligations import (
     _now_iso,
 )
 from core.db import transaction
+from callbacks.contact_evidence import validate_successful_contact_call
 
 
 def _parse_iso(value: Optional[str]) -> Optional[datetime]:
@@ -96,6 +97,7 @@ class SchedulingMixin:
         notes: Optional[str] = None,
         assigned_operator_id: Optional[str] = None,
         successful_contact: bool = False,
+        successful_contact_call_sid: Optional[str] = None,
         reschedule: bool = False,
     ) -> dict:
         ctx = await self._ctx(current_user)
@@ -115,6 +117,18 @@ class SchedulingMixin:
             if info["is_restricted"]:
                 raise ObligationConflict("This callback is restricted and cannot be scheduled for outbound communication")
             self._require_act(ctx, ob)
+            if successful_contact and successful_contact_call_sid:
+                evidence_call = await conn.fetchrow(
+                    """
+                    SELECT * FROM call_logs
+                    WHERE (call_sid = $1 OR id = $1)
+                      AND ($2::TEXT IS NULL OR organization_id = $2)
+                    """,
+                    successful_contact_call_sid, ob.get("organization_id"),
+                )
+                validate_successful_contact_call(
+                    dict(evidence_call) if evidence_call else None, ob
+                )
             state = ob.get("state")
             if reschedule:
                 if state != "scheduled":

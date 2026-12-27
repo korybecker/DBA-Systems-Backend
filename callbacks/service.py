@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from calls.service import CallService, CallsForbidden, CallsNotFound
 from callbacks.reservations import ReservationService
+from callbacks.contact_evidence import _validate_call_context, validate_successful_contact_call
 from callbacks.scheduling import (
     SchedulingMixin,
     _parse_aware_utc,
@@ -1481,9 +1482,7 @@ class CallbackService(SchedulingMixin, NotificationMixin, LegacyReconciliationMi
             if row is None:
                 raise ObligationInvalid("Supporting call log was not found")
             row = dict(row)
-            call_phone = row.get("contact_phone_key") or row.get("from_phone_key") or row.get("to_phone_key")
-            if call_phone and ob.get("phone_key") and call_phone != ob["phone_key"]:
-                raise ObligationInvalid("Supporting call does not match this callback's phone number")
+            _validate_call_context(row, ob)
             return {"source_type": "call_log", "source_id": row["id"], "row": row}
         if source_type == "sms_message":
             row = await conn.fetchrow(
@@ -1505,12 +1504,12 @@ class CallbackService(SchedulingMixin, NotificationMixin, LegacyReconciliationMi
         raise ObligationInvalid("Unsupported resolution source type")
 
     def _call_evidence_allows_success(self, call: dict) -> bool:
-        """Employee confirmation is sufficient evidence unless the linked call is
-        explicitly classified as forwarded-unconfirmed or voicemail (technical
-        connections that must not count as successful human contact)."""
+        """Retained compatibility shim; lifecycle paths call validate_successful_contact_call."""
         if not call:
             return True
-        return call.get("inbound_handling") not in ("forwarded_unconfirmed", "voicemail")
+        return str(call.get("inbound_handling") or "").lower() not in (
+            "forwarded_unconfirmed", "voicemail", "missed"
+        )
 
     async def resolve(
         self,
@@ -1538,10 +1537,7 @@ class CallbackService(SchedulingMixin, NotificationMixin, LegacyReconciliationMi
                 self._require_act(ctx, ob)
             validated_source = await self._validate_resolution_source(conn, ob, source_type, source_id)
             if successful_contact and validated_source and source_type == "call_log":
-                if not self._call_evidence_allows_success(validated_source["row"]):
-                    raise ObligationInvalid(
-                        "That call does not provide evidence of a successful human conversation"
-                    )
+                validate_successful_contact_call(validated_source["row"], ob)
             now = _now_iso()
             resolved_channel = channel if channel in (
                 "call", "sms", "email", "internal", "in_person", "other", "manual"
@@ -3240,19 +3236,14 @@ class CallbackService(SchedulingMixin, NotificationMixin, LegacyReconciliationMi
             if req.successful_contact and req.call_sid:
                 evidence_call = await conn.fetchrow(
                     """
-                    SELECT inbound_handling, direction FROM call_logs
+                    SELECT * FROM call_logs
                     WHERE call_sid = $1 AND organization_id = $2
                     """,
                     req.call_sid, ob.get("organization_id"),
                 )
-                if evidence_call is None:
-                    raise ObligationInvalid("Supporting call was not found for this callback")
-                if evidence_call.get("inbound_handling") in (
-                    "forwarded_unconfirmed", "forwarded_confirmed", "voicemail"
-                ):
-                    raise ObligationInvalid(
-                        "Voicemail or forwarded-unconfirmed calls cannot confirm successful human contact"
-                    )
+                validate_successful_contact_call(
+                    dict(evidence_call) if evidence_call else None, ob
+                )
             if req.successful_contact and ob.get("state") in ("needs_callback", "scheduled"):
                 await conn.execute(
                     """
@@ -3623,6 +3614,7 @@ class CallbackService(SchedulingMixin, NotificationMixin, LegacyReconciliationMi
                 UPDATE communication_obligations
                 SET scheduled_for = $2,
                     overdue_notified_at = NULL,
+                    last_attempt_scheduled_for = NULL,
                     last_activity_at = $3,
                     updated_at = $3
                 WHERE id = $1

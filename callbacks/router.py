@@ -349,7 +349,9 @@ async def schedule_callback(
             scheduled_for=req.scheduled_for, timezone_name=req.timezone,
             event_id=req.event_id, notes=req.notes,
             assigned_operator_id=req.assigned_operator_id,
-            successful_contact=req.successful_contact, reschedule=False,
+            successful_contact=req.successful_contact,
+            successful_contact_call_sid=req.successful_contact_call_sid,
+            reschedule=False,
         )
     except Exception as exc:
         raise _map_error(exc, request.url.path) from exc
@@ -369,7 +371,9 @@ async def reschedule_callback(
             scheduled_for=req.scheduled_for, timezone_name=req.timezone,
             event_id=req.event_id, notes=req.notes,
             assigned_operator_id=req.assigned_operator_id,
-            successful_contact=req.successful_contact, reschedule=True,
+            successful_contact=req.successful_contact,
+            successful_contact_call_sid=req.successful_contact_call_sid,
+            reschedule=True,
         )
     except Exception as exc:
         raise _map_error(exc, request.url.path) from exc
