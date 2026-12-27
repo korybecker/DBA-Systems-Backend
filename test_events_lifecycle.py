@@ -170,8 +170,8 @@ def test_explicit_status_wins_over_reschedule_reset():
         )
 
         query, params = db.queries[0]
-        assert "status = $2" in query  # parameterized, not the CASE fallback
-        assert "CASE WHEN" not in query
+        assert "status = $" in query  # parameterized, not the CASE fallback
+        assert "status = CASE WHEN" not in query
         assert "Completed" in params
 
     asyncio.run(run())

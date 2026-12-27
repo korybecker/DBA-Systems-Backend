@@ -27,7 +27,7 @@ Metric dictionary (Task 0.5 — numerator / denominator / qualification):
 from __future__ import annotations
 
 from typing import Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 # ==============================================================================
@@ -274,3 +274,33 @@ class TeamMetricsResponse(BaseModel):
     period_start: str
     period_end: str
     operators: list[TeamOperatorRow]
+
+
+# ==============================================================================
+# /api/analytics/outcomes (Phase 2D foundational post-call outcome metrics)
+# ==============================================================================
+
+class OutcomeMetricTotals(BaseModel):
+    outbound_attempts: int = 0
+    human_contacts: int = 0
+    productive_conversations: int = 0
+    meaningful_interactions: int = 0
+    requested_callbacks: int = 0
+    successful_callbacks: int = 0
+    appointments_booked: int = 0
+    appointments_assigned: int = 0
+    appointments_completed: int = 0
+    appointment_no_shows: int = 0
+    dnc_requests: int = 0
+    wrong_numbers: int = 0
+    outstanding_required_outcomes: int = 0
+
+
+class OutcomeMetricsResponse(BaseModel):
+    period_start: str
+    period_end: str
+    totals: OutcomeMetricTotals
+    by_employee: list[dict] = Field(default_factory=list)
+    by_relationship_owner: list[dict] = Field(default_factory=list)
+    by_contact_type: list[dict] = Field(default_factory=list)
+    by_responsibility: list[dict] = Field(default_factory=list)

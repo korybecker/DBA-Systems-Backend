@@ -1825,7 +1825,7 @@ class BuyerService:
                        MAX(created_at) FILTER (WHERE direction = 'inbound') AS last_inbound_call_at,
                        COUNT(*) FILTER (WHERE direction = 'outbound') AS call_count,
                        COUNT(*) FILTER (
-                           WHERE direction = 'outbound' AND disposition = 'Answered'
+                           WHERE direction = 'outbound' AND (COALESCE(business_outcome, '') IN ('brief_contact','productive_conversation','requested_callback','not_interested','do_not_contact') OR (business_outcome IS NULL AND disposition = 'Answered'))
                        ) AS answered_count
                 FROM call_logs
                 WHERE buyer_id IS NOT NULL
@@ -2261,7 +2261,7 @@ class BuyerService:
                        MAX(created_at) FILTER (WHERE direction = 'inbound') AS last_inbound_call_at,
                        COUNT(*) FILTER (WHERE direction = 'outbound') AS call_count,
                        COUNT(*) FILTER (
-                           WHERE direction = 'outbound' AND disposition = 'Answered'
+                           WHERE direction = 'outbound' AND (COALESCE(business_outcome, '') IN ('brief_contact','productive_conversation','requested_callback','not_interested','do_not_contact') OR (business_outcome IS NULL AND disposition = 'Answered'))
                        ) AS answered_count
                 FROM call_logs
                 WHERE buyer_id = ANY($1::TEXT[])

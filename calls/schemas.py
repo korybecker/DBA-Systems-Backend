@@ -32,6 +32,14 @@ class CallItem(BaseModel):
     answered_by_operator_id: Optional[str] = None
     business_outcome: Optional[str] = None
     business_outcome_label: Optional[str] = None
+    business_outcome_source: Optional[str] = None
+    outcome_state: str = "not_required"
+    outcome_recorded_at: Optional[str] = None
+    outcome_recorded_by_operator_id: Optional[str] = None
+    outcome_recorded_by_name: Optional[str] = None
+    call_context: str = "direct"
+    can_record_outcome: bool = False
+    can_correct_outcome: bool = False
     result_code: str
     result_label: str
     legacy_disposition: Optional[str] = None
@@ -52,6 +60,7 @@ class CallListResponse(BaseModel):
     page: int
     per_page: int
     pages: int
+    outcome_required_count: int = 0
 
 
 class CallCandidate(BaseModel):
@@ -137,6 +146,7 @@ class CallDetail(BaseModel):
     recent_calls: list[CallItem] = Field(default_factory=list)
     recent_messages: list[RecentMessageItem] = Field(default_factory=list)
     associated_context: dict[str, Any] = Field(default_factory=dict)
+    linked_actions: dict[str, Any] = Field(default_factory=dict)
 
 
 class NeedsCallbackItem(BaseModel):

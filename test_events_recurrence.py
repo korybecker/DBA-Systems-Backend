@@ -391,13 +391,14 @@ def test_create_plain_event_has_no_recurrence_columns():
             CreateEventRequest(lead_id="lead-1", event_time="2026-08-19T09:00:00", notes="n"),
             organization_id="org-1",
         )
-        # Plain path inserts 14 columns (incl. buyer_id, assignee and
-        # migration-089 assigned_by/assigned_at, no recurrence), then SELECTs back.
+        # Plain path inserts 18 columns (incl. buyer_id, assignee,
+        # migration-089 assigned_by/assigned_at and migration-102 Phase 2D
+        # purpose/source/booked attribution, no recurrence), then SELECTs back.
         insert_query, params = next(
             (q, p) for q, p in db.queries if "INSERT INTO events" in q
         )
         assert "INSERT INTO events" in insert_query
-        assert len(params) == 14
+        assert len(params) == 18
         select_query, _ = next(
             (q, p) for q, p in db.queries if "recurrence_id" in q and q.lstrip().startswith("SELECT")
         )

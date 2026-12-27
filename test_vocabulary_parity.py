@@ -165,9 +165,12 @@ def test_offer_type_literal_matches_tuple():
 def test_event_status_matches_db_check():
     from events.schemas import VALID_EVENT_STATUSES
 
-    assert set(VALID_EVENT_STATUSES) == {"Pending", "Completed", "Canceled"}
+    assert set(VALID_EVENT_STATUSES) == {"Pending", "Completed", "Canceled", "No Show"}
     conn_sql = _read(os.path.join(_DB, "connection.py"))
-    assert "status IN ('Pending', 'Completed', 'Canceled')" in conn_sql
+    assert "status IN ('Pending', 'Completed', 'Canceled', 'No Show')" in conn_sql
+    m102 = _load_migration("102_phase2d_post_call_outcomes.py")
+    sql102 = " ".join(m102.get_migration_sql())
+    assert "'No Show'" in sql102
 
 
 def test_buyer_type_and_source_match_checks():

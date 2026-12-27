@@ -42,6 +42,39 @@ CALL_OUTCOMES = (
     "do_not_contact",
 )
 
+CALL_CONTEXTS = ("direct", "queue", "adhoc", "callback", "inbound")
+
+OUTCOME_STATES = ("not_required", "required", "recorded")
+OUTCOME_STATE_FILTERS = ("not_required", "required", "recorded")
+
+TECHNICAL_OUTCOMES = ("no_answer", "voicemail", "busy", "failed")
+HUMAN_OUTCOMES = (
+    "wrong_number",
+    "brief_contact",
+    "productive_conversation",
+    "requested_callback",
+    "not_interested",
+    "do_not_contact",
+)
+
+# Meaningful-interaction rules (Phase 2D decisions):
+# productive_conversation is always meaningful; requested_callback and
+# not_interested require explicit confirmation; brief_contact, wrong_number,
+# do_not_contact and technical outcomes are never meaningful.
+MEANINGFUL_DEFAULT_OUTCOMES = ("productive_conversation",)
+MEANINGFUL_CONFIRMABLE_OUTCOMES = ("requested_callback", "not_interested")
+
+OUTCOME_GUIDANCE = {
+    "brief_contact": (
+        "A live exchange without substantive business discussion - greeting, "
+        "immediate rejection, or a simple request to call later."
+    ),
+    "productive_conversation": (
+        "Substantive business information, qualification, relationship "
+        "development, or opportunity discussion."
+    ),
+}
+
 CALL_OUTCOME_LABELS = {
     "no_answer": "No Answer",
     "voicemail": "Voicemail",

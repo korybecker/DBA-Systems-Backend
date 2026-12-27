@@ -224,6 +224,7 @@ def test_calls_list_passes_query_params_and_returns_envelope(client):
         "page": 2,
         "per_page": 50,
         "pages": 0,
+        "outcome_required_count": 0,
     }
     name, kwargs = StubCallService.events[-1]
     assert name == "list"

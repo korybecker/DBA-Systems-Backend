@@ -34,6 +34,32 @@ _TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
 # against this value.
 ALL_TIME_START = "1970-01-01T00:00:00Z"
 
+# Phase 2D dual-era conversation classification:
+# - New records with a structured outcome are authoritative: only human
+#   outcomes count (Wrong Number/technical outcomes never count; duration is
+#   never used to infer a conversation).
+# - Historical rows without a structured outcome keep the legacy duration /
+#   disposition heuristic so history is preserved without fabricated outcomes.
+_DUAL_ERA_HUMAN_OUTCOMES = (
+    "'brief_contact','productive_conversation','requested_callback',"
+    "'not_interested','do_not_contact'"
+)
+_DUAL_ERA_NEGATIVE = (
+    "'No Answer','No Answer (VM Drop)','missed','busy','failed'"
+)
+_DUAL_ERA_CONVERSATION = (
+    "(CASE WHEN business_outcome IS NOT NULL "
+    f"THEN business_outcome IN ({_DUAL_ERA_HUMAN_OUTCOMES}) "
+    "ELSE (COALESCE(duration, 0) > 30 "
+    f"AND COALESCE(disposition, '') NOT IN ({_DUAL_ERA_NEGATIVE})) END)"
+)
+_DUAL_ERA_INBOUND_ANSWERED = (
+    "(CASE WHEN business_outcome IS NOT NULL "
+    f"THEN business_outcome IN ({_DUAL_ERA_HUMAN_OUTCOMES}) "
+    "ELSE (COALESCE(duration, 0) > 0 "
+    f"AND COALESCE(disposition, '') NOT IN ({_DUAL_ERA_NEGATIVE})) END)"
+)
+
 
 def _display_name(row: dict) -> str:
     """Operator display name: 'First Last', falling back to the username."""
@@ -283,32 +309,30 @@ class AnalyticsService:
                 COUNT(*) FILTER (WHERE direction = 'outbound') AS total_dials,
                 COUNT(*) FILTER (
                     WHERE direction = 'outbound'
-                      AND COALESCE(duration, 0) > 30
-                      AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                      AND {_DUAL_ERA_CONVERSATION}
                 ) AS outbound_conversations,
                 COUNT(*) FILTER (
                     WHERE direction = 'inbound'
-                      AND COALESCE(duration, 0) > 30
-                      AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                      AND {_DUAL_ERA_CONVERSATION}
                 ) AS inbound_conversations,
                 COUNT(*) FILTER (
                     WHERE direction IN ('outbound', 'inbound')
-                      AND COALESCE(duration, 0) > 30
-                      AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                      AND {_DUAL_ERA_CONVERSATION}
                 ) AS conversations,
                 COUNT(*) FILTER (
                     WHERE direction = 'inbound'
-                      AND COALESCE(duration, 0) > 0
-                      AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                      AND {_DUAL_ERA_INBOUND_ANSWERED}
                 ) AS inbound_answered,
                 COALESCE(AVG(duration) FILTER (
                     WHERE direction IN ('outbound', 'inbound')
-                      AND COALESCE(duration, 0) > 30
-                      AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                      AND {_DUAL_ERA_CONVERSATION}
                 ), 0) AS avg_conversation_seconds,
                 COUNT(*) FILTER (WHERE direction = 'inbound') AS inbound_calls,
                 COUNT(*) FILTER (WHERE direction = 'inbound' AND disposition IN ('missed', 'busy')) AS missed_inbound,
-                COUNT(*) FILTER (WHERE disposition = 'No Answer (VM Drop)') AS vm_drops
+                COUNT(*) FILTER (
+                    WHERE disposition = 'No Answer (VM Drop)'
+                       OR business_outcome = 'voicemail'
+                ) AS vm_drops
             FROM call_logs
             WHERE created_at >= $1 AND created_at < $2{calls_org}
             """,
@@ -1215,28 +1239,23 @@ class AnalyticsService:
                     COUNT(*) FILTER (WHERE direction = 'inbound') AS inbound_calls,
                     COUNT(*) FILTER (
                         WHERE direction = 'outbound'
-                          AND COALESCE(duration, 0) > 30
-                          AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                          AND {_DUAL_ERA_CONVERSATION}
                     ) AS outbound_conversations,
                     COUNT(*) FILTER (
                         WHERE direction = 'inbound'
-                          AND COALESCE(duration, 0) > 30
-                          AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                          AND {_DUAL_ERA_CONVERSATION}
                     ) AS inbound_conversations,
                     COUNT(*) FILTER (
                         WHERE direction IN ('outbound', 'inbound')
-                          AND COALESCE(duration, 0) > 30
-                          AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                          AND {_DUAL_ERA_CONVERSATION}
                     ) AS conversations,
                     COUNT(*) FILTER (
                         WHERE direction = 'inbound'
-                          AND COALESCE(duration, 0) > 0
-                          AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                          AND {_DUAL_ERA_INBOUND_ANSWERED}
                     ) AS inbound_answered,
                     COALESCE(AVG(duration) FILTER (
                         WHERE direction IN ('outbound', 'inbound')
-                          AND COALESCE(duration, 0) > 30
-                          AND COALESCE(disposition, '') NOT IN ('No Answer', 'No Answer (VM Drop)', 'missed', 'busy')
+                          AND {_DUAL_ERA_CONVERSATION}
                     ), 0) AS avg_conversation_seconds
                 FROM call_logs
                 WHERE operator_id IS NOT NULL AND created_at >= $1 AND created_at < $2{ops_org}

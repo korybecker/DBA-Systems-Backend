@@ -3590,6 +3590,8 @@ class CallbackService(SchedulingMixin, NotificationMixin, LegacyReconciliationMi
             reason = (
                 "event_completed_without_resolution"
                 if new_status == "Completed"
+                else "event_no_show"
+                if new_status == "No Show"
                 else "event_canceled"
             )
             await self._release_schedule_for_event(

@@ -186,7 +186,7 @@ async def init_database() -> None:
                 event_time TEXT NOT NULL,
                 outcome_notes TEXT,
                 status TEXT NOT NULL DEFAULT 'Pending'
-                    CHECK (status IN ('Pending', 'Completed', 'Canceled')),
+                    CHECK (status IN ('Pending', 'Completed', 'Canceled', 'No Show')),
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )

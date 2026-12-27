@@ -43,6 +43,7 @@ DISMISSAL_REASONS = (
     "already_handled",
     "no_action_required",
     "other",
+    "do_not_contact",
 )
 CALLBACK_ORIGINS = (
     "missed_inbound_call",

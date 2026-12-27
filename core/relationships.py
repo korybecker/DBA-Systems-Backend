@@ -383,6 +383,7 @@ async def record_relationship_status_history(
     trigger_source: Optional[str] = None,
     previous_next_check_in_at: Optional[str] = None,
     metadata: Optional[dict[str, Any]] = None,
+    source_call_log_id: Optional[str] = None,
     created_at: Optional[str] = None,
 ) -> None:
     """Persist one relationship-status transition audit row."""
@@ -392,9 +393,9 @@ async def record_relationship_status_history(
             id, organization_id, entity_type, entity_id,
             previous_status, new_status, reason, notes,
             changed_by_operator_id, trigger_source, metadata,
-            previous_next_check_in_at, created_at
+            previous_next_check_in_at, source_call_log_id, created_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
         """,
         str(uuid.uuid4()),
         organization_id,
@@ -408,6 +409,7 @@ async def record_relationship_status_history(
         trigger_source,
         json.dumps(metadata) if metadata else None,
         previous_next_check_in_at,
+        source_call_log_id,
         created_at or datetime.now(timezone.utc).isoformat(),
     )
 
@@ -469,6 +471,7 @@ async def apply_relationship_status_change(
     notes: Optional[str] = None,
     next_check_in_at: Any = "__unset__",
     trigger_source: str = "manual",
+    source_call_log_id: Optional[str] = None,
     now: Optional[str] = None,
 ) -> dict:
     """
@@ -602,6 +605,7 @@ async def apply_relationship_status_change(
             changed_by_operator_id=actor_operator_id,
             trigger_source=trigger_source,
             previous_next_check_in_at=previous_override,
+            source_call_log_id=source_call_log_id,
             created_at=timestamp,
         )
         if entity_type == ENTITY_AGENT:
