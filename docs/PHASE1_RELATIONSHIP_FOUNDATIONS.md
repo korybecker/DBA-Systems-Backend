@@ -1,6 +1,9 @@
 # Phase 1 — Relationship Management, Ownership and Campaign Foundations
 
-Governing migration: `backend/db/migrations/092_relationship_campaign_foundations.py` (head 091 -> 092).
+Post-Phase-1 correction migration: `backend/db/migrations/093_meaningful_interactions.py` adds the
+`contact_meaningful_interactions` record table (source_type `call`/`sms`/`manual_conversation`,
+optional source_id reference, partial unique index on (source_type, source_id) for dedupe, entity and
+org indexes). Existing databases need migration 093 applied.
 Code-level source of truth: `core/relationships.py`, `core/acquisition.py`,
 `core/departments.py`, `core/ownership.py`, `lists/memberships.py`.
 
@@ -14,7 +17,8 @@ Code-level source of truth: `core/relationships.py`, `core/acquisition.py`,
 | Relationship status | `agents.connection_status` and `buyers.relationship_status` (canonical: Cold, Nurture, Active, Dormant, Disqualified) |
 | Relationship ownership | `agents.owner_operator_id`, `buyers.assigned_representative_id`, `leads.assigned_representative_id` + `relationship_ownership_history` (`entity_type` includes `lead`) |
 | Relationship audit | `relationship_status_history` (canonical), mirrored to `agent_status_history` for agents |
-| Maintenance | Derived from status intervals + `last_meaningful_interaction_at`/`relationship_established_at` + explicit `next_check_in_at` override + pending scheduled commitments |
+| Maintenance | Derived from status intervals + `last_meaningful_interaction_at`/`relationship_established_at` + explicit `next_check_in_at` override + pending scheduled commitments classified as overdue vs upcoming (`pending_commitments`, `overdue_commitment_count`, `upcoming_commitment_count`, `next_commitment_at` = earliest upcoming only, `next_overdue_commitment_at`) |
+| Meaningful interactions | `contact_meaningful_interactions` rows referencing originating call (`call_sid`), SMS message id, or manual conversation; unique per source event; advances `last_meaningful_interaction_at` only when new and newer |
 | Operational queue / legacy pointer | legacy scalar `list_id` (kept as compatibility mechanism) |
 | Operational responsibilities | `operators.primary_department`, `operator_departments`, `operator_responsibilities` (fixed catalog mirrored in `departments`/`responsibilities`) |
 
@@ -44,8 +48,19 @@ one-way compatibility mirror below.
   A future pending event on the contact (any assignee) suppresses duplicate maintenance reminders and
   shared-dialer eligibility; overdue explicit commitments remain visible.
 - **Meaningful interaction**: explicit `POST /api/{agents|buyers}/{id}/meaningful-interaction` (optional
-  call_sid marks `call_logs.meaningful_interaction = 1`) or substantive non-keyword inbound SMS. No
-  Answer / voicemail / failed call / unanswered outbound do NOT count and never downgrade status.
+  `call_sid`, `sms_message_id`, or `source_type`+`source_id` references; otherwise manually logged
+  conversation) or substantive non-keyword inbound SMS (recorded with the SMS message id). Duplicate
+  records from the same underlying call/SMS event are ignored and do not move maintenance timestamps.
+  No Answer / voicemail / failed call / unanswered outbound do NOT count and never downgrade status.
+- **Shared dialer eligibility**: shared mode only ever exposes unassigned **Cold** contacts (agents and
+  buyers). Unassigned Nurture/Active/Dormant relationships stay discoverable/filterable and are
+  available via deliberate reassignment, Mine/Coverage or reactivation; ownership removal never changes
+  relationship status. Seller prospects (leads) have no relationship lifecycle and keep
+  `assigned_representative_id IS NULL` shared eligibility.
+- **Concurrency**: dialer queue selection never checks list-claim ownership; two representatives can
+  work the same campaign concurrently (claims remain administrative metadata). Contact-level
+  reservations, pending commitments, retry windows, DNC, disqualification and ownership filters apply
+  across overlapping campaign memberships.
 
 ## Campaign membership
 
@@ -67,7 +82,9 @@ one-way compatibility mirror below.
 
 - `GET /api/relationships/config`
 - `PATCH /api/agents/{id}/relationship`, `GET /api/agents/{id}/relationship-history`,
-  `POST /api/agents/{id}/meaningful-interaction`
+  `POST /api/agents/{id}/meaningful-interaction` (now accepts `call_sid`, `sms_message_id`,
+  `source_type`, `source_id`, `occurred_at`; response includes `meaningful_interactions`,
+  `pending_commitments`, over/upcoming commitment counts and next upcoming/next overdue fields)
 - `PATCH /api/buyers/{id}/relationship`, `GET /api/buyers/{id}/relationship-history`,
   `POST /api/buyers/{id}/meaningful-interaction`
 - `PUT /api/leads/{id}/assigned-representative`, `POST /api/leads/bulk-assignment`,

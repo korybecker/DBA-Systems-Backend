@@ -382,6 +382,11 @@ class DialerQueueService:
 
         if mode == QUEUE_MODE_SHARED:
             where.append("a.owner_operator_id IS NULL")
+            # Only Cold unassigned agents are eligible for ordinary shared cold
+            # prospecting. Unassigned Nurture/Active/Dormant relationships stay
+            # discoverable and assignable (mine/coverage/reassignment) but are
+            # excluded from shared cold outreach.
+            where.append("COALESCE(a.connection_status, 'Cold') = 'Cold'")
             # Scheduled commitments (any assignee) suppress ordinary shared
             # dialing in the interim.
             where.append(
@@ -579,6 +584,10 @@ class DialerQueueService:
 
         if mode == QUEUE_MODE_SHARED:
             where.append("b.assigned_representative_id IS NULL")
+            # Only Cold unassigned buyers are eligible for ordinary shared cold
+            # prospecting; unassigned established relationships stay
+            # discoverable/assignable but out of shared cold outreach.
+            where.append("COALESCE(b.relationship_status, 'Cold') = 'Cold'")
             where.append(
                 """
                 NOT EXISTS (

@@ -35,6 +35,13 @@ from core.acquisition import (
     append_acquisition_event,
     record_original_acquisition,
 )
+from core.meaningful_interactions import (
+    SOURCE_CALL,
+    SOURCE_MANUAL,
+    SOURCE_SMS,
+    list_meaningful_interactions,
+    record_meaningful_interaction,
+)
 from core.ownership import (
     ENTITY_AGENT,
     apply_ownership_change,
@@ -872,6 +879,9 @@ class AgentService:
             agent.get("acquisition_method") == ACQUISITION_DIRECTORY_SCRAPE
             or (agent.get("phone_type") or "").strip().lower() == "directory"
         )
+        agent["meaningful_interactions"] = await list_meaningful_interactions(
+            self.db, entity_type=ENTITY_AGENT, entity_id=agent_id
+        )
         return agent
 
     async def update_agent_relationship(
@@ -915,49 +925,59 @@ class AgentService:
         *,
         notes: Optional[str] = None,
         call_sid: Optional[str] = None,
+        sms_message_id: Optional[str] = None,
+        source_type: Optional[str] = None,
+        source_id: Optional[str] = None,
+        occurred_at: Optional[str] = None,
+        logged_by_operator_id: Optional[str] = None,
         organization_id: Optional[str] = None,
     ) -> Optional[dict]:
-        """Explicitly record a meaningful conversation, resetting maintenance."""
+        """Explicitly record a meaningful conversation with its source reference."""
         existing = await self.get_agent_by_id(agent_id, organization_id=organization_id)
         if existing is None:
             return None
         now = datetime.now(timezone.utc).isoformat()
-        async with transaction(self.db) as conn:
-            await conn.execute(
+        call_ref = call_sid or (
+            source_id if (source_type or "").lower() == SOURCE_CALL else None
+        )
+        sms_ref = sms_message_id or (
+            source_id if (source_type or "").lower() == SOURCE_SMS else None
+        )
+        if call_ref:
+            resolved_source_type, resolved_source_id = SOURCE_CALL, call_ref
+        elif sms_ref:
+            resolved_source_type, resolved_source_id = SOURCE_SMS, sms_ref
+        elif source_type and source_type.lower() in (SOURCE_CALL, SOURCE_SMS):
+            resolved_source_type, resolved_source_id = source_type.lower(), source_id
+        else:
+            resolved_source_type, resolved_source_id = SOURCE_MANUAL, None
+
+        result = await record_meaningful_interaction(
+            self.db,
+            entity_type=ENTITY_AGENT,
+            entity_id=agent_id,
+            organization_id=organization_id or existing.get("organization_id"),
+            source_type=resolved_source_type,
+            source_id=resolved_source_id,
+            notes=notes,
+            logged_by_operator_id=logged_by_operator_id,
+            occurred_at=occurred_at,
+        )
+        if result.get("inserted") and notes:
+            await self.db.execute(
                 """
                 UPDATE agents
-                SET last_meaningful_interaction_at = $1,
-                    last_contacted_at = COALESCE(last_contacted_at, $1),
-                    updated_at = $1
-                WHERE id = $2 AND deleted_at IS NULL
+                SET description = CASE
+                    WHEN description IS NULL OR description = '' THEN $1
+                    ELSE description || E'\n' || $1
+                END,
+                updated_at = $2
+                WHERE id = $3
                 """,
+                f"[Conversation logged] {notes}",
                 now,
                 agent_id,
             )
-            if call_sid:
-                await conn.execute(
-                    """
-                    UPDATE call_logs
-                    SET meaningful_interaction = 1
-                    WHERE call_sid = $1
-                    """,
-                    call_sid,
-                )
-            if notes:
-                await conn.execute(
-                    """
-                    UPDATE agents
-                    SET description = CASE
-                        WHEN description IS NULL OR description = '' THEN $1
-                        ELSE description || E'\n' || $1
-                    END,
-                    updated_at = $2
-                    WHERE id = $3
-                    """,
-                    f"[Meaningful conversation] {notes}",
-                    now,
-                    agent_id,
-                )
         return await self.get_agent_detail(agent_id, organization_id=organization_id)
 
     async def get_agent_relationship_history(

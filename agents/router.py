@@ -730,6 +730,11 @@ async def record_agent_meaningful_interaction(
         agent_id,
         notes=data.notes,
         call_sid=data.call_sid,
+        sms_message_id=data.sms_message_id,
+        source_type=data.source_type,
+        source_id=data.source_id,
+        occurred_at=data.occurred_at,
+        logged_by_operator_id=current_user.get("operator_id"),
         organization_id=current_user.get("organization_id"),
     )
     if agent is None:

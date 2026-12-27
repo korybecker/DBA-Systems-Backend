@@ -278,6 +278,7 @@ def compute_maintenance_state(
     relationship_established_at: Optional[str],
     next_check_in_at: Optional[str],
     next_commitment_at: Optional[str] = None,
+    pending_commitment_times: Optional[list[str]] = None,
     now: Optional[datetime] = None,
 ) -> dict:
     """
@@ -287,9 +288,11 @@ def compute_maintenance_state(
     - Otherwise the deadline is baseline + interval, where baseline is the
       most recent meaningful interaction, falling back to the relationship
       establishment date for a newly established relationship.
-    - A future (or still-pending) scheduled commitment on the contact
-      suppresses a duplicate maintenance reminder; the commitment itself is
-      surfaced separately.
+    - Pending scheduled commitments on the contact are classified into
+      overdue vs upcoming. Any pending commitment suppresses a duplicate
+      maintenance reminder, but overdue commitments are never reported as
+      upcoming (`next_commitment_at` is the earliest UPCOMING commitment;
+      overdue commitments are exposed separately).
     """
     now_dt = now or datetime.now(timezone.utc)
     canonical = normalize_legacy_status_only(status or RELATIONSHIP_STATUS_COLD)
@@ -306,8 +309,21 @@ def compute_maintenance_state(
         if baseline is not None:
             effective_due = baseline + timedelta(days=interval)
 
-    commitment_dt = _parse_iso(next_commitment_at)
-    commitment_pending = commitment_dt is not None
+    if pending_commitment_times is not None:
+        parsed_times = [
+            parsed
+            for parsed in (_parse_iso(value) for value in pending_commitment_times)
+            if parsed is not None
+        ]
+    else:
+        single = _parse_iso(next_commitment_at)
+        parsed_times = [single] if single is not None else []
+
+    overdue_times = [t for t in parsed_times if t < now_dt]
+    upcoming_times = [t for t in parsed_times if t >= now_dt]
+    commitment_pending = bool(parsed_times)
+    next_upcoming = min(upcoming_times) if upcoming_times else None
+    next_overdue = min(overdue_times) if overdue_times else None
     overdue = bool(
         effective_due is not None
         and effective_due < now_dt
@@ -317,13 +333,16 @@ def compute_maintenance_state(
         "maintenance_interval_days": interval,
         "maintenance_due_at": effective_due.isoformat() if effective_due else None,
         "maintenance_overdue": overdue,
-        "next_commitment_at": commitment_dt.isoformat() if commitment_dt else None,
-        "commitment_pending": commitment_pending,
-        "commitment_overdue": bool(
-            commitment_pending
-            and commitment_dt is not None
-            and commitment_dt < now_dt
+        # Earliest UPCOMING commitment only — overdue commitments are never
+        # mislabeled as upcoming.
+        "next_commitment_at": next_upcoming.isoformat() if next_upcoming else None,
+        "next_overdue_commitment_at": (
+            next_overdue.isoformat() if next_overdue else None
         ),
+        "commitment_pending": commitment_pending,
+        "commitment_overdue": bool(overdue_times),
+        "upcoming_commitment_count": len(upcoming_times),
+        "overdue_commitment_count": len(overdue_times),
     }
 
 
@@ -667,30 +686,75 @@ async def hydrate_relationship_state(
         return rows
     entity_key = "agent_id" if entity_type == ENTITY_AGENT else "buyer_id"
     ids = [row.get(id_key) for row in rows if row.get(id_key)]
-    commitments: dict[str, str] = {}
+    commitments_by_entity: dict[str, list[dict]] = {}
+    now_dt = now or datetime.now(timezone.utc)
     if ids:
         try:
             event_rows = await executor.fetch(
                 f"""
-                SELECT {entity_key} AS entity_id, MIN(event_time) AS next_event_at
-                FROM events
-                WHERE {entity_key} = ANY($1::TEXT[])
-                  AND status = 'Pending'
-                  AND deleted_at IS NULL
-                GROUP BY {entity_key}
+                SELECT ev.id, ev.{entity_key} AS entity_id, ev.event_time,
+                       ev.assigned_operator_id,
+                       TRIM(COALESCE(assigned.first_name, '') || ' ' || COALESCE(assigned.last_name, ''))
+                           AS assigned_operator_name,
+                       ev.assigned_by_operator_id,
+                       TRIM(COALESCE(assigner.first_name, '') || ' ' || COALESCE(assigner.last_name, ''))
+                           AS assigner_name,
+                       ev.operator_id AS created_by_username,
+                       creator.id AS creator_operator_id,
+                       TRIM(COALESCE(creator.first_name, '') || ' ' || COALESCE(creator.last_name, ''))
+                           AS creator_name,
+                       ev.assigned_at, ev.created_at, ev.outcome_notes AS notes
+                FROM events ev
+                LEFT JOIN operators assigned
+                  ON assigned.id = ev.assigned_operator_id AND assigned.deleted_at IS NULL
+                LEFT JOIN operators assigner
+                  ON assigner.id = ev.assigned_by_operator_id AND assigner.deleted_at IS NULL
+                LEFT JOIN operators creator
+                  ON creator.username = ev.operator_id AND creator.deleted_at IS NULL
+                WHERE ev.{entity_key} = ANY($1::TEXT[])
+                  AND ev.status = 'Pending'
+                  AND ev.deleted_at IS NULL
+                ORDER BY ev.event_time ASC, ev.id ASC
                 """,
                 ids,
             )
             for event_row in event_rows:
                 entry = dict(event_row)
-                if entry.get("entity_id") and entry.get("next_event_at"):
-                    commitments[entry["entity_id"]] = entry["next_event_at"]
+                event_dt = _parse_iso(entry.get("event_time"))
+                assigned_name = (entry.get("assigned_operator_name") or "").strip() or None
+                scheduled_by = (
+                    (entry.get("assigner_name") or "").strip()
+                    or (entry.get("creator_name") or "").strip()
+                    or entry.get("created_by_username")
+                    or None
+                )
+                commitment = {
+                    "id": entry["id"],
+                    "event_time": entry.get("event_time"),
+                    "is_overdue": bool(event_dt is not None and event_dt < now_dt),
+                    "status": (
+                        "overdue"
+                        if event_dt is not None and event_dt < now_dt
+                        else "upcoming"
+                    ),
+                    "assigned_operator_id": entry.get("assigned_operator_id"),
+                    "assigned_operator_name": assigned_name,
+                    "scheduled_by_operator_id": (
+                        entry.get("assigned_by_operator_id")
+                        or entry.get("creator_operator_id")
+                    ),
+                    "scheduled_by_name": scheduled_by,
+                    "scheduled_at": entry.get("assigned_at") or entry.get("created_at"),
+                    "notes": entry.get("notes"),
+                }
+                commitments_by_entity.setdefault(entry.get("entity_id"), []).append(
+                    commitment
+                )
         except Exception:
-            commitments = {}
+            commitments_by_entity = {}
 
     config = RELATIONSHIP_ENTITIES[entity_type]
     status_column = config["status_column"]
-    now_dt = now or datetime.now(timezone.utc)
     for row in rows:
         normalized_status = normalize_legacy_status_only(
             row.get(status_column) or RELATIONSHIP_STATUS_COLD
@@ -700,16 +764,21 @@ async def hydrate_relationship_state(
         else:
             row["relationship_status"] = normalized_status
         row["relationship_status"] = normalized_status
-        commitment_at = commitments.get(row.get(id_key))
+        commitments = commitments_by_entity.get(row.get(id_key), [])
         state = compute_maintenance_state(
             status=normalized_status,
             last_meaningful_interaction_at=row.get("last_meaningful_interaction_at"),
             relationship_established_at=row.get("relationship_established_at"),
             next_check_in_at=row.get("next_check_in_at"),
-            next_commitment_at=commitment_at,
+            pending_commitment_times=[
+                commitment["event_time"]
+                for commitment in commitments
+                if commitment.get("event_time")
+            ],
             now=now_dt,
         )
         row.update(state)
+        row["pending_commitments"] = commitments
         row.update(
             compute_derived_indicators(
                 last_contacted_at=row.get("last_contacted_at"),

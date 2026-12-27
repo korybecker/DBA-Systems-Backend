@@ -293,8 +293,13 @@ class AgentResponse(BaseModel):
     maintenance_due_at: Optional[str] = None
     maintenance_overdue: bool = False
     next_commitment_at: Optional[str] = None
+    next_overdue_commitment_at: Optional[str] = None
     commitment_pending: bool = False
     commitment_overdue: bool = False
+    upcoming_commitment_count: int = 0
+    overdue_commitment_count: int = 0
+    pending_commitments: list[dict] = Field(default_factory=list)
+    meaningful_interactions: list[dict] = Field(default_factory=list)
     uncontacted: Optional[bool] = None
     contact_attempted: Optional[bool] = None
     successfully_contacted: Optional[bool] = None
@@ -463,7 +468,17 @@ class RelationshipHistoryEntry(BaseModel):
 
 
 class MeaningfulInteractionRequest(BaseModel):
-    """Body for POST /api/agents/{id}/meaningful-interaction."""
+    """Body for POST /api/agents/{id}/meaningful-interaction (and buyers).
 
-    notes: Optional[str] = Field(None, max_length=2000)
+    Source references: a call_sid (or source_type='call' + source_id), an
+    sms_message_id (or source_type='sms' + source_id), or a manually logged
+    conversation when neither is supplied. Duplicate records from the same
+    underlying call/SMS event are ignored by the backend.
+    """
+
+    notes: Optional[str] = Field(None, max_length=4000)
     call_sid: Optional[str] = Field(None, max_length=200)
+    sms_message_id: Optional[str] = Field(None, max_length=200)
+    source_type: Optional[str] = Field(None, max_length=40)
+    source_id: Optional[str] = Field(None, max_length=200)
+    occurred_at: Optional[str] = Field(None, max_length=64)

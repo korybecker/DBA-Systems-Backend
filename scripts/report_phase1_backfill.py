@@ -80,6 +80,11 @@ async def main() -> None:
             "WHERE deleted_at IS NULL AND acquisition_method IN ('unknown','') "
             f"{org_clause}",
         )
+        await report(
+            "Meaningful interaction records by source",
+            f"SELECT source_type, COUNT(*) AS count FROM contact_meaningful_interactions "
+            f"WHERE 1=1{org_clause} GROUP BY source_type ORDER BY count DESC",
+        )
     finally:
         await conn.close()
 

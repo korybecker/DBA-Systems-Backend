@@ -111,9 +111,12 @@ async def main() -> None:
         await conn.execute(
             "DELETE FROM contact_acquisition_events WHERE entity_id LIKE $1", f"{PREFIX}%"
         )
+        await conn.execute(
+            "DELETE FROM contact_meaningful_interactions WHERE entity_id LIKE $1", f"{PREFIX}%"
+        )
+        await conn.execute("DELETE FROM leads WHERE id = ANY($1::TEXT[])", qa_lead_ids)
         await conn.execute("DELETE FROM agents WHERE id = ANY($1::TEXT[])", qa_agent_ids)
         await conn.execute("DELETE FROM buyers WHERE id = ANY($1::TEXT[])", qa_buyer_ids)
-        await conn.execute("DELETE FROM leads WHERE id = ANY($1::TEXT[])", qa_lead_ids)
         await conn.execute("DELETE FROM campaign_lists WHERE id = ANY($1::TEXT[])", qa_list_ids)
 
         # ── Operator affiliations (descriptive metadata; access unchanged) ──
@@ -339,9 +342,10 @@ async def main() -> None:
                     f"{PREFIX}ownhist-{aid}", ORG_ID, aid, owner, owner, changed,
                 )
 
-        # Pending follow-up assigned to rep_b on rep_a's Nurture relationship
-        # (shows commitment + non-transferred follow-up ownership).
+        # Two outstanding commitments on Dana: one overdue and one upcoming,
+        # both scheduled by caller.two and assigned to morgan.manager.
         followup_id = f"{PREFIX}event-followup-nurture"
+        overdue_id = f"{PREFIX}event-overdue-nurture"
         await conn.execute(
             """
             INSERT INTO events (id, event_time, status, outcome_notes,
@@ -357,12 +361,60 @@ async def main() -> None:
         )
         await conn.execute(
             """
-            INSERT INTO event_assignment_history (id, event_id, previous_assignee_operator_id,
-                new_assignee_operator_id, assigned_by_operator_id, assigned_at)
-            VALUES ($1,$2,NULL,$3,$4,$5)
+            INSERT INTO events (id, event_time, status, outcome_notes,
+                operator_id, created_at, updated_at, organization_id,
+                agent_id, assigned_operator_id, assigned_by_operator_id, assigned_at)
+            VALUES ($1,$2,'Pending',$3,$4,$5,$5,$6,$7,$8,$9,$5)
             """,
-            f"{PREFIX}assignhist-{followup_id}", followup_id, rep_b, rep_a, now_iso,
+            overdue_id,
+            iso(now - timedelta(days=2)),
+            "Overdue callback from last week.",
+            "caller.two@example.com", now_iso, ORG_ID,
+            qa_agent_ids[0], rep_b, rep_a,
         )
+        for eid in (followup_id, overdue_id):
+            await conn.execute(
+                """
+                INSERT INTO event_assignment_history (id, event_id, previous_assignee_operator_id,
+                    new_assignee_operator_id, assigned_by_operator_id, assigned_at)
+                VALUES ($1,$2,NULL,$3,$4,$5)
+                """,
+                f"{PREFIX}assignhist-{eid}", eid, rep_b, rep_a, now_iso,
+            )
+
+        # Durable meaningful-interaction records with real source references
+        # (manual, call, SMS) to verify UI/logging + dedupe behavior.
+        conversation_rows = [
+            (
+                f"{PREFIX}mi-manual-dana", ORG_ID, "agent", qa_agent_ids[0],
+                "manual_conversation", None,
+                "Discussed future inventory plans; asked for a Spring follow-up.",
+                rep_a, iso(now - timedelta(days=10)),
+            ),
+            (
+                f"{PREFIX}mi-call-alex", ORG_ID, "agent", qa_agent_ids[1],
+                "call", f"{PREFIX}call-sid-alex",
+                "Confirmed active listing pipeline and interest in offers.",
+                rep_b, iso(now - timedelta(days=5)),
+            ),
+            (
+                f"{PREFIX}mi-sms-bailey", ORG_ID, "buyer", qa_buyer_ids[0],
+                "sms", f"{PREFIX}sms-msg-bailey",
+                "Replied asking to pause purchasing until next quarter.",
+                rep_a, iso(now - timedelta(days=8)),
+            ),
+        ]
+        for row in conversation_rows:
+            await conn.execute(
+                """
+                INSERT INTO contact_meaningful_interactions (id, organization_id,
+                    entity_type, entity_id, source_type, source_id, notes,
+                    logged_by_operator_id, occurred_at, created_at)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                ON CONFLICT DO NOTHING
+                """,
+                *row, row[-1],
+            )
 
         # ── Buyers ─────────────────────────────────────────────────────────
         buyer_rows = [

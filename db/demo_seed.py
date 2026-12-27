@@ -76,12 +76,12 @@ DEMO_MARKETS: tuple[tuple[str, str, int], ...] = (
 
 # (name, phone, email, status, city, state, brokerage, source, list_id)
 DEMO_AGENTS: tuple[tuple[str, str, str, str, str, str, str, str, str], ...] = (
-    ("Demo Agent One", "+1 (555) 010-1001", "demo.agent1@example.com", "Active Deals", "Demo City", "TX", "Demo Realty Group", "Referral", DEMO_LIST_ACTIVE_AGENTS),
+    ("Demo Agent One", "+1 (555) 010-1001", "demo.agent1@example.com", "Active", "Demo City", "TX", "Demo Realty Group", "Referral", DEMO_LIST_ACTIVE_AGENTS),
     ("Demo Agent Two", "+1 (555) 010-1002", "demo.agent2@example.com", "Nurture", "Sample Town", "TN", "Sample Brokerage", "Zillow", DEMO_LIST_NURTURE_AGENTS),
-    ("Demo Agent Three", "+1 (555) 010-1003", "demo.agent3@example.com", "Active Deals", "Demo City", "TX", "Demo Realty Group", "Agent Listing", DEMO_LIST_ACTIVE_AGENTS),
+    ("Demo Agent Three", "+1 (555) 010-1003", "demo.agent3@example.com", "Active", "Demo City", "TX", "Demo Realty Group", "Agent Listing", DEMO_LIST_ACTIVE_AGENTS),
     ("Demo Agent Four", "+1 (555) 010-1004", "demo.agent4@example.com", "Nurture", "Sample Town", "TN", "Sample Brokerage", "Referral", DEMO_LIST_NURTURE_AGENTS),
     ("Demo Agent Five", "+1 (555) 010-1005", "demo.agent5@example.com", "Cold", "Demo City", "TX", "Demo Realty Group", "Website", DEMO_LIST_ACTIVE_AGENTS),
-    ("Demo Agent Six", "+1 (555) 010-1006", "demo.agent6@example.com", "Active Deals", "Sample Town", "TN", "Sample Brokerage", "Zillow", DEMO_LIST_ACTIVE_AGENTS),
+    ("Demo Agent Six", "+1 (555) 010-1006", "demo.agent6@example.com", "Active", "Sample Town", "TN", "Sample Brokerage", "Zillow", DEMO_LIST_ACTIVE_AGENTS),
     ("Demo Agent Seven", "+1 (555) 010-1007", "demo.agent7@example.com", "Cold", "Demo City", "TX", "Demo Realty Group", "Referral", DEMO_LIST_NURTURE_AGENTS),
     ("Demo Agent Eight", "+1 (555) 010-1008", "demo.agent8@example.com", "Nurture", "Sample Town", "TN", "Sample Brokerage", "Website", DEMO_LIST_NURTURE_AGENTS),
 )
@@ -406,11 +406,11 @@ async def seed_demo_tenant(db: asyncpg.Connection) -> None:
                     (None, "Cold", created),
                     ("Cold", "Nurture", created + timedelta(days=2)),
                 ]
-            elif status == "Active Deals":
+            elif status == "Active":
                 steps = [
                     (None, "Cold", created),
                     ("Cold", "Nurture", created + timedelta(days=2)),
-                    ("Nurture", "Active Deals", created + timedelta(days=4)),
+                    ("Nurture", "Active", created + timedelta(days=4)),
                 ]
         for step_no, (from_status, to_status, changed_at) in enumerate(steps, start=1):
             await db.execute(
@@ -562,6 +562,11 @@ async def seed_demo_tenant(db: asyncpg.Connection) -> None:
         buyer_phones[idx] = phone
         buyer_names[idx] = full_name
         created = now - timedelta(days=18 - idx)
+        demo_relationship_status = (
+            "Active" if list_id == DEMO_LIST_ACTIVE_BUYERS
+            else "Nurture" if list_id == DEMO_LIST_NURTURE_BUYERS
+            else "Cold"
+        )
         await db.execute(
             """
             INSERT INTO buyers (
@@ -570,7 +575,7 @@ async def seed_demo_tenant(db: asyncpg.Connection) -> None:
                 email_subscribed, list_id, no_answer_count, last_contacted_at,
                 notes, qualified_at, qualification_source, qualification_status,
                 purchasing_availability, proof_of_funds_status, company_name,
-                qualification_notes
+                qualification_notes, relationship_status
             )
             VALUES (
                 $1, $2, $3, $4, $5, 'manual',
@@ -578,7 +583,7 @@ async def seed_demo_tenant(db: asyncpg.Connection) -> None:
                 1, $9, 0, $10,
                 $11, $12, 'manual', 'qualified',
                 $13, 'unknown', $14,
-                $15
+                $15, $16
             )
             ON CONFLICT (id) DO UPDATE
             SET organization_id = EXCLUDED.organization_id,
@@ -601,6 +606,7 @@ async def seed_demo_tenant(db: asyncpg.Connection) -> None:
             availability,
             company,
             "Sample demo investor profile for qualification screens.",
+            demo_relationship_status,
         )
         for market_idx, (city, state) in enumerate(markets, start=1):
             await db.execute(

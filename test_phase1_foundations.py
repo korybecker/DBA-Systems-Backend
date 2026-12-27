@@ -27,6 +27,12 @@ from core.acquisition import (
     record_supplementary_acquisition,
 )
 from core.departments import PRESET_ACQUISITIONS_APPOINTMENT_SETTER, PRESETS
+from core.meaningful_interactions import (
+    SOURCE_CALL,
+    SOURCE_MANUAL,
+    SOURCE_SMS,
+    record_meaningful_interaction,
+)
 from core.ownership import OwnershipReasonRequiredError
 from core.relationships import (
     RELATIONSHIP_STATUS_ACTIVE,
@@ -120,6 +126,39 @@ def test_maintenance_computation_baseline_override_and_commitment():
     )
     assert suppressed["commitment_pending"] is True
     assert suppressed["maintenance_overdue"] is False
+
+    # Overdue commitments are never reported as upcoming.
+    mixed = compute_maintenance_state(
+        status="Active",
+        last_meaningful_interaction_at="2026-05-25T00:00:00+00:00",
+        relationship_established_at=None,
+        next_check_in_at=None,
+        pending_commitment_times=[
+            "2026-05-01T00:00:00+00:00",
+            "2026-06-05T00:00:00+00:00",
+        ],
+        now=now,
+    )
+    assert mixed["commitment_pending"] is True
+    assert mixed["commitment_overdue"] is True
+    assert mixed["overdue_commitment_count"] == 1
+    assert mixed["upcoming_commitment_count"] == 1
+    assert mixed["next_commitment_at"].startswith("2026-06-05")
+    assert mixed["next_overdue_commitment_at"].startswith("2026-05-01")
+    assert mixed["maintenance_overdue"] is False
+
+    # Overdue-only commitments leave next_commitment_at empty.
+    overdue_only = compute_maintenance_state(
+        status="Cold",
+        last_meaningful_interaction_at=None,
+        relationship_established_at=None,
+        next_check_in_at=None,
+        pending_commitment_times=["2026-05-01T00:00:00+00:00"],
+        now=now,
+    )
+    assert overdue_only["commitment_overdue"] is True
+    assert overdue_only["next_commitment_at"] is None
+    assert overdue_only["next_overdue_commitment_at"].startswith("2026-05-01")
 
     # Cold/Disqualified have no recurring maintenance.
     assert compute_maintenance_state(
@@ -254,13 +293,218 @@ def test_relationship_lifecycle_history_and_independence():
             assert row["relationship_status"] == "Active"
             assert row["last_meaningful_interaction_at"] == "2026-01-15T00:00:00+00:00"
 
-            # Explicit meaningful interaction resets the maintenance clock.
+            # Explicit meaningful interaction resets the maintenance clock and
+            # is recorded with a durable manual-conversation reference.
             refreshed = await buyers.record_buyer_meaningful_interaction(
                 buyer_id, notes="Discussed criteria", organization_id=fx.org_id,
                 actor_operator_id=admin["operator_id"],
             )
             assert refreshed["last_meaningful_interaction_at"]
             assert refreshed["last_meaningful_interaction_at"] != "2026-01-15T00:00:00+00:00"
+            interactions = refreshed["meaningful_interactions"]
+            assert len(interactions) == 1
+            assert interactions[0]["source_type"] == SOURCE_MANUAL
+            assert interactions[0]["source_id"] is None
+            assert interactions[0]["notes"] == "Discussed criteria"
+            latest_ts = refreshed["last_meaningful_interaction_at"]
+
+            # Call/SMS references: same underlying event can be recorded once;
+            # duplicates do not create rows or move the maintenance timestamp.
+            call_ref = await buyers.record_buyer_meaningful_interaction(
+                buyer_id, call_sid="CA-TEST-123", organization_id=fx.org_id,
+                actor_operator_id=rep_a["operator_id"],
+                occurred_at="2026-02-01T10:00:00+00:00",
+            )
+            assert call_ref["last_meaningful_interaction_at"] == latest_ts
+            call_again = await buyers.record_buyer_meaningful_interaction(
+                buyer_id, call_sid="CA-TEST-123", organization_id=fx.org_id,
+                actor_operator_id=rep_b["operator_id"], notes="Duplicate attempt",
+            )
+            assert call_again["last_meaningful_interaction_at"] == latest_ts
+            sms_first = await record_meaningful_interaction(
+                conn, entity_type="buyer", entity_id=buyer_id,
+                organization_id=fx.org_id, source_type=SOURCE_SMS,
+                source_id="SM-TEST-456", notes="Interested, call tomorrow",
+                logged_by_operator_id=rep_a["operator_id"],
+                occurred_at="2026-02-02T10:00:00+00:00",
+            )
+            sms_second = await record_meaningful_interaction(
+                conn, entity_type="buyer", entity_id=buyer_id,
+                organization_id=fx.org_id, source_type=SOURCE_SMS,
+                source_id="SM-TEST-456", notes="duplicate",
+            )
+            assert sms_first["inserted"] is True
+            assert sms_second["inserted"] is False
+            final_detail = await buyers.get_buyer_by_id(buyer_id, organization_id=fx.org_id)
+            sources = [
+                (item["source_type"], item["source_id"])
+                for item in final_detail["meaningful_interactions"]
+            ]
+            assert sources.count((SOURCE_CALL, "CA-TEST-123")) == 1
+            assert sources.count((SOURCE_SMS, "SM-TEST-456")) == 1
+            # An older reference must not move the clock backwards.
+            assert final_detail["last_meaningful_interaction_at"] == latest_ts
+        finally:
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_unassigned_established_relationships_excluded_from_shared_dialing():
+    async def run():
+        conn = await _connect()
+        fx = await (Fixture(conn).setup())
+        try:
+            rep_a = fx.user("rep-a")
+            rep_b = fx.user("rep-b")
+            agents = AgentService(conn)
+            buyers = BuyerService(conn)
+            dialer = DialerQueueService(conn)
+
+            # Unassigned Active agent (legacy relationship list) + Nurture
+            # buyer — neither may enter ordinary shared cold dialing.
+            active_agent = await fx.add_agent(
+                "unowned-active", list_id="agent-active-deals-list"
+            )
+            await conn.execute(
+                "UPDATE agents SET connection_status='Active', owner_operator_id=NULL "
+                "WHERE id=$1",
+                active_agent,
+            )
+            nurture_buyer = await fx.add_buyer(
+                "unowned-nurture", list_id="buyer-nurture-list"
+            )
+            await conn.execute(
+                "UPDATE buyers SET relationship_status='Nurture', "
+                "assigned_representative_id=NULL WHERE id=$1",
+                nurture_buyer,
+            )
+            # Cold unassigned control contact is still shared-eligible.
+            cold_agent = await fx.add_agent("shared-cold", list_id=fx.list_id)
+
+            shared_agent = await dialer.acquire_next(
+                current_user=rep_b, entity_type="agent",
+                list_id=fx.list_id, mode="shared",
+            )
+            assert shared_agent is not None
+            assert shared_agent["contact"]["id"] == cold_agent
+
+            # Active unassigned agent is not shared-dialable even from the
+            # legacy Active Relationships system list.
+            assert await dialer.acquire_next(
+                current_user=rep_b, entity_type="agent",
+                list_id="agent-active-deals-list", mode="shared",
+            ) is None
+            # Nurture unowned buyer is not shared-dialable.
+            assert await dialer.acquire_next(
+                current_user=rep_b, entity_type="buyer",
+                list_id="buyer-nurture-list", mode="shared",
+            ) is None
+            await dialer.release_reservation(
+                shared_agent["reservation"]["id"],
+                operator_id=rep_b["operator_id"], reason="test",
+            )
+
+            # Still discoverable as unassigned established relationships for
+            # deliberate reassignment/reactivation.
+            unassigned_agents, total = await agents.get_agents(
+                status="Active", owner_filter="__unassigned__", organization_id=fx.org_id
+            )
+            assert total == 1 and unassigned_agents[0]["id"] == active_agent
+            unassigned_buyers, buyer_total = await buyers.list_buyers(
+                relationship_status="Nurture", owner_filter="__unassigned__",
+                organization_id=fx.org_id,
+            )
+            assert buyer_total == 1 and unassigned_buyers[0]["id"] == nurture_buyer
+
+            # Assignment makes the owned relationship available via Mine, and
+            # removing ownership never changes relationship status.
+            await agents.update_agent_ownership(
+                active_agent, rep_b["operator_id"],
+                actor_operator_id=rep_b["operator_id"], actor_role="employee",
+                organization_id=fx.org_id, scoped_operator_ids=[rep_b["operator_id"]],
+                reason=None,
+            )
+            mine = await dialer.acquire_next(
+                current_user=rep_b, entity_type="agent",
+                list_id="agent-active-deals-list", mode="mine",
+            )
+            assert mine is not None and mine["contact"]["id"] == active_agent
+            await dialer.release_reservation(
+                mine["reservation"]["id"], operator_id=rep_b["operator_id"], reason="test",
+            )
+            await agents.update_agent_ownership(
+                active_agent, None,
+                actor_operator_id=rep_b["operator_id"], actor_role="employee",
+                organization_id=fx.org_id, scoped_operator_ids=[rep_b["operator_id"]],
+                reason="Returning to unassigned pool",
+            )
+            status_row = await conn.fetchrow(
+                "SELECT connection_status, owner_operator_id FROM agents WHERE id=$1",
+                active_agent,
+            )
+            assert status_row["connection_status"] == "Active"
+            assert status_row["owner_operator_id"] is None
+        finally:
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_multiple_commitments_overdue_vs_upcoming_with_attribution():
+    async def run():
+        conn = await _connect()
+        fx = await (Fixture(conn).setup())
+        try:
+            rep_a = fx.user("rep-a")
+            rep_b = fx.user("rep-b")
+            agents = AgentService(conn)
+            agent_id = await fx.add_agent("commitments")
+            await agents.update_agent_relationship(
+                agent_id, "Active", organization_id=fx.org_id,
+                actor_operator_id=rep_a["operator_id"], actor_role="employee",
+            )
+            now = datetime.now(timezone.utc)
+            overdue_time = (now - timedelta(days=2)).isoformat()
+            upcoming_time = (now + timedelta(days=3)).isoformat()
+            for idx, event_time in enumerate((overdue_time, upcoming_time)):
+                await conn.execute(
+                    """
+                    INSERT INTO events (id, event_time, outcome_notes, status,
+                        operator_id, created_at, updated_at, organization_id,
+                        agent_id, assigned_operator_id, assigned_by_operator_id,
+                        assigned_at)
+                    VALUES ($1, $2, $3, 'Pending', $4, $5, $5, $6, $7, $8, $9, $5)
+                    """,
+                    f"{fx.tag}-commit-{idx}",
+                    event_time,
+                    f"Commitment {idx}",
+                    rep_a["username"],
+                    now.isoformat(),
+                    fx.org_id,
+                    agent_id,
+                    rep_b["operator_id"],
+                    rep_a["operator_id"],
+                )
+            detail = await agents.get_agent_detail(agent_id, organization_id=fx.org_id)
+            commitments = detail["pending_commitments"]
+            assert len(commitments) == 2
+            overdue = [c for c in commitments if c["is_overdue"]]
+            upcoming = [c for c in commitments if not c["is_overdue"]]
+            assert len(overdue) == 1 and len(upcoming) == 1
+            # Overdue commitment is NOT reported as the next upcoming one.
+            assert detail["next_commitment_at"] == upcoming[0]["event_time"]
+            assert detail["next_overdue_commitment_at"] == overdue[0]["event_time"]
+            assert detail["overdue_commitment_count"] == 1
+            assert detail["upcoming_commitment_count"] == 1
+            assert detail["commitment_overdue"] is True
+            assert detail["commitment_pending"] is True
+            # Overdue meeting never suppresses its own overdue classification.
+            for commitment in commitments:
+                assert commitment["assigned_operator_name"]
+                assert commitment["scheduled_by_name"]
         finally:
             await fx.cleanup()
             await conn.close()
@@ -857,6 +1101,221 @@ def test_admin_departments_presets_confirmation_and_deactivation_impact():
             )
             assert owner == created["id"]
         finally:
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_concurrent_two_rep_multi_campaign_dialing_with_restrictions():
+    """DB-backed: two reps concurrently work the same claimed campaign list
+    without duplicate contacts across overlapping campaign memberships, while
+    owned/pending/retry/DNC/disqualified contacts stay excluded."""
+
+    async def run():
+        conn = await _connect()
+        fx = await (Fixture(conn).setup())
+        conn_a = await _connect()
+        conn_b = await _connect()
+        list_a = f"camp-a-{fx.tag}"
+        list_b = f"camp-b-{fx.tag}"
+        try:
+            rep_a = fx.user("rep-a")
+            rep_b = fx.user("rep-b")
+            now_dt = datetime.now(timezone.utc)
+            now_iso = now_dt.isoformat()
+
+            for lid, name in ((list_a, "Campaign A"), (list_b, "Campaign B")):
+                await conn.execute(
+                    """
+                    INSERT INTO campaign_lists (id, name, list_type, created_at,
+                        organization_id, auto_prune)
+                    VALUES ($1,$2,'AGENT',$3,$4,0)
+                    """,
+                    lid, name, now_iso, fx.org_id,
+                )
+            # Simulate an exclusive list claim held by rep-a: rep-b must still
+            # be able to work the same campaign concurrently.
+            await conn.execute(
+                "UPDATE campaign_lists SET claimed_by_user_id=$1, claimed_at=$2 "
+                "WHERE id=$3",
+                rep_a["operator_id"], now_iso, list_a,
+            )
+
+            eligible_ids: list[str] = []
+            excluded_ids: set[str] = set()
+
+            async def create_agent(suffix, *, status="Cold", owner=None, dnc=0):
+                aid = f"{fx.tag}-{suffix}"
+                await conn.execute(
+                    """
+                    INSERT INTO agents (id, full_name, phone, created_at, updated_at,
+                        source, organization_id, list_id, connection_status,
+                        do_not_contact, owner_operator_id)
+                    VALUES ($1,$2,$3,$4,$4,'manual',$5,$6,$7,$8,$9)
+                    """,
+                    aid, f"Agent {suffix}", f"555{abs(hash(suffix)) % 1000000:06d}",
+                    now_iso, fx.org_id, list_a, status, dnc, owner,
+                )
+                return aid
+
+            async def add_memberships(aid):
+                for lid in (list_a, list_b):
+                    await conn.execute(
+                        """
+                        INSERT INTO campaign_memberships (id, organization_id,
+                            entity_type, entity_id, campaign_list_id, added_at,
+                            membership_origin)
+                        VALUES ($1,$2,'agent',$3,$4,$5,'test')
+                        ON CONFLICT DO NOTHING
+                        """,
+                        f"mem-{fx.tag}-{aid}-{lid}", fx.org_id, aid, lid, now_iso,
+                    )
+
+            # 24 eligible cold unassigned contacts present in BOTH campaigns.
+            for i in range(24):
+                aid = await create_agent(f"eligible-{i}")
+                eligible_ids.append(aid)
+                await add_memberships(aid)
+
+            # 4 owned contacts.
+            for i in range(4):
+                aid = await create_agent(
+                    f"owned-{i}", owner=rep_a["operator_id"]
+                )
+                excluded_ids.add(aid)
+                await add_memberships(aid)
+
+            # 3 unassigned contacts with pending commitments.
+            for i in range(3):
+                aid = await create_agent(f"pending-{i}")
+                excluded_ids.add(aid)
+                await add_memberships(aid)
+                await conn.execute(
+                    """
+                    INSERT INTO events (id, event_time, outcome_notes, status,
+                        operator_id, created_at, updated_at, organization_id,
+                        agent_id, assigned_operator_id, assigned_by_operator_id,
+                        assigned_at)
+                    VALUES ($1,$2,'Call back','Pending',$3,$4,$4,$5,$6,$7,$8,$4)
+                    """,
+                    f"{fx.tag}-pending-{i}",
+                    (now_dt + timedelta(days=2)).isoformat(),
+                    rep_a["username"], now_iso, fx.org_id, aid,
+                    rep_b["operator_id"], rep_a["operator_id"],
+                )
+
+            # 3 recent retry-restricted contacts (recent No Answer).
+            for i in range(3):
+                aid = await create_agent(f"retry-{i}")
+                excluded_ids.add(aid)
+                await add_memberships(aid)
+                await conn.execute(
+                    """
+                    INSERT INTO call_logs (id, agent_id, direction, disposition,
+                        created_at, operator_id)
+                    VALUES ($1,$2,'outbound','No Answer',$3,$4)
+                    """,
+                    f"{fx.tag}-call-{i}", aid, now_iso, rep_a["username"],
+                )
+
+            # 2 DNC contacts.
+            for i in range(2):
+                aid = await create_agent(f"dnc-{i}", dnc=1)
+                excluded_ids.add(aid)
+                await add_memberships(aid)
+
+            # 2 relationship-disqualified contacts.
+            for i in range(2):
+                aid = await create_agent(f"disq-{i}", status="Disqualified")
+                excluded_ids.add(aid)
+                await add_memberships(aid)
+
+            async def worker(conn_x, user, start_offset):
+                service = DialerQueueService(conn_x)
+                acquired: list[str] = []
+                turn = start_offset
+                while True:
+                    target_list = list_a if turn % 2 == 0 else list_b
+                    turn += 1
+                    result = await service.acquire_next(
+                        current_user=user,
+                        entity_type="agent",
+                        list_id=target_list,
+                        mode="shared",
+                    )
+                    if result is None:
+                        break
+                    acquired.append(result["contact"]["id"])
+                    await asyncio.sleep(0.005)
+                return acquired
+
+            acquired_a, acquired_b = await asyncio.gather(
+                worker(conn_a, rep_a, 0),
+                worker(conn_b, rep_b, 1),
+            )
+            all_acquired = acquired_a + acquired_b
+            # Both representatives worked the same campaign(s) concurrently.
+            assert acquired_a and acquired_b
+            # Every eligible contact acquired exactly once; none duplicated.
+            assert len(all_acquired) == len(eligible_ids) == 24
+            assert set(all_acquired) == set(eligible_ids)
+            assert len(set(all_acquired)) == 24
+            # No excluded category was exposed through shared dialing.
+            assert not (set(all_acquired) & excluded_ids)
+
+            # Contact-level reservations are unique and prevent duplicate
+            # dialing across the overlapping campaigns.
+            reservation_rows = await conn.fetch(
+                """
+                SELECT entity_id, COUNT(*) AS n
+                FROM contact_reservations
+                WHERE entity_type='agent' AND status='active'
+                  AND organization_id=$1
+                GROUP BY entity_id
+                """,
+                fx.org_id,
+            )
+            assert all(row["n"] == 1 for row in reservation_rows)
+            assert len(reservation_rows) == 24
+            # Re-querying either campaign yields nothing while reservations are
+            # active.
+            for target in (list_a, list_b):
+                assert await DialerQueueService(conn_a).acquire_next(
+                    current_user=rep_b, entity_type="agent",
+                    list_id=target, mode="shared",
+                ) is None
+        finally:
+            for c in (conn_a, conn_b):
+                await c.close()
+            try:
+                await conn.execute(
+                    "UPDATE campaign_lists SET claimed_by_user_id=NULL, claimed_at=NULL "
+                    "WHERE id = ANY($1::TEXT[])",
+                    [list_a, list_b],
+                )
+                await conn.execute(
+                    "UPDATE agents SET list_id=NULL WHERE list_id = ANY($1::TEXT[])",
+                    [list_a, list_b],
+                )
+                await conn.execute(
+                    "UPDATE leads SET list_id=NULL WHERE list_id = ANY($1::TEXT[])",
+                    [list_a, list_b],
+                )
+                await conn.execute(
+                    "UPDATE buyers SET list_id=NULL WHERE list_id = ANY($1::TEXT[])",
+                    [list_a, list_b],
+                )
+                await conn.execute(
+                    "DELETE FROM campaign_memberships WHERE campaign_list_id = ANY($1::TEXT[])",
+                    [list_a, list_b],
+                )
+                await conn.execute(
+                    "DELETE FROM campaign_lists WHERE id = ANY($1::TEXT[])",
+                    [list_a, list_b],
+                )
+            except Exception:
+                pass
             await fx.cleanup()
             await conn.close()
 

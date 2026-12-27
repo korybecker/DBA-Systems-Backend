@@ -122,6 +122,13 @@ from core.acquisition import (
 from core.db import transaction
 from core.demo import DEMO_ORG_ID, shared_org_visibility_sql
 from core.money import cents_to_dollars, dollars_to_cents
+from core.meaningful_interactions import (
+    SOURCE_CALL,
+    SOURCE_MANUAL,
+    SOURCE_SMS,
+    list_meaningful_interactions,
+    record_meaningful_interaction,
+)
 from core.ownership import (
     ENTITY_BUYER,
     OwnershipForbiddenError,
@@ -1350,6 +1357,10 @@ class BuyerService:
         *,
         notes: Optional[str] = None,
         call_sid: Optional[str] = None,
+        sms_message_id: Optional[str] = None,
+        source_type: Optional[str] = None,
+        source_id: Optional[str] = None,
+        occurred_at: Optional[str] = None,
         organization_id: Optional[str] = None,
         actor_operator_id: Optional[str] = None,
     ) -> Optional[dict]:
@@ -1357,38 +1368,47 @@ class BuyerService:
         if existing is None:
             return None
         now = datetime.now(timezone.utc).isoformat()
-        async with transaction(self.db) as conn:
-            await conn.execute(
+        call_ref = call_sid or (
+            source_id if (source_type or "").lower() == SOURCE_CALL else None
+        )
+        sms_ref = sms_message_id or (
+            source_id if (source_type or "").lower() == SOURCE_SMS else None
+        )
+        if call_ref:
+            resolved_source_type, resolved_source_id = SOURCE_CALL, call_ref
+        elif sms_ref:
+            resolved_source_type, resolved_source_id = SOURCE_SMS, sms_ref
+        elif source_type and source_type.lower() in (SOURCE_CALL, SOURCE_SMS):
+            resolved_source_type, resolved_source_id = source_type.lower(), source_id
+        else:
+            resolved_source_type, resolved_source_id = SOURCE_MANUAL, None
+
+        result = await record_meaningful_interaction(
+            self.db,
+            entity_type=ENTITY_BUYER,
+            entity_id=buyer_id,
+            organization_id=organization_id or existing.get("organization_id"),
+            source_type=resolved_source_type,
+            source_id=resolved_source_id,
+            notes=notes,
+            logged_by_operator_id=actor_operator_id,
+            occurred_at=occurred_at,
+        )
+        if result.get("inserted") and notes:
+            await self.db.execute(
                 """
                 UPDATE buyers
-                SET last_meaningful_interaction_at = $1,
-                    last_contacted_at = COALESCE(last_contacted_at, $1),
-                    updated_at = $1
-                WHERE id = $2 AND deleted_at IS NULL
+                SET notes = CASE
+                    WHEN notes IS NULL OR notes = '' THEN $1
+                    ELSE notes || E'\n' || $1
+                END,
+                updated_at = $2
+                WHERE id = $3
                 """,
+                f"[Conversation logged] {notes}",
                 now,
                 buyer_id,
             )
-            if call_sid:
-                await conn.execute(
-                    "UPDATE call_logs SET meaningful_interaction = 1 WHERE call_sid = $1",
-                    call_sid,
-                )
-            if notes:
-                await conn.execute(
-                    """
-                    UPDATE buyers
-                    SET notes = CASE
-                        WHEN notes IS NULL OR notes = '' THEN $1
-                        ELSE notes || E'\\n' || $1
-                    END,
-                    updated_at = $2
-                    WHERE id = $3
-                    """,
-                    f"[Meaningful conversation] {notes}",
-                    now,
-                    buyer_id,
-                )
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
 
     async def get_buyer_relationship_history(
@@ -1842,6 +1862,9 @@ class BuyerService:
             await attach_memberships(self.db, entity_type=ENTITY_BUYER, rows=rows)
         except AttributeError:
             pass
+        result["meaningful_interactions"] = await list_meaningful_interactions(
+            self.db, entity_type=ENTITY_BUYER, entity_id=buyer_id
+        )
         return result
 
     async def get_buyer_by_phone(self, phone: str) -> Optional[dict]:

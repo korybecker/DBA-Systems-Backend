@@ -1060,6 +1060,10 @@ async def record_buyer_meaningful_interaction(
         buyer_id,
         notes=data.notes,
         call_sid=data.call_sid,
+        sms_message_id=data.sms_message_id,
+        source_type=data.source_type,
+        source_id=data.source_id,
+        occurred_at=data.occurred_at,
         organization_id=current_user.get("organization_id"),
         actor_operator_id=current_user.get("operator_id"),
     )

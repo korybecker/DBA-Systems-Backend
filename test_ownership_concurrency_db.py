@@ -215,6 +215,7 @@ class Fixture:
             "DELETE FROM relationship_ownership_history WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM campaign_memberships WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM contact_acquisition_events WHERE organization_id = ANY($1::TEXT[])",
+            "DELETE FROM contact_meaningful_interactions WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM contact_reservations WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM active_call_sessions WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM call_logs WHERE agent_id IN (SELECT id FROM agents WHERE organization_id = ANY($1::TEXT[])) OR buyer_id IN (SELECT id FROM buyers WHERE organization_id = ANY($1::TEXT[])) OR lead_id IN (SELECT id FROM leads WHERE organization_id = ANY($1::TEXT[]))",

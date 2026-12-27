@@ -2181,22 +2181,23 @@ class SmsService:
             # re-emit.
             return
 
-        # Phase 1 maintenance: a substantive inbound SMS (non-keyword, stored
-        # message) is meaningful interaction evidence for the relationship and
-        # satisfies an outstanding maintenance check-in.
-        if entity_kind in ("agent", "buyer") and entity_id:
-            table = "agents" if entity_kind == "agent" else "buyers"
+        # A substantive inbound SMS (non-keyword, stored message) is a
+        # meaningful-interaction record referencing the originating message id.
+        # The shared helper advances the maintenance timestamp once per new
+        # message and never duplicates the same underlying SMS event.
+        if entity_kind in ("agent", "buyer", "lead") and entity_id:
             try:
-                await self.db.execute(
-                    f"""
-                    UPDATE {table}
-                    SET last_meaningful_interaction_at = $1,
-                        last_contacted_at = COALESCE(last_contacted_at, $1),
-                        updated_at = $1
-                    WHERE id = $2 AND deleted_at IS NULL
-                    """,
-                    now,
-                    entity_id,
+                from core.meaningful_interactions import record_meaningful_interaction
+
+                await record_meaningful_interaction(
+                    self.db,
+                    entity_type=entity_kind,
+                    entity_id=entity_id,
+                    organization_id=org_id,
+                    source_type="sms",
+                    source_id=message_id,
+                    notes=(cleaned[:4000] if cleaned else None),
+                    occurred_at=now,
                 )
             except Exception:
                 pass

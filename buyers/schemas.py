@@ -758,8 +758,13 @@ class BuyerResponse(BaseModel):
     maintenance_due_at: Optional[str] = None
     maintenance_overdue: bool = False
     next_commitment_at: Optional[str] = None
+    next_overdue_commitment_at: Optional[str] = None
     commitment_pending: bool = False
     commitment_overdue: bool = False
+    upcoming_commitment_count: int = 0
+    overdue_commitment_count: int = 0
+    pending_commitments: list[dict] = Field(default_factory=list)
+    meaningful_interactions: list[dict] = Field(default_factory=list)
     uncontacted: Optional[bool] = None
     contact_attempted: Optional[bool] = None
     successfully_contacted: Optional[bool] = None
