@@ -271,6 +271,14 @@ class PostCallOutcomeCorrectionRequest(BaseModel):
             "recompute the default for the new outcome"
         ),
     )
+    # Correction side effects reuse the submission action vocabulary where
+    # applicable: Do Not Contact requires an explicit confirmed action; the
+    # Requested Callback correction accepts optional scheduling/assignee fields.
+    actions: list[PostCallAction] = Field(default_factory=list)
+    requested_callback_scheduled_for: Optional[str] = Field(None)
+    requested_callback_timezone: Optional[str] = Field(None, max_length=80)
+    requested_callback_assignee_id: Optional[str] = Field(None)
+    note: Optional[str] = Field(None, max_length=4000)
 
     @field_validator("reason", mode="before")
     @classmethod
@@ -279,6 +287,53 @@ class PostCallOutcomeCorrectionRequest(BaseModel):
         if not cleaned:
             raise ValueError("A correction reason is required")
         return cleaned
+
+    @field_validator("requested_callback_scheduled_for")
+    @classmethod
+    def _valid_correction_callback_time(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_iso(value, "requested_callback_scheduled_for")
+
+    @field_validator(
+        "requested_callback_timezone", "requested_callback_assignee_id", "note",
+        mode="before",
+    )
+    @classmethod
+    def _strip_correction_optional(cls, value):
+        return _clean(value)
+
+    @model_validator(mode="after")
+    def _validate_correction_side_effects(self) -> "PostCallOutcomeCorrectionRequest":
+        dnc_actions = [a for a in self.actions if isinstance(a, DoNotContactAction)]
+        other_actions = [a for a in self.actions if not isinstance(a, DoNotContactAction)]
+        if other_actions:
+            raise ValueError(
+                "Corrections only support the Do Not Contact action; existing "
+                "obligations cannot be resolved/dismissed through a correction"
+            )
+        if self.business_outcome == "do_not_contact":
+            if len(dnc_actions) != 1:
+                raise ValueError(
+                    "Explicit Do Not Contact confirmation is required when correcting "
+                    "an outcome to Do Not Contact"
+                )
+        elif dnc_actions:
+            raise ValueError(
+                "The Do Not Contact action is only valid when correcting the outcome "
+                "to Do Not Contact"
+            )
+        if self.business_outcome != "requested_callback" and any(
+            value is not None
+            for value in (
+                self.requested_callback_scheduled_for,
+                self.requested_callback_timezone,
+                self.requested_callback_assignee_id,
+            )
+        ):
+            raise ValueError(
+                "Requested callback scheduling fields are only valid when correcting "
+                "the outcome to Requested Callback"
+            )
+        return self
 
 
 class PostCallActionResults(BaseModel):

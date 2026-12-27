@@ -32,17 +32,19 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from dotenv import load_dotenv
 
 from db.connection import get_db_context
+from db.environment import assert_safe_database_environment
 from reports.schemas import REPORT_CATALOG
 from reports.tasks import dispatch_report
 
 
 async def _main(report_type: str) -> int:
+    assert_safe_database_environment("write")
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         print("run_report: DATABASE_URL not set — cannot dispatch.")
         return 1
 
-    async with get_db_context() as conn:
+    async with get_db_context(operation="write") as conn:
         summary = await dispatch_report(report_type, conn)
 
     print(

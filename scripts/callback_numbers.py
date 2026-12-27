@@ -30,6 +30,7 @@ load_dotenv(BACKEND_DIR / ".env.test")
 sys.path.insert(0, str(BACKEND_DIR))
 
 from core.phone import phone_key  # noqa: E402
+from db.environment import assert_safe_database_environment  # noqa: E402
 
 
 def _now() -> str:
@@ -50,6 +51,7 @@ def _connect_kwargs() -> dict:
 
 
 async def _connect() -> asyncpg.Connection:
+    assert_safe_database_environment("write")
     dsn = os.getenv("DATABASE_URL")
     if not dsn:
         raise SystemExit("DATABASE_URL is required")

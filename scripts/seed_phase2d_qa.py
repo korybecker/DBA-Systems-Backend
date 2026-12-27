@@ -30,6 +30,7 @@ load_dotenv(BACKEND_DIR / ".env.test")
 sys.path.insert(0, str(BACKEND_DIR))
 
 from core.phone import phone_key  # noqa: E402
+from db.environment import assert_safe_database_environment  # noqa: E402
 
 PREFIX = "phase2d-qa-"
 ORG_ID = "org-driven-by-assets"
@@ -43,6 +44,7 @@ def iso(dt: datetime) -> str:
 
 
 async def main() -> None:
+    assert_safe_database_environment("seed")
     dsn = os.getenv("DATABASE_URL")
     if not dsn:
         raise SystemExit("DATABASE_URL missing in .env.test")

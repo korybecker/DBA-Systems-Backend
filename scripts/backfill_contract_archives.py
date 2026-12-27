@@ -29,11 +29,13 @@ from dotenv import load_dotenv
 load_dotenv(os.getenv("DOTENV_FILE", ".env"))
 
 from db.connection import get_db_context
+from db.environment import assert_safe_database_environment
 from documenso.service import OfferService
 
 
 async def main() -> None:
-    async with get_db_context() as db:
+    assert_safe_database_environment("write")
+    async with get_db_context(operation="write") as db:
         # Distinct Documenso envelopes that completed but were never archived.
         rows = await db.fetch(
             """

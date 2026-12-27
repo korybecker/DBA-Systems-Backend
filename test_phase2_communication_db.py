@@ -97,6 +97,9 @@ async def _connect() -> asyncpg.Connection:
     dsn = _dsn()
     if not dsn:
         pytest.skip("DATABASE_URL not configured; skipping PostgreSQL integration test")
+    from db.environment import assert_safe_database_environment
+
+    assert_safe_database_environment("write")
     try:
         return await asyncpg.connect(dsn, statement_cache_size=0, timeout=4)
     except Exception as exc:  # pragma: no cover

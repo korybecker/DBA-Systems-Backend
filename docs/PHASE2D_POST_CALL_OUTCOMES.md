@@ -89,11 +89,34 @@ dedicated phase.
 - `call_outcome_submissions` stores previous/new outcome, previous source,
   actor, timestamp, correction reason, payload, and result. Calls detail shows
   the outcome history.
+- Correction side effects reuse the same transactional submission appliers:
+  - Correcting to **Do Not Contact** requires an explicit confirmed
+    `do_not_contact` action; it atomically applies the organization-wide
+    all-channel suppression (idempotently), sets only the linked contact's
+    DNC flag, dismisses applicable outstanding callbacks with audited
+    `do_not_contact` reason and reconciles linked events, and records the
+    correction audit with applied action results.
+  - Correcting to **Requested Callback** creates a new `requested_callback`
+    obligation or links an existing open obligation for the call/contact/phone
+    (preventing duplicates), optionally schedules it with timezone, and
+    optionally assigns it to an active authorized employee; linked callback
+    events carry `event_purpose='callback'`, booking attribution, and the
+    source call log id.
+  - Correcting **away from Do Not Contact** never revokes the suppression or
+    clears the entity flag automatically; administrators must revoke through
+    the existing suppression administration path. Other independent actions
+    (events, relationship history, obligations, suppressions) are never
+    silently reversed.
 - Correcting meaningful attribution creates or removes the source-linked
   meaningful interaction and recomputes contact maintenance timestamps.
-  Independent actions (events, relationship history, suppressions, callbacks)
-  are never silently reversed.
 - Corrections replace the compatibility `disposition` mirror consistently.
+
+### 5a. Environment safeguards
+
+See `docs/ENVIRONMENT_SAFETY.md`: explicit `APP_ENV` identification plus
+database-target validation now gates every connection helper, migration/
+initialization/seed path, operational script, and PostgreSQL test fixture, with
+explicit production write confirmation (`ALLOW_PRODUCTION_DATABASE_WRITES=true`).
 
 ### 6. Meaningful-interaction rules
 
@@ -265,12 +288,33 @@ idempotent; head after 101):
 
 ## Verification (local dev, zero-cost mock mode)
 
-- Backend: full `pytest` suite — **1257 passed** (CI-like env: `.env.test`,
-  `DB_SSL=disable`, paid API keys blanked, `MARKETING_TEST_MODE=0`,
-  `CALLBACK_WORKFLOW_ENABLED=false` so legacy-suite tests keep their expected
-  defaults while Phase 2C/2D DB tests set their own flags).
-- Frontend: `npx tsc --noEmit --pretty false` clean; `npm run run test:run`
-  **74 files / 512 tests passed**; `npm run build` succeeded.
+- Backend: full `pytest` suite — **1272 passed** (isolated test infra:
+  `.env.test` with `APP_ENV=test`, local testdb `localhost`, paid API keys
+  blanked, `MARKETING_TEST_MODE=0`, `CALLBACK_WORKFLOW_ENABLED=false` so
+  legacy-suite tests keep their expected defaults while Phase 2C/2D DB tests
+  set their own flags).
+- Frontend: `npx tsc --noEmit --pretty false` clean; `npm run test:run`
+  **75 files / 517 tests passed**; `npm run build` succeeded.
+- Regression tests added after review:
+  - PostgreSQL (`test_phase2d_post_call_db.py`): correction to DNC requires
+    explicit confirmation and atomically applies suppression/entity flag/
+    callback dismissal/event reconciliation/audit; correction to Requested
+    Callback creates or links exactly one obligation with optional schedule
+    and assignee; idempotent replay; correcting away from DNC preserves
+    suppression and entity flag; correcting away from Requested Callback
+    preserves obligation/event.
+  - Environment safeguards (`test_environment_guard.py`, 13 tests):
+    missing/invalid/conflicting `APP_ENV` fails closed; non-production refuses
+    production/managed/ambiguous targets before any connection; production
+    write/migrate/seed requires explicit `ALLOW_PRODUCTION_DATABASE_WRITES=true`;
+    `init_database`, `get_db_context`, config validation, seed scripts, and
+    test fixtures never call `asyncpg.connect` on unsafe/missing config; all
+    DB-touching scripts carry guards; deployment docs/workflow updated. No test
+    connects to production.
+  - Frontend (`useCallOutcomeEditor.test.tsx`, 5 tests): DNC confirmation
+    gating + action payload, outcome-switch reset, Requested Callback optional
+    schedule/timezone/assignee payload, unscheduled assignee-only correction,
+    failed-submission field preservation + stable idempotency key reuse.
 - Playwright QA against local stack (mock Twilio mode) using
   `backend/scripts/seed_phase2d_qa.py` (idempotent local testdb seed; QA logins
   `phase2.qa.rep.a` / `phase2.qa.rep.b` with the dev admin password).

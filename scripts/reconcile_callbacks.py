@@ -31,10 +31,12 @@ sys.path.insert(0, str(BACKEND_DIR))
 
 from callbacks.service import CallbackService  # noqa: E402
 from db.connection import get_db_context  # noqa: E402
+from db.environment import assert_safe_database_environment  # noqa: E402
 
 
 async def run(apply: bool) -> dict:
-    async with get_db_context() as conn:
+    assert_safe_database_environment("write" if apply else "read")
+    async with get_db_context(operation="write" if apply else "read") as conn:
         summary = await CallbackService(conn).reconcile_legacy_callbacks(apply=apply)
     return summary
 

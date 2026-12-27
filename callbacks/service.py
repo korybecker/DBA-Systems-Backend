@@ -1314,13 +1314,23 @@ class CallbackService(SchedulingMixin, NotificationMixin, LegacyReconciliationMi
     ) -> str:
         event_id = str(uuid.uuid4())
         fields = self._obligation_contact_fields(ob.get("contact_type"), ob.get("contact_id"))
+        source_call_log_id = await conn.fetchval(
+            """
+            SELECT source_id FROM communication_obligation_sources
+            WHERE obligation_id = $1 AND source_type = 'call_log'
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            ob.get("id"),
+        )
         await conn.execute(
             """
             INSERT INTO events (
                 id, lead_id, agent_id, buyer_id, event_time, outcome_notes, status,
                 operator_id, created_at, updated_at, organization_id,
-                assigned_operator_id, assigned_by_operator_id, assigned_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,'Pending',$7,$8,$8,$9,$10,$11,$8)
+                assigned_operator_id, assigned_by_operator_id, assigned_at,
+                event_purpose, source_call_log_id, booked_by_operator_id, booked_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,'Pending',$7,$8,$8,$9,$10,$11,$8,
+                      'callback',$12,$13,$8)
             """,
             event_id,
             fields["lead_id"],
@@ -1333,6 +1343,8 @@ class CallbackService(SchedulingMixin, NotificationMixin, LegacyReconciliationMi
             ob.get("organization_id"),
             assigned_operator_id,
             actor_id if assigned_operator_id else None,
+            source_call_log_id,
+            actor_id,
         )
         if assigned_operator_id:
             await self._record_event_assignment_history(

@@ -28,6 +28,7 @@ sys.path.insert(0, str(BACKEND_DIR))
 
 from callbacks.service import CallbackService  # noqa: E402
 from db.connection import get_db_context  # noqa: E402
+from db.environment import assert_safe_database_environment  # noqa: E402
 
 
 def _parse_now(raw: str | None) -> datetime | None:
@@ -40,7 +41,8 @@ def _parse_now(raw: str | None) -> datetime | None:
 
 
 async def run(limit: int, now: datetime | None) -> dict:
-    async with get_db_context() as conn:
+    assert_safe_database_environment("write")
+    async with get_db_context(operation="write") as conn:
         return await CallbackService(conn).process_overdue_callbacks(now=now, limit=limit)
 
 

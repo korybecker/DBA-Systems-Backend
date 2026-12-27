@@ -41,6 +41,11 @@ from communications.eligibility import (
 )
 from communications.identity import PhoneIdentityService
 from communications.notes import CommunicationNoteService
+from communications.obligations import (
+    ObligationConflict,
+    ObligationForbidden,
+    ObligationInvalid,
+)
 from core.db import transaction
 from core.deps import get_scoped_operator_ids
 from core.meaningful_interactions import record_meaningful_interaction
@@ -1254,6 +1259,8 @@ class PostCallService:
         req,
         meaningful: bool,
         org: Optional[str],
+        *,
+        successful_contact: bool = True,
     ) -> tuple[dict[str, Any], Optional[str]]:
         raw_phone = call.get("contact_phone") or call.get("contact_phone_key") or (
             contact.get("phone") or contact.get("owner_phone") if contact else None
@@ -1263,61 +1270,187 @@ class PostCallService:
         if not org:
             raise PostCallValidation("Organization is required to create a callback obligation")
         contact_type, contact_id = self._contact_identity(call)
-        owner_id = call.get("relationship_owner_operator_id_at_call")
-        if contact:
-            owner_id = owner_id or contact.get("owner_operator_id") or contact.get(
-                "assigned_representative_id"
-            )
-        assignment_source = "relationship_owner" if owner_id else "manual"
-        if not owner_id:
-            owner_id = current_user.get("operator_id")
-        service = CallbackService(conn)
-        result = await service._create_or_merge_callback_on_conn(
-            conn,
-            organization_id=org,
-            phone=raw_phone,
-            contact_type=contact_type,
-            contact_id=contact_id,
-            context_key=f"{contact_type}:{contact_id}" if contact_type and contact_id else "",
-            owner_operator_id=owner_id,
-            assignment_source=assignment_source,
-            source_type="call_log",
-            source_id=call["id"],
-            source_role="requested_callback",
-            occurred_at=call.get("created_at"),
-            origin="requested_callback",
-            actor_id=current_user.get("operator_id"),
-            metadata={
-                "call_sid": call.get("call_sid"),
-                "requested_from_outcome": True,
-            },
-        )
-        obligation_id = result.get("obligation_id")
-        if not obligation_id:
-            if result.get("skip_reason"):
-                raise PostCallValidation(
-                    "A callback obligation could not be created because this phone is classified as non-actionable"
-                )
-            raise PostCallValidation("Unable to create the callback obligation")
-        event_id = None
         scheduled_for = _clean(getattr(req, "requested_callback_scheduled_for", None))
-        if scheduled_for:
-            await service.schedule_callback(
-                obligation_id,
-                current_user,
-                scheduled_for=scheduled_for,
-                timezone_name=_clean(getattr(req, "requested_callback_timezone", None)) or "UTC",
-                notes=_clean(req.note),
-                assigned_operator_id=_clean(getattr(req, "requested_callback_assignee_id", None)),
-                successful_contact=True,
-                successful_contact_call_sid=call.get("call_sid") or call["id"],
+        timezone_name = _clean(getattr(req, "requested_callback_timezone", None)) or "UTC"
+        requested_assignee = _clean(getattr(req, "requested_callback_assignee_id", None))
+        notes = _clean(getattr(req, "note", None))
+        service = CallbackService(conn)
+
+        # Reuse an existing open callback obligation for this phone/contact/call
+        # instead of creating a duplicate (important for corrections and retried
+        # submissions).
+        existing_ob = await self._find_open_obligation(
+            conn, call, org, for_update=True
+        )
+        if existing_ob is not None:
+            obligation_id = existing_ob["id"]
+            await service._link_source(
+                conn,
+                existing_ob,
+                source_type="call_log",
+                source_id=call["id"],
+                source_role="requested_callback",
+                occurred_at=call.get("created_at"),
+                actor_id=current_user.get("operator_id"),
             )
+        else:
+            owner_id = call.get("relationship_owner_operator_id_at_call")
+            if contact:
+                owner_id = owner_id or contact.get("owner_operator_id") or contact.get(
+                    "assigned_representative_id"
+                )
+            assignment_source = "relationship_owner" if owner_id else "manual"
+            if not owner_id:
+                owner_id = current_user.get("operator_id")
+            result = await service._create_or_merge_callback_on_conn(
+                conn,
+                organization_id=org,
+                phone=raw_phone,
+                contact_type=contact_type,
+                contact_id=contact_id,
+                context_key=f"{contact_type}:{contact_id}" if contact_type and contact_id else "",
+                owner_operator_id=owner_id,
+                assignment_source=assignment_source,
+                source_type="call_log",
+                source_id=call["id"],
+                source_role="requested_callback",
+                occurred_at=call.get("created_at"),
+                origin="requested_callback",
+                actor_id=current_user.get("operator_id"),
+                metadata={
+                    "call_sid": call.get("call_sid"),
+                    "requested_from_outcome": True,
+                },
+            )
+            obligation_id = result.get("obligation_id")
+            if not obligation_id:
+                if result.get("skip_reason"):
+                    raise PostCallValidation(
+                        "A callback obligation could not be created because this phone is classified as non-actionable"
+                    )
+                raise PostCallValidation("Unable to create the callback obligation")
+            fresh = await conn.fetchrow(
+                "SELECT * FROM communication_obligations WHERE id = $1 FOR UPDATE",
+                obligation_id,
+            )
+            existing_ob = (
+                dict(fresh)
+                if fresh
+                else {"id": obligation_id, "state": "needs_callback"}
+            )
+
+        if scheduled_for:
+            try:
+                await service.schedule_callback(
+                    obligation_id,
+                    current_user,
+                    scheduled_for=scheduled_for,
+                    timezone_name=timezone_name,
+                    notes=notes,
+                    assigned_operator_id=requested_assignee,
+                    successful_contact=successful_contact,
+                    successful_contact_call_sid=call.get("call_sid") or call["id"],
+                    reschedule=existing_ob.get("state") == "scheduled",
+                )
+            except ObligationConflict as exc:
+                raise PostCallConflict(str(exc) or "Callback scheduling conflict") from exc
+            except ObligationForbidden as exc:
+                raise PostCallForbidden(str(exc) or "Callback scheduling is not authorized") from exc
+            except ObligationInvalid as exc:
+                raise PostCallValidation(str(exc) or "Callback scheduling is invalid") from exc
+        elif requested_assignee:
+            existing_ob = await self._assign_obligation_on_conn(
+                conn, existing_ob, requested_assignee, current_user, org
+            )
+
         fresh = await conn.fetchrow(
             "SELECT * FROM communication_obligations WHERE id = $1", obligation_id
         )
-        ob = dict(fresh) if fresh else {"id": obligation_id, "state": "needs_callback"}
+        ob = dict(fresh) if fresh else existing_ob
         event_id = ob.get("scheduled_event_id")
         return ob, event_id
+
+    async def _validate_requested_assignee(
+        self,
+        conn,
+        assignee_id: str,
+        org: Optional[str],
+        contact_type: Optional[str],
+    ) -> None:
+        service = CallbackService(conn)
+        try:
+            await service._validate_assignee(
+                conn,
+                assignee_id,
+                org,
+                {"contact_type": contact_type, "organization_id": org},
+            )
+        except ObligationInvalid as exc:
+            raise PostCallValidation(str(exc)) from exc
+
+    async def _assign_obligation_on_conn(
+        self,
+        conn,
+        ob: dict[str, Any],
+        assignee_id: str,
+        current_user: dict[str, Any],
+        org: Optional[str],
+    ) -> dict[str, Any]:
+        previous_assignee = ob.get("assigned_operator_id")
+        if not assignee_id or assignee_id == previous_assignee:
+            return ob
+        service = CallbackService(conn)
+        ctx = await service._ctx(current_user)
+        organizational_id = ob.get("organization_id") or org
+        try:
+            await service._validate_assignee(
+                conn, assignee_id, organizational_id, ob
+            )
+        except ObligationInvalid as exc:
+            raise PostCallValidation(str(exc)) from exc
+        if not service._can_manage_assignment(ctx, ob):
+            raise PostCallForbidden("You are not authorized to change the callback's assignee")
+        actor_id = current_user.get("operator_id")
+        if (
+            previous_assignee is None
+            and not ctx.get("is_admin")
+            and not ctx.get("is_manager")
+            and assignee_id != actor_id
+        ):
+            raise PostCallForbidden("Employees must claim an unassigned callback themselves")
+        source = (
+            "queue"
+            if previous_assignee is None
+            else ("delegated" if previous_assignee == actor_id else "manual")
+        )
+        now = _now_iso()
+        await conn.execute(
+            """
+            UPDATE communication_obligations
+            SET assigned_operator_id = $2,
+                assignment_source = $3,
+                assigned_at = $4,
+                assigned_by_operator_id = $5
+            WHERE id = $1
+            """,
+            ob["id"], assignee_id, source, now, actor_id,
+        )
+        await service._event(
+            conn,
+            ob,
+            "assigned" if previous_assignee is None else "reassigned",
+            actor_id,
+            from_state=ob.get("state"),
+            to_state=ob.get("state"),
+            previous_assignee_operator_id=previous_assignee,
+            new_assignee_operator_id=assignee_id,
+            reason=source,
+            metadata={"via": "outcome_correction"},
+        )
+        updated = dict(ob)
+        updated["assigned_operator_id"] = assignee_id
+        updated["assignment_source"] = source
+        return updated
 
     async def _apply_dnc(
         self,
@@ -1603,6 +1736,73 @@ class PostCallService:
             contact_type = (contact or {}).get("_contact_type") or self._contact_identity(call)[0]
             contact_id = (contact or {}).get("id") or self._contact_identity(call)[1]
 
+            # ── Correction side effects (DNC / Requested Callback) ────────
+            # Reuse the submission appliers inside this same transaction so
+            # suppression, entity flags, callback dismissal, obligation
+            # creation/linking, scheduling, and audit commit or roll back
+            # atomically. Independent actions are never reversed here.
+            correction_actions = list(getattr(req, "actions", []) or [])
+            dnc_actions = [
+                a for a in correction_actions if getattr(a, "type", "") == "do_not_contact"
+            ]
+            other_actions = [
+                a for a in correction_actions if getattr(a, "type", "") != "do_not_contact"
+            ]
+            if other_actions:
+                raise PostCallValidation(
+                    "Corrections only support explicit Do Not Contact confirmation"
+                )
+            if outcome == "do_not_contact":
+                if len(dnc_actions) != 1:
+                    raise PostCallValidation(
+                        "Explicit Do Not Contact confirmation is required with this correction"
+                    )
+            elif dnc_actions:
+                raise PostCallValidation(
+                    "The Do Not Contact action is only valid when correcting to Do Not Contact"
+                )
+            requested_callback_fields_set = any(
+                getattr(req, field, None) is not None
+                for field in (
+                    "requested_callback_scheduled_for",
+                    "requested_callback_timezone",
+                    "requested_callback_assignee_id",
+                )
+            )
+            if outcome != "requested_callback" and requested_callback_fields_set:
+                raise PostCallValidation(
+                    "Requested callback scheduling fields are only valid when correcting "
+                    "the outcome to Requested Callback"
+                )
+
+            actions_result: dict[str, Any] = {}
+            if outcome == "do_not_contact":
+                suppression_id, dismissed_ids = await self._apply_dnc(
+                    conn, call, contact, current_user, dnc_actions[0], org, now
+                )
+                actions_result["suppression_id"] = suppression_id
+                actions_result["dismissed_obligation_ids"] = dismissed_ids
+            elif outcome == "requested_callback":
+                req_call_ob, callback_event_id = await self._apply_requested_callback(
+                    conn,
+                    call,
+                    contact,
+                    current_user,
+                    req,
+                    meaningful,
+                    org,
+                    successful_contact=False,
+                )
+                requested_scheduled = _clean(
+                    getattr(req, "requested_callback_scheduled_for", None)
+                )
+                actions_result["callback_obligation_id"] = req_call_ob.get("id")
+                actions_result["callback_obligation_state"] = req_call_ob.get("state")
+                actions_result["callback_event_id"] = callback_event_id
+                actions_result["callback_resolution"] = (
+                    "schedule_next" if requested_scheduled else "keep_outstanding"
+                )
+
             await conn.execute(
                 """
                 UPDATE call_logs
@@ -1690,7 +1890,7 @@ class PostCallService:
                 "meaningful_interaction_id": meaningful_id,
                 "meaningful_created": meaningful_created,
                 "idempotent_replay": False,
-                "actions": {},
+                "actions": actions_result,
                 "warnings": [],
                 "correction_reason": req.reason,
             }

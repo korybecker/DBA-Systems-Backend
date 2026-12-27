@@ -64,6 +64,7 @@ foreach ($port in 8000, 5173) {
 # ── 3. backend: uvicorn, unbuffered, .env.test ───────────────────────────────
 Remove-Item -Force $beOut, $beErr -ErrorAction SilentlyContinue
 $env:DOTENV_FILE  = ".env.test"
+$env:APP_ENV = "test"
 $env:PYTHONUNBUFFERED = "1"
 $pyExe = Join-Path $BackendDir "venv\Scripts\python.exe"
 Start-Process -FilePath $pyExe `
