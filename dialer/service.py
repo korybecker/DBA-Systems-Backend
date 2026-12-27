@@ -68,6 +68,7 @@ from db.system_lists import (
     BUYER_CALL_AGAIN_LIST_ID,
     PROSPECT_CALL_AGAIN_LIST_ID,
 )
+from lists.memberships import membership_queue_condition
 
 DEFAULT_RESERVATION_TTL_SECONDS = 180
 MAX_RESERVATION_TTL_SECONDS = 3600
@@ -203,6 +204,8 @@ class DialerQueueService:
         ad_hoc: bool,
         exclude_ids: list[str],
         cutoff_iso: str,
+        mode: str = "shared",
+        target_owner_id: Optional[str] = None,
     ) -> Optional[dict]:
         where = ["l.deleted_at IS NULL", "COALESCE(l.do_not_contact, 0) = 0"]
         params: list[Any] = []
@@ -210,7 +213,12 @@ class DialerQueueService:
 
         if not ad_hoc:
             if list_id:
-                where.append(f"l.list_id = ${idx}")
+                # Durable campaign membership OR legacy list_id pointer; the
+                # contact-level reservation below prevents double dialing
+                # through different campaigns.
+                where.append(
+                    membership_queue_condition("l", "lead", f"${idx}")
+                )
                 params.append(list_id)
                 idx += 1
             if list_id not in _FACEBOOK_DIAL_LISTS:
@@ -218,6 +226,25 @@ class DialerQueueService:
         else:
             where.append("l.kanban_stage = 'Prospect'")
         where.append("l.buyer_intent = 0")
+
+        # Ownership-aware queue eligibility for seller prospects (Phase 1).
+        if mode == "shared":
+            where.append("l.assigned_representative_id IS NULL")
+            # A pending scheduled commitment (follow-up/callback assigned to
+            # anyone) suppresses ordinary shared dialing in the interim.
+            where.append(
+                """
+                NOT EXISTS (
+                    SELECT 1 FROM events ev
+                    WHERE ev.lead_id = l.id AND ev.status = 'Pending'
+                      AND ev.deleted_at IS NULL
+                )
+                """
+            )
+        elif mode in ("mine", "owner"):
+            where.append(f"l.assigned_representative_id = ${idx}")
+            params.append(target_owner_id)
+            idx += 1
 
         if market:
             city, sep, state = market.rpartition(",")
@@ -265,7 +292,7 @@ class DialerQueueService:
                       AND cl.direction = 'outbound'
                       AND cl.created_at >= ${idx}
                       AND COALESCE(cl.disposition, '') NOT IN
-                          ('Answered', 'Call Again', 'Nurture', 'Active Deals')
+                          ('Answered', 'Call Again', 'Nurture', 'Active Deals', 'Active')
                 )
                 """
             )
@@ -321,13 +348,24 @@ class DialerQueueService:
         exclude_ids: list[str],
         cutoff_iso: str,
     ) -> Optional[dict]:
-        where = ["a.deleted_at IS NULL", "COALESCE(a.do_not_contact, 0) = 0"]
+        where = [
+            "a.deleted_at IS NULL",
+            "COALESCE(a.do_not_contact, 0) = 0",
+            # Relationship-disqualified contacts are excluded from proactive
+            # dialing across every queue, campaign membership and mode; only
+            # an explicit reactivation (status change) restores eligibility.
+            "COALESCE(a.connection_status, 'Cold') <> 'Disqualified'",
+        ]
         params: list[Any] = []
         idx = 1
 
         if not ad_hoc:
             if list_id:
-                where.append(f"a.list_id = ${idx}")
+                # Durable membership or legacy list_id pointer (operational and
+                # relationship system lists only ever use list_id).
+                where.append(
+                    membership_queue_condition("a", "agent", f"${idx}")
+                )
                 params.append(list_id)
                 idx += 1
                 # Preserve the existing agent dialer rule: only Cold agents
@@ -344,6 +382,22 @@ class DialerQueueService:
 
         if mode == QUEUE_MODE_SHARED:
             where.append("a.owner_operator_id IS NULL")
+            # Only Cold unassigned agents are eligible for ordinary shared cold
+            # prospecting. Unassigned Nurture/Active/Dormant relationships stay
+            # discoverable and assignable (mine/coverage/reassignment) but are
+            # excluded from shared cold outreach.
+            where.append("COALESCE(a.connection_status, 'Cold') = 'Cold'")
+            # Scheduled commitments (any assignee) suppress ordinary shared
+            # dialing in the interim.
+            where.append(
+                """
+                NOT EXISTS (
+                    SELECT 1 FROM events ev
+                    WHERE ev.agent_id = a.id AND ev.status = 'Pending'
+                      AND ev.deleted_at IS NULL
+                )
+                """
+            )
         elif mode in (QUEUE_MODE_MINE, QUEUE_MODE_COVERAGE):
             where.append(f"a.owner_operator_id = ${idx}")
             params.append(target_owner_id)
@@ -409,7 +463,7 @@ class DialerQueueService:
                       AND cl.direction = 'outbound'
                       AND cl.created_at >= ${idx}
                       AND COALESCE(cl.disposition, '') NOT IN
-                          ('Answered', 'Call Again', 'Nurture', 'Active Deals')
+                          ('Answered', 'Call Again', 'Nurture', 'Active Deals', 'Active')
                 )
                 """
             )
@@ -505,7 +559,13 @@ class DialerQueueService:
             parse_market_text,
         )
 
-        where = ["b.deleted_at IS NULL", "COALESCE(b.do_not_contact, 0) = 0"]
+        where = [
+            "b.deleted_at IS NULL",
+            "COALESCE(b.do_not_contact, 0) = 0",
+            # Relationship-disqualified buyers are excluded from proactive
+            # dialing regardless of campaign membership or queue.
+            "COALESCE(b.relationship_status, 'Cold') <> 'Disqualified'",
+        ]
         params: list[Any] = []
         idx = 1
         list_param_idx: Optional[int] = None
@@ -515,13 +575,28 @@ class DialerQueueService:
         f = filters or {}
 
         if list_id:
-            where.append(f"b.list_id = ${idx}")
+            where.append(
+                membership_queue_condition("b", "buyer", f"${idx}")
+            )
             list_param_idx = idx
             params.append(list_id)
             idx += 1
 
         if mode == QUEUE_MODE_SHARED:
             where.append("b.assigned_representative_id IS NULL")
+            # Only Cold unassigned buyers are eligible for ordinary shared cold
+            # prospecting; unassigned established relationships stay
+            # discoverable/assignable but out of shared cold outreach.
+            where.append("COALESCE(b.relationship_status, 'Cold') = 'Cold'")
+            where.append(
+                """
+                NOT EXISTS (
+                    SELECT 1 FROM events ev
+                    WHERE ev.buyer_id = b.id AND ev.status = 'Pending'
+                      AND ev.deleted_at IS NULL
+                )
+                """
+            )
         elif mode in (QUEUE_MODE_MINE, QUEUE_MODE_COVERAGE):
             where.append(f"b.assigned_representative_id = ${idx}")
             params.append(target_owner_id)
@@ -681,7 +756,7 @@ class DialerQueueService:
                       AND cl.direction = 'outbound'
                       AND cl.created_at >= ${idx}
                       AND COALESCE(cl.disposition, '') NOT IN
-                          ('Answered', 'Call Again', 'Nurture', 'Active Deals')
+                          ('Answered', 'Call Again', 'Nurture', 'Active Deals', 'Active')
                 )
                 """
             )
@@ -759,11 +834,8 @@ class DialerQueueService:
         elif mode_norm == QUEUE_MODE_COVERAGE:
             target_owner_id = owner_operator_id or operator_id
 
-        # Leads have no relationship ownership. Shared queue works all
-        # eligible prospects; a personal/coverage queue has no lead members.
-        if etype == ENTITY_TYPE_LEAD and mode_norm != QUEUE_MODE_SHARED:
-            return None
-
+        # Seller prospects now participate in ownership-aware queues; shared
+        # = unassigned eligible prospects, mine/coverage = assigned rep.
         ttl = int(ttl_seconds or DEFAULT_RESERVATION_TTL_SECONDS)
         ttl = max(5, min(ttl, MAX_RESERVATION_TTL_SECONDS))
         retry_minutes = _clamp_retry_minutes(
@@ -796,6 +868,8 @@ class DialerQueueService:
                     ad_hoc=ad_hoc,
                     exclude_ids=exclude,
                     cutoff_iso=cutoff_iso,
+                    mode=mode_norm,
+                    target_owner_id=target_owner_id,
                 )
             elif etype == ENTITY_TYPE_AGENT:
                 contact = await self._select_agent(

@@ -246,6 +246,19 @@ class LeadResponse(BaseModel):
     # Notes attribution (migration 089): stable operator id + hydrated name.
     notes_updated_by_operator_id: Optional[str] = None
     notes_updated_by_name: Optional[str] = None
+    # Seller-prospect assignment (Phase 1) — distinct from property owner info.
+    assigned_representative_id: Optional[str] = None
+    assigned_representative_name: Optional[str] = None
+    # Durable original acquisition attribution (Phase 1)
+    acquisition_method: Optional[str] = None
+    acquisition_source: Optional[str] = None
+    acquired_by_operator_id: Optional[str] = None
+    acquired_by_name: Optional[str] = None
+    acquired_at: Optional[str] = None
+    acquisition_metadata: Optional[str] = None
+    referring_operator_id: Optional[str] = None
+    referring_external: Optional[str] = None
+    campaign_memberships: list[dict] = Field(default_factory=list)
     # Related agent relationship owner (display convenience; populated when
     # available from the linked agent — never mutates lead attribution).
     agent_owner_operator_id: Optional[str] = None

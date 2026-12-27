@@ -211,7 +211,11 @@ class Fixture:
         statements = [
             "DELETE FROM event_assignment_history WHERE event_id IN (SELECT id FROM events WHERE organization_id = ANY($1::TEXT[]))",
             "DELETE FROM events WHERE organization_id = ANY($1::TEXT[])",
+            "DELETE FROM relationship_status_history WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM relationship_ownership_history WHERE organization_id = ANY($1::TEXT[])",
+            "DELETE FROM campaign_memberships WHERE organization_id = ANY($1::TEXT[])",
+            "DELETE FROM contact_acquisition_events WHERE organization_id = ANY($1::TEXT[])",
+            "DELETE FROM contact_meaningful_interactions WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM contact_reservations WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM active_call_sessions WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM call_logs WHERE agent_id IN (SELECT id FROM agents WHERE organization_id = ANY($1::TEXT[])) OR buyer_id IN (SELECT id FROM buyers WHERE organization_id = ANY($1::TEXT[])) OR lead_id IN (SELECT id FROM leads WHERE organization_id = ANY($1::TEXT[]))",
@@ -498,6 +502,7 @@ def test_agent_ownership_auto_manual_history_and_authorization():
                 actor_operator_id=mgr["operator_id"], actor_role="manager",
                 organization_id=fx.org_id,
                 scoped_operator_ids=[mgr["operator_id"], rep_a["operator_id"], rep_b["operator_id"]],
+                reason="Reassigning for territory coverage",
             )
             history = await agents.get_agent_ownership_history(agent_auto, fx.org_id)
             latest = history[0]
@@ -510,6 +515,7 @@ def test_agent_ownership_auto_manual_history_and_authorization():
             await agents.update_agent_ownership(
                 agent_auto, None, actor_operator_id=admin["operator_id"],
                 actor_role="admin", organization_id=fx.org_id,
+                reason="Returning relationship to unassigned pool",
             )
             taken = await agents.update_agent_ownership(
                 agent_auto, rep_a["operator_id"],
@@ -550,13 +556,28 @@ def test_buyer_ownership_reuses_assigned_representative_field():
             rep_b = fx.user("rep-b")
             buyers = BuyerService(conn)
 
-            # Move to Nurture auto-assigns unassigned buyer.
+            # Phase 1: a generic list move has NO relationship lifecycle side
+            # effects — it must not assign ownership or qualify the buyer.
             moved = await buyers.move_buyer(
                 buyer_id, "buyer-nurture-list", organization_id=fx.org_id,
                 actor_operator_id=rep_a["operator_id"],
             )
-            assert moved["assigned_representative_id"] == rep_a["operator_id"]
-            assert moved["owner_operator_id"] == rep_a["operator_id"]
+            assert moved["assigned_representative_id"] is None
+            assert moved["relationship_status"] == "Cold"
+            assert moved["qualification_status"] != "qualified"
+
+            # Explicitly establishing a Nurture relationship auto-owns an
+            # unassigned relationship and preserves qualification independence.
+            nurtured = await buyers.update_buyer_relationship(
+                buyer_id, "Nurture",
+                organization_id=fx.org_id,
+                actor_operator_id=rep_a["operator_id"],
+                actor_role="employee",
+            )
+            assert nurtured["assigned_representative_id"] == rep_a["operator_id"]
+            assert nurtured["relationship_status"] == "Nurture"
+            assert nurtured["qualification_status"] != "qualified"
+            assert nurtured["purchasing_availability"] != "qualified"
 
             # Reassign by employee forbidden.
             with pytest.raises(OwnershipForbiddenError):
@@ -564,13 +585,15 @@ def test_buyer_ownership_reuses_assigned_representative_field():
                     buyer_id, rep_b["operator_id"],
                     actor_operator_id=rep_b["operator_id"], actor_role="employee",
                     organization_id=fx.org_id, scoped_operator_ids=[rep_b["operator_id"]],
+                    reason="attempted takeover",
                 )
 
-            # Admin reassigns and history records.
+            # Admin reassigns (reason required) and history records.
             updated = await buyers.update_buyer_ownership(
                 buyer_id, rep_b["operator_id"],
                 actor_operator_id=fx.user("admin")["operator_id"], actor_role="admin",
                 organization_id=fx.org_id,
+                reason="Coverage handoff",
             )
             assert updated["assigned_representative_id"] == rep_b["operator_id"]
             history = await buyers.get_buyer_ownership_history(buyer_id, fx.org_id)
@@ -613,9 +636,9 @@ def test_follow_up_attribution_and_auto_ownership():
             assert created["assigned_operator_name"] == "Rep-B Tester"
             assert created["assigned_at"]
 
-            # Substantive follow-up auto-established ownership (creator rep A).
+            # Phase 1: scheduling a follow-up NEVER establishes ownership.
             owner = await conn.fetchval("SELECT owner_operator_id FROM agents WHERE id=$1", agent_id)
-            assert owner == rep_a["operator_id"]
+            assert owner is None
 
             # B completes: Completed By=B, Assigned By remains A.
             completed = await events.update_event(
@@ -642,13 +665,18 @@ def test_follow_up_attribution_and_auto_ownership():
             assert reassigned["assigned_by_operator_id"] == rep_b["operator_id"]
             assert reassigned["operator_id"] == rep_a["username"]
             hist = await conn.fetch(
-                "SELECT * FROM event_assignment_history WHERE event_id = $1",
+                "SELECT * FROM event_assignment_history WHERE event_id = $1 ORDER BY assigned_at ASC, id ASC",
                 created["id"],
             )
-            assert len(hist) == 1
-            assert hist[0]["previous_assignee_operator_id"] == rep_b["operator_id"]
-            assert hist[0]["new_assignee_operator_id"] == admin["operator_id"]
-            assert hist[0]["assigned_by_operator_id"] == rep_b["operator_id"]
+            # Initial assignment (previous NULL -> rep B by rep A) plus the
+            # explicit reassignment to admin by rep B.
+            assert len(hist) == 2
+            assert hist[0]["previous_assignee_operator_id"] is None
+            assert hist[0]["new_assignee_operator_id"] == rep_b["operator_id"]
+            assert hist[0]["assigned_by_operator_id"] == rep_a["operator_id"]
+            assert hist[1]["previous_assignee_operator_id"] == rep_b["operator_id"]
+            assert hist[1]["new_assignee_operator_id"] == admin["operator_id"]
+            assert hist[1]["assigned_by_operator_id"] == rep_b["operator_id"]
         finally:
             await fx.cleanup()
             await conn.close()

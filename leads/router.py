@@ -63,6 +63,17 @@ from leads.schemas import (
     VALID_KANBAN_STAGES,
 )
 from leads.service import LeadService
+from agents.schemas import (
+    BulkOwnershipUpdateRequest as LeadBulkAssignmentRequest,
+    BulkOwnershipUpdateResponse,
+    OwnershipHistoryEntry,
+    OwnershipUpdateRequest as LeadAssignmentUpdateRequest,
+)
+from core.ownership import (
+    OwnershipForbiddenError,
+    OwnershipReasonRequiredError,
+    OwnershipTargetInvalidError,
+)
 
 
 router = APIRouter(prefix="/api", tags=["leads"])
@@ -199,7 +210,11 @@ async def ingest_lead(
     organization_id = identity.get("organization_id") if identity else None
 
     service = LeadService(get_db(request))
-    result = await service.ingest_webhook_lead(data, organization_id=organization_id)
+    result = await service.ingest_webhook_lead(
+        data,
+        organization_id=organization_id,
+        actor_operator_id=identity.get("operator_id") if identity else None,
+    )
     return WebhookIngestResponse(**result)
 
 
@@ -225,7 +240,9 @@ async def ingest_directory_agents(
     organization_id = identity.get("organization_id") if identity else None
     service = LeadService(get_db(request))
     result = await service.ingest_directory_agents(
-        data, organization_id=organization_id
+        data,
+        organization_id=organization_id,
+        actor_operator_id=identity.get("operator_id") if identity else None,
     )
     return DirectoryAgentsIngestResponse(**result)
 
@@ -316,6 +333,7 @@ async def bulk_import_leads(
             investment_markets=[m.model_dump() for m in data.investment_markets],
             market_city=data.market_city,
             market_state=data.market_state,
+            actor_operator_id=current_user.get("operator_id"),
         )
     except Exception:
         # Log the real cause server-side; never leak str(e) to the client
@@ -399,6 +417,17 @@ async def list_leads(
     ),
     sort_dir: Optional[str] = Query(None, description="Sort direction: asc|desc (default desc)."),
     operator_id: Optional[str] = Query(None, description="Filter to leads assigned to this operator (leads in lists they have claimed)."),
+    assigned_representative: Optional[str] = Query(
+        None,
+        description=(
+            "Assigned Representative filter: all (default), mine, unassigned, "
+            "inactive, or an operator id in the caller's permitted scope."
+        ),
+    ),
+    acquisition_method: Optional[str] = Query(
+        None,
+        description="Acquisition attribution filter (listing_scrape, directory_scrape, csv_import, ...).",
+    ),
     page: int = 1,
     per_page: int = 50,
 ):
@@ -442,6 +471,30 @@ async def list_leads(
                 ),
             )
 
+    assigned_rep_filter = None
+    if isinstance(assigned_representative, str) and assigned_representative:
+        rep_value = assigned_representative.strip()
+        if rep_value in ("mine", "me"):
+            assigned_rep_filter = current_user.get("operator_id")
+        elif rep_value == "unassigned":
+            assigned_rep_filter = "__unassigned__"
+        elif rep_value == "inactive":
+            assigned_rep_filter = "__inactive__"
+        else:
+            scoped_ids = await get_scoped_operator_ids(current_user, get_db(request))
+            if scoped_ids is not None and rep_value not in scoped_ids:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=create_problem_detail(
+                        status_code=403,
+                        error_type="https://dba-system.example.com/errors/forbidden",
+                        title="Forbidden",
+                        detail="You can only filter prospects assigned to representatives in your team.",
+                        instance=request.url.path,
+                    ),
+                )
+            assigned_rep_filter = rep_value
+
     leads, total = await service.get_leads(
         stage=stage, list_id=list_id, agent_id=agent_id, search=search,
         lead_source=lead_source, market=market, pipeline_only=pipeline_only,
@@ -450,6 +503,8 @@ async def list_leads(
         page=page, per_page=per_page,
         organization_id=current_user.get("organization_id"),
         assigned_operator_id=operator_id,
+        assigned_representative_id=assigned_rep_filter,
+        acquisition_method=acquisition_method if isinstance(acquisition_method, str) else None,
     )
 
     # Calculate pages
@@ -550,9 +605,15 @@ async def create_lead(
     service = LeadService(get_db(request))
 
     lead_id, _ = await service.create_lead(
-        data.to_lead_data(), organization_id=current_user.get("organization_id")
+        data.to_lead_data(),
+        organization_id=current_user.get("organization_id"),
+        acquisition_method="manual_entry",
+        acquisition_source=data.source if hasattr(data, "source") else None,
+        acquired_by_operator_id=current_user.get("operator_id"),
     )
-    lead = await service.get_lead_by_id(lead_id, organization_id=current_user.get("organization_id"))
+    lead = await service.get_lead_detail(
+        lead_id, organization_id=current_user.get("organization_id")
+    )
 
     return LeadResponse(**lead)
 
@@ -630,6 +691,143 @@ async def empty_leads_trash(
     return {"deleted_count": count}
 
 
+@router.post(
+    "/leads/bulk-assignment",
+    response_model=BulkOwnershipUpdateResponse,
+    summary="Bulk assign/reassign/remove seller-prospect assigned representatives",
+)
+async def bulk_update_lead_assignment(
+    request: Request,
+    data: LeadBulkAssignmentRequest,
+    current_user: dict = Depends(require_prospect_access),
+):
+    ids = list(dict.fromkeys(data.agent_ids or data.buyer_ids or []))
+    if not ids:
+        return BulkOwnershipUpdateResponse(updated=0, entity_ids=[])
+    service = LeadService(get_db(request))
+    scoped = await get_scoped_operator_ids(current_user, get_db(request))
+    try:
+        result = await service.bulk_update_lead_assignment(
+            ids,
+            data.owner_operator_id,
+            actor_operator_id=current_user.get("operator_id"),
+            actor_role=current_user.get("role"),
+            organization_id=current_user.get("organization_id"),
+            scoped_operator_ids=scoped,
+            reason=data.reason,
+        )
+    except OwnershipForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    except (OwnershipReasonRequiredError, OwnershipTargetInvalidError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Validation Error",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    return BulkOwnershipUpdateResponse(**result)
+
+
+@router.put(
+    "/leads/{lead_id}/assigned-representative",
+    response_model=LeadResponse,
+    summary="Assign, reassign, or remove a lead's assigned representative",
+)
+async def update_lead_assignment(
+    request: Request,
+    lead_id: str,
+    data: LeadAssignmentUpdateRequest,
+    current_user: dict = Depends(require_prospect_access),
+):
+    service = LeadService(get_db(request))
+    scoped = await get_scoped_operator_ids(current_user, get_db(request))
+    try:
+        lead = await service.update_lead_assignment(
+            lead_id,
+            data.owner_operator_id,
+            actor_operator_id=current_user.get("operator_id"),
+            actor_role=current_user.get("role"),
+            organization_id=current_user.get("organization_id"),
+            scoped_operator_ids=scoped,
+            reason=data.reason,
+        )
+    except OwnershipForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    except (OwnershipReasonRequiredError, OwnershipTargetInvalidError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                status_code=422,
+                error_type="https://dba-system.example.com/errors/validation",
+                title="Validation Error",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
+    if lead is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Lead with id '{lead_id}' does not exist.",
+                instance=request.url.path,
+            ),
+        )
+    return LeadResponse(**lead)
+
+
+@router.get(
+    "/leads/{lead_id}/assignment-history",
+    response_model=list[OwnershipHistoryEntry],
+    summary="Audited assigned-representative history for a lead",
+)
+async def get_lead_assignment_history(
+    request: Request,
+    lead_id: str,
+    current_user: dict = Depends(require_prospect_access),
+):
+    service = LeadService(get_db(request))
+    history = await service.get_lead_ownership_history(
+        lead_id, organization_id=current_user.get("organization_id")
+    )
+    if history is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Lead with id '{lead_id}' does not exist.",
+                instance=request.url.path,
+            ),
+        )
+    return [OwnershipHistoryEntry(**entry) for entry in history]
+
+
 @router.get(
     "/leads/{lead_id}",
     response_model=LeadResponse,
@@ -651,7 +849,7 @@ async def get_lead(
     """
     service = LeadService(get_db(request))
 
-    lead = await service.get_lead_by_id(lead_id, organization_id=current_user.get("organization_id"))
+    lead = await service.get_lead_detail(lead_id, organization_id=current_user.get("organization_id"))
 
     if lead is None:
         raise HTTPException(

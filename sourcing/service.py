@@ -611,6 +611,10 @@ class SourcingService:
                     organization_id=job.get("organization_id"),
                     market_city=job.get("market_city"),
                     market_state=job.get("market_state"),
+                    actor_operator_id=job.get("created_by"),
+                    acquisition_method="directory_scrape",
+                    acquisition_source=list_name,
+                    acquisition_batch_key=f"sourcing:{job_id}",
                 )
                 inserted_ids = []
             else:
@@ -634,6 +638,10 @@ class SourcingService:
                     is_buyer_list=is_buyer_list,
                     list_type=list_type,
                     leads_data=leads_data,
+                    acquisition_method="directory_scrape",
+                    acquisition_source=list_name,
+                    acquired_by_operator_id=job.get("created_by"),
+                    acquisition_evidence_prefix=f"sourcing:{job_id}",
                 )
                 imported_count = len(inserted_ids)
 

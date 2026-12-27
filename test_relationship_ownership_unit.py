@@ -229,6 +229,7 @@ def test_apply_ownership_change_rejects_cross_org_owner_and_handles_noop():
             actor_operator_id="op-admin",
             actor_role="admin",
             trigger_source="manual",
+            reason="Coverage reassignment",
         )
         assert result["changed"] is True
         assert len(db.history) == 1

@@ -14,6 +14,8 @@ from core.deps import get_db, require_admin
 from core.errors import problem as create_problem_detail
 from admin.schemas import (
     AuditLogEntry,
+    DeactivationImpactResponse,
+    DepartmentCatalogResponse,
     EmployeeCreateRequest,
     EmployeeUpdateRequest,
     EmployeeResponse,
@@ -25,8 +27,10 @@ from admin.service import (
     EmailTakenError,
     EmployeeNotFoundError,
     LastAdminError,
+    PresetChangeConfirmationRequiredError,
     SelfModificationError,
 )
+from core.departments import catalog_payload
 
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -51,6 +55,48 @@ async def list_team(
     service = AdminService(get_db(request))
     employees = await service.list_employees(current_user.get("organization_id"))
     return [EmployeeResponse(**emp) for emp in employees]
+
+
+@router.get(
+    "/team/catalog",
+    response_model=DepartmentCatalogResponse,
+    summary="Department, responsibility, and preset catalog (ADMIN only)",
+)
+async def get_team_catalog(current_user: dict = Depends(require_admin)):
+    """Fixed application-defined catalog for the Team page controls."""
+    return DepartmentCatalogResponse(**catalog_payload())
+
+
+@router.get(
+    "/team/{employee_id}/deactivation-impact",
+    response_model=DeactivationImpactResponse,
+    summary="Relationships and responsibilities affected by deactivation (ADMIN only)",
+)
+async def get_deactivation_impact(
+    employee_id: str,
+    request: Request,
+    current_user: dict = Depends(require_admin),
+):
+    service = AdminService(get_db(request))
+    try:
+        return DeactivationImpactResponse(
+            **(
+                await service.get_deactivation_impact(
+                    employee_id, current_user.get("organization_id")
+                )
+            )
+        )
+    except EmployeeNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail="Employee not found in your organization.",
+                instance=f"/api/admin/team/{employee_id}/deactivation-impact",
+            ),
+        )
 
 
 @router.post(
@@ -94,6 +140,10 @@ async def create_employee(
             created_by_operator_id=current_user.get("operator_id"),
             created_by_username=current_user.get("username") or current_user.get("sub"),
             program_ids=data.program_ids,
+            primary_department=data.primary_department,
+            additional_departments=data.additional_departments,
+            responsibility_preset=data.responsibility_preset,
+            responsibilities=data.responsibilities,
         )
     except EmailTakenError:
         raise HTTPException(
@@ -168,6 +218,23 @@ async def update_employee(
             program_ids=patch_fields.get("program_ids"),
             training_required=patch_fields.get("training_required"),
             require_requalification=patch_fields.get("require_requalification"),
+            primary_department=patch_fields.get("primary_department"),
+            primary_department_set="primary_department" in patch_fields,
+            additional_departments=patch_fields.get("additional_departments"),
+            responsibility_preset=data.responsibility_preset,
+            responsibilities=patch_fields.get("responsibilities"),
+            confirm_preset_change=data.confirm_preset_change,
+        )
+    except PresetChangeConfirmationRequiredError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=create_problem_detail(
+                status_code=409,
+                error_type="https://dba-system.example.com/errors/confirmation-required",
+                title="Confirmation Required",
+                detail=str(e),
+                instance=f"/api/admin/team/{employee_id}",
+            ),
         )
     except EmployeeNotFoundError:
         raise HTTPException(

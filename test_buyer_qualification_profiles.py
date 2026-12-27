@@ -313,16 +313,18 @@ def test_queue_moves_do_not_change_qualification_or_availability():
         assert moved["qualification_status"] == "qualified"
         assert moved["purchasing_availability"] == "temporarily_paused"
 
-        # Even the Active Deals queue keeps the structured status independent
-        # while preserving the Phase 0 qualified_at analytics stamp.
+        # Phase 1: even the Active Relationships queue has no relationship or
+        # qualification side effects; both structured statuses stay independent
+        # and no legacy qualification stamp is fabricated.
         active = await service.move_buyer(
             "b-2", "buyer-active-deals-list", organization_id="org-1"
         )
         assert active["list_id"] == "buyer-active-deals-list"
         assert active["qualification_status"] == "contacted"
         assert active["purchasing_availability"] == "actively_buying"
-        assert active["qualified_at"]
-        assert active["qualification_source"] == "active_deals_move"
+        assert active["qualified_at"] is None
+        assert active["qualification_source"] is None
+        assert active["relationship_status"] == "Cold"
 
     asyncio.run(run())
 
@@ -677,10 +679,20 @@ def test_representatives_listing_and_assignment_validation():
         assert ok.assigned_representative_id == "op-1"
         assert ok.assigned_representative_name == "Active Rep"
 
-        # Clearing the representative is allowed.
+        # Phase 1: removing an existing owner requires a free-text reason.
+        with pytest.raises(HTTPException) as clear_error:
+            await router_update_buyer(
+                _request(db), "b-1",
+                BuyerUpdateRequest(assigned_representative_id=None),
+                current_user=_buyer_rep_user(),
+            )
+        assert clear_error.value.status_code == 422
         cleared = await router_update_buyer(
             _request(db), "b-1",
-            BuyerUpdateRequest(assigned_representative_id=None),
+            BuyerUpdateRequest(
+                assigned_representative_id=None,
+                ownership_reason="Returning relationship to unassigned pool",
+            ),
             current_user=_buyer_rep_user(),
         )
         assert cleared.assigned_representative_id is None

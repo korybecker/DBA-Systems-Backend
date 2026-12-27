@@ -31,6 +31,10 @@ from twilio.rest import Client
 from twilio.jwt.access_token import AccessToken
 from twilio.jwt.access_token.grants import VoiceGrant
 
+from core.acquisition import (
+    ACQUISITION_INBOUND,
+    record_original_acquisition,
+)
 from core.db import transaction
 from core.contact_guard import ContactGuard
 from core.deps import ROLE_ADMIN, ROLE_MANAGER
@@ -1665,6 +1669,18 @@ class CallService:
                             # Inbound callers enter the direct lane; seed the entry
                             # stage so they are not invisible to Stage-to-Stage.
                             await record_initial_stage(conn, lead_id, "Prospect", now)
+                            # Durable acquisition attribution: a missed inbound
+                            # call is an Inbound acquisition from the Phone.
+                            await record_original_acquisition(
+                                conn,
+                                entity_type="lead",
+                                entity_id=lead_id,
+                                organization_id=DEFAULT_ORG_ID,
+                                method=ACQUISITION_INBOUND,
+                                source="Phone",
+                                acquired_at=now,
+                                evidence_key=f"inbound-call:{from_number}",
+                            )
                             display_name = from_number
                             display_detail = "unknown caller"
                             destination_label = "the Callbacks Unknown list"

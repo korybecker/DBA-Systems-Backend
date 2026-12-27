@@ -629,15 +629,23 @@ class AnalyticsService:
             """,
             *agent_trans_params,
         )
-        agent_current_map = {r["connection_status"]: r["current_count"] for r in agent_current}
-        agent_trans_map = {r["to_status"]: r["transitions_in"] for r in agent_transitions}
+        # Canonicalize the legacy 'Active Deals' label to 'Active' in Python
+        # (historical agent_status_history rows are preserved verbatim).
+        agent_current_map: dict[str, int] = {}
+        for r in agent_current:
+            key = "Active" if r["connection_status"] == "Active Deals" else r["connection_status"]
+            agent_current_map[key] = agent_current_map.get(key, 0) + (r["current_count"] or 0)
+        agent_trans_map: dict[str, int] = {}
+        for r in agent_transitions:
+            key = "Active" if r["to_status"] == "Active Deals" else r["to_status"]
+            agent_trans_map[key] = agent_trans_map.get(key, 0) + (r["transitions_in"] or 0)
         agent_funnel = [
             {
                 "status": status,
                 "current_count": agent_current_map.get(status, 0),
                 "transitions_in": agent_trans_map.get(status, 0),
             }
-            for status in ("Cold", "Nurture", "Active Deals")
+            for status in ("Cold", "Nurture", "Active")
         ]
 
         pocket_org = ""
@@ -649,8 +657,8 @@ class AnalyticsService:
         pocket = await self.db.fetchrow(
             f"""
             SELECT
-                COUNT(*) FILTER (WHERE l.kanban_stage = 'Agent Listing' AND a.connection_status = 'Active Deals') AS pocket_listings,
-                COUNT(DISTINCT a.id) FILTER (WHERE a.connection_status = 'Active Deals') AS active_agents
+                COUNT(*) FILTER (WHERE l.kanban_stage = 'Agent Listing' AND a.connection_status IN ('Active', 'Active Deals')) AS pocket_listings,
+                COUNT(DISTINCT a.id) FILTER (WHERE a.connection_status IN ('Active', 'Active Deals')) AS active_agents
             FROM agents a
             LEFT JOIN leads l ON l.agent_id = a.id AND l.deleted_at IS NULL
             WHERE a.deleted_at IS NULL{pocket_org}
@@ -1122,7 +1130,7 @@ class AnalyticsService:
                 COALESCE(a.source, 'Unknown') AS source,
                 COUNT(DISTINCT a.id) AS agents,
                 COUNT(DISTINCT a.id) FILTER (WHERE a.connection_status = 'Nurture') AS nurtured,
-                COUNT(DISTINCT a.id) FILTER (WHERE a.connection_status = 'Active Deals') AS active_deals,
+                COUNT(DISTINCT a.id) FILTER (WHERE a.connection_status IN ('Active', 'Active Deals')) AS active_deals,
                 COUNT(c.id) FILTER (WHERE c.direction = 'outbound') AS dials,
                 COUNT(c.id) FILTER (WHERE c.direction = 'inbound') AS inbound_calls,
                 COUNT(c.id) FILTER (

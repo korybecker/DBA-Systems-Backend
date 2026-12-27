@@ -350,6 +350,7 @@ BUYER_RELATIONSHIP_FIELDS: frozenset[str] = frozenset(
         "primary_decision_maker",
         "preferred_communication_method",
         "assigned_representative_id",
+        "ownership_reason",
         "typical_closing_timeframe",
         "purchase_frequency",
         "last_confirmed_acquisition_date",
@@ -745,12 +746,51 @@ class BuyerResponse(BaseModel):
     proof_of_funds_verified_at: Optional[str] = None
     qualification_notes: Optional[str] = None
     status_reason: Optional[str] = None
+    # Phase 1 relationship lifecycle (independent of qualification/purchasing).
+    relationship_status: str = "Cold"
+    relationship_established_at: Optional[str] = None
+    relationship_status_changed_at: Optional[str] = None
+    relationship_status_reason: Optional[str] = None
+    relationship_status_notes: Optional[str] = None
+    last_meaningful_interaction_at: Optional[str] = None
+    next_check_in_at: Optional[str] = None
+    maintenance_interval_days: Optional[int] = None
+    maintenance_due_at: Optional[str] = None
+    maintenance_overdue: bool = False
+    next_commitment_at: Optional[str] = None
+    next_overdue_commitment_at: Optional[str] = None
+    commitment_pending: bool = False
+    commitment_overdue: bool = False
+    upcoming_commitment_count: int = 0
+    overdue_commitment_count: int = 0
+    pending_commitments: list[dict] = Field(default_factory=list)
+    meaningful_interactions: list[dict] = Field(default_factory=list)
+    uncontacted: Optional[bool] = None
+    contact_attempted: Optional[bool] = None
+    successfully_contacted: Optional[bool] = None
+    productive_relationship: Optional[bool] = None
+    # Durable acquisition attribution
+    acquisition_method: Optional[str] = None
+    acquisition_source: Optional[str] = None
+    acquired_by_operator_id: Optional[str] = None
+    acquired_by_name: Optional[str] = None
+    acquired_at: Optional[str] = None
+    acquisition_metadata: Optional[str] = None
+    referring_operator_id: Optional[str] = None
+    referring_external: Optional[str] = None
+    campaign_memberships: list[dict] = Field(default_factory=list)
     markets: list[BuyerMarketResponse] = Field(default_factory=list)
     market_observations: list[BuyerMarketObservationResponse] = Field(default_factory=list)
     observed_markets: list[BuyerMarketOption] = Field(default_factory=list)
     intelligence: list[BuyerIntelligenceResponse] = Field(default_factory=list)
     created_at: str
     updated_at: str
+
+    @field_validator("relationship_status", mode="before")
+    @classmethod
+    def normalize_response_relationship_status(cls, v) -> str:
+        from core.relationships import normalize_legacy_status_only
+        return normalize_legacy_status_only(str(v or "").strip() or "Cold")
 
     @field_validator("is_nationwide", mode="before")
     @classmethod
@@ -863,6 +903,11 @@ class BuyerUpdateRequest(BaseModel):
     primary_decision_maker: Optional[str] = Field(None, max_length=200)
     preferred_communication_method: Optional[str] = None
     assigned_representative_id: Optional[str] = Field(None, max_length=200)
+    ownership_reason: Optional[str] = Field(
+        None,
+        max_length=500,
+        description="Required when transferring between employees or removing an existing owner.",
+    )
     typical_closing_timeframe: Optional[str] = None
     purchase_frequency: Optional[str] = None
     last_confirmed_acquisition_date: Optional[str] = None

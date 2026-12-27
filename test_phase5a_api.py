@@ -85,6 +85,11 @@ class MockConnection:
     async def execute(self, query, *params):
         return await self.db.execute(query, *params)
 
+    async def executemany(self, query, rows):
+        for row in rows:
+            await self.db.execute(query, *row)
+        return "OK"
+
 
 class MockAcquire:
     def __init__(self, db):
@@ -292,6 +297,9 @@ class MockDB:
             return [dict(l) for l in self.lists.values() if l.get("claimed_by_user_id")]
         if "FROM campaign_lists WHERE claimed_by_user_id" in q:
             return [dict(l) for l in self.lists.values() if l.get("claimed_by_user_id") == params[0]]
+        # admin.service.list_employees affiliations
+        if "FROM operator_departments" in q or "FROM operator_responsibilities" in q:
+            return []
         # admin.service.list_audit_log
         if "FROM admin_audit_log" in q:
             org_id, target_id, limit = params[0], params[1], params[2]
@@ -370,7 +378,7 @@ class MockDB:
                 return "UPDATE 1"
         if q.startswith("UPDATE operators SET is_active"):
             # params: new_is_active, new_role, prospect, agent, buyer,
-            #         receives_calls, manager_id, id
+            #         receives_calls, manager_id, id, primary_department
             op = self.operators[params[7]]
             op["is_active"] = params[0]
             op["role"] = params[1]
@@ -379,7 +387,24 @@ class MockDB:
             op["buyer_dialer_access"] = params[4]
             op["receives_inbound_calls"] = params[5]
             op["manager_id"] = params[6]
+            if len(params) > 8:
+                op["primary_department"] = params[8]
             return "UPDATE 1"
+        if q.startswith("UPDATE operators SET primary_department"):
+            op = self.operators.get(params[1])
+            if op is not None:
+                op["primary_department"] = params[0]
+            return "UPDATE 1"
+        if q.startswith("DELETE FROM operator_departments") or q.startswith(
+            "DELETE FROM operator_responsibilities"
+        ):
+            return "DELETE 0"
+        if q.startswith("INSERT INTO operator_departments") or q.startswith(
+            "INSERT INTO operator_responsibilities"
+        ):
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO employee_training_assignments"):
+            return "INSERT 0 1"
         raise AssertionError(f"Unexpected execute: {q}")
 
 
@@ -539,6 +564,7 @@ def _scenario():
         "first_name": "New", "last_name": "Caller",
         "email": "hire@example.com", "password": "Hire12345!",
         "role": "employee", "prospect_dialer_access": True, "agent_dialer_access": False,
+        "primary_department": "acquisitions",
     })
     assert r.status_code == 201, r.text
     assert r.json()["role"] == "employee"
@@ -588,6 +614,7 @@ def _scenario():
         "first_name": "Dup", "last_name": "Caller",
         "email": "hire@example.com", "password": "Hire12345!",
         "role": "employee",
+        "primary_department": "acquisitions",
     })
     assert r.status_code == 409, r.text
 
@@ -645,6 +672,7 @@ def _manager_scenario():
             "first_name": "New", "last_name": "Hire",
             "email": "hire@example.com", "password": "Hire12345!",
             "role": "employee",
+            "primary_department": "acquisitions",
         }
         payload.update(overrides)
         return payload

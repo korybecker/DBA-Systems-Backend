@@ -416,7 +416,12 @@ class FacebookLeadService:
 
         async with self._transaction() as conn:
             lead_id, _ = await LeadService(conn).create_lead(
-                lead_data, organization_id=org_id
+                lead_data,
+                organization_id=org_id,
+                acquisition_method="inbound",
+                acquisition_source="Facebook",
+                acquisition_evidence_key=f"facebook:{leadgen_id}",
+                acquisition_metadata={"facebook_lead_id": leadgen_id, "form_id": form_id},
             )
             await conn.execute(
                 update_sql,
@@ -503,6 +508,23 @@ class FacebookLeadService:
             now,
             lead_id,
         )
+        # Rediscovery through another Facebook form: keep original acquisition
+        # and append supplementary evidence keyed on the leadgen id.
+        try:
+            from core.acquisition import record_supplementary_acquisition
+
+            await record_supplementary_acquisition(
+                self.db,
+                entity_type="lead",
+                entity_id=lead_id,
+                organization_id=org_id,
+                method="inbound",
+                source="Facebook",
+                metadata={"facebook_lead_id": leadgen_id, "form_id": form_id},
+                evidence_key=f"facebook:{leadgen_id}",
+            )
+        except Exception:
+            pass
 
         address = match.get("address") or ADDRESS_FALLBACK
         # entity_id embeds the new leadgen id: a genuinely new duplicate

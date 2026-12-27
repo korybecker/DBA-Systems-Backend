@@ -2181,6 +2181,27 @@ class SmsService:
             # re-emit.
             return
 
+        # A substantive inbound SMS (non-keyword, stored message) is a
+        # meaningful-interaction record referencing the originating message id.
+        # The shared helper advances the maintenance timestamp once per new
+        # message and never duplicates the same underlying SMS event.
+        if entity_kind in ("agent", "buyer", "lead") and entity_id:
+            try:
+                from core.meaningful_interactions import record_meaningful_interaction
+
+                await record_meaningful_interaction(
+                    self.db,
+                    entity_type=entity_kind,
+                    entity_id=entity_id,
+                    organization_id=org_id,
+                    source_type="sms",
+                    source_id=message_id,
+                    notes=(cleaned[:4000] if cleaned else None),
+                    occurred_at=now,
+                )
+            except Exception:
+                pass
+
         # Ingest attachments out-of-band; the notification is emitted from that
         # task so the preview reflects stored media.
         if media_items:

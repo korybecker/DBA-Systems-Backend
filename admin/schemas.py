@@ -90,6 +90,35 @@ class EmployeeCreateRequest(BaseModel):
             "training; an empty list leaves them awaiting curriculum assignment."
         ),
     )
+    # Phase 1 departmental affiliation + operational responsibilities
+    # (descriptive metadata; never changes authorization). New operators
+    # require a primary department, either directly or via a preset.
+    primary_department: Optional[str] = Field(
+        default=None,
+        description=(
+            "Primary department id (acquisitions, dispositions, "
+            "transaction_coordination, administration). Required for new "
+            "operators unless a responsibility_preset supplies a default."
+        ),
+    )
+    additional_departments: list[str] = Field(
+        default_factory=list,
+        description="Additional department memberships (multi-department employees).",
+    )
+    responsibility_preset: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional built-in preset id expanded into responsibility rows; "
+            "explicit responsibilities override the preset expansion."
+        ),
+    )
+    responsibilities: Optional[list[str]] = Field(
+        default=None,
+        description=(
+            "Explicit responsibility ids. Omit to use the preset expansion "
+            "(or none when no preset is selected); [] explicitly clears them."
+        ),
+    )
 
 
 class EmployeeUpdateRequest(BaseModel):
@@ -131,6 +160,36 @@ class EmployeeUpdateRequest(BaseModel):
         description=(
             "When true, deliberately requires requalification (new cycle) while "
             "preserving prior results in history."
+        ),
+    )
+    # Phase 1 departmental affiliation + responsibilities (admin-editable).
+    primary_department: Optional[str] = Field(
+        default=None,
+        description=(
+            "Primary department id. Omit to leave unchanged; explicit null "
+            "clears the affiliation configuration for the operator."
+        ),
+    )
+    additional_departments: Optional[list[str]] = Field(
+        default=None,
+        description="Replacement list of additional departments (omit to leave unchanged).",
+    )
+    responsibility_preset: Optional[str] = Field(
+        default=None,
+        description=(
+            "Apply a built-in preset. Replacing existing customized "
+            "responsibilities requires confirm_preset_change=true."
+        ),
+    )
+    responsibilities: Optional[list[str]] = Field(
+        default=None,
+        description="Replacement responsibility ids (omit to leave unchanged).",
+    )
+    confirm_preset_change: bool = Field(
+        default=False,
+        description=(
+            "Confirms replacing existing customized responsibilities when "
+            "changing a responsibility preset."
         ),
     )
 
@@ -186,6 +245,31 @@ class EmployeeResponse(BaseModel):
     ce_overdue_lessons: int = 0
     training_display_label: str = "Not Required"
     assigned_program_ids: list[str] = []
+    # Phase 1 departmental affiliation / operational responsibilities
+    primary_department: Optional[str] = None
+    primary_department_label: Optional[str] = None
+    departments: list[str] = Field(default_factory=list)
+    department_labels: list[str] = Field(default_factory=list)
+    responsibilities: list[str] = Field(default_factory=list)
+    responsibility_labels: list[str] = Field(default_factory=list)
+
+
+class DeactivationImpactResponse(BaseModel):
+    """Impact summary shown before/after deactivating an employee."""
+    employee_id: str
+    owned_agents: int = 0
+    owned_buyers: int = 0
+    assigned_leads: int = 0
+    assigned_prospects: int = 0
+    outstanding_follow_ups: int = 0
+    assigned_conversations: int = 0
+
+
+class DepartmentCatalogResponse(BaseModel):
+    """Fixed department/responsibility/preset catalog for the Team page."""
+    departments: list[dict] = Field(default_factory=list)
+    responsibilities: list[dict] = Field(default_factory=list)
+    presets: list[dict] = Field(default_factory=list)
 
 
 class AuditLogEntry(BaseModel):

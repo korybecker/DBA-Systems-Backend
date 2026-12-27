@@ -188,7 +188,9 @@ def test_create_agent_without_email_stores_null_unknown_and_never_stores_placeho
         "full_name": "Jane", "phone": "+13145551234",
         "email": "jane.doe.3145551234@scraped.com", "is_scraped": 1,
     }))
-    query, params = db.executed[-1]
+    query, params = next(
+        (q, p) for q, p in reversed(db.executed) if "INSERT INTO agents" in q
+    )
     assert "email_status" in query and "is_scraped" in query
     assert params[3] is None                 # synthetic placeholder stripped
     assert params[18] == AGENT_EMAIL_STATUS_UNKNOWN
@@ -198,7 +200,9 @@ def test_create_agent_without_email_stores_null_unknown_and_never_stores_placeho
         "full_name": "Real", "phone": "+13145551235",
         "email": "Real@Example.com",
     }))
-    _, params = db.executed[-1]
+    _, params = next(
+        (q, p) for q, p in reversed(db.executed) if "INSERT INTO agents" in q
+    )
     assert params[3] == "real@example.com"
     assert params[18] == AGENT_EMAIL_STATUS_UNVERIFIED
     assert params[19] == 0

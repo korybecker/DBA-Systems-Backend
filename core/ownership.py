@@ -25,10 +25,12 @@ from core.deps import ROLE_ADMIN, ROLE_MANAGER
 
 ENTITY_AGENT = "agent"
 ENTITY_BUYER = "buyer"
+ENTITY_LEAD = "lead"
 
 _OWNERSHIP_TABLES = {
     ENTITY_AGENT: ("agents", "owner_operator_id"),
     ENTITY_BUYER: ("buyers", "assigned_representative_id"),
+    ENTITY_LEAD: ("leads", "assigned_representative_id"),
 }
 
 _AUTO_ASSIGN_SQL = {
@@ -42,6 +44,14 @@ _AUTO_ASSIGN_SQL = {
     """,
     ENTITY_BUYER: """
         UPDATE buyers
+        SET assigned_representative_id = $1, updated_at = $2
+        WHERE id = $3
+          AND deleted_at IS NULL
+          AND assigned_representative_id IS NULL
+          AND ($4::TEXT IS NULL OR organization_id = $4)
+    """,
+    ENTITY_LEAD: """
+        UPDATE leads
         SET assigned_representative_id = $1, updated_at = $2
         WHERE id = $3
           AND deleted_at IS NULL
@@ -63,6 +73,12 @@ _APPLY_OWNERSHIP_SQL = {
         WHERE id = $3 AND deleted_at IS NULL
           AND ($4::TEXT IS NULL OR organization_id = $4)
     """,
+    ENTITY_LEAD: """
+        UPDATE leads
+        SET assigned_representative_id = $1, updated_at = $2
+        WHERE id = $3 AND deleted_at IS NULL
+          AND ($4::TEXT IS NULL OR organization_id = $4)
+    """,
 }
 
 
@@ -72,6 +88,10 @@ class OwnershipForbiddenError(PermissionError):
 
 class OwnershipTargetInvalidError(ValueError):
     """Raised when the target owner is not an active operator in the org."""
+
+
+class OwnershipReasonRequiredError(ValueError):
+    """Raised when a transfer or removal is requested without a reason."""
 
 
 def ownership_column(entity_type: str) -> str:
@@ -167,6 +187,8 @@ async def record_ownership_history(
     changed_by_operator_id: Optional[str],
     action: str,
     trigger_source: Optional[str] = None,
+    reason: Optional[str] = None,
+    operation_id: Optional[str] = None,
     created_at: Optional[str] = None,
 ) -> None:
     """Persist one ownership audit row (previous, new, actor, timestamp)."""
@@ -175,9 +197,10 @@ async def record_ownership_history(
         INSERT INTO relationship_ownership_history (
             id, organization_id, entity_type, entity_id,
             previous_owner_operator_id, new_owner_operator_id,
-            changed_by_operator_id, action, trigger_source, created_at
+            changed_by_operator_id, action, trigger_source, reason,
+            operation_id, created_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         """,
         str(uuid.uuid4()),
         organization_id,
@@ -188,6 +211,8 @@ async def record_ownership_history(
         changed_by_operator_id,
         action,
         trigger_source,
+        reason,
+        operation_id,
         created_at or datetime.now(timezone.utc).isoformat(),
     )
 
@@ -256,6 +281,8 @@ async def apply_ownership_change(
     actor_role: Optional[str],
     scoped_operator_ids: Optional[list[str]] = None,
     trigger_source: Optional[str] = None,
+    reason: Optional[str] = None,
+    operation_id: Optional[str] = None,
     now: Optional[str] = None,
 ) -> dict:
     """
@@ -264,6 +291,10 @@ async def apply_ownership_change(
     The caller is responsible for passing the entity's current owner and org;
     this helper enforces role/team rules, validates the target operator, writes
     the conditional UPDATE, and records the audit history.
+
+    Transfers between employees and removals of an existing owner require a
+    free-text reason (Phase 1 rule); initial assignment/self-assignment of an
+    unassigned relationship does not.
     """
     assert_can_change_ownership(
         actor_role=actor_role,
@@ -283,6 +314,19 @@ async def apply_ownership_change(
             "new_owner_operator_id": new_owner_operator_id,
             "changed": False,
         }
+
+    requires_reason = (
+        current_owner_operator_id is not None and new_owner_operator_id is None
+    ) or (
+        current_owner_operator_id is not None
+        and new_owner_operator_id is not None
+        and current_owner_operator_id != new_owner_operator_id
+    )
+    cleaned_reason = (reason or "").strip() or None
+    if requires_reason and not cleaned_reason:
+        raise OwnershipReasonRequiredError(
+            "A reason is required when transferring or removing existing relationship ownership."
+        )
 
     sql = _APPLY_OWNERSHIP_SQL.get(entity_type)
     if not sql:
@@ -315,6 +359,8 @@ async def apply_ownership_change(
         changed_by_operator_id=actor_operator_id,
         action=action,
         trigger_source=trigger_source,
+        reason=cleaned_reason,
+        operation_id=operation_id,
         created_at=timestamp,
     )
     return {

@@ -3113,7 +3113,8 @@ def test_explicit_buyer_creation_paths_stamp_first_qualification():
     asyncio.run(run())
 
 
-def test_active_deals_move_qualifies_once_and_survives_queue_changes():
+def test_campaign_moves_never_qualify_or_change_relationship_status():
+    """Phase 1: legacy list moves have no relationship/qualification side effects."""
     async def run():
         db = FakeDB()
         db.add_buyer(
@@ -3122,33 +3123,38 @@ def test_active_deals_move_qualifies_once_and_survives_queue_changes():
         )
         service = BuyerService(db)
 
-        # Queue moves that are not Active Deals never qualify a contact.
         moved = await service.move_buyer(
             "b-1", "buyer-nurture-list", organization_id="org-1"
         )
         assert moved["qualified_at"] is None
+        assert moved["qualification_source"] is None
+        assert moved["relationship_status"] == "Cold"
 
-        qualified = await service.move_buyer(
+        # Moving into Active Relationships (legacy list) must never qualify
+        # the buyer or make the relationship Active implicitly.
+        active_list = await service.move_buyer(
             "b-1", "buyer-active-deals-list", organization_id="org-1"
+        )
+        assert active_list["qualified_at"] is None
+        assert active_list["qualification_source"] is None
+        assert active_list["relationship_status"] == "Cold"
+        assert active_list["assigned_representative_id"] is None
+
+        # Explicit qualification stays independent and survives queue moves.
+        qualified = await service.update_buyer(
+            "b-1",
+            {"qualification_status": "qualified", "status_reason": "Verified buyer"},
+            organization_id="org-1",
         )
         first_qualified_at = qualified["qualified_at"]
         assert first_qualified_at
-        assert qualified["qualification_source"] == "active_deals_move"
-
-        # Moving away and back preserves the first qualification event.
-        await service.move_buyer("b-1", "buyer-nurture-list", organization_id="org-1")
+        assert qualified["relationship_status"] == "Cold"
         await service.move_buyer("b-1", "buyer-no-answer-list", organization_id="org-1")
         back = await service.move_buyer(
             "b-1", "buyer-active-deals-list", organization_id="org-1"
         )
         assert back["qualified_at"] == first_qualified_at
-        assert back["qualification_source"] == "active_deals_move"
-
-        # Other queues keep the qualification timestamp too.
-        nurtured = await service.move_buyer(
-            "b-1", "buyer-nurture-list", organization_id="org-1"
-        )
-        assert nurtured["qualified_at"] == first_qualified_at
+        assert back["qualification_status"] == "qualified"
 
     asyncio.run(run())
 

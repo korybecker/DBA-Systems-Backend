@@ -25,8 +25,23 @@ from core.email import (
 from core.phone import phone_key
 
 
-ConnectionStatus = Literal["Cold", "Nurture", "Active Deals"]
+ConnectionStatus = Literal["Cold", "Nurture", "Active", "Dormant", "Disqualified"]
 EmailStatus = Literal["unknown", "unverified", "verified", "bounced"]
+
+
+def _normalize_connection_status(value: Any) -> Any:
+    """Accept the one-release legacy alias 'Active Deals' -> 'Active'."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.lower() == "active deals":
+        return "Active"
+    for canonical in ("Cold", "Nurture", "Active", "Dormant", "Disqualified"):
+        if canonical.lower() == text.lower():
+            return canonical
+    return value
 
 
 class AgentSignupRequest(BaseModel):
@@ -138,6 +153,11 @@ class AgentCreateRequest(BaseModel):
     def strip_whitespace(cls, v: str) -> str:
         return v.strip()
 
+    @field_validator("connection_status", mode="before")
+    @classmethod
+    def normalize_status(cls, v: Any) -> Any:
+        return _normalize_connection_status(v)
+
 
 class AgentUpdateRequest(BaseModel):
     """Request model for PATCH /api/agents/{id}."""
@@ -164,6 +184,16 @@ class AgentUpdateRequest(BaseModel):
     list_id: Optional[str] = None
     description: Optional[str] = None
     source: Optional[str] = None
+    # Explicit relationship-status change metadata (Phase 1). Used when
+    # `connection_status` is supplied through the legacy PATCH surface.
+    relationship_reason: Optional[str] = Field(None, max_length=100)
+    relationship_notes: Optional[str] = Field(None, max_length=2000)
+    next_check_in_at: Optional[str] = None
+
+    @field_validator("connection_status", mode="before")
+    @classmethod
+    def normalize_status(cls, v: Any) -> Any:
+        return _normalize_connection_status(v)
     
     @field_validator("email", mode="before")
     @classmethod
@@ -250,6 +280,42 @@ class AgentResponse(BaseModel):
     owner_name: Optional[str] = None
     notes_updated_by_operator_id: Optional[str] = None
     notes_updated_by_name: Optional[str] = None
+    # Relationship lifecycle (migration 092)
+    relationship_status: Optional[str] = None
+    relationship_established_at: Optional[str] = None
+    relationship_status_changed_at: Optional[str] = None
+    relationship_status_reason: Optional[str] = None
+    relationship_status_notes: Optional[str] = None
+    last_meaningful_interaction_at: Optional[str] = None
+    # Explicit next check-in override; maintenance_due_at is derived.
+    next_check_in_at: Optional[str] = None
+    maintenance_interval_days: Optional[int] = None
+    maintenance_due_at: Optional[str] = None
+    maintenance_overdue: bool = False
+    next_commitment_at: Optional[str] = None
+    next_overdue_commitment_at: Optional[str] = None
+    commitment_pending: bool = False
+    commitment_overdue: bool = False
+    upcoming_commitment_count: int = 0
+    overdue_commitment_count: int = 0
+    pending_commitments: list[dict] = Field(default_factory=list)
+    meaningful_interactions: list[dict] = Field(default_factory=list)
+    uncontacted: Optional[bool] = None
+    contact_attempted: Optional[bool] = None
+    successfully_contacted: Optional[bool] = None
+    productive_relationship: Optional[bool] = None
+    # Durable acquisition attribution (migration 092)
+    acquisition_method: Optional[str] = None
+    acquisition_source: Optional[str] = None
+    acquired_by_operator_id: Optional[str] = None
+    acquired_by_name: Optional[str] = None
+    acquired_at: Optional[str] = None
+    acquisition_metadata: Optional[str] = None
+    referring_operator_id: Optional[str] = None
+    referring_external: Optional[str] = None
+    # Durable campaign memberships (active only)
+    campaign_memberships: list[dict] = Field(default_factory=list)
+    is_directory_origin: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -319,6 +385,11 @@ class OwnershipUpdateRequest(BaseModel):
         None,
         description="Operator id to assign as relationship owner; null clears ownership.",
     )
+    reason: Optional[str] = Field(
+        None,
+        max_length=500,
+        description="Required when transferring between employees or removing an existing owner.",
+    )
 
 
 class BulkOwnershipUpdateRequest(BaseModel):
@@ -327,6 +398,11 @@ class BulkOwnershipUpdateRequest(BaseModel):
     agent_ids: Optional[list[str]] = None
     buyer_ids: Optional[list[str]] = None
     owner_operator_id: Optional[str] = None
+    reason: Optional[str] = Field(
+        None,
+        max_length=500,
+        description="Required when bulk-transferring or removing existing ownership.",
+    )
 
 
 class BulkOwnershipUpdateResponse(BaseModel):
@@ -334,6 +410,7 @@ class BulkOwnershipUpdateResponse(BaseModel):
 
     updated: int
     entity_ids: list[str]
+    operation_id: Optional[str] = None
 
 
 class OwnershipHistoryEntry(BaseModel):
@@ -350,4 +427,58 @@ class OwnershipHistoryEntry(BaseModel):
     changed_by_name: Optional[str] = None
     action: str
     trigger_source: Optional[str] = None
+    reason: Optional[str] = None
+    operation_id: Optional[str] = None
     created_at: str
+
+
+class AgentRelationshipUpdateRequest(BaseModel):
+    """Body for PATCH /api/agents/{id}/relationship (explicit relationship action)."""
+
+    status: ConnectionStatus = Field(..., description="New relationship status")
+    reason: Optional[str] = Field(None, max_length=100, description="Structured reason (required for Disqualified)")
+    notes: Optional[str] = Field(None, max_length=2000, description="Optional explanatory notes")
+    next_check_in_at: Optional[str] = Field(
+        None,
+        description="Explicit next check-in date/time override (ISO 8601); null clears the override.",
+    )
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def normalize_status(cls, v: Any) -> Any:
+        return _normalize_connection_status(v)
+
+
+class RelationshipHistoryEntry(BaseModel):
+    """One audited relationship status transition."""
+
+    id: str
+    entity_type: str
+    entity_id: str
+    previous_status: Optional[str] = None
+    new_status: str
+    reason: Optional[str] = None
+    notes: Optional[str] = None
+    changed_by_operator_id: Optional[str] = None
+    changed_by_name: Optional[str] = None
+    trigger_source: Optional[str] = None
+    previous_next_check_in_at: Optional[str] = None
+    metadata: Optional[Any] = None
+    created_at: str
+
+
+class MeaningfulInteractionRequest(BaseModel):
+    """Body for POST /api/agents/{id}/meaningful-interaction (and buyers).
+
+    Source references: a call_sid (or source_type='call' + source_id), an
+    sms_message_id (or source_type='sms' + source_id), or a manually logged
+    conversation when neither is supplied. Duplicate records from the same
+    underlying call/SMS event are ignored by the backend.
+    """
+
+    notes: Optional[str] = Field(None, max_length=4000)
+    call_sid: Optional[str] = Field(None, max_length=200)
+    sms_message_id: Optional[str] = Field(None, max_length=200)
+    source_type: Optional[str] = Field(None, max_length=40)
+    source_id: Optional[str] = Field(None, max_length=200)
+    occurred_at: Optional[str] = Field(None, max_length=64)

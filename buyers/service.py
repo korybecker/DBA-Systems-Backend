@@ -105,18 +105,51 @@ from buyers.tasks import (
     render_blast_email,
 )
 from core.address import parse_address_market  # re-exported canonical helper
+from core.acquisition import (
+    ACQUISITION_CSV_IMPORT,
+    ACQUISITION_DIRECTORY_SCRAPE,
+    ACQUISITION_INBOUND,
+    ACQUISITION_LISTING_SCRAPE,
+    ACQUISITION_MANUAL_ENTRY,
+    ACQUISITION_PROSPECT_CONVERSION,
+    ACQUISITION_REFERRAL,
+    ACQUISITION_UNKNOWN,
+    ACQUISITION_WEBSITE_REGISTRATION,
+    append_acquisition_event,
+    record_original_acquisition,
+    record_original_acquisition_many,
+)
 from core.db import transaction
 from core.demo import DEMO_ORG_ID, shared_org_visibility_sql
 from core.money import cents_to_dollars, dollars_to_cents
+from core.meaningful_interactions import (
+    SOURCE_CALL,
+    SOURCE_MANUAL,
+    SOURCE_SMS,
+    list_meaningful_interactions,
+    record_meaningful_interaction,
+)
 from core.ownership import (
     ENTITY_BUYER,
     OwnershipForbiddenError,
     assert_can_change_ownership,
-    auto_assign_ownership_if_unassigned,
     apply_ownership_change,
     record_ownership_history,
 )
 from core.phone import phone_key
+from core.relationships import (
+    RELATIONSHIP_STATUS_COLD,
+    apply_relationship_status_change,
+    get_relationship_status_history,
+    hydrate_relationship_state,
+    normalize_relationship_status,
+)
+from lists.memberships import (
+    add_membership_for_list_if_durable,
+    attach_memberships,
+    membership_queue_condition,
+    prune_empty_auto_list as prune_empty_auto_list_central,
+)
 from db.system_lists import (
     BUYER_ACTIVE_DEALS_LIST_ID,
     BUYER_NO_ANSWER_LIST_ID,
@@ -1062,6 +1095,8 @@ class BuyerService:
         organization_id: Optional[str] = None,
         scoped_operator_ids: Optional[list[str]] = None,
         trigger_source: str = "manual",
+        reason: Optional[str] = None,
+        operation_id: Optional[str] = None,
     ) -> Optional[dict]:
         """Assign, reassign, or remove a buyer's relationship owner."""
         existing = await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
@@ -1078,6 +1113,8 @@ class BuyerService:
             actor_role=actor_role,
             scoped_operator_ids=scoped_operator_ids,
             trigger_source=trigger_source,
+            reason=reason,
+            operation_id=operation_id,
         )
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
 
@@ -1091,8 +1128,10 @@ class BuyerService:
         organization_id: Optional[str] = None,
         scoped_operator_ids: Optional[list[str]] = None,
         trigger_source: str = "bulk_manual",
+        reason: Optional[str] = None,
     ) -> dict:
         """Bulk ownership update with the same role/scope gate per buyer."""
+        operation_id = str(uuid.uuid4())
         updated_ids: list[str] = []
         for buyer_id in buyer_ids:
             existing = await self.get_buyer_by_id(
@@ -1111,10 +1150,16 @@ class BuyerService:
                 actor_role=actor_role,
                 scoped_operator_ids=scoped_operator_ids,
                 trigger_source=trigger_source,
+                reason=reason,
+                operation_id=operation_id,
             )
             if result.get("changed"):
                 updated_ids.append(buyer_id)
-        return {"updated": len(updated_ids), "entity_ids": updated_ids}
+        return {
+            "updated": len(updated_ids),
+            "entity_ids": updated_ids,
+            "operation_id": operation_id,
+        }
 
     async def get_buyer_ownership_history(
         self,
@@ -1130,7 +1175,7 @@ class BuyerService:
             SELECT h.id, h.entity_type, h.entity_id,
                    h.previous_owner_operator_id, h.new_owner_operator_id,
                    h.changed_by_operator_id, h.action, h.trigger_source,
-                   h.created_at,
+                   h.reason, h.operation_id, h.created_at,
                    TRIM(COALESCE(prev.first_name, '') || ' ' || COALESCE(prev.last_name, ''))
                        AS previous_owner_name,
                    TRIM(COALESCE(next_op.first_name, '') || ' ' || COALESCE(next_op.last_name, ''))
@@ -1267,15 +1312,120 @@ class BuyerService:
             note=note,
             created_at=now,
         )
-        await auto_assign_ownership_if_unassigned(
+        # Phase 1: verification/qualification is independent of relationship
+        # ownership and maintenance; it must not establish ownership.
+        return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+
+    # ── Relationship lifecycle (Phase 1) ────────────────────────────────
+    async def update_buyer_relationship(
+        self,
+        buyer_id: str,
+        status: str,
+        *,
+        reason: Optional[str] = None,
+        notes: Optional[str] = None,
+        next_check_in_at: object = "__unset__",
+        organization_id: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
+        actor_username: Optional[str] = None,
+        actor_role: Optional[str] = None,
+        trigger_source: str = "relationship_api",
+    ) -> Optional[dict]:
+        existing = await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+        if existing is None:
+            return None
+        await apply_relationship_status_change(
             self.db,
             entity_type=ENTITY_BUYER,
             entity_id=buyer_id,
-            organization_id=organization_id or buyer.get("organization_id"),
+            organization_id=organization_id or existing.get("organization_id"),
+            existing=existing,
+            new_status=status,
             actor_operator_id=actor_operator_id,
-            trigger_source="buyer_verified",
+            actor_role=actor_role,
+            actor_username=actor_username,
+            reason=reason,
+            notes=notes,
+            next_check_in_at=next_check_in_at,
+            trigger_source=trigger_source,
         )
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+
+    async def record_buyer_meaningful_interaction(
+        self,
+        buyer_id: str,
+        *,
+        notes: Optional[str] = None,
+        call_sid: Optional[str] = None,
+        sms_message_id: Optional[str] = None,
+        source_type: Optional[str] = None,
+        source_id: Optional[str] = None,
+        occurred_at: Optional[str] = None,
+        organization_id: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        existing = await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+        if existing is None:
+            return None
+        now = datetime.now(timezone.utc).isoformat()
+        call_ref = call_sid or (
+            source_id if (source_type or "").lower() == SOURCE_CALL else None
+        )
+        sms_ref = sms_message_id or (
+            source_id if (source_type or "").lower() == SOURCE_SMS else None
+        )
+        if call_ref:
+            resolved_source_type, resolved_source_id = SOURCE_CALL, call_ref
+        elif sms_ref:
+            resolved_source_type, resolved_source_id = SOURCE_SMS, sms_ref
+        elif source_type and source_type.lower() in (SOURCE_CALL, SOURCE_SMS):
+            resolved_source_type, resolved_source_id = source_type.lower(), source_id
+        else:
+            resolved_source_type, resolved_source_id = SOURCE_MANUAL, None
+
+        result = await record_meaningful_interaction(
+            self.db,
+            entity_type=ENTITY_BUYER,
+            entity_id=buyer_id,
+            organization_id=organization_id or existing.get("organization_id"),
+            source_type=resolved_source_type,
+            source_id=resolved_source_id,
+            notes=notes,
+            logged_by_operator_id=actor_operator_id,
+            occurred_at=occurred_at,
+        )
+        if result.get("inserted") and notes:
+            await self.db.execute(
+                """
+                UPDATE buyers
+                SET notes = CASE
+                    WHEN notes IS NULL OR notes = '' THEN $1
+                    ELSE notes || E'\n' || $1
+                END,
+                updated_at = $2
+                WHERE id = $3
+                """,
+                f"[Conversation logged] {notes}",
+                now,
+                buyer_id,
+            )
+        return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+
+    async def get_buyer_relationship_history(
+        self,
+        buyer_id: str,
+        *,
+        organization_id: Optional[str] = None,
+    ) -> Optional[list[dict]]:
+        existing = await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
+        if existing is None:
+            return None
+        return await get_relationship_status_history(
+            self.db,
+            entity_type=ENTITY_BUYER,
+            entity_id=buyer_id,
+            organization_id=organization_id,
+        )
 
     async def create_buyer(
         self,
@@ -1295,6 +1445,12 @@ class BuyerService:
         mailing_city: Optional[str] = None,
         mailing_state: Optional[str] = None,
         mailing_zip: Optional[str] = None,
+        acquired_by_operator_id: Optional[str] = None,
+        acquisition_method: Optional[str] = None,
+        acquisition_source: Optional[str] = None,
+        acquisition_evidence_key: Optional[str] = None,
+        referring_operator_id: Optional[str] = None,
+        referring_external: Optional[str] = None,
     ) -> Optional[dict]:
         """
         Insert a buyer plus their markets in one transaction.
@@ -1319,7 +1475,9 @@ class BuyerService:
         email = (email or "").strip() or None
         facebook_url = (facebook_url or "").strip() or None
         nationwide_flag = 1 if is_nationwide else 0
-        list_id = list_id or BUYER_ACTIVE_DEALS_LIST_ID
+        # Phase 1: relationship status (Cold by default) is independent of
+        # dialer queue membership; new contacts no longer auto-land in the
+        # Active Relationships system list. Callers may still pass list_id.
         # A manual buyer with a Facebook profile is a distinct 'facebook'
         # source; every other source (signup/dialer) is left untouched.
         if source == "manual" and facebook_url:
@@ -1425,6 +1583,53 @@ class BuyerService:
                         # O-20: one executemany for the whole market set.
                         await conn.executemany(BUYER_MARKET_INSERT_SQL, market_rows)
 
+        # Durable acquisition attribution + durable campaign membership.
+        resolved_method = acquisition_method
+        resolved_source = acquisition_source
+        if resolved_method is None:
+            if source == "public_form":
+                resolved_method, resolved_source = (
+                    ACQUISITION_WEBSITE_REGISTRATION,
+                    resolved_source or "Driven By Assets",
+                )
+            elif source == "manual":
+                resolved_method = ACQUISITION_MANUAL_ENTRY
+            elif source == "facebook":
+                resolved_method, resolved_source = ACQUISITION_INBOUND, "Facebook"
+            elif source == "dialer":
+                resolved_method = ACQUISITION_PROSPECT_CONVERSION
+                resolved_source = resolved_source or origin_lead_source
+            elif source == "import":
+                resolved_method = ACQUISITION_CSV_IMPORT
+                resolved_source = resolved_source or origin_lead_source
+            else:
+                resolved_method = ACQUISITION_UNKNOWN
+        try:
+            await record_original_acquisition(
+                self.db,
+                entity_type=ENTITY_BUYER,
+                entity_id=buyer_id,
+                organization_id=organization_id,
+                method=resolved_method,
+                source=resolved_source,
+                acquired_by_operator_id=acquired_by_operator_id,
+                acquired_at=now,
+                referring_operator_id=referring_operator_id,
+                referring_external=referring_external,
+                evidence_key=acquisition_evidence_key,
+            )
+            await add_membership_for_list_if_durable(
+                self.db,
+                entity_type=ENTITY_BUYER,
+                entity_id=buyer_id,
+                list_id=list_id,
+                organization_id=organization_id,
+                actor_operator_id=acquired_by_operator_id,
+                origin="created",
+            )
+        except AttributeError:
+            pass
+
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
 
     async def create_buyer_from_lead(
@@ -1504,8 +1709,11 @@ class BuyerService:
             buyer = await self.create_buyer(
                 full_name, phone, email, market_inputs,
                 source="dialer", organization_id=lead_org,
-                # Qualified buyers always land on Active Deals.
-                list_id=BUYER_ACTIVE_DEALS_LIST_ID,
+                # Phase 1: qualification from a prospect no longer implies
+                # Active relationship status or Active Relationships list
+                # membership; relationship status starts Cold until explicitly
+                # established.
+                list_id=None,
                 # Preserve the acquisition source through the upgrade: the lead
                 # row is soft-deleted below, so Analytics can only attribute the
                 # qualified buyer if the origin is copied here (migration 061).
@@ -1515,6 +1723,10 @@ class BuyerService:
                 mailing_city=mailing_city,
                 mailing_state=mailing_state,
                 mailing_zip=mailing_zip,
+                acquired_by_operator_id=actor_operator_id,
+                acquisition_method=ACQUISITION_PROSPECT_CONVERSION,
+                acquisition_source=lead.get("acquisition_source") or lead.get("lead_source"),
+                acquisition_evidence_key=f"prospect-conversion:{lead_id}",
             )
         except BuyerEmailTakenError:
             # Already a buyer (e.g. a retry after a partial upgrade) — treat the
@@ -1565,23 +1777,8 @@ class BuyerService:
             lead_id, organization_id=organization_id
         )
 
-        # Qualifying a prospect into a buyer is a meaningful relationship
-        # event: establish ownership for an unassigned buyer (never overwrite).
-        if buyer and buyer.get("id") and actor_operator_id:
-            await auto_assign_ownership_if_unassigned(
-                self.db,
-                entity_type=ENTITY_BUYER,
-                entity_id=buyer["id"],
-                organization_id=lead_org,
-                actor_operator_id=actor_operator_id,
-                trigger_source="buyer_qualified_from_lead",
-            )
-            refreshed_buyer = await self.get_buyer_by_id(
-                buyer["id"], organization_id=organization_id
-            )
-            if refreshed_buyer is not None:
-                buyer = refreshed_buyer
-
+        # Phase 1: qualifying a prospect into a buyer does not establish
+        # relationship ownership; ownership is explicit or relationship-driven.
         return buyer
 
     async def get_active_buyer_reference(
@@ -1654,6 +1851,20 @@ class BuyerService:
         observations = await self._get_market_observations_for_buyers([buyer_id])
         _attach_market_observations([result], observations.get(buyer_id, []))
         await self._attach_profile_fields([result])
+        rows = [result]
+        try:
+            await hydrate_relationship_state(
+                self.db,
+                entity_type=ENTITY_BUYER,
+                organization_id=organization_id,
+                rows=rows,
+            )
+            await attach_memberships(self.db, entity_type=ENTITY_BUYER, rows=rows)
+        except AttributeError:
+            pass
+        result["meaningful_interactions"] = await list_meaningful_interactions(
+            self.db, entity_type=ENTITY_BUYER, entity_id=buyer_id
+        )
         return result
 
     async def get_buyer_by_phone(self, phone: str) -> Optional[dict]:
@@ -1776,6 +1987,8 @@ class BuyerService:
         funding_method: Optional[str] = None,
         assigned_representative_id: Optional[str] = None,
         owner_filter: Optional[str] = None,
+        relationship_status: Optional[str] = None,
+        acquisition_method: Optional[str] = None,
     ) -> tuple[list[dict], int]:
         """Paginated active buyers, each with markets, intelligence and call stats.
 
@@ -1843,10 +2056,29 @@ class BuyerService:
             param_idx += 1
 
         if list_id:
-            where_clauses.append(f"list_id = ${param_idx}")
+            where_clauses.append(
+                membership_queue_condition("buyers", ENTITY_BUYER, f"${param_idx}")
+            )
             list_param_idx = param_idx
             params.append(list_id)
             param_idx += 1
+
+        if relationship_status:
+            try:
+                rstatus = normalize_relationship_status(relationship_status)
+            except ValueError:
+                rstatus = None
+            where_clauses.append(f"relationship_status = ${param_idx}")
+            params.append(rstatus or str(relationship_status).strip())
+            param_idx += 1
+
+        if acquisition_method:
+            if str(acquisition_method).strip().lower() == "directory":
+                where_clauses.append("acquisition_method = 'directory_scrape'")
+            else:
+                where_clauses.append(f"acquisition_method = ${param_idx}")
+                params.append(str(acquisition_method).strip().lower())
+                param_idx += 1
 
         if search:
             where_clauses.append(
@@ -1885,6 +2117,11 @@ class BuyerService:
         # Unified ownership filter (stored in assigned_representative_id).
         if owner_filter == "__unassigned__":
             where_clauses.append("assigned_representative_id IS NULL")
+        elif owner_filter == "__inactive__":
+            where_clauses.append(
+                "assigned_representative_id IN (SELECT o.id FROM operators o "
+                "WHERE (o.is_active = 0 OR o.deleted_at IS NOT NULL))"
+            )
         elif owner_filter:
             where_clauses.append(f"assigned_representative_id = ${param_idx}")
             params.append(owner_filter)
@@ -2049,6 +2286,16 @@ class BuyerService:
                 buyer["call_count"] = buyer_stats.get("call_count", 0)
                 buyer["answered_count"] = buyer_stats.get("answered_count", 0)
             await self._attach_profile_fields(buyers)
+            try:
+                await hydrate_relationship_state(
+                    self.db,
+                    entity_type=ENTITY_BUYER,
+                    organization_id=organization_id,
+                    rows=buyers,
+                )
+                await attach_memberships(self.db, entity_type=ENTITY_BUYER, rows=buyers)
+            except AttributeError:
+                pass
         return buyers, total or 0
 
     async def update_buyer(
@@ -2171,12 +2418,23 @@ class BuyerService:
         params: list = []
         param_idx = 1
 
+        # Ownership changes are applied through the shared ownership service
+        # after the generic UPDATE (reason required for transfer/removal);
+        # it is excluded from the generic column whitelist.
+        requested_owner_change = (
+            "assigned_representative_id" in fields
+            and _clean_optional_text(
+                fields.get("assigned_representative_id"), 200
+            )
+            != buyer.get("assigned_representative_id")
+        )
+
         for key in (
             "full_name", "phone", "email", "buyer_type", "is_nationwide",
             "facebook_url", "notes", "mailing_address", "mailing_city",
             "mailing_state", "mailing_zip",
             "company_name", "primary_decision_maker",
-            "preferred_communication_method", "assigned_representative_id",
+            "preferred_communication_method",
             "typical_closing_timeframe", "purchase_frequency",
             "last_confirmed_acquisition_date", "last_qualification_date",
             "expected_capital_availability_date", "proof_of_funds_status",
@@ -2310,41 +2568,27 @@ class BuyerService:
             # Preserve the durable Phase 0 first-qualification analytics signal.
             await self._mark_qualified(buyer_id, BUYER_QUALIFICATION_UPDATE, now)
 
-        # Ownership audit + automatic ownership on meaningful qualification.
-        # Never overwrite an existing owner.
+        # Ownership changes flow through the shared ownership service
+        # (role/scope gate, required reason for transfers/removals, audit rows).
         old_owner = buyer.get("assigned_representative_id")
-        if (
-            "assigned_representative_id" in fields
-            and fields.get("assigned_representative_id") != old_owner
-        ):
-            new_owner = fields.get("assigned_representative_id")
-            if old_owner is None and new_owner is not None:
-                owner_action = "assigned"
-            elif new_owner is None:
-                owner_action = "removed"
-            else:
-                owner_action = "reassigned"
-            await record_ownership_history(
-                self.db,
-                organization_id=history_buyer_org,
-                entity_type=ENTITY_BUYER,
-                entity_id=buyer_id,
-                previous_owner_operator_id=old_owner,
-                new_owner_operator_id=new_owner,
-                changed_by_operator_id=actor_operator_id,
-                action=owner_action,
-                trigger_source="buyer_update",
-                created_at=now,
+        if requested_owner_change:
+            new_owner_value = _clean_optional_text(
+                fields.get("assigned_representative_id"), 200
             )
-        if fields.get("qualification_status") == BUYER_QUALIFICATION_QUALIFIED:
-            await auto_assign_ownership_if_unassigned(
+            await apply_ownership_change(
                 self.db,
                 entity_type=ENTITY_BUYER,
                 entity_id=buyer_id,
                 organization_id=history_buyer_org,
+                current_owner_operator_id=old_owner,
+                new_owner_operator_id=new_owner_value,
                 actor_operator_id=actor_operator_id,
-                trigger_source="buyer_qualified",
+                actor_role=actor_role,
+                scoped_operator_ids=scoped_operator_ids,
+                trigger_source="buyer_update",
+                reason=fields.get("ownership_reason"),
             )
+        # Phase 1: qualification never establishes relationship ownership.
 
         if "markets" in fields:
             # Acquire a connection from the pool
@@ -2365,7 +2609,9 @@ class BuyerService:
 
         # ── Auditable qualification / relationship history ──────────────────
         history_changes: dict = {}
-        updated_keys = set(fields.keys()) - {"markets"}
+        updated_keys = set(fields.keys()) - {"markets", "ownership_reason"}
+        if requested_owner_change:
+            updated_keys.add("assigned_representative_id")
         for key in sorted(updated_keys):
             if key == "investment_strategies":
                 old_value = buyer.get("investment_strategies") or []
@@ -2572,13 +2818,19 @@ class BuyerService:
             )
         if int(status.split()[-1]) == 0:
             return None
-        # Moving into Active Deals is the explicit qualification action for a
-        # buyer contact. First qualification is preserved across later queue
-        # moves (Nurture / No Answer / back to Active Deals) because the
-        # helper only stamps rows whose qualified_at is still empty.
-        if list_id == BUYER_ACTIVE_DEALS_LIST_ID:
-            await self._mark_qualified(buyer_id, BUYER_QUALIFICATION_ACTIVE_DEALS, now)
-
+        # Phase 1: a generic campaign/queue move has NO relationship lifecycle
+        # side effects. Relationship status is authoritative and synced to the
+        # legacy list one-way by the relationship service; list membership no
+        # longer qualifies a buyer or establishes ownership.
+        await add_membership_for_list_if_durable(
+            self.db,
+            entity_type=ENTITY_BUYER,
+            entity_id=buyer_id,
+            list_id=list_id,
+            organization_id=organization_id,
+            actor_operator_id=actor_operator_id,
+            origin="list_move",
+        )
         if notes is not None and actor_operator_id:
             await self.db.execute(
                 """
@@ -2589,18 +2841,6 @@ class BuyerService:
                 actor_operator_id,
                 now,
                 buyer_id,
-            )
-
-        # Moving to Nurture / Active Deals reflects a meaningful relationship:
-        # auto-establish ownership only when the buyer is unassigned.
-        if list_id in (BUYER_NURTURE_LIST_ID, BUYER_ACTIVE_DEALS_LIST_ID):
-            await auto_assign_ownership_if_unassigned(
-                self.db,
-                entity_type=ENTITY_BUYER,
-                entity_id=buyer_id,
-                organization_id=organization_id,
-                actor_operator_id=actor_operator_id,
-                trigger_source=f"list:{list_id}",
             )
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
 
@@ -2678,6 +2918,10 @@ class BuyerService:
         import_request_id: Optional[str] = None,
         stats: Optional[dict] = None,
         investment_markets: Optional[list] = None,
+        actor_operator_id: Optional[str] = None,
+        acquisition_method: Optional[str] = None,
+        acquisition_source: Optional[str] = None,
+        acquisition_batch_key: Optional[str] = None,
     ) -> tuple[str, int]:
         """Create a BUYER campaign list and insert buyer rows into it.
 
@@ -2703,6 +2947,10 @@ class BuyerService:
                     import_request_id=import_request_id,
                     stats=stats,
                     investment_markets=investment_markets,
+                    actor_operator_id=actor_operator_id,
+                    acquisition_method=acquisition_method,
+                    acquisition_source=acquisition_source,
+                    acquisition_batch_key=acquisition_batch_key,
                 )
 
     async def _import_buyers_with_conn(
@@ -2716,6 +2964,10 @@ class BuyerService:
         import_request_id: Optional[str] = None,
         stats: Optional[dict] = None,
         investment_markets: Optional[list] = None,
+        actor_operator_id: Optional[str] = None,
+        acquisition_method: Optional[str] = None,
+        acquisition_source: Optional[str] = None,
+        acquisition_batch_key: Optional[str] = None,
     ) -> tuple[str, int]:
         """Import buyers inside an existing transaction (sourcing reuse).
 
@@ -3103,6 +3355,92 @@ class BuyerService:
             await conn.executemany(MARKET_OBSERVATION_INSERT_SQL, observation_params)
         if intelligence_params:
             await conn.executemany(INTELLIGENCE_UPSERT_SQL, intelligence_params)
+
+        # Durable acquisition attribution + campaign memberships for the
+        # imported batch (idempotent via evidence key / unique active index).
+        imported_ids = [row[0] for row in buyer_params] if buyer_params else []
+        resolved_method = acquisition_method or ACQUISITION_CSV_IMPORT
+        resolved_source = acquisition_source or list_name
+        evidence_prefix = acquisition_batch_key or (
+            f"import-batch:{import_request_id}" if import_request_id else f"import-list:{list_id}"
+        )
+        if buyer_params:
+            if acquisition_source:
+                resolved_source = acquisition_source
+            elif any(
+                "propwire" in str((candidate.get("row") or {}).get("lead_source") or "").lower()
+                for candidate in new_candidates
+            ):
+                resolved_source = "PropWire"
+            else:
+                resolved_source = list_name
+        try:
+            await conn.execute(
+                """
+                UPDATE buyers
+                SET acquisition_method = $1,
+                    acquisition_source = $2,
+                    acquired_by_operator_id = $3,
+                    acquired_at = $4,
+                    acquisition_metadata = NULL
+                WHERE id = ANY($5::TEXT[])
+                  AND (acquisition_method IS NULL OR acquisition_method = ''
+                       OR acquisition_method = 'unknown')
+                """,
+                resolved_method,
+                resolved_source,
+                actor_operator_id,
+                now,
+                imported_ids,
+            )
+            await conn.executemany(
+                """
+                INSERT INTO contact_acquisition_events (
+                    id, organization_id, entity_type, entity_id,
+                    acquisition_method, acquisition_source,
+                    acquired_by_operator_id, acquired_at, metadata,
+                    evidence_key, created_at
+                ) VALUES ($1, $2, 'buyer', $3, $4, $5, $6, $7, NULL, $8, $9)
+                ON CONFLICT DO NOTHING
+                """,
+                [
+                    (
+                        str(uuid.uuid4()),
+                        organization_id,
+                        buyer_id,
+                        resolved_method,
+                        resolved_source,
+                        actor_operator_id,
+                        now,
+                        f"{evidence_prefix}:{buyer_id}",
+                        now,
+                    )
+                    for buyer_id in imported_ids
+                ],
+            )
+            await conn.executemany(
+                """
+                INSERT INTO campaign_memberships (
+                    id, organization_id, entity_type, entity_id,
+                    campaign_list_id, added_at, added_by_operator_id,
+                    membership_origin
+                ) VALUES ($1, $2, 'buyer', $3, $4, $5, $6, 'import')
+                ON CONFLICT DO NOTHING
+                """,
+                [
+                    (
+                        str(uuid.uuid4()),
+                        organization_id,
+                        buyer_id,
+                        list_id,
+                        now,
+                        actor_operator_id,
+                    )
+                    for buyer_id in imported_ids
+                ],
+            )
+        except (AssertionError, KeyError, AttributeError):
+            pass
 
         if stats is not None:
             stats["created_count"] = len(buyer_params)

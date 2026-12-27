@@ -25,14 +25,44 @@ from core.email import (
     validate_email_status_pair,
 )
 from core.models import DEFAULT_ORG_ID
+from core.acquisition import (
+    ACQUISITION_DIRECTORY_SCRAPE,
+    ACQUISITION_INBOUND,
+    ACQUISITION_LISTING_SCRAPE,
+    ACQUISITION_MANUAL_ENTRY,
+    ACQUISITION_REFERRAL,
+    ACQUISITION_WEBSITE_REGISTRATION,
+    append_acquisition_event,
+    record_original_acquisition,
+)
+from core.meaningful_interactions import (
+    SOURCE_CALL,
+    SOURCE_MANUAL,
+    SOURCE_SMS,
+    list_meaningful_interactions,
+    record_meaningful_interaction,
+)
 from core.ownership import (
     ENTITY_AGENT,
-    auto_assign_ownership_if_unassigned,
     apply_ownership_change,
 )
 from core.phone import PHONE_KEY_SQL_EXPRESSION, phone_key
+from core.relationships import (
+    RELATIONSHIP_STATUS_COLD,
+    RELATIONSHIP_STATUS_DISQUALIFIED,
+    apply_relationship_status_change,
+    get_relationship_status_history,
+    hydrate_relationship_state,
+    normalize_relationship_status,
+)
 from core.db import transaction
 from db.system_lists import SYSTEM_LIST_IDS_SET
+from lists.memberships import (
+    add_membership_for_list_if_durable,
+    attach_memberships,
+    membership_queue_condition,
+    prune_empty_auto_list as _prune_empty_auto_list_central,
+)
 from twilio_integration.service import get_twilio_service
 
 logger = logging.getLogger(__name__)
@@ -124,21 +154,9 @@ async def prune_empty_auto_list(db, list_id: Optional[str]) -> None:
     """
     if not list_id or list_id in SYSTEM_LIST_IDS_SET:
         return
-    now = datetime.now(timezone.utc).isoformat()
-    await db.execute(
-        """
-        UPDATE campaign_lists
-        SET deleted_at = $1
-        WHERE id = $2
-          AND deleted_at IS NULL
-          AND auto_prune = 1
-          AND NOT EXISTS (
-              SELECT 1 FROM agents a
-              WHERE a.list_id = $2 AND a.deleted_at IS NULL
-          )
-        """,
-        now, list_id,
-    )
+    # Phase 1: emptiness is judged by active durable memberships as well as
+    # remaining list_id pointers, and all three contact tables count.
+    await _prune_empty_auto_list_central(db, list_id)
 
 
 class AgentService:
@@ -149,7 +167,19 @@ class AgentService:
         # §4: reuse the shared TwilioService singleton (no per-request Client).
         self.twilio_svc = get_twilio_service()
     
-    async def create_agent(self, data: dict, organization_id: Optional[str] = None) -> str:
+    async def create_agent(
+        self,
+        data: dict,
+        organization_id: Optional[str] = None,
+        *,
+        acquisition_method: Optional[str] = None,
+        acquisition_source: Optional[str] = None,
+        acquired_by_operator_id: Optional[str] = None,
+        acquisition_evidence_key: Optional[str] = None,
+        referring_operator_id: Optional[str] = None,
+        referring_external: Optional[str] = None,
+        acquisition_metadata: Optional[dict] = None,
+    ) -> str:
         agent_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
         list_id = data.get("list_id") or SOURCE_TO_SYSTEM_LIST.get(data.get("source"))
@@ -202,11 +232,61 @@ class AgentService:
                 email_status,                  # $19
                 is_scraped,                    # $20
             )
-            return agent_id
         except asyncpg_exceptions.IntegrityConstraintViolationError as e:
             if "duplicate key value violates unique constraint" in str(e) and "email" in str(e):
                 raise ValueError(f"An agent with email '{data.get('email')}' already exists.")
             raise
+
+        # Durable acquisition attribution + campaign membership (Phase 1).
+        # Compatibility hooks: fake DBs without these tables tolerate them.
+        source = data.get("source")
+        method = acquisition_method
+        resolved_source = acquisition_source
+        if method is None:
+            if source == "Website":
+                method, resolved_source = (
+                    ACQUISITION_WEBSITE_REGISTRATION,
+                    resolved_source or "Driven By Assets",
+                )
+            elif source == "Facebook":
+                method, resolved_source = ACQUISITION_INBOUND, "Facebook"
+            elif source == "Referral":
+                method = ACQUISITION_REFERRAL
+            elif is_scraped:
+                method = ACQUISITION_LISTING_SCRAPE
+                resolved_source = resolved_source or source
+            elif (data.get("phone_type") or "").strip().lower() == "directory":
+                method, resolved_source = ACQUISITION_DIRECTORY_SCRAPE, source
+            else:
+                method = ACQUISITION_MANUAL_ENTRY
+                resolved_source = resolved_source or source
+        try:
+            await record_original_acquisition(
+                self.db,
+                entity_type=ENTITY_AGENT,
+                entity_id=agent_id,
+                organization_id=organization_id or DEFAULT_ORG_ID,
+                method=method,
+                source=resolved_source,
+                acquired_by_operator_id=acquired_by_operator_id,
+                acquired_at=now,
+                metadata=acquisition_metadata,
+                referring_operator_id=referring_operator_id,
+                referring_external=referring_external,
+                evidence_key=acquisition_evidence_key,
+            )
+            await add_membership_for_list_if_durable(
+                self.db,
+                entity_type=ENTITY_AGENT,
+                entity_id=agent_id,
+                list_id=list_id,
+                organization_id=organization_id,
+                actor_operator_id=acquired_by_operator_id,
+                origin="created",
+            )
+        except AttributeError:
+            pass
+        return agent_id
 
     async def signup_agent(self, data: dict) -> str:
         """
@@ -256,6 +336,21 @@ class AgentService:
                 now,
                 existing["id"],
             )
+            # Re-subscription through the website is rediscovery evidence:
+            # never overwrite a known original acquisition.
+            try:
+                await record_original_acquisition(
+                    self.db,
+                    entity_type=ENTITY_AGENT,
+                    entity_id=existing["id"],
+                    organization_id=existing.get("organization_id") or DEFAULT_ORG_ID,
+                    method=ACQUISITION_WEBSITE_REGISTRATION,
+                    source="Driven By Assets",
+                    acquired_at=now,
+                    evidence_key=f"website-signup:{existing['id']}",
+                )
+            except Exception:
+                pass
             return existing["id"]
 
         return await self.create_agent(
@@ -271,6 +366,8 @@ class AgentService:
                 "source": "Website",
             },
             organization_id=DEFAULT_ORG_ID,
+            acquisition_method=ACQUISITION_WEBSITE_REGISTRATION,
+            acquisition_source="Driven By Assets",
         )
 
     async def get_agent_by_id(self, agent_id: str, organization_id: Optional[str] = None) -> Optional[dict]:
@@ -282,8 +379,16 @@ class AgentService:
             f"SELECT * FROM agents WHERE id = $1 AND deleted_at IS NULL{org_clause}",
             *params
         )
-        return dict(row) if row else None
-    
+        if not row:
+            return None
+        result = dict(row)
+        effective = normalize_relationship_status(
+            result.get("connection_status")
+        ) or RELATIONSHIP_STATUS_COLD
+        result["connection_status"] = effective
+        result["relationship_status"] = effective
+        return result
+
     async def get_agent_by_email(self, email: str, include_deleted: bool = False) -> Optional[dict]:
         """
         Look up an agent by exact email match.
@@ -514,6 +619,7 @@ class AgentService:
         per_page: int = 50,
         organization_id: Optional[str] = None,
         owner_filter: Optional[str] = None,
+        acquisition_method: Optional[str] = None,
     ) -> tuple[list[dict], int]:
         # Clamp defensively — the router clamps too, but the service must never
         # trust its caller: raw values would flow straight into LIMIT/OFFSET.
@@ -527,15 +633,36 @@ class AgentService:
         org_param_idx: Optional[int] = None
 
         if status:
+            try:
+                status = normalize_relationship_status(status) or status
+            except ValueError:
+                pass
             conditions.append(f"a.connection_status = ${param_idx}")
             params.append(status)
             param_idx += 1
 
         if list_id:
-            conditions.append(f"a.list_id = ${param_idx}")
+            # Durable campaign membership or legacy list_id pointer (queue and
+            # relationship system lists only ever use list_id).
+            conditions.append(
+                membership_queue_condition("a", ENTITY_AGENT, f"${param_idx}")
+            )
             params.append(list_id)
             list_param_idx = param_idx
             param_idx += 1
+
+        if acquisition_method:
+            if str(acquisition_method).strip().lower() == "directory":
+                conditions.append(
+                    "(a.acquisition_method = 'directory_scrape' "
+                    "OR lower(COALESCE(a.phone_type, '')) = 'directory' "
+                    "OR EXISTS (SELECT 1 FROM campaign_lists dl "
+                    "WHERE dl.id = a.list_id AND dl.is_directory = 1))"
+                )
+            else:
+                conditions.append(f"a.acquisition_method = ${param_idx}")
+                params.append(str(acquisition_method).strip().lower())
+                param_idx += 1
 
         if search:
             conditions.append(f"a.full_name ILIKE ${param_idx}")
@@ -547,6 +674,11 @@ class AgentService:
         # agent (independent of market/list), so it composes with list_id.
         if owner_filter == "__unassigned__":
             conditions.append("a.owner_operator_id IS NULL")
+        elif owner_filter == "__inactive__":
+            conditions.append(
+                "a.owner_operator_id IN (SELECT o.id FROM operators o "
+                "WHERE (o.is_active = 0 OR o.deleted_at IS NOT NULL))"
+            )
         elif owner_filter:
             conditions.append(f"a.owner_operator_id = ${param_idx}")
             params.append(owner_filter)
@@ -678,12 +810,16 @@ class AgentService:
                    TRIM(COALESCE(owner_op.first_name, '') || ' ' || COALESCE(owner_op.last_name, ''))
                        AS owner_name,
                    TRIM(COALESCE(notes_op.first_name, '') || ' ' || COALESCE(notes_op.last_name, ''))
-                       AS notes_updated_by_name
+                       AS notes_updated_by_name,
+                   TRIM(COALESCE(acq_op.first_name, '') || ' ' || COALESCE(acq_op.last_name, ''))
+                       AS acquired_by_name
             FROM agents a
             LEFT JOIN operators owner_op
               ON owner_op.id = a.owner_operator_id AND owner_op.deleted_at IS NULL
             LEFT JOIN operators notes_op
               ON notes_op.id = a.notes_updated_by_operator_id AND notes_op.deleted_at IS NULL
+            LEFT JOIN operators acq_op
+              ON acq_op.id = a.acquired_by_operator_id AND acq_op.deleted_at IS NULL
             LEFT JOIN LATERAL (
                 SELECT address, listed_price, source_url
                 FROM leads
@@ -698,9 +834,168 @@ class AgentService:
             """,
             *params
         )
-        
-        return [dict(row) for row in rows], total or 0
-    
+
+        rows = [dict(row) for row in rows]
+        await hydrate_relationship_state(
+            self.db,
+            entity_type=ENTITY_AGENT,
+            organization_id=organization_id,
+            rows=rows,
+        )
+        await attach_memberships(
+            self.db, entity_type=ENTITY_AGENT, rows=rows
+        )
+        for row in rows:
+            effective = normalize_relationship_status(
+                row.get("connection_status")
+            ) or RELATIONSHIP_STATUS_COLD
+            row["connection_status"] = effective
+            row["relationship_status"] = effective
+            row["is_directory_origin"] = bool(
+                row.get("acquisition_method") == ACQUISITION_DIRECTORY_SCRAPE
+                or (row.get("phone_type") or "").strip().lower() == "directory"
+            )
+        return rows, total or 0
+
+    async def get_agent_detail(
+        self, agent_id: str, organization_id: Optional[str] = None
+    ) -> Optional[dict]:
+        """Load one agent with relationship, acquisition, and membership data."""
+        agent = await self.get_agent_by_id(agent_id, organization_id=organization_id)
+        if agent is None:
+            return None
+        rows = [agent]
+        await hydrate_relationship_state(
+            self.db,
+            entity_type=ENTITY_AGENT,
+            organization_id=organization_id,
+            rows=rows,
+        )
+        await attach_memberships(self.db, entity_type=ENTITY_AGENT, rows=rows)
+        effective = normalize_relationship_status(agent.get("connection_status")) or RELATIONSHIP_STATUS_COLD
+        agent["connection_status"] = effective
+        agent["relationship_status"] = effective
+        agent["is_directory_origin"] = bool(
+            agent.get("acquisition_method") == ACQUISITION_DIRECTORY_SCRAPE
+            or (agent.get("phone_type") or "").strip().lower() == "directory"
+        )
+        agent["meaningful_interactions"] = await list_meaningful_interactions(
+            self.db, entity_type=ENTITY_AGENT, entity_id=agent_id
+        )
+        return agent
+
+    async def update_agent_relationship(
+        self,
+        agent_id: str,
+        status: str,
+        *,
+        reason: Optional[str] = None,
+        notes: Optional[str] = None,
+        next_check_in_at: object = "__unset__",
+        organization_id: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
+        actor_username: Optional[str] = None,
+        actor_role: Optional[str] = None,
+        trigger_source: str = "relationship_api",
+    ) -> Optional[dict]:
+        """Explicit relationship-status change (the only lifecycle writer)."""
+        existing = await self.get_agent_by_id(agent_id, organization_id=organization_id)
+        if existing is None:
+            return None
+        await apply_relationship_status_change(
+            self.db,
+            entity_type=ENTITY_AGENT,
+            entity_id=agent_id,
+            organization_id=organization_id or existing.get("organization_id"),
+            existing=existing,
+            new_status=status,
+            actor_operator_id=actor_operator_id,
+            actor_role=actor_role,
+            actor_username=actor_username,
+            reason=reason,
+            notes=notes,
+            next_check_in_at=next_check_in_at,
+            trigger_source=trigger_source,
+        )
+        return await self.get_agent_detail(agent_id, organization_id=organization_id)
+
+    async def record_agent_meaningful_interaction(
+        self,
+        agent_id: str,
+        *,
+        notes: Optional[str] = None,
+        call_sid: Optional[str] = None,
+        sms_message_id: Optional[str] = None,
+        source_type: Optional[str] = None,
+        source_id: Optional[str] = None,
+        occurred_at: Optional[str] = None,
+        logged_by_operator_id: Optional[str] = None,
+        organization_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Explicitly record a meaningful conversation with its source reference."""
+        existing = await self.get_agent_by_id(agent_id, organization_id=organization_id)
+        if existing is None:
+            return None
+        now = datetime.now(timezone.utc).isoformat()
+        call_ref = call_sid or (
+            source_id if (source_type or "").lower() == SOURCE_CALL else None
+        )
+        sms_ref = sms_message_id or (
+            source_id if (source_type or "").lower() == SOURCE_SMS else None
+        )
+        if call_ref:
+            resolved_source_type, resolved_source_id = SOURCE_CALL, call_ref
+        elif sms_ref:
+            resolved_source_type, resolved_source_id = SOURCE_SMS, sms_ref
+        elif source_type and source_type.lower() in (SOURCE_CALL, SOURCE_SMS):
+            resolved_source_type, resolved_source_id = source_type.lower(), source_id
+        else:
+            resolved_source_type, resolved_source_id = SOURCE_MANUAL, None
+
+        result = await record_meaningful_interaction(
+            self.db,
+            entity_type=ENTITY_AGENT,
+            entity_id=agent_id,
+            organization_id=organization_id or existing.get("organization_id"),
+            source_type=resolved_source_type,
+            source_id=resolved_source_id,
+            notes=notes,
+            logged_by_operator_id=logged_by_operator_id,
+            occurred_at=occurred_at,
+        )
+        if result.get("inserted") and notes:
+            await self.db.execute(
+                """
+                UPDATE agents
+                SET description = CASE
+                    WHEN description IS NULL OR description = '' THEN $1
+                    ELSE description || E'\n' || $1
+                END,
+                updated_at = $2
+                WHERE id = $3
+                """,
+                f"[Conversation logged] {notes}",
+                now,
+                agent_id,
+            )
+        return await self.get_agent_detail(agent_id, organization_id=organization_id)
+
+    async def get_agent_relationship_history(
+        self,
+        agent_id: str,
+        *,
+        organization_id: Optional[str] = None,
+    ) -> Optional[list[dict]]:
+        existing = await self.get_agent_by_id(agent_id, organization_id=organization_id)
+        if existing is None:
+            return None
+        return await get_relationship_status_history(
+            self.db,
+            entity_type=ENTITY_AGENT,
+            entity_id=agent_id,
+            organization_id=organization_id,
+        )
+
     async def update_agent(
         self,
         agent_id: str,
@@ -826,11 +1121,21 @@ class AgentService:
             params.append(data["licensed_state"])
             param_idx += 1
         
-        if "connection_status" in data and data["connection_status"] is not None:
-            update_fields.append(f"connection_status = ${param_idx}")
-            params.append(data["connection_status"])
-            param_idx += 1
-        
+        # Relationship status is never written through the generic field
+        # update: it must flow through the relationship service so history,
+        # ownership, maintenance override rules and legacy mirroring apply.
+        requested_status = data.get("connection_status")
+        if requested_status is not None:
+            normalized_status = normalize_relationship_status(requested_status)
+            if normalized_status is None:
+                raise AgentValidationError("Relationship status is required.")
+            if normalized_status == RELATIONSHIP_STATUS_DISQUALIFIED and not (
+                data.get("relationship_reason") or ""
+            ).strip():
+                raise AgentValidationError(
+                    "A reason is required when disqualifying a relationship."
+                )
+
         if "last_contacted_at" in data:
             update_fields.append(f"last_contacted_at = ${param_idx}")
             params.append(data["last_contacted_at"])
@@ -860,69 +1165,80 @@ class AgentService:
             params.append(data["source"])
             param_idx += 1
 
-        if not update_fields:
+        if not update_fields and requested_status is None:
             return existing
 
-        update_fields.append(f"updated_at = ${param_idx}")
-        params.append(now)
-        param_idx += 1
+        if update_fields:
+            update_fields.append(f"updated_at = ${param_idx}")
+            params.append(now)
+            param_idx += 1
 
-        params.append(agent_id)
-        id_idx = param_idx
-        param_idx += 1
+            params.append(agent_id)
+            id_idx = param_idx
+            param_idx += 1
 
-        # P1-5: tenant scope on the mutation (defense in depth)
-        org_clause = ""
-        if organization_id:
-            org_clause = f" AND organization_id = ${param_idx}"
-            params.append(organization_id)
+            # P1-5: tenant scope on the mutation (defense in depth)
+            org_clause = ""
+            if organization_id:
+                org_clause = f" AND organization_id = ${param_idx}"
+                params.append(organization_id)
 
-        try:
-            await self.db.execute(
-                f"""
-                UPDATE agents
-                SET {', '.join(update_fields)}
-                WHERE id = ${id_idx} AND deleted_at IS NULL{org_clause}
-                """,
-                *params
-            )
-        except asyncpg_exceptions.IntegrityConstraintViolationError as e:
-            if "duplicate key value violates unique constraint" in str(e) and "email" in str(e):
-                raise ValueError(f"An agent with email '{data.get('email')}' already exists.")
-            raise
+            try:
+                await self.db.execute(
+                    f"""
+                    UPDATE agents
+                    SET {', '.join(update_fields)}
+                    WHERE id = ${id_idx} AND deleted_at IS NULL{org_clause}
+                    """,
+                    *params
+                )
+            except asyncpg_exceptions.IntegrityConstraintViolationError as e:
+                if "duplicate key value violates unique constraint" in str(e) and "email" in str(e):
+                    raise ValueError(f"An agent with email '{data.get('email')}' already exists.")
+                raise
 
-        # Funnel audit trail for connection_status transitions
-        new_status = data.get("connection_status")
-        if new_status is not None and new_status != existing.get("connection_status"):
-            await self.db.execute("""
-                INSERT INTO agent_status_history (id, agent_id, from_status, to_status, operator_id, changed_at)
-                VALUES ($1, $2, $3, $4, $5, $6)
-            """, str(uuid.uuid4()), agent_id, existing.get("connection_status"), new_status, operator_id, now)
+        # Explicit relationship status changes go through the relationship
+        # service (single lifecycle writer).
+        if requested_status is not None:
+            normalized_status = normalize_relationship_status(requested_status)
+            try:
+                await apply_relationship_status_change(
+                    self.db,
+                    entity_type=ENTITY_AGENT,
+                    entity_id=agent_id,
+                    organization_id=organization_id or existing.get("organization_id"),
+                    existing=existing,
+                    new_status=normalized_status,
+                    actor_operator_id=actor_operator_id,
+                    actor_role=data.get("_actor_role"),
+                    actor_username=operator_id,
+                    reason=data.get("relationship_reason"),
+                    notes=data.get("relationship_notes"),
+                    next_check_in_at=(
+                        data.get("next_check_in_at")
+                        if "next_check_in_at" in data
+                        else "__unset__"
+                    ),
+                    trigger_source=data.get("_trigger_source") or "agent_patch",
+                    now=now,
+                )
+            except ValueError as exc:
+                raise AgentValidationError(str(exc))
 
-        # Auto-prune: moving this agent out may have emptied its previous
-        # ingest-created market list — silently soft-delete it so it leaves the
-        # sidebar (revived by the next scrape of that market, or a restore).
+        # Compatibility: moving a contact into a durable campaign list adds a
+        # membership; operational queues and relationship lists do not. A
+        # generic campaign move has NO relationship lifecycle side effects.
         if "list_id" in data and existing.get("list_id") != data.get("list_id"):
-            await prune_empty_auto_list(self.db, existing.get("list_id"))
-
-        # Automatic relationship ownership: only meaningful relationship
-        # actions establish ownership, only while the agent is unassigned,
-        # and never overwrite an existing owner. Dialing / No Answer /
-        # Call Again do not pass through this trigger.
-        auto_trigger = None
-        if data.get("connection_status") in ("Nurture", "Active Deals"):
-            auto_trigger = f"connection_status:{data['connection_status']}"
-        elif data.get("list_id") in AGENT_AUTO_OWNERSHIP_LIST_IDS:
-            auto_trigger = f"list:{data['list_id']}"
-        if auto_trigger:
-            await auto_assign_ownership_if_unassigned(
+            await add_membership_for_list_if_durable(
                 self.db,
                 entity_type=ENTITY_AGENT,
                 entity_id=agent_id,
+                list_id=data.get("list_id"),
                 organization_id=organization_id or existing.get("organization_id"),
                 actor_operator_id=actor_operator_id,
-                trigger_source=auto_trigger,
+                origin="list_move",
             )
+            await _prune_empty_auto_list_central(self.db, existing.get("list_id"))
 
         return await self.get_agent_by_id(agent_id, organization_id=organization_id)
 
@@ -937,6 +1253,8 @@ class AgentService:
         organization_id: Optional[str] = None,
         scoped_operator_ids: Optional[list[str]] = None,
         trigger_source: str = "manual",
+        reason: Optional[str] = None,
+        operation_id: Optional[str] = None,
     ) -> Optional[dict]:
         """Assign, reassign, or remove an agent's relationship owner."""
         existing = await self.get_agent_by_id(agent_id, organization_id=organization_id)
@@ -953,6 +1271,8 @@ class AgentService:
             actor_role=actor_role,
             scoped_operator_ids=scoped_operator_ids,
             trigger_source=trigger_source,
+            reason=reason,
+            operation_id=operation_id,
         )
         updated = await self.get_agent_by_id(agent_id, organization_id=organization_id)
         if updated is not None:
@@ -970,8 +1290,10 @@ class AgentService:
         organization_id: Optional[str] = None,
         scoped_operator_ids: Optional[list[str]] = None,
         trigger_source: str = "bulk_manual",
+        reason: Optional[str] = None,
     ) -> dict:
         """Apply one ownership change to many agents; all-or-nothing on auth."""
+        operation_id = str(uuid.uuid4())
         updated_ids: list[str] = []
         for agent_id in agent_ids:
             existing = await self.get_agent_by_id(
@@ -990,10 +1312,16 @@ class AgentService:
                 actor_role=actor_role,
                 scoped_operator_ids=scoped_operator_ids,
                 trigger_source=trigger_source,
+                reason=reason,
+                operation_id=operation_id,
             )
             if result.get("changed"):
                 updated_ids.append(agent_id)
-        return {"updated": len(updated_ids), "entity_ids": updated_ids}
+        return {
+            "updated": len(updated_ids),
+            "entity_ids": updated_ids,
+            "operation_id": operation_id,
+        }
 
     async def get_agent_ownership_history(
         self,
@@ -1009,7 +1337,7 @@ class AgentService:
             SELECT h.id, h.entity_type, h.entity_id,
                    h.previous_owner_operator_id, h.new_owner_operator_id,
                    h.changed_by_operator_id, h.action, h.trigger_source,
-                   h.created_at,
+                   h.reason, h.operation_id, h.created_at,
                    TRIM(COALESCE(prev.first_name, '') || ' ' || COALESCE(prev.last_name, ''))
                        AS previous_owner_name,
                    TRIM(COALESCE(next_op.first_name, '') || ' ' || COALESCE(next_op.last_name, ''))
@@ -1032,11 +1360,15 @@ class AgentService:
         """
         True when the agent belongs to the Homes.com directory cohort.
 
-        Two markers count: the importer's `phone_type='directory'` label
-        (survives list moves) and membership in an is_directory campaign list
-        (covers agents whose directory number was already promoted). Both must
-        stay in sync with the dialer's isDirectoryAgent helper.
+        Durable origin marker is the original acquisition method
+        ('directory_scrape', backfilled in migration 092). Legacy markers
+        (`phone_type='directory'` and membership in an is_directory list)
+        remain accepted for records without attribution yet; durable
+        identification survives phone promotion, list moves, and repeat
+        listing scrapes.
         """
+        if agent.get("acquisition_method") == ACQUISITION_DIRECTORY_SCRAPE:
+            return True
         if (agent.get("phone_type") or "").strip().lower() == "directory":
             return True
         list_id = agent.get("list_id")
