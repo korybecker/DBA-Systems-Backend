@@ -120,7 +120,7 @@ def encode_work_queue_key(queue: str, filters: Optional[dict] = None) -> str:
 
     q = normalize_queue_name(queue)
     base = f"{WORK_QUEUE_PREFIX}{q}"
-    cleaned = {}
+    raw_filters = {}
     if isinstance(filters, dict):
         for key, value in filters.items():
             if value is None or value == "" or value == [] or value == {}:
@@ -129,7 +129,8 @@ def encode_work_queue_key(queue: str, filters: Optional[dict] = None) -> str:
                 value = value.strip()
                 if not value:
                     continue
-            cleaned[key] = value
+            raw_filters[key] = value
+    cleaned = _validate_scope_filters(raw_filters, allow_empty=True)
     if not cleaned:
         return base
     payload = base64.urlsafe_b64encode(
@@ -138,9 +139,72 @@ def encode_work_queue_key(queue: str, filters: Optional[dict] = None) -> str:
     return f"{base}:{payload}"
 
 
+class WorkQueueScopeError(ValueError):
+    """Raised when an encoded work-queue scope is malformed or truncated."""
+
+
+_ALLOWED_SCOPE_KEYS = frozenset({
+    "search", "market", "campaign_id", "original_campaign_id",
+    "source", "method", "status", "outcome", "readiness", "entity_ids",
+})
+
+
+def _validate_scope_filters(value, *, allow_empty: bool = True) -> dict:
+    if not isinstance(value, dict):
+        raise WorkQueueScopeError(
+            "Invalid queue selection scope. Return to My Work and restart the selection."
+        )
+    if not value:
+        if allow_empty:
+            return {}
+        raise WorkQueueScopeError(
+            "Invalid queue selection scope. Return to My Work and restart the selection."
+        )
+    cleaned: dict = {}
+    for key, raw in value.items():
+        if key not in _ALLOWED_SCOPE_KEYS:
+            raise WorkQueueScopeError(
+                "Invalid queue selection scope. Return to My Work and restart the selection."
+            )
+        if key == "entity_ids":
+            if not isinstance(raw, list) or not raw:
+                raise WorkQueueScopeError(
+                    "Invalid queue selection scope. Return to My Work and restart the selection."
+                )
+            ids = []
+            for item in raw:
+                if not isinstance(item, str) or not item.strip():
+                    raise WorkQueueScopeError(
+                        "Invalid queue selection scope. Return to My Work and restart the selection."
+                    )
+                ids.append(item.strip())
+            cleaned[key] = list(dict.fromkeys(ids))
+            continue
+        if not isinstance(raw, str) or not raw.strip():
+            raise WorkQueueScopeError(
+                "Invalid queue selection scope. Return to My Work and restart the selection."
+            )
+        stripped = raw.strip()
+        if key == "readiness" and stripped.lower() not in ("ready", "blocked"):
+            raise WorkQueueScopeError(
+                "Invalid queue selection scope. Return to My Work and restart the selection."
+            )
+        cleaned[key] = stripped
+    return cleaned
+
+
 def decode_work_queue_key(value: Optional[str]) -> tuple[str, dict]:
+    """Decode `work:<queue>[:<base64url-json-scope>]`.
+
+    An unfiltered key has no payload segment and is valid. Any payload segment
+    must be complete, valid base64url JSON containing only supported filter
+    keys; malformed or truncated scopes raise instead of silently widening the
+    selected/filtered dialing session.
+    """
     import base64
+    import binascii
     import json
+    import re
     from urllib.parse import unquote
 
     q = normalize_queue_name(value or "")
@@ -149,16 +213,26 @@ def decode_work_queue_key(value: Optional[str]) -> tuple[str, dict]:
     raw = unquote(str(value)).strip()
     if raw.lower().startswith("work:"):
         raw = raw[5:]
+    if ":" not in raw:
+        return q, {}
     parts = raw.split(":", 1)
-    if len(parts) < 2 or not parts[1]:
-        return q, {}
-    payload = parts[1]
-    payload += "=" * (-len(payload) % 4)
+    q = normalize_queue_name(parts[0])
+    payload = parts[1].strip()
+    if not payload or not re.fullmatch(r"[A-Za-z0-9_-]+", payload):
+        raise WorkQueueScopeError(
+            "Invalid queue selection scope. Return to My Work and restart the selection."
+        )
+    padded = payload + "=" * (-len(payload) % 4)
     try:
-        decoded = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8"))
-        return q, decoded if isinstance(decoded, dict) else {}
-    except Exception:
-        return q, {}
+        decoded_bytes = base64.b64decode(
+            padded.encode("ascii"), altchars=b"-_", validate=True
+        )
+        decoded = json.loads(decoded_bytes.decode("utf-8"))
+    except (binascii.Error, UnicodeDecodeError, ValueError, TypeError) as exc:
+        raise WorkQueueScopeError(
+            "Invalid queue selection scope. Return to My Work and restart the selection."
+        ) from exc
+    return q, _validate_scope_filters(decoded, allow_empty=False)
 
 
 def is_work_queue_key(list_id: Optional[str]) -> bool:
@@ -213,11 +287,20 @@ def queue_condition_sql(
     ready_maint = maintenance_ready_sql(entity, "c")
 
     if q == "work_queue":
-        core = f"({deleted} AND {owner} AND {cold} AND NOT {evidence})"
+        # Parked and manual Call Again contacts leave initial outreach queues.
+        core = f"""(
+            {deleted} AND {owner} AND {cold} AND NOT {evidence}
+            AND ws.parked_at IS NULL AND ws.manual_call_again_at IS NULL
+        )"""
         return f"{core} AND {ready_cold}" if ready_only else core
 
     if q == "blocked":
-        return f"({deleted} AND {owner} AND {cold} AND NOT {evidence} AND NOT {ready_cold})"
+        # Parked/Call Again are deliberate deferrals, not blocked initial work.
+        return f"""(
+            {deleted} AND {owner} AND {cold} AND NOT {evidence}
+            AND ws.parked_at IS NULL AND ws.manual_call_again_at IS NULL
+            AND NOT {ready_cold}
+        )"""
 
     if q == "no_answer":
         core = f"""(
@@ -272,6 +355,7 @@ def queue_condition_sql(
             {deleted} AND {owner} AND {cold}
             AND ws.last_completed_outcome = 'not_interested'
             AND ws.parked_at IS NULL
+            AND ws.manual_call_again_at IS NULL
         )"""
 
     if q in RELATIONSHIP_QUEUES:
@@ -282,6 +366,7 @@ def queue_condition_sql(
         core = f"""(
             {deleted} AND {owner}
             AND COALESCE(c.{status_col}, 'Cold') = '{status}'
+            AND ws.parked_at IS NULL
         )"""
         if ready_only:
             cutoff_ph = ph(cutoff_iso or get_retry_policy().cutoff_iso())
@@ -294,6 +379,7 @@ def queue_condition_sql(
         core = f"""(
             {deleted} AND {owner}
             AND {established_condition(entity, 'c')}
+            AND ws.parked_at IS NULL
             AND COALESCE(c.next_check_in_at, '') <> ''
             AND c.next_check_in_at <= {ph(now_iso)}
         )"""

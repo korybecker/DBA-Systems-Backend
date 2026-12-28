@@ -960,10 +960,13 @@ class InventoryService:
                     f"""
                     SELECT c.id, c.{owner_col} AS owner_id, c.deleted_at,
                            wa.id AS allocation_id,
+                           ws.parked_at, ws.manual_call_again_at,
                            ({ready_core_sql(domain, 'c')} AND NOT {evidence_sql(domain, 'c')}) AS eligible_return
                     FROM {table} c
                     LEFT JOIN work_allocations wa
                       ON wa.entity_type = $2 AND wa.entity_id = c.id AND wa.state = 'active'
+                    LEFT JOIN contact_work_state ws
+                      ON ws.entity_type = $2 AND ws.entity_id = c.id
                     WHERE c.id = $1
                       AND ($3::TEXT IS NULL OR c.organization_id = $3)
                     """,
@@ -986,6 +989,12 @@ class InventoryService:
                     continue
                 if not row["allocation_id"]:
                     skipped.append({"entity_id": entity_id, "reason": "no_active_allocation"})
+                    continue
+                if row.get("parked_at"):
+                    skipped.append({"entity_id": entity_id, "reason": "parked_unpark_first"})
+                    continue
+                if row.get("manual_call_again_at"):
+                    skipped.append({"entity_id": entity_id, "reason": "call_again_clear_first"})
                     continue
                 if not row["eligible_return"]:
                     skipped.append({"entity_id": entity_id, "reason": "already_worked_or_not_eligible"})

@@ -36,7 +36,7 @@ from work.queues import (
     summary_counts,
 )
 from work.commitments import collect_commitments
-from work.state import set_call_again, set_parked
+from work.state import clear_call_again, set_call_again, set_parked
 
 
 class WorkDisabledError(Exception):
@@ -355,6 +355,16 @@ class WorkService:
         ctx = await self._authorize_contact_action(current_user, domain, entity_id)
         async with transaction(self.db) as conn:
             state = await set_call_again(
+                conn, entity_type=ctx["domain"], entity_id=entity_id,
+                organization_id=ctx["organization_id"],
+            )
+        return {"entity_type": ctx["domain"], "entity_id": entity_id, "work_state": state}
+
+    async def clear_call_again_contact(self, *, current_user: dict, domain: str, entity_id: str) -> dict:
+        self._require_enabled()
+        ctx = await self._authorize_contact_action(current_user, domain, entity_id)
+        async with transaction(self.db) as conn:
+            state = await clear_call_again(
                 conn, entity_type=ctx["domain"], entity_id=entity_id,
                 organization_id=ctx["organization_id"],
             )

@@ -631,10 +631,29 @@ async def revalidate_campaign_dispatch(
         # plus final buyer/commitment eligibility.
         if is_work_queue_key(queue_list_id):
             now_dt = datetime.now(timezone.utc)
-            queue_name_key, encoded_filters = decode_work_queue_key(queue_list_id)
+            from work.queues import WorkQueueScopeError, decode_work_queue_key
+
+            try:
+                queue_name_key, encoded_filters = decode_work_queue_key(queue_list_id)
+            except WorkQueueScopeError as exc:
+                return {
+                    "allowed": False,
+                    "reason": "invalid_scope",
+                    "detail": str(exc),
+                }
             queue_operator = (
                 queue_owner_operator_id if qmode == QUEUE_MODE_COVERAGE else operator_id
             ) or operator_id or ""
+            parked = await conn.fetchval(
+                "SELECT 1 FROM contact_work_state WHERE entity_type=$1 AND entity_id=$2 AND parked_at IS NOT NULL LIMIT 1",
+                etype, str(entity_id),
+            )
+            if parked:
+                return {
+                    "allowed": False,
+                    "reason": "parked",
+                    "detail": "This contact is parked. Unpark it from My Work before dialing.",
+                }
             matched = await contact_matches_work_queue(
                 conn,
                 queue=queue_name_key,

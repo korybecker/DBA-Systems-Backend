@@ -368,6 +368,29 @@ async def set_call_again(
     return dict(row) if row else {}
 
 
+async def clear_call_again(
+    conn, *, entity_type: str, entity_id: str, organization_id: Optional[str],
+    now: Optional[str] = None,
+) -> dict:
+    """Explicitly remove the manual Call Again deferral without touching attempts/history."""
+    etype = _normalize_entity(entity_type)
+    ts = now or _now()
+    await _ensure_state_row(conn, etype, str(entity_id), organization_id, ts)
+    await conn.execute(
+        """
+        UPDATE contact_work_state
+        SET manual_call_again_at = NULL, updated_at = $3
+        WHERE entity_type = $1 AND entity_id = $2
+        """,
+        etype, str(entity_id), ts,
+    )
+    row = await conn.fetchrow(
+        "SELECT * FROM contact_work_state WHERE entity_type = $1 AND entity_id = $2",
+        etype, str(entity_id),
+    )
+    return dict(row) if row else {}
+
+
 async def set_parked(
     conn, *, entity_type: str, entity_id: str, organization_id: Optional[str],
     note: Optional[str] = None, follow_up_at: Optional[str] = None,

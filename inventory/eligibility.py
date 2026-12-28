@@ -185,23 +185,27 @@ def historical_legacy_evidence_sql(entity: str, alias: str = "c") -> str:
             OR COALESCE({alias}.last_contacted_at, '') <> ''
         """
     return f"""(
-        EXISTS (SELECT 1 FROM call_logs cl_hist WHERE cl_hist.{call_col} = {alias}.id)
-        OR EXISTS (
-            SELECT 1 FROM sms_conversations sc_hist
-            WHERE sc_hist.entity_kind = '{sms_kind}' AND sc_hist.entity_id = {alias}.id
-        )
-        OR EXISTS (
+        EXISTS (
             SELECT 1 FROM contact_work_state ws_hist
             WHERE ws_hist.entity_type = '{entity}' AND ws_hist.entity_id = {alias}.id
-              AND (
-                    COALESCE(ws_hist.needs_review, 0) = 1
-                    OR ws_hist.manual_call_again_at IS NOT NULL
-                    OR ws_hist.parked_at IS NOT NULL
-              )
+              AND COALESCE(ws_hist.needs_review, 0) = 1
         )
-        {stamp}
-        OR COALESCE({alias}.list_id, '') = ANY(ARRAY[{LEGACY_OPERATIONAL_LISTS_SQL}]::TEXT[])
-        OR COALESCE({alias}.list_id, '') IN ('prospect-no-answer-text-list')
+        OR (
+            NOT EXISTS (
+                SELECT 1 FROM contact_work_state ws_any
+                WHERE ws_any.entity_type = '{entity}' AND ws_any.entity_id = {alias}.id
+            )
+            AND (
+                EXISTS (SELECT 1 FROM call_logs cl_hist WHERE cl_hist.{call_col} = {alias}.id)
+                OR EXISTS (
+                    SELECT 1 FROM sms_conversations sc_hist
+                    WHERE sc_hist.entity_kind = '{sms_kind}' AND sc_hist.entity_id = {alias}.id
+                )
+                {stamp}
+                OR COALESCE({alias}.list_id, '') = ANY(ARRAY[{LEGACY_OPERATIONAL_LISTS_SQL}]::TEXT[])
+                OR COALESCE({alias}.list_id, '') IN ('prospect-no-answer-text-list')
+            )
+        )
     )"""
 
 
@@ -215,6 +219,27 @@ def pending_event_sql(entity: str, alias: str = "c") -> str:
             WHERE e_pending.{event_col} = {alias}.id
               AND e_pending.deleted_at IS NULL
               AND LOWER(COALESCE(e_pending.status, '')) = 'pending'
+        )
+    )"""
+
+
+def parked_sql(entity: str, alias: str = "c") -> str:
+    """True while the contact is manually parked (blocks automated dialing)."""
+    return f"""(
+        EXISTS (
+            SELECT 1 FROM contact_work_state ws_park
+            WHERE ws_park.entity_type = '{entity}' AND ws_park.entity_id = {alias}.id
+              AND ws_park.parked_at IS NOT NULL
+        )
+    )"""
+
+
+def manual_call_again_sql(entity: str, alias: str = "c") -> str:
+    return f"""(
+        EXISTS (
+            SELECT 1 FROM contact_work_state ws_ca
+            WHERE ws_ca.entity_type = '{entity}' AND ws_ca.entity_id = {alias}.id
+              AND ws_ca.manual_call_again_at IS NOT NULL
         )
     )"""
 
@@ -311,6 +336,7 @@ def maintenance_ready_sql(entity: str, alias: str = "c") -> str:
         f"NOT {restricted_sql(entity, alias)}",
         active_hold_sql(entity, alias),
         f"NOT {pending_event_sql(entity, alias)}",
+        f"NOT {parked_sql(entity, alias)}",
         reservation_sql(entity, alias),
     ]
     if entity == "buyer":
@@ -327,6 +353,7 @@ def ready_core_sql(entity: str, alias: str = "c") -> str:
         f"NOT {restricted_sql(entity, alias)}",
         active_hold_sql(entity, alias),
         f"NOT {pending_event_sql(entity, alias)}",
+        f"NOT {parked_sql(entity, alias)}",
         reservation_sql(entity, alias),
     ]
     if entity == "buyer":
@@ -346,6 +373,7 @@ def readiness_reason_sql(entity: str, alias: str = "c") -> str:
           WHEN NOT {contactable_phone_sql(entity, alias)} THEN 'No dialable phone number'
           WHEN NOT {active_hold_sql(entity, alias)} THEN 'Open callback or text response obligation'
           WHEN {pending_event_sql(entity, alias)} THEN 'Pending scheduled commitment'
+          WHEN {parked_sql(entity, alias)} THEN 'Parked — unpark to dial'
           WHEN NOT {reservation_sql(entity, alias)} THEN 'Active call or reservation'
           ELSE NULL
         END

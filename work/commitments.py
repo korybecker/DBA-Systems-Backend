@@ -251,6 +251,35 @@ async def collect_commitments(
             "action_url": "/calendar",
         })
 
+    # ── 4b. Parked follow-up dates (surface only; never auto-unpark/dial) ──
+    parked_rows = await db.fetch(
+        f"""
+        SELECT c.id AS entity_id, ws.parked_follow_up_at
+        FROM contact_work_state ws
+        JOIN {table} c ON c.id = ws.entity_id
+                       AND c.organization_id = $1
+                       AND c.deleted_at IS NULL
+        WHERE ws.entity_type = $2
+          AND ws.parked_at IS NOT NULL
+          AND COALESCE(ws.parked_follow_up_at, '') <> ''
+          AND c.{owner_col} = $3
+        """,
+        org, entity, operator_id,
+    )
+    for row in parked_rows:
+        due = _parse_dt(row.get("parked_follow_up_at"))
+        if not due:
+            continue
+        entries.append({
+            "entity_id": row["entity_id"],
+            "commitment_type": "parked_follow_up",
+            "label": "Parked follow-up",
+            "due_at": due,
+            "source_id": f"parked:{row['entity_id']}:{row['parked_follow_up_at']}",
+            "overdue": due < now_dt,
+            "action_url": f"/work?domain={entity}&queue=parked",
+        })
+
     # ── Group by contact for each queue (nearest commitment wins) ──────────
     due_map: dict[str, dict] = {}
     overdue_map: dict[str, dict] = {}

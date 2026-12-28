@@ -109,6 +109,20 @@ async def mark_work_call_again(
         raise _problem(exc, f"/api/work/contacts/{domain}/{entity_id}/call-again")
 
 
+@router.post("/contacts/{domain}/{entity_id}/clear-call-again", summary="Clear a manual Call Again deferral")
+async def clear_work_call_again(
+    domain: Literal["agent", "buyer", "lead"],
+    entity_id: str,
+    request: Request,
+    current_user: dict = Depends(require_not_demo),
+):
+    service = WorkService(get_db(request))
+    try:
+        return await service.clear_call_again_contact(current_user=current_user, domain=domain, entity_id=entity_id)
+    except Exception as exc:
+        raise _problem(exc, f"/api/work/contacts/{domain}/{entity_id}/clear-call-again")
+
+
 @router.post("/contacts/{domain}/{entity_id}/park", summary="Park a contact (seller prospect Nurture replacement)")
 async def park_work_contact(
     domain: Literal["agent", "buyer", "lead"],
