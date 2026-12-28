@@ -58,6 +58,13 @@ All three return a statement list and are idempotent. Apply only in the isolated
 - Texted Back migration script is dev/test only; production execution requires explicit separate authorization. Legacy lists remain read-only/compatible.
 - Frontend keeps the previous `MessagesPresenter`/`useSmsThreads` exports for untouched legacy tests; `/messages` uses the new `MessagesContainer` → `useMessagesWorkspace` → `MessagesWorkspacePresenter` stack.
 
+## Test commands (isolated test DB)
+- Backend Phase 2E suites:
+  `$env:APP_ENV='test'; $env:DOTENV_FILE='.env.test'; backend/venv/Scripts/python -m pytest test_phase2e_sms_foundations_db.py test_phase2e_response_workflow_db.py test_phase2e_meaningful_analytics_db.py -q`
+- Full backend regression (baseline suites expect these test-safety flags so marketing/callback legacy paths don't hit the local `.env.test` safety switches; paid keys blank):
+  `$env:APP_ENV='test'; $env:DOTENV_FILE='.env.test'; $env:SMS_RESPONSE_WORKFLOW_ENABLED='0'; $env:CALLBACK_WORKFLOW_ENABLED='0'; $env:MARKETING_TEST_MODE='0';` + blank Twilio/Resend/Documenso/R2 keys + dummy `SECRET_KEY`/`ALGORITHM` + local `DATABASE_URL`, then `backend/venv/Scripts/python -m pytest -q --disable-warnings`.
+- Frontend: `cd frontend; npx tsc --noEmit --pretty false; npm run test:run; npm run build`.
+
 ## PR stack / merge order (do not self-merge)
 1. Backend 2E-1 — https://github.com/korybecker/DBA-Systems-Backend/pull/105 (base Phase 2D backend)
 2. Backend 2E-2 — https://github.com/korybecker/DBA-Systems-Backend/pull/106 (base 2E-1)
