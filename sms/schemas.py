@@ -15,10 +15,10 @@ cannot be texted OR called again until they opt back in.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 import re
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing_extensions import TypedDict
 
 # ── Shared vocabulary ────────────────────────────────────────────────────────
@@ -499,3 +499,185 @@ class SmsUnreadCounts(BaseModel):
 
     total: int
     by_kind: dict[str, int]
+
+
+# ── Phase 2E response workflow schemas ──────────────────────────────────────
+
+class SmsResponseSettingsResponse(BaseModel):
+    organization_id: str
+    overdue_monitoring_enabled: bool = True
+    timezone: str = "America/New_York"
+    business_days: list[int] = Field(default_factory=lambda: [1, 2, 3, 4, 5])
+    business_start_minutes: int = 540
+    business_end_minutes: int = 1020
+    response_threshold_minutes: int = 120
+    is_persisted: bool = False
+    updated_by_operator_id: str | None = None
+    updated_at: str | None = None
+
+    @field_validator("overdue_monitoring_enabled", mode="before")
+    @classmethod
+    def _bool_monitoring(cls, v):
+        return bool(int(v)) if isinstance(v, (int, str)) and str(v).isdigit() else bool(v)
+
+    @field_validator("business_days", mode="before")
+    @classmethod
+    def _days_list(cls, v):
+        if isinstance(v, str):
+            return [int(x) for x in v.replace(" ", "").split(",") if x]
+        return v
+
+
+class SmsResponseSettingsUpdate(BaseModel):
+    overdue_monitoring_enabled: bool = True
+    timezone: str = Field(..., min_length=1, max_length=64)
+    business_days: list[int] = Field(..., min_length=1, max_length=7)
+    business_start_minutes: int = Field(..., ge=0, le=1439)
+    business_end_minutes: int = Field(..., ge=1, le=1440)
+    response_threshold_minutes: int = Field(..., ge=1, le=10080)
+
+    @field_validator("timezone")
+    @classmethod
+    def _valid_timezone(cls, v: str) -> str:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            ZoneInfo(v.strip())
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("timezone must be a valid IANA timezone name") from exc
+        return v.strip()
+
+    @field_validator("business_days")
+    @classmethod
+    def _valid_days(cls, v: list[int]) -> list[int]:
+        if any(day < 1 or day > 7 for day in v):
+            raise ValueError("business_days must contain ISO weekdays 1-7")
+        if not v:
+            raise ValueError("At least one business day is required")
+        return sorted(set(v))
+
+    @model_validator(mode="after")
+    def _valid_hours(self):
+        if self.business_end_minutes <= self.business_start_minutes:
+            raise ValueError("business_end_minutes must be after business_start_minutes")
+        return self
+
+
+class SmsConversationSendRequest(BaseModel):
+    body: str = Field(default="", max_length=SMS_BODY_MAX)
+    media_ids: list[str] = Field(default_factory=list, max_length=SMS_MEDIA_MAX_ATTACHMENTS)
+    client_request_id: str | None = Field(default=None, max_length=128)
+    contact_phone: str | None = Field(default=None, max_length=32)
+    reply_to_message_id: str | None = Field(default=None, max_length=64)
+    retry_of_message_id: str | None = Field(default=None, max_length=64)
+
+    @field_validator("body")
+    @classmethod
+    def _strip_body(cls, v: str) -> str:
+        return (v or "").strip()
+
+    @model_validator(mode="after")
+    def _require_content(self):
+        if not self.body and not self.media_ids:
+            raise ValueError("A message must have a body or at least one attachment.")
+        return self
+
+
+class SmsResolveRequest(BaseModel):
+    reason: str = Field(default="mark_addressed", max_length=64)
+    channel: str = Field(default="manual", max_length=32)
+    source_type: str | None = Field(default=None, max_length=32)
+    source_id: str | None = Field(default=None, max_length=128)
+    notes: str | None = Field(default=None, max_length=4000)
+
+
+class SmsDismissRequest(BaseModel):
+    reason: str = Field(..., max_length=64)
+    notes: str | None = Field(default=None, max_length=4000)
+    source_type: str | None = Field(default=None, max_length=32)
+    source_id: str | None = Field(default=None, max_length=128)
+
+
+class SmsReopenRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class SmsScheduleRequest(BaseModel):
+    commitment_type: Literal["follow_up", "callback", "appointment"]
+    scheduled_for: str = Field(..., max_length=64)
+    notes: str | None = Field(default=None, max_length=4000)
+    assigned_operator_id: str | None = Field(default=None, max_length=64)
+    mark_addressed: bool = False
+    resolution_reason: str | None = Field(default=None, max_length=64)
+
+
+class SmsNoteCreateRequest(BaseModel):
+    body: str = Field(..., min_length=1, max_length=4000)
+
+    @field_validator("body")
+    @classmethod
+    def _strip_note(cls, v: str) -> str:
+        out = v.strip()
+        if not out:
+            raise ValueError("Note content is required")
+        return out
+
+
+class SmsAssociationRequest(BaseModel):
+    action: Literal["associate", "create"]
+    entity_kind: Literal["prospect", "agent", "buyer"] | None = None
+    entity_id: str | None = Field(default=None, max_length=64)
+    name: str | None = Field(default=None, max_length=200)
+    address: str | None = Field(default=None, max_length=500)
+    confirm_merge: bool = False
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class SmsDetachRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class SmsClassifyRequest(BaseModel):
+    classification: Literal["spam", "wrong_number", "vendor", "unrelated"]
+    notes: str | None = Field(default=None, max_length=2000)
+    clear: bool = False
+
+
+class SmsDncRequest(BaseModel):
+    notes: str | None = Field(default=None, max_length=2000)
+
+
+class SmsRetryRequest(BaseModel):
+    client_request_id: str | None = Field(default=None, max_length=128)
+    contact_phone: str | None = Field(default=None, max_length=32)
+
+
+class SmsFlexibleResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+
+class SmsWorkspaceListResponse(SmsFlexibleResponse):
+    items: list[dict[str, Any]]
+    total: int
+    page: int
+    per_page: int
+    pages: int
+    counts: dict[str, Any]
+    settings: dict[str, Any]
+    workflow_enabled: bool
+
+
+class SmsWorkspaceSummaryResponse(SmsFlexibleResponse):
+    counts: dict[str, Any]
+    settings: dict[str, Any]
+    workflow_enabled: bool
+
+
+class SmsWorkspaceContextResponse(SmsFlexibleResponse):
+    conversation: dict[str, Any]
+    contact: dict[str, Any]
+    obligations: list[dict[str, Any]]
+    obligation: dict[str, Any] | None = None
+    commitments: list[dict[str, Any]]
+    notes: list[dict[str, Any]]
+    recent_calls: list[dict[str, Any]]
+    permissions: dict[str, Any]

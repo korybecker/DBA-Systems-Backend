@@ -121,48 +121,77 @@ class Seed:
     async def cleanup(self):
         orgs = [self.org_a, self.org_b]
         async with self.pool.acquire() as c:
-            for table, col in (
-                ("contact_meaningful_interactions", "organization_id"),
-                ("communication_obligation_events", "organization_id"),
-                ("communication_obligation_sources", "organization_id"),
-                ("communication_obligations", "organization_id"),
-                ("communication_notes", "organization_id"),
-                ("sms_message_status_events", "organization_id"),
-                ("sms_message_media", "organization_id"),
-                ("sms_batch_recipients", "organization_id"),
-                ("sms_batches", "organization_id"),
-                ("sms_messages", "organization_id"),
-                ("sms_conversation_reads", "organization_id"),
-                ("sms_conversation_assignment_history", "organization_id"),
-                ("sms_conversation_identity_history", "organization_id"),
-                ("sms_conversations", "organization_id"),
-                ("message_logs", "organization_id"),
-                ("communication_intake_exceptions", "organization_id"),
-                ("communication_suppressions", "organization_id"),
-                ("communication_consents", "organization_id"),
-                ("organization_communication_numbers", "organization_id"),
-                ("buyer_markets", "organization_id"),
-                ("leads", "organization_id"),
-                ("buyers", "organization_id"),
-                ("agents", "organization_id"),
-                ("operators", "organization_id"),
+            convs = [
+                r["id"] for r in await c.fetch(
+                    "SELECT id FROM sms_conversations WHERE organization_id = ANY($1::text[])", orgs
+                )
+            ]
+            if convs:
+                await c.execute(
+                    "DELETE FROM sms_message_media WHERE message_id IN (SELECT id FROM sms_messages WHERE conversation_id = ANY($1::text[]))",
+                    convs,
+                )
+                await c.execute("DELETE FROM sms_message_status_events WHERE conversation_id = ANY($1::text[])", convs)
+                await c.execute("DELETE FROM sms_messages WHERE conversation_id = ANY($1::text[])", convs)
+                await c.execute("DELETE FROM sms_conversation_reads WHERE conversation_id = ANY($1::text[])", convs)
+                await c.execute("DELETE FROM sms_conversation_identity_history WHERE conversation_id = ANY($1::text[])", convs)
+                await c.execute("DELETE FROM sms_conversation_assignment_history WHERE conversation_id = ANY($1::text[])", convs)
+            await c.execute(
+                "DELETE FROM communication_obligation_events WHERE obligation_id IN (SELECT id FROM communication_obligations WHERE organization_id = ANY($1::text[]))",
+                orgs,
+            )
+            await c.execute(
+                "DELETE FROM communication_obligation_sources WHERE obligation_id IN (SELECT id FROM communication_obligations WHERE organization_id = ANY($1::text[]))",
+                orgs,
+            )
+            for table in (
+                "communication_obligations", "communication_notes",
+                "sms_conversation_commitments", "sms_batch_recipients",
+                "sms_batches", "sms_conversations", "notification_reads",
+                "notifications",
             ):
                 try:
-                    await c.execute(f"DELETE FROM {table} WHERE {col} = ANY($1::text[])", orgs)
+                    if table == "notification_reads":
+                        await c.execute(
+                            "DELETE FROM notification_reads WHERE notification_id IN (SELECT id FROM notifications WHERE organization_id = ANY($1::text[]))",
+                            orgs,
+                        )
+                    elif table == "notifications":
+                        await c.execute("DELETE FROM notifications WHERE organization_id = ANY($1::text[])", orgs)
+                    else:
+                        await c.execute(f"DELETE FROM {table} WHERE organization_id = ANY($1::text[])", orgs)
                 except Exception:
                     pass
-            try:
-                await c.execute(
-                    "DELETE FROM communication_intake_exceptions WHERE provider_sid LIKE $1",
-                    f"%{self.tag}%",
-                )
-            except Exception:
-                pass
-            for org in orgs:
+            for table in ("events", "call_logs"):
                 try:
-                    await c.execute("DELETE FROM organizations WHERE id=$1", org)
+                    await c.execute(f"DELETE FROM {table} WHERE organization_id = ANY($1::text[])", orgs)
                 except Exception:
                     pass
+            for table in (
+                "communication_intake_exceptions", "communication_suppressions",
+                "communication_consents", "organization_communication_numbers",
+                "communication_phone_classifications", "contact_meaningful_interactions",
+                "sms_response_settings",
+            ):
+                try:
+                    await c.execute(f"DELETE FROM {table} WHERE organization_id = ANY($1::text[])", orgs)
+                except Exception:
+                    pass
+            await c.execute(
+                "DELETE FROM communication_intake_exceptions WHERE provider_sid LIKE $1",
+                f"%{self.tag}%",
+            )
+            await c.execute(
+                "DELETE FROM buyer_markets WHERE buyer_id IN (SELECT id FROM buyers WHERE organization_id = ANY($1::text[]))",
+                orgs,
+            )
+            for table in ("leads", "buyers", "agents", "operators"):
+                await c.execute(f"DELETE FROM {table} WHERE organization_id = ANY($1::text[])", orgs)
+            await c.execute(
+                "UPDATE operators SET manager_id = NULL WHERE manager_id IN (SELECT id FROM operators WHERE organization_id = ANY($1::text[]))",
+                orgs,
+            )
+            await c.execute("DELETE FROM organizations WHERE id = ANY($1::text[])", orgs)
 
     async def lead(self, suffix: str, phone: str, *, org=None, owner=None, agent_id=None, list_id=None):
         lead_id = f"lead-{suffix}-{self.tag}"

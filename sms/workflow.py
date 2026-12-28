@@ -233,14 +233,11 @@ def add_business_minutes(
     def next_open(dt: datetime) -> datetime:
         probe_date = dt.date()
         for _ in range(0, 3660):
-            iso_day = probe_date.isoweekday()
-            if iso_day in days:
-                candidate = at_minutes(dt, open_t)
-                if candidate.date() == probe_date and candidate > dt:
-                    return candidate
-                if candidate.date() == probe_date and candidate == dt:
-                    return candidate
-                if probe_date > dt.date():
+            if probe_date.isoweekday() in days:
+                candidate = datetime.combine(
+                    probe_date, time.min, tzinfo=dt.tzinfo
+                ) + timedelta(minutes=open_t)
+                if candidate > dt:
                     return candidate
             probe_date += timedelta(days=1)
         return dt
