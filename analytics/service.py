@@ -118,10 +118,18 @@ class AnalyticsService:
         data = await self.get_sources(start, end, organization_id=organization_id)
         return {"period": period, "period_start": start, "period_end": end, **data}
 
-    async def get_operators_by_period(self, period: Period, organization_id: Optional[str] = None) -> dict:
+    async def get_operators_by_period(
+        self,
+        period: Period,
+        organization_id: Optional[str] = None,
+        operator_usernames: Optional[list[str]] = None,
+    ) -> dict:
         """Per-operator leaderboard plus the resolved period bounds."""
         start, end = period_bounds(period)
-        operators = await self.get_operators(start, end, organization_id=organization_id)
+        operators = await self.get_operators(
+            start, end, organization_id=organization_id,
+            operator_usernames=operator_usernames,
+        )
         return {"period_start": start, "period_end": end, "operators": operators}
 
     # ==========================================================================
@@ -1221,7 +1229,13 @@ class AnalyticsService:
     # Operators
     # ==========================================================================
 
-    async def get_operators(self, start: str, end: str, organization_id: Optional[str] = None) -> list[dict]:
+    async def get_operators(
+        self,
+        start: str,
+        end: str,
+        organization_id: Optional[str] = None,
+        operator_usernames: Optional[list[str]] = None,
+    ) -> list[dict]:
         # P1-5: only the organization's own operators appear on the leaderboard.
         # operator_id stores the JWT `sub` (username) — match operators.username,
         # not operators.id, or the scoped leaderboard is always empty.
@@ -1238,6 +1252,11 @@ class AnalyticsService:
                 "(SELECT username FROM operators WHERE organization_id = $3)"
             )
             ops_params.append(organization_id)
+        if operator_usernames is not None:
+            ops_params.append(list(operator_usernames))
+            idx = len(ops_params)
+            ops_org += f" AND operator_id = ANY(${idx}::TEXT[])"
+            followup_org += f" AND COALESCE(ao.username, e.operator_id) = ANY(${idx}::TEXT[])"
 
         rows = await self.db.fetch(
             f"""

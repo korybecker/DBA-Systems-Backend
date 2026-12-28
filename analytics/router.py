@@ -46,14 +46,22 @@ from analytics.service import AnalyticsService, Period, period_bounds
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
 
 
+@router.get("/phase4-config")
+async def get_phase4_config(current_user: dict = Depends(get_current_user)):
+    """Feature availability signal for legacy/Phase 4 frontend compatibility."""
+    from core.feature_flags import phase4_enabled
+
+    enabled = phase4_enabled()
+    return {"enabled": enabled, "features": {"performance": enabled, "deals": enabled}}
+
+
 @router.get("/activity", response_model=ActivityResponse)
 async def get_activity(
     request: Request,
     period: Period = Query("daily"),
-    current_user: dict = Depends(require_admin),
+    current_user: dict = Depends(get_current_user),
 ):
-    """Legacy org-wide activity metrics (admin only; Phase 4 Performance
-    provides scoped employee/manager views)."""
+    """Legacy org-wide activity metrics (org-scoped aggregate, legacy UI)."""
     service = AnalyticsService(get_db(request))
     data = await service.get_activity_by_period(
         period, organization_id=current_user.get("organization_id")
@@ -65,9 +73,9 @@ async def get_activity(
 async def get_funnel(
     request: Request,
     period: Period = Query("monthly"),
-    current_user: dict = Depends(require_admin),
+    current_user: dict = Depends(get_current_user),
 ):
-    """Legacy org-wide pipeline funnel (admin only)."""
+    """Legacy org-wide pipeline funnel (org-scoped aggregate, legacy UI)."""
     service = AnalyticsService(get_db(request))
     data = await service.get_funnel_by_period(
         period, organization_id=current_user.get("organization_id")
@@ -79,9 +87,9 @@ async def get_funnel(
 async def get_sources(
     request: Request,
     period: Period = Query("monthly"),
-    current_user: dict = Depends(require_admin),
+    current_user: dict = Depends(get_current_user),
 ):
-    """Legacy org-wide source performance (admin only)."""
+    """Legacy org-wide source performance (org-scoped aggregate, legacy UI)."""
     service = AnalyticsService(get_db(request))
     data = await service.get_sources_by_period(
         period, organization_id=current_user.get("organization_id")
@@ -93,12 +101,30 @@ async def get_sources(
 async def get_operators(
     request: Request,
     period: Period = Query("weekly"),
-    current_user: dict = Depends(require_admin),
+    current_user: dict = Depends(get_current_user),
 ):
-    """Legacy org-wide per-operator leaderboard (admin only)."""
-    service = AnalyticsService(get_db(request))
+    """Legacy per-operator leaderboard scoped to self/team/admin."""
+    db = get_db(request)
+    service = AnalyticsService(db)
+    role = current_user.get("role")
+    from core.deps import ROLE_ADMIN
+
+    scoped_usernames = None
+    if role != ROLE_ADMIN:
+        scoped_ids = await get_scoped_operator_ids(current_user, db)
+        ids = scoped_ids or []
+        if current_user.get("operator_id") and current_user.get("operator_id") not in ids:
+            ids = [current_user.get("operator_id")] + list(ids)
+        org = current_user.get("organization_id")
+        rows = await db.fetch(
+            "SELECT username FROM operators WHERE id = ANY($1::TEXT[]) AND ($2::TEXT IS NULL OR organization_id = $2)",
+            ids, org,
+        )
+        scoped_usernames = [r["username"] for r in rows if r.get("username")]
     data = await service.get_operators_by_period(
-        period, organization_id=current_user.get("organization_id")
+        period,
+        organization_id=current_user.get("organization_id"),
+        operator_usernames=scoped_usernames,
     )
     return OperatorsResponse(period=period, **data)
 

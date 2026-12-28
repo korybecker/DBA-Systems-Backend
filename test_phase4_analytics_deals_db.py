@@ -1,4 +1,4 @@
-"""
+﻿"""
 backend/test_phase4_analytics_deals_db.py
 
 Targeted PostgreSQL integration tests for Phase 4A-4F:
@@ -320,10 +320,27 @@ def test_phase4_role_history_scoped_metrics_legacy_and_corrections():
                         organization_id=fx.org_id,
                         actor_operator_id=setter_id,
                     )
-            # Reschedule one completed appointment: not a new booking.
+            # Normalize appointment chronology into the past so booking,
+            # completed occurrence and downstream contract evidence are
+            # temporally valid (appointment occurred before the contract).
+            for i, aid in enumerate(appt_ids):
+                status = "Completed" if i < 7 else "No Show"
+                if status == "Completed":
+                    past_time = _iso(days_ago=4)
+                    await conn.execute(
+                        "UPDATE events SET booked_at=$2, created_at=$2, event_time=$3, completed_at=$3 WHERE id=$1",
+                        aid, _iso(days_ago=5), past_time,
+                    )
+                else:
+                    await conn.execute(
+                        "UPDATE events SET booked_at=$2, created_at=$2, event_time=$3, no_show_at=CASE WHEN status='No Show' THEN $3 ELSE no_show_at END WHERE id=$1",
+                        aid, _iso(days_ago=5), _iso(days_ago=4),
+                    )
+            # Reschedule one completed appointment: not a new booking, and
+            # remains in the past (history preserved).
             await event_service.update_event(
                 appt_ids[0],
-                UpdateEventRequest(event_time=(future + timedelta(days=2)).isoformat(), reschedule_reason="Seller requested"),
+                UpdateEventRequest(event_time=_iso(days_ago=3), reschedule_reason="Seller requested"),
                 organization_id=fx.org_id,
                 actor_operator_id=full_id,
             )
@@ -432,9 +449,11 @@ def test_phase4_role_history_scoped_metrics_legacy_and_corrections():
             assert full["raw_counts"]["appointments_completed"] == 7
             assert full["raw_counts"]["drafts_sent"] == 5
             assert full["raw_counts"]["offers_submitted"] == 5
-            # 3 offers with contracts + setter lead contract (offer submitter fallback none for lead_ids[0])
-            assert full["raw_counts"]["contracts_signed"] == 3
-            assert full["metrics"]["conversion"]["offer_to_contract_rate"]["value"] == pytest.approx(3 / 5)
+            # System/automated contract transitions with NULL actor and no
+            # recorded performer contribution stay unattributed; no unsupported
+            # offer-submitter/importer/current-owner fallback credit.
+            assert full["raw_counts"]["contracts_signed"] == 0
+            assert full["metrics"]["conversion"]["offer_to_contract_rate"]["value"] == pytest.approx(0.0)
             assert full["metrics"]["conversion"]["offer_to_contract_rate"]["sufficient_sample"] is True
             # Ownership reassignment did not move setter/full appointments.
             assert rows[setter_id]["raw_counts"]["appointments_booked"] == 10
@@ -451,6 +470,9 @@ def test_phase4_role_history_scoped_metrics_legacy_and_corrections():
             assert fx.operator_ids["other"] not in admin_ids
             assert {setter_id, full_id, dispo_id, tc_id}.issubset(admin_ids)
             assert perf_admin["company"] is not None
+            # Unattributed historical milestones are preserved in organization totals.
+            assert perf_admin["company"]["metrics"]["results"]["contracts_signed"]["value"] == 4
+            assert perf_admin["unattributed"]["contracts"] >= 4
 
             # Employee outside-scope selection denied; manager outside-team denied.
             try:
@@ -598,8 +620,10 @@ def test_phase4_deal_lifecycle_dispositions_financials_and_dedup():
             )
             assert d_assigned["deal"]["assignment_signed_at"] == signed_at
             assert d_assigned["deal"]["actual_assignment_fee"] == 9500.0
-            # Funds/gross profit unknown stay None.
-            assert d_assigned["deal"]["outstanding_receivables"] is None
+            # Receipts not yet recorded -> zero received, full known fee still
+            # outstanding; gross profit unknown without costs.
+            assert d_assigned["deal"]["funds_received"] is None
+            assert d_assigned["deal"]["outstanding_receivables"] == 9500.0
             assert d_assigned["deal"]["deal_gross_profit"] is None
 
             closed_at = _iso(days_ago=1)
@@ -969,7 +993,7 @@ def test_phase4_campaign_market_cohort_and_relationship_metrics():
             assert lead_block["pending"]["contracts_signed"] >= 0
             buyer_block = cohort["domains"]["buyer"]
             assert buyer_block["milestones"]["buyers_qualified"] >= 1
-            assert "partial" in cohort["pending_outcomes"].lower()
+            assert "immature" in cohort["pending_outcomes"].lower()
         finally:
             await _cleanup_phase4(conn, fx)
             await conn.close()
@@ -983,3 +1007,4 @@ def mgr_id_of(fx: Fixture) -> str:
 
 def admin_id_of(fx: Fixture) -> str:
     return fx.operator_ids["admin"]
+

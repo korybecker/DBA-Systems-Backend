@@ -609,17 +609,19 @@ async def main() -> None:
         await deal_service.create_engagement(ORG_ID, lead_ids[1], BuyerEngagementCreateRequest(buyer_id=buyer_ids[2], status="negotiating", channel="call", notes="Negotiating assignment terms"), dispo_id)
         await deal_service.upsert_deal(ORG_ID, lead_ids[1], DealUpdateRequest(stage="assignment_pending", assignment_buyer_id=buyer_ids[2], expected_assignment_fee=9000), dispo_id)
 
-        # Lead 02: assignment signed
+        # Lead 02: assignment signed (selected buyer engagement recorded first)
+        await deal_service.create_engagement(ORG_ID, lead_ids[2], BuyerEngagementCreateRequest(buyer_id=buyer_ids[3], status="selected", channel="call", offer_amount=270000, notes="Selected buyer for assignment"), dispo_id)
         await deal_service.upsert_deal(ORG_ID, lead_ids[2], DealUpdateRequest(stage="assignment_signed", assignment_buyer_id=buyer_ids[3], buyer_assignment_price=270000, expected_assignment_fee=9500, actual_assignment_fee=9500, assignment_signed_at=iso(now - timedelta(days=1)), financing_structure="Standard assignment"), dispo_id)
 
         # Lead 03: pending closing
+        await deal_service.create_engagement(ORG_ID, lead_ids[3], BuyerEngagementCreateRequest(buyer_id=buyer_ids[4], status="selected", channel="call", offer_amount=275000, notes="Selected buyer pending closing"), dispo_id)
         await deal_service.upsert_deal(ORG_ID, lead_ids[3], DealUpdateRequest(stage="assignment_signed", assignment_buyer_id=buyer_ids[4], buyer_assignment_price=275000, expected_assignment_fee=10000, closing_coordinator_operator_id=tc_id, closing_target_date=(now + timedelta(days=4)).date().isoformat(), assignment_signed_at=iso(now - timedelta(days=1))), dispo_id)
         await deal_service.upsert_deal(ORG_ID, lead_ids[3], DealUpdateRequest(stage="pending_closing"), tc_id)
 
         # Lead 04 (also a setter-booked appointment lead): fully closed with actual financials + email reply
-        await deal_service.upsert_deal(ORG_ID, lead_ids[4], DealUpdateRequest(stage="assignment_signed", assignment_buyer_id=buyer_ids[0], buyer_assignment_price=285000, expected_assignment_fee=10000, actual_assignment_fee=9500, closing_coordinator_operator_id=tc_id, closing_target_date=(now - timedelta(days=1)).date().isoformat(), assignment_signed_at=iso(now - timedelta(days=2))), dispo_id)
         await deal_service.create_engagement(ORG_ID, lead_ids[4], BuyerEngagementCreateRequest(buyer_id=buyer_ids[0], status="selected", channel="call", offer_amount=285000, notes="Selected buyer"), dispo_id)
-        await deal_service.update_engagement(ORG_ID, (await deal_service.create_engagement(ORG_ID, lead_ids[4], BuyerEngagementCreateRequest(buyer_id=buyer_ids[5], status="offer_withdrawn", channel="email", offer_amount=275000, notes="Unsuccessful pursuit"), dispo_id))["engagement"]["id"], BuyerEngagementUpdateRequest(status="offer_withdrawn"), dispo_id)
+        await deal_service.create_engagement(ORG_ID, lead_ids[4], BuyerEngagementCreateRequest(buyer_id=buyer_ids[5], status="offer_withdrawn", channel="email", offer_amount=275000, notes="Unsuccessful pursuit"), dispo_id)
+        await deal_service.upsert_deal(ORG_ID, lead_ids[4], DealUpdateRequest(stage="assignment_signed", assignment_buyer_id=buyer_ids[0], buyer_assignment_price=285000, expected_assignment_fee=10000, actual_assignment_fee=9500, closing_coordinator_operator_id=tc_id, closing_target_date=(now - timedelta(days=2)).date().isoformat(), assignment_signed_at=iso(now - timedelta(days=2))), dispo_id)
         await deal_service.upsert_deal(ORG_ID, lead_ids[4], DealUpdateRequest(stage="closed", closed_at=iso(now - timedelta(hours=12)), actual_assignment_costs=500, funds_received=7000, funds_received_at=iso(now - timedelta(hours=6))), tc_id)
         await deal_service.record_email_reply(ORG_ID, lead_ids[4], EmailReplyCreateRequest(buyer_id=buyer_ids[0], from_email="qa.buyer0@example.test", subject="Re: Assignment agreement", evidence_note="Verified buyer reply in shared mailbox"), dispo_id)
 
@@ -629,6 +631,7 @@ async def main() -> None:
         await deal_service.upsert_deal(ORG_ID, lead_ids[5], DealUpdateRequest(stage="fell_through", fell_through_reason="Buyer financing fell through"), dispo_id)
 
         # Lead 06: closed but financial values partially unknown (unknown stays null)
+        await deal_service.create_engagement(ORG_ID, lead_ids[6], BuyerEngagementCreateRequest(buyer_id=buyer_ids[7], status="selected", channel="manual", notes="Selected buyer, financials pending"), dispo_id)
         await deal_service.upsert_deal(ORG_ID, lead_ids[6], DealUpdateRequest(stage="assignment_signed", assignment_buyer_id=buyer_ids[7], expected_assignment_fee=8500, closing_coordinator_operator_id=tc_id, assignment_signed_at=iso(now - timedelta(days=1))), dispo_id)
         await deal_service.upsert_deal(ORG_ID, lead_ids[6], DealUpdateRequest(stage="closed", closed_at=iso(now - timedelta(hours=8))), tc_id)
 

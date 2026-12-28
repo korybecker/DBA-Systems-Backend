@@ -119,6 +119,116 @@ def _require_event_domain_scope(request: Request, user: dict, *, lead_id=None, a
             )
 
 
+async def _validate_appointment_evidence(db, organization_id, existing: dict, evidence_type: str, evidence_id: str) -> None:
+    """Validate linked outcome evidence exists in org and matches the contact."""
+    allowed = {"call_log", "sms_message", "document", "note"}
+    if evidence_type not in allowed:
+        raise HTTPException(
+            status_code=422,
+            detail=create_problem_detail(
+                422, "https://dba-system.example.com/errors/validation-error",
+                "Validation Error",
+                "Unsupported completion evidence type. Use call_log, sms_message, document, or note.",
+                f"/api/events/{existing.get('id')}",
+            ),
+        )
+    evidence_id = (evidence_id or "").strip()
+    if len(evidence_id) < 1:
+        raise HTTPException(
+            status_code=422,
+            detail=create_problem_detail(
+                422, "https://dba-system.example.com/errors/validation-error",
+                "Validation Error", "Evidence reference is required.",
+                f"/api/events/{existing.get('id')}",
+            ),
+        )
+    if evidence_type == "note":
+        if len(evidence_id) < 3:
+            raise HTTPException(
+                status_code=422,
+                detail=create_problem_detail(
+                    422, "https://dba-system.example.com/errors/validation-error",
+                    "Validation Error", "Evidence reference must be descriptive.",
+                    f"/api/events/{existing.get('id')}",
+                ),
+            )
+        return
+    event_lead = existing.get("lead_id")
+    event_agent = existing.get("agent_id")
+    event_buyer = existing.get("buyer_id")
+    if evidence_type == "call_log":
+        row = await db.fetchrow(
+            "SELECT organization_id, lead_id, agent_id, buyer_id FROM call_logs WHERE id = $1",
+            evidence_id,
+        )
+        if not row:
+            raise HTTPException(status_code=422, detail=create_problem_detail(422, "https://dba-system.example.com/errors/validation-error", "Validation Error", "Linked call log was not found.", f"/api/events/{existing.get('id')}"))
+        if organization_id and row["organization_id"] != organization_id:
+            raise HTTPException(status_code=422, detail=create_problem_detail(422, "https://dba-system.example.com/errors/validation-error", "Validation Error", "Linked call log belongs to another organization.", f"/api/events/{existing.get('id')}"))
+        matches = (
+            (event_lead is not None and row.get("lead_id") == event_lead)
+            or (event_agent is not None and row.get("agent_id") == event_agent)
+            or (event_buyer is not None and row.get("buyer_id") == event_buyer)
+        )
+        if not matches:
+            raise HTTPException(status_code=422, detail=create_problem_detail(422, "https://dba-system.example.com/errors/validation-error", "Validation Error", "Linked call log is not associated with this appointment's contact.", f"/api/events/{existing.get('id')}"))
+        return
+    if evidence_type == "document":
+        row = await db.fetchrow(
+            "SELECT organization_id, lead_id, agent_id FROM documents WHERE id = $1 AND deleted_at IS NULL",
+            evidence_id,
+        )
+        if not row:
+            raise HTTPException(status_code=422, detail=create_problem_detail(422, "https://dba-system.example.com/errors/validation-error", "Validation Error", "Linked document was not found.", f"/api/events/{existing.get('id')}"))
+        if organization_id and row["organization_id"] != organization_id:
+            raise HTTPException(status_code=422, detail=create_problem_detail(422, "https://dba-system.example.com/errors/validation-error", "Validation Error", "Linked document belongs to another organization.", f"/api/events/{existing.get('id')}"))
+        matches = (
+            (event_lead is not None and row.get("lead_id") == event_lead)
+            or (event_agent is not None and row.get("agent_id") == event_agent)
+        )
+        if not matches:
+            raise HTTPException(status_code=422, detail=create_problem_detail(422, "https://dba-system.example.com/errors/validation-error", "Validation Error", "Linked document is not associated with this appointment's contact.", f"/api/events/{existing.get('id')}"))
+        return
+    if evidence_type == "sms_message":
+        row = await db.fetchrow(
+            """
+            SELECT m.organization_id, conv.entity_id
+            FROM sms_messages m
+            LEFT JOIN sms_conversations conv ON conv.id = m.conversation_id
+            WHERE m.id = $1
+            """,
+            evidence_id,
+        )
+        if not row:
+            raise HTTPException(status_code=422, detail=create_problem_detail(422, "https://dba-system.example.com/errors/validation-error", "Validation Error", "Linked SMS message was not found.", f"/api/events/{existing.get('id')}"))
+        if organization_id and row["organization_id"] != organization_id:
+            raise HTTPException(status_code=422, detail=create_problem_detail(422, "https://dba-system.example.com/errors/validation-error", "Validation Error", "Linked SMS message belongs to another organization.", f"/api/events/{existing.get('id')}"))
+        event_contact = event_lead or event_agent or event_buyer
+        if not event_contact or row.get("entity_id") != event_contact:
+            raise HTTPException(status_code=422, detail=create_problem_detail(422, "https://dba-system.example.com/errors/validation-error", "Validation Error", "Linked SMS message is not associated with this appointment's contact.", f"/api/events/{existing.get('id')}"))
+        return
+
+
+async def _manager_team_scope(db, current_user: dict) -> tuple[set[str], set[str]]:
+    actor_id = current_user.get("operator_id")
+    org = current_user.get("organization_id")
+    rows = await db.fetch(
+        """
+        SELECT id, username FROM operators
+        WHERE manager_id = $1 AND deleted_at IS NULL
+          AND ($2::TEXT IS NULL OR organization_id = $2)
+        """,
+        actor_id, org,
+    )
+    ids = {actor_id} if actor_id else set()
+    usernames = {current_user.get("username") or current_user.get("sub")} - {None}
+    for r in rows:
+        ids.add(r["id"])
+        if r.get("username"):
+            usernames.add(r["username"])
+    return ids, usernames
+
+
 @router.post(
     "/events",
     response_model=None,
@@ -279,33 +389,76 @@ async def update_event(
     touches_appointment_outcome = bool(
         is_appointment_event
         and (
-            data.status in ("Completed", "No Show")
+            data.status is not None
             or data.conducted_by_operator_id is not None
             or data.completion_evidence_type is not None
             or data.completion_evidence_id is not None
             or data.event_time is not None
+            or (data.notes is not None and str(existing.get("status") or "") in ("Completed", "No Show", "Canceled"))
         )
     )
     role = current_user.get("role")
-    is_privileged = role in ("admin", "manager")
-    if touches_appointment_outcome and not is_privileged:
-        actor_id = current_user.get("operator_id")
-        username = current_user.get("username") or current_user.get("sub")
-        allowed_ids = {
-            existing.get("assigned_operator_id"),
-            existing.get("booked_by_operator_id"),
-            existing.get("conducted_by_operator_id"),
-            existing.get("completed_by_operator_id"),
-        }
-        allowed_usernames = {existing.get("operator_id")}
-        if actor_id not in allowed_ids and username not in allowed_usernames:
+    db = get_db(request)
+    allowed_ids = {
+        existing.get("assigned_operator_id"),
+        existing.get("booked_by_operator_id"),
+        existing.get("conducted_by_operator_id"),
+        existing.get("completed_by_operator_id"),
+        existing.get("no_show_by_operator_id"),
+    }
+    allowed_ids.discard(None)
+    creator_username = existing.get("operator_id")
+    actor_id = current_user.get("operator_id")
+    username = current_user.get("username") or current_user.get("sub")
+    if touches_appointment_outcome:
+        if role == "admin":
+            authorized = True
+        elif role == "manager":
+            team_ids, team_usernames = await _manager_team_scope(db, current_user)
+            authorized = bool(allowed_ids & team_ids) or (creator_username in team_usernames if creator_username else False)
+        else:
+            authorized = (actor_id in allowed_ids) or (creator_username is not None and creator_username == username)
+        if not authorized:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=create_problem_detail(
                     403,
                     "https://dba-system.example.com/errors/forbidden",
                     "Forbidden",
-                    "Only the assigned, booking, or conducting employee, a manager, or an administrator may complete, reschedule, or correct this appointment.",
+                    "Only the assigned, booking, or conducting employee (or their manager), or an administrator may complete, reschedule, or correct this appointment.",
+                    request.url.path,
+                ),
+            )
+
+    evidence_type = data.completion_evidence_type
+    evidence_id = data.completion_evidence_id
+    if (evidence_type is None) != (evidence_id is None):
+        raise HTTPException(
+            status_code=422,
+            detail=create_problem_detail(
+                422, "https://dba-system.example.com/errors/validation-error",
+                "Validation Error",
+                "completion_evidence_type and completion_evidence_id must be provided together.",
+                request.url.path,
+            ),
+        )
+    if evidence_type is not None and evidence_id is not None:
+        await _validate_appointment_evidence(
+            db, current_user.get("organization_id"), existing, evidence_type, evidence_id
+        )
+    if (
+        is_appointment_event
+        and data.status == "Completed"
+        and data.status != existing.get("status")
+    ):
+        conducting = data.conducted_by_operator_id or existing.get("conducted_by_operator_id")
+        if not conducting:
+            raise HTTPException(
+                status_code=422,
+                detail=create_problem_detail(
+                    422, "https://dba-system.example.com/errors/validation-error",
+                    "Validation Error",
+                    "Marking an appointment Completed requires the conducting employee.",
                     request.url.path,
                 ),
             )
@@ -316,13 +469,7 @@ async def update_event(
         and data.status != existing.get("status")
     ):
         has_note = bool(data.notes and data.notes.strip())
-        has_evidence = bool(
-            (data.completion_evidence_type and data.completion_evidence_id)
-            or (
-                existing.get("completion_evidence_type")
-                and existing.get("completion_evidence_id")
-            )
-        )
+        has_evidence = bool(evidence_type and evidence_id)
         if not (has_note or has_evidence):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

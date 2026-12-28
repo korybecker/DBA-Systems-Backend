@@ -1,9 +1,10 @@
 """
 backend/deals/router.py
 
-FastAPI router for Phase 4D practical deal lifecycle and buyer engagement
-workflow. All routes require authentication, organization scope, deal-domain
-(prospect or buyer) access, and the Phase 4 feature flag.
+FastAPI router for Phase 4D corrected deal lifecycle, buyer engagement,
+receipt ledger and verified email reply workflow. Authentication + organization
++ explicit deal permissions (core role/domain/team scope) are enforced in the
+service via deals.permissions; responsibility presets are never permissions.
 """
 
 from __future__ import annotations
@@ -20,9 +21,13 @@ from core.deps import (
 )
 from core.errors import ERROR_BASE, problem
 from core.phase4 import require_phase4
+from deals.permissions import DealForbiddenError
 from deals.schemas import (
     BuyerEngagementCreateRequest,
     BuyerEngagementUpdateRequest,
+    DealReceiptCreateRequest,
+    DealReceiptUpdateRequest,
+    DealReceiptVoidRequest,
     DealUpdateRequest,
     EmailReplyCreateRequest,
 )
@@ -39,30 +44,29 @@ router = APIRouter(
 )
 
 
-def _require_deal_access(request: Request, current_user: dict) -> str:
-    if current_user.get("role") == "admin":
-        org = current_user.get("organization_id")
-        if not org:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=problem(403, f"{ERROR_BASE}/forbidden", "Forbidden",
-                               "Organization context is required.", request.url.path),
-            )
-        return org
-    if not (has_prospect_access(current_user) or has_buyer_access(current_user)):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=problem(
-                403, f"{ERROR_BASE}/forbidden", "Forbidden",
-                "Deal workflow requires prospect or buyer access.", request.url.path,
-            ),
-        )
+def _require_org_and_domain(request: Request, current_user: dict, *, buyer_only: bool = False) -> str:
     org = current_user.get("organization_id")
     if not org:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=problem(403, f"{ERROR_BASE}/forbidden", "Forbidden",
                            "Organization context is required.", request.url.path),
+        )
+    if current_user.get("role") == "admin":
+        return org
+    if buyer_only:
+        if not has_buyer_access(current_user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=problem(403, f"{ERROR_BASE}/forbidden", "Forbidden",
+                               "Buyer directory access requires buyer domain access.", request.url.path),
+            )
+        return org
+    if not (has_prospect_access(current_user) or has_buyer_access(current_user)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=problem(403, f"{ERROR_BASE}/forbidden", "Forbidden",
+                           "Deal access requires prospect or buyer domain access.", request.url.path),
         )
     return org
 
@@ -72,6 +76,11 @@ def _http_error(exc: Exception, path: str) -> HTTPException:
         return HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=problem(404, f"{ERROR_BASE}/not-found", "Not Found", str(exc), path),
+        )
+    if isinstance(exc, DealForbiddenError):
+        return HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=problem(403, f"{ERROR_BASE}/forbidden", "Forbidden", str(exc), path),
         )
     if isinstance(exc, DealValidationError):
         return HTTPException(
@@ -92,11 +101,13 @@ async def list_deals(
     stage: Optional[str] = Query(None),
     current_user: dict = Depends(get_current_user),
 ):
-    org = _require_deal_access(request, current_user)
+    org = _require_org_and_domain(request, current_user)
     service = DealService(get_db(request))
     try:
-        return await service.list_deals(org, page=page, per_page=per_page, stage=stage)
-    except DealValidationError as exc:
+        return await service.list_deals(
+            org, page=page, per_page=per_page, stage=stage, current_user=current_user,
+        )
+    except (DealValidationError, DealForbiddenError, DealNotFoundError) as exc:
         raise _http_error(exc, request.url.path)
 
 
@@ -106,9 +117,12 @@ async def search_deal_buyers(
     search: Optional[str] = Query(None),
     current_user: dict = Depends(get_current_user),
 ):
-    org = _require_deal_access(request, current_user)
+    org = _require_org_and_domain(request, current_user, buyer_only=True)
     service = DealService(get_db(request))
-    items = await service.list_buyer_options(org, search=search)
+    try:
+        items = await service.list_buyer_options(org, search=search, current_user=current_user)
+    except (DealForbiddenError, DealValidationError) as exc:
+        raise _http_error(exc, request.url.path)
     return {"items": items}
 
 
@@ -118,11 +132,11 @@ async def get_deal_by_lead(
     lead_id: str,
     current_user: dict = Depends(get_current_user),
 ):
-    org = _require_deal_access(request, current_user)
+    org = _require_org_and_domain(request, current_user)
     service = DealService(get_db(request))
     try:
-        return await service.get_deal_by_lead(org, lead_id)
-    except DealNotFoundError as exc:
+        return await service.get_deal_by_lead(org, lead_id, current_user=current_user)
+    except (DealNotFoundError, DealForbiddenError, DealValidationError) as exc:
         raise _http_error(exc, request.url.path)
 
 
@@ -133,13 +147,13 @@ async def update_deal_by_lead(
     data: DealUpdateRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    org = _require_deal_access(request, current_user)
+    org = _require_org_and_domain(request, current_user)
     service = DealService(get_db(request))
     try:
         return await service.upsert_deal(
-            org, lead_id, data, current_user.get("operator_id")
+            org, lead_id, data, current_user.get("operator_id"), current_user=current_user,
         )
-    except (DealNotFoundError, DealValidationError) as exc:
+    except (DealNotFoundError, DealForbiddenError, DealValidationError) as exc:
         raise _http_error(exc, request.url.path)
 
 
@@ -150,13 +164,13 @@ async def create_buyer_engagement(
     data: BuyerEngagementCreateRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    org = _require_deal_access(request, current_user)
+    org = _require_org_and_domain(request, current_user)
     service = DealService(get_db(request))
     try:
         return await service.create_engagement(
-            org, lead_id, data, current_user.get("operator_id")
+            org, lead_id, data, current_user.get("operator_id"), current_user=current_user,
         )
-    except (DealNotFoundError, DealValidationError) as exc:
+    except (DealNotFoundError, DealForbiddenError, DealValidationError) as exc:
         raise _http_error(exc, request.url.path)
 
 
@@ -167,13 +181,13 @@ async def update_buyer_engagement(
     data: BuyerEngagementUpdateRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    org = _require_deal_access(request, current_user)
+    org = _require_org_and_domain(request, current_user)
     service = DealService(get_db(request))
     try:
         return await service.update_engagement(
-            org, engagement_id, data, current_user.get("operator_id")
+            org, engagement_id, data, current_user.get("operator_id"), current_user=current_user,
         )
-    except (DealNotFoundError, DealValidationError) as exc:
+    except (DealNotFoundError, DealForbiddenError, DealValidationError) as exc:
         raise _http_error(exc, request.url.path)
 
 
@@ -184,11 +198,62 @@ async def record_buyer_email_reply(
     data: EmailReplyCreateRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    org = _require_deal_access(request, current_user)
+    org = _require_org_and_domain(request, current_user)
     service = DealService(get_db(request))
     try:
         return await service.record_email_reply(
-            org, lead_id, data, current_user.get("operator_id")
+            org, lead_id, data, current_user.get("operator_id"), current_user=current_user,
         )
-    except (DealNotFoundError, DealValidationError) as exc:
+    except (DealNotFoundError, DealForbiddenError, DealValidationError) as exc:
+        raise _http_error(exc, request.url.path)
+
+
+@router.post("/by-lead/{lead_id}/receipts", response_model=dict, status_code=201)
+async def create_deal_receipt(
+    request: Request,
+    lead_id: str,
+    data: DealReceiptCreateRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    org = _require_org_and_domain(request, current_user)
+    service = DealService(get_db(request))
+    try:
+        return await service.create_receipt(
+            org, lead_id, data, current_user.get("operator_id"), current_user=current_user,
+        )
+    except (DealNotFoundError, DealForbiddenError, DealValidationError) as exc:
+        raise _http_error(exc, request.url.path)
+
+
+@router.patch("/receipts/{receipt_id}", response_model=dict)
+async def update_deal_receipt(
+    request: Request,
+    receipt_id: str,
+    data: DealReceiptUpdateRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    org = _require_org_and_domain(request, current_user)
+    service = DealService(get_db(request))
+    try:
+        return await service.update_receipt(
+            org, receipt_id, data, current_user.get("operator_id"), current_user=current_user,
+        )
+    except (DealNotFoundError, DealForbiddenError, DealValidationError) as exc:
+        raise _http_error(exc, request.url.path)
+
+
+@router.post("/receipts/{receipt_id}/void", response_model=dict)
+async def void_deal_receipt(
+    request: Request,
+    receipt_id: str,
+    data: DealReceiptVoidRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    org = _require_org_and_domain(request, current_user)
+    service = DealService(get_db(request))
+    try:
+        return await service.void_receipt(
+            org, receipt_id, data, current_user.get("operator_id"), current_user=current_user,
+        )
+    except (DealNotFoundError, DealForbiddenError, DealValidationError) as exc:
         raise _http_error(exc, request.url.path)
