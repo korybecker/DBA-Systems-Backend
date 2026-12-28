@@ -318,6 +318,11 @@ async def send_sms(
             operator_id=current_user.get("username"),
             organization_id=current_user.get("organization_id"),
             media_ids=data.media_ids,
+            client_request_id=data.client_request_id,
+            contact_phone=data.contact_phone,
+            reply_to_message_id=data.reply_to_message_id,
+            retry_of_message_id=data.retry_of_message_id,
+            sender_operator_id=current_user.get("operator_id"),
         )
     except SmsOptedOut as exc:
         raise HTTPException(

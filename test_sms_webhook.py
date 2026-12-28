@@ -185,7 +185,7 @@ def test_inbound_creates_conversation_and_emits_received(client, db):
     emits = [e for e in FakeNotificationService.emits if e["event_type"] == "sms.received"]
     assert len(emits) == 1
     assert emits[0]["entity_id"] == "SM-inbound-1"
-    assert emits[0]["link"] == "/messages"
+    assert emits[0]["link"] == f"/messages?conversation={conv['id']}"
     assert "John Smith" in emits[0]["title"]
 
 
@@ -339,12 +339,14 @@ def test_stop_leaves_prospect_on_source_list(client, db):
 # 6. Unknown sender
 # ═════════════════════════════════════════════════════════════════════════════
 
-def test_unknown_sender_creates_unknown_conversation_under_default_org(client, db):
-    from core.models import DEFAULT_ORG_ID
+def test_unknown_sender_creates_unknown_conversation_in_resolved_org(client, db):
     resp = _post_sms(client, "+19998887777", "Who is this?")
     assert resp.status_code == 200
     conv = next(c for c in db.conversations.values() if c["entity_kind"] == "unknown")
-    assert conv["organization_id"] == DEFAULT_ORG_ID
+    # Phase 2E safety: unknown senders are never defaulted to an arbitrary org;
+    # this fixture has one approved org (org-1), so organization resolution is
+    # unambiguous and the unknown thread belongs to that resolved org.
+    assert conv["organization_id"] == "org-1"
     assert conv["entity_id"] is None
     emits = [e for e in FakeNotificationService.emits if e["event_type"] == "sms.received"]
     assert len(emits) == 1

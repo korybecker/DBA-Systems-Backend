@@ -94,10 +94,11 @@ VALID_SKIP_REASONS = frozenset({
     "no_phone", "dnc", "scope", "not_found", "suppressed",
 })
 
-# Conversation/message status vocabularies (mirror migration 027 CHECKs).
+# Conversation/message status vocabularies (mirror migration 027 + 103 CHECKs).
 VALID_CONVERSATION_STATUSES = frozenset({"open", "closed"})
-VALID_MESSAGE_STATUSES = frozenset({"sent", "delivered", "failed"})
+VALID_MESSAGE_STATUSES = frozenset({"queued", "accepted", "sent", "delivered", "failed", "undelivered"})
 VALID_MESSAGE_DIRECTIONS = frozenset({"inbound", "outbound"})
+VALID_MESSAGE_ORIGINS = frozenset({"inbound", "manual", "batch", "automated", "system"})
 
 
 # ── Request models ───────────────────────────────────────────────────────────
@@ -123,6 +124,22 @@ class SmsSendRequest(BaseModel):
             "Ids returned by POST /api/sms/media. Images only; "
             f"at most {SMS_MEDIA_MAX_ATTACHMENTS} per message."
         ),
+    )
+    client_request_id: str | None = Field(
+        default=None, max_length=128,
+        description="Caller-generated idempotency key for this send request.",
+    )
+    contact_phone: str | None = Field(
+        default=None, max_length=32,
+        description="Optional saved contact phone to send to; defaults to the contact's primary phone.",
+    )
+    reply_to_message_id: str | None = Field(
+        default=None, max_length=64,
+        description="Optional message id this outbound message replies to.",
+    )
+    retry_of_message_id: str | None = Field(
+        default=None, max_length=64,
+        description="Optional failed message id being manually retried.",
     )
 
     @field_validator("body")
@@ -367,7 +384,7 @@ class SmsMessageItem(BaseModel):
     conversation_id: str
     direction: Literal["inbound", "outbound"]
     body: str
-    status: Literal["sent", "delivered", "failed"]
+    status: Literal["queued", "accepted", "sent", "delivered", "failed", "undelivered"]
     created_at: str
     # Attachment count stamped at insert time. When it exceeds len(media) the
     # client renders a placeholder while the background download finishes.
@@ -378,6 +395,21 @@ class SmsMessageItem(BaseModel):
     # keep operator_id NULL — the external sender is the contact.
     operator_id: str | None = None
     operator_name: str | None = None
+    # Phase 2E immutable message-level snapshots + attribution/evidence.
+    sender_operator_id: str | None = None
+    from_phone: str | None = None
+    to_phone: str | None = None
+    company_number: str | None = None
+    origin: str | None = None
+    classification: str | None = None
+    provider_status: str | None = None
+    error_code: str | None = None
+    batch_id: str | None = None
+    template_key: str | None = None
+    is_batch: bool = False
+    reply_to_message_id: str | None = None
+    retry_of_message_id: str | None = None
+    status_updated_at: str | None = None
 
 
 class SmsConversationItem(BaseModel):
@@ -459,6 +491,7 @@ class SmsBatchResponse(BaseModel):
     skipped_count: int
     suppressed_count: int = 0
     skipped: list[SmsBatchSkippedItem] = Field(default_factory=list)
+    batch_id: str | None = None
 
 
 class SmsUnreadCounts(BaseModel):

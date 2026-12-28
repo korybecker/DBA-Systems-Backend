@@ -157,6 +157,42 @@ def _callback_hold_clause(alias: str, entity_type: str, phone_expr: str) -> str:
     """
 
 
+def _message_response_hold_clause(alias: str, entity_type: str, phone_expr: str) -> str:
+    """Phase 2E: hold ordinary campaign dialing for open Needs Response texts.
+
+    Only `needs_response` is held; Awaiting Customer does not block calling.
+    Deliberate calls from Messages/Calls/callback workflows bypass this queue
+    clause while still obeying reservation, DNC, and eligibility protections.
+    The clause is inert unless the coordinated response workflow is enabled.
+    """
+    try:
+        from sms.workflow import response_workflow_enabled
+
+        if not response_workflow_enabled():
+            return "TRUE"
+    except Exception:
+        return "TRUE"
+    return f"""
+        NOT EXISTS (
+            SELECT 1 FROM communication_obligations co_msg
+            WHERE co_msg.kind = 'message_response'
+              AND co_msg.state = 'needs_response'
+              AND (
+                    co_msg.organization_id IS NULL
+                    OR {alias}.organization_id IS NULL
+                    OR co_msg.organization_id = {alias}.organization_id
+              )
+              AND (
+                    (co_msg.contact_type = '{entity_type}' AND co_msg.contact_id = {alias}.id)
+                    OR (
+                        co_msg.phone_key IS NOT NULL AND co_msg.phone_key <> ''
+                        AND co_msg.phone_key = {phone_expr}
+                    )
+              )
+        )
+    """
+
+
 def _phone_reservation_clause(alias: str, phone_expr: str) -> str:
     """Block dialing a phone already held by any callback/inbound/campaign lock."""
     return f"""
@@ -407,6 +443,7 @@ class DialerQueueService:
             """
         )
         where.append(_callback_hold_clause("l", "lead", "l.owner_phone_key"))
+        where.append(_message_response_hold_clause("l", "lead", "l.owner_phone_key"))
         where.append(_phone_reservation_clause("l", "l.owner_phone_key"))
         if list_id not in _EXEMPT_RETRY_LIST_IDS:
             where.append(
@@ -583,6 +620,7 @@ class DialerQueueService:
             """
         )
         where.append(_callback_hold_clause("a", "agent", "a.phone_key"))
+        where.append(_message_response_hold_clause("a", "agent", "a.phone_key"))
         where.append(_phone_reservation_clause("a", "a.phone_key"))
         if list_id != "agent-call-again-list":
             where.append(
@@ -881,6 +919,7 @@ class DialerQueueService:
             """
         )
         where.append(_callback_hold_clause("b", "buyer", "b.phone_key"))
+        where.append(_message_response_hold_clause("b", "buyer", "b.phone_key"))
         where.append(_phone_reservation_clause("b", "b.phone_key"))
         if list_id != BUYER_CALL_AGAIN_LIST_ID:
             where.append(

@@ -315,6 +315,7 @@ class TwilioService:
         *,
         media_urls: list[str] | None = None,
         client: "httpx.AsyncClient | None" = None,
+        from_number: str | None = None,
     ) -> str:
         """
         Send one message through the Messaging Service pool via async httpx
@@ -341,9 +342,12 @@ class TwilioService:
         [MOCK TWILIO] line with the number redacted (PII) and returns a fake
         sid so the conversation rows are written at zero cost.
         """
+        self.last_message_from: str | None = None
+        self.last_message_provider_status: str | None = None
         if not self.is_configured():
             # P2-7: phone numbers are PII — the log line never carries the To.
             logger.info("[MOCK TWILIO] SMS to <redacted>")
+            self.last_message_provider_status = "queued"
             return f"mock_{uuid.uuid4()}"
 
         url = (
@@ -353,15 +357,22 @@ class TwilioService:
         # A list of pairs (not a dict) so MediaUrl can repeat — a dict can only
         # carry one value per key and Twilio needs one field per attachment.
         data: list[tuple[str, str]] = [("To", to)]
-        if self.messaging_service_sid:
+        use_explicit_from = bool(from_number and self.is_configured())
+        if use_explicit_from:
+            # Continuity: reply from the company number that received the
+            # latest inbound exchange when available. Twilio cannot combine
+            # From + MessagingServiceSid, so an explicit From registers the
+            # per-message status callback below.
+            data.append(("From", str(from_number)))
+        elif self.messaging_service_sid:
             data.append(("MessagingServiceSid", self.messaging_service_sid))
         if body:
             data.append(("Body", body))
         for media_url in (media_urls or []):
             data.append(("MediaUrl", media_url))
-        if not self.messaging_service_sid:
-            # Bare-number deployment: no Messaging Service callback exists,
-            # so register the per-message StatusCallback as the only source.
+        if not self.messaging_service_sid or use_explicit_from:
+            # Bare-number/explicit-From deployment: no Messaging Service
+            # callback applies, so register the per-message StatusCallback.
             base_url = os.getenv(
                 "BACKEND_URL", "https://dba-systems-backend.onrender.com"
             ).rstrip("/")
@@ -381,7 +392,10 @@ class TwilioService:
                 auth=(self.account_sid, self.auth_token),
             )
             resp.raise_for_status()
-            return resp.json()["sid"]
+            payload = resp.json()
+            self.last_message_from = payload.get("from") or None
+            self.last_message_provider_status = payload.get("status") or None
+            return payload["sid"]
         finally:
             if owns_client:
                 await active_client.aclose()

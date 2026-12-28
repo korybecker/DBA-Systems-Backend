@@ -55,6 +55,15 @@ from communications.eligibility import (
     SCOPE_ALL,
     CommunicationEligibilityService,
 )
+from communications.identity import (
+    CommunicationOrganizationService,
+    PhoneIdentityService,
+)
+from sms.workflow import (
+    classify_inbound_message,
+    normalize_twilio_opt_out_type,
+    response_workflow_enabled,
+)
 from core.address import parse_address_market
 from core.db import transaction
 from core.deps import ROLE_ADMIN
@@ -147,39 +156,59 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _active_operator_guard(owner_expr: str, org_expr: str) -> str:
+    """Require the owner to be an active, non-deleted operator in the org."""
+    return (
+        f"EXISTS (SELECT 1 FROM operators _ow WHERE _ow.id = {owner_expr}"
+        f" AND _ow.deleted_at IS NULL AND COALESCE(_ow.is_active, 1) = 1"
+        f" AND _ow.organization_id = {org_expr})"
+    )
+
+
 def _relationship_owner_sql(alias: str = "c") -> str:
     """
-    SQL expression resolving the relationship owner for a conversation's
+    SQL expression resolving the ACTIVE relationship owner for a conversation's
     contact: agents.owner_operator_id, buyers.assigned_representative_id, or
-    the owner of the agent linked to a prospect lead. NULL when unassigned or
-    unknown — conversation responsibility then falls back to the shared
-    unassigned inbox.
+    the seller prospect's leads.assigned_representative_id. Inactive/deleted
+    operators are treated as unassigned (never notified, never shown as owner).
+    Conversation responsibility falls back to the shared queue when NULL.
     """
+    agent_owner = f"""(
+        SELECT a.owner_operator_id FROM agents a
+        WHERE a.id = {alias}.entity_id AND a.deleted_at IS NULL
+          AND a.owner_operator_id IS NOT NULL
+          AND {_active_operator_guard('a.owner_operator_id', f'{alias}.organization_id')}
+    )"""
+    buyer_owner = f"""(
+        SELECT b.assigned_representative_id FROM buyers b
+        WHERE b.id = {alias}.entity_id AND b.deleted_at IS NULL
+          AND b.assigned_representative_id IS NOT NULL
+          AND {_active_operator_guard('b.assigned_representative_id', f'{alias}.organization_id')}
+    )"""
+    lead_owner = f"""(
+        SELECT l.assigned_representative_id FROM leads l
+        WHERE l.id = {alias}.entity_id AND l.deleted_at IS NULL
+          AND l.assigned_representative_id IS NOT NULL
+          AND {_active_operator_guard('l.assigned_representative_id', f'{alias}.organization_id')}
+    )"""
     return f"""COALESCE(
-        CASE WHEN {alias}.entity_kind = 'agent' THEN (
-            SELECT a.owner_operator_id FROM agents a
-            WHERE a.id = {alias}.entity_id AND a.deleted_at IS NULL
-        ) END,
-        CASE WHEN {alias}.entity_kind = 'buyer' THEN (
-            SELECT b.assigned_representative_id FROM buyers b
-            WHERE b.id = {alias}.entity_id AND b.deleted_at IS NULL
-        ) END,
-        CASE WHEN {alias}.entity_kind = 'prospect' THEN (
-            SELECT a2.owner_operator_id FROM leads l
-            JOIN agents a2 ON a2.id = l.agent_id AND a2.deleted_at IS NULL
-            WHERE l.id = {alias}.entity_id AND l.deleted_at IS NULL
-        ) END
+        CASE WHEN {alias}.entity_kind = 'agent' THEN {agent_owner} END,
+        CASE WHEN {alias}.entity_kind = 'buyer' THEN {buyer_owner} END,
+        CASE WHEN {alias}.entity_kind = 'prospect' THEN {lead_owner} END
     )"""
 
 
 def _effective_inbox_owner_sql(alias: str = "c") -> str:
     """
-    SQL expression for the EFFECTIVE conversation responsibility: an explicit
-    conversation assignment (sms_conversations.assigned_operator_id) wins;
-    otherwise the relationship owner applies. Assigning a conversation never
-    writes the relationship owner columns.
+    SQL expression for the EFFECTIVE conversation responsibility: an explicit,
+    active conversation assignment (sms_conversations.assigned_operator_id)
+    wins; otherwise the active relationship owner applies. Assigning a
+    conversation never writes the relationship owner columns.
     """
-    return f"COALESCE({alias}.assigned_operator_id, {_relationship_owner_sql(alias)})"
+    active_assignment = f"""CASE WHEN {alias}.assigned_operator_id IS NOT NULL
+        AND {_active_operator_guard(f'{alias}.assigned_operator_id', f'{alias}.organization_id')}
+        THEN {alias}.assigned_operator_id END"""
+    return f"COALESCE({active_assignment}, {_relationship_owner_sql(alias)})"
 
 
 def _template_body() -> dict[str, str]:
@@ -911,17 +940,111 @@ class SmsService:
         phone: str,
         body: Optional[str] = None,
         received_at: Optional[str] = None,
+        organization_id: Optional[str] = None,
     ) -> dict:
         """
-        Resolve inbound sender matching active threads or 10-digit phone records.
+        Resolve an inbound sender to a conversation entity.
 
-        For unresolved senders, falls back to directory-agent attribution using
-        the message body and recent outbound calls (directory agents reply from
-        their real phone, not the public directory line that was dialed).
+        When `organization_id` is supplied (the webhook path), resolution uses
+        the Phase 2A canonical PhoneIdentityService scoped to that organization:
+        unique matches route to the contact; ambiguous/shared numbers stay
+        Unknown for explicit triage. Only an org-scoped existing conversation
+        or the directory-agent heuristic may act as a secondary attribution
+        path, and only inside the already-resolved organization.
+
+        Direct callers without organization_id retain the legacy lookup for
+        directory-agent tests; webhook intake never uses that unscoped path.
         """
-        key = _digits(phone)
+        key = phone_key(phone) or _digits(phone)
+
+        if organization_id:
+            resolved = await PhoneIdentityService(self.db).resolve(
+                phone, organization_id=organization_id
+            )
+            selected = resolved.get("selected")
+            if selected:
+                entity_type = str(selected.get("entity_type") or "")
+                kind = "prospect" if entity_type == "lead" else entity_type
+                if kind in VALID_ENTITY_KINDS and selected.get("entity_id"):
+                    return {
+                        "kind": kind,
+                        "entity_id": str(selected["entity_id"]),
+                        "name": selected.get("name"),
+                        "organization_id": organization_id,
+                        "row": None,
+                        "resolution": "matched",
+                        "candidates": resolved.get("matches") or [],
+                    }
+            if resolved.get("matches"):
+                # Shared/ambiguous number: never pick one by priority.
+                return {
+                    "kind": "unknown",
+                    "entity_id": None,
+                    "name": None,
+                    "organization_id": organization_id,
+                    "row": None,
+                    "resolution": resolved.get("resolution") or "ambiguous",
+                    "candidates": resolved.get("matches") or [],
+                }
+
+            if key:
+                existing = await self.db.fetchrow(
+                    """
+                    SELECT organization_id, entity_kind, entity_id, contact_name
+                    FROM sms_conversations
+                    WHERE organization_id = $1
+                      AND entity_kind != 'unknown'
+                      AND contact_phone_key = $2
+                      AND deleted_at IS NULL
+                    ORDER BY created_at ASC
+                    LIMIT 1
+                    """,
+                    organization_id, key,
+                )
+                if existing and existing.get("entity_id"):
+                    return {
+                        "kind": existing["entity_kind"],
+                        "entity_id": existing["entity_id"],
+                        "name": existing.get("contact_name"),
+                        "organization_id": organization_id,
+                        "row": None,
+                        "resolution": "existing_conversation",
+                        "candidates": [],
+                    }
+
+                attributed = await _resolve_directory_agent_for_messages(
+                    self.db,
+                    [{"body": body or "", "created_at": received_at or _now()}],
+                )
+                if attributed:
+                    agent_service = AgentService(self.db)
+                    agent_id = str(attributed["id"])
+                    full_agent = await agent_service.get_agent_by_id(
+                        agent_id, organization_id=organization_id
+                    ) or attributed
+                    if str(full_agent.get("organization_id") or "") == organization_id:
+                        return {
+                            "kind": "agent",
+                            "entity_id": agent_id,
+                            "name": full_agent.get("full_name"),
+                            "organization_id": organization_id,
+                            "row": full_agent,
+                            "resolution": "directory_agent",
+                            "candidates": [],
+                        }
+
+            return {
+                "kind": "unknown",
+                "entity_id": None,
+                "name": None,
+                "organization_id": organization_id,
+                "row": None,
+                "resolution": resolved.get("resolution") or "unmatched",
+                "candidates": resolved.get("matches") or [],
+            }
+
+        # ── Legacy direct-call path (unscoped; directory-agent tests) ──
         if key:
-            # 1. Match against existing conversation first
             existing = await self.db.fetchrow(
                 """
                 SELECT organization_id, entity_kind, entity_id, contact_name
@@ -943,7 +1066,6 @@ class SmsService:
                     "row": None,
                 }
 
-            # 2. Match against leads by 10 digits
             lead = await self.db.fetchrow(
                 """
                 SELECT id, owner_name, organization_id FROM leads
@@ -974,8 +1096,6 @@ class SmsService:
                     "row": agent,
                 }
 
-            # 2b. Agent's alternate phone (e.g. a directory agent's reply number
-            # or the old directory number preserved by set_personal_phone).
             agent = await agent_service.get_agent_by_secondary_phone(phone)
             if agent:
                 return {
@@ -996,9 +1116,6 @@ class SmsService:
                     "row": buyer,
                 }
 
-            # 3. Directory-agent reply from an unlisted personal number. The
-            # public directory line was dialed, but the reply comes from the
-            # agent's real phone; correlate against recent directory-agent calls.
             attributed = await _resolve_directory_agent_for_messages(
                 self.db,
                 [{"body": body or "", "created_at": received_at or _now()}],
@@ -1020,11 +1137,50 @@ class SmsService:
             "name": None,
             "organization_id": None,
             "row": None,
+            "resolution": "invalid",
+            "candidates": [],
         }
     
     # ══════════════════════════════════════════════════════════════════════
     # CONVERSATIONS
     # ══════════════════════════════════════════════════════════════════════
+
+    async def _record_identity_history(
+        self,
+        executor,
+        *,
+        organization_id: str,
+        conversation_id: str,
+        event_type: str,
+        previous_entity_kind: Optional[str] = None,
+        previous_entity_id: Optional[str] = None,
+        new_entity_kind: Optional[str] = None,
+        new_entity_id: Optional[str] = None,
+        previous_phone: Optional[str] = None,
+        new_phone: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
+        reason: Optional[str] = None,
+        metadata: Optional[dict] = None,
+    ) -> None:
+        """Append an immutable identity change audit row (best-effort in fakes)."""
+        try:
+            await executor.execute(
+                """
+                INSERT INTO sms_conversation_identity_history (
+                    id, organization_id, conversation_id, event_type,
+                    previous_entity_kind, previous_entity_id,
+                    new_entity_kind, new_entity_id,
+                    previous_phone, new_phone, actor_operator_id, reason,
+                    metadata, created_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+                """,
+                str(uuid.uuid4()), organization_id, conversation_id, event_type,
+                previous_entity_kind, previous_entity_id, new_entity_kind,
+                new_entity_id, previous_phone, new_phone, actor_operator_id,
+                reason, json.dumps(metadata or {}), _now(),
+            )
+        except Exception:
+            logger.debug("SMS identity history insert skipped", exc_info=True)
 
     async def create_or_get_conversation(
         self,
@@ -1036,13 +1192,22 @@ class SmsService:
         contact_phone: str,
         contact_name: Optional[str],
         last_message_at: str,
+        actor_operator_id: Optional[str] = None,
+        identity_reason: Optional[str] = None,
     ) -> dict:
-        """Fetch existing conversation by entity or phone digits; create only if none exists."""
+        """Fetch the conversation for a known relationship/unknown phone or create it.
+
+        Phase 2E identity rules:
+        - Known relationships key strictly by (organization, kind, entity_id).
+        - A phone-only fallback may reuse ONLY an Unknown thread (and promotes
+          it with an audit row); it must never attach a message to a different
+          known contact's conversation merely because they share a number.
+        - Unknown threads key strictly by (organization, phone_key).
+        """
         executor = db or self.db
         org = organization_id or DEFAULT_ORG_ID
-        digits = _digits(contact_phone)
+        digits = phone_key(contact_phone) or _digits(contact_phone)
 
-        # 1. Look up existing conversation first
         row = None
         if entity_kind != "unknown" and entity_id:
             row = await executor.fetchrow(
@@ -1057,25 +1222,34 @@ class SmsService:
             )
 
         if not row and digits:
-            row = await executor.fetchrow(
-                """
-                SELECT * FROM sms_conversations
-                WHERE organization_id = $1
-                  AND contact_phone_key = $2
-                  AND deleted_at IS NULL
-                ORDER BY created_at ASC
-                LIMIT 1
-                """,
-                org, digits,
-            )
+            if entity_kind == "unknown":
+                row = await executor.fetchrow(
+                    """
+                    SELECT * FROM sms_conversations
+                    WHERE organization_id = $1 AND entity_kind = 'unknown'
+                      AND contact_phone_key = $2 AND deleted_at IS NULL
+                    ORDER BY created_at ASC
+                    LIMIT 1
+                    """,
+                    org, digits,
+                )
+            else:
+                # Only an Unknown thread for this phone may be promoted; never
+                # hijack another known contact's thread.
+                row = await executor.fetchrow(
+                    """
+                    SELECT * FROM sms_conversations
+                    WHERE organization_id = $1 AND entity_kind = 'unknown'
+                      AND contact_phone_key = $2 AND deleted_at IS NULL
+                    ORDER BY created_at ASC
+                    LIMIT 1
+                    """,
+                    org, digits,
+                )
 
         if row:
             row_dict = dict(row)
             if entity_kind != "unknown" and row_dict.get("entity_kind") == "unknown":
-                # The sender was previously unidentifiable but now resolves to
-                # an entity (e.g. directory agent's reply number matched to the
-                # call). Promote the existing Unknown thread instead of leaving
-                # it stranded / creating a duplicate.
                 promoted_name = contact_name or row_dict.get("contact_name")
                 await executor.execute(
                     """
@@ -1087,6 +1261,20 @@ class SmsService:
                     org, entity_kind, entity_id, promoted_name,
                     last_message_at, row_dict["id"],
                 )
+                await self._record_identity_history(
+                    executor,
+                    organization_id=org,
+                    conversation_id=row_dict["id"],
+                    event_type="promoted_unknown",
+                    previous_entity_kind="unknown",
+                    previous_entity_id=None,
+                    new_entity_kind=entity_kind,
+                    new_entity_id=entity_id,
+                    previous_phone=row_dict.get("contact_phone"),
+                    new_phone=row_dict.get("contact_phone"),
+                    actor_operator_id=actor_operator_id,
+                    reason=identity_reason or "canonical_contact_match",
+                )
                 row_dict.update({
                     "organization_id": org,
                     "entity_kind": entity_kind,
@@ -1095,14 +1283,12 @@ class SmsService:
                     "last_message_at": last_message_at,
                 })
                 return row_dict
-            # Update last_message_at and return existing thread
             await executor.execute(
                 "UPDATE sms_conversations SET last_message_at = $1 WHERE id = $2",
                 last_message_at, row_dict["id"],
             )
             return row_dict
 
-        # 2. Insert only when no conversation exists
         conversation_id = str(uuid.uuid4())
         await executor.execute(
             """
@@ -1119,6 +1305,7 @@ class SmsService:
             "id": conversation_id, "organization_id": org, "entity_kind": entity_kind,
             "entity_id": entity_id, "contact_phone": contact_phone,
             "contact_name": contact_name, "status": "open", "deleted_at": None,
+            "last_message_at": last_message_at,
         }
 
     async def _get_conversation_by_entity(
@@ -1140,6 +1327,116 @@ class SmsService:
     # OUTBOUND — 1:1 send + batch delivery
     # ══════════════════════════════════════════════════════════════════════
 
+    @staticmethod
+    def _contact_saved_phones(contact: dict) -> list[dict[str, str]]:
+        """Unique saved contact phone entries [{phone, key}] (defensive)."""
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+
+        def add(value: Any) -> None:
+            phone = str(value or "").strip()
+            if not phone:
+                return
+            key = phone_key(phone) or _digits(phone)
+            if not key or key in seen:
+                return
+            seen.add(key)
+            out.append({"phone": phone, "key": key})
+
+        add(contact.get("phone"))
+        for entry in contact.get("phones") or []:
+            if isinstance(entry, dict):
+                add(entry.get("phone"))
+            else:
+                add(entry)
+        row = contact.get("row") or {}
+        add(row.get("phone"))
+        add(row.get("phone_secondary"))
+        return out
+
+    async def _resolve_sender_operator_row(self, executor, operator_username: Optional[str], organization_id: Optional[str]) -> Optional[str]:
+        if not operator_username:
+            return None
+        try:
+            row = await executor.fetchrow(
+                """
+                SELECT id FROM operators
+                WHERE LOWER(username) = LOWER($1)
+                  AND deleted_at IS NULL
+                  AND ($2::TEXT IS NULL OR organization_id = $2)
+                LIMIT 1
+                """,
+                operator_username, organization_id,
+            )
+            return str(row["id"]) if row and row.get("id") else None
+        except Exception:
+            return None
+
+    async def _latest_inbound_reply_preferences(self, conversation_id: Optional[str]) -> dict[str, Optional[str]]:
+        if not conversation_id:
+            return {"contact_phone": None, "company_number": None}
+        try:
+            row = await self.db.fetchrow(
+                """
+                SELECT from_phone, to_phone FROM sms_messages
+                WHERE conversation_id = $1 AND direction = 'inbound'
+                  AND from_phone IS NOT NULL
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                conversation_id,
+            )
+            if not row:
+                return {"contact_phone": None, "company_number": None}
+            return {
+                "contact_phone": row.get("from_phone"),
+                "company_number": row.get("to_phone"),
+            }
+        except Exception:
+            return {"contact_phone": None, "company_number": None}
+
+    async def _lookup_idempotent_message(
+        self,
+        *,
+        organization_id: str,
+        client_request_id: str,
+        entity_kind: str,
+        entity_id: str,
+    ) -> Optional[dict]:
+        row = await self.db.fetchrow(
+            """
+            SELECT * FROM sms_messages
+            WHERE organization_id = $1 AND client_request_id = $2
+            LIMIT 1
+            """,
+            organization_id, client_request_id,
+        )
+        if not row:
+            return None
+        data = dict(row)
+        # Idempotency is scoped to the org + request key; returning the prior
+        # message means a double-click/retry never dispatches a second SMS.
+        return {
+            "id": data["id"],
+            "conversation_id": data["conversation_id"],
+            "direction": data["direction"],
+            "body": data.get("body") or "",
+            "status": data.get("status") or "queued",
+            "message_sid": data.get("message_sid"),
+            "created_at": data.get("created_at"),
+            "num_media": int(data.get("num_media") or 0),
+            "media": [],
+            "operator_id": data.get("operator_id"),
+            "sender_operator_id": data.get("sender_operator_id"),
+            "from_phone": data.get("from_phone"),
+            "to_phone": data.get("to_phone"),
+            "company_number": data.get("company_number"),
+            "origin": data.get("origin"),
+            "is_batch": bool(data.get("is_batch")),
+            "provider_status": data.get("provider_status"),
+            "error_code": data.get("error_code"),
+            "idempotent_replay": True,
+        }
+
     async def _deliver_message(
         self,
         *,
@@ -1155,34 +1452,22 @@ class SmsService:
         media: Optional[list[dict]] = None,
         contact: Optional[dict] = None,
         is_batch: bool = False,
+        batch_id: Optional[str] = None,
+        client_request_id: Optional[str] = None,
+        contact_phone: Optional[str] = None,
+        reply_to_message_id: Optional[str] = None,
+        retry_of_message_id: Optional[str] = None,
+        sender_operator_id: Optional[str] = None,
+        origin: Optional[str] = None,
     ) -> dict:
         """
-        Full outbound pipeline for ONE recipient: resolve, DNC-guard,
-        normalize (spintax resolves here, AFTER the caller substituted
-        variables), send via Twilio, and persist conversation + message +
-        message_logs mirror in one transaction.
+        Full outbound pipeline for ONE recipient: resolve, DNC-guard, normalize,
+        durably claim an idempotent queued message BEFORE provider dispatch,
+        send via Twilio, then persist delivery evidence and attribution.
 
-        `phone` overrides the target number (a batch fan-out queue holds one
-        entry per number). `include_all_contacts` only affects prospect
-        resolution (owner_phone vs owner_phone + potential_contacts).
-        `client`, when supplied, is a shared httpx client owned by the batch
-        task — reused across every send instead of opening a new connection
-        pool per message.
-
-        `media` is the list of claimed outbound uploads (each carrying r2_key/
-        content_type/byte_size/filename/id). Their R2 keys are exchanged for
-        short-lived presigned URLs Twilio can fetch, the message row records
-        num_media, and the sms_message_media rows are linked in the same
-        transaction as the message (the staging upload rows are then dropped).
-
-        `contact`, when supplied by the batch fan-out, is the already-resolved
-        contact dict so this does not re-run resolve_contact per recipient
-        (§5 O-5).
-
-        `is_batch` records that this message came from a batch blast. The
-        Messages rail hides outbound-only batch threads but shows outbound-only
-        1:1 threads (the cold-text visibility rule), so the origin must be
-        durable on the message itself.
+        A provider timeout/uncertain outcome leaves the claimed row failed with
+        an uncertainty error code and is never automatically re-dispatched.
+        Manual retries create a new message linked through retry_of_message_id.
         """
         contact = contact or await self.resolve_contact(
             kind, entity_id, organization_id,
@@ -1193,28 +1478,46 @@ class SmsService:
                 "The contact has no phone number or no longer exists."
             )
 
-        target_phone = (phone or contact.get("phone") or "").strip()
+        org_id = contact.get("org_id") or organization_id or DEFAULT_ORG_ID
+        conversation = await self._get_conversation_by_entity(org_id, kind, entity_id)
+        prefs = await self._latest_inbound_reply_preferences(
+            conversation["id"] if conversation else None
+        )
+
+        saved_phones = self._contact_saved_phones(contact)
+        saved_by_key = {item["key"]: item["phone"] for item in saved_phones}
+
+        if phone:
+            target_phone = str(phone).strip()
+        elif contact_phone:
+            wanted_key = phone_key(contact_phone) or _digits(contact_phone)
+            if wanted_key not in saved_by_key:
+                raise SmsContactUnavailable(
+                    "The selected phone number is not saved for this contact."
+                )
+            target_phone = saved_by_key[wanted_key]
+        else:
+            preferred_key = phone_key(prefs.get("contact_phone") or "")
+            if preferred_key and preferred_key in saved_by_key:
+                target_phone = saved_by_key[preferred_key]
+            else:
+                target_phone = (contact.get("phone") or "").strip()
+
         if not target_phone:
             raise SmsContactUnavailable(
                 "The contact has no phone number or no longer exists."
             )
 
-        conversation = await self._get_conversation_by_entity(
-            contact["org_id"], kind, entity_id
-        )
         # Opt-in keyword bodies ("START"/"YES"/"UNSTOP") are the UI's
         # re-consent nudge to a closed thread — they may pass even when the
         # contact is DNC/closed; the conversation only reopens when the
         # contact replies the keyword (webhook path).
         is_opt_in_nudge = body.strip().upper() in OPT_IN_KEYWORDS
         if not is_opt_in_nudge:
-            # Central eligibility re-evaluated immediately before dispatch:
-            # catches opt-outs/suppressions that arrived after batch queueing
-            # or after the recipient was otherwise selected.
             decision = await CommunicationEligibilityService(self.db).evaluate(
                 channel=CHANNEL_SMS,
                 purpose=PURPOSE_PROMOTIONAL,
-                organization_id=organization_id,
+                organization_id=organization_id or org_id,
                 entity_type=kind,
                 entity_id=entity_id,
                 phone=target_phone,
@@ -1239,18 +1542,24 @@ class SmsService:
                     "they must reply START/YES to re-enable."
                 )
 
-        # Variables substitute BEFORE spintax (the spintax regex would
-        # otherwise mangle {{ double-braced }} tokens). 1:1 bodies may carry
-        # template variables picked from the SmsThread template picker.
+        # Idempotency check BEFORE provider dispatch (and before creating any
+        # new conversation side effects for a replay).
+        request_key = (client_request_id or "").strip() or str(uuid.uuid4())
+        existing = await self._lookup_idempotent_message(
+            organization_id=org_id,
+            client_request_id=request_key,
+            entity_kind=kind,
+            entity_id=entity_id,
+        )
+        if existing:
+            return existing
+
         substituted = await self._substitute_message_variables(
             body, contact, operator_id
         )
         final_body = _normalize_body(resolve_spintax(substituted))
         now = _now()
 
-        # Exchange each stored upload's R2 key for a short-lived presigned URL
-        # Twilio fetches from the public internet (no Authorization header). A
-        # key that cannot be signed is dropped rather than failing the send.
         media = media or []
         media_urls: list[str] = []
         storage = get_storage()
@@ -1265,42 +1574,162 @@ class SmsService:
                     item.get("id"),
                 )
 
-        sid = await self.twilio.send_sms_async(
-            to=target_phone,
-            body=final_body,
-            media_urls=media_urls or None,
-            client=client,
+        message_origin = origin or ("batch" if is_batch else "manual")
+        preferred_from = (prefs.get("company_number") or "").strip() or None
+        sender_uid = sender_operator_id or await self._resolve_sender_operator_row(
+            self.db, operator_id, org_id
         )
 
-        conv_id = conversation["id"] if conversation else None
+        # ── Durable claim before dispatch ───────────────────────────────────
+        message_id = str(uuid.uuid4())
+        claimed = False
         async with self.db.acquire() as conn:
             async with conn.transaction():
-                if conv_id is None:
+                if conversation is None:
                     conv = await self.create_or_get_conversation(
                         db=conn,
-                        organization_id=contact["org_id"],
+                        organization_id=org_id,
                         entity_kind=kind,
                         entity_id=entity_id,
                         contact_phone=target_phone,
                         contact_name=contact["name"],
                         last_message_at=now,
+                        actor_operator_id=sender_uid,
+                        identity_reason="manual_outbound" if not is_batch else "batch_outbound",
                     )
                     conv_id = conv["id"]
+                else:
+                    conv_id = conversation["id"]
 
-                message_id = str(uuid.uuid4())
-                await conn.execute(
+                result = await conn.execute(
                     """
                     INSERT INTO sms_messages (
                         id, conversation_id, direction, body, status,
                         message_sid, operator_id, created_at, num_media,
-                        is_batch
-                    ) VALUES ($1, $2, 'outbound', $3, 'sent', $4, $5, $6, $7, $8)
+                        is_batch, organization_id, to_phone, to_phone_key,
+                        sender_operator_id, origin, batch_id, template_key,
+                        client_request_id, reply_to_message_id,
+                        retry_of_message_id, provider_status, status_updated_at
+                    ) VALUES (
+                        $1, $2, 'outbound', $3, 'queued',
+                        NULL, $4, $5, $6,
+                        $7, $8, $9, $10,
+                        $11, $12, $13, $14,
+                        $15, $16,
+                        $17, 'queued', $5
+                    )
+                    ON CONFLICT (organization_id, client_request_id)
+                    WHERE client_request_id IS NOT NULL DO NOTHING
                     """,
-                    message_id, conv_id, final_body, sid, operator_id, now,
-                    len(media), 1 if is_batch else 0,
+                    message_id, conv_id, final_body, operator_id, now,
+                    len(media), 1 if is_batch else 0, org_id,
+                    target_phone, phone_key(target_phone),
+                    sender_uid, message_origin, batch_id, template_key,
+                    request_key, reply_to_message_id, retry_of_message_id,
                 )
-                # Link the claimed uploads to this message and drop the staging
-                # rows, so one upload can never be attached to a second message.
+                claimed = int(str(result).split()[-1]) > 0
+
+        if not claimed:
+            existing = await self._lookup_idempotent_message(
+                organization_id=org_id,
+                client_request_id=request_key,
+                entity_kind=kind,
+                entity_id=entity_id,
+            )
+            if existing:
+                return existing
+            raise SmsContactUnavailable("Could not claim the outbound message request.")
+
+        # ── Provider dispatch (no automatic retry on uncertain outcome) ────
+        try:
+            send_kwargs: dict[str, Any] = {
+                "to": target_phone,
+                "body": final_body,
+                "media_urls": media_urls or None,
+                "client": client,
+            }
+            if preferred_from:
+                send_kwargs["from_number"] = preferred_from
+            try:
+                sid = await self.twilio.send_sms_async(**send_kwargs)
+            except TypeError:
+                # Test/legacy Twilio doubles may not accept from_number.
+                send_kwargs.pop("from_number", None)
+                sid = await self.twilio.send_sms_async(**send_kwargs)
+        except Exception as exc:
+            uncertain = isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException, httpx.TransportError))
+            err_code = "provider_acceptance_uncertain" if uncertain else "provider_dispatch_error"
+            status_code = None
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+                status_code = exc.response.status_code
+                err_code = f"provider_http_{status_code}"
+            failed_at = _now()
+            async with self.db.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        UPDATE sms_messages
+                        SET status = 'failed', provider_status = 'failed',
+                            error_code = $1, status_updated_at = $2
+                        WHERE id = $3 AND status = 'queued'
+                        """,
+                        err_code, failed_at, message_id,
+                    )
+                    await conn.execute(
+                        """
+                        INSERT INTO sms_message_status_events (
+                            id, organization_id, conversation_id, message_id,
+                            message_sid, provider_status, normalized_status,
+                            error_code, received_at
+                        ) VALUES ($1,$2,$3,$4,NULL,'failed','failed',$5,$6)
+                        ON CONFLICT DO NOTHING
+                        """,
+                        str(uuid.uuid4()), org_id, conv_id, message_id,
+                        err_code, failed_at,
+                    )
+                    await conn.execute(
+                        """
+                        UPDATE sms_conversations
+                        SET last_message_at = $1, last_outbound_at = $1,
+                            last_human_outbound_at = CASE WHEN $2 = 0 THEN $1 ELSE last_human_outbound_at END
+                        WHERE id = $3
+                        """,
+                        failed_at, 1 if is_batch else 0, conv_id,
+                    )
+            logger.exception("SMS provider dispatch failed for message %s", message_id)
+            raise
+
+        from_phone = getattr(self.twilio, "last_message_from", None) or preferred_from
+        from_key = phone_key(from_phone) if from_phone else None
+        provider_status = getattr(self.twilio, "last_message_provider_status", None) or "sent"
+        accepted_at = _now()
+
+        # ── Persist accepted message + media + mirror + attribution ────────
+        async with self.db.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                    UPDATE sms_messages
+                    SET message_sid = $1, status = 'sent', provider_status = $2,
+                        from_phone = $3, from_phone_key = $4,
+                        company_number = $3, status_updated_at = $5
+                    WHERE id = $6
+                    """,
+                    sid, provider_status, from_phone, from_key, accepted_at,
+                    message_id,
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO sms_message_status_events (
+                        id, organization_id, conversation_id, message_id,
+                        message_sid, provider_status, normalized_status,
+                        received_at
+                    ) VALUES ($1,$2,$3,$4,$5,$6,'sent',$7)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    str(uuid.uuid4()), org_id, conv_id, message_id, sid,
+                    provider_status, accepted_at,
+                )
                 media_items: list[dict] = []
                 for ordinal, item in enumerate(media):
                     media_row_id = str(uuid.uuid4())
@@ -1326,8 +1755,6 @@ class SmsService:
                         await conn.execute(
                             "DELETE FROM sms_media_uploads WHERE id = $1", item["id"]
                         )
-                # Analytics mirror (migration 002 message_logs) — lead-scoped
-                # column; agent/buyer sends leave lead_id NULL.
                 await conn.execute(
                     """
                     INSERT INTO message_logs (
@@ -1340,10 +1767,24 @@ class SmsService:
                     template_key, sid, operator_id, now,
                 )
                 await conn.execute(
-                    "UPDATE sms_conversations SET last_message_at = $1 WHERE id = $2",
-                    now, conv_id,
+                    """
+                    UPDATE sms_conversations
+                    SET last_message_at = $1, last_outbound_at = $1,
+                        last_human_outbound_at = CASE WHEN $2 = 0 THEN $1 ELSE last_human_outbound_at END
+                    WHERE id = $3
+                    """,
+                    now, 1 if is_batch else 0, conv_id,
                 )
                 await self._bump_last_contacted(conn, kind, entity_id, now)
+
+        if response_workflow_enabled() and not is_batch:
+            await self._on_human_outbound_accepted(
+                conversation_id=conv_id,
+                message_id=message_id,
+                sender_operator_id=sender_uid,
+                operator_username=operator_id,
+                occurred_at=accepted_at,
+            )
 
         return {
             "id": message_id,
@@ -1355,6 +1796,17 @@ class SmsService:
             "created_at": now,
             "num_media": len(media),
             "media": media_items,
+            "operator_id": operator_id,
+            "sender_operator_id": sender_uid,
+            "from_phone": from_phone,
+            "to_phone": target_phone,
+            "company_number": from_phone,
+            "origin": message_origin,
+            "batch_id": batch_id,
+            "template_key": template_key,
+            "is_batch": bool(is_batch),
+            "provider_status": provider_status,
+            "status_updated_at": accepted_at,
         }
 
     async def _substitute_message_variables(
@@ -1511,25 +1963,44 @@ class SmsService:
         operator_id: str,
         organization_id: Optional[str],
         media_ids: Optional[list[str]] = None,
+        client_request_id: Optional[str] = None,
+        contact_phone: Optional[str] = None,
+        reply_to_message_id: Optional[str] = None,
+        retry_of_message_id: Optional[str] = None,
+        sender_operator_id: Optional[str] = None,
     ) -> dict:
         """1:1 send. Raises SmsContactUnavailable / SmsOptedOut for the router.
 
-        A 1:1 send targets exactly ONE number, so it opts into
-        include_all_contacts=True: an imported prospect whose number lives in
-        potential_contacts (owner_phone NULL) stays directly reachable from
-        the thread composer. There is no fan-out risk here — only the primary
-        resolved phone is used (no `phone` override is passed).
-
-        `media_ids` reference images staged via store_upload; they are claimed
-        here and attached to the message. Body may be empty when media is
-        present (image-only message).
+        A 1:1 send targets exactly ONE number, so it reads the contact's saved
+        numbers (including potential contacts for imported prospects) and lets
+        the caller deliberately pick `contact_phone`; otherwise it defaults to
+        the last inbound number or primary phone.
         """
         media = await self._claim_uploads(media_ids or [], organization_id)
+        if retry_of_message_id:
+            original = await self.db.fetchrow(
+                """
+                SELECT m.id, c.entity_kind, c.entity_id, c.organization_id
+                FROM sms_messages m
+                JOIN sms_conversations c ON c.id = m.conversation_id
+                WHERE m.id = $1 AND m.direction = 'outbound'
+                  AND ($2::TEXT IS NULL OR c.organization_id = $2)
+                """,
+                retry_of_message_id, organization_id,
+            )
+            if not original:
+                raise SmsContactUnavailable("The original failed message was not found.")
         return await self._deliver_message(
             kind=kind, entity_id=entity_id, body=body,
             operator_id=operator_id, organization_id=organization_id,
             include_all_contacts=True,
             media=media,
+            client_request_id=client_request_id,
+            contact_phone=contact_phone,
+            reply_to_message_id=reply_to_message_id,
+            retry_of_message_id=retry_of_message_id,
+            sender_operator_id=sender_operator_id,
+            origin="manual",
         )
 
     # ── batch ──────────────────────────────────────────────────────────────
@@ -1815,13 +2286,59 @@ class SmsService:
             # deduped against an earlier recipient) — it was contacted.
             covered.append((kind, contact))
 
+        batch_id: Optional[str] = None
         if queued:
+            # Durable batch + recipient attribution MUST exist before any
+            # provider dispatch so replies/deliveries can be traced to this
+            # campaign even if the process restarts mid-run.
+            batch_id = str(uuid.uuid4())
+            batch_now = _now()
+            await self.db.execute(
+                """
+                INSERT INTO sms_batches (
+                    id, organization_id, created_by_operator_id,
+                    created_by_username, template_key, body_preview,
+                    source_list_ids, total_recipients, queued_count,
+                    skipped_count, status, created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'queued',$11,$11)
+                """,
+                batch_id, user.get("organization_id"),
+                user.get("operator_id"), user.get("username"),
+                template_key, (source or "")[:240],
+                json.dumps(list_ids or []),
+                len(queued) + len(skipped), len(queued), len(skipped),
+                batch_now,
+            )
+            for item in queued:
+                recipient_id = str(uuid.uuid4())
+                item["_batch_recipient_id"] = recipient_id
+                await self.db.execute(
+                    """
+                    INSERT INTO sms_batch_recipients (
+                        id, batch_id, organization_id, entity_kind, entity_id,
+                        phone, status, created_at, updated_at
+                    ) VALUES ($1,$2,$3,$4,$5,$6,'queued',$7,$7)
+                    """,
+                    recipient_id, batch_id, user.get("organization_id"),
+                    item["kind"], item["entity_id"], item.get("phone"),
+                    batch_now,
+                )
+            for item in skipped:
+                await self.db.execute(
+                    """
+                    INSERT INTO sms_batch_recipients (
+                        id, batch_id, organization_id, entity_kind, entity_id,
+                        phone, status, skip_reason, created_at, updated_at
+                    ) VALUES ($1,$2,$3,$4,$5,NULL,'skipped',$6,$7,$7)
+                    """,
+                    str(uuid.uuid4()), batch_id, user.get("organization_id"),
+                    item.get("kind"), item.get("entity_id"),
+                    item.get("reason"), batch_now,
+                )
             # The batch is queued, so every covered recipient has been blasted
             # — clear them off the No Answer lists before returning the 202.
             # The conditional `AND list_id = $3` never clobbers a newer
-            # assignment (e.g. the AMD webhook moved the same entity
-            # mid-batch), and the skipped recipients (dnc / scope / no_phone /
-            # not_found) were never texted, so they stay in their list.
+            # assignment, and skipped recipients were never texted.
             for kind, contact in covered:
                 await self._delist_from_no_answer(kind, contact)
             await self._mark_lists_texted(
@@ -1837,6 +2354,8 @@ class SmsService:
                 operator_id=user.get("username"),
                 organization_id=user.get("organization_id"),
                 include_all_contacts=include_all_contacts,
+                batch_id=batch_id,
+                sender_operator_id=user.get("operator_id"),
             )
 
         return SmsBatchResponse(
@@ -1846,6 +2365,7 @@ class SmsService:
                 1 for item in skipped if item.get("reason") in ("dnc", "suppressed")
             ),
             skipped=skipped,
+            batch_id=batch_id,
         )
 
     @staticmethod
@@ -1993,6 +2513,8 @@ class SmsService:
         operator_id: str,
         organization_id: Optional[str],
         include_all_contacts: bool = False,
+        batch_id: Optional[str] = None,
+        sender_operator_id: Optional[str] = None,
     ) -> None:
         """
         Background delivery loop (FastAPI BackgroundTasks — the in-app task
@@ -2021,7 +2543,7 @@ class SmsService:
                 async with lock:
                     try:
                         substituted = _substitute_variables(source, item["variables"])
-                        await self._deliver_message(
+                        result = await self._deliver_message(
                             kind=item["kind"],
                             entity_id=item["entity_id"],
                             body=substituted,
@@ -2033,11 +2555,40 @@ class SmsService:
                             client=client,
                             contact=item.get("contact"),
                             is_batch=True,
+                            batch_id=batch_id,
+                            sender_operator_id=sender_operator_id,
+                            origin="batch",
                         )
+                        if item.get("_batch_recipient_id"):
+                            await self.db.execute(
+                                """
+                                UPDATE sms_batch_recipients
+                                SET status = 'sent', message_id = $1, updated_at = $2
+                                WHERE id = $3
+                                """,
+                                result.get("id"), _now(), item["_batch_recipient_id"],
+                            )
                     except SmsOptedOut:
-                        # Contact opted out between queueing and delivery — skip.
+                        if item.get("_batch_recipient_id"):
+                            await self.db.execute(
+                                """
+                                UPDATE sms_batch_recipients
+                                SET status = 'skipped', skip_reason = 'dnc', updated_at = $1
+                                WHERE id = $2
+                                """,
+                                _now(), item["_batch_recipient_id"],
+                            )
                         return
                     except Exception:
+                        if item.get("_batch_recipient_id"):
+                            await self.db.execute(
+                                """
+                                UPDATE sms_batch_recipients
+                                SET status = 'failed', skip_reason = 'provider_error', updated_at = $1
+                                WHERE id = $2
+                                """,
+                                _now(), item["_batch_recipient_id"],
+                            )
                         logger.exception(
                             "Batch SMS delivery failed for %s recipient (best-effort)",
                             item["kind"],
@@ -2048,12 +2599,190 @@ class SmsService:
         client = httpx.AsyncClient(timeout=30.0)
         try:
             await asyncio.gather(*(_deliver_one(item) for item in queued))
+            if batch_id:
+                await self.db.execute(
+                    """
+                    UPDATE sms_batches SET status = 'completed', updated_at = $1
+                    WHERE id = $2
+                    """,
+                    _now(), batch_id,
+                )
         finally:
             await client.aclose()
 
     # ══════════════════════════════════════════════════════════════════════
     # INBOUND — consent keywords + storage + notifications
     # ══════════════════════════════════════════════════════════════════════
+
+    async def _handle_unmapped_sms_intake(
+        self,
+        *,
+        from_number: str,
+        to_number: Optional[str],
+        messaging_service_sid: Optional[str],
+        message_sid: Optional[str],
+        body: str,
+        num_media: int,
+    ) -> None:
+        """Persist restricted intake evidence + alert platform admins; never route."""
+        from datetime import datetime, timezone as _tz
+        payload = json.dumps({
+            "body_preview": (body or "")[:160],
+            "num_media": num_media,
+            "received_at": datetime.now(_tz.utc).isoformat(),
+        })
+        try:
+            await CommunicationOrganizationService(self.db).record_intake_exception(
+                channel="sms",
+                reason="unmapped_or_ambiguous_receiving_number",
+                provider_sid=message_sid,
+                from_phone=from_number,
+                to_phone=to_number,
+                messaging_service_sid=messaging_service_sid,
+                payload=payload,
+            )
+        except Exception:
+            logger.exception("Failed to record unmapped SMS intake exception")
+        try:
+            admin_rows = await self.db.fetch(
+                """
+                SELECT id FROM operators
+                WHERE deleted_at IS NULL AND is_active = 1
+                  AND LOWER(role) = 'admin'
+                """
+            )
+            recipients = [str(r["id"]) for r in admin_rows or []]
+            if recipients:
+                await self._emit(
+                    event_type="communication.intake_exception",
+                    organization_id=DEFAULT_ORG_ID,
+                    title="Unmapped inbound text number",
+                    body=(
+                        "An inbound text reached a receiving number without a verified "
+                        "organization mapping and was not routed. Review the intake exception."
+                    ),
+                    entity_type="sms",
+                    entity_id=message_sid or str(uuid.uuid4()),
+                    link="/messages?restricted=1",
+                    recipient_operator_ids=recipients,
+                )
+        except Exception:
+            logger.exception("Failed to alert admins for unmapped SMS intake")
+
+    async def _on_inbound_requires_response(
+        self,
+        *,
+        organization_id: str,
+        conversation_id: str,
+        message_id: str,
+        occurred_at: str,
+    ) -> Optional[dict]:
+        """Create/update the conversation's single open response obligation."""
+        try:
+            from communications.obligations import CommunicationObligationService
+
+            owner_id = await self._conversation_relationship_owner_id(conversation_id)
+            return await CommunicationObligationService(self.db).record_inbound_message(
+                organization_id=organization_id,
+                conversation_id=conversation_id,
+                message_id=message_id,
+                occurred_at=occurred_at,
+                relationship_owner_id=owner_id,
+            )
+        except Exception:
+            logger.exception("Failed to record inbound message response obligation")
+            return None
+
+    async def _on_human_outbound_accepted(
+        self,
+        *,
+        conversation_id: str,
+        message_id: str,
+        sender_operator_id: Optional[str],
+        operator_username: Optional[str],
+        occurred_at: str,
+    ) -> Optional[dict]:
+        """Satisfy an open response obligation only after provider acceptance."""
+        try:
+            conv = await self.db.fetchrow(
+                "SELECT organization_id FROM sms_conversations WHERE id = $1",
+                conversation_id,
+            )
+            if not conv:
+                return None
+            from communications.obligations import CommunicationObligationService
+
+            return await CommunicationObligationService(self.db).record_outbound_message(
+                organization_id=str(conv["organization_id"]),
+                conversation_id=conversation_id,
+                message_id=message_id,
+                occurred_at=occurred_at,
+                operator_id=sender_operator_id,
+            )
+        except Exception:
+            logger.exception("Failed to mark response obligation awaiting after outbound")
+            return None
+
+    async def _dismiss_open_response_obligation(
+        self,
+        *,
+        organization_id: str,
+        conversation_id: str,
+        reason: str,
+        notes: Optional[str] = None,
+        actor_operator_id: Optional[str] = None,
+        source_type: Optional[str] = None,
+        source_id: Optional[str] = None,
+    ) -> None:
+        try:
+            row = await self.db.fetchrow(
+                """
+                SELECT id FROM communication_obligations
+                WHERE organization_id = $1 AND conversation_id = $2
+                  AND kind = 'message_response'
+                  AND state IN ('needs_response', 'awaiting_reply')
+                LIMIT 1
+                """,
+                organization_id, conversation_id,
+            )
+            if not row:
+                return
+            from communications.obligations import CommunicationObligationService
+
+            await CommunicationObligationService(self.db).dismiss(
+                row["id"],
+                organization_id=organization_id,
+                actor_operator_id=actor_operator_id,
+                reason=reason,
+                notes=notes,
+                source_type=source_type,
+                source_id=source_id,
+            )
+        except Exception:
+            logger.exception("Failed to close message-response obligation")
+
+    async def _reopen_on_delivery_failure(
+        self,
+        *,
+        conversation_id: str,
+        organization_id: Optional[str],
+        message_id: str,
+        occurred_at: str,
+    ) -> Optional[dict]:
+        if not response_workflow_enabled() or not organization_id:
+            return None
+        try:
+            from communications.obligations import CommunicationObligationService
+
+            return await CommunicationObligationService(self.db).reopen_after_failed_response(
+                organization_id=organization_id,
+                conversation_id=conversation_id,
+                message_id=message_id,
+                occurred_at=occurred_at,
+            )
+        except Exception:
+            logger.exception("Failed to reopen response obligation after delivery failure")
+            return None
 
     async def handle_inbound_sms(
         self,
@@ -2062,45 +2791,62 @@ class SmsService:
         message_sid: Optional[str],
         media: Optional[list[dict]] = None,
         background_tasks: Optional[BackgroundTasks] = None,
+        to_number: Optional[str] = None,
+        messaging_service_sid: Optional[str] = None,
+        opt_out_type: Optional[str] = None,
     ) -> None:
         """
-        Full inbound SMS/MMS handling (called by the registered webhook route):
+        Full inbound SMS/MMS handling (called by the registered webhook route).
 
-        1. Normalize body; EXACT-match consent keywords on the uppercased text
-           (a body like "please STOP texting" is normal inbound for triage).
-        2. STOP/STOPALL/UNSUBSCRIBE/CANCEL/END/QUIT -> opt-out: do_not_contact
-           on the resolved entity, conversation closed, inbound stored,
-           best-effort confirmation, sms.opt_out notification.
-        3. START/YES/UNSTOP -> opt-in: clear do_not_contact, conversation
-           reopened, inbound stored, best-effort confirmation.
-        4. HELP -> inbound stored + HELP auto-reply, DNC unchanged.
-        5. Default -> inbound stored, conversation created if needed,
-           sms.received notification (bell parity with call.missed).
+        Phase 2E organization safety runs on EVERY inbound message, regardless
+        of the response-workflow flag: resolve the receiving organization first
+        via CommunicationOrganizationService; unresolvable/multi-org ambiguity
+        becomes a restricted intake exception and is never routed to a default
+        org or contact.
 
-        Webhook fast-ACK contract: the message row is written SYNCHRONOUSLY
-        (num_media stamped from Twilio's NumMedia) so a poll in flight sees it
-        immediately, and the heavy attachment download/store runs in a
-        BackgroundTask. The task is enqueued ONLY when the row was newly
-        created, so a Twilio retry (replay) never spawns a second download.
-        For the default branch the sms.received notification is emitted by the
-        ingest task, once media is stored, so its preview reflects the result.
+        With the response-workflow flag OFF, legacy Texted Back list moves and
+        per-message meaningful recording remain for rollback compatibility.
+        With it ON, inbound SMS never mutates campaign/operational lists; a
+        response obligation is created/updated for substantive human inbound
+        messages and automated/ack/opt-out traffic is classified first.
         """
         if not from_number:
             return
         cleaned = (body or "").strip()
         keyword = cleaned.upper()
         media_items = _normalize_media_payload(media)
-        is_keyword = (
-            keyword in OPT_OUT_KEYWORDS
-            or keyword in OPT_IN_KEYWORDS
-            or keyword in HELP_KEYWORDS
+        workflow_on = response_workflow_enabled()
+        classification = classify_inbound_message(
+            cleaned,
+            opt_out_type=opt_out_type,
+            num_media=len(media_items),
         )
+        provider_opt_out_type = normalize_twilio_opt_out_type(opt_out_type)
+        # Twilio Advanced Opt-Out already sends its own STOP/START/HELP
+        # confirmation. Do not send a duplicate automated reply when the
+        # provider supplies OptOutType; still persist our compliance state.
+        provider_handled_keyword = provider_opt_out_type in ("STOP", "START", "HELP")
 
         now = _now()
-        sender = await self.resolve_inbound_sender(
-            from_number, body=cleaned, received_at=now
+        org_id = await CommunicationOrganizationService(self.db).resolve_inbound(
+            to_phone=to_number,
+            messaging_service_sid=messaging_service_sid,
         )
-        org_id = sender.get("organization_id") or DEFAULT_ORG_ID
+        if not org_id:
+            await self._handle_unmapped_sms_intake(
+                from_number=from_number,
+                to_number=to_number,
+                messaging_service_sid=messaging_service_sid,
+                message_sid=message_sid,
+                body=cleaned,
+                num_media=len(media_items),
+            )
+            return
+
+        sender = await self.resolve_inbound_sender(
+            from_number, body=cleaned, received_at=now,
+            organization_id=org_id,
+        )
         entity_kind = sender["kind"]
         entity_id = sender.get("entity_id")
         contact_name = sender.get("name")
@@ -2112,33 +2858,47 @@ class SmsService:
             contact_phone=from_number,
             contact_name=contact_name,
             last_message_at=now,
+            identity_reason="inbound_canonical_resolution" if entity_kind != "unknown" else "inbound_unknown",
         )
-        # Route the notification to the conversation's responsible operator
-        # (explicit conversation assignee or relationship owner). Unassigned
-        # conversations fall back to the shared org-wide fan-out.
         inbox_owner_id = await self._conversation_inbox_owner_id(conversation["id"])
         owner_recipients = [inbox_owner_id] if inbox_owner_id else None
+        conversation_link = f"/messages?conversation={conversation['id']}"
 
         message_id = await self._store_inbound_message(
             conversation_id=conversation["id"],
             body=cleaned,
             message_sid=message_sid,
             num_media=len(media_items),
+            organization_id=org_id,
+            from_phone=from_number,
+            to_phone=to_number,
+            classification=classification["classification"],
         )
-        # Consent keywords are idempotent and MUST run even on a replay: if the
-        # first delivery stored the message and then crashed before the opt-out,
-        # Twilio's retry (which hits the replay guard) must repair it. The
-        # auto-reply and the sms.received emit run only on the first delivery
-        # (message_id is not None) so a retry never double-sends or re-emits.
-        if keyword in OPT_OUT_KEYWORDS:
+
+        # ── STOP / opt-out ─────────────────────────────────────────────────
+        if classification["classification"] == "opt_out":
             await self._apply_opt_out(
                 entity_kind, entity_id, conversation["id"], now,
                 from_number=from_number,
                 organization_id=org_id,
-                keyword=keyword,
+                keyword=keyword or "STOP",
+            )
+            await self._dismiss_open_response_obligation(
+                organization_id=org_id,
+                conversation_id=conversation["id"],
+                reason="do_not_contact",
+                notes="Contact opted out by SMS.",
+                source_type="sms_message",
+                source_id=message_id or message_sid,
             )
             if message_id is not None:
-                await self._best_effort_reply(from_number, OPT_OUT_CONFIRMATION)
+                if not provider_handled_keyword:
+                    await self._best_effort_reply(
+                        from_number, OPT_OUT_CONFIRMATION,
+                        conversation_id=conversation["id"],
+                        organization_id=org_id,
+                        to_phone=from_number,
+                    )
                 await self._emit(
                     event_type="sms.opt_out",
                     organization_id=org_id,
@@ -2149,49 +2909,73 @@ class SmsService:
                     ),
                     entity_type="sms",
                     entity_id=message_sid or str(uuid.uuid4()),
-                    link="/messages",
+                    link=conversation_link,
                     recipient_operator_ids=owner_recipients,
                 )
             return
 
-        if keyword in OPT_IN_KEYWORDS:
+        # ── START / opt-in ─────────────────────────────────────────────────
+        if classification["classification"] == "opt_in":
             await self._apply_opt_in(
                 entity_kind, entity_id, conversation["id"], now,
                 from_number=from_number,
                 organization_id=org_id,
-                keyword=keyword,
+                keyword=keyword or "START",
             )
-            if message_id is not None:
-                await self._best_effort_reply(from_number, OPT_IN_CONFIRMATION)
+            if message_id is not None and not provider_handled_keyword:
+                await self._best_effort_reply(
+                    from_number, OPT_IN_CONFIRMATION,
+                    conversation_id=conversation["id"],
+                    organization_id=org_id,
+                    to_phone=from_number,
+                )
+            if not workflow_on:
+                await self._move_to_texted_back(entity_kind, entity_id, org_id)
+            return
+
+        # ── HELP ───────────────────────────────────────────────────────────
+        if classification["classification"] == "help":
+            if message_id is not None and not provider_handled_keyword:
+                await self._best_effort_reply(
+                    from_number, HELP_AUTO_REPLY,
+                    conversation_id=conversation["id"],
+                    organization_id=org_id,
+                    to_phone=from_number,
+                )
+            return
+
+        if not workflow_on:
+            # Legacy rollback path: inbound engagement moved the contact onto
+            # the kind's Texted Back list.
             await self._move_to_texted_back(entity_kind, entity_id, org_id)
-            return
-
-        if keyword in HELP_KEYWORDS:
-            if message_id is not None:
-                await self._best_effort_reply(from_number, HELP_AUTO_REPLY)
-            return
-
-        # Any inbound reply (non-keyword) pulls the contact off the No-Answer
-        # queue — they engaged by text, whatever their remaining attempt
-        # budget. Idempotent, so a plain replay is harmless.
-        await self._move_to_texted_back(entity_kind, entity_id, org_id)
+        else:
+            # Workflow cutover: never mutate campaign/operational list placement
+            # on inbound; structural response work lives in obligations.
+            pass
 
         if message_id is None:
-            # Plain replay of a non-keyword message: never re-enqueue media or
-            # re-emit.
             return
 
-        # A substantive inbound SMS (non-keyword, stored message) is a
-        # meaningful-interaction record referencing the originating message id.
-        # The shared helper advances the maintenance timestamp once per new
-        # message and never duplicates the same underlying SMS event.
-        if entity_kind in ("agent", "buyer", "lead") and entity_id:
+        if workflow_on:
+            if classification.get("requires_response"):
+                await self._on_inbound_requires_response(
+                    organization_id=org_id,
+                    conversation_id=conversation["id"],
+                    message_id=message_id,
+                    occurred_at=now,
+                )
+            # Meaningful SMS interaction recording is episode-based in Phase
+            # 2E-4; per-message legacy writes are disabled under workflow mode.
+        elif entity_kind in ("agent", "buyer", "prospect", "lead") and entity_id:
+            # Phase 2E correctness fix: seller prospects use entity_kind
+            # "prospect" and map to the meaningful-interaction contact type
+            # "lead" (previously never recorded).
             try:
                 from core.meaningful_interactions import record_meaningful_interaction
 
                 await record_meaningful_interaction(
                     self.db,
-                    entity_type=entity_kind,
+                    entity_type="lead" if entity_kind in ("prospect", "lead") else entity_kind,
                     entity_id=entity_id,
                     organization_id=org_id,
                     source_type="sms",
@@ -2202,8 +2986,6 @@ class SmsService:
             except Exception:
                 pass
 
-        # Ingest attachments out-of-band; the notification is emitted from that
-        # task so the preview reflects stored media.
         if media_items:
             ingest_kwargs = dict(
                 conversation_id=conversation["id"],
@@ -2215,26 +2997,22 @@ class SmsService:
                 contact_name=contact_name,
                 from_number=from_number,
                 body=cleaned,
-                emit_received=not is_keyword,
+                emit_received=True,
             )
             if background_tasks is not None:
                 background_tasks.add_task(self.ingest_inbound_media, **ingest_kwargs)
             else:
                 await self.ingest_inbound_media(**ingest_kwargs)
-            # The ingest task owns the sms.received emit for media.
             return
 
         emit_kwargs: dict[str, Any] = dict(
             event_type="sms.received",
             organization_id=org_id,
             title=f"New text from {contact_name or from_number}",
-            body=(
-                f"{KIND_LABELS.get(entity_kind, 'Unknown')}: "
-                f"{cleaned[:80]}"
-            ),
+            body=f"{KIND_LABELS.get(entity_kind, 'Unknown')}: {cleaned[:80]}",
             entity_type="sms",
             entity_id=message_sid or str(uuid.uuid4()),
-            link="/messages",
+            link=conversation_link,
         )
         if owner_recipients:
             emit_kwargs["recipient_operator_ids"] = owner_recipients
@@ -2332,11 +3110,21 @@ class SmsService:
         body: str,
         message_sid: Optional[str],
         num_media: int = 0,
+        organization_id: Optional[str] = None,
+        from_phone: Optional[str] = None,
+        to_phone: Optional[str] = None,
+        classification: Optional[str] = None,
     ) -> Optional[str]:
         """Insert one inbound message. Returns the new message id, or None on
         MessageSid replay (the caller re-ACKs but enqueues no further work)."""
         now = _now()
         message_id = str(uuid.uuid4())
+        if organization_id is None:
+            row = await self.db.fetchrow(
+                "SELECT organization_id FROM sms_conversations WHERE id = $1",
+                conversation_id,
+            )
+            organization_id = row.get("organization_id") if row else None
         # The message write and the conversation's last_message_at bump are one
         # unit of work so a crash never leaves a message with a stale thread
         # timestamp (the Messages rail orders by it).
@@ -2345,16 +3133,33 @@ class SmsService:
                 """
                 INSERT INTO sms_messages (
                     id, conversation_id, direction, body, status,
-                    message_sid, operator_id, created_at, num_media
-                ) VALUES ($1, $2, 'inbound', $3, 'sent', $4, NULL, $5, $6)
+                    message_sid, operator_id, created_at, num_media,
+                    organization_id, from_phone, from_phone_key, to_phone,
+                    to_phone_key, company_number, origin, classification,
+                    provider_status, status_updated_at
+                ) VALUES (
+                    $1, $2, 'inbound', $3, 'sent',
+                    $4, NULL, $5, $6,
+                    $7, $8, $9, $10,
+                    $11, $10, 'inbound', $12,
+                    'received', $5
+                )
                 ON CONFLICT (message_sid) WHERE message_sid IS NOT NULL DO NOTHING
                 """,
                 message_id, conversation_id, body, message_sid, now, num_media,
+                organization_id, from_phone,
+                phone_key(from_phone) if from_phone else None,
+                to_phone, phone_key(to_phone) if to_phone else None,
+                classification,
             )
             if int(str(result).split()[-1]) == 0:
                 return None
             await conn.execute(
-                "UPDATE sms_conversations SET last_message_at = $1 WHERE id = $2",
+                """
+                UPDATE sms_conversations
+                SET last_message_at = $1, last_inbound_at = $1
+                WHERE id = $2
+                """,
                 now, conversation_id,
             )
         return message_id
@@ -2469,12 +3274,66 @@ class SmsService:
                 created_by="twilio_inbound",
             )
 
-    async def _best_effort_reply(self, to_number: str, body: str) -> None:
-        """Async auto-reply — never blocks the webhook ACK (best-effort)."""
+    async def _best_effort_reply(
+        self,
+        to_number: str,
+        body: str,
+        *,
+        conversation_id: Optional[str] = None,
+        organization_id: Optional[str] = None,
+        to_phone: Optional[str] = None,
+    ) -> None:
+        """Async compliance auto-reply, persisted as origin='automated'."""
         try:
-            await self.twilio.send_sms_async(to=to_number, body=body)
+            sid = await self.twilio.send_sms_async(to=to_number, body=body)
         except Exception:
             logger.exception("SMS consent auto-reply failed (best-effort)")
+            return
+        if not conversation_id:
+            return
+        try:
+            now = _now()
+            message_id = str(uuid.uuid4())
+            from_phone = getattr(self.twilio, "last_message_from", None)
+            await self.db.execute(
+                """
+                INSERT INTO sms_messages (
+                    id, conversation_id, direction, body, status, message_sid,
+                    operator_id, created_at, num_media, is_batch,
+                    organization_id, to_phone, to_phone_key, from_phone,
+                    from_phone_key, company_number, origin, provider_status,
+                    status_updated_at
+                ) VALUES (
+                    $1,$2,'outbound',$3,'sent',$4,NULL,$5,0,0,
+                    $6,$7,$8,$9,$10,$11,'automated','sent',$5
+                )
+                """,
+                message_id, conversation_id, body, sid, now,
+                organization_id, to_phone or to_number,
+                phone_key(to_phone or to_number), from_phone,
+                phone_key(from_phone) if from_phone else None, from_phone,
+            )
+            await self.db.execute(
+                """
+                INSERT INTO sms_message_status_events (
+                    id, organization_id, conversation_id, message_id,
+                    message_sid, provider_status, normalized_status, received_at
+                ) VALUES ($1,$2,$3,$4,$5,'sent','sent',$6)
+                ON CONFLICT DO NOTHING
+                """,
+                str(uuid.uuid4()), organization_id, conversation_id,
+                message_id, sid, now,
+            )
+            await self.db.execute(
+                """
+                UPDATE sms_conversations
+                SET last_message_at = $1, last_outbound_at = $1
+                WHERE id = $2
+                """,
+                now, conversation_id,
+            )
+        except Exception:
+            logger.exception("Failed to persist automated SMS reply (best-effort)")
 
     async def _emit(self, **kwargs: Any) -> None:
         """Notification emit — best-effort, mirrors the call.missed pattern."""
@@ -2859,7 +3718,11 @@ class SmsService:
         rows = await self.db.fetch(
             """
             SELECT id, conversation_id, direction, body, status, created_at,
-                   num_media, operator_id,
+                   num_media, operator_id, sender_operator_id, from_phone,
+                   to_phone, company_number, origin, classification,
+                   provider_status, error_code, batch_id, template_key,
+                   reply_to_message_id, retry_of_message_id, status_updated_at,
+                   is_batch,
                    (
                        SELECT TRIM(COALESCE(o.first_name, '') || ' ' || COALESCE(o.last_name, ''))
                        FROM operators o
@@ -2880,6 +3743,9 @@ class SmsService:
             item = dict(r)
             item.setdefault("operator_id", None)
             item["operator_name"] = item.get("operator_name") or None
+            item["is_batch"] = bool(item.get("is_batch"))
+            item["provider_status"] = item.get("provider_status") or item.get("status")
+            item.setdefault("origin", "inbound" if item.get("direction") == "inbound" else ("batch" if item.get("is_batch") else "manual"))
             items.append(item)
         await self._attach_media(items)
         return items, total or 0
@@ -3026,22 +3892,29 @@ class SmsService:
     # ══════════════════════════════════════════════════════════════════════
 
     async def update_message_status(
-        self, message_sid: str, status: str
+        self,
+        message_sid: str,
+        status: str,
+        error_code: Optional[str] = None,
     ) -> dict | None:
         """
-        Apply a Twilio status-callback update to sms_messages.status.
-        Returns the updated row (with the operator's username) or None when
-        the MessageSid is unknown. On failed/undelivered, emits sms.failed to
-        the outbound sender.
+        Apply a Twilio status-callback update with monotonic transitions and
+        append-only provider event evidence.
+
+        `status` stays the backward-compatible normalized value
+        (sent/delivered/failed); `provider_status` retains the raw Twilio
+        lifecycle (queued/accepted/sent/delivered/failed/undelivered).
+        Late/replayed callbacks never regress delivered/failed back to sent.
         """
+        raw = (status or "").strip().lower()
         normalized = {
             "queued": "sent",
+            "accepted": "sent",
             "sent": "sent",
             "delivered": "delivered",
             "failed": "failed",
             "undelivered": "failed",
-        }.get((status or "").lower())
-
+        }.get(raw)
         if normalized is None:
             return None
 
@@ -3051,27 +3924,77 @@ class SmsService:
         )
         if not row:
             return None
-        if row["status"] == normalized:
-            return dict(row)
+        row = dict(row)
+        now = _now()
+        current = row.get("status")
+
+        # Append-only provider evidence: duplicate replay of the same
+        # provider status is idempotent.
+        try:
+            await self.db.execute(
+                """
+                INSERT INTO sms_message_status_events (
+                    id, organization_id, conversation_id, message_id,
+                    message_sid, provider_status, normalized_status,
+                    error_code, received_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                ON CONFLICT DO NOTHING
+                """,
+                str(uuid.uuid4()), row.get("organization_id"),
+                row["conversation_id"], row["id"], message_sid,
+                raw, normalized, error_code, now,
+            )
+        except Exception:
+            logger.debug("Failed to append SMS status event", exc_info=True)
+
+        # Delivered is terminal-success; failed is terminal-failure. Never
+        # regress either state from an out-of-order older callback.
+        if current == "delivered":
+            return row
+        if current == "failed" and normalized != "delivered":
+            # Preserve the first terminal failure; provider_status reflects
+            # either 'failed' or 'undelivered' for UI detail without churn.
+            return row
+
+        if current == normalized and (row.get("provider_status") == raw):
+            return row
 
         await self.db.execute(
-            "UPDATE sms_messages SET status = $1 WHERE message_sid = $2",
-            normalized, message_sid,
+            """
+            UPDATE sms_messages
+            SET status = $1, provider_status = $2, error_code = $3,
+                status_updated_at = $4
+            WHERE message_sid = $5
+            """,
+            normalized, raw,
+            None if normalized == "delivered" else (error_code or row.get("error_code")),
+            now, message_sid,
         )
-        # Mirror the terminal status onto the analytics log too. message_logs
-        # is only ever INSERTed as 'sent', so without this the "SMS failed"
-        # KPI is permanently 0 and "SMS sent" counts messages that later
-        # failed/undelivered. Best-effort: the conversation row is the source
-        # of truth for delivery state.
-        await self.db.execute(
-            "UPDATE message_logs SET status = $1 WHERE message_sid = $2",
-            normalized, message_sid,
-        )
+        try:
+            await self.db.execute(
+                "UPDATE message_logs SET status = $1 WHERE message_sid = $2",
+                normalized, message_sid,
+            )
+        except Exception:
+            logger.debug("Failed to mirror SMS status to message_logs", exc_info=True)
+
         updated = dict(row)
         updated["status"] = normalized
+        updated["provider_status"] = raw
+        updated["error_code"] = None if normalized == "delivered" else (error_code or row.get("error_code"))
+        updated["status_updated_at"] = now
 
-        if normalized == "failed" and row.get("operator_id"):
-            await self._emit_failed_notification(updated)
+        if normalized == "failed":
+            if row.get("operator_id"):
+                await self._emit_failed_notification(updated)
+            reopened = await self._reopen_on_delivery_failure(
+                conversation_id=row["conversation_id"],
+                organization_id=row.get("organization_id"),
+                message_id=row["id"],
+                occurred_at=now,
+            )
+            if reopened:
+                await self._emit_reopened_notification(updated, reopened)
         return updated
 
     async def _emit_failed_notification(self, message: dict) -> None:
@@ -3085,6 +4008,7 @@ class SmsService:
             )
             if not operator_row:
                 return
+            conv_id = message.get("conversation_id")
             await NotificationService(self.db).emit(
                 event_type="sms.failed",
                 organization_id=operator_row["organization_id"],
@@ -3092,8 +4016,35 @@ class SmsService:
                 body="An outbound SMS could not be delivered to the contact.",
                 entity_type="sms",
                 entity_id=message.get("message_sid") or message["id"],
-                link="/messages",
+                link=f"/messages?conversation={conv_id}" if conv_id else "/messages",
                 recipient_operator_ids=[str(operator_row["id"])],
+                dedupe_suffix=f"failed:{message['id']}",
             )
         except Exception:
             logger.exception("sms.failed notification emit failed (best-effort)")
+
+    async def _emit_reopened_notification(self, message: dict, obligation: dict) -> None:
+        """Notify the responsible employee that a failed reply reopened work."""
+        try:
+            from notifications.service import NotificationService
+
+            conv_id = message.get("conversation_id")
+            owner_id = await self._conversation_inbox_owner_id(conv_id) if conv_id else None
+            if not owner_id:
+                return
+            await NotificationService(self.db).emit(
+                event_type="sms.reopened",
+                organization_id=message.get("organization_id") or obligation.get("organization_id"),
+                title="Text response reopened",
+                body="A reply could not be delivered; the conversation needs a response again.",
+                entity_type="sms",
+                entity_id=message.get("message_sid") or message["id"],
+                link=f"/messages?conversation={conv_id}",
+                recipient_operator_ids=[owner_id],
+                dedupe_suffix=(
+                    f"reopened:{obligation.get('id')}:"
+                    f"{obligation.get('cycle_started_at')}"
+                ),
+            )
+        except Exception:
+            logger.exception("sms.reopened notification emit failed (best-effort)")

@@ -194,6 +194,36 @@ NOTIFICATION_CATALOG: dict[str, dict[str, str]] = {
         "label": "Contact opted out",
         "description": "A contact replied STOP and is blocked from texting and calls until they reply START.",
     },
+    "sms.needs_response": {
+        "tier": TIER_MANDATORY,
+        "label": "Text needs a response",
+        "description": "A conversation needs a human response.",
+    },
+    "sms.assigned": {
+        "tier": TIER_MANDATORY,
+        "label": "Conversation assigned to you",
+        "description": "A text conversation was assigned or transferred to you.",
+    },
+    "sms.overdue": {
+        "tier": TIER_MANDATORY,
+        "label": "Text response overdue",
+        "description": "A conversation needing response passed its configured deadline.",
+    },
+    "sms.reopened": {
+        "tier": TIER_MANDATORY,
+        "label": "Text response reopened",
+        "description": "A failed reply returned a conversation to Needs Response.",
+    },
+    "sms.reassignment_required": {
+        "tier": TIER_MANDATORY,
+        "label": "Text conversation needs reassignment",
+        "description": "A deactivated employee's conversation returned to the shared queue.",
+    },
+    "sms.pool_activity": {
+        "tier": TIER_OPTIONAL,
+        "label": "Shared text queue activity",
+        "description": "An unassigned conversation in your domain received activity.",
+    },
 }
 
 MANDATORY_NOTIFICATION_TYPES: list[str] = [
