@@ -834,6 +834,7 @@ class AdminService:
         receives_inbound_calls: Optional[bool] = None,
         manager_id: Optional[str] = None,
         manager_id_set: bool = False,
+        return_untouched_allocations: bool = False,
         requesting_admin_username: Optional[str] = None,
         program_ids: Optional[list[str]] = None,
         training_required: Optional[bool] = None,
@@ -860,6 +861,25 @@ class AdminService:
 
         if is_active is False and employee_id == requesting_admin_id:
             raise SelfModificationError()
+
+        if return_untouched_allocations and is_active is False:
+            # Phase 3D: explicitly approved return of untouched allocations
+            # before the account becomes inactive. Worked/established contacts
+            # stay owned for deliberate manager reassignment.
+            try:
+                from inventory.service import InventoryService
+
+                await InventoryService(self.db).return_untouched_for_operator(
+                    current_user={
+                        "operator_id": requesting_admin_id,
+                        "role": "admin",
+                        "organization_id": organization_id,
+                    },
+                    operator_id=employee_id,
+                    reason="Returned untouched during employee deactivation",
+                )
+            except Exception:
+                pass
 
         released_sms_conversations: list[dict] = []
         async with self.db.acquire() as conn:

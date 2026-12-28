@@ -124,6 +124,10 @@ class EmployeeCreateRequest(BaseModel):
 class EmployeeUpdateRequest(BaseModel):
     """Request body for PATCH /api/admin/team/{employee_id}."""
     is_active: Optional[bool] = None
+    return_untouched_allocations: bool = Field(
+        default=False,
+        description="On deactivation: return genuinely untouched allocations to Shared Inventory",
+    )
     role: Optional[str] = None
     prospect_dialer_access: Optional[bool] = None
     agent_dialer_access: Optional[bool] = None
