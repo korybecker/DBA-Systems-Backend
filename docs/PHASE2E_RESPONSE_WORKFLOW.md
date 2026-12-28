@@ -1,0 +1,68 @@
+# Phase 2E — Messages, Response Management & Texted Back Retirement
+
+## Scope delivered
+- 2E-1 SMS safety, canonical organization/contact identity, immutable message attribution, durable dispatch idempotency, append-only delivery evidence, obligation foundations, dialer hold clause, deactivation release.
+- 2E-2 Response APIs/read model, configurable business-hours SLA, assignment/notifications, internal notes, scheduling commitments, unknown-sender associate/create/merge/detach, classification/DNC, conservative Texted Back migration audit + reversible activation.
+- 2E-3 Unified responsive Messages workspace, operational views, three-pane layout, attribution, drafts, failed-message retry, internal-note separation, admin response settings, actionable nav badge, Texted Back sidebar redirects.
+- 2E-4 Episode-based meaningful SMS interactions + explicit confirmation, call-evidence cross-channel resolution UI, foundational messaging analytics and legacy SMS analytics org-scoping fix.
+
+## Migrations (additive, sequential after production-applied 094–102)
+Migrations 094–102 were **not modified**. Current head: **105**.
+
+| Migration | Purpose |
+|---|---|
+| `103_phase2e_sms_foundations.py` | Message phone/company/sender/origin/classification/batch snapshots; `client_request_id` idempotency; status lifecycle expansion; `sms_message_status_events`; `sms_batches`/`sms_batch_recipients`; `sms_conversation_identity_history`; obligation `cycle_started_at`/`first_response_message_id`; `sms_response_settings`; indexes; conservative backfills. |
+| `104_phase2e_response_workflow.py` | `sms_conversation_commitments` (follow-up/callback/appointment with independent due time/15-min grace evidence); `sms_texted_back_migration_items` dry-run/apply audit/review table. |
+| `105_phase2e_meaningful_sms_episode_source.py` | Adds `sms_episode` to the meaningful-interaction source-type CHECK vocabulary. |
+
+All three return a statement list and are idempotent. Apply only in the isolated test DB during development; production migrations require separate authorization.
+
+## Feature flags / activation / rollback
+- `SMS_RESPONSE_WORKFLOW_ENABLED` — **default off in production**, set `true` in local `backend/.env.test`.
+  - When ON: obligations/notifications/workspace views active; inbound SMS never moves Texted Back lists (including START); manual reply can move Needs Response→Awaiting; Power Dialer queue holds `needs_response` (not awaiting); overdue worker enabled; meaningful episode auto-record on human reply.
+  - When OFF (rollback): legacy Texted Back list movement resumes for inbound SMS; obligations/notifications/dialer holds are inactive; previously created obligations/history remain stored and are not deleted. Security/org-isolation, identity resolution, idempotency and monotonic delivery corrections stay active regardless of the flag.
+- `SMS_RESPONSE_OVERDUE_WORKER_ENABLED` — default `true` (only effective when workflow flag is on).
+- `SMS_RESPONSE_OVERDUE_WORKER_INTERVAL_SECONDS` — default `60` (clamped 5–3600).
+- Texted Back migration: `backend/scripts/migrate_texted_back_obligations.py` (dry-run default, `--apply` writes; restricted to local `testdb`).
+
+## Business rules implemented
+- **Lifecycle:** `needs_response`, `awaiting_reply`, `resolved`, `dismissed`. Assignment, unread, overdue, scheduled commitments, restricted, unknown are attributes/derived views.
+- **Inbound:** canonical org resolution from `To`/`MessagingServiceSid` (unmapped/ambiguous → admin-only `communication_intake_exceptions`, never default org); canonical `PhoneIdentityService` contact resolution (shared/ambiguous → Unknown triage). Conservative deterministic classification; required-response messages create one open obligation per conversation; repeated inbound adds evidence without resetting the deadline; awaiting→new inbound starts a new cycle (`cycle_started_at` reset, prior evidence preserved append-only).
+- **Outbound:** manual 1:1 human replies only move obligations to awaiting after provider acceptance. Batch/automated/system do not satisfy. Failed/undelivered callbacks reopen awaiting work unless a newer inbound/newer valid reply/independent resolution exists, preserving deadline. Batch replies route by responsibility (assignee → relationship owner/assigned rep → shared queue), never launcher by default.
+- **SLA:** org-configurable IANA timezone, business days/start/end, threshold (default 120 business minutes), monitoring toggle; closed hours excluded; scheduled commitments overdue after 15 minutes; restricted/awaiting/terminal excluded from response overdue counts.
+- **Responsibility/replies:** explicit active assignee → active relationship owner (prospect uses `leads.assigned_representative_id`) → manual sender when no prior responsibility → shared queue. Employees may reply to self-owned or unassigned work (atomic first-send claim); managers/admins may reply as coverage with own sender attribution without changing assignment/relationship ownership; other employees blocked (403). Deactivation releases explicit conversation assignments with audit + management notification.
+- **Identity:** one conversation per known relationship or unknown org+phone; per-message immutable from/to/company/sender/origin snapshots; unknown association/create explicit; merges/corrections manager/admin confirmation + identity history; no auto CRM creation/merges by phone.
+- **Safety/delivery:** pre-dispatch durable idempotency key; no automatic redispatch on uncertain outcome; monotonic delivery status + append-only provider events; central eligibility checked immediately before dispatch; Twilio OptOutType respected and avoids duplicate provider-handled auto-replies; persisted automated replies; manual retry creates new linked message attributed to retrying employee.
+- **Texted Back:** active mode stops all inbound list moves and preserves campaign list IDs/placement; nav links redirect to `/messages?view=needs_response&kind=...`; lists/seeds retained; backfill only clear evidence, ambiguous/no-evidence items recorded for read-only review; no fabricated history/meaningful records.
+- **Meaningful SMS:** one `sms_episode` per response cycle (obligation + cycle_started_at) after substantive inbound + substantive human 1:1 reply, or explicit employee confirmation; excludes automated/batch/opt-out/in/help/trivial/reactions/spam/delivery/repeated; dedupes legacy per-message SMS records; seller prospects recorded as entity_type `lead`.
+- **Power Dialer:** open `needs_response` holds ordinary campaign queues (contact or phone); awaiting does not hold; deliberate Messages/Calls/callback paths remain subject to eligibility/reservation/DNC.
+
+## Key API additions (all additive; existing endpoints preserved)
+- `GET /api/sms/workspace/conversations` (`view`, `q`, `entity_kind`, `assignee_operator_id`, `relationship_owner_operator_id`, `unread_only`, `unknown_only`, `restricted_only`, `response_state`, `sort`, pagination)
+- `GET /api/sms/workspace/summary`, `GET /api/sms/workspace/conversations/{id}/context`
+- `POST /api/sms/conversations/{id}/messages` (permission + idempotency), `POST .../messages/{message_id}/retry`
+- `POST .../obligation/resolve|dismiss|reopen`, `POST .../schedule`, `POST .../meaningful`
+- `GET/POST .../notes`
+- `POST .../associate`, `.../detach`, `.../classify`, `.../dnc`
+- `GET/PUT /api/sms/response-settings` (PUT admin-only)
+- `GET /api/analytics/messages?period=...` — definitions in `docs/PHASE2E_MESSAGING_ANALYTICS.md`; legacy `/api/analytics/activity` SMS query fixed to scope via conversation organization.
+
+## Known limitations
+- Local Twilio mock does not emit delivery callbacks; manual QA uses `scripts/simulate_phase2e_sms.py` to simulate delivered/failed/undelivered events.
+- Twilio webhooks require a configured auth token/signature; local QA simulator calls `SmsService` directly against testdb instead of bypassing signature verification.
+- Existing Calls callback resolution API already supports `sms_message` evidence, but a contact-scoped message picker in the Calls modal is not added; Messages supports resolving SMS with linked call evidence.
+- Associate-existing UI accepts an existing contact ID; candidate picker/full contact search is future polish.
+- First-response analytics use current cycle timestamps for rows addressed in the period; prior cycles remain in append-only obligation evidence but are not re-aggregated historically.
+- Retrying a media-only failed message requires re-attaching the image (422 with guidance); text retries are linked and attributed.
+- Batch dispatch still runs in in-process background tasks (durable batch header/recipient attribution persisted); full durable campaign queue/retries remain Phase 3.
+- Texted Back migration script is dev/test only; production execution requires explicit separate authorization. Legacy lists remain read-only/compatible.
+- Frontend keeps the previous `MessagesPresenter`/`useSmsThreads` exports for untouched legacy tests; `/messages` uses the new `MessagesContainer` → `useMessagesWorkspace` → `MessagesWorkspacePresenter` stack.
+
+## PR stack / merge order (do not self-merge)
+1. Backend 2E-1 — https://github.com/korybecker/DBA-Systems-Backend/pull/105 (base Phase 2D backend)
+2. Backend 2E-2 — https://github.com/korybecker/DBA-Systems-Backend/pull/106 (base 2E-1)
+3. Frontend 2E-3 — https://github.com/korybecker/DBA-Systems-Frontend/pull/107 (base Phase 2D frontend)
+4. Frontend 2E-4 — https://github.com/korybecker/DBA-Systems-Frontend/pull/108 (base 2E-3)
+5. Backend 2E-4 — https://github.com/korybecker/DBA-Systems-Backend/pull/107 (base 2E-2)
+
+Existing Phase 2C/2D PRs remain open for human review/merge ordering.

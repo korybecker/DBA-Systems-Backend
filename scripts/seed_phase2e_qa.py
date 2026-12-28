@@ -284,6 +284,19 @@ async def main() -> None:
             "UPDATE communication_obligations SET cycle_started_at=$2, first_required_attention_at=$2 WHERE id=$1",
             ob_needs["id"], iso(now - timedelta(days=3)),
         )
+        # Recent answered call for the Needs Response seller so the Messages
+        # context panel demonstrates "Resolve text with this call" (cross-channel).
+        await conn.execute(
+            """
+            INSERT INTO call_logs (
+                id, call_sid, lead_id, direction, duration, disposition,
+                created_at, operator_id, organization_id, answered_at,
+                provider_status, business_outcome, meaningful_interaction, contact_phone
+            ) VALUES ($1,$2,$3,'outbound',140,'Answered',$4,'phase2.qa.rep.a',$5,$4,'completed','brief_contact',0,$6)
+            """,
+            f"{PREFIX}call-needs", "CA-phase2e-qa-needs", lead_needs,
+            iso(now - timedelta(minutes=45)), ORG_ID, "+16155557001",
+        )
         await conn.execute(
             "INSERT INTO communication_notes (id, organization_id, conversation_id, obligation_id, author_operator_id, body, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
             f"{PREFIX}note-needs", ORG_ID, conv_needs, ob_needs["id"], rep_a,
