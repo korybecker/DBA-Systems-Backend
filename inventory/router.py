@@ -278,6 +278,22 @@ async def get_inventory_workload(
 
 
 @router.get(
+    "/attribution",
+    summary="Phase 3 attribution foundations (import, allocation, outreach, relationships, sources)",
+)
+async def get_inventory_attribution(
+    request: Request,
+    domain: Literal["agent", "buyer", "lead"] = Query("agent"),
+    current_user: dict = Depends(get_current_user),
+):
+    service = InventoryService(get_db(request))
+    try:
+        return await service.attribution_summary(current_user=current_user, domain=domain)
+    except InventoryError as exc:
+        raise _problem(exc, "/api/inventory/attribution")
+
+
+@router.get(
     "/attention",
     summary="Owned contacts whose representative is inactive",
 )

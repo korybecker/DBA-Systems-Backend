@@ -419,7 +419,7 @@ class InventoryService:
               AND cl.list_type = $2
               AND cl.campaign_role = ANY($3::TEXT[])
               AND ($1::TEXT IS NULL OR cl.organization_id = $1 OR cl.organization_id IS NULL)
-              {archived_clause}
+              {"" if include_archived else "AND cl.archived_at IS NULL"}
             ORDER BY cl.archived_at NULLS FIRST, cl.created_at DESC, cl.name ASC
             """,
             organization_id, list_type, roles,
@@ -1377,6 +1377,249 @@ class InventoryService:
                 "exclusion_reason": row.get("exclusion_reason"),
             })
         return {"domain": domain, "items": items, "total": len(items)}
+
+    async def attribution_summary(
+        self, *, current_user: dict, domain: str
+    ) -> dict:
+        """Phase 3E attribution foundations (minimal, additive reporting)."""
+        self._require_allocation_enabled()
+        domain = normalize_domain(domain)
+        self._require_domain_access(current_user, domain)
+        org = current_user.get("organization_id")
+        cfg = ENTITY_CONFIG[domain]
+        table = cfg["table"]
+        call_col = cfg["call_col"]
+        owner_col = cfg["owner_col"]
+        state_sql = inventory_state_sql(domain, "c")
+        state_rows = await self.db.fetch(
+            f"""
+            SELECT {state_sql} AS inventory_state, COUNT(*) AS count
+            FROM {table} c
+            WHERE c.deleted_at IS NULL AND ($1::TEXT IS NULL OR c.organization_id = $1)
+            GROUP BY inventory_state
+            """,
+            org,
+        )
+        inventory = {row["inventory_state"]: int(row["count"] or 0) for row in state_rows}
+        import_row = await self.db.fetchrow(
+            """
+            SELECT COALESCE(SUM(rows_received),0) AS rows_received,
+                   COALESCE(SUM(created_count),0) AS unique_created,
+                   COALESCE(SUM(matched_existing_count),0) AS matched_existing,
+                   COALESCE(SUM(duplicate_count),0) AS duplicates,
+                   COALESCE(SUM(invalid_count),0) AS invalid
+            FROM campaign_import_batches
+            WHERE entity_type = $1 AND ($2::TEXT IS NULL OR organization_id = $2)
+            """,
+            domain, org,
+        )
+        alloc_rows = await self.db.fetch(
+            """
+            SELECT method, state, COUNT(*) AS count
+            FROM work_allocations
+            WHERE entity_type = $1 AND ($2::TEXT IS NULL OR organization_id = $2)
+            GROUP BY method, state
+            """,
+            domain, org,
+        )
+        allocations: dict[str, int] = {}
+        for row in alloc_rows:
+            allocations[row["state"]] = allocations.get(row["state"], 0) + int(row["count"] or 0)
+        attempts = await self.db.fetchval(
+            f"SELECT COUNT(*) FROM call_logs cl JOIN {table} c ON c.id = cl.{call_col} WHERE cl.direction='outbound' AND ($1::TEXT IS NULL OR c.organization_id=$1)",
+            org,
+        ) or 0
+        attempted_contacts = await self.db.fetchval(
+            f"SELECT COUNT(DISTINCT cl.{call_col}) FROM call_logs cl JOIN {table} c ON c.id = cl.{call_col} WHERE cl.direction='outbound' AND ($1::TEXT IS NULL OR c.organization_id=$1)",
+            org,
+        ) or 0
+        contact_attempts = await self.db.fetchval(
+            f"""
+            SELECT COUNT(DISTINCT cl.{call_col}) FROM call_logs cl JOIN {table} c ON c.id = cl.{call_col}
+            WHERE cl.direction='outbound'
+              AND (cl.meaningful_interaction = 1 OR COALESCE(cl.business_outcome,'') IN
+                   ('brief_contact','productive_conversation','requested_callback','not_interested','do_not_contact'))
+              AND ($1::TEXT IS NULL OR c.organization_id=$1)
+            """,
+            org,
+        ) or 0
+        meaningful = await self.db.fetchval(
+            "SELECT COUNT(*) FROM contact_meaningful_interactions WHERE entity_type=$1 AND ($2::TEXT IS NULL OR organization_id=$2)",
+            domain, org,
+        ) or 0
+        completed_outreach = await self.db.fetchval(
+            f"""
+            SELECT COUNT(*) FROM {table} c
+            WHERE c.deleted_at IS NULL AND ($1::TEXT IS NULL OR c.organization_id=$1)
+              AND ({evidence_sql(domain, 'c')})
+            """,
+            org,
+        ) or 0
+        # Median allocation -> first completed outreach (hours), from real
+        # allocation/work-state timestamps only; null when no completed sample.
+        pairs = await self.db.fetch(
+            f"""
+            SELECT wa.allocated_at, ws.first_outreach_completed_at
+            FROM work_allocations wa
+            JOIN {table} c ON c.id = wa.entity_id
+            JOIN contact_work_state ws ON ws.entity_type = wa.entity_type AND ws.entity_id = wa.entity_id
+            WHERE wa.entity_type = $1 AND ($2::TEXT IS NULL OR wa.organization_id = $2)
+              AND ws.first_outreach_completed_at IS NOT NULL
+            LIMIT 5000
+            """,
+            domain, org,
+        )
+        durations = []
+        for row in pairs:
+            try:
+                a = datetime.fromisoformat(row["allocated_at"].replace("Z", "+00:00"))
+                b = datetime.fromisoformat(row["first_outreach_completed_at"].replace("Z", "+00:00"))
+                if b >= a:
+                    durations.append((b - a).total_seconds() / 3600.0)
+            except Exception:
+                pass
+        durations.sort()
+        median_hours = None
+        if durations:
+            mid = len(durations) // 2
+            median_hours = durations[mid] if len(durations) % 2 else (durations[mid - 1] + durations[mid]) / 2
+
+        # Attribution by representative (wherever supported by existing schema).
+        reps: dict[str, dict] = {}
+
+        def rep_bucket(op_id: Optional[str]) -> dict:
+            key = op_id or "unattributed"
+            if key not in reps:
+                reps[key] = {
+                    "operator_id": op_id, "imported": 0, "allocated": 0,
+                    "contacted_contacts": 0, "meaningful_interactions": 0,
+                    "relationships_established": 0, "appointments_scheduled": 0,
+                    "appointments_completed": 0, "opportunities_progressed": 0,
+                }
+            return reps[key]
+
+        for row in await self.db.fetch(
+            """
+            SELECT acquired_by_operator_id AS op, COUNT(DISTINCT entity_id) AS count
+            FROM contact_acquisition_events
+            WHERE entity_type=$1 AND ($2::TEXT IS NULL OR organization_id=$2)
+            GROUP BY acquired_by_operator_id
+            """,
+            domain, org,
+        ):
+            rep_bucket(row["op"])["imported"] += int(row["count"] or 0)
+        for row in await self.db.fetch(
+            """
+            SELECT allocated_to_operator_id AS op, COUNT(*) AS count
+            FROM work_allocations
+            WHERE entity_type=$1 AND ($2::TEXT IS NULL OR organization_id=$2)
+            GROUP BY allocated_to_operator_id
+            """,
+            domain, org,
+        ):
+            rep_bucket(row["op"])["allocated"] += int(row["count"] or 0)
+        for row in await self.db.fetch(
+            f"""
+            SELECT cl.operator_id AS op, COUNT(DISTINCT cl.{call_col}) AS contacts,
+                   SUM(CASE WHEN cl.meaningful_interaction=1 OR COALESCE(cl.business_outcome,'') IN
+                       ('brief_contact','productive_conversation','requested_callback','not_interested','do_not_contact') THEN 1 ELSE 0 END) AS meaningful
+            FROM call_logs cl JOIN {table} c ON c.id = cl.{call_col}
+            WHERE cl.direction='outbound' AND ($1::TEXT IS NULL OR c.organization_id=$1)
+            GROUP BY cl.operator_id
+            """,
+            org,
+        ):
+            b = rep_bucket(row["op"])
+            b["contacted_contacts"] += int(row["contacts"] or 0)
+            b["meaningful_interactions"] += int(row["meaningful"] or 0)
+        if domain != "lead":
+            for row in await self.db.fetch(
+                """
+                SELECT changed_by_operator_id AS op, COUNT(DISTINCT entity_id) AS count
+                FROM relationship_status_history
+                WHERE entity_type=$1 AND new_status IN ('Nurture','Active')
+                  AND ($2::TEXT IS NULL OR organization_id=$2)
+                GROUP BY changed_by_operator_id
+                """,
+                domain, org,
+            ):
+                rep_bucket(row["op"])["relationships_established"] += int(row["count"] or 0)
+        for row in await self.db.fetch(
+            """
+            SELECT assigned_by_operator_id AS op,
+                   SUM(CASE WHEN event_purpose='appointment' THEN 1 ELSE 0 END) AS scheduled,
+                   SUM(CASE WHEN event_purpose='appointment' AND status='Completed' THEN 1 ELSE 0 END) AS completed
+            FROM events
+            WHERE deleted_at IS NULL AND ($1::TEXT IS NULL OR organization_id=$1)
+            GROUP BY assigned_by_operator_id
+            """,
+            org,
+        ):
+            b = rep_bucket(row["op"])
+            b["appointments_scheduled"] += int(row["scheduled"] or 0)
+            b["appointments_completed"] += int(row["completed"] or 0)
+        if domain == "lead":
+            for row in await self.db.fetch(
+                """
+                SELECT lsh.operator_id AS op, COUNT(DISTINCT lsh.lead_id) AS count
+                FROM lead_stage_history lsh JOIN leads l ON l.id = lsh.lead_id
+                WHERE lsh.to_stage NOT IN ('Ingested','Prospect','Agent Listing')
+                  AND ($1::TEXT IS NULL OR l.organization_id=$1)
+                GROUP BY lsh.operator_id
+                """,
+                org,
+            ):
+                rep_bucket(row["op"])["opportunities_progressed"] += int(row["count"] or 0)
+
+        # Source performance
+        source_rows = await self.db.fetch(
+            f"""
+            SELECT {cfg['source_expr']} AS source,
+                   COUNT(*) AS contacts,
+                   COUNT(*) FILTER (WHERE {state_sql} = 'available') AS available,
+                   COUNT(*) FILTER (WHERE c.{owner_col} IS NOT NULL) AS assigned,
+                   COUNT(*) FILTER (WHERE {evidence_sql(domain, 'c')}) AS worked,
+                   COUNT(*) FILTER (WHERE {established_condition(domain, 'c')}) AS relationships
+            FROM {table} c
+            WHERE c.deleted_at IS NULL AND ($1::TEXT IS NULL OR c.organization_id = $1)
+            GROUP BY {cfg['source_expr']}
+            ORDER BY contacts DESC
+            """,
+            org,
+        )
+        return {
+            "domain": domain,
+            "inventory": inventory,
+            "imports": {
+                "rows_received": int(import_row["rows_received"] or 0),
+                "unique_created": int(import_row["unique_created"] or 0),
+                "matched_existing": int(import_row["matched_existing"] or 0),
+                "duplicates": int(import_row["duplicates"] or 0),
+                "invalid": int(import_row["invalid"] or 0),
+            },
+            "allocations": allocations,
+            "outcomes": {
+                "attempts": int(attempts),
+                "contacts_attempted": int(attempted_contacts),
+                "contacts_with_human_outcome": int(contact_attempts),
+                "contact_rate": round((contact_attempts / attempted_contacts), 4) if attempted_contacts else 0.0,
+                "meaningful_interactions": int(meaningful),
+                "outreach_completed": int(completed_outreach),
+                "median_hours_allocation_to_first_outreach": round(median_hours, 2) if median_hours is not None else None,
+            },
+            "by_representative": list(reps.values()),
+            "by_source": [
+                {
+                    "source": row["source"],
+                    "contacts": int(row["contacts"] or 0),
+                    "available": int(row["available"] or 0),
+                    "assigned": int(row["assigned"] or 0),
+                    "worked": int(row["worked"] or 0),
+                    "relationships": int(row["relationships"] or 0),
+                }
+                for row in source_rows
+            ],
+        }
 
     # ── Needs Review ────────────────────────────────────────────────────────
     async def list_review(
