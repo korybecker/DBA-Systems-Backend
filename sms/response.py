@@ -595,7 +595,7 @@ class SmsResponseService:
             INSERT INTO buyers (
                 id, organization_id, full_name, phone, source,
                 created_at, updated_at, do_not_contact
-            ) VALUES ($1,$2,$3,$4,'sms_inbound',$5,$5,0)
+            ) VALUES ($1,$2,$3,$4,'manual',$5,$5,0)
             """,
             new_id, org, name, phone, now,
         )

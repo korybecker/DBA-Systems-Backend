@@ -347,7 +347,9 @@ class TwilioService:
         if not self.is_configured():
             # P2-7: phone numbers are PII — the log line never carries the To.
             logger.info("[MOCK TWILIO] SMS to <redacted>")
-            self.last_message_provider_status = "queued"
+            # Mock provider accepts immediately; Phase 2E local QA should show
+            # a completed "Sent" state (real Twilio callbacks drive delivery).
+            self.last_message_provider_status = "sent"
             return f"mock_{uuid.uuid4()}"
 
         url = (
