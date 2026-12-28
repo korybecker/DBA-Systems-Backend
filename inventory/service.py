@@ -1174,6 +1174,21 @@ class InventoryService:
                 if scoped is not None and old_owner not in scoped:
                     skipped.append({"entity_id": entity_id, "reason": "outside_scope"})
                     continue
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext($1))",
+                    f"alloc-rep:{org or ''}:{target}",
+                )
+                org_cap, _, _ = await self._organization_cap(conn, org)
+                target_unworked = await self._count_active_unworked_for_operator(conn, org, target)
+                if target_unworked >= org_cap:
+                    # Only unworked allocations count toward the cap; worked
+                    # reassignments do not consume additional unworked capacity.
+                    if not await conn.fetchval(
+                        f"SELECT {evidence_sql(domain, 'c')} FROM {table} c WHERE c.id = $1",
+                        entity_id,
+                    ):
+                        skipped.append({"entity_id": entity_id, "reason": "allocation_cap"})
+                        continue
                 active_call = await conn.fetchrow(
                     f"SELECT 1 FROM active_call_sessions WHERE status='active' AND deleted_at IS NULL AND {cfg['call_col']} = $1 LIMIT 1",
                     entity_id,
