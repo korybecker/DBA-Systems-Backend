@@ -223,6 +223,15 @@ def get_voice_token_ttl_seconds() -> int:
     return max(VOICE_TOKEN_TTL_MIN, min(VOICE_TOKEN_TTL_MAX, ttl))
 
 
+class CampaignDispatchSkipped(Exception):
+    """A prefetched campaign/adhoc contact became ineligible before provider dispatch."""
+
+    def __init__(self, reason: str, detail: str):
+        super().__init__(detail)
+        self.reason = reason
+        self.detail = detail
+
+
 class TwilioService:
     def __init__(self):
         # Base credentials
@@ -1623,6 +1632,9 @@ class CallService:
         buyer_id: str | None = None,
         dial_mode: str = "queue",
         callback_obligation_id: str | None = None,
+        queue_mode: str | None = None,
+        queue_owner_operator_id: str | None = None,
+        queue_list_id: str | None = None,
     ) -> str:
         """
         Resolve (or assign) the Sticky Caller ID for an outbound WebRTC call,
@@ -1643,7 +1655,7 @@ class CallService:
         callback_phone: str | None = None
         callback_operator_uuid: str | None = None
 
-        async def _release_cb_reservation(reason: str) -> None:
+        async def _release_cb_reservation(reason: str, release_prefetch: bool = False) -> None:
             if callback_obligation_ready and callback_obligation_id and callback_operator_uuid:
                 try:
                     await CallbackService(db).release_reservation_for_operator(
@@ -1653,6 +1665,22 @@ class CallService:
                     )
                 except Exception:
                     logger.exception("Failed to release callback reservation after %s", reason)
+            if release_prefetch and dial_mode in ("queue", "adhoc") and not callback_obligation_id:
+                from dialer.queue_eligibility import release_unused_prefetch_reservation
+
+                try:
+                    await release_unused_prefetch_reservation(
+                        db,
+                        operator_id=(scope_row or {}).get("id") if "scope_row" in locals() else operator_id,
+                        entity_type=(
+                            "lead" if lead_id else ("agent" if agent_id else ("buyer" if buyer_id else None))
+                        ),
+                        entity_id=lead_id or agent_id or buyer_id,
+                        phone=dial_phone if "dial_phone" in locals() else to_number,
+                        reason=f"campaign_{reason}",
+                    )
+                except Exception:
+                    logger.exception("Failed to release unused campaign prefetch after %s", reason)
 
         async def _record_callback_attempt() -> None:
             if callback_obligation_ready and callback_obligation_id and call_sid:
@@ -1850,7 +1878,7 @@ class CallService:
                         "[BLOCKED] Outbound call rejected: organization mismatch (CallSid: %s)",
                         call_sid,
                     )
-                    await _release_cb_reservation("eligibility_org_mismatch")
+                    await _release_cb_reservation("eligibility_org_mismatch", release_prefetch=True)
                     return SCOPE_REJECT_TWIML
                 if entity_row is None and not to_number:
                     pass  # legacy unlinked fall-through
@@ -1867,21 +1895,21 @@ class CallService:
                     REASON_CAMPAIGN_RESTRICTED,
                 ):
                     logger.info("[BLOCKED] DNC/suppressed (CallSid: %s)", call_sid)
-                    await _release_cb_reservation("eligibility_blocked")
+                    await _release_cb_reservation("eligibility_blocked", release_prefetch=True)
                     return DNC_BLOCKED_TWIML
                 elif decision.reason != REASON_NOT_FOUND:
                     logger.info("[BLOCKED] Ineligible call target (CallSid: %s)", call_sid)
-                    await _release_cb_reservation("eligibility_ineligible")
+                    await _release_cb_reservation("eligibility_ineligible", release_prefetch=True)
                     return DNC_BLOCKED_TWIML
         elif entity_row is not None:
             # No dialable number on the resolved row: still honor hard flags.
             if entity_row.get("deleted_at"):
                 logger.info("[BLOCKED] Deleted call target (CallSid: %s)", call_sid)
-                await _release_cb_reservation("entity_deleted")
+                await _release_cb_reservation("entity_deleted", release_prefetch=True)
                 return DNC_BLOCKED_TWIML
             if entity_row.get("do_not_contact"):
                 logger.info("[BLOCKED] DNC (CallSid: %s)", call_sid)
-                await _release_cb_reservation("dnc_blocked")
+                await _release_cb_reservation("dnc_blocked", release_prefetch=True)
                 return DNC_BLOCKED_TWIML
 
         # Domain-scope backstop at dial time: list claiming and the dialer
@@ -1944,7 +1972,7 @@ class CallService:
             res_entity_id = lead_id or agent_id or buyer_id
             res_purpose = (
                 "callback" if callback_obligation_id
-                else ("campaign" if dial_mode == "queue" else "direct")
+                else ("campaign" if dial_mode in ("queue", "adhoc") else "direct")
             )
             initiation_sid = call_sid or f"preinit-{uuid.uuid4()}"
             try:
@@ -1981,6 +2009,51 @@ class CallService:
                 # call SID: never dial a second customer leg. Join the existing
                 # conference when the original request already created it.
                 return await self._duplicate_outbound_twiml(call_sid)
+
+            # Phase 2E correction: queue prefetch may be minutes old. Revalidate
+            # ordinary campaign/adhoc eligibility immediately before creating a
+            # call log or customer leg (SMS/callback holds, DNC/suppression,
+            # ownership reassignment, disqualification, other active holds).
+            # Deliberate direct calls and explicit callback returns are exempt
+            # from campaign queue holds (still governed by DNC/reservations).
+            if dial_mode in ("queue", "adhoc") and not callback_obligation_id:
+                from dialer.queue_eligibility import revalidate_campaign_dispatch
+
+                check_entity_type = (
+                    "lead" if lead_id else ("agent" if agent_id else ("buyer" if buyer_id else None))
+                )
+                check_entity_id = lead_id or agent_id or buyer_id
+                check = await revalidate_campaign_dispatch(
+                    db,
+                    entity_type=check_entity_type,
+                    entity_id=str(check_entity_id) if check_entity_id else None,
+                    phone=dial_phone,
+                    organization_id=res_org,
+                    operator_id=res_operator,
+                    operator_role=(scope_row or {}).get("role"),
+                    queue_mode=queue_mode,
+                    queue_owner_operator_id=queue_owner_operator_id,
+                    queue_list_id=queue_list_id,
+                    exclude_reservation_id=reservation_id,
+                )
+                if not check.get("allowed"):
+                    reason = str(check.get("reason") or "ineligible")
+                    detail = str(check.get("detail") or "This contact is no longer eligible for this queue.")
+                    logger.info(
+                        "[SKIPPED] Campaign dispatch blocked (%s, CallSid: %s)",
+                        reason, call_sid,
+                    )
+                    try:
+                        await reservation_service.release_unused_by_id(
+                            reservation_id, reason=f"campaign_ineligible:{reason}",
+                        )
+                    except Exception:
+                        logger.exception("Failed to release unused reservation after campaign skip")
+                    from xml.sax.saxutils import escape
+                    return (
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        f"<Response><Say>{escape(detail)}</Say><Hangup/></Response>"
+                    )
 
         # 4. Final Fallback if unlinked call
         if not caller_id:
@@ -4233,6 +4306,9 @@ class CallService:
         callback_obligation_id: str | None = None,
         to_number: str | None = None,
         dial_mode: str = "queue",
+        queue_mode: str | None = None,
+        queue_owner_operator_id: str | None = None,
+        queue_list_id: str | None = None,
     ) -> dict:
         """
         Simulated outbound call bootstrap for dev environments (no Twilio).
@@ -4312,6 +4388,17 @@ class CallService:
                             operator_id=callback_user["operator_id"],
                             reason="mock_eligibility_blocked",
                         )
+                    elif dial_mode in ("queue", "adhoc"):
+                        from dialer.queue_eligibility import release_unused_prefetch_reservation
+
+                        await release_unused_prefetch_reservation(
+                            self.db,
+                            operator_id=operator_id,
+                            entity_type=entity_kind,
+                            entity_id=entity_id,
+                            phone=callback_phone_value or entity_row.get("phone") or to_number,
+                            reason="campaign_mock_eligibility_blocked",
+                        )
                     raise CommunicationSuppressed(
                         decision.reason,
                         decision.detail,
@@ -4352,7 +4439,10 @@ class CallService:
                     call_sid=call_sid,
                     entity_type=("lead" if lead_id else ("agent" if agent_id else ("buyer" if buyer_id else None))),
                     entity_id=str(lead_id or agent_id or buyer_id) if (lead_id or agent_id or buyer_id) else None,
-                    purpose="callback" if callback_obligation_id else "direct",
+                    purpose=(
+                        "callback" if callback_obligation_id
+                        else ("campaign" if dial_mode in ("queue", "adhoc") else "direct")
+                    ),
                     obligation_id=callback_obligation_id,
                 )
                 if begin_mock["status"] not in ("initiated", "already_confirmed"):
@@ -4366,6 +4456,53 @@ class CallService:
                     reason="mock_reservation_conflict",
                 )
             raise
+
+        # Phase 2E correction: revalidate campaign/adhoc holds after the prefetch
+        # reservation transition and immediately before creating any call log /
+        # mock participant. Direct and callback-return calls are exempt from
+        # campaign queue holds. Legacy mock-only fixtures with no stored entity
+        # keep their dev behavior.
+        if (
+            dial_mode in ("queue", "adhoc")
+            and not callback_obligation_id
+            and entity_row is not None
+        ):
+            from dialer.queue_eligibility import revalidate_campaign_dispatch
+
+            op_row = await self.db.fetchrow(
+                """
+                SELECT id, role, organization_id FROM operators
+                WHERE (id = $1 OR LOWER(username) = LOWER($2)) AND deleted_at IS NULL
+                LIMIT 1
+                """,
+                str(operator_uuid or operator_id or ""), str(operator_id or ""),
+            )
+            check_entity_type = "lead" if lead_id else ("agent" if agent_id else "buyer")
+            check = await revalidate_campaign_dispatch(
+                self.db,
+                entity_type=check_entity_type,
+                entity_id=str(lead_id or agent_id or buyer_id),
+                phone=contact_phone,
+                organization_id=organization_id,
+                operator_id=str((op_row or {}).get("id") or operator_uuid or operator_id or ""),
+                operator_role=(op_row or {}).get("role"),
+                queue_mode=queue_mode,
+                queue_owner_operator_id=queue_owner_operator_id,
+                queue_list_id=queue_list_id,
+                exclude_reservation_id=(mock_reservation or {}).get("id"),
+            )
+            if not check.get("allowed"):
+                reason = str(check.get("reason") or "ineligible")
+                detail = str(check.get("detail") or "This contact is no longer eligible for this queue.")
+                if mock_reservation:
+                    try:
+                        await reservation_service.release_unused_by_id(
+                            mock_reservation["id"], reason=f"campaign_ineligible:{reason}",
+                        )
+                    except Exception:
+                        pass
+                logger.info("[SKIPPED] Mock campaign dispatch blocked (%s, CallSid: %s)", reason, call_sid)
+                raise CampaignDispatchSkipped(reason, detail)
         call_context = (
             "callback"
             if callback_obligation_id

@@ -99,6 +99,17 @@ async def cleanup(conn) -> None:
     await conn.execute("DELETE FROM leads WHERE id LIKE $1", like)
     await conn.execute("DELETE FROM agents WHERE id LIKE $1", like)
     await conn.execute("DELETE FROM buyers WHERE id LIKE $1", like)
+    # Also remove stray synthetic contacts created during manual QA
+    # (explicit "create contact" uses generated ids, not the QA prefix).
+    for table, name_col in (("leads", "owner_name"), ("agents", "full_name"), ("buyers", "full_name")):
+        try:
+            await conn.execute(
+                f"DELETE FROM {table} WHERE organization_id=$1 AND {name_col} LIKE 'QA Phase 2E%'",
+                ORG_ID,
+            )
+        except Exception:
+            pass
+    await conn.execute("DELETE FROM campaign_lists WHERE id LIKE $1", like)
     await conn.execute("DELETE FROM notifications WHERE entity_id LIKE $1 OR link LIKE $2", like, "%phase2e-qa-%")
 
 
@@ -296,6 +307,22 @@ async def main() -> None:
             """,
             f"{PREFIX}call-needs", "CA-phase2e-qa-needs", lead_needs,
             iso(now - timedelta(minutes=45)), ORG_ID, "+16155557001",
+        )
+        # Callback obligation for the same seller/phone so Calls → Resolve can
+        # demonstrate the contact-scoped SMS evidence picker against these messages.
+        callback_ob_id = f"{PREFIX}callback-sms-evidence"
+        await conn.execute(
+            """
+            INSERT INTO communication_obligations (
+                id, organization_id, kind, channel, state, phone_key, context_key,
+                contact_type, contact_id, origin, relationship_owner_id,
+                first_required_attention_at, last_activity_at,
+                source_count, attempt_count, created_at, updated_at
+            ) VALUES ($1,$2,'callback','call','needs_callback',$3,'',
+                      'lead',$4,'employee_created',$5,$6,$6,0,0,$6,$6)
+            """,
+            callback_ob_id, ORG_ID, phone_key("+16155557001"), lead_needs,
+            rep_a, now_iso,
         )
         await conn.execute(
             "INSERT INTO communication_notes (id, organization_id, conversation_id, obligation_id, author_operator_id, body, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
@@ -573,10 +600,62 @@ async def main() -> None:
             reason="spam", notes="Synthetic QA spam vendor",
         )
 
+        # ── Synthetic Directory campaigns for empty-state QA ────────────────
+        # Preserves the existing Phase 1 "QA Phase 1: Nashville Directory"
+        # scenario untouched; these are separate phase2e-qa-* campaigns.
+        synthetic_dir_list = f"{PREFIX}directory-mixed"
+        empty_campaign_list = f"{PREFIX}directory-empty"
+        for lid, name in (
+            (synthetic_dir_list, "QA Phase 2E Synthetic Directory (Mixed Eligibility)"),
+            (empty_campaign_list, "QA Phase 2E Empty Campaign (0 Agents)"),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO campaign_lists (
+                    id, name, created_at, organization_id, list_type,
+                    is_directory, auto_prune
+                ) VALUES ($1,$2,$3,$4,'AGENT',1,0)
+                """,
+                lid, name, now_iso, ORG_ID,
+            )
+        directory_agents = [
+            # (id, full_name, phone, owner, status, dnc)
+            (f"{PREFIX}agent-dir-eligible", "QA Phase 2E Directory Eligible", "+16155557101", None, "Cold", 0),
+            (f"{PREFIX}agent-dir-owned", "QA Phase 2E Directory Owned", "+16155557102", rep_a, "Cold", 0),
+            (f"{PREFIX}agent-dir-active", "QA Phase 2E Directory Active", "+16155557103", None, "Active", 0),
+            (f"{PREFIX}agent-dir-dnc", "QA Phase 2E Directory DNC", "+16155557104", None, "Cold", 1),
+            (f"{PREFIX}agent-dir-disqualified", "QA Phase 2E Directory Disqualified", "+16155557105", None, "Disqualified", 0),
+        ]
+        for aid, full_name, phone, owner, status, dnc in directory_agents:
+            await conn.execute(
+                """
+                INSERT INTO agents (
+                    id, full_name, phone, source, created_at, updated_at,
+                    organization_id, list_id, connection_status,
+                    do_not_contact, owner_operator_id, brokerage, phone_type,
+                    licensed_city, licensed_state
+                ) VALUES ($1,$2,$3,'phase2e_qa',$4,$4,$5,$6,$7,$8,$9,'QA Phase 2E Realty','directory','Nashville','TN')
+                """,
+                aid, full_name, phone, now_iso, ORG_ID, synthetic_dir_list,
+                status, dnc, owner,
+            )
+
         print(json.dumps({
             "seeded": True,
             "prefix": PREFIX,
             "conversations": 11,
+            "qa_directory_campaign": synthetic_dir_list,
+            "qa_empty_campaign": empty_campaign_list,
+            "qa_directory_expected": {
+                "scope_total": 5,
+                "eligible_shared_cold": 1,
+                "excluded": {
+                    "assigned_to_representative": 1,
+                    "established_relationship": 1,
+                    "suppressed": 1,
+                    "disqualified": 1,
+                },
+            },
             "accounts": ["admin", "phase2.qa.manager", "phase2.qa.rep.a", "phase2.qa.rep.b"],
             "password_source": "SEED_ADMIN_PASSWORD in backend/.env.test",
             "company_number": COMPANY_NUMBER,

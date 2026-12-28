@@ -685,3 +685,12 @@ class SmsWorkspaceContextResponse(SmsFlexibleResponse):
     notes: list[dict[str, Any]]
     recent_calls: list[dict[str, Any]]
     permissions: dict[str, Any]
+
+
+class SmsContactSearchResponse(SmsFlexibleResponse):
+    items: list[dict[str, Any]]
+    total: int
+
+
+class SmsContactMessagesResponse(SmsFlexibleResponse):
+    items: list[dict[str, Any]]

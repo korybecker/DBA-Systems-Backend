@@ -716,6 +716,26 @@ class MockDB:
             }
         if "FROM leads WHERE owner_phone = $1" in q or "FROM agents WHERE phone = $1" in q:
             return None
+        if q.startswith("SELECT id FROM communication_obligations WHERE kind = 'callback' AND state IN"):
+            phone = params[0] if params else None
+            org = params[1] if len(params) > 1 else None
+            for ob in self.communication_obligations.values():
+                if (ob.get("kind") == "callback" and ob.get("state") in ("needs_callback", "scheduled")
+                        and ob.get("phone_key") == phone
+                        and (not org or ob.get("organization_id") in (None, org))):
+                    return {"id": ob["id"]}
+            return None
+        if q.startswith("SELECT id FROM communication_obligations WHERE kind = 'message_response' AND state = 'needs_response'"):
+            phone = params[0] if params else None
+            org = params[1] if len(params) > 1 else None
+            for ob in self.communication_obligations.values():
+                if (ob.get("kind") == "message_response" and ob.get("state") == "needs_response"
+                        and ob.get("phone_key") == phone
+                        and (not org or ob.get("organization_id") in (None, org))):
+                    return {"id": ob["id"]}
+            return None
+        if q.startswith("SELECT 1 FROM active_call_sessions"):
+            return None
         if "SELECT id, organization_id FROM call_logs WHERE call_sid" in q:
             row = self.call_logs.get(str(params[0])) if hasattr(self, "call_logs") else None
             if row:

@@ -187,6 +187,7 @@ class Seed:
             )
             for table in ("leads", "buyers", "agents", "operators"):
                 await c.execute(f"DELETE FROM {table} WHERE organization_id = ANY($1::text[])", orgs)
+            await c.execute("DELETE FROM campaign_lists WHERE organization_id = ANY($1::text[])", orgs)
             await c.execute(
                 "UPDATE operators SET manager_id = NULL WHERE manager_id IN (SELECT id FROM operators WHERE organization_id = ANY($1::text[]))",
                 orgs,
