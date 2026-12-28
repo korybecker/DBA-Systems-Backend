@@ -16,8 +16,8 @@ MIGRATION_VERSION = 103
 MIGRATION_NAME = "phase2e_sms_foundations"
 
 
-def get_migration_sql() -> str:
-    return r"""
+def get_migration_sql() -> list[str]:
+    return [stmt.strip() for stmt in r"""
     -- ── Conversation interaction timestamps (response views/read models) ──
     ALTER TABLE sms_conversations
         ADD COLUMN IF NOT EXISTS last_inbound_at TEXT,
@@ -89,7 +89,7 @@ def get_migration_sql() -> str:
     WHERE c.id = agg.conversation_id;
 
     -- The normalized status keeps queued while a pre-dispatch claim is in
-    -- flight; provider_status preserves the raw Twilio lifecycle value.
+    -- flight, and provider_status preserves the raw Twilio lifecycle value.
     ALTER TABLE sms_messages DROP CONSTRAINT IF EXISTS sms_messages_status_check;
     ALTER TABLE sms_messages
         ADD CONSTRAINT sms_messages_status_check
@@ -216,4 +216,4 @@ def get_migration_sql() -> str:
         updated_by_operator_id TEXT,
         updated_at TEXT NOT NULL
     );
-    """
+    """.split(";") if stmt.strip()]
