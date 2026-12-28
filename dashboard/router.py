@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Request
 
-from core.deps import get_db, get_current_user
+from core.deps import get_db, require_admin
 from dashboard.schemas import DailyOffersResponse, MetricsResponse
 from dashboard.service import DashboardService
 
@@ -24,11 +24,11 @@ router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
 
 
 @router.get("/daily-offers")
-async def get_daily_offers(request: Request, current_user: dict = Depends(get_current_user)):
+async def get_daily_offers(request: Request, current_user: dict = Depends(require_admin)):
     """
-    GET /api/dashboard/daily-offers (DEPRECATED — use GET /api/dashboard/metrics)
+    GET /api/dashboard/daily-offers (DEPRECATED — use Phase 4 Performance).
 
-    Protected endpoint requiring JWT authentication.
+    Legacy org-wide target counter retained for administrator compatibility.
     """
     service = DashboardService(get_db(request))
     data = await service.get_daily_offers(organization_id=current_user.get("organization_id"))
@@ -36,12 +36,12 @@ async def get_daily_offers(request: Request, current_user: dict = Depends(get_cu
 
 
 @router.get("/metrics")
-async def get_metrics(request: Request, current_user: dict = Depends(get_current_user)):
+async def get_metrics(request: Request, current_user: dict = Depends(require_admin)):
     """
     GET /api/dashboard/metrics
 
-    Protected endpoint requiring JWT authentication.
-    Aggregated daily/monthly/yearly offer and contract counts.
+    Legacy organization-wide offer/contract counters. Phase 4 dashboards use
+    the role-scoped Performance endpoint instead; this endpoint is admin-only.
     """
     service = DashboardService(get_db(request))
     data = await service.get_metrics(organization_id=current_user.get("organization_id"))

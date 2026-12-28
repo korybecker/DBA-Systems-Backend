@@ -15,9 +15,20 @@ period math live in analytics/service.py.
 
 from __future__ import annotations
 
+from typing import Optional
+
 from fastapi import APIRouter, Depends, Request, Query
 
-from core.deps import get_db, get_current_user, get_scoped_operator_ids, require_manager_or_admin
+from core.deps import (
+    get_db,
+    get_current_user,
+    get_scoped_operator_ids,
+    require_admin,
+    require_manager_or_admin,
+)
+from core.phase4 import require_phase4
+from analytics.registry import registry_payload
+from analytics.settings import AnalyticsSettingsService
 from analytics.schemas import (
     ActivityResponse,
     FunnelResponse,
@@ -39,10 +50,10 @@ router = APIRouter(prefix="/api/analytics", tags=["analytics"])
 async def get_activity(
     request: Request,
     period: Period = Query("daily"),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_admin),
 ):
-    """Activity metrics: calls, offers, scheduling, sourcing for the period
-    (daily|weekly|monthly|yearly)."""
+    """Legacy org-wide activity metrics (admin only; Phase 4 Performance
+    provides scoped employee/manager views)."""
     service = AnalyticsService(get_db(request))
     data = await service.get_activity_by_period(
         period, organization_id=current_user.get("organization_id")
@@ -54,12 +65,9 @@ async def get_activity(
 async def get_funnel(
     request: Request,
     period: Period = Query("monthly"),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_admin),
 ):
-    """Pipeline funnel: stage entries, lane conversions, agent funnel, speed.
-
-    Every section uses the same period selector (today / this week / this month
-    / this year / all time), so the numbers line up across the page."""
+    """Legacy org-wide pipeline funnel (admin only)."""
     service = AnalyticsService(get_db(request))
     data = await service.get_funnel_by_period(
         period, organization_id=current_user.get("organization_id")
@@ -71,10 +79,9 @@ async def get_funnel(
 async def get_sources(
     request: Request,
     period: Period = Query("monthly"),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_admin),
 ):
-    """Source performance split by population: sellers, listings, and buyers, plus the
-    agent-source table."""
+    """Legacy org-wide source performance (admin only)."""
     service = AnalyticsService(get_db(request))
     data = await service.get_sources_by_period(
         period, organization_id=current_user.get("organization_id")
@@ -86,9 +93,9 @@ async def get_sources(
 async def get_operators(
     request: Request,
     period: Period = Query("weekly"),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_admin),
 ):
-    """Per-operator leaderboard: dials, conversations, follow-ups, offers, contracts."""
+    """Legacy org-wide per-operator leaderboard (admin only)."""
     service = AnalyticsService(get_db(request))
     data = await service.get_operators_by_period(
         period, organization_id=current_user.get("organization_id")
@@ -100,10 +107,9 @@ async def get_operators(
 async def get_outcome_metrics(
     request: Request,
     period: Period = Query("monthly"),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_admin),
 ):
-    """Phase 2D foundational outcome metrics with employee, ownership,
-    contact-type, and responsibility attribution (no dashboard redesign)."""
+    """Legacy org-wide outcome metrics (admin only)."""
     start, end = period_bounds(period)
     service = OutcomeMetricsService(get_db(request))
     data = await service.get_outcome_metrics(
@@ -141,12 +147,335 @@ async def get_team(
 async def get_messages_metrics(
     request: Request,
     period: Period = Query("monthly"),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_admin),
 ):
-    """Phase 2E foundational SMS metrics: activity/responsiveness/relationship/
-    business/safety attribution with documented definitions and denominators."""
+    """Legacy org-wide SMS metrics (admin only)."""
     service = MessageMetricsService(get_db(request))
     data = await service.get_messages_metrics(
         period, organization_id=current_user.get("organization_id")
     )
     return MessagesMetricsResponse(**data)
+
+
+@router.get("/registry", dependencies=[Depends(require_phase4)])
+async def get_metric_registry(current_user: dict = Depends(get_current_user)):
+    """Canonical Phase 4 metric/dimension catalog shared by all surfaces."""
+    return registry_payload()
+
+
+@router.get("/settings", dependencies=[Depends(require_phase4)])
+async def get_analytics_settings_endpoint(
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    """Organization analytics timezone, thresholds and cohort windows."""
+    service = AnalyticsSettingsService(get_db(request))
+    return await service.get(current_user.get("organization_id"))
+
+
+@router.put("/settings", dependencies=[Depends(require_phase4)])
+async def update_analytics_settings_endpoint(
+    request: Request,
+    payload: dict,
+    current_user: dict = Depends(require_admin),
+):
+    """Admin update for analytics timezone/thresholds/cohort windows."""
+    service = AnalyticsSettingsService(get_db(request))
+    org_id = current_user.get("organization_id")
+    if not org_id:
+        from fastapi import HTTPException, status
+        from core.errors import ERROR_BASE, problem
+
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=problem(
+                403,
+                f"{ERROR_BASE}/forbidden",
+                "Forbidden",
+                "An organization is required to update analytics settings.",
+                request.url.path,
+            ),
+        )
+    try:
+        return await service.update(
+            org_id,
+            payload or {},
+            current_user.get("operator_id"),
+        )
+    except ValueError as exc:
+        from fastapi import HTTPException, status
+        from core.errors import ERROR_BASE, problem
+
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=problem(
+                422,
+                f"{ERROR_BASE}/validation-error",
+                "Validation Error",
+                str(exc),
+                request.url.path,
+            ),
+        )
+
+
+async def _phase4_scope(db, current_user: dict) -> tuple[Optional[list[str]], bool, bool]:
+    """Resolve Phase 4 visible operator scope, retaining inactive reports."""
+    from core.deps import ROLE_ADMIN, ROLE_MANAGER
+    from core.errors import ERROR_BASE, problem
+    from fastapi import HTTPException
+
+    role = current_user.get("role")
+    org = current_user.get("organization_id")
+    actor_id = current_user.get("operator_id")
+    if role == ROLE_ADMIN:
+        return None, True, False
+    if role == ROLE_MANAGER:
+        rows = await db.fetch(
+            """
+            SELECT id FROM operators
+            WHERE manager_id = $1 AND deleted_at IS NULL
+              AND ($2::TEXT IS NULL OR organization_id = $2)
+            """,
+            actor_id, org,
+        )
+        return [actor_id] + [r["id"] for r in rows], False, True
+    if not actor_id:
+        raise HTTPException(
+            status_code=403,
+            detail=problem(
+                403, f"{ERROR_BASE}/forbidden", "Forbidden",
+                "Operator identity is required for performance analytics.",
+                "/api/analytics/performance",
+            ),
+        )
+    return [actor_id], False, False
+
+
+@router.get("/performance", dependencies=[Depends(require_phase4)], response_model=dict)
+async def get_phase4_performance(
+    request: Request,
+    period: str = Query("this_month"),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    operator_id: Optional[str] = Query(None),
+    current_user: dict = Depends(get_current_user),
+):
+    """Canonical role-aware performance scorecards (scoped to caller)."""
+    from analytics.performance import PerformanceAnalyticsService
+    from core.errors import ERROR_BASE, problem
+    from fastapi import HTTPException
+
+    db = get_db(request)
+    visible, is_admin, is_manager = await _phase4_scope(db, current_user)
+    service = PerformanceAnalyticsService(db)
+    try:
+        return await service.get_performance(
+            organization_id=current_user.get("organization_id"),
+            visible_operator_ids=visible,
+            selected_operator_id=operator_id,
+            is_admin=is_admin,
+            is_manager=is_manager,
+            period=period,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail=problem(403, f"{ERROR_BASE}/forbidden", "Forbidden", str(exc), request.url.path),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=problem(422, f"{ERROR_BASE}/validation-error", "Validation Error", str(exc), request.url.path),
+        )
+
+
+@router.get("/performance/drilldown", dependencies=[Depends(require_phase4)], response_model=dict)
+async def get_phase4_performance_drilldown(
+    request: Request,
+    metric: str = Query(...),
+    period: str = Query("this_month"),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    operator_id: Optional[str] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    current_user: dict = Depends(get_current_user),
+):
+    """Evidence-backed drilldown for a canonical metric (same scope rules)."""
+    from analytics.performance import PerformanceAnalyticsService
+    from core.errors import ERROR_BASE, problem
+    from fastapi import HTTPException
+
+    db = get_db(request)
+    visible, _, _ = await _phase4_scope(db, current_user)
+    service = PerformanceAnalyticsService(db)
+    try:
+        return await service.drilldown(
+            organization_id=current_user.get("organization_id"),
+            visible_operator_ids=visible,
+            selected_operator_id=operator_id,
+            metric=metric,
+            period=period,
+            start_date=start_date,
+            end_date=end_date,
+            limit=limit,
+            offset=offset,
+        )
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail=problem(403, f"{ERROR_BASE}/forbidden", "Forbidden", str(exc), request.url.path),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=problem(422, f"{ERROR_BASE}/validation-error", "Validation Error", str(exc), request.url.path),
+        )
+
+
+@router.get("/relationships", dependencies=[Depends(require_phase4)], response_model=dict)
+async def get_phase4_relationships(
+    request: Request,
+    period: str = Query("this_month"),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    operator_id: Optional[str] = Query(None),
+    current_user: dict = Depends(get_current_user),
+):
+    """Relationship development metrics (new/progressed/reactivated/overdue)."""
+    from analytics.performance import PerformanceAnalyticsService
+    from core.errors import ERROR_BASE, problem
+    from fastapi import HTTPException
+
+    db = get_db(request)
+    visible, is_admin, is_manager = await _phase4_scope(db, current_user)
+    service = PerformanceAnalyticsService(db)
+    try:
+        return await service.get_relationships(
+            organization_id=current_user.get("organization_id"),
+            visible_operator_ids=visible,
+            selected_operator_id=operator_id,
+            is_admin=is_admin,
+            is_manager=is_manager,
+            period=period,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail=problem(403, f"{ERROR_BASE}/forbidden", "Forbidden", str(exc), request.url.path),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=problem(422, f"{ERROR_BASE}/validation-error", "Validation Error", str(exc), request.url.path),
+        )
+
+
+@router.get("/workload/health", dependencies=[Depends(require_phase4)], response_model=dict)
+async def get_phase4_workload_health(
+    request: Request,
+    period: str = Query("this_month"),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    operator_id: Optional[str] = Query(None),
+    current_user: dict = Depends(get_current_user),
+):
+    """Scoped workload/neglect/overdue commitment health from canonical registry."""
+    from analytics.performance import PerformanceAnalyticsService
+    from core.errors import ERROR_BASE, problem
+    from fastapi import HTTPException
+
+    db = get_db(request)
+    visible, is_admin, is_manager = await _phase4_scope(db, current_user)
+    service = PerformanceAnalyticsService(db)
+    try:
+        return await service.get_workload_health(
+            organization_id=current_user.get("organization_id"),
+            visible_operator_ids=visible,
+            selected_operator_id=operator_id,
+            is_admin=is_admin,
+            is_manager=is_manager,
+            period=period,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail=problem(403, f"{ERROR_BASE}/forbidden", "Forbidden", str(exc), request.url.path),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=problem(422, f"{ERROR_BASE}/validation-error", "Validation Error", str(exc), request.url.path),
+        )
+
+
+@router.get("/campaigns", dependencies=[Depends(require_phase4)], response_model=dict)
+async def get_phase4_campaigns(
+    request: Request,
+    period: str = Query("this_month"),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    domain: Optional[str] = Query(None),
+    current_user: dict = Depends(require_admin),
+):
+    """Organization-wide campaign/source/market acquisition effectiveness."""
+    from analytics.performance import PerformanceAnalyticsService
+    from core.errors import ERROR_BASE, problem
+    from fastapi import HTTPException
+
+    service = PerformanceAnalyticsService(get_db(request))
+    try:
+        return await service.get_campaigns(
+            organization_id=current_user.get("organization_id"),
+            period=period, start_date=start_date, end_date=end_date, domain=domain,
+        )
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail=problem(403, f"{ERROR_BASE}/forbidden", "Forbidden", str(exc), request.url.path),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=problem(422, f"{ERROR_BASE}/validation-error", "Validation Error", str(exc), request.url.path),
+        )
+
+
+@router.get("/cohorts", dependencies=[Depends(require_phase4)], response_model=dict)
+async def get_phase4_cohorts(
+    request: Request,
+    period: str = Query("this_month"),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    window_days: Optional[int] = Query(None),
+    domain: Optional[str] = Query(None),
+    current_user: dict = Depends(require_admin),
+):
+    """Separate acquisition-cohort effectiveness with observation windows."""
+    from analytics.performance import PerformanceAnalyticsService
+    from core.errors import ERROR_BASE, problem
+    from fastapi import HTTPException
+
+    service = PerformanceAnalyticsService(get_db(request))
+    try:
+        return await service.get_cohorts(
+            organization_id=current_user.get("organization_id"),
+            period=period, start_date=start_date, end_date=end_date,
+            window_days=window_days, domain=domain,
+        )
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail=problem(403, f"{ERROR_BASE}/forbidden", "Forbidden", str(exc), request.url.path),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=problem(422, f"{ERROR_BASE}/validation-error", "Validation Error", str(exc), request.url.path),
+        )

@@ -35,9 +35,22 @@ def continuous_allocation_flag_enabled() -> bool:
     return _env_bool("PHASE3_CONTINUOUS_ALLOCATION_ENABLED", True)
 
 
+def phase4_enabled() -> bool:
+    """Phase 4 performance analytics + deal lifecycle workflows.
+
+    Off by default so deploying code and migration 110 does not activate the
+    new workflows in production before explicit enablement.
+    """
+    return _env_bool("PHASE4_ENABLED", False)
+
+
 def phase3_flags() -> dict:
     return {
         "inventory_allocation": inventory_allocation_enabled(),
         "work_queues": work_queues_enabled(),
         "continuous_allocation": continuous_allocation_flag_enabled(),
     }
+
+
+def phase4_flags() -> dict:
+    return {"phase4": phase4_enabled()}

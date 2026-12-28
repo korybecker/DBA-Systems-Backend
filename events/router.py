@@ -255,14 +255,105 @@ async def update_event(
     data: UpdateEventRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    """PATCH /api/events/{id} - Update event notes or time."""
+    """PATCH /api/events/{id} - Update event notes, time, or lifecycle."""
     service = EventService(get_db(request))
+    existing = await service._fetch_event(
+        event_id,
+        organization_id=current_user.get("organization_id"),
+        **_event_scope_kwargs(current_user),
+    )
+    if not existing:
+        raise not_found("Event not found", f"/api/events/{event_id}")
+    _require_event_domain_scope(
+        request, current_user,
+        lead_id=existing.get("lead_id"),
+        agent_id=existing.get("agent_id"),
+        buyer_id=existing.get("buyer_id"),
+    )
+
+    # Phase 4C authorization: appointment completion/correction is limited to
+    # the assigned/booked/conducting employee (or creator) and manager/admin.
+    # Follow-up and callback events keep their existing domain-scope mutation
+    # behavior (legacy tests and workflows depend on it).
+    is_appointment_event = str(existing.get("event_purpose") or "follow_up") == "appointment"
+    touches_appointment_outcome = bool(
+        is_appointment_event
+        and (
+            data.status in ("Completed", "No Show")
+            or data.conducted_by_operator_id is not None
+            or data.completion_evidence_type is not None
+            or data.completion_evidence_id is not None
+            or data.event_time is not None
+        )
+    )
+    role = current_user.get("role")
+    is_privileged = role in ("admin", "manager")
+    if touches_appointment_outcome and not is_privileged:
+        actor_id = current_user.get("operator_id")
+        username = current_user.get("username") or current_user.get("sub")
+        allowed_ids = {
+            existing.get("assigned_operator_id"),
+            existing.get("booked_by_operator_id"),
+            existing.get("conducted_by_operator_id"),
+            existing.get("completed_by_operator_id"),
+        }
+        allowed_usernames = {existing.get("operator_id")}
+        if actor_id not in allowed_ids and username not in allowed_usernames:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=create_problem_detail(
+                    403,
+                    "https://dba-system.example.com/errors/forbidden",
+                    "Forbidden",
+                    "Only the assigned, booking, or conducting employee, a manager, or an administrator may complete, reschedule, or correct this appointment.",
+                    request.url.path,
+                ),
+            )
+
+    if (
+        is_appointment_event
+        and data.status in ("Completed", "No Show")
+        and data.status != existing.get("status")
+    ):
+        has_note = bool(data.notes and data.notes.strip())
+        has_evidence = bool(
+            (data.completion_evidence_type and data.completion_evidence_id)
+            or (
+                existing.get("completion_evidence_type")
+                and existing.get("completion_evidence_id")
+            )
+        )
+        if not (has_note or has_evidence):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=create_problem_detail(
+                    422,
+                    "https://dba-system.example.com/errors/validation-error",
+                    "Outcome note or evidence required",
+                    "Marking an appointment Completed or No Show requires a brief outcome note or linked evidence.",
+                    request.url.path,
+                ),
+            )
+
     try:
         event = await service.update_event(
             event_id, data, organization_id=current_user.get("organization_id"),
             actor_operator_id=current_user.get("operator_id"),
             **_event_scope_kwargs(current_user),
         )
+    except EventValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                422,
+                "https://dba-system.example.com/errors/validation",
+                "Input Validation Failed",
+                str(exc),
+                request.url.path,
+            ),
+        ) from exc
+    except EventAssigneeUnavailableError as exc:
+        raise not_found(str(exc), request.url.path) from exc
     except (ObligationConflict, ObligationForbidden, ObligationInvalid) as exc:
         raise _callback_exception_to_http(exc, f"/api/events/{event_id}") from exc
 

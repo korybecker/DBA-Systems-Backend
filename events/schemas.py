@@ -204,6 +204,12 @@ class UpdateEventRequest(BaseModel):
         None, max_length=80,
         description="IANA timezone for converting local event_time to a callback UTC deadline",
     )
+    # Phase 4C appointment integrity: conducting employee and outcome evidence
+    # are distinct from the completion-recording actor (completed_by).
+    conducted_by_operator_id: Optional[str] = None
+    completion_evidence_type: Optional[str] = None
+    completion_evidence_id: Optional[str] = None
+    reschedule_reason: Optional[str] = Field(None, max_length=500)
 
     @field_validator("status")
     @classmethod
@@ -255,6 +261,10 @@ class EventResponse(BaseModel):
     rescheduled_at: Optional[str] = None
     reschedule_count: Optional[int] = None
     no_show_at: Optional[str] = None
+    conducted_by_operator_id: Optional[str] = None
+    no_show_by_operator_id: Optional[str] = None
+    completion_evidence_type: Optional[str] = None
+    completion_evidence_id: Optional[str] = None
 
     @field_validator("recurrence_weekdays", mode="before")
     @classmethod

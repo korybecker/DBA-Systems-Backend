@@ -567,7 +567,7 @@ class FakeResend:
 
     async def send_html(self, to_email, subject, html_body, from_email=None,
                         reply_to=None, attachments=None):
-        self.sent.append({"to": to_email, "subject": subject, "from_email": from_email})
+        self.sent.append({"to": to_email, "subject": subject, "from_email": from_email, "html_body": html_body})
         return {"id": f"mock_{to_email}", "status": "SENT"}
 
 
@@ -655,20 +655,31 @@ async def test_dispatch_monthly_financial_summary(monkeypatch):
                 "meta_configured": True, "meta_stale": False, "meta_synced_at": None,
             }
 
-    class FakeDashboardService:
+    class FakePerformanceAnalyticsService:
         def __init__(self, conn):
             self.conn = conn
 
-        async def get_metrics(self, org_id):
+        async def get_performance(self, **kwargs):
             return {
-                "offers": {"monthly": {"count": 4}},
-                "contracts": {"monthly": {"count": 1}},
+                "period": {"start_date": "2026-08-01", "end_date": "2026-08-31"},
+                "people": [],
+                "aggregate": {
+                    "raw_counts": {
+                        "offers_submitted": 4, "contracts_signed": 1,
+                        "acquisition_contract_value_cents": 15000000,
+                        "assignments_secured": 1, "deals_closed": 1,
+                        "actual_assignment_fee_cents": 950000,
+                        "funds_received_cents": 700000,
+                        "outstanding_receivables_cents": 250000,
+                        "deal_gross_profit_cents": 900000,
+                    },
+                },
             }
 
     fake = FakeResend()
     monkeypatch.setattr(reports_tasks, "ResendService", lambda: fake)
     monkeypatch.setattr(reports_tasks, "BillingService", FakeBillingService)
-    monkeypatch.setattr(reports_tasks, "DashboardService", FakeDashboardService)
+    monkeypatch.setattr(reports_tasks, "PerformanceAnalyticsService", FakePerformanceAnalyticsService)
 
     summary = await reports_tasks.dispatch_report("monthly_financial_summary", db)
 
@@ -677,7 +688,11 @@ async def test_dispatch_monthly_financial_summary(monkeypatch):
     subject = fake.sent[0]["subject"]
     assert "Driven By Assets" in subject
     assert "Financial Summary" in subject
-    # Contract revenue proxy lead contributed; org row stamped.
+    body = fake.sent[0]["html_body"]
+    assert "Acquisition contract value (purchase price)" in body
+    assert "Contract revenue proxy" not in body
+    assert "$9,500" in body
+    # Org row stamped.
     assert db._find_subscription("org-1", "monthly_financial_summary")["last_sent_at"] is not None
 
 
@@ -690,22 +705,46 @@ async def test_dispatch_unknown_report_type_is_noop():
 
 
 @pytest.mark.asyncio
-async def test_weekly_team_performance_includes_buyer_dial_breakdown():
+async def test_weekly_team_performance_uses_canonical_metrics(monkeypatch):
     class TeamReportDB:
+        async def fetchrow(self, query, *params):
+            return None
+
         async def fetch(self, query, *params):
-            q = " ".join(query.split())
-            if "SELECT id, username, first_name, last_name FROM operators" in q:
-                return [{"id": "op-1", "username": "rep",
-                         "first_name": "Riley", "last_name": "Rep"}]
-            if "COUNT(*) AS dials_count" in q:
-                return [{"operator_id": "rep", "dials_count": 5,
-                         "buyer_dials_count": 2, "talk_time_seconds": 130}]
             return []
 
+    class FakePerformanceAnalyticsService:
+        def __init__(self, conn):
+            self.conn = conn
+
+        async def get_performance(self, **kwargs):
+            def metric(key, value, unit="count"):
+                return {"key": key, "label": key, "value": value, "unit": unit, "available": True}
+            return {
+                "period": {"start_date": "2026-12-21", "end_date": "2026-12-27"},
+                "people": [{
+                    "operator_id": "op-1", "name": "Riley Rep", "is_active": True,
+                    "metrics": {
+                        "activity": {
+                            "valid_attempts": metric("valid_attempts", 5),
+                            "human_contacts": metric("human_contacts", 3),
+                            "meaningful_conversations": metric("meaningful_conversations", 2),
+                            "appointments_booked": metric("appointments_booked", 1),
+                            "talk_time_seconds": metric("talk_time_seconds", 130, "seconds"),
+                        },
+                        "results": {"contracts_signed": metric("contracts_signed", 1)},
+                    },
+                }],
+            }
+
+    monkeypatch.setattr(reports_tasks, "PerformanceAnalyticsService", FakePerformanceAnalyticsService)
     subject, html_body = await reports_tasks._build_weekly_team_performance(
         TeamReportDB(), "org-1", "Test Org"
     )
     assert "Team Performance" in subject
-    assert "<th>Buyer Dials</th>" in html_body
-    assert ">2</td>" in html_body
+    assert "<th>Valid Attempts</th>" in html_body
+    assert "<th>Contracts Secured</th>" in html_body
+    assert ">5</td>" in html_body
+    assert ">3</td>" in html_body
     assert "2:10" in html_body
+    assert "Buyer Dials" not in html_body

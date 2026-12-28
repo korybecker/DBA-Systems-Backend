@@ -84,6 +84,21 @@ class CalendarDayItem(BaseModel):
     recurrence_times: Optional[dict[str, str]] = Field(None, description="ISO weekday -> HH:MM times")
     recurrence_until: Optional[str] = Field(None, description="Inclusive end date, or null for indefinite")
     recurrence_canceled_at: Optional[str] = Field(None, description="Set when the whole series is canceled")
+    # Phase 4C appointment taxonomy and attribution.
+    event_purpose: Optional[str] = Field(None, description="follow_up, appointment, or callback")
+    booked_by_operator_id: Optional[str] = Field(None, description="Operator UUID who booked the event")
+    booked_by_operator_name: Optional[str] = Field(None, description="Display name of booking operator")
+    booked_at: Optional[str] = Field(None, description="Booking timestamp")
+    assigned_at: Optional[str] = Field(None, description="Assignment timestamp")
+    completed_at: Optional[str] = Field(None, description="Completion timestamp")
+    no_show_at: Optional[str] = Field(None, description="No-show timestamp")
+    rescheduled_at: Optional[str] = Field(None, description="Latest reschedule timestamp")
+    reschedule_count: Optional[int] = Field(None, description="Reschedule count")
+    conducted_by_operator_id: Optional[str] = Field(None, description="Conducting employee UUID")
+    conducted_by_operator_name: Optional[str] = Field(None, description="Display name of conducting employee")
+    no_show_by_operator_id: Optional[str] = Field(None, description="Employee who recorded no-show")
+    completion_evidence_type: Optional[str] = Field(None, description="Linked outcome evidence type")
+    completion_evidence_id: Optional[str] = Field(None, description="Linked outcome evidence reference")
 
     @field_validator("recurrence_weekdays", "recurrence_times", mode="before")
     @classmethod

@@ -231,6 +231,10 @@ async def _save_affiliations(
     departments: list[str],
     responsibilities: list[str],
     now: str,
+    *,
+    organization_id: Optional[str] = None,
+    changed_by_operator_id: Optional[str] = None,
+    change_source: str = "admin_update",
 ) -> None:
     await conn.execute(
         "UPDATE operators SET primary_department = $1 WHERE id = $2",
@@ -255,6 +259,23 @@ async def _save_affiliations(
             "VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
             [(operator_id, resp_id, now) for resp_id in responsibilities],
         )
+    # Phase 4A: persist prospective role-history snapshot for event-time
+    # grouping. Existing configuration is never retroactively attributed to
+    # prior activity.
+    from core.role_history import record_role_snapshot
+
+    await record_role_snapshot(
+        conn,
+        organization_id=organization_id,
+        operator_id=operator_id,
+        primary_department=primary_department,
+        departments=departments,
+        responsibilities=responsibilities,
+        changed_by_operator_id=changed_by_operator_id,
+        change_source=change_source,
+        effective_from=now,
+        force=False,
+    )
 
 
 # Administrative fields whose changes are recorded in admin_audit_log
@@ -650,6 +671,9 @@ class AdminService:
                     resolved_departments,
                     resolved_responsibilities,
                     now,
+                    organization_id=organization_id,
+                    changed_by_operator_id=created_by_operator_id,
+                    change_source="employee_create",
                 )
                 if program_ids:
                     # New employee accounts are enrolled in mandatory training
@@ -1027,6 +1051,9 @@ class AdminService:
                         resolved_depts,
                         resolved_resps,
                         now_iso,
+                        organization_id=emp.get("organization_id") or organization_id,
+                        changed_by_operator_id=requesting_admin_id,
+                        change_source="admin_update",
                     )
                     audit_changes_affiliations = {
                         "primary_department": {

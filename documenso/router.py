@@ -153,7 +153,10 @@ async def draft_offer(
     _assert_can_customize(req, current_user, request.url.path)
     try:
         return await service.send_draft_offer(
-            req, organization_id=current_user.get("organization_id")
+            req,
+            organization_id=current_user.get("organization_id"),
+            operator_id=current_user.get("operator_id"),
+            operator_username=current_user.get("sub"),
         )
     except OfferError as e:
         _raise_offer_error(e, request.url.path)
