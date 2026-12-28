@@ -1,4 +1,4 @@
-"""
+﻿"""
 backend/analytics/performance.py
 
 Canonical Phase 4 performance analytics service.
@@ -124,6 +124,8 @@ COUNT_KEYS: tuple[str, ...] = (
     "deal_fell_through",
     "closings_coordinated",
     "on_time_closings",
+    "late_closings",
+    "unknown_target_closings",
     "buyer_assignment_price_cents",
     "expected_assignment_fee_cents",
     "actual_assignment_fee_cents",
@@ -174,6 +176,48 @@ def _empty_counts() -> dict[str, int]:
     return {key: 0 for key in COUNT_KEYS}
 
 
+COMPACT_TEAM_PERSON_METRIC_KEYS: dict[str, tuple[str, ...]] = {
+    "activity": (
+        "valid_attempts", "human_contacts", "meaningful_conversations",
+        "appointments_booked", "appointments_completed",
+    ),
+    "results": (
+        "contracts_signed", "assignments_secured", "deals_closed",
+        "actual_assignment_fee_cents",
+    ),
+    "workload": ("overdue_commitments_total",),
+}
+
+
+def _strip_metric_descriptions(metrics: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Descriptions live in /api/analytics/registry; omit repeated strings from
+    large per-person performance responses to keep payloads small."""
+    if not metrics:
+        return metrics
+    for group in metrics.values():
+        if isinstance(group, dict):
+            for metric in group.values():
+                if isinstance(metric, dict):
+                    metric.pop("description", None)
+    return metrics
+
+
+def _compact_person_metrics(metrics: dict[str, Any], sections: set[str]) -> dict[str, Any]:
+    result = {
+        group_key: {
+            key: metrics[group_key][key]
+            for key in keys
+            if group_key in metrics and key in metrics[group_key]
+        }
+        for group_key, keys in COMPACT_TEAM_PERSON_METRIC_KEYS.items()
+    }
+    if "relationships" in sections and "relationships" in metrics:
+        result["relationships"] = metrics["relationships"]
+    if "workload" in sections and "workload" in metrics:
+        result["workload"] = metrics["workload"]
+    return result
+
+
 def _parse_dt(value: Any) -> Optional[datetime]:
     if not value:
         return None
@@ -219,7 +263,7 @@ class PerformanceAnalyticsService:
     def __init__(self, db: Any):
         self.db = db
 
-    # ── Scope resolution ───────────────────────────────────────────────────
+    # â”€â”€ Scope resolution â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     async def _resolve_people(
         self,
         organization_id: Optional[str],
@@ -275,7 +319,7 @@ class PerformanceAnalyticsService:
                 result[key] = row["id"]
         return result
 
-    # ── Fact collection ────────────────────────────────────────────────────
+    # â”€â”€ Fact collection â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     async def _collect(
         self,
         *,
@@ -286,6 +330,7 @@ class PerformanceAnalyticsService:
         settings: dict[str, Any],
         username_map: dict[str, str],
         whole_org: bool = False,
+        sections: Optional[set[str]] = None,
     ) -> dict[str, Any]:
         people_ids = [p["id"] for p in people]
         people_set = set(people_ids)
@@ -345,1505 +390,1598 @@ class PerformanceAnalyticsService:
             bucket = role_counts[actor_id].setdefault(role, _empty_counts())
             bucket[key] = bucket.get(key, 0) + amount
 
-        # ── Calls ──────────────────────────────────────────────────────────
-        call_rows = await self.db.fetch(
-            """
-            SELECT id, call_sid, created_at, direction, duration, disposition,
-                   business_outcome, outcome_state, outbound_dispatch_state,
-                   provider_status, initiated_by_operator_id,
-                   answered_by_operator_id, operator_id AS legacy_operator_id,
-                   lead_id, agent_id, buyer_id
-            FROM call_logs
-            WHERE organization_id = $1
-              AND CAST(created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-              AND CAST(created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-            """,
-            organization_id,
-            period.start,
-            period.end,
-        )
-        attempted_contacts: dict[str, set[str]] = {oid: set() for oid in people_ids}
-
-        def call_actor(row: dict[str, Any]) -> Optional[str]:
-            if str(row.get("direction") or "").lower() == "inbound":
-                structured = row.get("answered_by_operator_id")
-            else:
-                structured = row.get("initiated_by_operator_id")
-                if structured is None:
-                    structured = row.get("answered_by_operator_id")
-            # Structured actor columns are authoritative when present. A
-            # structured actor outside the visible scope must NOT fall back to
-            # the legacy username column (which could resolve to another
-            # person or become scope-dependent).
-            if structured is not None:
-                return structured if structured in people_set else None
-            legacy = str(row.get("legacy_operator_id") or "").strip().lower()
-            if legacy:
-                mapped = username_map.get(legacy)
-                if mapped in people_set:
-                    return mapped
-            return None
-
-        def call_entity(row: dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
-            if row.get("lead_id"):
-                return "lead", row["lead_id"]
-            if row.get("agent_id"):
-                return "agent", row["agent_id"]
-            if row.get("buyer_id"):
-                return "buyer", row["buyer_id"]
-            return None, None
-
-        now_dt = now
-        cutoff_7d = (now - timedelta(days=7)).isoformat()
+        active_sections = set(sections) if sections is not None else {
+            "scorecards", "workload", "relationships", "data_quality"
+        }
         human_call_ids: dict[str, set[str]] = {oid: set() for oid in people_ids}
-        for raw in call_rows:
-            row = dict(raw)
-            actor = call_actor(row)
-            at = row.get("created_at")
-            direction = str(row.get("direction") or "").lower()
-            outcome = str(row.get("business_outcome") or "").strip().lower()
-            outcome_state = str(row.get("outcome_state") or "").strip().lower()
-            dispatch = str(row.get("outbound_dispatch_state") or "").strip().lower()
-            provider = str(row.get("provider_status") or "").strip().lower()
-            duration = int(row.get("duration") or 0)
+        dedup_counts: Optional[dict[str, int]] = None
+        org_milestone_counts: dict[str, int] = {}
+        assisted_bookers = None
+        workload_counts: dict[str, dict[str, int]] = {oid: _empty_counts() for oid in people_ids}
+        scope_ops_counts: dict[str, int] = {}
 
-            if direction == "inbound":
-                if not actor:
-                    continue
-                is_answered = provider not in ("missed", "failed", "canceled", "no_answer", "busy")
-                if is_answered and provider != "missed":
-                    apply(actor, at, "inbound_calls_answered")
-                    if duration > 0:
-                        apply(actor, at, "talk_time_seconds", duration)
-                    add_evidence("inbound_calls_answered", {
-                        "operator_id": actor, "occurred_at": at, "entity_type": "call",
-                        "entity_id": row["id"], "label": f"Inbound call handled ({duration}s)",
-                        "source_type": "call_log", "source_id": row["id"],
-                    })
-                continue
-
-            if direction != "outbound":
-                continue
-
-            technical = (
-                dispatch == "failed"
-                or provider in ("failed", "canceled")
-                or outcome == "failed"
+        if "scorecards" in active_sections:
+            # â”€â”€ Calls â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+            call_rows = await self.db.fetch(
+                """
+                SELECT id, call_sid, created_at, direction, duration, disposition,
+                       business_outcome, outcome_state, outbound_dispatch_state,
+                       provider_status, initiated_by_operator_id,
+                       answered_by_operator_id, operator_id AS legacy_operator_id,
+                       lead_id, agent_id, buyer_id
+                FROM call_logs
+                WHERE organization_id = $1
+                  AND CAST(created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                """,
+                organization_id,
+                period.start,
+                period.end,
             )
-            pending = (
-                dispatch in ("initiating", "dispatching", "uncertain", "interrupted")
-                or provider in ("queued", "initiated", "ringing", "in_progress", "accepted")
-            )
-            if technical:
-                if actor:
-                    apply(actor, at, "technical_failures")
-                    add_evidence("technical_failures", {
-                        "operator_id": actor, "occurred_at": at, "entity_type": "call",
-                        "entity_id": row["id"], "label": "Technical provider failure",
-                        "source_type": "call_log", "source_id": row["id"],
-                    })
-                continue
-            if pending:
-                if actor:
-                    apply(actor, at, "pending_dispatches")
-                    add_evidence("pending_dispatches", {
-                        "operator_id": actor, "occurred_at": at, "entity_type": "call",
-                        "entity_id": row["id"], "label": f"Pending/uncertain dispatch ({dispatch or provider})",
-                        "source_type": "call_log", "source_id": row["id"],
-                    })
-                continue
+            attempted_contacts: dict[str, set[str]] = {oid: set() for oid in people_ids}
 
-            if not actor:
-                if whole_org:
-                    unattributed["calls"] += 1
-                continue
-            apply(actor, at, "valid_attempts")
-            entity_type, entity_id = call_entity(row)
-            if entity_id:
-                attempted_contacts[actor].add(f"{entity_type}:{entity_id}")
-            if duration > 0:
-                apply(actor, at, "talk_time_seconds", duration)
-            add_evidence("valid_attempts", {
-                "operator_id": actor, "occurred_at": at, "entity_type": entity_type or "call",
-                "entity_id": entity_id or row["id"],
-                "label": f"Outbound attempt ({outcome or 'outcome pending'})",
-                "source_type": "call_log", "source_id": row["id"],
-            })
-
-            legacy_era = outcome_state == "not_required" and not outcome
-            if legacy_era:
-                apply(actor, at, "legacy_attempts")
-                disposition_text = str(row.get("disposition") or "").strip().lower()
-                negative_tokens = (
-                    "no answer", "no_answer", "noanswer", "voicemail",
-                    "left message", "busy", "wrong", "disconnected",
-                    "failed", "machine", "hung up", "not answered",
-                )
-                human_dispositions = (
-                    "answered", "spoke", "interested", "not interested",
-                    "callback", "do not call", "hot lead", "warm lead",
-                )
-                if any(tok in disposition_text for tok in negative_tokens):
-                    legacy_human = False
-                else:
-                    legacy_human = (
-                        duration > 30
-                        or any(tok in disposition_text for tok in human_dispositions)
-                    )
-                if legacy_human:
-                    apply(actor, at, "legacy_human_contacts_estimate")
-                continue
-
-            if outcome_state == "required" and not outcome:
-                # Pending post-call outcome: attempted call but not a
-                # finalized outcome and not successful contact.
-                apply(actor, at, "pending_outcomes")
-                apply(actor, at, "calls_missing_outcome")
-                continue
-
-            if outcome_state not in ("recorded", "") and not outcome:
-                apply(actor, at, "pending_outcomes")
-                continue
-
-            apply(actor, at, "finalized_attempts")
-            apply(actor, at, "structured_attempts")
-            if outcome and outcome not in ("failed",):
-                apply(actor, at, "completed_outreach")
-                add_evidence("completed_outreach", {
-                    "operator_id": actor, "occurred_at": at,
-                    "entity_type": entity_type or "call", "entity_id": entity_id or row["id"],
-                    "label": f"Outcome: {outcome.replace('_', ' ')}",
-                    "source_type": "call_log", "source_id": row["id"],
-                })
-            if outcome in HUMAN_OUTCOMES:
-                apply(actor, at, "human_contacts")
-                human_call_ids[actor].add(str(row["id"]))
-                if entity_type == "buyer":
-                    apply(actor, at, "buyer_human_contacts")
-                add_evidence("human_contacts", {
-                    "operator_id": actor, "occurred_at": at,
-                    "entity_type": entity_type or "call", "entity_id": entity_id or row["id"],
-                    "label": f"Human contact: {outcome.replace('_', ' ')}",
-                    "source_type": "call_log", "source_id": row["id"],
-                })
-
-        for oid, contacts in attempted_contacts.items():
-            overall[oid]["contacts_worked"] = len(contacts)
-            for role in role_seen[oid] or {ROLE_UNSPECIFIED}:
-                bucket = role_counts[oid].setdefault(role, _empty_counts())
-                bucket["contacts_worked"] = len(contacts)
-
-        # ── 1:1 SMS ────────────────────────────────────────────────────────
-        sms_rows = await self.db.fetch(
-            """
-            SELECT id, created_at, sender_operator_id, origin, is_batch,
-                   batch_id, conversation_id
-            FROM sms_messages
-            WHERE organization_id = $1
-              AND direction = 'outbound'
-              AND COALESCE(is_batch, 0) = 0
-              AND COALESCE(origin, 'manual') NOT IN ('automated', 'workflow', 'system')
-              AND COALESCE(status, '') IN ('sent', 'delivered')
-              AND COALESCE(provider_status, '') NOT IN ('failed', 'undelivered')
-              AND CAST(created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-              AND CAST(created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-            """,
-            organization_id,
-            period.start,
-            period.end,
-        )
-        for raw in sms_rows:
-            row = dict(raw)
-            actor = row.get("sender_operator_id")
-            if actor in people_set:
-                apply(actor, row.get("created_at"), "sms_1to1_sent")
-
-        # ── Meaningful conversations ───────────────────────────────────────
-        mi_rows = await self.db.fetch(
-            """
-            SELECT mi.id, mi.entity_type, mi.entity_id, mi.source_type,
-                   mi.source_id, mi.logged_by_operator_id, mi.occurred_at,
-                   cl.direction AS call_direction,
-                   cl.initiated_by_operator_id, cl.answered_by_operator_id,
-                   cl.operator_id AS legacy_operator_id, cl.lead_id,
-                   cl.agent_id, cl.buyer_id
-            FROM contact_meaningful_interactions mi
-            LEFT JOIN call_logs cl
-              ON mi.source_type = 'call' AND cl.id = mi.source_id
-            WHERE mi.organization_id = $1
-              AND CAST(mi.occurred_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-              AND CAST(mi.occurred_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-            """,
-            organization_id,
-            period.start,
-            period.end,
-        )
-        meaningful_human_seen: set[tuple[str, str]] = set()
-        for raw in mi_rows:
-            row = dict(raw)
-            actor = None
-            basis = "recorded"
-            if row.get("source_type") == "call":
-                if str(row.get("call_direction") or "").lower() == "inbound":
+            def call_actor(row: dict[str, Any]) -> Optional[str]:
+                if str(row.get("direction") or "").lower() == "inbound":
                     structured = row.get("answered_by_operator_id")
                 else:
                     structured = row.get("initiated_by_operator_id")
                     if structured is None:
                         structured = row.get("answered_by_operator_id")
+                # Structured actor columns are authoritative when present. A
+                # structured actor outside the visible scope must NOT fall back to
+                # the legacy username column (which could resolve to another
+                # person or become scope-dependent).
                 if structured is not None:
-                    actor = structured
-                else:
-                    legacy = str(row.get("legacy_operator_id") or "").strip().lower()
-                    actor = username_map.get(legacy) if legacy else None
+                    return structured if structured in people_set else None
+                legacy = str(row.get("legacy_operator_id") or "").strip().lower()
+                if legacy:
+                    mapped = username_map.get(legacy)
+                    if mapped in people_set:
+                        return mapped
+                return None
+
+            def call_entity(row: dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
+                if row.get("lead_id"):
+                    return "lead", row["lead_id"]
+                if row.get("agent_id"):
+                    return "agent", row["agent_id"]
+                if row.get("buyer_id"):
+                    return "buyer", row["buyer_id"]
+                return None, None
+
+            now_dt = now
+            cutoff_7d = (now - timedelta(days=7)).isoformat()
+            human_call_ids: dict[str, set[str]] = {oid: set() for oid in people_ids}
+            for raw in call_rows:
+                row = dict(raw)
+                actor = call_actor(row)
+                at = row.get("created_at")
+                direction = str(row.get("direction") or "").lower()
+                outcome = str(row.get("business_outcome") or "").strip().lower()
+                outcome_state = str(row.get("outcome_state") or "").strip().lower()
+                dispatch = str(row.get("outbound_dispatch_state") or "").strip().lower()
+                provider = str(row.get("provider_status") or "").strip().lower()
+                duration = int(row.get("duration") or 0)
+
+                if direction == "inbound":
+                    if not actor:
+                        continue
+                    is_answered = provider not in ("missed", "failed", "canceled", "no_answer", "busy")
+                    if is_answered and provider != "missed":
+                        apply(actor, at, "inbound_calls_answered")
+                        if duration > 0:
+                            apply(actor, at, "talk_time_seconds", duration)
+                        add_evidence("inbound_calls_answered", {
+                            "operator_id": actor, "occurred_at": at, "entity_type": "call",
+                            "entity_id": row["id"], "label": f"Inbound call handled ({duration}s)",
+                            "source_type": "call_log", "source_id": row["id"],
+                        })
+                    continue
+
+                if direction != "outbound":
+                    continue
+
+                technical = (
+                    dispatch == "failed"
+                    or provider in ("failed", "canceled")
+                    or outcome == "failed"
+                )
+                pending = (
+                    dispatch in ("initiating", "dispatching", "uncertain", "interrupted")
+                    or provider in ("queued", "initiated", "ringing", "in_progress", "accepted")
+                )
+                if technical:
                     if actor:
-                        basis = "derived_legacy"
-                # Never credit the outcome logger for a call whose participant
-                # actor is missing; call performance belongs to the call actor.
-            else:
-                actor = row.get("logged_by_operator_id")
-            if actor not in people_set:
-                continue
-            apply(actor, row.get("occurred_at"), "meaningful_conversations")
-            metric_key = "meaningful_conversations"
-            if row.get("source_type") == "call":
-                apply(actor, row.get("occurred_at"), "call_meaningful_conversations")
-                metric_key = "call_meaningful_conversations"
-                source_call_id = str(row.get("source_id") or "")
-                if source_call_id and source_call_id in human_call_ids.get(actor, set()):
-                    key = (actor, source_call_id)
-                    if key not in meaningful_human_seen:
-                        meaningful_human_seen.add(key)
-                        apply(actor, row.get("occurred_at"), "meaningful_human_contacts")
-            if row.get("entity_type") in ("agent", "buyer"):
-                apply(actor, row.get("occurred_at"), "relationship_meaningful_interactions")
-            add_evidence("meaningful_conversations", {
-                "operator_id": actor, "occurred_at": row.get("occurred_at"),
-                "entity_type": row.get("entity_type"), "entity_id": row.get("entity_id"),
-                "label": f"Meaningful interaction ({row.get('source_type')})",
-                "source_type": "meaningful_interaction", "source_id": row["id"],
-                "basis": basis,
-            })
-            if metric_key != "meaningful_conversations":
-                add_evidence("call_meaningful_conversations", {
+                        apply(actor, at, "technical_failures")
+                        add_evidence("technical_failures", {
+                            "operator_id": actor, "occurred_at": at, "entity_type": "call",
+                            "entity_id": row["id"], "label": "Technical provider failure",
+                            "source_type": "call_log", "source_id": row["id"],
+                        })
+                    continue
+                if pending:
+                    if actor:
+                        apply(actor, at, "pending_dispatches")
+                        add_evidence("pending_dispatches", {
+                            "operator_id": actor, "occurred_at": at, "entity_type": "call",
+                            "entity_id": row["id"], "label": f"Pending/uncertain dispatch ({dispatch or provider})",
+                            "source_type": "call_log", "source_id": row["id"],
+                        })
+                    continue
+
+                if not actor:
+                    if whole_org:
+                        unattributed["calls"] += 1
+                    continue
+                apply(actor, at, "valid_attempts")
+                entity_type, entity_id = call_entity(row)
+                if entity_id:
+                    attempted_contacts[actor].add(f"{entity_type}:{entity_id}")
+                if duration > 0:
+                    apply(actor, at, "talk_time_seconds", duration)
+                add_evidence("valid_attempts", {
+                    "operator_id": actor, "occurred_at": at, "entity_type": entity_type or "call",
+                    "entity_id": entity_id or row["id"],
+                    "label": f"Outbound attempt ({outcome or 'outcome pending'})",
+                    "source_type": "call_log", "source_id": row["id"],
+                })
+
+                legacy_era = outcome_state == "not_required" and not outcome
+                if legacy_era:
+                    apply(actor, at, "legacy_attempts")
+                    disposition_text = str(row.get("disposition") or "").strip().lower()
+                    negative_tokens = (
+                        "no answer", "no_answer", "noanswer", "voicemail",
+                        "left message", "busy", "wrong", "disconnected",
+                        "failed", "machine", "hung up", "not answered",
+                    )
+                    human_dispositions = (
+                        "answered", "spoke", "interested", "not interested",
+                        "callback", "do not call", "hot lead", "warm lead",
+                    )
+                    if any(tok in disposition_text for tok in negative_tokens):
+                        legacy_human = False
+                    else:
+                        legacy_human = (
+                            duration > 30
+                            or any(tok in disposition_text for tok in human_dispositions)
+                        )
+                    if legacy_human:
+                        apply(actor, at, "legacy_human_contacts_estimate")
+                    continue
+
+                if outcome_state == "required" and not outcome:
+                    # Pending post-call outcome: attempted call but not a
+                    # finalized outcome and not successful contact.
+                    apply(actor, at, "pending_outcomes")
+                    apply(actor, at, "calls_missing_outcome")
+                    continue
+
+                if outcome_state not in ("recorded", "") and not outcome:
+                    apply(actor, at, "pending_outcomes")
+                    continue
+
+                apply(actor, at, "finalized_attempts")
+                apply(actor, at, "structured_attempts")
+                if outcome and outcome not in ("failed",):
+                    apply(actor, at, "completed_outreach")
+                    add_evidence("completed_outreach", {
+                        "operator_id": actor, "occurred_at": at,
+                        "entity_type": entity_type or "call", "entity_id": entity_id or row["id"],
+                        "label": f"Outcome: {outcome.replace('_', ' ')}",
+                        "source_type": "call_log", "source_id": row["id"],
+                    })
+                if outcome in HUMAN_OUTCOMES:
+                    apply(actor, at, "human_contacts")
+                    human_call_ids[actor].add(str(row["id"]))
+                    if entity_type == "buyer":
+                        apply(actor, at, "buyer_human_contacts")
+                    add_evidence("human_contacts", {
+                        "operator_id": actor, "occurred_at": at,
+                        "entity_type": entity_type or "call", "entity_id": entity_id or row["id"],
+                        "label": f"Human contact: {outcome.replace('_', ' ')}",
+                        "source_type": "call_log", "source_id": row["id"],
+                    })
+
+            for oid, contacts in attempted_contacts.items():
+                overall[oid]["contacts_worked"] = len(contacts)
+                for role in role_seen[oid] or {ROLE_UNSPECIFIED}:
+                    bucket = role_counts[oid].setdefault(role, _empty_counts())
+                    bucket["contacts_worked"] = len(contacts)
+
+        if "scorecards" in active_sections:
+            # â”€â”€ 1:1 SMS â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+            sms_rows = await self.db.fetch(
+                """
+                SELECT id, created_at, sender_operator_id, origin, is_batch,
+                       batch_id, conversation_id
+                FROM sms_messages
+                WHERE organization_id = $1
+                  AND direction = 'outbound'
+                  AND COALESCE(is_batch, 0) = 0
+                  AND COALESCE(origin, 'manual') NOT IN ('automated', 'workflow', 'system')
+                  AND COALESCE(status, '') IN ('sent', 'delivered')
+                  AND COALESCE(provider_status, '') NOT IN ('failed', 'undelivered')
+                  AND CAST(created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                """,
+                organization_id,
+                period.start,
+                period.end,
+            )
+            for raw in sms_rows:
+                row = dict(raw)
+                actor = row.get("sender_operator_id")
+                if actor in people_set:
+                    apply(actor, row.get("created_at"), "sms_1to1_sent")
+
+        if "scorecards" in active_sections or "relationships" in active_sections:
+            # â”€â”€ Meaningful conversations â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+            mi_rows = await self.db.fetch(
+                """
+                SELECT mi.id, mi.entity_type, mi.entity_id, mi.source_type,
+                       mi.source_id, mi.logged_by_operator_id, mi.occurred_at,
+                       cl.direction AS call_direction,
+                       cl.initiated_by_operator_id, cl.answered_by_operator_id,
+                       cl.operator_id AS legacy_operator_id, cl.lead_id,
+                       cl.agent_id, cl.buyer_id
+                FROM contact_meaningful_interactions mi
+                LEFT JOIN call_logs cl
+                  ON mi.source_type = 'call' AND cl.id = mi.source_id
+                WHERE mi.organization_id = $1
+                  AND CAST(mi.occurred_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(mi.occurred_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                """,
+                organization_id,
+                period.start,
+                period.end,
+            )
+            meaningful_human_seen: set[tuple[str, str]] = set()
+            for raw in mi_rows:
+                row = dict(raw)
+                actor = None
+                basis = "recorded"
+                if row.get("source_type") == "call":
+                    if str(row.get("call_direction") or "").lower() == "inbound":
+                        structured = row.get("answered_by_operator_id")
+                    else:
+                        structured = row.get("initiated_by_operator_id")
+                        if structured is None:
+                            structured = row.get("answered_by_operator_id")
+                    if structured is not None:
+                        actor = structured
+                    else:
+                        legacy = str(row.get("legacy_operator_id") or "").strip().lower()
+                        actor = username_map.get(legacy) if legacy else None
+                        if actor:
+                            basis = "derived_legacy"
+                    # Never credit the outcome logger for a call whose participant
+                    # actor is missing; call performance belongs to the call actor.
+                else:
+                    actor = row.get("logged_by_operator_id")
+                if actor not in people_set:
+                    continue
+                apply(actor, row.get("occurred_at"), "meaningful_conversations")
+                metric_key = "meaningful_conversations"
+                if row.get("source_type") == "call":
+                    apply(actor, row.get("occurred_at"), "call_meaningful_conversations")
+                    metric_key = "call_meaningful_conversations"
+                    source_call_id = str(row.get("source_id") or "")
+                    if source_call_id and source_call_id in human_call_ids.get(actor, set()):
+                        key = (actor, source_call_id)
+                        if key not in meaningful_human_seen:
+                            meaningful_human_seen.add(key)
+                            apply(actor, row.get("occurred_at"), "meaningful_human_contacts")
+                if row.get("entity_type") in ("agent", "buyer"):
+                    apply(actor, row.get("occurred_at"), "relationship_meaningful_interactions")
+                add_evidence("meaningful_conversations", {
                     "operator_id": actor, "occurred_at": row.get("occurred_at"),
                     "entity_type": row.get("entity_type"), "entity_id": row.get("entity_id"),
-                    "label": "Meaningful call conversation",
+                    "label": f"Meaningful interaction ({row.get('source_type')})",
                     "source_type": "meaningful_interaction", "source_id": row["id"],
                     "basis": basis,
                 })
-
-        # ── Appointments and reschedules ───────────────────────────────────
-        event_rows = await self.db.fetch(
-            """
-            SELECT id, event_time, created_at, booked_at, status, event_purpose,
-                   booked_by_operator_id, assigned_operator_id,
-                   completed_by_operator_id, conducted_by_operator_id,
-                   no_show_at, completed_at, rescheduled_at, reschedule_count,
-                   operator_id AS legacy_operator_id, lead_id, agent_id, buyer_id
-            FROM events
-            WHERE organization_id = $1
-              AND deleted_at IS NULL
-              AND LOWER(COALESCE(event_purpose, 'follow_up')) = 'appointment'
-              AND (
-                    (CAST(COALESCE(booked_at, created_at) AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-                     AND CAST(COALESCE(booked_at, created_at) AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ))
-                 OR (CAST(event_time AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-                     AND CAST(event_time AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ))
-              )
-            """,
-            organization_id,
-            period.start,
-            period.end,
-        )
-        booking_bookers: dict[str, dict[str, Any]] = {}
-        event_bookers: dict[str, dict[str, Any]] = {}
-        for raw in event_rows:
-            row = dict(raw)
-            booker = row.get("booked_by_operator_id") or row.get("legacy_operator_id")
-            if booker and booker not in people_set:
-                mapped = username_map.get(str(booker).strip().lower())
-                booker = mapped if mapped in people_set else None
-            booked_at = row.get("booked_at") or row.get("created_at")
-            event_id = row["id"]
-            entity_type = "lead" if row.get("lead_id") else ("agent" if row.get("agent_id") else ("buyer" if row.get("buyer_id") else "event"))
-            entity_id = row.get("lead_id") or row.get("agent_id") or row.get("buyer_id") or event_id
-            if booker in people_set:
-                booking_roles = actor_roles(booker, booked_at)
-                event_bookers[event_id] = {
-                    "booker": booker,
-                    "booked_at": booked_at,
-                    "is_setter": ROLE_APPOINTMENT_SETTER in booking_roles,
-                }
-            if _in_range(booked_at, start, end) and booker in people_set:
-                booking_bookers[event_id] = event_bookers[event_id]
-                apply(booker, booked_at, "appointments_booked")
-                add_evidence("appointments_booked", {
-                    "operator_id": booker, "occurred_at": booked_at,
-                    "entity_type": entity_type, "entity_id": entity_id,
-                    "label": f"Appointment booked for {str(row.get('event_time') or '')[:16].replace('T', ' ')} (UTC)",
-                    "source_type": "event", "source_id": event_id,
-                })
-
-            status = str(row.get("status") or "").strip().lower()
-            if not _in_range(row.get("event_time"), start, end):
-                continue
-            assigned = row.get("assigned_operator_id")
-            if assigned and assigned not in people_set:
-                mapped = username_map.get(str(assigned).strip().lower())
-                assigned = mapped if mapped in people_set else None
-            conductor = row.get("conducted_by_operator_id") or row.get("completed_by_operator_id") or assigned
-            if conductor and conductor not in people_set:
-                mapped = username_map.get(str(conductor).strip().lower())
-                conductor = mapped if mapped in people_set else None
-            attendance_actor = conductor if status == "completed" else (assigned or conductor)
-            recorded_booker = event_bookers.get(event_id)
-
-            if status == "completed":
-                if attendance_actor:
-                    apply(attendance_actor, row.get("event_time"), "appointments_completed", skip_roles={ROLE_APPOINTMENT_SETTER})
-                    apply(attendance_actor, row.get("event_time"), "appointments_conducted", skip_roles={ROLE_APPOINTMENT_SETTER})
-                    apply(attendance_actor, row.get("event_time"), "eligible_appointments", skip_roles={ROLE_APPOINTMENT_SETTER})
-                    add_evidence("appointments_completed", {
-                        "operator_id": attendance_actor, "occurred_at": row.get("event_time"),
-                        "entity_type": entity_type, "entity_id": entity_id,
-                        "label": "Appointment completed",
-                        "source_type": "event", "source_id": event_id,
-                        "conducted_by_operator_id": row.get("conducted_by_operator_id"),
-                        "completed_by_operator_id": row.get("completed_by_operator_id"),
-                    })
-                if recorded_booker and recorded_booker.get("is_setter"):
-                    apply_role(recorded_booker["booker"], ROLE_APPOINTMENT_SETTER, "appointments_completed")
-                    apply_role(recorded_booker["booker"], ROLE_APPOINTMENT_SETTER, "eligible_appointments")
-            elif status in ("no show", "no_show", "noshow"):
-                if attendance_actor:
-                    apply(attendance_actor, row.get("event_time"), "appointments_no_show", skip_roles={ROLE_APPOINTMENT_SETTER})
-                    apply(attendance_actor, row.get("event_time"), "eligible_appointments", skip_roles={ROLE_APPOINTMENT_SETTER})
-                    add_evidence("appointments_no_show", {
-                        "operator_id": attendance_actor, "occurred_at": row.get("event_time"),
-                        "entity_type": entity_type, "entity_id": entity_id,
-                        "label": "Appointment no-show",
-                        "source_type": "event", "source_id": event_id,
-                    })
-                if recorded_booker and recorded_booker.get("is_setter"):
-                    apply_role(recorded_booker["booker"], ROLE_APPOINTMENT_SETTER, "appointments_no_show")
-                    apply_role(recorded_booker["booker"], ROLE_APPOINTMENT_SETTER, "eligible_appointments")
-            elif status == "canceled":
-                if attendance_actor:
-                    apply(attendance_actor, row.get("event_time"), "appointments_canceled", skip_roles={ROLE_APPOINTMENT_SETTER})
-                    add_evidence("appointments_canceled", {
-                        "operator_id": attendance_actor, "occurred_at": row.get("event_time"),
-                        "entity_type": entity_type, "entity_id": entity_id,
-                        "label": "Appointment canceled",
-                        "source_type": "event", "source_id": event_id,
-                    })
-                if recorded_booker and recorded_booker.get("is_setter"):
-                    apply_role(recorded_booker["booker"], ROLE_APPOINTMENT_SETTER, "appointments_canceled")
-            else:
-                if attendance_actor:
-                    apply(attendance_actor, row.get("event_time"), "appointments_pending", skip_roles={ROLE_APPOINTMENT_SETTER})
-                if recorded_booker and recorded_booker.get("is_setter"):
-                    apply_role(recorded_booker["booker"], ROLE_APPOINTMENT_SETTER, "appointments_pending")
-
-        # Reschedule history (never counted as new bookings)
-        resched_rows = await self.db.fetch(
-            """
-            SELECT h.id, h.event_id, h.created_at, h.previous_event_time,
-                   h.new_event_time, h.rescheduled_by_operator_id,
-                   e.booked_by_operator_id, e.operator_id AS legacy_operator_id,
-                   e.lead_id, e.agent_id, e.buyer_id
-            FROM event_reschedule_history h
-            JOIN events e ON e.id = h.event_id AND e.deleted_at IS NULL
-            WHERE h.organization_id = $1
-              AND LOWER(COALESCE(e.event_purpose, 'follow_up')) = 'appointment'
-              AND CAST(h.created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-              AND CAST(h.created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-            """,
-            organization_id,
-            period.start,
-            period.end,
-        )
-        for raw in resched_rows:
-            row = dict(raw)
-            booker = row.get("booked_by_operator_id")
-            if booker and booker not in people_set:
-                booker = username_map.get(str(booker).strip().lower(), booker)
-            if booker in people_set:
-                apply(booker, row.get("created_at"), "appointments_rescheduled")
-                booking = {
-                    "operator_id": booker, "occurred_at": row.get("created_at"),
-                    "entity_type": "lead" if row.get("lead_id") else "event",
-                    "entity_id": row.get("lead_id") or row.get("event_id"),
-                    "label": f"Rescheduled to {str(row.get('new_event_time') or '')[:16].replace('T', ' ')} (UTC)",
-                    "source_type": "event_reschedule", "source_id": row["id"],
-                }
-                add_evidence("appointments_rescheduled", booking)
-
-        # ── Acquisition milestones (draft / offer / contract) ──────────────
-        # ── Acquisition milestones (earliest evidence per lead/stage) ─────
-        # Milestones are deduplicated across periods, corrections, repeated
-        # transitions and multiple contributors: only the earliest recorded
-        # achievement per lead + stage counts, in the period it occurred.
-        stage_rows = await self.db.fetch(
-            """
-            SELECT DISTINCT ON (lsh.lead_id, lsh.to_stage)
-                   lsh.id, lsh.lead_id, lsh.to_stage, lsh.operator_id,
-                   lsh.changed_at, l.organization_id, l.offer_price,
-                   l.draft_sent_at, l.offer_submitted_at, l.contract_signed_at
-            FROM lead_stage_history lsh
-            JOIN leads l ON l.id = lsh.lead_id
-            WHERE l.organization_id = $1
-              AND lsh.to_stage IN ('Draft Sent', 'Offer Submitted', 'Under Contract')
-            ORDER BY lsh.lead_id, lsh.to_stage,
-                     CAST(lsh.changed_at AS TIMESTAMPTZ) ASC, lsh.id ASC
-            """,
-            organization_id,
-        )
-        all_contribs = await self.db.fetch(
-            """
-            SELECT rc.id, rc.lead_id, rc.entity_id, rc.operator_id,
-                   rc.contribution_type, rc.occurred_at, rc.source_type,
-                   rc.source_id, rc.attribution_basis
-            FROM relationship_contributions rc
-            WHERE rc.organization_id = $1
-              AND rc.contribution_type IN ('acquisition_contract_secured','draft_sent','offer_submitted')
-            ORDER BY CAST(rc.occurred_at AS TIMESTAMPTZ) ASC, rc.id ASC
-            """,
-            organization_id,
-        )
-        all_org_operator_ids = set(username_map.values())
-
-        def resolve_actor_global(raw_ref: Any) -> Optional[str]:
-            if not raw_ref:
-                return None
-            ref = str(raw_ref)
-            if ref in all_org_operator_ids:
-                return ref
-            return username_map.get(ref.strip().lower())
-
-        contrib_by_lead_stage: dict[tuple[str, str], dict[str, Any]] = {}
-        for raw in all_contribs:
-            row = dict(raw)
-            resolved = resolve_actor_global(row.get("operator_id"))
-            if resolved:
-                row["_resolved_operator_id"] = resolved
-                contrib_by_lead_stage.setdefault(
-                    (row.get("lead_id") or row.get("entity_id"), row["contribution_type"]), row
-                )
-
-        # Leads with timestamps but no restricting stage history at all for a
-        # given milestone. Query all leads with any milestone timestamp.
-        lead_ts_rows = await self.db.fetch(
-            """
-            SELECT l.id, l.organization_id, l.offer_price, l.draft_sent_at,
-                   l.offer_submitted_at, l.contract_signed_at
-            FROM leads l
-            WHERE l.organization_id = $1
-              AND (l.draft_sent_at IS NOT NULL OR l.offer_submitted_at IS NOT NULL OR l.contract_signed_at IS NOT NULL)
-            """,
-            organization_id,
-        )
-
-        stage_map = {"Draft Sent": "drafts_sent", "Offer Submitted": "offers_submitted", "Under Contract": "contracts_signed"}
-        events_by_lead_stage: dict[tuple[str, str], dict[str, Any]] = {}
-        for raw in stage_rows:
-            row = dict(raw)
-            stage = row["to_stage"]
-            key = (row["lead_id"], stage)
-            actor = resolve_actor_global(row.get("operator_id"))
-            basis = "recorded" if actor else "unattributed"
-            if stage == "Under Contract":
-                contrib = contrib_by_lead_stage.get((row["lead_id"], "acquisition_contract_secured"))
-                if contrib:
-                    actor = contrib["_resolved_operator_id"]
-                    basis = contrib.get("attribution_basis") or "recorded"
-                # No importer/offer/current-owner fallback: historical system
-                # transitions without recorded evidence stay unattributed.
-            elif actor is None:
-                ctype = "draft_sent" if stage == "Draft Sent" else "offer_submitted"
-                contrib = contrib_by_lead_stage.get((row["lead_id"], ctype))
-                if contrib:
-                    actor = contrib["_resolved_operator_id"]
-                    basis = contrib.get("attribution_basis") or "recorded"
-            events_by_lead_stage[key] = {
-                "lead_id": row["lead_id"],
-                "stage": stage,
-                "metric": stage_map[stage],
-                "occurred_at": row.get("changed_at"),
-                "actor_id": actor,
-                "basis": basis,
-                "offer_price": int(row.get("offer_price") or 0),
-                "source_id": row["id"],
-                "source_type": "lead_stage_history",
-            }
-        existing_keys = set((lead_id, stage) for (lead_id, stage) in events_by_lead_stage.keys())
-        # Only fall back to lead timestamp when no stage history ever existed
-        # for that lead+stage.
-        stage_history_keys = existing_keys
-        for raw in lead_ts_rows:
-            row = dict(raw)
-            ts_map = {
-                "Draft Sent": row.get("draft_sent_at"),
-                "Offer Submitted": row.get("offer_submitted_at"),
-                "Under Contract": row.get("contract_signed_at"),
-            }
-            for stage, ts in ts_map.items():
-                if not ts:
-                    continue
-                key = (row["id"], stage)
-                if key in stage_history_keys:
-                    continue
-                actor = None
-                basis = "unattributed"
-                contrib_type = {
-                    "Draft Sent": "draft_sent",
-                    "Offer Submitted": "offer_submitted",
-                    "Under Contract": "acquisition_contract_secured",
-                }[stage]
-                contrib = contrib_by_lead_stage.get((row["id"], contrib_type))
-                if contrib:
-                    actor = contrib["_resolved_operator_id"]
-                    basis = contrib.get("attribution_basis") or "recorded"
-                events_by_lead_stage[key] = {
-                    "lead_id": row["id"], "stage": stage, "metric": stage_map[stage],
-                    "occurred_at": ts, "actor_id": actor, "basis": basis,
-                    "offer_price": int(row.get("offer_price") or 0),
-                    "source_id": row["id"], "source_type": "lead_timestamp",
-                }
-        # Explicit draft/offer contributions when no stage history/timestamp row exists.
-        for (lead_id, ctype), contrib in contrib_by_lead_stage.items():
-            stage = {"draft_sent": "Draft Sent", "offer_submitted": "Offer Submitted"}.get(ctype)
-            if stage and (lead_id, stage) not in events_by_lead_stage:
-                events_by_lead_stage[(lead_id, stage)] = {
-                    "lead_id": lead_id, "stage": stage, "metric": stage_map[stage],
-                    "occurred_at": contrib["occurred_at"],
-                    "actor_id": contrib["_resolved_operator_id"],
-                    "basis": contrib.get("attribution_basis") or "recorded",
-                    "offer_price": 0, "source_id": contrib["source_id"],
-                    "source_type": "contribution",
-                }
-
-        org_milestone_counts: dict[str, int] = {
-            "drafts_sent": 0, "offers_submitted": 0, "contracts_signed": 0,
-            "acquisition_contract_value_cents": 0,
-        }
-        contract_events_period: list[dict[str, Any]] = []
-        for (lead_id, stage), ev in events_by_lead_stage.items():
-            occurred_at = ev.get("occurred_at")
-            if not _in_range(occurred_at, start, end):
-                continue
-            metric = ev["metric"]
-            actor = ev["actor_id"]
-            org_milestone_counts[metric] += 1
-            if metric == "contracts_signed":
-                org_milestone_counts["acquisition_contract_value_cents"] += int(ev.get("offer_price") or 0)
-                contract_events_period.append({"lead_id": lead_id, "occurred_at": occurred_at})
-            if actor in people_set:
-                apply(actor, occurred_at, metric)
-                add_evidence(metric, {
-                    "operator_id": actor, "occurred_at": occurred_at,
-                    "entity_type": "lead", "entity_id": lead_id,
-                    "label": f"{stage} milestone",
-                    "source_type": ev.get("source_type"), "source_id": ev["source_id"],
-                    "basis": ev["basis"],
-                })
-                if metric == "contracts_signed":
-                    value = int(ev.get("offer_price") or 0)
-                    if value:
-                        apply(actor, occurred_at, "acquisition_contract_value_cents", value)
-            else:
-                if metric == "contracts_signed" and whole_org:
-                    unattributed["contracts"] += 1
-                if whole_org:
-                    unattributed.setdefault(metric, 0)
-                    unattributed[metric] += 1
-                    add_evidence(metric, {
-                        "operator_id": None, "occurred_at": occurred_at,
-                        "entity_type": "lead", "entity_id": lead_id,
-                        "label": f"Unattributed {stage} milestone",
-                        "source_type": ev.get("source_type"), "source_id": ev["source_id"],
-                        "basis": "unattributed",
+                if metric_key != "meaningful_conversations":
+                    add_evidence("call_meaningful_conversations", {
+                        "operator_id": actor, "occurred_at": row.get("occurred_at"),
+                        "entity_type": row.get("entity_type"), "entity_id": row.get("entity_id"),
+                        "label": "Meaningful call conversation",
+                        "source_type": "meaningful_interaction", "source_id": row["id"],
+                        "basis": basis,
                     })
 
-        # Assisted downstream results require temporally valid completed
-        # appointments (booked and occurred on/before the downstream milestone).
-        async def assisted_bookers(lead_cutoffs: dict[str, datetime]) -> dict[str, set[str]]:
-            if not lead_cutoffs:
-                return {}
-            rows = await self.db.fetch(
+        if "scorecards" in active_sections:
+            # â”€â”€ Appointments and reschedules â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+            event_rows = await self.db.fetch(
                 """
-                SELECT e.lead_id, e.booked_by_operator_id, e.booked_at, e.created_at,
-                       e.event_time, e.completed_at, e.status
-                FROM events e
-                WHERE e.organization_id = $1 AND e.deleted_at IS NULL
-                  AND LOWER(COALESCE(e.event_purpose,'')) = 'appointment'
-                  AND e.status = 'Completed'
-                  AND e.lead_id = ANY($2::text[])
-                  AND e.booked_by_operator_id IS NOT NULL
+                SELECT id, event_time, created_at, booked_at, status, event_purpose,
+                       booked_by_operator_id, assigned_operator_id,
+                       completed_by_operator_id, conducted_by_operator_id,
+                       no_show_at, completed_at, rescheduled_at, reschedule_count,
+                       operator_id AS legacy_operator_id, lead_id, agent_id, buyer_id
+                FROM events
+                WHERE organization_id = $1
+                  AND deleted_at IS NULL
+                  AND LOWER(COALESCE(event_purpose, 'follow_up')) = 'appointment'
+                  AND (
+                        (CAST(COALESCE(booked_at, created_at) AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                         AND CAST(COALESCE(booked_at, created_at) AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ))
+                     OR (CAST(event_time AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                         AND CAST(event_time AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ))
+                  )
                 """,
-                organization_id, list(lead_cutoffs.keys()),
+                organization_id,
+                period.start,
+                period.end,
             )
-            result: dict[str, set[str]] = {}
-            for raw in rows:
+            booking_bookers: dict[str, dict[str, Any]] = {}
+            event_bookers: dict[str, dict[str, Any]] = {}
+            for raw in event_rows:
+                row = dict(raw)
+                booker = row.get("booked_by_operator_id") or row.get("legacy_operator_id")
+                if booker and booker not in people_set:
+                    mapped = username_map.get(str(booker).strip().lower())
+                    booker = mapped if mapped in people_set else None
+                booked_at = row.get("booked_at") or row.get("created_at")
+                event_id = row["id"]
+                entity_type = "lead" if row.get("lead_id") else ("agent" if row.get("agent_id") else ("buyer" if row.get("buyer_id") else "event"))
+                entity_id = row.get("lead_id") or row.get("agent_id") or row.get("buyer_id") or event_id
+                if booker in people_set:
+                    booking_roles = actor_roles(booker, booked_at)
+                    event_bookers[event_id] = {
+                        "booker": booker,
+                        "booked_at": booked_at,
+                        "is_setter": ROLE_APPOINTMENT_SETTER in booking_roles,
+                    }
+                if _in_range(booked_at, start, end) and booker in people_set:
+                    booking_bookers[event_id] = event_bookers[event_id]
+                    apply(booker, booked_at, "appointments_booked")
+                    add_evidence("appointments_booked", {
+                        "operator_id": booker, "occurred_at": booked_at,
+                        "entity_type": entity_type, "entity_id": entity_id,
+                        "label": f"Appointment booked for {str(row.get('event_time') or '')[:16].replace('T', ' ')} (UTC)",
+                        "source_type": "event", "source_id": event_id,
+                    })
+
+                status = str(row.get("status") or "").strip().lower()
+                if not _in_range(row.get("event_time"), start, end):
+                    continue
+                assigned = row.get("assigned_operator_id")
+                if assigned and assigned not in people_set:
+                    mapped = username_map.get(str(assigned).strip().lower())
+                    assigned = mapped if mapped in people_set else None
+                conductor = row.get("conducted_by_operator_id") or row.get("completed_by_operator_id") or assigned
+                if conductor and conductor not in people_set:
+                    mapped = username_map.get(str(conductor).strip().lower())
+                    conductor = mapped if mapped in people_set else None
+                attendance_actor = conductor if status == "completed" else (assigned or conductor)
+                recorded_booker = event_bookers.get(event_id)
+
+                if status == "completed":
+                    if attendance_actor:
+                        apply(attendance_actor, row.get("event_time"), "appointments_completed", skip_roles={ROLE_APPOINTMENT_SETTER})
+                        apply(attendance_actor, row.get("event_time"), "appointments_conducted", skip_roles={ROLE_APPOINTMENT_SETTER})
+                        apply(attendance_actor, row.get("event_time"), "eligible_appointments", skip_roles={ROLE_APPOINTMENT_SETTER})
+                        add_evidence("appointments_completed", {
+                            "operator_id": attendance_actor, "occurred_at": row.get("event_time"),
+                            "entity_type": entity_type, "entity_id": entity_id,
+                            "label": "Appointment completed",
+                            "source_type": "event", "source_id": event_id,
+                            "conducted_by_operator_id": row.get("conducted_by_operator_id"),
+                            "completed_by_operator_id": row.get("completed_by_operator_id"),
+                        })
+                    if recorded_booker and recorded_booker.get("is_setter"):
+                        apply_role(recorded_booker["booker"], ROLE_APPOINTMENT_SETTER, "appointments_completed")
+                        apply_role(recorded_booker["booker"], ROLE_APPOINTMENT_SETTER, "eligible_appointments")
+                elif status in ("no show", "no_show", "noshow"):
+                    if attendance_actor:
+                        apply(attendance_actor, row.get("event_time"), "appointments_no_show", skip_roles={ROLE_APPOINTMENT_SETTER})
+                        apply(attendance_actor, row.get("event_time"), "eligible_appointments", skip_roles={ROLE_APPOINTMENT_SETTER})
+                        add_evidence("appointments_no_show", {
+                            "operator_id": attendance_actor, "occurred_at": row.get("event_time"),
+                            "entity_type": entity_type, "entity_id": entity_id,
+                            "label": "Appointment no-show",
+                            "source_type": "event", "source_id": event_id,
+                        })
+                    if recorded_booker and recorded_booker.get("is_setter"):
+                        apply_role(recorded_booker["booker"], ROLE_APPOINTMENT_SETTER, "appointments_no_show")
+                        apply_role(recorded_booker["booker"], ROLE_APPOINTMENT_SETTER, "eligible_appointments")
+                elif status == "canceled":
+                    if attendance_actor:
+                        apply(attendance_actor, row.get("event_time"), "appointments_canceled", skip_roles={ROLE_APPOINTMENT_SETTER})
+                        add_evidence("appointments_canceled", {
+                            "operator_id": attendance_actor, "occurred_at": row.get("event_time"),
+                            "entity_type": entity_type, "entity_id": entity_id,
+                            "label": "Appointment canceled",
+                            "source_type": "event", "source_id": event_id,
+                        })
+                    if recorded_booker and recorded_booker.get("is_setter"):
+                        apply_role(recorded_booker["booker"], ROLE_APPOINTMENT_SETTER, "appointments_canceled")
+                else:
+                    if attendance_actor:
+                        apply(attendance_actor, row.get("event_time"), "appointments_pending", skip_roles={ROLE_APPOINTMENT_SETTER})
+                    if recorded_booker and recorded_booker.get("is_setter"):
+                        apply_role(recorded_booker["booker"], ROLE_APPOINTMENT_SETTER, "appointments_pending")
+
+            # Reschedule history (never counted as new bookings)
+            resched_rows = await self.db.fetch(
+                """
+                SELECT h.id, h.event_id, h.created_at, h.previous_event_time,
+                       h.new_event_time, h.rescheduled_by_operator_id,
+                       e.booked_by_operator_id, e.operator_id AS legacy_operator_id,
+                       e.lead_id, e.agent_id, e.buyer_id
+                FROM event_reschedule_history h
+                JOIN events e ON e.id = h.event_id AND e.deleted_at IS NULL
+                WHERE h.organization_id = $1
+                  AND LOWER(COALESCE(e.event_purpose, 'follow_up')) = 'appointment'
+                  AND CAST(h.created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(h.created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                """,
+                organization_id,
+                period.start,
+                period.end,
+            )
+            for raw in resched_rows:
                 row = dict(raw)
                 booker = row.get("booked_by_operator_id")
-                if booker not in people_set:
-                    continue
-                cutoff = lead_cutoffs[row["lead_id"]]
-                booked_dt = _parse_dt(row.get("booked_at") or row.get("created_at"))
-                occurred_dt = _parse_dt(row.get("completed_at") or row.get("event_time"))
-                if not booked_dt or not occurred_dt:
-                    continue
-                if booked_dt > cutoff or occurred_dt > cutoff:
-                    continue
-                if ROLE_APPOINTMENT_SETTER not in actor_roles(booker, row.get("booked_at") or row.get("created_at")):
-                    continue
-                result.setdefault(row["lead_id"], set()).add(booker)
-            return result
+                if booker and booker not in people_set:
+                    booker = username_map.get(str(booker).strip().lower(), booker)
+                if booker in people_set:
+                    apply(booker, row.get("created_at"), "appointments_rescheduled")
+                    booking = {
+                        "operator_id": booker, "occurred_at": row.get("created_at"),
+                        "entity_type": "lead" if row.get("lead_id") else "event",
+                        "entity_id": row.get("lead_id") or row.get("event_id"),
+                        "label": f"Rescheduled to {str(row.get('new_event_time') or '')[:16].replace('T', ' ')} (UTC)",
+                        "source_type": "event_reschedule", "source_id": row["id"],
+                    }
+                    add_evidence("appointments_rescheduled", booking)
 
-        if contract_events_period:
-            cutoffs = {
-                ev["lead_id"]: _parse_dt(ev["occurred_at"])
-                for ev in contract_events_period if _parse_dt(ev["occurred_at"])
+            # â”€â”€ Acquisition milestones (draft / offer / contract) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        if "scorecards" in active_sections:
+            # â”€â”€ Acquisition milestones (earliest evidence per lead/stage) â”€â”€â”€â”€â”€
+            # Milestones are deduplicated across periods, corrections, repeated
+            # transitions and multiple contributors: only the earliest recorded
+            # achievement per lead + stage counts, in the period it occurred.
+            stage_rows = await self.db.fetch(
+                """
+                SELECT DISTINCT ON (lsh.lead_id, lsh.to_stage)
+                       lsh.id, lsh.lead_id, lsh.to_stage, lsh.operator_id,
+                       lsh.changed_at, l.organization_id, l.offer_price,
+                       l.draft_sent_at, l.offer_submitted_at, l.contract_signed_at
+                FROM lead_stage_history lsh
+                JOIN leads l ON l.id = lsh.lead_id
+                WHERE l.organization_id = $1
+                  AND lsh.to_stage IN ('Draft Sent', 'Offer Submitted', 'Under Contract')
+                ORDER BY lsh.lead_id, lsh.to_stage,
+                         CAST(lsh.changed_at AS TIMESTAMPTZ) ASC, lsh.id ASC
+                """,
+                organization_id,
+            )
+            all_contribs = await self.db.fetch(
+                """
+                SELECT rc.id, rc.lead_id, rc.entity_id, rc.operator_id,
+                       rc.contribution_type, rc.occurred_at, rc.source_type,
+                       rc.source_id, rc.attribution_basis
+                FROM relationship_contributions rc
+                WHERE rc.organization_id = $1
+                  AND rc.contribution_type IN ('acquisition_contract_secured','draft_sent','offer_submitted')
+                ORDER BY CAST(rc.occurred_at AS TIMESTAMPTZ) ASC, rc.id ASC
+                """,
+                organization_id,
+            )
+            all_org_operator_ids = set(username_map.values())
+
+            def resolve_actor_global(raw_ref: Any) -> Optional[str]:
+                if not raw_ref:
+                    return None
+                ref = str(raw_ref)
+                if ref in all_org_operator_ids:
+                    return ref
+                return username_map.get(ref.strip().lower())
+
+            contrib_by_lead_stage: dict[tuple[str, str], dict[str, Any]] = {}
+            for raw in all_contribs:
+                row = dict(raw)
+                resolved = resolve_actor_global(row.get("operator_id"))
+                if resolved:
+                    row["_resolved_operator_id"] = resolved
+                    contrib_by_lead_stage.setdefault(
+                        (row.get("lead_id") or row.get("entity_id"), row["contribution_type"]), row
+                    )
+
+            # Leads with timestamps but no restricting stage history at all for a
+            # given milestone. Query all leads with any milestone timestamp.
+            lead_ts_rows = await self.db.fetch(
+                """
+                SELECT l.id, l.organization_id, l.offer_price, l.draft_sent_at,
+                       l.offer_submitted_at, l.contract_signed_at
+                FROM leads l
+                WHERE l.organization_id = $1
+                  AND (l.draft_sent_at IS NOT NULL OR l.offer_submitted_at IS NOT NULL OR l.contract_signed_at IS NOT NULL)
+                """,
+                organization_id,
+            )
+
+            stage_map = {"Draft Sent": "drafts_sent", "Offer Submitted": "offers_submitted", "Under Contract": "contracts_signed"}
+            events_by_lead_stage: dict[tuple[str, str], dict[str, Any]] = {}
+            for raw in stage_rows:
+                row = dict(raw)
+                stage = row["to_stage"]
+                key = (row["lead_id"], stage)
+                actor = resolve_actor_global(row.get("operator_id"))
+                basis = "recorded" if actor else "unattributed"
+                if stage == "Under Contract":
+                    contrib = contrib_by_lead_stage.get((row["lead_id"], "acquisition_contract_secured"))
+                    if contrib:
+                        actor = contrib["_resolved_operator_id"]
+                        basis = contrib.get("attribution_basis") or "recorded"
+                    # No importer/offer/current-owner fallback: historical system
+                    # transitions without recorded evidence stay unattributed.
+                elif actor is None:
+                    ctype = "draft_sent" if stage == "Draft Sent" else "offer_submitted"
+                    contrib = contrib_by_lead_stage.get((row["lead_id"], ctype))
+                    if contrib:
+                        actor = contrib["_resolved_operator_id"]
+                        basis = contrib.get("attribution_basis") or "recorded"
+                events_by_lead_stage[key] = {
+                    "lead_id": row["lead_id"],
+                    "stage": stage,
+                    "metric": stage_map[stage],
+                    "occurred_at": row.get("changed_at"),
+                    "actor_id": actor,
+                    "basis": basis,
+                    "offer_price": int(row.get("offer_price") or 0),
+                    "source_id": row["id"],
+                    "source_type": "lead_stage_history",
+                }
+            existing_keys = set((lead_id, stage) for (lead_id, stage) in events_by_lead_stage.keys())
+            # Only fall back to lead timestamp when no stage history ever existed
+            # for that lead+stage.
+            stage_history_keys = existing_keys
+            for raw in lead_ts_rows:
+                row = dict(raw)
+                ts_map = {
+                    "Draft Sent": row.get("draft_sent_at"),
+                    "Offer Submitted": row.get("offer_submitted_at"),
+                    "Under Contract": row.get("contract_signed_at"),
+                }
+                for stage, ts in ts_map.items():
+                    if not ts:
+                        continue
+                    key = (row["id"], stage)
+                    if key in stage_history_keys:
+                        continue
+                    actor = None
+                    basis = "unattributed"
+                    contrib_type = {
+                        "Draft Sent": "draft_sent",
+                        "Offer Submitted": "offer_submitted",
+                        "Under Contract": "acquisition_contract_secured",
+                    }[stage]
+                    contrib = contrib_by_lead_stage.get((row["id"], contrib_type))
+                    if contrib:
+                        actor = contrib["_resolved_operator_id"]
+                        basis = contrib.get("attribution_basis") or "recorded"
+                    events_by_lead_stage[key] = {
+                        "lead_id": row["id"], "stage": stage, "metric": stage_map[stage],
+                        "occurred_at": ts, "actor_id": actor, "basis": basis,
+                        "offer_price": int(row.get("offer_price") or 0),
+                        "source_id": row["id"], "source_type": "lead_timestamp",
+                    }
+            # Explicit draft/offer contributions when no stage history/timestamp row exists.
+            for (lead_id, ctype), contrib in contrib_by_lead_stage.items():
+                stage = {"draft_sent": "Draft Sent", "offer_submitted": "Offer Submitted"}.get(ctype)
+                if stage and (lead_id, stage) not in events_by_lead_stage:
+                    events_by_lead_stage[(lead_id, stage)] = {
+                        "lead_id": lead_id, "stage": stage, "metric": stage_map[stage],
+                        "occurred_at": contrib["occurred_at"],
+                        "actor_id": contrib["_resolved_operator_id"],
+                        "basis": contrib.get("attribution_basis") or "recorded",
+                        "offer_price": 0, "source_id": contrib["source_id"],
+                        "source_type": "contribution",
+                    }
+
+            org_milestone_counts = {
+                "drafts_sent": 0, "offers_submitted": 0, "contracts_signed": 0,
+                "acquisition_contract_value_cents": 0,
             }
-            bookers_by_lead = await assisted_bookers(cutoffs)
-            for lead_id, bookers in bookers_by_lead.items():
-                for booker in bookers:
-                    overall[booker]["assisted_contracts_signed"] += 1
-                    apply_role(booker, ROLE_APPOINTMENT_SETTER, "assisted_contracts_signed")
-                    add_evidence("assisted_contracts_signed", {
-                        "operator_id": booker, "occurred_at": cutoffs[lead_id].isoformat(),
+            contract_events_period: list[dict[str, Any]] = []
+            for (lead_id, stage), ev in events_by_lead_stage.items():
+                occurred_at = ev.get("occurred_at")
+                if not _in_range(occurred_at, start, end):
+                    continue
+                metric = ev["metric"]
+                actor = ev["actor_id"]
+                org_milestone_counts[metric] += 1
+                if metric == "contracts_signed":
+                    org_milestone_counts["acquisition_contract_value_cents"] += int(ev.get("offer_price") or 0)
+                    contract_events_period.append({"lead_id": lead_id, "occurred_at": occurred_at})
+                if actor in people_set:
+                    apply(actor, occurred_at, metric)
+                    add_evidence(metric, {
+                        "operator_id": actor, "occurred_at": occurred_at,
                         "entity_type": "lead", "entity_id": lead_id,
-                        "label": "Assisted contract from prior completed appointment",
-                        "source_type": "event", "source_id": lead_id,
+                        "label": f"{stage} milestone",
+                        "source_type": ev.get("source_type"), "source_id": ev["source_id"],
+                        "basis": ev["basis"],
+                    })
+                    if metric == "contracts_signed":
+                        value = int(ev.get("offer_price") or 0)
+                        if value:
+                            apply(actor, occurred_at, "acquisition_contract_value_cents", value)
+                else:
+                    if metric == "contracts_signed" and whole_org:
+                        unattributed["contracts"] += 1
+                    if whole_org:
+                        unattributed.setdefault(metric, 0)
+                        unattributed[metric] += 1
+                        add_evidence(metric, {
+                            "operator_id": None, "occurred_at": occurred_at,
+                            "entity_type": "lead", "entity_id": lead_id,
+                            "label": f"Unattributed {stage} milestone",
+                            "source_type": ev.get("source_type"), "source_id": ev["source_id"],
+                            "basis": "unattributed",
+                        })
+
+            # Assisted downstream results require temporally valid completed
+            # appointments (booked and occurred on/before the downstream milestone).
+            async def assisted_bookers(lead_cutoffs: dict[str, datetime]) -> dict[str, set[str]]:
+                if not lead_cutoffs:
+                    return {}
+                rows = await self.db.fetch(
+                    """
+                    SELECT e.lead_id, e.booked_by_operator_id, e.booked_at, e.created_at,
+                           e.event_time, e.completed_at, e.status
+                    FROM events e
+                    WHERE e.organization_id = $1 AND e.deleted_at IS NULL
+                      AND LOWER(COALESCE(e.event_purpose,'')) = 'appointment'
+                      AND e.status = 'Completed'
+                      AND e.lead_id = ANY($2::text[])
+                      AND e.booked_by_operator_id IS NOT NULL
+                    """,
+                    organization_id, list(lead_cutoffs.keys()),
+                )
+                result: dict[str, set[str]] = {}
+                for raw in rows:
+                    row = dict(raw)
+                    booker = row.get("booked_by_operator_id")
+                    if booker not in people_set:
+                        continue
+                    cutoff = lead_cutoffs[row["lead_id"]]
+                    booked_dt = _parse_dt(row.get("booked_at") or row.get("created_at"))
+                    occurred_dt = _parse_dt(row.get("completed_at") or row.get("event_time"))
+                    if not booked_dt or not occurred_dt:
+                        continue
+                    if booked_dt > cutoff or occurred_dt > cutoff:
+                        continue
+                    if ROLE_APPOINTMENT_SETTER not in actor_roles(booker, row.get("booked_at") or row.get("created_at")):
+                        continue
+                    result.setdefault(row["lead_id"], set()).add(booker)
+                return result
+
+            if contract_events_period:
+                cutoffs = {
+                    ev["lead_id"]: _parse_dt(ev["occurred_at"])
+                    for ev in contract_events_period if _parse_dt(ev["occurred_at"])
+                }
+                bookers_by_lead = await assisted_bookers(cutoffs)
+                for lead_id, bookers in bookers_by_lead.items():
+                    for booker in bookers:
+                        overall[booker]["assisted_contracts_signed"] += 1
+                        apply_role(booker, ROLE_APPOINTMENT_SETTER, "assisted_contracts_signed")
+                        add_evidence("assisted_contracts_signed", {
+                            "operator_id": booker, "occurred_at": cutoffs[lead_id].isoformat(),
+                            "entity_type": "lead", "entity_id": lead_id,
+                            "label": "Assisted contract from prior completed appointment",
+                            "source_type": "event", "source_id": lead_id,
+                        })
+
+        if "scorecards" in active_sections or "data_quality" in active_sections:
+            # â”€â”€ Deal lifecycle + disposition contributions â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+            # Milestones are resolved from current deal state + performer evidence
+            # (not the recorder alone), deduplicated per deal/engagement across
+            # corrections, repeated transitions and multiple contributors.
+            deal_contribs = await self.db.fetch(
+                """
+                SELECT rc.id, rc.lead_id, rc.operator_id, rc.contribution_type,
+                       rc.source_type, rc.source_id, rc.occurred_at,
+                       rc.attribution_basis, rc.metadata_json
+                FROM relationship_contributions rc
+                WHERE rc.organization_id = $1
+                  AND CAST(rc.occurred_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(rc.occurred_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                  AND rc.contribution_type IN (
+                      'buyer_engagement','buyer_negotiation','buyer_offer_made',
+                      'buyer_engagement_selected','buyer_engagement_lost'
+                  )
+                ORDER BY CAST(rc.occurred_at AS TIMESTAMPTZ) ASC, rc.id ASC
+                """,
+                organization_id, period.start, period.end,
+            )
+            seen_contrib: set[tuple[str, str]] = set()
+            for raw in deal_contribs:
+                row = dict(raw)
+                actor = row.get("operator_id")
+                key = (row.get("contribution_type") or "", row.get("source_id") or "")
+                if key in seen_contrib:
+                    continue
+                seen_contrib.add(key)
+                if actor not in people_set:
+                    continue
+                ctype = row["contribution_type"]
+                at = row.get("occurred_at")
+                if ctype == "buyer_engagement":
+                    apply(actor, at, "buyer_engagements")
+                    add_evidence("buyer_engagements", {
+                        "operator_id": actor, "occurred_at": at, "entity_type": "deal",
+                        "entity_id": row.get("lead_id"),
+                        "label": "Buyer engagement recorded",
+                        "source_type": row.get("source_type"), "source_id": row.get("source_id"),
+                        "basis": row.get("attribution_basis"),
+                    })
+                elif ctype == "buyer_offer_made":
+                    apply(actor, at, "buyer_offers_made")
+                    add_evidence("buyer_offers_made", {
+                        "operator_id": actor, "occurred_at": at, "entity_type": "deal",
+                        "entity_id": row.get("lead_id"),
+                        "label": "Buyer offer/negotiation recorded",
+                        "source_type": row.get("source_type"), "source_id": row.get("source_id"),
+                        "basis": row.get("attribution_basis"),
                     })
 
-        # ── Deal lifecycle + disposition contributions ─────────────────────
-        # Milestones are resolved from current deal state + performer evidence
-        # (not the recorder alone), deduplicated per deal/engagement across
-        # corrections, repeated transitions and multiple contributors.
-        deal_contribs = await self.db.fetch(
-            """
-            SELECT rc.id, rc.lead_id, rc.operator_id, rc.contribution_type,
-                   rc.source_type, rc.source_id, rc.occurred_at,
-                   rc.attribution_basis, rc.metadata_json
-            FROM relationship_contributions rc
-            WHERE rc.organization_id = $1
-              AND CAST(rc.occurred_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-              AND CAST(rc.occurred_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-              AND rc.contribution_type IN (
-                  'buyer_engagement','buyer_negotiation','buyer_offer_made',
-                  'buyer_engagement_selected','buyer_engagement_lost'
-              )
-            ORDER BY CAST(rc.occurred_at AS TIMESTAMPTZ) ASC, rc.id ASC
-            """,
-            organization_id, period.start, period.end,
-        )
-        seen_contrib: set[tuple[str, str]] = set()
-        for raw in deal_contribs:
-            row = dict(raw)
-            actor = row.get("operator_id")
-            key = (row.get("contribution_type") or "", row.get("source_id") or "")
-            if key in seen_contrib:
-                continue
-            seen_contrib.add(key)
-            if actor not in people_set:
-                continue
-            ctype = row["contribution_type"]
-            at = row.get("occurred_at")
-            if ctype == "buyer_engagement":
-                apply(actor, at, "buyer_engagements")
-                add_evidence("buyer_engagements", {
-                    "operator_id": actor, "occurred_at": at, "entity_type": "deal",
-                    "entity_id": row.get("lead_id"),
-                    "label": "Buyer engagement recorded",
-                    "source_type": row.get("source_type"), "source_id": row.get("source_id"),
-                    "basis": row.get("attribution_basis"),
-                })
-            elif ctype == "buyer_offer_made":
-                apply(actor, at, "buyer_offers_made")
-                add_evidence("buyer_offers_made", {
-                    "operator_id": actor, "occurred_at": at, "entity_type": "deal",
-                    "entity_id": row.get("lead_id"),
-                    "label": "Buyer offer/negotiation recorded",
-                    "source_type": row.get("source_type"), "source_id": row.get("source_id"),
-                    "basis": row.get("attribution_basis"),
-                })
+            all_deals_rows = await self.db.fetch(
+                """
+                SELECT d.id, d.lead_id, d.organization_id, d.transaction_type, d.stage,
+                       d.assignment_buyer_id, d.acquisition_purchase_price_cents,
+                       d.buyer_assignment_price_cents, d.expected_assignment_fee_cents,
+                       d.actual_assignment_fee_cents, d.actual_assignment_costs_cents,
+                       d.assignment_signed_at, d.closed_at, d.fell_through_at,
+                       d.fell_through_reason,
+                       d.closing_coordinator_operator_id, d.closing_target_date,
+                       l.offer_price, l.contract_signed_at
+                FROM deals d
+                JOIN leads l ON l.id = d.lead_id
+                WHERE d.organization_id = $1
+                """,
+                organization_id,
+            )
+            all_deals = [dict(r) for r in all_deals_rows]
+            deals_by_lead = {d["lead_id"]: d for d in all_deals}
+            deals_by_id = {d["id"]: d for d in all_deals}
 
-        all_deals_rows = await self.db.fetch(
-            """
-            SELECT d.id, d.lead_id, d.organization_id, d.transaction_type, d.stage,
-                   d.assignment_buyer_id, d.acquisition_purchase_price_cents,
-                   d.buyer_assignment_price_cents, d.expected_assignment_fee_cents,
-                   d.actual_assignment_fee_cents, d.actual_assignment_costs_cents,
-                   d.assignment_signed_at, d.closed_at, d.fell_through_at,
-                   d.closing_coordinator_operator_id, d.closing_target_date,
-                   l.offer_price, l.contract_signed_at
-            FROM deals d
-            JOIN leads l ON l.id = d.lead_id
-            WHERE d.organization_id = $1
-            """,
-            organization_id,
-        )
-        all_deals = [dict(r) for r in all_deals_rows]
-        deals_by_lead = {d["lead_id"]: d for d in all_deals}
-        deals_by_id = {d["id"]: d for d in all_deals}
+            # Current milestone performer evidence from audited deal events.
+            deal_event_rows = await self.db.fetch(
+                """
+                SELECT de.deal_id, de.lead_id, de.event_type, de.occurred_at,
+                       COALESCE(de.performed_by_operator_id, de.actor_operator_id) AS performer_id,
+                       de.actor_operator_id
+                FROM deal_events de
+                JOIN deals d ON d.id = de.deal_id
+                WHERE d.organization_id = $1
+                  AND de.event_type IN ('assignment_signed','closed','fell_through')
+                ORDER BY CAST(de.occurred_at AS TIMESTAMPTZ) ASC, de.created_at ASC
+                """,
+                organization_id,
+            )
+            assignment_events: dict[str, list[dict[str, Any]]] = {}
+            closed_events: dict[str, list[dict[str, Any]]] = {}
+            fell_events: dict[str, list[dict[str, Any]]] = {}
+            for raw in deal_event_rows:
+                ev = dict(raw)
+                if not ev.get("performer_id"):
+                    continue
+                if ev["event_type"] == "assignment_signed":
+                    assignment_events.setdefault(ev["lead_id"], []).append(ev)
+                elif ev["event_type"] == "closed":
+                    closed_events.setdefault(ev["lead_id"], []).append(ev)
+                elif ev["event_type"] == "fell_through":
+                    fell_events.setdefault(ev["lead_id"], []).append(ev)
+            # Fallback evidence for legacy rows created before performed_by existed.
+            fallback_contrib_rows = await self.db.fetch(
+                """
+                SELECT lead_id, operator_id, contribution_type, occurred_at
+                FROM relationship_contributions
+                WHERE organization_id = $1
+                  AND contribution_type IN ('assignment_secured','deal_closed','deal_fell_through')
+                ORDER BY CAST(occurred_at AS TIMESTAMPTZ) ASC
+                """,
+                organization_id,
+            )
+            fallback_assignment: dict[str, list[dict[str, Any]]] = {}
+            fallback_closed: dict[str, list[dict[str, Any]]] = {}
+            fallback_fell: dict[str, list[dict[str, Any]]] = {}
+            for raw in fallback_contrib_rows:
+                fc = dict(raw)
+                if not fc.get("lead_id") or not fc.get("operator_id"):
+                    continue
+                if fc["contribution_type"] == "assignment_secured":
+                    fallback_assignment.setdefault(fc["lead_id"], []).append(fc)
+                elif fc["contribution_type"] == "deal_closed":
+                    fallback_closed.setdefault(fc["lead_id"], []).append(fc)
+                else:
+                    fallback_fell.setdefault(fc["lead_id"], []).append(fc)
 
-        # Current milestone performer evidence from audited deal events.
-        deal_event_rows = await self.db.fetch(
-            """
-            SELECT de.deal_id, de.lead_id, de.event_type, de.occurred_at,
-                   COALESCE(de.performed_by_operator_id, de.actor_operator_id) AS performer_id,
-                   de.actor_operator_id
-            FROM deal_events de
-            JOIN deals d ON d.id = de.deal_id
-            WHERE d.organization_id = $1
-              AND de.event_type IN ('assignment_signed','closed')
-            ORDER BY CAST(de.occurred_at AS TIMESTAMPTZ) ASC, de.created_at ASC
-            """,
-            organization_id,
-        )
-        assignment_events: dict[str, list[dict[str, Any]]] = {}
-        closed_events: dict[str, list[dict[str, Any]]] = {}
-        for raw in deal_event_rows:
-            ev = dict(raw)
-            if not ev.get("performer_id"):
-                continue
-            if ev["event_type"] == "assignment_signed":
-                assignment_events.setdefault(ev["lead_id"], []).append(ev)
-            elif ev["event_type"] == "closed":
-                closed_events.setdefault(ev["lead_id"], []).append(ev)
-        # Fallback evidence for legacy rows created before performed_by existed.
-        fallback_contrib_rows = await self.db.fetch(
-            """
-            SELECT lead_id, operator_id, contribution_type, occurred_at
-            FROM relationship_contributions
-            WHERE organization_id = $1
-              AND contribution_type IN ('assignment_secured','deal_closed')
-            ORDER BY CAST(occurred_at AS TIMESTAMPTZ) ASC
-            """,
-            organization_id,
-        )
-        fallback_assignment: dict[str, list[dict[str, Any]]] = {}
-        fallback_closed: dict[str, list[dict[str, Any]]] = {}
-        for raw in fallback_contrib_rows:
-            fc = dict(raw)
-            if not fc.get("lead_id") or not fc.get("operator_id"):
-                continue
-            if fc["contribution_type"] == "assignment_secured":
-                fallback_assignment.setdefault(fc["lead_id"], []).append(fc)
-            else:
-                fallback_closed.setdefault(fc["lead_id"], []).append(fc)
-
-        def _events_up_to(events: list[dict[str, Any]], cutoff: Optional[datetime]) -> set[str]:
-            if not events:
-                return set()
-            if cutoff is None:
-                latest = events[-1].get("occurred_at")
-            else:
-                valid = [e for e in events if _parse_dt(e.get("occurred_at")) and _parse_dt(e.get("occurred_at")) <= cutoff]
-                if not valid:
+            def _events_up_to(events: list[dict[str, Any]], cutoff: Optional[datetime]) -> set[str]:
+                if not events:
                     return set()
-                latest = max(_parse_dt(e.get("occurred_at")) for e in valid)
+                if cutoff is None:
+                    latest = events[-1].get("occurred_at")
+                else:
+                    valid = [e for e in events if _parse_dt(e.get("occurred_at")) and _parse_dt(e.get("occurred_at")) <= cutoff]
+                    if not valid:
+                        return set()
+                    latest = max(_parse_dt(e.get("occurred_at")) for e in valid)
+                    return {
+                        str(e["performer_id"] or e.get("operator_id"))
+                        for e in valid
+                        if _parse_dt(e.get("occurred_at")) == latest and (e.get("performer_id") or e.get("operator_id"))
+                    }
                 return {
                     str(e["performer_id"] or e.get("operator_id"))
-                    for e in valid
-                    if _parse_dt(e.get("occurred_at")) == latest and (e.get("performer_id") or e.get("operator_id"))
+                    for e in events
+                    if e.get("occurred_at") == latest and (e.get("performer_id") or e.get("operator_id"))
                 }
-            return {
-                str(e["performer_id"] or e.get("operator_id"))
-                for e in events
-                if e.get("occurred_at") == latest and (e.get("performer_id") or e.get("operator_id"))
-            }
 
-        def assignment_credit_actors(lead_id: str, deal: Optional[dict[str, Any]]) -> set[str]:
-            cutoff = _parse_dt((deal or {}).get("assignment_signed_at")) if deal else None
-            events = assignment_events.get(lead_id, [])
-            actors = _events_up_to(events, cutoff) if cutoff else _events_up_to(events, None)
-            if actors:
-                return actors
-            f_events = fallback_assignment.get(lead_id, [])
-            return _events_up_to(f_events, cutoff) if cutoff else _events_up_to(f_events, None)
+            def assignment_credit_actors(lead_id: str, deal: Optional[dict[str, Any]]) -> set[str]:
+                cutoff = _parse_dt((deal or {}).get("assignment_signed_at")) if deal else None
+                events = assignment_events.get(lead_id, [])
+                actors = _events_up_to(events, cutoff) if cutoff else _events_up_to(events, None)
+                if actors:
+                    return actors
+                f_events = fallback_assignment.get(lead_id, [])
+                return _events_up_to(f_events, cutoff) if cutoff else _events_up_to(f_events, None)
 
-        def disposition_credit_actors(lead_id: str, deal: Optional[dict[str, Any]]) -> set[str]:
-            actors = assignment_credit_actors(lead_id, deal)
-            if actors:
-                return actors
-            cutoff = _parse_dt((deal or {}).get("closed_at")) if deal else None
-            events = closed_events.get(lead_id, [])
-            actors = _events_up_to(events, cutoff) if cutoff else _events_up_to(events, None)
-            if actors:
-                return actors
-            f_events = fallback_closed.get(lead_id, [])
-            return _events_up_to(f_events, cutoff) if cutoff else _events_up_to(f_events, None)
-
-        receipt_rows = await self.db.fetch(
-            """
-            SELECT r.id, r.deal_id, r.lead_id, r.amount_cents, r.received_at
-            FROM deal_receipts r
-            JOIN deals d ON d.id = r.deal_id
-            WHERE d.organization_id = $1
-              AND r.status = 'active'
-            ORDER BY CAST(r.received_at AS TIMESTAMPTZ) ASC
-            """,
-            organization_id,
-        )
-        all_receipts = [dict(r) for r in receipt_rows]
-
-        dedup_counts: dict[str, int] = {
-            "assignments_secured": 0,
-            "deals_closed": 0,
-            "closings_coordinated": 0,
-            "on_time_closings": 0,
-            "buyer_assignment_price_cents": 0,
-            "expected_assignment_fee_cents": 0,
-            "actual_assignment_fee_cents": 0,
-            "funds_received_cents": 0,
-            "outstanding_receivables_cents": 0,
-            "deal_gross_profit_cents": 0,
-            "days_contract_to_assignment_sum": 0,
-            "days_contract_to_assignment_count": 0,
-            "days_contract_to_close_sum": 0,
-            "days_contract_to_close_count": 0,
-            "buyer_engagements": 0,
-            "buyer_offers_made": 0,
-            "actual_fee_known_count": 0,
-            "actual_fee_unknown_count": 0,
-            "gross_profit_known_count": 0,
-            "gross_profit_unknown_count": 0,
-            "outstanding_known_count": 0,
-            "outstanding_unknown_count": 0,
-            "funds_received_known_count": 0,
-            "funds_receipts_unknown_deals": 0,
-        }
-        dedup_engagements = {
-            row.get("source_id") for row in deal_contribs
-            if row.get("contribution_type") == "buyer_engagement"
-        }
-        dedup_offers = {
-            row.get("source_id") for row in deal_contribs
-            if row.get("contribution_type") == "buyer_offer_made"
-        }
-        dedup_counts["buyer_engagements"] = len(dedup_engagements)
-        dedup_counts["buyer_offers_made"] = len(dedup_offers)
-
-        assigned_cutoffs: dict[str, datetime] = {}
-        period_end_dt = end
-        for deal in all_deals:
-            lead_id = deal["lead_id"]
-            if (
-                deal.get("assignment_signed_at")
-                and deal.get("transaction_type", "assignment") in ASSIGNMENT_DEAL_TYPES
-                and _in_range(deal.get("assignment_signed_at"), start, end)
-            ):
-                signed_at = deal["assignment_signed_at"]
-                signed_dt = _parse_dt(signed_at)
-                assigned_cutoffs[lead_id] = signed_dt
+            def disposition_credit_actors(lead_id: str, deal: Optional[dict[str, Any]]) -> set[str]:
                 actors = assignment_credit_actors(lead_id, deal)
-                visible_actors = actors & people_set
-                if visible_actors:
-                    for actor in visible_actors:
-                        apply(actor, signed_at, "assignments_secured")
+                if actors:
+                    return actors
+                cutoff = _parse_dt((deal or {}).get("closed_at")) if deal else None
+                events = closed_events.get(lead_id, [])
+                actors = _events_up_to(events, cutoff) if cutoff else _events_up_to(events, None)
+                if actors:
+                    return actors
+                f_events = fallback_closed.get(lead_id, [])
+                return _events_up_to(f_events, cutoff) if cutoff else _events_up_to(f_events, None)
+
+            receipt_rows = await self.db.fetch(
+                """
+                SELECT r.id, r.deal_id, r.lead_id, r.amount_cents, r.received_at
+                FROM deal_receipts r
+                JOIN deals d ON d.id = r.deal_id
+                WHERE d.organization_id = $1
+                  AND r.status = 'active'
+                ORDER BY CAST(r.received_at AS TIMESTAMPTZ) ASC
+                """,
+                organization_id,
+            )
+            all_receipts = [dict(r) for r in receipt_rows]
+            receipts_by_deal: dict[str, list[dict[str, Any]]] = {}
+            for receipt in all_receipts:
+                receipts_by_deal.setdefault(receipt["deal_id"], []).append(receipt)
+
+            dedup_counts = {
+                "assignments_secured": 0,
+                "deals_closed": 0,
+                "deal_fell_through": 0,
+                "closings_coordinated": 0,
+                "on_time_closings": 0,
+                "late_closings": 0,
+                "unknown_target_closings": 0,
+                "buyer_assignment_price_cents": 0,
+                "expected_assignment_fee_cents": 0,
+                "actual_assignment_fee_cents": 0,
+                "funds_received_cents": 0,
+                "outstanding_receivables_cents": 0,
+                "deal_gross_profit_cents": 0,
+                "days_contract_to_assignment_sum": 0,
+                "days_contract_to_assignment_count": 0,
+                "days_contract_to_close_sum": 0,
+                "days_contract_to_close_count": 0,
+                "buyer_engagements": 0,
+                "buyer_offers_made": 0,
+                "actual_fee_known_count": 0,
+                "actual_fee_unknown_count": 0,
+                "gross_profit_known_count": 0,
+                "gross_profit_unknown_count": 0,
+                "outstanding_known_count": 0,
+                "outstanding_unknown_count": 0,
+                "funds_received_known_count": 0,
+                "funds_receipts_unknown_deals": 0,
+                "deals_missing_financials": 0,
+            }
+            dedup_engagements = {
+                row.get("source_id") for row in deal_contribs
+                if row.get("contribution_type") == "buyer_engagement"
+                and (whole_org or row.get("operator_id") in people_set)
+            }
+            dedup_offers = {
+                row.get("source_id") for row in deal_contribs
+                if row.get("contribution_type") == "buyer_offer_made"
+                and (whole_org or row.get("operator_id") in people_set)
+            }
+            dedup_counts["buyer_engagements"] = len(dedup_engagements)
+            dedup_counts["buyer_offers_made"] = len(dedup_offers)
+
+            assigned_cutoffs: dict[str, datetime] = {}
+            period_end_dt = end
+            for deal in all_deals:
+                lead_id = deal["lead_id"]
+                if (
+                    deal.get("assignment_signed_at")
+                    and deal.get("transaction_type", "assignment") in ASSIGNMENT_DEAL_TYPES
+                    and _in_range(deal.get("assignment_signed_at"), start, end)
+                ):
+                    signed_at = deal["assignment_signed_at"]
+                    signed_dt = _parse_dt(signed_at)
+                    assigned_cutoffs[lead_id] = signed_dt
+                    actors = assignment_credit_actors(lead_id, deal)
+                    visible_actors = actors & people_set
+                    if visible_actors:
+                        for actor in visible_actors:
+                            apply(actor, signed_at, "assignments_secured")
+                            if deal.get("buyer_assignment_price_cents") is not None:
+                                apply(actor, signed_at, "buyer_assignment_price_cents", int(deal["buyer_assignment_price_cents"]))
+                            if deal.get("expected_assignment_fee_cents") is not None:
+                                apply(actor, signed_at, "expected_assignment_fee_cents", int(deal["expected_assignment_fee_cents"]))
+                            days = _days_between(deal.get("contract_signed_at"), signed_at)
+                            if days is not None:
+                                apply(actor, signed_at, "days_contract_to_assignment_sum", int(round(days * 100)))
+                                apply(actor, signed_at, "days_contract_to_assignment_count")
+                            add_evidence("assignments_secured", {
+                                "operator_id": actor, "occurred_at": signed_at,
+                                "entity_type": "deal", "entity_id": lead_id,
+                                "label": "Assignment agreement signed",
+                                "source_type": "deal", "source_id": deal["id"],
+                            })
+                    if visible_actors or whole_org:
+                        dedup_counts["assignments_secured"] += 1
                         if deal.get("buyer_assignment_price_cents") is not None:
-                            apply(actor, signed_at, "buyer_assignment_price_cents", int(deal["buyer_assignment_price_cents"]))
+                            dedup_counts["buyer_assignment_price_cents"] += int(deal["buyer_assignment_price_cents"])
                         if deal.get("expected_assignment_fee_cents") is not None:
-                            apply(actor, signed_at, "expected_assignment_fee_cents", int(deal["expected_assignment_fee_cents"]))
+                            dedup_counts["expected_assignment_fee_cents"] += int(deal["expected_assignment_fee_cents"])
                         days = _days_between(deal.get("contract_signed_at"), signed_at)
                         if days is not None:
-                            apply(actor, signed_at, "days_contract_to_assignment_sum", int(round(days * 100)))
-                            apply(actor, signed_at, "days_contract_to_assignment_count")
-                        add_evidence("assignments_secured", {
-                            "operator_id": actor, "occurred_at": signed_at,
-                            "entity_type": "deal", "entity_id": lead_id,
-                            "label": "Assignment agreement signed",
-                            "source_type": "deal", "source_id": deal["id"],
-                        })
-                if visible_actors or whole_org:
-                    dedup_counts["assignments_secured"] += 1
-                    if deal.get("buyer_assignment_price_cents") is not None:
-                        dedup_counts["buyer_assignment_price_cents"] += int(deal["buyer_assignment_price_cents"])
-                    if deal.get("expected_assignment_fee_cents") is not None:
-                        dedup_counts["expected_assignment_fee_cents"] += int(deal["expected_assignment_fee_cents"])
-                    days = _days_between(deal.get("contract_signed_at"), signed_at)
-                    if days is not None:
-                        dedup_counts["days_contract_to_assignment_sum"] += int(round(days * 100))
-                        dedup_counts["days_contract_to_assignment_count"] += 1
+                            dedup_counts["days_contract_to_assignment_sum"] += int(round(days * 100))
+                            dedup_counts["days_contract_to_assignment_count"] += 1
 
-            if deal.get("closed_at") and _in_range(deal.get("closed_at"), start, end):
-                closed_at = deal["closed_at"]
-                closed_dt = _parse_dt(closed_at)
-                actors = disposition_credit_actors(lead_id, deal)
-                visible_actors = actors & people_set
-                actual_fee = deal.get("actual_assignment_fee_cents")
-                costs = deal.get("actual_assignment_costs_cents")
-                gross = int(actual_fee) - int(costs) if actual_fee is not None and costs is not None else None
-                closed_receipts = [
-                    r for r in all_receipts
-                    if r["deal_id"] == deal["id"] and _parse_dt(r.get("received_at")) and _parse_dt(r.get("received_at")) <= closed_dt
-                ]
-                # Records/evidence for the closing (no financial duplication
-                # across repeated submissions/corrections).
-                if visible_actors:
-                    for actor in visible_actors:
-                        apply(actor, closed_at, "deals_closed")
+                if deal.get("closed_at") and _in_range(deal.get("closed_at"), start, end):
+                    closed_at = deal["closed_at"]
+                    closed_dt = _parse_dt(closed_at)
+                    actors = disposition_credit_actors(lead_id, deal)
+                    visible_actors = actors & people_set
+                    actual_fee = deal.get("actual_assignment_fee_cents")
+                    costs = deal.get("actual_assignment_costs_cents")
+                    gross = int(actual_fee) - int(costs) if actual_fee is not None and costs is not None else None
+                    closed_receipts = [
+                        r for r in receipts_by_deal.get(deal["id"], [])
+                        if _parse_dt(r.get("received_at")) and _parse_dt(r.get("received_at")) <= closed_dt
+                    ]
+                    missing_financials = (
+                        actual_fee is None
+                        or costs is None
+                        or not receipts_by_deal.get(deal["id"])
+                    )
+                    if missing_financials and visible_actors:
+                        for actor in visible_actors:
+                            apply(actor, closed_at, "deals_missing_financials")
+                            add_evidence("deals_missing_financials", {
+                                "operator_id": actor, "occurred_at": closed_at,
+                                "entity_type": "deal", "entity_id": lead_id,
+                                "label": "Closed deal missing actual fee, costs, or receipts",
+                                "source_type": "deal", "source_id": deal["id"],
+                            })
+                    if missing_financials and (visible_actors or whole_org):
+                        dedup_counts["deals_missing_financials"] += 1
+                    # Records/evidence for the closing (no financial duplication
+                    # across repeated submissions/corrections).
+                    if visible_actors:
+                        for actor in visible_actors:
+                            apply(actor, closed_at, "deals_closed")
+                            if actual_fee is not None:
+                                apply(actor, closed_at, "actual_assignment_fee_cents", int(actual_fee))
+                                apply(actor, closed_at, "actual_fee_known_count")
+                            else:
+                                apply(actor, closed_at, "actual_fee_unknown_count")
+                            if gross is not None:
+                                apply(actor, closed_at, "deal_gross_profit_cents", gross)
+                                apply(actor, closed_at, "gross_profit_known_count")
+                            else:
+                                apply(actor, closed_at, "gross_profit_unknown_count")
+                            days = _days_between(deal.get("contract_signed_at"), closed_at)
+                            if days is not None:
+                                apply(actor, closed_at, "days_contract_to_close_sum", int(round(days * 100)))
+                                apply(actor, closed_at, "days_contract_to_close_count")
+                            add_evidence("deals_closed", {
+                                "operator_id": actor, "occurred_at": closed_at,
+                                "entity_type": "deal", "entity_id": lead_id,
+                                "label": "Closing completed",
+                                "source_type": "deal", "source_id": deal["id"],
+                            })
+                    if visible_actors or whole_org:
+                        dedup_counts["deals_closed"] += 1
                         if actual_fee is not None:
-                            apply(actor, closed_at, "actual_assignment_fee_cents", int(actual_fee))
-                            apply(actor, closed_at, "actual_fee_known_count")
+                            dedup_counts["actual_assignment_fee_cents"] += int(actual_fee)
+                            dedup_counts["actual_fee_known_count"] += 1
                         else:
-                            apply(actor, closed_at, "actual_fee_unknown_count")
+                            dedup_counts["actual_fee_unknown_count"] += 1
                         if gross is not None:
-                            apply(actor, closed_at, "deal_gross_profit_cents", gross)
-                            apply(actor, closed_at, "gross_profit_known_count")
+                            dedup_counts["deal_gross_profit_cents"] += gross
+                            dedup_counts["gross_profit_known_count"] += 1
                         else:
-                            apply(actor, closed_at, "gross_profit_unknown_count")
+                            dedup_counts["gross_profit_unknown_count"] += 1
+                        if not closed_receipts:
+                            dedup_counts["funds_receipts_unknown_deals"] += 1
                         days = _days_between(deal.get("contract_signed_at"), closed_at)
                         if days is not None:
-                            apply(actor, closed_at, "days_contract_to_close_sum", int(round(days * 100)))
-                            apply(actor, closed_at, "days_contract_to_close_count")
-                        add_evidence("deals_closed", {
-                            "operator_id": actor, "occurred_at": closed_at,
-                            "entity_type": "deal", "entity_id": lead_id,
-                            "label": "Closing completed",
-                            "source_type": "deal", "source_id": deal["id"],
-                        })
-                if visible_actors or whole_org:
-                    dedup_counts["deals_closed"] += 1
-                    if actual_fee is not None:
-                        dedup_counts["actual_assignment_fee_cents"] += int(actual_fee)
-                        dedup_counts["actual_fee_known_count"] += 1
-                    else:
-                        dedup_counts["actual_fee_unknown_count"] += 1
-                    if gross is not None:
-                        dedup_counts["deal_gross_profit_cents"] += gross
-                        dedup_counts["gross_profit_known_count"] += 1
-                    else:
-                        dedup_counts["gross_profit_unknown_count"] += 1
-                    if not closed_receipts:
-                        dedup_counts["funds_receipts_unknown_deals"] += 1
-                    days = _days_between(deal.get("contract_signed_at"), closed_at)
-                    if days is not None:
-                        dedup_counts["days_contract_to_close_sum"] += int(round(days * 100))
-                        dedup_counts["days_contract_to_close_count"] += 1
-                # Transaction coordinator closing coordination (current deal
-                # state, deduped per deal).
-                coordinator = deal.get("closing_coordinator_operator_id")
-                if coordinator and coordinator in people_set:
-                    apply(coordinator, closed_at, "closings_coordinated")
-                    target = deal.get("closing_target_date")
-                    if target and closed_dt:
-                        try:
-                            timely = date.fromisoformat(str(target)[:10]).isoformat() >= closed_dt.date().isoformat()
-                        except ValueError:
-                            timely = None
-                        if timely is True:
-                            apply(coordinator, closed_at, "on_time_closings")
-                    add_evidence("closings_coordinated", {
-                        "operator_id": coordinator, "occurred_at": closed_at,
-                        "entity_type": "deal", "entity_id": lead_id,
-                        "label": "Closing coordinated",
-                        "source_type": "deal", "source_id": deal["id"],
-                    })
-                    if whole_org or coordinator in people_set:
+                            dedup_counts["days_contract_to_close_sum"] += int(round(days * 100))
+                            dedup_counts["days_contract_to_close_count"] += 1
+                    # Transaction coordinator closing coordination (current deal
+                    # state, deduped per deal).
+                    coordinator = deal.get("closing_coordinator_operator_id")
+                    if coordinator and coordinator in people_set:
+                        apply(coordinator, closed_at, "closings_coordinated")
                         dedup_counts["closings_coordinated"] += 1
+                        target = deal.get("closing_target_date")
+                        timely: Optional[bool] = None
                         if target and closed_dt:
                             try:
-                                if date.fromisoformat(str(target)[:10]).isoformat() >= closed_dt.date().isoformat():
-                                    dedup_counts["on_time_closings"] += 1
+                                timely = date.fromisoformat(str(target)[:10]).isoformat() >= closed_dt.date().isoformat()
                             except ValueError:
-                                pass
+                                timely = None
+                        if timely is True:
+                            apply(coordinator, closed_at, "on_time_closings")
+                            dedup_counts["on_time_closings"] += 1
+                        elif timely is False:
+                            apply(coordinator, closed_at, "late_closings")
+                            dedup_counts["late_closings"] += 1
+                        else:
+                            apply(coordinator, closed_at, "unknown_target_closings")
+                            dedup_counts["unknown_target_closings"] += 1
+                        add_evidence("closings_coordinated", {
+                            "operator_id": coordinator, "occurred_at": closed_at,
+                            "entity_type": "deal", "entity_id": lead_id,
+                            "label": (
+                                "Closing coordinated (on time)" if timely is True
+                                else "Closing coordinated (late)" if timely is False
+                                else "Closing coordinated (unknown target)"
+                            ),
+                            "source_type": "deal", "source_id": deal["id"],
+                        })
 
-        # Actual receipts are reported by receipt date, separate from closing
-        # and assignment execution. Multiple partial receipts sum without
-        # duplicating; corrections/voids are reflected in the active ledger.
-        for receipt in all_receipts:
-            received_at = receipt.get("received_at")
-            if not _in_range(received_at, start, end):
-                continue
-            deal = deals_by_id.get(receipt["deal_id"])
-            lead_id = receipt["lead_id"]
-            credited = disposition_credit_actors(lead_id, deal)
-            visible_actors = credited & people_set
-            amount = int(receipt.get("amount_cents") or 0)
-            if visible_actors:
-                for actor in visible_actors:
-                    apply(actor, received_at, "funds_received_cents", amount)
-                    apply(actor, received_at, "funds_received_known_count")
-                    add_evidence("funds_received_cents", {
-                        "operator_id": actor, "occurred_at": received_at,
-                        "entity_type": "deal", "entity_id": lead_id,
-                        "label": f"Receipt recorded: {amount / 100:.2f}",
-                        "source_type": "deal_receipt", "source_id": receipt["id"],
-                    })
-            if visible_actors or whole_org:
-                dedup_counts["funds_received_cents"] += amount
-                dedup_counts["funds_received_known_count"] += 1
+                # Fell-through deals: only the current canonical fell_through
+                # deal milestone in the period counts (reopened/corrected deals
+                # no longer fell through). Buyer pursuit rejection is never
+                # treated as deal fell-through.
+                if (
+                    deal.get("stage") == "fell_through"
+                    and deal.get("fell_through_at")
+                    and _in_range(deal.get("fell_through_at"), start, end)
+                ):
+                    fell_at = deal["fell_through_at"]
+                    fell_dt = _parse_dt(fell_at)
+                    actors = assignment_credit_actors(lead_id, deal) or set()
+                    if not actors:
+                        actors = _events_up_to(fell_events.get(lead_id, []), fell_dt) if fell_dt else _events_up_to(fell_events.get(lead_id, []), None)
+                    if not actors:
+                        actors = _events_up_to(fallback_fell.get(lead_id, []), fell_dt) if fell_dt else _events_up_to(fallback_fell.get(lead_id, []), None)
+                    visible_actors = actors & people_set
+                    if visible_actors:
+                        for actor in visible_actors:
+                            apply(actor, fell_at, "deal_fell_through")
+                            add_evidence("deal_fell_through", {
+                                "operator_id": actor, "occurred_at": fell_at,
+                                "entity_type": "deal", "entity_id": lead_id,
+                                "label": f"Deal fell through: {deal.get('fell_through_reason') or 'recorded'}",
+                                "source_type": "deal", "source_id": deal["id"],
+                            })
+                    if visible_actors or whole_org:
+                        dedup_counts["deal_fell_through"] += 1
 
-        # Outstanding receivables snapshot as of period end for deals closed on
-        # or before period end (actual fee minus active receipts received by
-        # period end). Unknown actual fee stays unknown.
-        for deal in all_deals:
-            closed_at = deal.get("closed_at")
-            if not closed_at:
-                continue
-            closed_dt = _parse_dt(closed_at)
-            if not closed_dt or closed_dt >= period_end_dt:
-                continue
-            actors = disposition_credit_actors(deal["lead_id"], deal)
-            visible_actors = actors & people_set
-            actual_fee = deal.get("actual_assignment_fee_cents")
-            if actual_fee is None:
+            # Actual receipts are reported by receipt date, separate from closing
+            # and assignment execution. Multiple partial receipts sum without
+            # duplicating; corrections/voids are reflected in the active ledger.
+            for receipt in all_receipts:
+                received_at = receipt.get("received_at")
+                if not _in_range(received_at, start, end):
+                    continue
+                deal = deals_by_id.get(receipt["deal_id"])
+                lead_id = receipt["lead_id"]
+                credited = disposition_credit_actors(lead_id, deal)
+                visible_actors = credited & people_set
+                amount = int(receipt.get("amount_cents") or 0)
                 if visible_actors:
                     for actor in visible_actors:
-                        apply(actor, end.isoformat(), "outstanding_unknown_count")
+                        apply(actor, received_at, "funds_received_cents", amount)
+                        apply(actor, received_at, "funds_received_known_count")
+                        add_evidence("funds_received_cents", {
+                            "operator_id": actor, "occurred_at": received_at,
+                            "entity_type": "deal", "entity_id": lead_id,
+                            "label": f"Receipt recorded: {amount / 100:.2f}",
+                            "source_type": "deal_receipt", "source_id": receipt["id"],
+                        })
                 if visible_actors or whole_org:
-                    dedup_counts["outstanding_unknown_count"] += 1
-                continue
-            receipts_to_end = sum(
-                int(r.get("amount_cents") or 0)
-                for r in all_receipts
-                if r["deal_id"] == deal["id"]
-                and _parse_dt(r.get("received_at"))
-                and _parse_dt(r.get("received_at")) < period_end_dt
-            )
-            outstanding = int(actual_fee) - receipts_to_end
-            if visible_actors:
-                for actor in visible_actors:
-                    apply(actor, end.isoformat(), "outstanding_receivables_cents", outstanding)
-                    apply(actor, end.isoformat(), "outstanding_known_count")
-            if visible_actors or whole_org:
-                dedup_counts["outstanding_receivables_cents"] += outstanding
-                dedup_counts["outstanding_known_count"] += 1
+                    dedup_counts["funds_received_cents"] += amount
+                    dedup_counts["funds_received_known_count"] += 1
 
-        if assigned_cutoffs:
-            bookers_by_lead = await assisted_bookers(assigned_cutoffs)
-            for lead_id, bookers in bookers_by_lead.items():
-                for booker in bookers:
-                    overall[booker]["assisted_assignments_secured"] += 1
-                    apply_role(booker, ROLE_APPOINTMENT_SETTER, "assisted_assignments_secured")
-                    add_evidence("assisted_assignments_secured", {
-                        "operator_id": booker, "occurred_at": assigned_cutoffs[lead_id].isoformat(),
-                        "entity_type": "lead", "entity_id": lead_id,
-                        "label": "Assisted assignment from prior completed appointment",
-                        "source_type": "event", "source_id": lead_id,
-                    })
-
-        # Buyer qualifications from qualification history
-        qual_rows = await self.db.fetch(
-            """
-            SELECT h.id, h.buyer_id, h.actor_operator_id, h.action,
-                   h.changes, h.summary, h.created_at
-            FROM buyer_qualification_history h
-            WHERE h.organization_id = $1
-              AND h.actor_operator_id IS NOT NULL
-              AND h.action = 'qualification_updated'
-              AND CAST(h.created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-              AND CAST(h.created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-            ORDER BY h.created_at ASC
-            """,
-            organization_id, period.start, period.end,
-        )
-        seen_qual: set[tuple[str, str]] = set()
-        for raw in qual_rows:
-            row = dict(raw)
-            actor = row.get("actor_operator_id")
-            if actor not in people_set:
-                continue
-            try:
-                changes = json.loads(row.get("changes") or "{}")
-            except (TypeError, ValueError):
-                changes = {}
-            qualified = False
-            if isinstance(changes, dict):
-                if "qualified_at" in changes and changes.get("qualified_at"):
-                    qualified = True
-                qstatus = str(changes.get("qualification_status") or "").lower()
-                if qstatus in ("qualified", "verified", "approved"):
-                    qualified = True
-                if "purchasing_availability" in changes:
-                    qualified = True
-            if not qualified:
-                continue
-            key = (row["buyer_id"], actor)
-            if key in seen_qual:
-                continue
-            seen_qual.add(key)
-            apply(actor, row.get("created_at"), "buyer_qualifications")
-            add_evidence("buyer_qualifications", {
-                "operator_id": actor, "occurred_at": row.get("created_at"),
-                "entity_type": "buyer", "entity_id": row["buyer_id"],
-                "label": "Buyer qualification updated",
-                "source_type": "buyer_qualification_history", "source_id": row["id"],
-            })
-
-        # Email replies
-        reply_rows = await self.db.fetch(
-            """
-            SELECT id, deal_id, lead_id, buyer_id, from_email, subject,
-                   received_at, recorded_by_operator_id
-            FROM email_reply_events
-            WHERE organization_id = $1
-              AND recorded_by_operator_id IS NOT NULL
-              AND CAST(received_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-              AND CAST(received_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-            """,
-            organization_id, period.start, period.end,
-        )
-        for raw in reply_rows:
-            row = dict(raw)
-            actor = row.get("recorded_by_operator_id")
-            if actor in people_set:
-                apply(actor, row.get("received_at"), "email_replies")
-                add_evidence("email_replies", {
-                    "operator_id": actor, "occurred_at": row.get("received_at"),
-                    "entity_type": "buyer", "entity_id": row.get("buyer_id") or row.get("lead_id"),
-                    "label": f"Email reply: {row.get('subject') or row.get('from_email') or 'buyer'}",
-                    "source_type": "email_reply", "source_id": row["id"],
-                })
-
-        # ── Relationship development ───────────────────────────────────────
-        rel_rows = await self.db.fetch(
-            """
-            SELECT h.id, h.entity_type, h.entity_id, h.previous_status,
-                   h.new_status, h.changed_by_operator_id, h.created_at,
-                   EXISTS (
-                       SELECT 1 FROM relationship_status_history ph
-                       WHERE ph.entity_type = h.entity_type
-                         AND ph.entity_id = h.entity_id
-                         AND ph.new_status IN ('Nurture','Active')
-                         AND CAST(ph.created_at AS TIMESTAMPTZ) < CAST(h.created_at AS TIMESTAMPTZ)
-                   ) AS had_prior_established
-            FROM relationship_status_history h
-            WHERE h.organization_id = $1
-              AND CAST(h.created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-              AND CAST(h.created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-            ORDER BY h.created_at ASC
-            """,
-            organization_id, period.start, period.end,
-        )
-        for raw in rel_rows:
-            row = dict(raw)
-            actor = row.get("changed_by_operator_id")
-            if actor not in people_set:
-                continue
-            prev = str(row.get("previous_status") or "").strip()
-            new = str(row.get("new_status") or "").strip()
-            if not new or prev.lower() == new.lower():
-                continue
-            if new in ("Nurture", "Active"):
-                if prev == "Dormant":
-                    apply(actor, row.get("created_at"), "relationships_reactivated")
-                    add_evidence("relationships_reactivated", {
-                        "operator_id": actor, "occurred_at": row.get("created_at"),
-                        "entity_type": row["entity_type"], "entity_id": row["entity_id"],
-                        "label": f"Relationship reactivated ({prev} -> {new})",
-                        "source_type": "relationship_status_history", "source_id": row["id"],
-                    })
-                elif prev == "Nurture" and new == "Active":
-                    apply(actor, row.get("created_at"), "relationships_progressed")
-                    add_evidence("relationships_progressed", {
-                        "operator_id": actor, "occurred_at": row.get("created_at"),
-                        "entity_type": row["entity_type"], "entity_id": row["entity_id"],
-                        "label": "Relationship progressed Nurture -> Active",
-                        "source_type": "relationship_status_history", "source_id": row["id"],
-                    })
-                elif prev in ("", "Cold", "Disqualified") and not row.get("had_prior_established"):
-                    apply(actor, row.get("created_at"), "relationships_established_new")
-                    add_evidence("relationships_established_new", {
-                        "operator_id": actor, "occurred_at": row.get("created_at"),
-                        "entity_type": row["entity_type"], "entity_id": row["entity_id"],
-                        "label": f"Relationship established ({prev or 'New'} -> {new})",
-                        "source_type": "relationship_status_history", "source_id": row["id"],
-                    })
-
-        # Current relationship maintenance is operational owner context.
-        rel_owner_rows = await self.db.fetch(
-            """
-            SELECT 'agent' AS entity_type, a.id, a.owner_operator_id AS owner_id,
-                   a.connection_status AS status, a.next_check_in_at,
-                   a.last_meaningful_interaction_at
-            FROM agents a
-            WHERE a.organization_id = $1 AND a.deleted_at IS NULL
-              AND a.owner_operator_id = ANY($2::text[])
-              AND a.connection_status IN ('Nurture','Active')
-            UNION ALL
-            SELECT 'buyer' AS entity_type, b.id, b.assigned_representative_id AS owner_id,
-                   b.relationship_status AS status, b.next_check_in_at,
-                   b.last_meaningful_interaction_at
-            FROM buyers b
-            WHERE b.organization_id = $1 AND b.deleted_at IS NULL
-              AND b.assigned_representative_id = ANY($2::text[])
-              AND b.relationship_status IN ('Nurture','Active')
-            """,
-            organization_id, people_ids,
-        ) if people_ids else []
-        recent_cutoff = now - timedelta(days=30)
-        for raw in rel_owner_rows:
-            row = dict(raw)
-            owner = row.get("owner_id")
-            if owner not in people_set:
-                continue
-            due = _parse_dt(row.get("next_check_in_at"))
-            if due is not None:
-                if due < now:
-                    apply(owner, now.isoformat(), "overdue_relationship_maintenance")
-                    apply(owner, now.isoformat(), "relationships_on_track_or_overdue")
-                else:
-                    apply(owner, now.isoformat(), "relationships_on_track")
-                    apply(owner, now.isoformat(), "relationships_on_track_or_overdue")
-            last_mi = _parse_dt(row.get("last_meaningful_interaction_at"))
-            if last_mi and last_mi >= recent_cutoff:
-                apply(owner, now.isoformat(), "relationships_recent_meaningful")
-
-        # ── Marketing / distribution / automated delivery ──────────────────
-        marketing_rows = await self.db.fetch(
-            """
-            SELECT id, created_by, created_at, kind AS entry_type
-            FROM marketing_entries
-            WHERE organization_id = $1
-              AND CAST(created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-              AND CAST(created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-            """,
-            organization_id, period.start, period.end,
-        )
-        username_to_ids = {p.get("username", "").lower(): p["id"] for p in people if p.get("username")}
-        for raw in marketing_rows:
-            row = dict(raw)
-            actor = username_to_id_for(row.get("created_by"), username_to_ids, people_set, username_map)
-            if actor:
-                apply(actor, row.get("created_at"), "marketing_drafts_created")
-                add_evidence("marketing_drafts_created", {
-                    "operator_id": actor, "occurred_at": row.get("created_at"),
-                    "entity_type": "marketing", "entity_id": row["id"],
-                    "label": "Marketing entry created",
-                    "source_type": "marketing_entry", "source_id": row["id"],
-                })
-
-        dist_rows = await self.db.fetch(
-            """
-            SELECT id, lead_id, created_by, created_at
-            FROM buyer_distributions
-            WHERE organization_id = $1
-              AND CAST(created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-              AND CAST(created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-            """,
-            organization_id, period.start, period.end,
-        )
-        for raw in dist_rows:
-            row = dict(raw)
-            actor = username_to_id_for(row.get("created_by"), username_to_ids, people_set, username_map)
-            if actor:
-                apply(actor, row.get("created_at"), "distributions_created")
-                add_evidence("distributions_created", {
-                    "operator_id": actor, "occurred_at": row.get("created_at"),
-                    "entity_type": "lead", "entity_id": row.get("lead_id"),
-                    "label": "Buyer distribution created",
-                    "source_type": "buyer_distribution", "source_id": row["id"],
-                })
-
-        blast_rows = await self.db.fetch(
-            """
-            SELECT bq.id, bq.lead_id, bq.approved_by, bq.approved_at,
-                   bq.status, bq.recipient_count, bq.sent_count,
-                   bq.suppressed_count, bq.failed_count
-            FROM blast_queue bq
-            WHERE bq.organization_id = $1
-              AND bq.approved_by IS NOT NULL
-              AND bq.approved_at IS NOT NULL
-              AND CAST(bq.approved_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-              AND CAST(bq.approved_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-            """,
-            organization_id, period.start, period.end,
-        )
-        for raw in blast_rows:
-            row = dict(raw)
-            actor = username_to_id_for(row.get("approved_by"), username_to_ids, people_set, username_map)
-            if actor:
-                apply(actor, row.get("approved_at"), "marketing_approvals")
-                add_evidence("marketing_approvals", {
-                    "operator_id": actor, "occurred_at": row.get("approved_at"),
-                    "entity_type": "lead", "entity_id": row.get("lead_id"),
-                    "label": "Buyer blast approved",
-                    "source_type": "blast_queue", "source_id": row["id"],
-                })
-
-        # Automated email delivery is org-level campaign operations, not
-        # employee credit. Only organization-wide admin aggregates may include
-        # these counts; personal/team aggregates must not leak them.
-        scope_ops_counts: dict[str, int] = {}
-        if whole_org:
-            delivery_metrics = await self.db.fetchrow(
-            """
-            SELECT
-              (SELECT COUNT(*) FROM marketing_sends
-               WHERE organization_id = $1 AND status = 'sent'
-                 AND CAST(COALESCE(sent_at, created_at) AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-                 AND CAST(COALESCE(sent_at, created_at) AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)) AS marketing_sent,
-              (SELECT COUNT(*) FROM marketing_sends
-               WHERE organization_id = $1 AND status = 'failed'
-                 AND CAST(COALESCE(sent_at, created_at) AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-                 AND CAST(COALESCE(sent_at, created_at) AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)) AS marketing_failed,
-              (SELECT COUNT(*) FROM marketing_sends
-               WHERE organization_id = $1 AND status = 'skipped'
-                 AND CAST(COALESCE(suppressed_at, created_at) AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-                 AND CAST(COALESCE(suppressed_at, created_at) AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)) AS marketing_suppressed,
-              (SELECT COUNT(*) FROM blast_recipients br
-               JOIN blast_queue bq ON bq.id = br.blast_id
-               WHERE bq.organization_id = $1 AND br.status = 'sent'
-                 AND CAST(COALESCE(br.sent_at, bq.created_at) AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-                 AND CAST(COALESCE(br.sent_at, bq.created_at) AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)) AS blast_sent,
-              (SELECT COUNT(*) FROM blast_recipients br
-               JOIN blast_queue bq ON bq.id = br.blast_id
-               WHERE bq.organization_id = $1 AND br.status = 'failed'
-                 AND CAST(COALESCE(br.sent_at, bq.created_at) AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-                 AND CAST(COALESCE(br.sent_at, bq.created_at) AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)) AS blast_failed,
-              (SELECT COUNT(*) FROM blast_recipients br
-               JOIN blast_queue bq ON bq.id = br.blast_id
-               WHERE bq.organization_id = $1 AND br.status IN ('suppressed','skipped')
-                 AND CAST(COALESCE(br.suppressed_at, br.sent_at, bq.created_at) AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-                 AND CAST(COALESCE(br.suppressed_at, br.sent_at, bq.created_at) AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)) AS blast_suppressed
-            """,
-            organization_id, period.start, period.end,
-        )
-            delivery = dict(delivery_metrics) if delivery_metrics else {}
-            scope_ops_counts = {
-                "automated_emails_sent": int(delivery.get("marketing_sent") or 0) + int(delivery.get("blast_sent") or 0),
-                "email_delivery_failed": int(delivery.get("marketing_failed") or 0) + int(delivery.get("blast_failed") or 0),
-                "email_suppressed": int(delivery.get("marketing_suppressed") or 0) + int(delivery.get("blast_suppressed") or 0),
-            }
-
-        # ── Data quality: contacts missing source ──────────────────────────
-        # Org-wide data-quality inventory counts are only computed for the
-        # whole-organization admin aggregate; personal/team scopes must not
-        # leak organization totals.
-        if whole_org:
-            for domain, table in (("lead", "leads"), ("agent", "agents"), ("buyer", "buyers")):
-                rows = await self.db.fetch(
-                    f"""
-                    SELECT COUNT(*) AS count
-                    FROM {table} c
-                    WHERE c.organization_id = $1
-                      AND CAST(COALESCE(c.acquired_at, c.created_at) AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-                      AND CAST(COALESCE(c.acquired_at, c.created_at) AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-                      AND COALESCE(c.original_campaign_list_id, '') = ''
-                      AND COALESCE(c.acquisition_source, '') = ''
-                    """,
-                    organization_id, period.start, period.end,
+            # Outstanding receivables snapshot as of period end for deals closed on
+            # or before period end (actual fee minus active receipts received by
+            # period end). Unknown actual fee stays unknown.
+            for deal in all_deals:
+                closed_at = deal.get("closed_at")
+                if not closed_at:
+                    continue
+                closed_dt = _parse_dt(closed_at)
+                if not closed_dt or closed_dt >= period_end_dt:
+                    continue
+                actors = disposition_credit_actors(deal["lead_id"], deal)
+                visible_actors = actors & people_set
+                actual_fee = deal.get("actual_assignment_fee_cents")
+                if actual_fee is None:
+                    if visible_actors:
+                        for actor in visible_actors:
+                            apply(actor, end.isoformat(), "outstanding_unknown_count")
+                    if visible_actors or whole_org:
+                        dedup_counts["outstanding_unknown_count"] += 1
+                    continue
+                receipts_to_end = sum(
+                    int(r.get("amount_cents") or 0)
+                    for r in receipts_by_deal.get(deal["id"], [])
+                    if _parse_dt(r.get("received_at"))
+                    and _parse_dt(r.get("received_at")) < period_end_dt
                 )
-                cnt = int(rows[0]["count"] or 0) if rows else 0
-                unattributed.setdefault("contacts_missing_source", 0)
-                unattributed["contacts_missing_source"] += cnt
-        else:
-            unattributed["contacts_missing_source"] = 0
+                outstanding = int(actual_fee) - receipts_to_end
+                if visible_actors:
+                    for actor in visible_actors:
+                        apply(actor, end.isoformat(), "outstanding_receivables_cents", outstanding)
+                        apply(actor, end.isoformat(), "outstanding_known_count")
+                if visible_actors or whole_org:
+                    dedup_counts["outstanding_receivables_cents"] += outstanding
+                    dedup_counts["outstanding_known_count"] += 1
 
-        # ── Workload health (authoritative Phase 3 services) ───────────────
-        from inventory.eligibility import (
-            restricted_sql,
-            worked_sql,
-            inventory_state_sql,
-            parked_sql,
-            ready_core_sql,
-            active_hold_sql,
-            pending_event_sql,
-            manual_call_again_sql,
-            buyer_cold_eligible_sql,
-            disqualified_condition,
-        )
-        from work.commitments import collect_commitments
+            if assigned_cutoffs and assisted_bookers is not None:
+                bookers_by_lead = await assisted_bookers(assigned_cutoffs)
+                for lead_id, bookers in bookers_by_lead.items():
+                    for booker in bookers:
+                        overall[booker]["assisted_assignments_secured"] += 1
+                        apply_role(booker, ROLE_APPOINTMENT_SETTER, "assisted_assignments_secured")
+                        add_evidence("assisted_assignments_secured", {
+                            "operator_id": booker, "occurred_at": assigned_cutoffs[lead_id].isoformat(),
+                            "entity_type": "lead", "entity_id": lead_id,
+                            "label": "Assisted assignment from prior completed appointment",
+                            "source_type": "event", "source_id": lead_id,
+                        })
 
-        workload_counts: dict[str, dict[str, int]] = {oid: _empty_counts() for oid in people_ids}
-        try:
-            from inventory.eligibility import ENTITY_CONFIG
-        except Exception:  # pragma: no cover
-            ENTITY_CONFIG = {}
+        if "scorecards" in active_sections:
+            # Buyer qualifications from qualification history
+            qual_rows = await self.db.fetch(
+                """
+                SELECT h.id, h.buyer_id, h.actor_operator_id, h.action,
+                       h.changes, h.summary, h.created_at
+                FROM buyer_qualification_history h
+                WHERE h.organization_id = $1
+                  AND h.actor_operator_id IS NOT NULL
+                  AND h.action = 'qualification_updated'
+                  AND CAST(h.created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(h.created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                ORDER BY h.created_at ASC
+                """,
+                organization_id, period.start, period.end,
+            )
+            seen_qual: set[tuple[str, str]] = set()
+            for raw in qual_rows:
+                row = dict(raw)
+                actor = row.get("actor_operator_id")
+                if actor not in people_set:
+                    continue
+                try:
+                    changes = json.loads(row.get("changes") or "{}")
+                except (TypeError, ValueError):
+                    changes = {}
+                qualified = False
+                if isinstance(changes, dict):
+                    if "qualified_at" in changes and changes.get("qualified_at"):
+                        qualified = True
+                    qstatus = str(changes.get("qualification_status") or "").lower()
+                    if qstatus in ("qualified", "verified", "approved"):
+                        qualified = True
+                    if "purchasing_availability" in changes:
+                        qualified = True
+                if not qualified:
+                    continue
+                key = (row["buyer_id"], actor)
+                if key in seen_qual:
+                    continue
+                seen_qual.add(key)
+                apply(actor, row.get("created_at"), "buyer_qualifications")
+                add_evidence("buyer_qualifications", {
+                    "operator_id": actor, "occurred_at": row.get("created_at"),
+                    "entity_type": "buyer", "entity_id": row["buyer_id"],
+                    "label": "Buyer qualification updated",
+                    "source_type": "buyer_qualification_history", "source_id": row["id"],
+                })
 
-        for domain, table in (("lead", "leads"), ("agent", "agents"), ("buyer", "buyers")):
-            owner_col = ENTITY_CONFIG[domain]["owner_col"]
-            state_sql = inventory_state_sql(domain, "c")
-            assigned_rows = await self.db.fetch(
-                f"""
-                SELECT sub.owner_id, sub.state, COUNT(*) AS count
-                FROM (
-                    SELECT c.{owner_col} AS owner_id,
-                           {state_sql} AS state,
-                           c.id AS entity_id
-                    FROM {table} c
-                    WHERE c.organization_id = $1 AND c.deleted_at IS NULL
-                      AND c.{owner_col} = ANY($2::text[])
-                ) sub
-                GROUP BY sub.owner_id, sub.state
+        if "scorecards" in active_sections:
+            # Email replies
+            reply_rows = await self.db.fetch(
+                """
+                SELECT id, deal_id, lead_id, buyer_id, from_email, subject,
+                       received_at, recorded_by_operator_id
+                FROM email_reply_events
+                WHERE organization_id = $1
+                  AND recorded_by_operator_id IS NOT NULL
+                  AND CAST(received_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(received_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                """,
+                organization_id, period.start, period.end,
+            )
+            for raw in reply_rows:
+                row = dict(raw)
+                actor = row.get("recorded_by_operator_id")
+                if actor in people_set:
+                    apply(actor, row.get("received_at"), "email_replies")
+                    add_evidence("email_replies", {
+                        "operator_id": actor, "occurred_at": row.get("received_at"),
+                        "entity_type": "buyer", "entity_id": row.get("buyer_id") or row.get("lead_id"),
+                        "label": f"Email reply: {row.get('subject') or row.get('from_email') or 'buyer'}",
+                        "source_type": "email_reply", "source_id": row["id"],
+                    })
+
+        if "scorecards" in active_sections or "relationships" in active_sections or "workload" in active_sections:
+            # â”€â”€ Relationship development â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+            rel_rows = await self.db.fetch(
+                """
+                SELECT h.id, h.entity_type, h.entity_id, h.previous_status,
+                       h.new_status, h.changed_by_operator_id, h.created_at,
+                       EXISTS (
+                           SELECT 1 FROM relationship_status_history ph
+                           WHERE ph.entity_type = h.entity_type
+                             AND ph.entity_id = h.entity_id
+                             AND ph.new_status IN ('Nurture','Active')
+                             AND CAST(ph.created_at AS TIMESTAMPTZ) < CAST(h.created_at AS TIMESTAMPTZ)
+                       ) AS had_prior_established
+                FROM relationship_status_history h
+                WHERE h.organization_id = $1
+                  AND CAST(h.created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(h.created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                ORDER BY h.created_at ASC
+                """,
+                organization_id, period.start, period.end,
+            )
+            for raw in rel_rows:
+                row = dict(raw)
+                actor = row.get("changed_by_operator_id")
+                if actor not in people_set:
+                    continue
+                prev = str(row.get("previous_status") or "").strip()
+                new = str(row.get("new_status") or "").strip()
+                if not new or prev.lower() == new.lower():
+                    continue
+                if new in ("Nurture", "Active"):
+                    if prev == "Dormant":
+                        apply(actor, row.get("created_at"), "relationships_reactivated")
+                        add_evidence("relationships_reactivated", {
+                            "operator_id": actor, "occurred_at": row.get("created_at"),
+                            "entity_type": row["entity_type"], "entity_id": row["entity_id"],
+                            "label": f"Relationship reactivated ({prev} -> {new})",
+                            "source_type": "relationship_status_history", "source_id": row["id"],
+                        })
+                    elif prev == "Nurture" and new == "Active":
+                        apply(actor, row.get("created_at"), "relationships_progressed")
+                        add_evidence("relationships_progressed", {
+                            "operator_id": actor, "occurred_at": row.get("created_at"),
+                            "entity_type": row["entity_type"], "entity_id": row["entity_id"],
+                            "label": "Relationship progressed Nurture -> Active",
+                            "source_type": "relationship_status_history", "source_id": row["id"],
+                        })
+                    elif prev in ("", "Cold", "Disqualified") and not row.get("had_prior_established"):
+                        apply(actor, row.get("created_at"), "relationships_established_new")
+                        add_evidence("relationships_established_new", {
+                            "operator_id": actor, "occurred_at": row.get("created_at"),
+                            "entity_type": row["entity_type"], "entity_id": row["entity_id"],
+                            "label": f"Relationship established ({prev or 'New'} -> {new})",
+                            "source_type": "relationship_status_history", "source_id": row["id"],
+                        })
+
+            # Current relationship maintenance is operational owner context.
+            rel_owner_rows = await self.db.fetch(
+                """
+                SELECT 'agent' AS entity_type, a.id, a.owner_operator_id AS owner_id,
+                       a.connection_status AS status, a.next_check_in_at,
+                       a.last_meaningful_interaction_at
+                FROM agents a
+                WHERE a.organization_id = $1 AND a.deleted_at IS NULL
+                  AND a.owner_operator_id = ANY($2::text[])
+                  AND a.connection_status IN ('Nurture','Active')
+                UNION ALL
+                SELECT 'buyer' AS entity_type, b.id, b.assigned_representative_id AS owner_id,
+                       b.relationship_status AS status, b.next_check_in_at,
+                       b.last_meaningful_interaction_at
+                FROM buyers b
+                WHERE b.organization_id = $1 AND b.deleted_at IS NULL
+                  AND b.assigned_representative_id = ANY($2::text[])
+                  AND b.relationship_status IN ('Nurture','Active')
                 """,
                 organization_id, people_ids,
             ) if people_ids else []
-            for row in assigned_rows:
-                owner = row.get("owner_id")
-                if owner in workload_counts and str(row.get("state")) in (
-                    "assigned_unworked_ready", "assigned_unworked_blocked", "assigned_worked"
-                ):
-                    workload_counts[owner]["active_assigned_contacts"] += int(row.get("count") or 0)
-
-            # Unworked overdue allocations (exclude legacy estimated timestamps)
-            unworked_rows = await self.db.fetch(
-                f"""
-                SELECT wa.allocated_to_operator_id AS owner_id, wa.allocated_at, c.id AS entity_id
-                FROM work_allocations wa
-                JOIN {table} c ON c.id = wa.entity_id
-                WHERE wa.entity_type = $1 AND wa.state = 'active'
-                  AND wa.method <> 'legacy_migration'
-                  AND wa.organization_id = $2
-                  AND wa.allocated_to_operator_id = ANY($3::text[])
-                  AND c.deleted_at IS NULL AND c.organization_id = $2
-                  AND c.{owner_col} = wa.allocated_to_operator_id
-                  AND CAST(wa.allocated_at AS TIMESTAMPTZ) < CAST($4::text AS TIMESTAMPTZ)
-                  AND NOT {worked_sql(domain, 'c')}
-                  AND {ready_core_sql(domain, 'c')}
-                """,
-                domain, organization_id, people_ids, unworked_cutoff,
-            ) if people_ids else []
-            for raw in unworked_rows:
+            recent_cutoff = now - timedelta(days=30)
+            for raw in rel_owner_rows:
                 row = dict(raw)
                 owner = row.get("owner_id")
-                if owner not in workload_counts:
+                if owner not in people_set:
                     continue
-                workload_counts[owner]["unworked_overdue_count"] += 1
-                age = _business_age_days(row.get("allocated_at"), now)
-                if age is not None:
-                    workload_counts[owner]["oldest_unworked_business_days"] = max(
-                        workload_counts[owner]["oldest_unworked_business_days"], int(round(age))
-                    )
-                add_evidence("unworked_overdue_count", {
-                    "operator_id": owner, "occurred_at": row.get("allocated_at"),
-                    "entity_type": domain, "entity_id": row.get("entity_id"),
-                    "label": f"Allocated {age or 0} days ago without completed first outreach",
-                    "source_type": "work_allocation", "source_id": row.get("entity_id"),
-                })
-
-            # Worked contacts needing next action + authoritative commitments
-            for oid in people_ids:
-                commitments = await collect_commitments(
-                    self.db, entity=domain, organization_id=organization_id,
-                    operator_id=oid, now=now,
-                )
-                due_ids = {r["entity_id"] for r in commitments.get("due", [])}
-                overdue_rows = commitments.get("overdue", [])
-                overdue_ids = {r["entity_id"] for r in overdue_rows}
-                for item in overdue_rows:
-                    ctype = str(item.get("commitment_type") or "")
-                    if ctype == "parked_follow_up":
-                        workload_counts[oid]["parked_due_count"] += 1
-                        continue
-                    workload_counts[oid]["overdue_commitments_total"] += 1
-                    if ctype == "text_response":
-                        workload_counts[oid]["overdue_sms_responses"] += 1
-                    elif ctype.startswith("sms_"):
-                        workload_counts[oid]["overdue_sms_commitments"] += 1
+                due = _parse_dt(row.get("next_check_in_at"))
+                if due is not None:
+                    if due < now:
+                        apply(owner, now.isoformat(), "overdue_relationship_maintenance")
+                        apply(owner, now.isoformat(), "relationships_on_track_or_overdue")
                     else:
-                        workload_counts[oid]["overdue_events"] += 1
-                    add_evidence("overdue_commitments_total", {
-                        "operator_id": oid, "occurred_at": item.get("due_at"),
-                        "entity_type": domain, "entity_id": item.get("entity_id"),
-                        "label": item.get("label") or ctype or "Overdue commitment",
-                        "source_type": "commitment", "source_id": item.get("source_id"),
+                        apply(owner, now.isoformat(), "relationships_on_track")
+                        apply(owner, now.isoformat(), "relationships_on_track_or_overdue")
+                last_mi = _parse_dt(row.get("last_meaningful_interaction_at"))
+                if last_mi and last_mi >= recent_cutoff:
+                    apply(owner, now.isoformat(), "relationships_recent_meaningful")
+
+        if "scorecards" in active_sections:
+            # â”€â”€ Marketing / distribution / automated delivery â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+            marketing_rows = await self.db.fetch(
+                """
+                SELECT id, created_by, created_at, kind AS entry_type
+                FROM marketing_entries
+                WHERE organization_id = $1
+                  AND CAST(created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                """,
+                organization_id, period.start, period.end,
+            )
+            username_to_ids = {p.get("username", "").lower(): p["id"] for p in people if p.get("username")}
+            for raw in marketing_rows:
+                row = dict(raw)
+                actor = username_to_id_for(row.get("created_by"), username_to_ids, people_set, username_map)
+                if actor:
+                    apply(actor, row.get("created_at"), "marketing_drafts_created")
+                    add_evidence("marketing_drafts_created", {
+                        "operator_id": actor, "occurred_at": row.get("created_at"),
+                        "entity_type": "marketing", "entity_id": row["id"],
+                        "label": "Marketing entry created",
+                        "source_type": "marketing_entry", "source_id": row["id"],
                     })
-                # Worked contacts without any due/overdue commitment or future next action
+
+            dist_rows = await self.db.fetch(
+                """
+                SELECT id, lead_id, created_by, created_at
+                FROM buyer_distributions
+                WHERE organization_id = $1
+                  AND CAST(created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                """,
+                organization_id, period.start, period.end,
+            )
+            for raw in dist_rows:
+                row = dict(raw)
+                actor = username_to_id_for(row.get("created_by"), username_to_ids, people_set, username_map)
+                if actor:
+                    apply(actor, row.get("created_at"), "distributions_created")
+                    add_evidence("distributions_created", {
+                        "operator_id": actor, "occurred_at": row.get("created_at"),
+                        "entity_type": "lead", "entity_id": row.get("lead_id"),
+                        "label": "Buyer distribution created",
+                        "source_type": "buyer_distribution", "source_id": row["id"],
+                    })
+
+            blast_rows = await self.db.fetch(
+                """
+                SELECT bq.id, bq.lead_id, bq.approved_by, bq.approved_at,
+                       bq.status, bq.recipient_count, bq.sent_count,
+                       bq.suppressed_count, bq.failed_count
+                FROM blast_queue bq
+                WHERE bq.organization_id = $1
+                  AND bq.approved_by IS NOT NULL
+                  AND bq.approved_at IS NOT NULL
+                  AND CAST(bq.approved_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(bq.approved_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                """,
+                organization_id, period.start, period.end,
+            )
+            for raw in blast_rows:
+                row = dict(raw)
+                actor = username_to_id_for(row.get("approved_by"), username_to_ids, people_set, username_map)
+                if actor:
+                    apply(actor, row.get("approved_at"), "marketing_approvals")
+                    add_evidence("marketing_approvals", {
+                        "operator_id": actor, "occurred_at": row.get("approved_at"),
+                        "entity_type": "lead", "entity_id": row.get("lead_id"),
+                        "label": "Buyer blast approved",
+                        "source_type": "blast_queue", "source_id": row["id"],
+                    })
+
+            # Automated email delivery is org-level campaign operations, not
+            # employee credit. Only organization-wide admin aggregates may include
+            # these counts; personal/team aggregates must not leak them.
+            scope_ops_counts: dict[str, int] = {}
+            if whole_org:
+                delivery_metrics = await self.db.fetchrow(
+                """
+                SELECT
+                  (SELECT COUNT(*) FROM marketing_sends
+                   WHERE organization_id = $1 AND status = 'sent'
+                     AND CAST(COALESCE(sent_at, created_at) AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                     AND CAST(COALESCE(sent_at, created_at) AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)) AS marketing_sent,
+                  (SELECT COUNT(*) FROM marketing_sends
+                   WHERE organization_id = $1 AND status = 'failed'
+                     AND CAST(COALESCE(sent_at, created_at) AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                     AND CAST(COALESCE(sent_at, created_at) AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)) AS marketing_failed,
+                  (SELECT COUNT(*) FROM marketing_sends
+                   WHERE organization_id = $1 AND status = 'skipped'
+                     AND CAST(COALESCE(suppressed_at, created_at) AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                     AND CAST(COALESCE(suppressed_at, created_at) AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)) AS marketing_suppressed,
+                  (SELECT COUNT(*) FROM blast_recipients br
+                   JOIN blast_queue bq ON bq.id = br.blast_id
+                   WHERE bq.organization_id = $1 AND br.status = 'sent'
+                     AND CAST(COALESCE(br.sent_at, bq.created_at) AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                     AND CAST(COALESCE(br.sent_at, bq.created_at) AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)) AS blast_sent,
+                  (SELECT COUNT(*) FROM blast_recipients br
+                   JOIN blast_queue bq ON bq.id = br.blast_id
+                   WHERE bq.organization_id = $1 AND br.status = 'failed'
+                     AND CAST(COALESCE(br.sent_at, bq.created_at) AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                     AND CAST(COALESCE(br.sent_at, bq.created_at) AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)) AS blast_failed,
+                  (SELECT COUNT(*) FROM blast_recipients br
+                   JOIN blast_queue bq ON bq.id = br.blast_id
+                   WHERE bq.organization_id = $1 AND br.status IN ('suppressed','skipped')
+                     AND CAST(COALESCE(br.suppressed_at, br.sent_at, bq.created_at) AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                     AND CAST(COALESCE(br.suppressed_at, br.sent_at, bq.created_at) AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)) AS blast_suppressed
+                """,
+                organization_id, period.start, period.end,
+            )
+                delivery = dict(delivery_metrics) if delivery_metrics else {}
+                scope_ops_counts = {
+                    "automated_emails_sent": int(delivery.get("marketing_sent") or 0) + int(delivery.get("blast_sent") or 0),
+                    "email_delivery_failed": int(delivery.get("marketing_failed") or 0) + int(delivery.get("blast_failed") or 0),
+                    "email_suppressed": int(delivery.get("marketing_suppressed") or 0) + int(delivery.get("blast_suppressed") or 0),
+                }
+
+        if "data_quality" in active_sections:
+            # â”€â”€ Data quality: contacts missing source â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+            # Org-wide data-quality inventory counts are only computed for the
+            # whole-organization admin aggregate; personal/team scopes must not
+            # leak organization totals.
+            if whole_org:
+                for domain, table in (("lead", "leads"), ("agent", "agents"), ("buyer", "buyers")):
+                    rows = await self.db.fetch(
+                        f"""
+                        SELECT COUNT(*) AS count
+                        FROM {table} c
+                        WHERE c.organization_id = $1
+                          AND CAST(COALESCE(c.acquired_at, c.created_at) AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                          AND CAST(COALESCE(c.acquired_at, c.created_at) AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                          AND COALESCE(c.original_campaign_list_id, '') = ''
+                          AND COALESCE(c.acquisition_source, '') = ''
+                        """,
+                        organization_id, period.start, period.end,
+                    )
+                    cnt = int(rows[0]["count"] or 0) if rows else 0
+                    unattributed.setdefault("contacts_missing_source", 0)
+                    unattributed["contacts_missing_source"] += cnt
+            else:
+                unattributed["contacts_missing_source"] = 0
+
+        if "workload" in active_sections:
+            # â”€â”€ Workload health (authoritative Phase 3 services) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+            from inventory.eligibility import (
+                restricted_sql,
+                worked_sql,
+                inventory_state_sql,
+                parked_sql,
+                ready_core_sql,
+                active_hold_sql,
+                pending_event_sql,
+                manual_call_again_sql,
+                buyer_cold_eligible_sql,
+                disqualified_condition,
+            )
+            from work.commitments import collect_commitments_bulk
+
+            workload_counts: dict[str, dict[str, int]] = {oid: _empty_counts() for oid in people_ids}
+            try:
+                from inventory.eligibility import ENTITY_CONFIG
+            except Exception:  # pragma: no cover
+                ENTITY_CONFIG = {}
+
+            for domain, table in (("lead", "leads"), ("agent", "agents"), ("buyer", "buyers")):
+                owner_col = ENTITY_CONFIG[domain]["owner_col"]
+                state_sql = inventory_state_sql(domain, "c")
+                assigned_rows = await self.db.fetch(
+                    f"""
+                    SELECT sub.owner_id, sub.state, COUNT(*) AS count
+                    FROM (
+                        SELECT c.{owner_col} AS owner_id,
+                               {state_sql} AS state,
+                               c.id AS entity_id
+                        FROM {table} c
+                        WHERE c.organization_id = $1 AND c.deleted_at IS NULL
+                          AND c.{owner_col} = ANY($2::text[])
+                    ) sub
+                    GROUP BY sub.owner_id, sub.state
+                    """,
+                    organization_id, people_ids,
+                ) if people_ids else []
+                for row in assigned_rows:
+                    owner = row.get("owner_id")
+                    if owner in workload_counts and str(row.get("state")) in (
+                        "assigned_unworked_ready", "assigned_unworked_blocked", "assigned_worked"
+                    ):
+                        workload_counts[owner]["active_assigned_contacts"] += int(row.get("count") or 0)
+
+                # Unworked overdue allocations (exclude legacy estimated timestamps)
+                unworked_rows = await self.db.fetch(
+                    f"""
+                    SELECT wa.allocated_to_operator_id AS owner_id, wa.allocated_at, c.id AS entity_id
+                    FROM work_allocations wa
+                    JOIN {table} c ON c.id = wa.entity_id
+                    WHERE wa.entity_type = $1 AND wa.state = 'active'
+                      AND wa.method <> 'legacy_migration'
+                      AND wa.organization_id = $2
+                      AND wa.allocated_to_operator_id = ANY($3::text[])
+                      AND c.deleted_at IS NULL AND c.organization_id = $2
+                      AND c.{owner_col} = wa.allocated_to_operator_id
+                      AND CAST(wa.allocated_at AS TIMESTAMPTZ) < CAST($4::text AS TIMESTAMPTZ)
+                      AND NOT {worked_sql(domain, 'c')}
+                      AND {ready_core_sql(domain, 'c')}
+                    """,
+                    domain, organization_id, people_ids, unworked_cutoff,
+                ) if people_ids else []
+                for raw in unworked_rows:
+                    row = dict(raw)
+                    owner = row.get("owner_id")
+                    if owner not in workload_counts:
+                        continue
+                    workload_counts[owner]["unworked_overdue_count"] += 1
+                    age = _business_age_days(row.get("allocated_at"), now)
+                    if age is not None:
+                        workload_counts[owner]["oldest_unworked_business_days"] = max(
+                            workload_counts[owner]["oldest_unworked_business_days"], int(round(age))
+                        )
+                    add_evidence("unworked_overdue_count", {
+                        "operator_id": owner, "occurred_at": row.get("allocated_at"),
+                        "entity_type": domain, "entity_id": row.get("entity_id"),
+                        "label": f"Allocated {age or 0} days ago without completed first outreach",
+                        "source_type": "work_allocation", "source_id": row.get("entity_id"),
+                    })
+
+                # Worked contacts needing next action + authoritative commitments
+                # Batched set-based: one commitments call and one worked-contact
+                # query per domain for all visible employees (no employee loops).
+                commitments_by_op = await collect_commitments_bulk(
+                    self.db, entity=domain, organization_id=organization_id,
+                    operator_ids=people_ids, now=now,
+                )
+                due_ids_by_op: dict[str, set[str]] = {}
+                overdue_ids_by_op: dict[str, set[str]] = {}
+                for oid in people_ids:
+                    commitments = commitments_by_op.get(oid, {"due": [], "overdue": []})
+                    due_ids = {r["entity_id"] for r in commitments.get("due", [])}
+                    overdue_rows = commitments.get("overdue", [])
+                    overdue_ids = {r["entity_id"] for r in overdue_rows}
+                    due_ids_by_op[oid] = due_ids
+                    overdue_ids_by_op[oid] = overdue_ids
+                    for item in overdue_rows:
+                        ctype = str(item.get("commitment_type") or "")
+                        if ctype == "parked_follow_up":
+                            workload_counts[oid]["parked_due_count"] += 1
+                            continue
+                        workload_counts[oid]["overdue_commitments_total"] += 1
+                        if ctype == "text_response":
+                            workload_counts[oid]["overdue_sms_responses"] += 1
+                        elif ctype.startswith("sms_"):
+                            workload_counts[oid]["overdue_sms_commitments"] += 1
+                        else:
+                            workload_counts[oid]["overdue_events"] += 1
+                        add_evidence("overdue_commitments_total", {
+                            "operator_id": oid, "occurred_at": item.get("due_at"),
+                            "entity_type": domain, "entity_id": item.get("entity_id"),
+                            "label": item.get("label") or ctype or "Overdue commitment",
+                            "source_type": "commitment", "source_id": item.get("source_id"),
+                        })
                 buyer_guard = (
                     f" AND NOT {disqualified_condition(domain, 'c')}"
                     f" AND {buyer_cold_eligible_sql('c')}"
@@ -1851,12 +1989,12 @@ class PerformanceAnalyticsService:
                 )
                 worked_rows = await self.db.fetch(
                     f"""
-                    SELECT c.id AS entity_id
+                    SELECT c.id AS entity_id, c.{owner_col} AS owner_id
                     FROM {table} c
                     JOIN contact_work_state ws
                       ON ws.entity_type = $1 AND ws.entity_id = c.id
                     WHERE c.organization_id = $2 AND c.deleted_at IS NULL
-                      AND c.{owner_col} = $3
+                      AND c.{owner_col} = ANY($3::TEXT[])
                       AND ws.first_outreach_completed_at IS NOT NULL
                       AND ws.last_completed_attempt_at IS NOT NULL
                       AND CAST(ws.last_completed_attempt_at AS TIMESTAMPTZ) < CAST($4::text AS TIMESTAMPTZ)
@@ -1868,13 +2006,16 @@ class PerformanceAnalyticsService:
                       AND NOT {manual_call_again_sql(domain, 'c')}
                       AND NOT {disqualified_condition(domain, 'c')}
                       {buyer_guard}
-                    LIMIT 500
+                    LIMIT 5000
                     """,
-                    domain, organization_id, oid, decision_cutoff,
-                )
+                    domain, organization_id, people_ids, decision_cutoff,
+                ) if people_ids else []
                 for row in worked_rows:
+                    oid = row.get("owner_id")
                     eid = row.get("entity_id")
-                    if eid in due_ids or eid in overdue_ids:
+                    if oid not in workload_counts:
+                        continue
+                    if eid in due_ids_by_op.get(oid, set()) or eid in overdue_ids_by_op.get(oid, set()):
                         continue
                     workload_counts[oid]["worked_needs_decision_count"] += 1
                     add_evidence("worked_needs_decision_count", {
@@ -1884,7 +2025,7 @@ class PerformanceAnalyticsService:
                         "source_type": "work_state", "source_id": eid,
                     })
 
-        # ── Data quality attachments / per-person role coverage ────────────
+        # â”€â”€ Data quality attachments / per-person role coverage â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         for oid in people_ids:
             o_snaps = snapshots.get(oid) or []
             if not o_snaps:
@@ -1906,6 +2047,9 @@ class PerformanceAnalyticsService:
                     overall[oid][key] += wl[key]
 
         # Data quality scope counts
+        if dedup_counts is None:
+            dedup_counts = {}
+
         if not whole_org:
             unattributed["calls"] = 0
             unattributed["contacts_missing_source"] = 0
@@ -1921,7 +2065,7 @@ class PerformanceAnalyticsService:
             "org_milestone_counts": org_milestone_counts,
         }
 
-    # ── Response builders ──────────────────────────────────────────────────
+    # â”€â”€ Response builders â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     def _person_metrics(
         self,
         counts: dict[str, int],
@@ -2045,6 +2189,7 @@ class PerformanceAnalyticsService:
                 "appointments_canceled", "assisted_contracts_signed",
                 "assisted_assignments_secured", "assignments_secured",
                 "deals_closed", "closings_coordinated", "on_time_closings",
+                "late_closings", "unknown_target_closings",
                 "buyer_assignment_price_cents",
                 "expected_assignment_fee_cents", "actual_assignment_fee_cents",
                 "funds_received_cents", "outstanding_receivables_cents",
@@ -2067,27 +2212,32 @@ class PerformanceAnalyticsService:
                 / counts["days_contract_to_close_count"],
                 2,
             )
-        results["avg_days_contract_to_assignment"] = count_metric(
-            "avg_days_contract_to_assignment", avg_assign,
+        results["avg_days_contract_to_assignment"] = metric_object(
+            "avg_days_contract_to_assignment",
+            value=avg_assign,
+            sample_size=counts.get("days_contract_to_assignment_count", 0),
+            available=avg_assign is not None,
+            note=None if avg_assign is not None else "No eligible assignment-signed deals with recorded chronology.",
             extra={"average_basis": "recorded deal milestones"},
         )
-        results["avg_days_contract_to_close"] = count_metric(
-            "avg_days_contract_to_close", avg_close,
+        results["avg_days_contract_to_close"] = metric_object(
+            "avg_days_contract_to_close",
+            value=avg_close,
+            sample_size=counts.get("days_contract_to_close_count", 0),
+            available=avg_close is not None,
+            note=None if avg_close is not None else "No eligible closed deals with recorded chronology.",
         )
         dispositions = {
             key: count(key)
             for key in (
                 "buyer_qualifications", "buyer_human_contacts", "buyer_engagements",
-                "buyer_offers_made", "buyer_offers_made", "email_replies",
+                "buyer_offers_made", "email_replies",
                 "marketing_drafts_created", "distributions_created",
                 "marketing_approvals", "automated_emails_sent",
                 "email_delivery_failed", "email_suppressed",
                 "assignments_secured", "deals_closed", "deal_fell_through",
                 "closings_coordinated", "on_time_closings",
-                "buyer_assignment_price_cents", "expected_assignment_fee_cents",
-                "actual_assignment_fee_cents", "funds_received_cents",
-                "outstanding_receivables_cents", "deal_gross_profit_cents",
-                "avg_days_contract_to_assignment", "avg_days_contract_to_close",
+                "late_closings", "unknown_target_closings",
             )
         }
         conversion["buyer_qualification_rate"] = rate(
@@ -2208,9 +2358,19 @@ class PerformanceAnalyticsService:
         period: str = "this_month",
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        sections: Optional[set[str]] = None,
+        view: str = "full",
     ) -> dict[str, Any]:
         if not organization_id:
             raise PermissionError("Organization context is required.")
+        view = (view or "full").strip().lower()
+        if view not in ("full", "detail", "team", "company"):
+            raise ValueError("view must be one of full, detail, team, company.")
+        if view == "company" and not is_admin:
+            raise PermissionError("Company view is restricted to administrators.")
+        if view == "company" and selected_operator_id:
+            raise ValueError("Company view cannot be combined with an operator filter.")
+        sections = set(sections) if sections is not None else None
         settings = await get_analytics_settings(self.db, organization_id)
         period_info = resolve_period(
             period, settings.get("timezone"),
@@ -2221,6 +2381,7 @@ class PerformanceAnalyticsService:
         )
         snapshots = await load_role_snapshots(self.db, people_ids, organization_id=organization_id)
         username_map = await self._all_org_username_map(organization_id)
+        whole_org_scope = bool(is_admin and not selected_operator_id and visible_operator_ids is None)
         collected = await self._collect(
             organization_id=organization_id,
             people=people,
@@ -2228,25 +2389,48 @@ class PerformanceAnalyticsService:
             period=period_info,
             settings=settings,
             username_map=username_map,
-            whole_org=bool(is_admin and not selected_operator_id and visible_operator_ids is None),
+            whole_org=whole_org_scope,
+            sections=sections,
         )
-        whole_org_scope = bool(is_admin and not selected_operator_id and visible_operator_ids is None)
         thresholds = settings["ranking_thresholds"]
         overall = collected["overall"]
         role_counts = collected["role_counts"]
         role_seen = collected["role_seen"]
+        include_role_cards = view in ("full", "detail")
+        include_metrics = view != "company"
         people_rows: list[dict[str, Any]] = []
         for person in people:
             oid = person["id"]
             counts = overall[oid]
             snapshots_for_person = snapshots.get(oid, [])
             current_roles = _current_roles(snapshots_for_person)
+            base_row: dict[str, Any] = {
+                "operator_id": oid,
+                "username": person.get("username"),
+                "name": _display_name(person),
+                "role": person.get("role"),
+                "is_active": bool(int(person.get("is_active") or 0)),
+                "manager_id": person.get("manager_id"),
+                "current_roles": current_roles,
+                "current_role_labels": [ROLE_LABELS.get(r, r) for r in current_roles] or [ROLE_LABELS[ROLE_UNSPECIFIED]],
+                "role_history_coverage": bool(snapshots_for_person),
+            }
+            if view == "company":
+                people_rows.append(base_row)
+                continue
             role_scorecards = self._role_scorecards(
                 oid, role_counts[oid], counts, role_seen[oid], snapshots_for_person, thresholds,
             )
-            # Pure appointment setters see attendance outcomes for the
-            # appointments they booked (while raw_counts/team aggregates keep
-            # conductor attribution for full-cycle and deduplicated totals).
+            if not include_role_cards:
+                role_scorecards = {
+                    role: {
+                        "role": card["role"],
+                        "label": card["label"],
+                        "is_current": card["is_current"],
+                        "metric_groups": card["metric_groups"],
+                    }
+                    for role, card in role_scorecards.items()
+                }
             display_counts = counts
             if (
                 ROLE_APPOINTMENT_SETTER in current_roles
@@ -2264,25 +2448,33 @@ class PerformanceAnalyticsService:
                         "eligible_appointments",
                     ):
                         display_counts[key] = int(setter_counts.get(key, counts.get(key, 0)))
-            people_rows.append({
-                "operator_id": oid,
-                "username": person.get("username"),
-                "name": _display_name(person),
-                "role": person.get("role"),
-                "is_active": bool(int(person.get("is_active") or 0)),
-                "manager_id": person.get("manager_id"),
-                "current_roles": current_roles,
-                "current_role_labels": [ROLE_LABELS.get(r, r) for r in current_roles] or [ROLE_LABELS[ROLE_UNSPECIFIED]],
-                "role_history_coverage": bool(snapshots_for_person),
+            if role_scorecards:
+                for card in role_scorecards.values():
+                    if isinstance(card, dict):
+                        _strip_metric_descriptions(card.get("metric_groups"))
+                        _strip_metric_descriptions(card.get("all_metrics"))
+            person_metrics = (
+                self._person_metrics(display_counts, thresholds)
+                if include_metrics else None
+            )
+            if view == "team" and person_metrics is not None:
+                active_sections = sections if sections is not None else {
+                    "scorecards", "workload", "relationships", "data_quality"
+                }
+                person_metrics = _compact_person_metrics(person_metrics, active_sections)
+            if person_metrics is not None:
+                _strip_metric_descriptions(person_metrics)
+            base_row.update({
                 "role_scorecards": role_scorecards,
-                "metrics": self._person_metrics(display_counts, thresholds),
-                "raw_counts": {k: int(counts.get(k, 0)) for k in COUNT_KEYS},
+                "metrics": person_metrics,
+                "raw_counts": {k: int(counts.get(k, 0)) for k in COUNT_KEYS} if (include_metrics and view == "full") else None,
             })
+            people_rows.append(base_row)
 
         # Aggregates (sum of numerators/denominators across visible selected people)
         aggregate_counts = _empty_counts()
-        for row in people_rows:
-            for key, value in row["raw_counts"].items():
+        for oid in people_ids:
+            for key, value in overall[oid].items():
                 aggregate_counts[key] = aggregate_counts.get(key, 0) + int(value or 0)
         if whole_org_scope:
             for key, value in collected.get("scope_ops_counts", {}).items():
@@ -2295,9 +2487,12 @@ class PerformanceAnalyticsService:
             aggregate_counts[key] = int(value or 0)
 
         top = people_rows[0] if len(people_rows) == 1 else None
+        aggregate_metrics = _strip_metric_descriptions(self._person_metrics(aggregate_counts, thresholds))
         response: dict[str, Any] = {
             "phase4": True,
             "generated_at": datetime.now(timezone.utc).isoformat(),
+            "view": view,
+            "sections": sorted(sections) if sections is not None else ["scorecards", "workload", "relationships", "data_quality"],
             "period": period_info.as_dict(),
             "settings": {
                 "timezone": settings["timezone"],
@@ -2316,16 +2511,16 @@ class PerformanceAnalyticsService:
             "my_scorecard": people_rows[0] if len(people_rows) == 1 else None,
             "single_person": top,
             "aggregate": {
-                "metrics": self._person_metrics(aggregate_counts, thresholds),
+                "metrics": aggregate_metrics,
                 "raw_counts": {k: int(aggregate_counts.get(k, 0)) for k in COUNT_KEYS},
             },
             "team": {
                 "people_count": len(people_rows),
-                "metrics": self._person_metrics(aggregate_counts, thresholds),
+                "metrics": aggregate_metrics,
             } if (is_admin or is_manager) else None,
             "company": {
                 "people_count": len(people_rows),
-                "metrics": self._person_metrics(aggregate_counts, thresholds),
+                "metrics": aggregate_metrics,
             } if (is_admin and not selected_operator_id) else None,
             "unattributed": collected["unattributed"],
             "data_quality": {
@@ -2334,7 +2529,7 @@ class PerformanceAnalyticsService:
                     "Historical events before documented eras are not retroactively reclassified.",
                     "Inactive employees with recorded activity remain in historical reporting.",
                 ],
-                "metrics": self._person_metrics(aggregate_counts, thresholds)["data_quality"],
+                "metrics": aggregate_metrics["data_quality"],
             },
         }
         return response
@@ -2354,6 +2549,8 @@ class PerformanceAnalyticsService:
     ) -> dict[str, Any]:
         if not organization_id:
             raise PermissionError("Organization context is required.")
+        from deals.schemas import DealUpdateRequest  # noqa: F401 (ensures shared validation import)
+
         settings = await get_analytics_settings(self.db, organization_id)
         period_info = resolve_period(
             period, settings.get("timezone"),
@@ -2362,21 +2559,576 @@ class PerformanceAnalyticsService:
         people, people_ids = await self._resolve_people(
             organization_id, visible_operator_ids, selected_operator_id,
         )
-        snapshots = await load_role_snapshots(self.db, people_ids, organization_id=organization_id)
+        people_set = set(people_ids)
+        people_names = {p["id"]: _display_name(p) for p in people}
         username_map = await self._all_org_username_map(organization_id)
-        collected = await self._collect(
-            organization_id=organization_id,
-            people=people,
-            snapshots=snapshots,
-            period=period_info,
-            settings=settings,
-            username_map=username_map,
-            whole_org=bool(visible_operator_ids is None and not selected_operator_id),
-        )
-        rows = collected["evidence"].get(metric, [])
-        people_by_id = {p["id"]: _display_name(p) for p in people}
+        username_for = {p["id"]: (p.get("username") or "").lower() for p in people}
+        whole_org = bool(visible_operator_ids is None and not selected_operator_id)
+        period_start = _parse_dt(period_info.start)
+        period_end = _parse_dt(period_info.end)
+        assert period_start and period_end
+        rows: Optional[list[dict[str, Any]]] = None
+
+        def in_scope(actor: Optional[str]) -> bool:
+            if actor is None:
+                return whole_org
+            return actor in people_set
+
+        call_metrics = {
+            "valid_attempts", "finalized_attempts", "pending_outcomes",
+            "technical_failures", "pending_dispatches", "inbound_calls_answered",
+            "human_contacts", "completed_outreach", "legacy_attempts",
+            "legacy_human_contacts_estimate", "calls_missing_outcome",
+            "unattributed_calls",
+        }
+        if metric in call_metrics:
+            call_rows = await self.db.fetch(
+                """
+                SELECT id, created_at, direction, duration, disposition,
+                       business_outcome, outcome_state, outbound_dispatch_state,
+                       provider_status, initiated_by_operator_id,
+                       answered_by_operator_id, operator_id AS legacy_operator_id,
+                       lead_id, agent_id, buyer_id
+                FROM call_logs
+                WHERE organization_id = $1
+                  AND CAST(created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                ORDER BY CAST(created_at AS TIMESTAMPTZ) DESC
+                """,
+                organization_id, period_info.start, period_info.end,
+            )
+            rows = []
+
+            def resolve_call_actor(row: dict[str, Any]) -> Optional[str]:
+                if str(row.get("direction") or "").lower() == "inbound":
+                    structured = row.get("answered_by_operator_id")
+                else:
+                    structured = row.get("initiated_by_operator_id")
+                    if structured is None:
+                        structured = row.get("answered_by_operator_id")
+                if structured is not None:
+                    return structured
+                legacy = str(row.get("legacy_operator_id") or "").strip().lower()
+                return username_map.get(legacy) if legacy else None
+
+            for raw in call_rows:
+                row = dict(raw)
+                actor = resolve_call_actor(row)
+                if actor is not None and actor not in people_set:
+                    continue
+                direction = str(row.get("direction") or "").lower()
+                outcome = str(row.get("business_outcome") or "").strip().lower()
+                outcome_state = str(row.get("outcome_state") or "").strip().lower()
+                dispatch = str(row.get("outbound_dispatch_state") or "").strip().lower()
+                provider = str(row.get("provider_status") or "").strip().lower()
+                duration = int(row.get("duration") or 0)
+                technical = dispatch == "failed" or provider in ("failed", "canceled") or outcome == "failed"
+                pending_dispatch = (
+                    dispatch in ("initiating", "dispatching", "uncertain", "interrupted")
+                    or provider in ("queued", "initiated", "ringing", "in_progress", "accepted")
+                )
+                matched = False
+                label = ""
+                if metric == "unattributed_calls":
+                    matched = direction == "outbound" and actor is None and not technical and not pending_dispatch
+                    label = "Unattributed outbound call"
+                elif metric == "technical_failures":
+                    matched = direction == "outbound" and technical
+                    label = "Technical provider failure"
+                elif metric == "pending_dispatches":
+                    matched = direction == "outbound" and not technical and pending_dispatch
+                    label = "Pending/uncertain dispatch"
+                elif direction == "inbound":
+                    if metric == "inbound_calls_answered":
+                        matched = provider not in ("missed", "failed", "canceled", "no_answer", "busy")
+                        label = f"Inbound call handled ({duration}s)"
+                else:
+                    valid = direction == "outbound" and not technical and not pending_dispatch
+                    legacy_era = valid and outcome_state == "not_required" and not outcome
+                    finalized = valid and not legacy_era and outcome_state != "required" and bool(outcome)
+                    if metric == "valid_attempts":
+                        matched = valid
+                        label = f"Outbound attempt ({outcome or 'outcome pending'})"
+                    elif metric == "legacy_attempts":
+                        matched = legacy_era
+                        label = "Legacy outbound attempt"
+                    elif metric == "legacy_human_contacts_estimate":
+                        disposition_text = str(row.get("disposition") or "").strip().lower()
+                        neg = ("no answer", "no_answer", "noanswer", "voicemail", "left message", "busy", "wrong", "disconnected", "failed", "machine", "hung up", "not answered")
+                        hum = ("answered", "spoke", "interested", "not interested", "callback", "do not call", "hot lead", "warm lead")
+                        if legacy_era and not any(t in disposition_text for t in neg):
+                            matched = duration > 30 or any(t in disposition_text for t in hum)
+                        label = "Legacy human-contact estimate"
+                    elif metric == "pending_outcomes":
+                        matched = valid and outcome_state == "required" and not outcome
+                        label = "Outbound call pending required outcome"
+                    elif metric == "calls_missing_outcome":
+                        matched = valid and outcome_state == "required" and not outcome
+                        label = "Missing required post-call outcome"
+                    elif metric == "finalized_attempts":
+                        matched = finalized
+                        label = f"Finalized outcome: {outcome.replace('_', ' ')}"
+                    elif metric == "completed_outreach":
+                        matched = finalized and outcome != "failed" and bool(outcome)
+                        label = f"Completed outreach: {outcome.replace('_', ' ')}"
+                    elif metric == "human_contacts":
+                        matched = finalized and outcome in HUMAN_OUTCOMES
+                        label = f"Human contact: {outcome.replace('_', ' ')}"
+                if matched:
+                    rows.append({
+                        "operator_id": actor,
+                        "employee_name": people_names.get(actor, "Unattributed / unknown") if actor else "Unattributed / unknown",
+                        "occurred_at": row.get("created_at"),
+                        "entity_type": "lead" if row.get("lead_id") else ("agent" if row.get("agent_id") else ("buyer" if row.get("buyer_id") else "call")),
+                        "entity_id": row.get("lead_id") or row.get("agent_id") or row.get("buyer_id") or row["id"],
+                        "label": label,
+                        "source_type": "call_log", "source_id": row["id"],
+                        "basis": "recorded",
+                    })
+
+        if metric in ("meaningful_conversations", "call_meaningful_conversations", "meaningful_human_contacts"):
+            mi_rows = await self.db.fetch(
+                """
+                SELECT mi.id, mi.entity_type, mi.entity_id, mi.source_type,
+                       mi.source_id, mi.logged_by_operator_id, mi.occurred_at,
+                       cl.direction AS call_direction,
+                       cl.initiated_by_operator_id, cl.answered_by_operator_id,
+                       cl.operator_id AS legacy_operator_id
+                FROM contact_meaningful_interactions mi
+                LEFT JOIN call_logs cl ON mi.source_type = 'call' AND cl.id = mi.source_id
+                WHERE mi.organization_id = $1
+                  AND CAST(mi.occurred_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(mi.occurred_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                ORDER BY CAST(mi.occurred_at AS TIMESTAMPTZ) DESC
+                """,
+                organization_id, period_info.start, period_info.end,
+            )
+            human_call_set: set[tuple[str, str]] = set()
+            if metric == "meaningful_human_contacts":
+                hc_rows = await self.db.fetch(
+                    """
+                    SELECT id, initiated_by_operator_id, answered_by_operator_id,
+                           operator_id AS legacy_operator_id, direction, business_outcome,
+                           outcome_state, outbound_dispatch_state, provider_status
+                    FROM call_logs
+                    WHERE organization_id = $1
+                      AND CAST(created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                      AND CAST(created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                    """,
+                    organization_id, period_info.start, period_info.end,
+                )
+                for r in hc_rows:
+                    direction = str(r.get("direction") or "").lower()
+                    outcome = str(r.get("business_outcome") or "").strip().lower()
+                    if direction != "outbound" or outcome not in HUMAN_OUTCOMES:
+                        continue
+                    structured = r.get("initiated_by_operator_id") or r.get("answered_by_operator_id")
+                    actor = structured if structured is not None else username_map.get(str(r.get("legacy_operator_id") or "").strip().lower())
+                    if actor:
+                        human_call_set.add((str(actor), str(r["id"])))
+            rows = []
+            seen: set[tuple[str, str]] = set()
+            for raw in mi_rows:
+                row = dict(raw)
+                actor = None
+                if row.get("source_type") == "call":
+                    if str(row.get("call_direction") or "").lower() == "inbound":
+                        structured = row.get("answered_by_operator_id")
+                    else:
+                        structured = row.get("initiated_by_operator_id")
+                        if structured is None:
+                            structured = row.get("answered_by_operator_id")
+                    actor = structured if structured is not None else username_map.get(str(row.get("legacy_operator_id") or "").strip().lower())
+                else:
+                    actor = row.get("logged_by_operator_id")
+                if not in_scope(actor):
+                    continue
+                if metric == "call_meaningful_conversations" and row.get("source_type") != "call":
+                    continue
+                if metric == "meaningful_human_contacts":
+                    if row.get("source_type") != "call" or (str(actor), str(row.get("source_id") or "")) not in human_call_set:
+                        continue
+                    dedupe_key = (str(actor), str(row.get("source_id") or ""))
+                    if dedupe_key in seen:
+                        continue
+                    seen.add(dedupe_key)
+                rows.append({
+                    "operator_id": actor,
+                    "employee_name": people_names.get(actor, "Unattributed / unknown") if actor else "Unattributed / unknown",
+                    "occurred_at": row.get("occurred_at"),
+                    "entity_type": row.get("entity_type"),
+                    "entity_id": row.get("entity_id"),
+                    "label": f"Meaningful interaction ({row.get('source_type')})",
+                    "source_type": "meaningful_interaction", "source_id": row["id"],
+                    "basis": "recorded",
+                })
+
+        if metric in ("drafts_sent", "offers_submitted", "contracts_signed"):
+            stage_target = {"drafts_sent": "Draft Sent", "offers_submitted": "Offer Submitted", "contracts_signed": "Under Contract"}[metric]
+            stage_rows = await self.db.fetch(
+                """
+                SELECT DISTINCT ON (lsh.lead_id) lsh.id, lsh.lead_id, lsh.operator_id, lsh.changed_at,
+                       l.offer_price
+                FROM lead_stage_history lsh
+                JOIN leads l ON l.id = lsh.lead_id
+                WHERE l.organization_id = $1 AND lsh.to_stage = $2
+                ORDER BY lsh.lead_id, CAST(lsh.changed_at AS TIMESTAMPTZ) ASC, lsh.id ASC
+                """,
+                organization_id, stage_target,
+            )
+            contrib_type = {"Draft Sent": "draft_sent", "Offer Submitted": "offer_submitted", "Under Contract": "acquisition_contract_secured"}[stage_target]
+            contrib_rows = await self.db.fetch(
+                """
+                SELECT DISTINCT ON (COALESCE(lead_id, entity_id)) lead_id, entity_id, operator_id, occurred_at
+                FROM relationship_contributions
+                WHERE organization_id = $1 AND contribution_type = $2
+                ORDER BY COALESCE(lead_id, entity_id), CAST(occurred_at AS TIMESTAMPTZ) ASC
+                """,
+                organization_id, contrib_type,
+            )
+            contrib_map = {(r["lead_id"] or r["entity_id"]): r for r in contrib_rows}
+            all_ids = set(username_map.values())
+            rows = []
+            seen_leads = set()
+            for raw in stage_rows:
+                row = dict(raw)
+                if not _in_range(row.get("changed_at"), period_start, period_end):
+                    continue
+                seen_leads.add(row["lead_id"])
+                op_ref = str(row.get("operator_id") or "")
+                actor = op_ref if op_ref in all_ids else username_map.get(op_ref.strip().lower())
+                basis = "recorded"
+                if stage_target == "Under Contract" or actor is None:
+                    contrib = contrib_map.get(row["lead_id"])
+                    if contrib:
+                        actor = contrib.get("operator_id")
+                        basis = "recorded"
+                if not in_scope(actor):
+                    continue
+                rows.append({
+                    "operator_id": actor,
+                    "employee_name": people_names.get(actor, "Unattributed / unknown") if actor else "Unattributed / unknown",
+                    "occurred_at": row.get("changed_at"), "entity_type": "lead", "entity_id": row["lead_id"],
+                    "label": (f"Unattributed {stage_target} milestone" if actor is None else f"{stage_target} milestone"),
+                    "source_type": "lead_stage_history",
+                    "source_id": row["id"], "basis": basis if actor else "unattributed",
+                })
+            # Timestamp fallback for leads with no stage history at all.
+            if metric in ("drafts_sent", "offers_submitted", "contracts_signed"):
+                ts_col = {"drafts_sent": "draft_sent_at", "offers_submitted": "offer_submitted_at", "contracts_signed": "contract_signed_at"}[metric]
+                ts_rows = await self.db.fetch(
+                    f"""
+                    SELECT id, {ts_col} AS ts FROM leads
+                    WHERE organization_id = $1 AND {ts_col} IS NOT NULL
+                      AND CAST({ts_col} AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                      AND CAST({ts_col} AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                    """,
+                    organization_id, period_info.start, period_info.end,
+                )
+                for r in ts_rows:
+                    if r["id"] in seen_leads:
+                        continue
+                    contrib = contrib_map.get(r["id"])
+                    actor = contrib.get("operator_id") if contrib else None
+                    if not in_scope(actor):
+                        continue
+                    rows.append({
+                        "operator_id": actor,
+                        "employee_name": people_names.get(actor, "Unattributed / unknown") if actor else "Unattributed / unknown",
+                        "occurred_at": r["ts"], "entity_type": "lead", "entity_id": r["id"],
+                        "label": (f"Unattributed {stage_target} milestone" if actor is None else f"{stage_target} milestone"),
+                        "source_type": "lead_timestamp",
+                        "source_id": r["id"], "basis": "recorded" if actor else "unattributed",
+                    })
+
+        if metric in ("assignments_secured", "deals_closed", "deal_fell_through", "closings_coordinated",
+                      "on_time_closings", "late_closings", "unknown_target_closings", "funds_received_cents",
+                      "deals_missing_financials"):
+            deal_rows_all = await self.db.fetch(
+                """
+                SELECT d.id, d.lead_id, d.stage, d.assignment_signed_at, d.closed_at,
+                       d.fell_through_at, d.fell_through_reason,
+                       d.closing_coordinator_operator_id, d.closing_target_date,
+                       d.actual_assignment_fee_cents, d.actual_assignment_costs_cents,
+                       d.transaction_type
+                FROM deals d WHERE d.organization_id = $1
+                """,
+                organization_id,
+            )
+            event_rows = await self.db.fetch(
+                """
+                SELECT de.deal_id, de.lead_id, de.event_type, de.occurred_at,
+                       COALESCE(de.performed_by_operator_id, de.actor_operator_id) AS performer_id
+                FROM deal_events de JOIN deals d ON d.id = de.deal_id
+                WHERE d.organization_id = $1 AND de.event_type IN ('assignment_signed','closed','fell_through')
+                ORDER BY CAST(de.occurred_at AS TIMESTAMPTZ) ASC, de.created_at ASC
+                """,
+                organization_id,
+            )
+            by_lead: dict[str, list[dict[str, Any]]] = {}
+            for ev in event_rows:
+                by_lead.setdefault(ev["lead_id"], []).append(dict(ev))
+            receipt_rows = await self.db.fetch(
+                """
+                SELECT r.id, r.deal_id, r.lead_id, r.amount_cents, r.received_at
+                FROM deal_receipts r JOIN deals d ON d.id = r.deal_id
+                WHERE d.organization_id = $1 AND r.status = 'active'
+                  AND CAST(r.received_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(r.received_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                ORDER BY CAST(r.received_at AS TIMESTAMPTZ) DESC
+                """,
+                organization_id, period_info.start, period_info.end,
+            )
+            receipts_by_deal: dict[str, list[dict[str, Any]]] = {}
+            for rr in await self.db.fetch(
+                "SELECT r.id, r.deal_id, r.amount_cents, r.received_at FROM deal_receipts r JOIN deals d ON d.id=r.deal_id WHERE d.organization_id=$1 AND r.status='active'",
+                organization_id,
+            ):
+                receipts_by_deal.setdefault(rr["deal_id"], []).append(dict(rr))
+
+            def performer_for(lead_id: str, event_type: str, cutoff_iso: Optional[str]) -> Optional[str]:
+                events = [e for e in by_lead.get(lead_id, []) if e["event_type"] == event_type and e.get("performer_id")]
+                cutoff = _parse_dt(cutoff_iso) if cutoff_iso else None
+                if cutoff:
+                    events = [e for e in events if _parse_dt(e.get("occurred_at")) and _parse_dt(e.get("occurred_at")) <= cutoff]
+                if not events:
+                    return None
+                latest = max(_parse_dt(e["occurred_at"]) for e in events)
+                for e in events:
+                    if _parse_dt(e["occurred_at"]) == latest:
+                        return e["performer_id"]
+                return None
+
+            rows = []
+            for raw in deal_rows_all:
+                deal = dict(raw)
+                lead_id = deal["lead_id"]
+                if metric == "assignments_secured":
+                    at = deal.get("assignment_signed_at")
+                    if at and _in_range(at, period_start, period_end) and deal.get("transaction_type", "assignment") == "assignment":
+                        actor = performer_for(lead_id, "assignment_signed", at)
+                        if in_scope(actor):
+                            rows.append({"operator_id": actor, "occurred_at": at, "entity_type": "deal", "entity_id": lead_id, "label": "Assignment agreement signed", "source_type": "deal", "source_id": deal["id"], "basis": "recorded" if actor else "unattributed"})
+                elif metric in ("deals_closed", "closings_coordinated", "on_time_closings", "late_closings", "unknown_target_closings", "deals_missing_financials"):
+                    at = deal.get("closed_at")
+                    if at and _in_range(at, period_start, period_end):
+                        closed_dt = _parse_dt(at)
+                        if metric == "closings_coordinated" or metric in ("on_time_closings", "late_closings", "unknown_target_closings"):
+                            coordinator = deal.get("closing_coordinator_operator_id")
+                            target = deal.get("closing_target_date")
+                            timely: Optional[bool] = None
+                            if target and closed_dt:
+                                try:
+                                    timely = date.fromisoformat(str(target)[:10]).isoformat() >= closed_dt.date().isoformat()
+                                except ValueError:
+                                    timely = None
+                            match = (
+                                (metric == "closings_coordinated" and bool(coordinator))
+                                or (metric == "on_time_closings" and bool(coordinator) and timely is True)
+                                or (metric == "late_closings" and bool(coordinator) and timely is False)
+                                or (metric == "unknown_target_closings" and bool(coordinator) and timely is None)
+                            )
+                            if match and in_scope(coordinator):
+                                rows.append({"operator_id": coordinator, "occurred_at": at, "entity_type": "deal", "entity_id": lead_id, "label": f"Closing coordinated ({'on time' if timely is True else 'late' if timely is False else 'unknown target'})", "source_type": "deal", "source_id": deal["id"], "basis": "recorded"})
+                        elif metric == "deals_missing_financials":
+                            missing = (
+                                deal.get("actual_assignment_fee_cents") is None
+                                or deal.get("actual_assignment_costs_cents") is None
+                                or not receipts_by_deal.get(deal["id"])
+                            )
+                            actor = performer_for(lead_id, "assignment_signed", at) or performer_for(lead_id, "closed", at)
+                            if missing and in_scope(actor):
+                                rows.append({"operator_id": actor, "occurred_at": at, "entity_type": "deal", "entity_id": lead_id, "label": "Closed deal missing actual fee, costs, or receipts", "source_type": "deal", "source_id": deal["id"], "basis": "recorded"})
+                        else:
+                            actor = performer_for(lead_id, "assignment_signed", at) or performer_for(lead_id, "closed", at)
+                            if in_scope(actor):
+                                rows.append({"operator_id": actor, "occurred_at": at, "entity_type": "deal", "entity_id": lead_id, "label": "Closing completed", "source_type": "deal", "source_id": deal["id"], "basis": "recorded" if actor else "unattributed"})
+                elif metric == "deal_fell_through":
+                    at = deal.get("fell_through_at")
+                    if deal.get("stage") == "fell_through" and at and _in_range(at, period_start, period_end):
+                        actor = performer_for(lead_id, "assignment_signed", at) or performer_for(lead_id, "fell_through", at)
+                        if in_scope(actor):
+                            rows.append({"operator_id": actor, "occurred_at": at, "entity_type": "deal", "entity_id": lead_id, "label": f"Deal fell through: {deal.get('fell_through_reason') or 'recorded'}", "source_type": "deal", "source_id": deal["id"], "basis": "recorded" if actor else "unattributed"})
+            if metric == "funds_received_cents":
+                rows = []
+                for rr in receipt_rows:
+                    deal = next((d for d in deal_rows_all if d["id"] == rr["deal_id"]), None)
+                    if not deal:
+                        continue
+                    actor = performer_for(rr["lead_id"], "assignment_signed", deal.get("assignment_signed_at")) or performer_for(rr["lead_id"], "closed", deal.get("closed_at"))
+                    if not in_scope(actor):
+                        continue
+                    rows.append({
+                        "operator_id": actor,
+                        "occurred_at": rr.get("received_at"), "entity_type": "deal",
+                        "entity_id": rr["lead_id"],
+                        "label": f"Receipt recorded: {int(rr.get('amount_cents') or 0) / 100:.2f}",
+                        "source_type": "deal_receipt", "source_id": rr["id"],
+                        "basis": "recorded",
+                    })
+
+        if rows is None and metric in (
+            "buyer_engagements", "buyer_offers_made", "buyer_qualifications",
+            "email_replies", "relationships_established_new",
+            "relationships_progressed", "relationships_reactivated",
+            "relationship_meaningful_interactions",
+        ):
+            rows = []
+            if metric in ("buyer_engagements", "buyer_offers_made"):
+                ctype = "buyer_engagement" if metric == "buyer_engagements" else "buyer_offer_made"
+                crows = await self.db.fetch(
+                    """
+                    SELECT DISTINCT ON (source_id) id, lead_id, operator_id, contribution_type,
+                           source_type, source_id, occurred_at
+                    FROM relationship_contributions
+                    WHERE organization_id = $1 AND contribution_type = $2
+                      AND CAST(occurred_at AS TIMESTAMPTZ) >= CAST($3::text AS TIMESTAMPTZ)
+                      AND CAST(occurred_at AS TIMESTAMPTZ) < CAST($4::text AS TIMESTAMPTZ)
+                    ORDER BY source_id, CAST(occurred_at AS TIMESTAMPTZ) ASC
+                    """,
+                    organization_id, ctype, period_info.start, period_info.end,
+                )
+                for r in crows:
+                    if not in_scope(r["operator_id"]):
+                        continue
+                    rows.append({"operator_id": r["operator_id"], "occurred_at": r["occurred_at"], "entity_type": "deal", "entity_id": r["lead_id"], "label": "Buyer engagement recorded" if metric == "buyer_engagements" else "Buyer offer/negotiation recorded", "source_type": r["source_type"], "source_id": r["source_id"], "basis": "recorded"})
+            elif metric == "buyer_qualifications":
+                qrows = await self.db.fetch(
+                    """
+                    SELECT id, buyer_id, actor_operator_id, changes, created_at
+                    FROM buyer_qualification_history
+                    WHERE organization_id = $1 AND actor_operator_id IS NOT NULL AND action = 'qualification_updated'
+                      AND CAST(created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                      AND CAST(created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                    ORDER BY CAST(created_at AS TIMESTAMPTZ) DESC
+                    """,
+                    organization_id, period_info.start, period_info.end,
+                )
+                seen_q: set[tuple[str, str]] = set()
+                for raw in qrows:
+                    r = dict(raw)
+                    actor = r["actor_operator_id"]
+                    if not in_scope(actor) or (r["buyer_id"], actor) in seen_q:
+                        continue
+                    try:
+                        changes = json.loads(r.get("changes") or "{}")
+                    except (TypeError, ValueError):
+                        changes = {}
+                    qualified = isinstance(changes, dict) and (
+                        bool(changes.get("qualified_at"))
+                        or str(changes.get("qualification_status") or "").lower() in ("qualified", "verified", "approved")
+                        or "purchasing_availability" in changes
+                    )
+                    if not qualified:
+                        continue
+                    seen_q.add((r["buyer_id"], actor))
+                    rows.append({"operator_id": actor, "occurred_at": r["created_at"], "entity_type": "buyer", "entity_id": r["buyer_id"], "label": "Buyer qualification updated", "source_type": "buyer_qualification_history", "source_id": r["id"], "basis": "recorded"})
+            elif metric == "email_replies":
+                erows = await self.db.fetch(
+                    """
+                    SELECT id, lead_id, buyer_id, subject, from_email, received_at, recorded_by_operator_id
+                    FROM email_reply_events
+                    WHERE organization_id = $1
+                      AND CAST(received_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                      AND CAST(received_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                    ORDER BY CAST(received_at AS TIMESTAMPTZ) DESC
+                    """,
+                    organization_id, period_info.start, period_info.end,
+                )
+                for r in erows:
+                    if not in_scope(r["recorded_by_operator_id"]):
+                        continue
+                    rows.append({"operator_id": r["recorded_by_operator_id"], "occurred_at": r["received_at"], "entity_type": "buyer", "entity_id": r.get("buyer_id") or r.get("lead_id"), "label": f"Email reply: {r.get('subject') or r.get('from_email') or 'buyer'}", "source_type": "email_reply", "source_id": r["id"], "basis": "recorded"})
+            elif metric == "relationship_meaningful_interactions":
+                mirows = await self.db.fetch(
+                    """
+                    SELECT id, entity_type, entity_id, source_type, logged_by_operator_id, occurred_at
+                    FROM contact_meaningful_interactions
+                    WHERE organization_id = $1 AND entity_type IN ('agent','buyer')
+                      AND CAST(occurred_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                      AND CAST(occurred_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                    ORDER BY CAST(occurred_at AS TIMESTAMPTZ) DESC
+                    """,
+                    organization_id, period_info.start, period_info.end,
+                )
+                for raw in mirows:
+                    r = dict(raw)
+                    actor = r["logged_by_operator_id"]
+                    if not in_scope(actor):
+                        continue
+                    rows.append({"operator_id": actor, "occurred_at": r["occurred_at"], "entity_type": r["entity_type"], "entity_id": r["entity_id"], "label": f"Relationship meaningful interaction ({r['source_type']})", "source_type": "meaningful_interaction", "source_id": r["id"], "basis": "recorded"})
+            else:
+                rrows = await self.db.fetch(
+                    """
+                    SELECT h.id, h.entity_type, h.entity_id, h.previous_status, h.new_status,
+                           h.changed_by_operator_id, h.created_at,
+                           EXISTS (SELECT 1 FROM relationship_status_history ph
+                                   WHERE ph.entity_type = h.entity_type AND ph.entity_id = h.entity_id
+                                     AND ph.new_status IN ('Nurture','Active')
+                                     AND CAST(ph.created_at AS TIMESTAMPTZ) < CAST(h.created_at AS TIMESTAMPTZ)) AS had_prior
+                    FROM relationship_status_history h
+                    WHERE h.organization_id = $1
+                      AND CAST(h.created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                      AND CAST(h.created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                    ORDER BY CAST(h.created_at AS TIMESTAMPTZ) DESC
+                    """,
+                    organization_id, period_info.start, period_info.end,
+                )
+                for raw in rrows:
+                    r = dict(raw)
+                    actor = r["changed_by_operator_id"]
+                    if not in_scope(actor):
+                        continue
+                    prev = str(r.get("previous_status") or "")
+                    new = str(r.get("new_status") or "")
+                    if prev.lower() == new.lower() or new not in ("Nurture", "Active"):
+                        continue
+                    kind = None
+                    if metric == "relationships_reactivated" and prev == "Dormant":
+                        kind = "Relationship reactivated"
+                    elif metric == "relationships_progressed" and prev == "Nurture" and new == "Active":
+                        kind = "Relationship progressed Nurture -> Active"
+                    elif metric == "relationships_established_new" and prev in ("", "Cold", "Disqualified") and not r.get("had_prior"):
+                        kind = "Relationship established"
+                    if not kind:
+                        continue
+                    rows.append({"operator_id": actor, "occurred_at": r["created_at"], "entity_type": r["entity_type"], "entity_id": r["entity_id"], "label": kind, "source_type": "relationship_status_history", "source_id": r["id"], "basis": "recorded"})
+
+        if rows is None:
+            # Small fallback for less common metrics using only the required
+            # collector sections (never the entire collector for workload/
+            # relationship/drilldown-only metrics).
+            if metric in (
+                "unworked_overdue_count", "worked_needs_decision_count", "overdue_commitments_total",
+                "overdue_events", "overdue_sms_responses", "overdue_sms_commitments",
+                "parked_due_count", "overdue_relationship_maintenance",
+                "active_assigned_contacts", "oldest_unworked_business_days",
+            ):
+                fallback_sections = {"workload", "relationships"}
+            elif metric.startswith("relationship") or metric in ("relationships_recent_meaningful", "relationship_checkin_adherence_rate"):
+                fallback_sections = {"relationships"}
+            elif metric in ("calls_missing_outcome", "unattributed_calls", "legacy_calls", "contacts_missing_source", "operators_without_role_history"):
+                # Calls/data-quality metrics are handled above; contacts_missing_source fallback minimal.
+                fallback_sections = {"data_quality"}
+            else:
+                fallback_sections = {"scorecards"}
+            snapshots = await load_role_snapshots(self.db, people_ids, organization_id=organization_id)
+            collected = await self._collect(
+                organization_id=organization_id,
+                people=people,
+                snapshots=snapshots,
+                period=period_info,
+                settings=settings,
+                username_map=username_map,
+                whole_org=whole_org,
+                sections=fallback_sections,
+            )
+            rows = collected["evidence"].get(metric, [])
+
+        rows = [dict(r) for r in rows]
         for row in rows:
-            row["employee_name"] = people_by_id.get(row.get("operator_id"), "Unattributed / unknown")
+            if not row.get("employee_name"):
+                row["employee_name"] = people_names.get(row.get("operator_id"), "Unattributed / unknown") if row.get("operator_id") else "Unattributed / unknown"
         rows.sort(key=lambda r: str(r.get("occurred_at") or ""), reverse=True)
         total = len(rows)
         limited = rows[offset: offset + limit]
@@ -2396,7 +3148,6 @@ class PerformanceAnalyticsService:
             ] if (visible_operator_ids is None or len(visible_operator_ids) > 1) else [],
         }
 
-    # ── Relationship development summary endpoint ──────────────────────────
     async def get_relationships(
         self,
         *,
@@ -2418,6 +3169,8 @@ class PerformanceAnalyticsService:
             period=period,
             start_date=start_date,
             end_date=end_date,
+            sections={"relationships"},
+            view="team",
         )
         return {
             "phase4": True,
@@ -2446,7 +3199,7 @@ class PerformanceAnalyticsService:
             },
         }
 
-    # ── Workload health summary endpoint ───────────────────────────────────
+    # â”€â”€ Workload health summary endpoint â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     async def get_workload_health(
         self,
         *,
@@ -2468,6 +3221,8 @@ class PerformanceAnalyticsService:
             period=period,
             start_date=start_date,
             end_date=end_date,
+            sections={"workload", "relationships"},
+            view="team",
         )
         return {
             "phase4": True,
@@ -2494,7 +3249,7 @@ class PerformanceAnalyticsService:
             ],
         }
 
-    # ── Campaign / source / market effectiveness (4E) ──────────────────────
+    # â”€â”€ Campaign / source / market effectiveness (4E) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     async def get_campaigns(
         self,
         *,
@@ -2518,6 +3273,9 @@ class PerformanceAnalyticsService:
         from inventory.eligibility import restricted_sql, worked_sql
 
         domains = ["lead", "agent", "buyer"] if domain_filter == "all" else [domain_filter]
+        # Multi-domain cohorts must not double count the same deal/financials in
+        # both lead and buyer rows. Prefer lead-domain deal facts when present.
+        deal_domain = "lead" if "lead" in domains else ("buyer" if "buyer" in domains else None)
         cohort_entities: list[dict[str, Any]] = []
         campaign_lists = {
             str(r["id"]): dict(r)
@@ -2652,8 +3410,11 @@ class PerformanceAnalyticsService:
                        d.expected_assignment_fee_cents,
                        d.actual_assignment_fee_cents,
                        d.actual_assignment_costs_cents,
-                       d.funds_received_cents, l.offer_price,
-                       l.contract_signed_at
+                       COALESCE((SELECT SUM(r.amount_cents) FROM deal_receipts r
+                                 WHERE r.deal_id = d.id AND r.status = 'active'), 0) AS funds_received_cents,
+                       (SELECT COUNT(*) FROM deal_receipts r
+                        WHERE r.deal_id = d.id AND r.status = 'active') AS receipts_count,
+                       l.offer_price, l.contract_signed_at
                 FROM deals d
                 JOIN leads l ON l.id = d.lead_id
                 WHERE d.organization_id = $1 AND ({' OR '.join(conditions)})
@@ -2782,6 +3543,12 @@ class PerformanceAnalyticsService:
                 "actual_assignment_fee_cents": 0,
                 "expected_assignment_fee_cents": 0,
                 "funds_received_cents": 0,
+                "actual_fee_known_count": 0,
+                "actual_fee_unknown_count": 0,
+                "expected_fee_known_count": 0,
+                "expected_fee_unknown_count": 0,
+                "funds_received_known_count": 0,
+                "funds_received_unknown_count": 0,
                 "days_contract_to_assignment_sum": 0.0,
                 "days_contract_to_assignment_n": 0,
                 "days_contract_to_close_sum": 0.0,
@@ -2821,7 +3588,7 @@ class PerformanceAnalyticsService:
                     offer_price = int(row.get("offer_price") or 0)
                     agg["acquisition_contract_value_cents"] += offer_price
                 deal = row.get("deal")
-                if deal:
+                if deal and deal_domain == "lead":
                     if deal.get("assignment_signed_at"):
                         agg["assignments_secured"] += 1
                         d_assign = _days_between(row.get("contract_signed_at"), deal.get("assignment_signed_at"))
@@ -2835,21 +3602,50 @@ class PerformanceAnalyticsService:
                             agg["days_contract_to_close_sum"] += d_close
                             agg["days_contract_to_close_n"] += 1
                     if deal.get("assignment_signed_at") or deal.get("closed_at"):
-                        agg["expected_assignment_fee_cents"] += int(deal.get("expected_assignment_fee_cents") or 0)
-                        agg["actual_assignment_fee_cents"] += int(deal.get("actual_assignment_fee_cents") or 0)
-                        agg["funds_received_cents"] += int(deal.get("funds_received_cents") or 0)
+                        expected = deal.get("expected_assignment_fee_cents")
+                        actual = deal.get("actual_assignment_fee_cents")
+                        if expected is not None:
+                            agg["expected_assignment_fee_cents"] += int(expected)
+                            agg["expected_fee_known_count"] += 1
+                        else:
+                            agg["expected_fee_unknown_count"] += 1
+                        if actual is not None:
+                            agg["actual_assignment_fee_cents"] += int(actual)
+                            agg["actual_fee_known_count"] += 1
+                        else:
+                            agg["actual_fee_unknown_count"] += 1
+                        if int(deal.get("receipts_count") or 0) > 0:
+                            agg["funds_received_cents"] += int(deal.get("funds_received_cents") or 0)
+                            agg["funds_received_known_count"] += 1
+                        else:
+                            agg["funds_received_unknown_count"] += 1
             elif row["domain"] == "buyer":
                 if row.get("qualified"):
                     agg["buyers_qualified"] += 1
-                if row.get("assignment"):
-                    agg["assignments_secured"] += 1
-                if row.get("closed"):
-                    agg["deals_closed"] += 1
                 deal = row.get("deal")
-                if deal:
-                    agg["expected_assignment_fee_cents"] += int(deal.get("expected_assignment_fee_cents") or 0)
-                    agg["actual_assignment_fee_cents"] += int(deal.get("actual_assignment_fee_cents") or 0)
-                    agg["funds_received_cents"] += int(deal.get("funds_received_cents") or 0)
+                if deal and deal_domain == "buyer":
+                    if row.get("assignment"):
+                        agg["assignments_secured"] += 1
+                    if row.get("closed"):
+                        agg["deals_closed"] += 1
+                    if deal.get("assignment_signed_at") or deal.get("closed_at"):
+                        expected = deal.get("expected_assignment_fee_cents")
+                        actual = deal.get("actual_assignment_fee_cents")
+                        if expected is not None:
+                            agg["expected_assignment_fee_cents"] += int(expected)
+                            agg["expected_fee_known_count"] += 1
+                        else:
+                            agg["expected_fee_unknown_count"] += 1
+                        if actual is not None:
+                            agg["actual_assignment_fee_cents"] += int(actual)
+                            agg["actual_fee_known_count"] += 1
+                        else:
+                            agg["actual_fee_unknown_count"] += 1
+                        if int(deal.get("receipts_count") or 0) > 0:
+                            agg["funds_received_cents"] += int(deal.get("funds_received_cents") or 0)
+                            agg["funds_received_known_count"] += 1
+                        else:
+                            agg["funds_received_unknown_count"] += 1
             raw = row.get("source_raw") or "(blank)"
             raws = agg["raw_sources"]
             raws[raw] = int(raws.get(raw, 0)) + 1
@@ -2860,10 +3656,39 @@ class PerformanceAnalyticsService:
 
         def finalize_agg(agg: dict[str, Any]) -> dict[str, Any]:
             out = dict(agg)
+            def completeness_value(cents_key: str, known_key: str, unknown_key: str) -> tuple[Optional[float], dict[str, Any]]:
+                known = int(out.pop(known_key, 0) or 0)
+                unknown = int(out.pop(unknown_key, 0) or 0)
+                cents = out.pop(cents_key, 0)
+                if known == 0 and unknown > 0:
+                    return None, {"known_count": known, "unknown_count": unknown, "completeness": "unknown"}
+                if known == 0 and unknown == 0:
+                    return 0.0, {"known_count": 0, "unknown_count": 0, "completeness": "not_applicable"}
+                return _money_dollars(cents), {
+                    "known_count": known,
+                    "unknown_count": unknown,
+                    "completeness": "partial" if unknown > 0 else "complete",
+                }
+
+            expected_val, expected_meta = completeness_value(
+                "expected_assignment_fee_cents", "expected_fee_known_count", "expected_fee_unknown_count"
+            )
+            actual_val, actual_meta = completeness_value(
+                "actual_assignment_fee_cents", "actual_fee_known_count", "actual_fee_unknown_count"
+            )
+            funds_val, funds_meta = completeness_value(
+                "funds_received_cents", "funds_received_known_count", "funds_received_unknown_count"
+            )
             out["acquisition_contract_value"] = _money_dollars(out.pop("acquisition_contract_value_cents", None))
-            out["expected_assignment_fee"] = _money_dollars(out.pop("expected_assignment_fee_cents", None))
-            out["actual_assignment_fee"] = _money_dollars(out.pop("actual_assignment_fee_cents", None))
-            out["funds_received"] = _money_dollars(out.pop("funds_received_cents", None))
+            out["expected_assignment_fee"] = expected_val
+            out["actual_assignment_fee"] = actual_val
+            out["funds_received"] = funds_val
+            out["financial_completeness"] = {
+                "expected_assignment_fee": expected_meta,
+                "actual_assignment_fee": actual_meta,
+                "funds_received": funds_meta,
+            }
+            out["financial_basis"] = "cohort_lifetime_to_date"
             n_a = out.pop("days_contract_to_assignment_n", 0)
             s_a = out.pop("days_contract_to_assignment_sum", 0.0)
             n_c = out.pop("days_contract_to_close_n", 0)
@@ -3019,17 +3844,25 @@ class PerformanceAnalyticsService:
                 "buyers": summary["buyers"],
             },
             "non_additive_markets": True,
+            "financial_basis": "cohort_lifetime_to_date",
+            "financial_period_note": (
+                "Campaign/source/market financial aggregates are cohort-lifetime-to-date from the authoritative "
+                "active receipt ledger and closed/assigned deal milestones. Reporting-period financial transactions "
+                "(receipts by receipt date, closed deals in period) are reported on Performance and Dashboard."
+            ),
             "notes": [
                 "Original acquisition campaign/source receives primary acquisition attribution; later campaign memberships are separate sourcing exposures.",
                 "Rediscovery does not overwrite original campaign or inflate unique cohort contacts.",
                 "Import batch counts are row-level (created, matched-existing, duplicate, invalid); unique cohort contacts are deduplicated separately.",
                 "Market breakdowns are non-additive when buyers belong to multiple purchasing markets; organization totals are deduplicated.",
                 "Campaign market, property market, agent service market and buyer purchasing markets are distinct dimensions.",
+                "Deal counts/financials are counted once per deal (lead domain preferred in multi-domain cohorts); buyer rows do not duplicate them.",
+                "Campaign financial totals are cohort-lifetime-to-date, not reporting-period transactions; unknown values stay unknown with known/unknown completeness counts.",
                 "Purchase price is acquisition contract value, not revenue. ROI/ROAS is not calculated because authoritative campaign costs are not available.",
             ],
         }
 
-    # ── Acquisition cohort effectiveness (4E) ──────────────────────────────
+    # â”€â”€ Acquisition cohort effectiveness (4E) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     async def get_cohorts(
         self,
         *,
@@ -3376,3 +4209,4 @@ def username_to_id_for(
     lowered = text.lower()
     mapped = people_username_map.get(lowered) or org_username_map.get(lowered)
     return mapped if mapped in people_set else None
+

@@ -105,6 +105,8 @@ async def cleanup(conn: asyncpg.Connection) -> None:
         except Exception:
             pass
     await conn.execute("DELETE FROM contact_meaningful_interactions WHERE id LIKE $1 OR entity_id LIKE $1", like)
+    await conn.execute("DELETE FROM sms_messages WHERE id LIKE $1 OR conversation_id LIKE $1", like)
+    await conn.execute("DELETE FROM sms_conversations WHERE id LIKE $1 OR entity_id LIKE $1", like)
     await conn.execute("DELETE FROM buyer_qualification_history WHERE id LIKE $1 OR buyer_id LIKE $1", like)
     await conn.execute("DELETE FROM email_reply_events WHERE lead_id LIKE $1", like)
     await conn.execute("DELETE FROM contact_work_state WHERE entity_id LIKE $1", like)
@@ -438,13 +440,18 @@ async def main() -> None:
         )
 
         # Setter calls: 24 valid (15 human, 9 no-answer), plus 2 technical failures + 1 uncertain
+        setter_human_calls: list[tuple[str, int, str]] = []
+        fullcycle_human_calls: list[tuple[str, int, str]] = []
+        dispo_human_calls: list[tuple[str, int, str]] = []
         for i in range(24):
-            await add_call(
+            cid = await add_call(
                 "setter", i,
                 outcome="productive_conversation" if i < 15 else "no_answer",
                 created_at=base - timedelta(hours=i, minutes=5),
                 lead_id=lead_ids[12 + (i % 12)],
             )
+            if i < 15:
+                setter_human_calls.append((cid, i, lead_ids[12 + (i % 12)]))
         for i in range(2):
             await add_call(
                 "setter", 100 + i, outcome="failed", provider="failed",
@@ -459,46 +466,93 @@ async def main() -> None:
         )
         # Full-cycle: 22 valid (12 human, 10 no-answer), plus 10 calls in legacy-less era
         for i in range(22):
-            await add_call(
+            cid = await add_call(
                 "fullcycle", i,
                 outcome="productive_conversation" if i < 12 else "no_answer",
                 created_at=base - timedelta(hours=i, minutes=10),
                 lead_id=lead_ids[12 + (i % 12)],
             )
+            if i < 12:
+                fullcycle_human_calls.append((cid, i, lead_ids[12 + (i % 12)]))
         # Disposition calls to buyers: 12 human contacts
         for i in range(12):
-            await add_call(
+            cid = await add_call(
                 "dispo", i, outcome="productive_conversation",
                 created_at=base - timedelta(hours=i, minutes=15),
                 buyer_id=buyer_ids[i % 8],
             )
+            dispo_human_calls.append((cid, i, buyer_ids[i % 8]))
 
         # ── Meaningful conversations ───────────────────────────────────────
-        async def add_mi(actor_key: str, idx: int, entity_type: str, entity_id: str, hours_ago: int):
+        async def add_mi(
+            actor_key: str, idx: int, entity_type: str, entity_id: str,
+            hours_ago: float, *, source_type: str = "manual_conversation",
+            source_id: str | None = None,
+        ):
             await conn.execute(
                 """
                 INSERT INTO contact_meaningful_interactions (
                     id, organization_id, entity_type, entity_id, source_type,
                     source_id, notes, logged_by_operator_id, occurred_at, created_at
-                ) VALUES ($1,$2,$3,$4,'manual_conversation',NULL,$5,$6,$7,$7)
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)
                 """,
                 f"{PREFIX}mi-{actor_key}-{idx:03d}", ORG_ID, entity_type, entity_id,
-                "QA meaningful conversation", ops[actor_key]["id"],
-                iso(now - timedelta(hours=hours_ago)),
+                source_type, source_id, "QA meaningful conversation",
+                ops[actor_key]["id"], iso(now - timedelta(hours=hours_ago)),
             )
 
-        for i in range(22):
-            await add_mi("setter", i, "lead", lead_ids[12 + (i % 12)], 10 + i)
-        for i in range(8):
-            await add_mi("fullcycle", i, "lead", lead_ids[12 + (i % 12)], 12 + i)
-        for i in range(12):
-            await add_mi("dispo", i, "buyer", buyer_ids[i % 8], 8 + i)
-        # Relationship meaningful interactions
+        # Call-linked meaningful interactions for actual productive calls
+        for idx, (cid, hour_i, lead_id) in enumerate(setter_human_calls):
+            await add_mi("setter", idx, "lead", lead_id, 10 + hour_i, source_type="call", source_id=cid)
+        for idx, (cid, hour_i, lead_id) in enumerate(fullcycle_human_calls[:8]):
+            await add_mi("fullcycle", idx, "lead", lead_id, 12 + hour_i, source_type="call", source_id=cid)
+        for idx, (cid, hour_i, buyer_id) in enumerate(dispo_human_calls[:6]):
+            await add_mi("dispo", idx, "buyer", buyer_id, 8 + hour_i, source_type="call", source_id=cid)
+        # Manual conversations (5 setter => 20 total meaningful for threshold)
+        for i in range(5):
+            await add_mi("setter", 200 + i, "lead", lead_ids[12 + (i % 12)], 20 + i)
+        for i in range(2):
+            await add_mi("fullcycle", 200 + i, "lead", lead_ids[12 + (i % 12)], 22 + i)
+        for i in range(4):
+            await add_mi("dispo", 200 + i, "buyer", buyer_ids[i % 8], 16 + i)
+
+        # SMS-linked meaningful episode backed by real conversation/messages.
+        sms_conv_id = f"{PREFIX}sms-conv-buyer-00"
+        sms_out_id = f"{PREFIX}sms-out-001"
+        sms_in_id = f"{PREFIX}sms-in-001"
+        await conn.execute(
+            """
+            INSERT INTO sms_conversations (
+                id, organization_id, entity_kind, entity_id, contact_phone,
+                last_message_at, created_at, assigned_operator_id
+            ) VALUES ($1,$2,'buyer',$3,$4,$5,$5,$6)
+            """,
+            sms_conv_id, ORG_ID, buyer_ids[0], "+16295550000",
+            iso(now - timedelta(hours=7)), ops["dispo"]["id"],
+        )
+        for mid, direction, body, sender in (
+            (sms_out_id, "outbound", "QA follow-up on your buyer criteria", ops["dispo"]["id"]),
+            (sms_in_id, "inbound", "Yes, I am still actively buying in Nashville", None),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO sms_messages (
+                    id, conversation_id, direction, body, status, created_at,
+                    organization_id, sender_operator_id, origin, is_batch, provider_status
+                ) VALUES ($1,$2,$3,$4,'sent',$5,$6,$7,'manual',0,'delivered')
+                """,
+                mid, sms_conv_id, direction, body,
+                iso(now - timedelta(hours=6 if direction == "inbound" else 7)),
+                ORG_ID, sender,
+            )
+        await add_mi("dispo", 300, "buyer", buyer_ids[0], 6, source_type="sms_episode", source_id=sms_in_id)
+
+        # Relationship meaningful interactions (manual conversation records).
         for i in range(5):
             await add_mi("dispo", 50 + i, "buyer", buyer_ids[i], 5 + i)
         await add_mi("fullcycle", 60, "agent", agent_ids[0], 6)
 
-        # ── Acquisition milestones (drafts, offers, contracts) ─────────────
+        # Acquisition milestones (drafts, offers, contracts)
         full_user = ops["fullcycle"]["username"]
         for i in range(10):
             lead_id = lead_ids[i]

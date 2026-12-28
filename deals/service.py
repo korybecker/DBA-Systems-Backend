@@ -21,6 +21,7 @@ Key invariants:
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+import hashlib
 import json
 import math
 from typing import Any, Optional
@@ -83,6 +84,25 @@ STAGE_ORDER_NON_ASSIGNMENT = {
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _request_hash(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+async def _idempotency_lock(conn: Any, organization_id: str, scope: str) -> None:
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        f"{organization_id}:{scope}",
+    )
+
+
+def _clean_idem_key(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    return cleaned or None
 
 
 def _parse_dt(value: Any) -> Optional[datetime]:
@@ -376,6 +396,8 @@ async def _insert_deal_event(
     metadata: Optional[dict[str, Any]] = None,
     correction_reason: Optional[str] = None,
     evidence_reference: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+    request_hash: Optional[str] = None,
 ) -> str:
     event_id = str(uuid.uuid4())
     now = _now_iso()
@@ -385,13 +407,13 @@ async def _insert_deal_event(
             id, organization_id, deal_id, lead_id, event_type, from_stage,
             to_stage, actor_operator_id, performed_by_operator_id, buyer_id,
             occurred_at, notes, metadata_json, created_at, correction_reason,
-            evidence_reference
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+            evidence_reference, idempotency_key, request_hash
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
         """,
         event_id, organization_id, deal_id, lead_id, event_type, from_stage,
         to_stage, actor_operator_id, performed_by_operator_id, buyer_id,
         occurred_at, notes, json.dumps(metadata or {}, sort_keys=True), now,
-        correction_reason, evidence_reference,
+        correction_reason, evidence_reference, idempotency_key, request_hash,
     )
     return event_id
 
@@ -899,6 +921,16 @@ class DealService:
             buyer_id = db_fields.get("assignment_buyer_id", existing.get("assignment_buyer_id") if existing else None)
             if "assignment_buyer_id" in db_fields and db_fields["assignment_buyer_id"] is not None:
                 await _validate_buyer(conn, organization_id, db_fields["assignment_buyer_id"])
+            if (
+                existing
+                and "assignment_buyer_id" in db_fields
+                and db_fields.get("assignment_buyer_id") != existing.get("assignment_buyer_id")
+                and (existing.get("assignment_signed_at") or existing.get("closed_at"))
+            ):
+                if not perms.can_correct or not fields.get("correction_reason"):
+                    raise DealValidationError(
+                        "Changing the assignment buyer after assignment execution requires correction permission and an audited correction reason."
+                    )
             coordinator_id = db_fields.get(
                 "closing_coordinator_operator_id",
                 existing.get("closing_coordinator_operator_id") if existing else None,
@@ -1575,6 +1607,11 @@ class DealService:
             status = fields.get("status") or "interested"
             if status not in ENGAGEMENT_STATUSES:
                 raise DealValidationError("Unknown buyer engagement status.")
+            executed = bool(existing and (existing.get("assignment_signed_at") or existing.get("closed_at")))
+            if executed and status == "selected":
+                raise DealValidationError(
+                    "The assignment buyer on an executed or closed deal is locked. Use an authorized, audited deal correction/reopening to change it."
+                )
             if fields.get("next_follow_up_at"):
                 dt = _parse_dt(fields["next_follow_up_at"])
                 if not dt:
@@ -1668,6 +1705,16 @@ class DealService:
         scope = await resolve_deal_scope(self.db, current_user)
         actor_id = actor_operator_id or scope.get("actor_id")
         async with transaction(self.db) as conn:
+            initial = await conn.fetchrow(
+                "SELECT id, lead_id, deal_id FROM deal_buyer_engagements WHERE id = $1 AND organization_id = $2",
+                engagement_id, organization_id,
+            )
+            if not initial:
+                raise DealNotFoundError("Buyer engagement not found.")
+            # Consistent lock order across deal/engagement mutations:
+            # lead -> deal -> engagement (prevents create/select vs update deadlocks).
+            await _fetch_lead(conn, organization_id, initial["lead_id"], for_update=True)
+            deal_locked = await _fetch_deal_row(conn, organization_id, initial["lead_id"], for_update=True)
             row = await conn.fetchrow(
                 "SELECT * FROM deal_buyer_engagements WHERE id = $1 AND organization_id = $2 FOR UPDATE",
                 engagement_id, organization_id,
@@ -1683,6 +1730,17 @@ class DealService:
             new_status = fields.get("status", eng.get("status"))
             if new_status and new_status not in ENGAGEMENT_STATUSES:
                 raise DealValidationError("Unknown buyer engagement status.")
+            executed = bool(deal_locked and (deal_locked.get("assignment_signed_at") or deal_locked.get("closed_at")))
+            if executed and deal_locked:
+                assigned_buyer = deal_locked.get("assignment_buyer_id")
+                if new_status == "selected" and eng["buyer_id"] != assigned_buyer:
+                    raise DealValidationError(
+                        "Cannot select another buyer after the assignment is executed or the deal is closed; use an audited correction/reopening."
+                    )
+                if eng["buyer_id"] == assigned_buyer and new_status != eng.get("status"):
+                    raise DealValidationError(
+                        "The authoritative assignment buyer's engagement is locked after assignment execution; rejection, withdrawal, or deselection requires reopening/correcting the deal."
+                    )
             offer_amount = fields.get("offer_amount", eng.get("offer_amount_cents"))
             closed_at = eng.get("closed_at")
             if "status" in fields:
@@ -1852,75 +1910,89 @@ class DealService:
         current_user: Optional[dict] = None,
     ) -> dict[str, Any]:
         fields = payload.model_dump(exclude_unset=True)
+        idem_key = _clean_idem_key(fields.get("idempotency_key"))
+        # Request hash uses caller-supplied values only (not server default now)
+        # so identical retries compute the same hash.
+        request_hash = _request_hash({
+            "amount_cents": fields.get("amount"),
+            "received_at": fields.get("received_at"),
+            "evidence_note": fields.get("evidence_note"),
+            "evidence_reference": fields.get("evidence_reference"),
+            "performed_by_operator_id": fields.get("performed_by_operator_id"),
+        })
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
         scope = await resolve_deal_scope(self.db, current_user)
         actor_id = actor_operator_id or scope.get("actor_id")
+        replayed = False
         async with transaction(self.db) as conn:
+            if idem_key:
+                await _idempotency_lock(conn, organization_id, f"receipt-create:{lead_id}:{idem_key}")
+            lead = await _fetch_lead(conn, organization_id, lead_id, for_update=True)
             deal = await _fetch_deal_row(conn, organization_id, lead_id, for_update=True)
-            if not deal:
+            if not deal or not lead:
                 raise DealValidationError("Create or advance the deal before recording receipts.")
-            lead = await _fetch_lead(conn, organization_id, lead_id)
             _, _, perms = await self._require_deal_permissions(conn, organization_id, lead_id, current_user)
             if not perms.can_read:
                 raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_manage_financials:
                 raise DealForbiddenError("Financial permission is required to record receipts.")
-            amount = fields.get("amount")
-            if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
-                raise DealValidationError("Receipt amount must be a positive monetary value.")
-            received_at = fields.get("received_at") or now
-            dt = _parse_dt(received_at)
-            if not dt:
-                raise DealValidationError("received_at is not a valid timestamp.")
-            if dt > now_dt:
-                raise DealValidationError("received_at cannot be in the future.")
-            contract_dt = _parse_dt(lead.get("contract_signed_at")) if lead and lead.get("contract_signed_at") else None
-            if contract_dt and dt < contract_dt:
-                raise DealValidationError("received_at cannot be earlier than acquisition contract execution.")
-            performer_id = fields.get("performed_by_operator_id") or actor_id
-            if fields.get("performed_by_operator_id"):
-                await _validate_operator(conn, organization_id, fields["performed_by_operator_id"], "performed_by_operator_id")
-            receipt_id = str(uuid.uuid4())
-            await conn.execute(
-                """
-                INSERT INTO deal_receipts (
-                    id, organization_id, deal_id, lead_id, amount_cents, received_at,
-                    evidence_note, evidence_reference, recorded_by_operator_id,
-                    status, created_at, updated_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',$10,$10)
-                """,
-                receipt_id, organization_id, deal["id"], lead_id, amount,
-                dt.isoformat(), fields.get("evidence_note"),
-                fields.get("evidence_reference"), actor_id, now,
-            )
-            await _insert_deal_event(
-                conn,
-                organization_id=organization_id, deal_id=deal["id"], lead_id=lead_id,
-                event_type="funds_received", from_stage=deal.get("stage"),
-                to_stage=deal.get("stage"), actor_operator_id=actor_id,
-                performed_by_operator_id=performer_id, buyer_id=deal.get("assignment_buyer_id"),
-                occurred_at=dt.isoformat(), notes=fields.get("evidence_note"),
-                metadata={"receipt_id": receipt_id, "amount_cents": amount},
-                evidence_reference=fields.get("evidence_reference"),
-            )
+            if idem_key:
+                existing_receipt = await conn.fetchrow(
+                    """
+                    SELECT id, request_hash FROM deal_receipts
+                    WHERE organization_id = $1 AND lead_id = $2 AND idempotency_key = $3
+                    """,
+                    organization_id, lead_id, idem_key,
+                )
+                if existing_receipt:
+                    if existing_receipt.get("request_hash") != request_hash:
+                        raise DealValidationError(
+                            "Idempotency key was already used with a conflicting receipt payload."
+                        )
+                    replayed = True
+            if not replayed:
+                amount = fields.get("amount")
+                if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
+                    raise DealValidationError("Receipt amount must be a positive monetary value.")
+                received_at = fields.get("received_at") or now
+                dt = _parse_dt(received_at)
+                if not dt:
+                    raise DealValidationError("received_at is not a valid timestamp.")
+                if dt > now_dt:
+                    raise DealValidationError("received_at cannot be in the future.")
+                contract_dt = _parse_dt(lead.get("contract_signed_at")) if lead.get("contract_signed_at") else None
+                if contract_dt and dt < contract_dt:
+                    raise DealValidationError("received_at cannot be earlier than acquisition contract execution.")
+                performer_id = fields.get("performed_by_operator_id") or actor_id
+                if fields.get("performed_by_operator_id"):
+                    await _validate_operator(conn, organization_id, fields["performed_by_operator_id"], "performed_by_operator_id")
+                receipt_id = str(uuid.uuid4())
+                await conn.execute(
+                    """
+                    INSERT INTO deal_receipts (
+                        id, organization_id, deal_id, lead_id, amount_cents, received_at,
+                        evidence_note, evidence_reference, recorded_by_operator_id,
+                        status, created_at, updated_at, idempotency_key, request_hash
+                    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',$10,$10,$11,$12)
+                    """,
+                    receipt_id, organization_id, deal["id"], lead_id, amount,
+                    dt.isoformat(), fields.get("evidence_note"),
+                    fields.get("evidence_reference"), actor_id, now, idem_key, request_hash,
+                )
+                await _insert_deal_event(
+                    conn,
+                    organization_id=organization_id, deal_id=deal["id"], lead_id=lead_id,
+                    event_type="funds_received", from_stage=deal.get("stage"),
+                    to_stage=deal.get("stage"), actor_operator_id=actor_id,
+                    performed_by_operator_id=performer_id, buyer_id=deal.get("assignment_buyer_id"),
+                    occurred_at=dt.isoformat(), notes=fields.get("evidence_note"),
+                    metadata={"receipt_id": receipt_id, "amount_cents": amount},
+                    evidence_reference=fields.get("evidence_reference"),
+                    idempotency_key=(f"receipt-create-event:{receipt_id}" if idem_key else None),
+                    request_hash=(request_hash if idem_key else None),
+                )
         return await self.get_deal_by_lead(organization_id, lead_id, current_user=current_user)
-
-    async def _receipt_context(self, conn: Any, organization_id: str, receipt_id: str, current_user: Optional[dict]):
-        receipt = await conn.fetchrow(
-            "SELECT * FROM deal_receipts WHERE id = $1 AND organization_id = $2 FOR UPDATE",
-            receipt_id, organization_id,
-        )
-        if not receipt:
-            raise DealNotFoundError("Receipt not found.")
-        r = dict(receipt)
-        deal = await _fetch_deal_row(conn, organization_id, r["lead_id"], for_update=True)
-        _, _, perms = await self._require_deal_permissions(conn, organization_id, r["lead_id"], current_user)
-        if not perms.can_read:
-            raise DealForbiddenError("You do not have access to this deal.")
-        if not perms.can_manage_financials:
-            raise DealForbiddenError("Financial permission is required to manage receipts.")
-        return r, deal, perms
 
     async def update_receipt(
         self,
@@ -1932,20 +2004,42 @@ class DealService:
         current_user: Optional[dict] = None,
     ) -> dict[str, Any]:
         fields = payload.model_dump(exclude_unset=True)
+        idem_key = _clean_idem_key(fields.get("idempotency_key"))
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
         scope = await resolve_deal_scope(self.db, current_user)
         actor_id = actor_operator_id or scope.get("actor_id")
+        replayed = False
+        receipt_lead_id: Optional[str] = None
         async with transaction(self.db) as conn:
-            receipt, deal, perms = await self._receipt_context(conn, organization_id, receipt_id, current_user)
-            if receipt.get("status") != "active":
-                raise DealValidationError("Voided receipts cannot be edited.")
-            # Audited correction generally allowed for financial managers and
-            # recorders of active receipts with financial permission; require reason.
+            initial = await conn.fetchrow(
+                "SELECT id, lead_id FROM deal_receipts WHERE id = $1 AND organization_id = $2",
+                receipt_id, organization_id,
+            )
+            if not initial:
+                raise DealNotFoundError("Receipt not found.")
+            receipt_lead_id = initial["lead_id"]
+            if idem_key:
+                await _idempotency_lock(conn, organization_id, f"receipt-update:{receipt_id}:{idem_key}")
+            # Consistent lock order: lead -> deal -> receipt.
+            lead = await _fetch_lead(conn, organization_id, receipt_lead_id, for_update=True)
+            deal = await _fetch_deal_row(conn, organization_id, receipt_lead_id, for_update=True)
+            receipt_row = await conn.fetchrow(
+                "SELECT * FROM deal_receipts WHERE id = $1 AND organization_id = $2 FOR UPDATE",
+                receipt_id, organization_id,
+            )
+            if not receipt_row or not deal:
+                raise DealNotFoundError("Receipt not found.")
+            receipt = dict(receipt_row)
+            _, _, perms = await self._require_deal_permissions(conn, organization_id, receipt_lead_id, current_user)
+            if not perms.can_read:
+                raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_manage_financials:
                 raise DealForbiddenError("Financial permission is required to correct receipts.")
-            reason = fields.get("correction_reason")
-            if not reason or len(reason.strip()) < 3:
+            if receipt.get("status") != "active":
+                raise DealValidationError("Voided receipts cannot be edited.")
+            reason = (fields.get("correction_reason") or "").strip()
+            if len(reason) < 3:
                 raise DealValidationError("correction_reason is required for receipt corrections.")
             new_amount = fields.get("amount", receipt.get("amount_cents"))
             if not isinstance(new_amount, int) or isinstance(new_amount, bool) or new_amount <= 0:
@@ -1956,44 +2050,80 @@ class DealService:
                 raise DealValidationError("received_at is not a valid timestamp.")
             if dt > now_dt:
                 raise DealValidationError("received_at cannot be in the future.")
-            lead = await _fetch_lead(conn, organization_id, receipt["lead_id"])
             contract_dt = _parse_dt(lead.get("contract_signed_at")) if lead and lead.get("contract_signed_at") else None
             if contract_dt and dt < contract_dt:
                 raise DealValidationError("received_at cannot be earlier than acquisition contract execution.")
-            await conn.execute(
-                """
-                UPDATE deal_receipts
-                SET amount_cents=$2, received_at=$3, evidence_note=COALESCE($4,evidence_note),
-                    evidence_reference=COALESCE($5,evidence_reference), updated_at=$6
-                WHERE id=$1 AND organization_id=$7
-                """,
-                receipt_id, new_amount, dt.isoformat(), fields.get("evidence_note"),
-                fields.get("evidence_reference"), now, organization_id,
+            new_evidence_note = fields.get("evidence_note") if "evidence_note" in fields else receipt.get("evidence_note")
+            new_evidence_ref = fields.get("evidence_reference") if "evidence_reference" in fields else receipt.get("evidence_reference")
+            effective = {
+                "receipt_id": receipt_id,
+                "amount_cents": new_amount,
+                "received_at": dt.isoformat(),
+                "evidence_note": new_evidence_note,
+                "evidence_reference": new_evidence_ref,
+                "correction_reason": reason,
+            }
+            request_hash = _request_hash(effective)
+            event_key = f"receipt-update:{receipt_id}:{idem_key}" if idem_key else None
+            if event_key:
+                prior_event = await conn.fetchrow(
+                    "SELECT id, request_hash FROM deal_events WHERE organization_id = $1 AND idempotency_key = $2",
+                    organization_id, event_key,
+                )
+                if prior_event:
+                    if prior_event.get("request_hash") != request_hash:
+                        raise DealValidationError(
+                            "Idempotency key was already used with a conflicting receipt correction payload."
+                        )
+                    replayed = True
+            old_dt = _parse_dt(receipt.get("received_at"))
+            unchanged = (
+                new_amount == receipt.get("amount_cents")
+                and old_dt is not None
+                and dt == old_dt
+                and new_evidence_note == receipt.get("evidence_note")
+                and new_evidence_ref == receipt.get("evidence_reference")
             )
-            await _insert_deal_event(
-                conn,
-                organization_id=organization_id, deal_id=deal["id"], lead_id=receipt["lead_id"],
-                event_type="correction", from_stage=deal.get("stage"), to_stage=deal.get("stage"),
-                actor_operator_id=actor_id, performed_by_operator_id=None,
-                buyer_id=deal.get("assignment_buyer_id"), occurred_at=now,
-                notes=reason,
-                metadata={
-                    "receipt_id": receipt_id,
-                    "previous": {
-                        "amount_cents": receipt.get("amount_cents"),
-                        "received_at": receipt.get("received_at"),
-                        "evidence_note": receipt.get("evidence_note"),
+            if not replayed and not unchanged:
+                await conn.execute(
+                    """
+                    UPDATE deal_receipts
+                    SET amount_cents=$2, received_at=$3, evidence_note=$4,
+                        evidence_reference=$5, updated_at=$6
+                    WHERE id=$1 AND organization_id=$7
+                    """,
+                    receipt_id, new_amount, dt.isoformat(), new_evidence_note,
+                    new_evidence_ref, now, organization_id,
+                )
+                await _insert_deal_event(
+                    conn,
+                    organization_id=organization_id, deal_id=deal["id"], lead_id=receipt_lead_id,
+                    event_type="correction", from_stage=deal.get("stage"), to_stage=deal.get("stage"),
+                    actor_operator_id=actor_id, performed_by_operator_id=None,
+                    buyer_id=deal.get("assignment_buyer_id"), occurred_at=now,
+                    notes=reason,
+                    metadata={
+                        "receipt_id": receipt_id,
+                        "previous": {
+                            "amount_cents": receipt.get("amount_cents"),
+                            "received_at": receipt.get("received_at"),
+                            "evidence_note": receipt.get("evidence_note"),
+                            "evidence_reference": receipt.get("evidence_reference"),
+                        },
+                        "new": {
+                            "amount_cents": new_amount,
+                            "received_at": dt.isoformat(),
+                            "evidence_note": new_evidence_note,
+                            "evidence_reference": new_evidence_ref,
+                        },
                     },
-                    "new": {
-                        "amount_cents": new_amount,
-                        "received_at": dt.isoformat(),
-                        "evidence_note": fields.get("evidence_note", receipt.get("evidence_note")),
-                    },
-                },
-                correction_reason=reason,
-                evidence_reference=fields.get("evidence_reference") or receipt.get("evidence_reference"),
-            )
-        return await self.get_deal_by_lead(organization_id, receipt["lead_id"], current_user=current_user)
+                    correction_reason=reason,
+                    evidence_reference=new_evidence_ref,
+                    idempotency_key=event_key,
+                    request_hash=(request_hash if event_key else None),
+                )
+        assert receipt_lead_id is not None
+        return await self.get_deal_by_lead(organization_id, receipt_lead_id, current_user=current_user)
 
     async def void_receipt(
         self,
@@ -2005,46 +2135,89 @@ class DealService:
         current_user: Optional[dict] = None,
     ) -> dict[str, Any]:
         fields = payload.model_dump(exclude_unset=True)
+        idem_key = _clean_idem_key(fields.get("idempotency_key"))
         now = _now_iso()
         scope = await resolve_deal_scope(self.db, current_user)
         actor_id = actor_operator_id or scope.get("actor_id")
+        replayed = False
+        receipt_lead_id: Optional[str] = None
         async with transaction(self.db) as conn:
-            receipt, deal, perms = await self._receipt_context(conn, organization_id, receipt_id, current_user)
+            initial = await conn.fetchrow(
+                "SELECT id, lead_id FROM deal_receipts WHERE id = $1 AND organization_id = $2",
+                receipt_id, organization_id,
+            )
+            if not initial:
+                raise DealNotFoundError("Receipt not found.")
+            receipt_lead_id = initial["lead_id"]
+            if idem_key:
+                await _idempotency_lock(conn, organization_id, f"receipt-void:{receipt_id}:{idem_key}")
+            # Consistent lock order: lead -> deal -> receipt.
+            await _fetch_lead(conn, organization_id, receipt_lead_id, for_update=True)
+            deal = await _fetch_deal_row(conn, organization_id, receipt_lead_id, for_update=True)
+            receipt_row = await conn.fetchrow(
+                "SELECT * FROM deal_receipts WHERE id = $1 AND organization_id = $2 FOR UPDATE",
+                receipt_id, organization_id,
+            )
+            if not receipt_row or not deal:
+                raise DealNotFoundError("Receipt not found.")
+            receipt = dict(receipt_row)
+            _, _, perms = await self._require_deal_permissions(conn, organization_id, receipt_lead_id, current_user)
+            if not perms.can_read:
+                raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_correct:
                 raise DealForbiddenError("Only a manager or administrator may void a recorded receipt.")
-            if receipt.get("status") != "active":
-                # Idempotent repeat void returns current state.
-                return await self.get_deal_by_lead(organization_id, receipt["lead_id"], current_user=current_user)
             reason = (fields.get("correction_reason") or "").strip()
             if len(reason) < 3:
                 raise DealValidationError("correction_reason is required to void a receipt.")
-            await conn.execute(
-                """
-                UPDATE deal_receipts
-                SET status='voided', voided_at=$2, voided_by_operator_id=$3,
-                    void_reason=$4, updated_at=$2
-                WHERE id=$1 AND organization_id=$5
-                """,
-                receipt_id, now, actor_id, reason, organization_id,
-            )
-            await _insert_deal_event(
-                conn,
-                organization_id=organization_id, deal_id=deal["id"], lead_id=receipt["lead_id"],
-                event_type="correction", from_stage=deal.get("stage"), to_stage=deal.get("stage"),
-                actor_operator_id=actor_id, performed_by_operator_id=None,
-                buyer_id=deal.get("assignment_buyer_id"), occurred_at=now, notes=reason,
-                metadata={
-                    "receipt_id": receipt_id,
-                    "voided": True,
-                    "previous": {
-                        "amount_cents": receipt.get("amount_cents"),
-                        "received_at": receipt.get("received_at"),
-                        "status": receipt.get("status"),
+            effective = {
+                "receipt_id": receipt_id,
+                "voided": True,
+                "correction_reason": reason,
+            }
+            request_hash = _request_hash(effective)
+            event_key = f"receipt-void:{receipt_id}:{idem_key}" if idem_key else None
+            if event_key:
+                prior_event = await conn.fetchrow(
+                    "SELECT id, request_hash FROM deal_events WHERE organization_id = $1 AND idempotency_key = $2",
+                    organization_id, event_key,
+                )
+                if prior_event:
+                    if prior_event.get("request_hash") != request_hash:
+                        raise DealValidationError(
+                            "Idempotency key was already used with a conflicting receipt void payload."
+                        )
+                    replayed = True
+            if not replayed and receipt.get("status") == "active":
+                await conn.execute(
+                    """
+                    UPDATE deal_receipts
+                    SET status='voided', voided_at=$2, voided_by_operator_id=$3,
+                        void_reason=$4, updated_at=$2
+                    WHERE id=$1 AND organization_id=$5
+                    """,
+                    receipt_id, now, actor_id, reason, organization_id,
+                )
+                await _insert_deal_event(
+                    conn,
+                    organization_id=organization_id, deal_id=deal["id"], lead_id=receipt_lead_id,
+                    event_type="correction", from_stage=deal.get("stage"), to_stage=deal.get("stage"),
+                    actor_operator_id=actor_id, performed_by_operator_id=None,
+                    buyer_id=deal.get("assignment_buyer_id"), occurred_at=now, notes=reason,
+                    metadata={
+                        "receipt_id": receipt_id,
+                        "voided": True,
+                        "previous": {
+                            "amount_cents": receipt.get("amount_cents"),
+                            "received_at": receipt.get("received_at"),
+                            "status": receipt.get("status"),
+                        },
                     },
-                },
-                correction_reason=reason,
-            )
-        return await self.get_deal_by_lead(organization_id, receipt["lead_id"], current_user=current_user)
+                    correction_reason=reason,
+                    idempotency_key=event_key,
+                    request_hash=(request_hash if event_key else None),
+                )
+        assert receipt_lead_id is not None
+        return await self.get_deal_by_lead(organization_id, receipt_lead_id, current_user=current_user)
 
 
 def _stage_order(transaction_type: str) -> dict[str, int]:

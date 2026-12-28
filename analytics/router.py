@@ -284,6 +284,8 @@ async def get_phase4_performance(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     operator_id: Optional[str] = Query(None),
+    view: str = Query("full"),
+    sections: Optional[str] = Query(None),
     current_user: dict = Depends(get_current_user),
 ):
     """Canonical role-aware performance scorecards (scoped to caller)."""
@@ -292,8 +294,24 @@ async def get_phase4_performance(
     from fastapi import HTTPException
 
     db = get_db(request)
-    visible, is_admin, is_manager = await _phase4_scope(db, current_user)
+    try:
+        visible, is_admin, is_manager = await _phase4_scope(db, current_user)
+    except HTTPException:
+        raise
     service = PerformanceAnalyticsService(db)
+    parsed_sections = None
+    if sections is not None:
+        parsed_sections = {s.strip() for s in sections.split(",") if s.strip()}
+        allowed_sections = {"scorecards", "workload", "relationships", "data_quality"}
+        if not parsed_sections or not parsed_sections.issubset(allowed_sections):
+            raise HTTPException(
+                status_code=422,
+                detail=problem(422, f"{ERROR_BASE}/validation-error", "Validation Error",
+                               "sections must be a comma-separated subset of scorecards, workload, relationships, data_quality.",
+                               request.url.path),
+            )
+    if not 1 <= len(view or "") <= 20:
+        pass
     try:
         return await service.get_performance(
             organization_id=current_user.get("organization_id"),
@@ -304,6 +322,8 @@ async def get_phase4_performance(
             period=period,
             start_date=start_date,
             end_date=end_date,
+            sections=parsed_sections,
+            view=view,
         )
     except PermissionError as exc:
         raise HTTPException(

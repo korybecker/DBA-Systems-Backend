@@ -255,20 +255,25 @@ async def _build_monthly_financial_summary(
         is_admin=True,
         is_manager=False,
         period="this_month",
+        view="company",
+        sections={"scorecards"},
     )
     raw = perf["aggregate"]["raw_counts"]
 
-    def money(cents_key: str) -> str:
-        value = raw.get(cents_key)
-        # Distinguish unknown financials (no data at all) from a real zero.
-        if cents_key in ("actual_assignment_fee_cents", "funds_received_cents", "deal_gross_profit_cents"):
-            has_data = any(
-                int(p.get("raw_counts", {}).get(cents_key) or 0) > 0
-                for p in perf.get("people", [])
-            )
-            if not has_data and int(value or 0) == 0:
+    def money(cents_key: str, known_key: str, unknown_key: str) -> str:
+        value = int(raw.get(cents_key) or 0)
+        known_raw = raw.get(known_key)
+        unknown_raw = int(raw.get(unknown_key) or 0)
+        if known_raw is None:
+            # Compatibility with simple test doubles that only provide sums.
+            has_data = value > 0
+        else:
+            has_data = int(known_raw or 0) > 0
+        if not has_data:
+            if unknown_raw > 0 or known_raw is not None:
                 return "Unknown"
-        return _fmt_dollars(int(value or 0))
+            return _fmt_dollars(0)
+        return _fmt_dollars(value)
 
     offers_monthly = int(raw.get("offers_submitted") or 0)
     contracts_monthly = int(raw.get("contracts_signed") or 0)
@@ -288,10 +293,10 @@ async def _build_monthly_financial_summary(
     <tr style="background: #f5f5f5;"><td><strong>Acquisition contract value (purchase price)</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(acq_value_cents))}</td></tr>
     <tr><td><strong>Assignment agreements secured</strong></td><td style="text-align:right;">{assignments_monthly}</td></tr>
     <tr style="background: #f5f5f5;"><td><strong>Deals closed</strong></td><td style="text-align:right;">{closed_monthly}</td></tr>
-    <tr><td><strong>Actual assignment fees recorded</strong></td><td style="text-align:right;">{html.escape(money("actual_assignment_fee_cents"))}</td></tr>
-    <tr style="background: #f5f5f5;"><td><strong>Funds received</strong></td><td style="text-align:right;">{html.escape(money("funds_received_cents"))}</td></tr>
-    <tr><td><strong>Outstanding assignment fees</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(int(raw.get("outstanding_receivables_cents") or 0)) if int(raw.get("outstanding_receivables_cents") or 0) else "Unknown")}</td></tr>
-    <tr style="background: #f5f5f5;"><td><strong>Gross profit (when actual revenue and costs known)</strong></td><td style="text-align:right;">{html.escape(money("deal_gross_profit_cents"))}</td></tr>
+    <tr><td><strong>Actual assignment fees recorded</strong></td><td style="text-align:right;">{html.escape(money("actual_assignment_fee_cents", "actual_fee_known_count", "actual_fee_unknown_count"))}</td></tr>
+    <tr style="background: #f5f5f5;"><td><strong>Funds received</strong></td><td style="text-align:right;">{html.escape(money("funds_received_cents", "funds_received_known_count", "funds_receipts_unknown_deals"))}</td></tr>
+    <tr><td><strong>Outstanding assignment fees</strong></td><td style="text-align:right;">{html.escape(money("outstanding_receivables_cents", "outstanding_known_count", "outstanding_unknown_count"))}</td></tr>
+    <tr style="background: #f5f5f5;"><td><strong>Gross profit (when actual revenue and costs known)</strong></td><td style="text-align:right;">{html.escape(money("deal_gross_profit_cents", "gross_profit_known_count", "gross_profit_unknown_count"))}</td></tr>
     """
 
     month_label = datetime.now(timezone.utc).strftime("%B %Y")
@@ -338,6 +343,8 @@ async def _build_weekly_team_performance(
         period="custom",
         start_date=start_day.isoformat(),
         end_date=end_day.isoformat(),
+        view="team",
+        sections={"scorecards"},
     )
     operators = []
     for person in perf.get("people", []):

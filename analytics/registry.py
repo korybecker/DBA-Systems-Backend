@@ -349,7 +349,21 @@ METRICS: dict[str, dict[str, Any]] = {
         "category": CATEGORY_DISPOSITIONS,
         "unit": "count",
         "basis": "recorded",
-        "description": "Coordinated closings completed on or before the recorded closing target date; shown only where a target date exists.",
+        "description": "Coordinated closings completed on or before the recorded closing target date.",
+    },
+    "late_closings": {
+        "label": "Late closings",
+        "category": CATEGORY_DISPOSITIONS,
+        "unit": "count",
+        "basis": "recorded",
+        "description": "Coordinated closings completed after a recorded closing target date.",
+    },
+    "unknown_target_closings": {
+        "label": "Closings with unknown target",
+        "category": CATEGORY_DISPOSITIONS,
+        "unit": "count",
+        "basis": "recorded",
+        "description": "Coordinated closings without a recorded closing target date; excluded from on-time/late denominator.",
     },
     # ── Results / financial ────────────────────────────────────────────────
     "acquisition_contract_value_cents": {
@@ -773,7 +787,8 @@ ROLE_METRIC_KEYS: dict[str, dict[str, list[str]]] = {
     ROLE_TRANSACTION_COORDINATOR: {
         "results": [
             "assignments_secured", "deals_closed", "closings_coordinated",
-            "on_time_closings", "avg_days_contract_to_close",
+            "on_time_closings", "late_closings", "unknown_target_closings",
+            "avg_days_contract_to_close",
         ],
         "workload": [
             "worked_needs_decision_count", "overdue_commitments_total",

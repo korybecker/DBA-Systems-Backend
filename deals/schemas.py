@@ -240,6 +240,7 @@ class DealReceiptCreateRequest(BaseModel):
     evidence_note: Optional[str] = Field(None, max_length=2000)
     evidence_reference: Optional[str] = Field(None, max_length=500)
     performed_by_operator_id: Optional[str] = None
+    idempotency_key: Optional[str] = Field(None, max_length=200)
 
     @field_validator("amount", mode="before")
     @classmethod
@@ -258,6 +259,7 @@ class DealReceiptUpdateRequest(BaseModel):
     evidence_note: Optional[str] = Field(None, max_length=2000)
     evidence_reference: Optional[str] = Field(None, max_length=500)
     correction_reason: str = Field(..., min_length=3, max_length=1000)
+    idempotency_key: Optional[str] = Field(None, max_length=200)
 
     @field_validator("amount", mode="before")
     @classmethod
@@ -280,6 +282,7 @@ class DealReceiptUpdateRequest(BaseModel):
 
 class DealReceiptVoidRequest(BaseModel):
     correction_reason: str = Field(..., min_length=3, max_length=1000)
+    idempotency_key: Optional[str] = Field(None, max_length=200)
 
     @field_validator("correction_reason")
     @classmethod
@@ -288,4 +291,5 @@ class DealReceiptVoidRequest(BaseModel):
         if len(cleaned) < 3:
             raise ValueError("correction_reason must explain why the receipt is voided.")
         return cleaned
+
 

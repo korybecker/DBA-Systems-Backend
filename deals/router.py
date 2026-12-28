@@ -215,6 +215,8 @@ async def create_deal_receipt(
     data: DealReceiptCreateRequest,
     current_user: dict = Depends(get_current_user),
 ):
+    if not data.idempotency_key:
+        data.idempotency_key = request.headers.get("Idempotency-Key")
     org = _require_org_and_domain(request, current_user)
     service = DealService(get_db(request))
     try:
@@ -232,6 +234,8 @@ async def update_deal_receipt(
     data: DealReceiptUpdateRequest,
     current_user: dict = Depends(get_current_user),
 ):
+    if not data.idempotency_key:
+        data.idempotency_key = request.headers.get("Idempotency-Key")
     org = _require_org_and_domain(request, current_user)
     service = DealService(get_db(request))
     try:
@@ -249,6 +253,8 @@ async def void_deal_receipt(
     data: DealReceiptVoidRequest,
     current_user: dict = Depends(get_current_user),
 ):
+    if not data.idempotency_key:
+        data.idempotency_key = request.headers.get("Idempotency-Key")
     org = _require_org_and_domain(request, current_user)
     service = DealService(get_db(request))
     try:
