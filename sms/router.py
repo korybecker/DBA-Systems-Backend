@@ -62,6 +62,7 @@ from sms.schemas import (
     SmsDncRequest,
     SmsFlexibleResponse,
     SmsListResponse,
+    SmsMeaningfulRequest,
     SmsMediaUploadResponse,
     SmsMessageItem,
     SmsMessagesResponse,
@@ -1254,3 +1255,23 @@ async def retry_failed_message(
     except (SmsReplyForbidden, SmsOptedOut, SmsContactUnavailable, MessageResponseError) as exc:
         _raise_response_http(exc, request)
     return SmsMessageItem(**message)
+
+
+@router.post(
+    "/conversations/{conversation_id}/meaningful",
+    response_model=SmsFlexibleResponse,
+    summary="Explicitly confirm a meaningful SMS exchange for the current cycle",
+)
+async def log_meaningful_conversation_exchange(
+    conversation_id: str,
+    request: Request,
+    data: SmsMeaningfulRequest | None = None,
+    current_user: dict = Depends(get_current_user),
+):
+    svc = SmsResponseService(get_db(request))
+    try:
+        return await svc.log_meaningful(
+            conversation_id, current_user, notes=(data.notes if data else None)
+        )
+    except MessageResponseError as exc:
+        _raise_response_http(exc, request)

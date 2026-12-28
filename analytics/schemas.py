@@ -26,8 +26,8 @@ Metric dictionary (Task 0.5 — numerator / denominator / qualification):
 
 from __future__ import annotations
 
-from typing import Optional
-from pydantic import BaseModel, Field
+from typing import Any, Optional
+from pydantic import BaseModel, ConfigDict, Field
 
 
 # ==============================================================================
@@ -304,3 +304,22 @@ class OutcomeMetricsResponse(BaseModel):
     by_relationship_owner: list[dict] = Field(default_factory=list)
     by_contact_type: list[dict] = Field(default_factory=list)
     by_responsibility: list[dict] = Field(default_factory=list)
+
+
+class MessagesMetricsResponse(BaseModel):
+    """Phase 2E foundational messaging metrics (flexible additive sections)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    period: str
+    period_start: str
+    period_end: str
+    activity: dict[str, Any]
+    delivery: dict[str, Any]
+    responses: dict[str, Any]
+    relationship: dict[str, Any]
+    business_results: dict[str, Any]
+    safety: dict[str, Any]
+    campaigns: list[dict[str, Any]]
+    definitions: dict[str, str]
+    historical_notes: list[str]

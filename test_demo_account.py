@@ -364,18 +364,20 @@ def test_analytics_activity_excludes_unattributed_rows_for_demo():
         demo_db = _RecordingAnalyticsDB()
         await AnalyticsService(demo_db).get_activity(start, end, DEMO_ORG_ID)
         call_query = next(q for q, _ in demo_db.fetchrows if "FROM call_logs" in q)
-        sms_query = next(q for q, _ in demo_db.fetchrows if "FROM message_logs" in q)
+        sms_query = next(q for q, _ in demo_db.fetchrows if "FROM sms_messages m" in q)
         assert "OR (operator_id IS NULL AND lead_id IS NULL AND agent_id IS NULL AND buyer_id IS NULL)" not in call_query
         assert "operator_id IN (SELECT username FROM operators WHERE organization_id = $3)" in call_query
-        assert "lead_id IN (SELECT id FROM leads WHERE organization_id = $3)" in sms_query
-        assert "OR lead_id IS NULL" not in sms_query
+        # Phase 2E: SMS metrics are scoped by conversation organization for all
+        # orgs, including demo; NULL-lead rows can neither leak nor be omitted.
+        assert "c.organization_id = $3" in sms_query
+        assert "lead_id" not in sms_query
 
         real_db = _RecordingAnalyticsDB()
         await AnalyticsService(real_db).get_activity(start, end, "org-1")
         real_call_query = next(q for q, _ in real_db.fetchrows if "FROM call_logs" in q)
-        real_sms_query = next(q for q, _ in real_db.fetchrows if "FROM message_logs" in q)
+        real_sms_query = next(q for q, _ in real_db.fetchrows if "FROM sms_messages m" in q)
         assert "OR (operator_id IS NULL AND lead_id IS NULL AND agent_id IS NULL AND buyer_id IS NULL)" in real_call_query
-        assert "OR lead_id IS NULL" in real_sms_query
+        assert "c.organization_id = $3" in real_sms_query
 
     asyncio.run(run())
 

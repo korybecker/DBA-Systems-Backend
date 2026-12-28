@@ -651,6 +651,10 @@ class SmsRetryRequest(BaseModel):
     contact_phone: str | None = Field(default=None, max_length=32)
 
 
+class SmsMeaningfulRequest(BaseModel):
+    notes: str | None = Field(default=None, max_length=2000)
+
+
 class SmsFlexibleResponse(BaseModel):
     model_config = ConfigDict(extra="allow")
 

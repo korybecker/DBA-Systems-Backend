@@ -2857,13 +2857,28 @@ class SmsService:
                 return None
             from communications.obligations import CommunicationObligationService
 
-            return await CommunicationObligationService(self.db).record_outbound_message(
+            obligation = await CommunicationObligationService(self.db).record_outbound_message(
                 organization_id=str(conv["organization_id"]),
                 conversation_id=conversation_id,
                 message_id=message_id,
                 occurred_at=occurred_at,
                 operator_id=sender_operator_id,
             )
+            if obligation:
+                try:
+                    from sms.meaningful import record_sms_cycle_meaningful
+
+                    await record_sms_cycle_meaningful(
+                        self.db,
+                        conversation_id=conversation_id,
+                        obligation=obligation,
+                        outbound_message_id=message_id,
+                        actor_operator_id=sender_operator_id,
+                        explicit=False,
+                    )
+                except Exception:
+                    logger.exception("Failed to record meaningful SMS episode")
+            return obligation
         except Exception:
             logger.exception("Failed to mark response obligation awaiting after outbound")
             return None
