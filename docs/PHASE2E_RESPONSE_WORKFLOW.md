@@ -65,6 +65,12 @@ All three return a statement list and are idempotent. Apply only in the isolated
   `$env:APP_ENV='test'; $env:DOTENV_FILE='.env.test'; $env:SMS_RESPONSE_WORKFLOW_ENABLED='0'; $env:CALLBACK_WORKFLOW_ENABLED='0'; $env:MARKETING_TEST_MODE='0';` + blank Twilio/Resend/Documenso/R2 keys + dummy `SECRET_KEY`/`ALGORITHM` + local `DATABASE_URL`, then `backend/venv/Scripts/python -m pytest -q --disable-warnings`.
 - Frontend: `cd frontend; npx tsc --noEmit --pretty false; npm run test:run; npm run build`.
 
+## Verification results (local isolated test DB, 2026-12-27/28)
+- Full backend suite: **1283 passed, 242 warnings in 604s** (with paid keys blank, local test env flags for baseline suites, workflow flag off for legacy unit tests; Phase 2E DB tests explicitly enable workflow per test).
+- Frontend: `npx tsc --noEmit --pretty false` passed; `npm run test:run` **76 files / 523 tests passed**; `npm run build` passed.
+- Live Playwright (mock integrations, local stack): login/admin/manager/rep accounts; workspace views/search/filters; thread attribution; reply → Awaiting; internal notes; schedule callback; failed-message retry; unknown sender create/associate; mobile + 1280/1366/1440/1920 checks; admin response-deadline modal; Texted Back sidebar redirect.
+- Screenshots in `.kilo/screenshots/`: `messages-1440-needs.png`, `messages-1280x720-needs.png`, `messages-1920x1080-workspace.png`, `messages-1920-resolve-modal.png`, `messages-mobile-390-thread.png`, `messages-settings-modal.png`.
+
 ## PR stack / merge order (do not self-merge)
 1. Backend 2E-1 — https://github.com/korybecker/DBA-Systems-Backend/pull/105 (base Phase 2D backend)
 2. Backend 2E-2 — https://github.com/korybecker/DBA-Systems-Backend/pull/106 (base 2E-1)
