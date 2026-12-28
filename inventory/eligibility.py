@@ -5,8 +5,10 @@ SQL predicate builders shared by campaign inventory counts, transactional
 allocation, Needs Review and personal work queues (Phase 3B/3C).
 
 One definition per concept:
-- `evidence_sql`: real outreach/engagement proof (never allocation/ownership
-  history, which may pre-date a returned-untouched allocation).
+- `evidence_sql`: authoritative completed outreach proof (never allocation or
+  ownership history, which may pre-date a returned-untouched allocation).
+- `worked_sql`: completed outreach OR genuine preserved legacy/ambiguous
+  evidence, so an empty work-state row never proves untouched status.
 - `restricted_sql`: contact DNC, canonical call suppressions and duplicate-row
   phone DNC across the organization (shared-number safety).
 - `available_sql`: ownerless, cold/Prospect, untouched, not restricted, buyer
@@ -169,11 +171,13 @@ def evidence_sql(entity: str, alias: str = "c") -> str:
     return completed_outreach_sql(entity, alias)
 
 
-def historical_legacy_evidence_sql(entity: str, alias: str = "c") -> str:
-    """Raw historical migration evidence for unowned inventory / Needs Review.
+def raw_legacy_evidence_sql(entity: str, alias: str = "c") -> str:
+    """Genuine pre-ledger outreach/list evidence, excluding failed deliveries.
 
-    Deliberately excludes live events/obligations (temporary restrictions) and
-    provider-failure-only work-state rows.
+    Provider-failure call logs and failed-only inbound/outbound SMS attempts do
+    not establish historical outreach, so a contact carrying only those benign
+    artifacts can still return untouched. Legacy operational list membership
+    and no-answer/last-contacted stamps remain evidence.
     """
     cfg = ENTITY_CONFIG[entity]
     call_col = cfg["call_col"]
@@ -186,27 +190,64 @@ def historical_legacy_evidence_sql(entity: str, alias: str = "c") -> str:
         """
     return f"""(
         EXISTS (
+            SELECT 1 FROM call_logs cl_hist
+            WHERE cl_hist.{call_col} = {alias}.id
+              AND LOWER(COALESCE(cl_hist.business_outcome, '')) <> 'failed'
+              AND LOWER(COALESCE(cl_hist.disposition, '')) <> 'failed'
+              AND COALESCE(cl_hist.outbound_dispatch_state, '') IN ('', 'initiated')
+        )
+        OR EXISTS (
+            SELECT 1 FROM sms_conversations sc_hist
+            WHERE sc_hist.entity_kind = '{sms_kind}' AND sc_hist.entity_id = {alias}.id
+              AND EXISTS (
+                  SELECT 1 FROM sms_messages sm_hist
+                  WHERE sm_hist.conversation_id = sc_hist.id
+                    AND (
+                        LOWER(COALESCE(sm_hist.direction, '')) = 'inbound'
+                        OR (
+                            LOWER(COALESCE(sm_hist.direction, '')) = 'outbound'
+                            AND COALESCE(sm_hist.is_batch, 0) = 0
+                            AND LOWER(COALESCE(NULLIF(sm_hist.origin, ''), 'manual')) = 'manual'
+                            AND (
+                                LOWER(COALESCE(sm_hist.status, '')) IN ('sent', 'delivered')
+                                OR LOWER(COALESCE(sm_hist.provider_status, '')) IN ('sent', 'delivered')
+                            )
+                        )
+                    )
+              )
+        )
+        {stamp}
+        OR COALESCE({alias}.list_id, '') = ANY(ARRAY[{LEGACY_OPERATIONAL_LISTS_SQL}]::TEXT[])
+        OR COALESCE({alias}.list_id, '') IN ('prospect-no-answer-text-list')
+    )"""
+
+
+def historical_legacy_evidence_sql(entity: str, alias: str = "c") -> str:
+    """Historical legacy evidence (or explicit review flag) for inventory.
+
+    Deliberately excludes live events/obligations (temporary restrictions).
+    Benign/empty work-state rows (review notes, parking, Call Again, provider
+    failure attempt timestamps) never mask raw historical evidence, so a
+    previously worked/ambiguous contact is not mistaken for untouched.
+    """
+    return f"""(
+        EXISTS (
             SELECT 1 FROM contact_work_state ws_hist
             WHERE ws_hist.entity_type = '{entity}' AND ws_hist.entity_id = {alias}.id
               AND COALESCE(ws_hist.needs_review, 0) = 1
         )
-        OR (
-            NOT EXISTS (
-                SELECT 1 FROM contact_work_state ws_any
-                WHERE ws_any.entity_type = '{entity}' AND ws_any.entity_id = {alias}.id
-            )
-            AND (
-                EXISTS (SELECT 1 FROM call_logs cl_hist WHERE cl_hist.{call_col} = {alias}.id)
-                OR EXISTS (
-                    SELECT 1 FROM sms_conversations sc_hist
-                    WHERE sc_hist.entity_kind = '{sms_kind}' AND sc_hist.entity_id = {alias}.id
-                )
-                {stamp}
-                OR COALESCE({alias}.list_id, '') = ANY(ARRAY[{LEGACY_OPERATIONAL_LISTS_SQL}]::TEXT[])
-                OR COALESCE({alias}.list_id, '') IN ('prospect-no-answer-text-list')
-            )
-        )
+        OR {raw_legacy_evidence_sql(entity, alias)}
     )"""
+
+
+def worked_sql(entity: str, alias: str = "c") -> str:
+    """Completed outreach or preserved historical/ambiguous classification.
+
+    Used wherever an empty work-state row must not prove untouched status:
+    initial work queues, Return Untouched eligibility, capacity/reassignment
+    accounting and primary inventory classification.
+    """
+    return f"({completed_outreach_sql(entity, alias)} OR {historical_legacy_evidence_sql(entity, alias)})"
 
 
 def pending_event_sql(entity: str, alias: str = "c") -> str:
@@ -318,8 +359,7 @@ def ownerless_untouched_sql(entity: str, alias: str = "c") -> str:
         {alias}.{cfg['owner_col']} IS NULL
         AND {cold_condition(entity, alias)}
         AND {contactable_phone_sql(entity, alias)}
-        AND NOT {completed_outreach_sql(entity, alias)}
-        AND NOT {historical_legacy_evidence_sql(entity, alias)}
+        AND NOT {worked_sql(entity, alias)}
         AND NOT EXISTS (
             SELECT 1 FROM contact_work_state ws_untouched
             WHERE ws_untouched.entity_type = '{entity}' AND ws_untouched.entity_id = {alias}.id
@@ -384,17 +424,16 @@ def inventory_state_sql(entity: str, alias: str = "c") -> str:
     """Mutually exclusive primary inventory bucket per contact."""
     cfg = ENTITY_CONFIG[entity]
     owner = f"{alias}.{cfg['owner_col']}"
-    completed = completed_outreach_sql(entity, alias)
-    historical = historical_legacy_evidence_sql(entity, alias)
+    worked = worked_sql(entity, alias)
     return f"""(
         CASE
           WHEN {restricted_sql(entity, alias)} THEN 'restricted'
           WHEN {disqualified_condition(entity, alias)} THEN 'disqualified'
           WHEN {established_condition(entity, alias)} THEN 'relationships'
-          WHEN {owner} IS NOT NULL AND {completed} THEN 'assigned_worked'
+          WHEN {owner} IS NOT NULL AND {worked} THEN 'assigned_worked'
           WHEN {owner} IS NOT NULL AND {ready_core_sql(entity, alias)} THEN 'assigned_unworked_ready'
           WHEN {owner} IS NOT NULL THEN 'assigned_unworked_blocked'
-          WHEN ({completed} OR {historical}) THEN 'worked_unowned'
+          WHEN {worked} THEN 'worked_unowned'
           WHEN {available_sql(entity, alias)} THEN 'available'
           ELSE 'unallocated_blocked'
         END
@@ -439,8 +478,7 @@ def contact_row_sql(entity: str, alias: str = "c") -> str:
     avail = available_sql(entity, alias)
     review = review_sql(entity, alias)
     restricted = restricted_sql(entity, alias)
-    completed = completed_outreach_sql(entity, alias)
-    historical = historical_legacy_evidence_sql(entity, alias)
+    worked = worked_sql(entity, alias)
     buyer_reason = buyer_ineligible_reason_sql(alias) if entity == "buyer" else "NULL::TEXT"
     ready = ready_core_sql(entity, alias)
     reason = readiness_reason_sql(entity, alias)
@@ -481,7 +519,7 @@ def contact_row_sql(entity: str, alias: str = "c") -> str:
                 WHEN {buyer_reason} = 'buyer_paused' THEN 'Buyer temporarily paused'
                 WHEN {buyer_reason} = 'no_longer_buying' THEN 'Buyer no longer buying'
                 WHEN {buyer_reason} = 'buyer_disqualified' THEN 'Buyer qualification disqualified'
-                WHEN {alias}.{owner} IS NOT NULL AND {completed} THEN {reason}
+                WHEN {alias}.{owner} IS NOT NULL AND {worked} THEN {reason}
                 WHEN {alias}.{owner} IS NOT NULL AND {ready} THEN NULL
                 WHEN {alias}.{owner} IS NULL AND {avail} THEN NULL
                 WHEN {alias}.{owner} IS NULL AND {review} THEN 'Needs review before shared inventory'

@@ -60,6 +60,7 @@ from inventory.eligibility import (
     restricted_sql,
     review_sql,
     ready_core_sql,
+    worked_sql,
 )
 
 NO_CONTACT_ATTEMPT_CAP = 2
@@ -500,7 +501,7 @@ class InventoryService:
             owner = f"c.{ENTITY_CONFIG[domain]['owner_col']}"
             where.append(f"{owner} IS NOT NULL")
         elif view == "worked":
-            where.append(evidence_sql(domain, "c"))
+            where.append(worked_sql(domain, "c"))
         elif view == "relationships":
             where.append(established_condition(domain, "c"))
         elif view == "restricted":
@@ -618,7 +619,7 @@ class InventoryService:
                   AND wa.state = 'active' AND c.deleted_at IS NULL
                   AND ($2::TEXT IS NULL OR c.organization_id = $2)
                   AND ($2::TEXT IS NULL OR wa.organization_id = $2 OR wa.organization_id IS NULL)
-                  AND NOT {evidence_sql(entity, 'c')}
+                  AND NOT {worked_sql(entity, 'c')}
                 """,
                 entity, org, operator_id,
             )
@@ -961,7 +962,7 @@ class InventoryService:
                     SELECT c.id, c.{owner_col} AS owner_id, c.deleted_at,
                            wa.id AS allocation_id,
                            ws.parked_at, ws.manual_call_again_at,
-                           ({ready_core_sql(domain, 'c')} AND NOT {evidence_sql(domain, 'c')}) AS eligible_return
+                           ({ready_core_sql(domain, 'c')} AND NOT {worked_sql(domain, 'c')}) AS eligible_return
                     FROM {table} c
                     LEFT JOIN work_allocations wa
                       ON wa.entity_type = $2 AND wa.entity_id = c.id AND wa.state = 'active'
@@ -1193,7 +1194,7 @@ class InventoryService:
                     # Only unworked allocations count toward the cap; worked
                     # reassignments do not consume additional unworked capacity.
                     if not await conn.fetchval(
-                        f"SELECT {evidence_sql(domain, 'c')} FROM {table} c WHERE c.id = $1",
+                        f"SELECT {worked_sql(domain, 'c')} FROM {table} c WHERE c.id = $1",
                         entity_id,
                     ):
                         skipped.append({"entity_id": entity_id, "reason": "allocation_cap"})
@@ -1631,7 +1632,7 @@ class InventoryService:
             WHERE wa.entity_type = $2 AND wa.state = 'active'
               AND c.deleted_at IS NULL AND c.{owner_col} = wa.allocated_to_operator_id
               AND ($1::TEXT IS NULL OR c.organization_id = $1)
-              AND NOT {evidence_sql(domain, 'c')}
+              AND NOT {worked_sql(domain, 'c')}
             GROUP BY wa.allocated_to_operator_id
             """,
             org, domain,
@@ -1990,7 +1991,7 @@ class InventoryService:
                    COUNT(*) AS contacts,
                    COUNT(*) FILTER (WHERE {state_sql} = 'available') AS available,
                    COUNT(*) FILTER (WHERE c.{owner_col} IS NOT NULL) AS assigned,
-                   COUNT(*) FILTER (WHERE {evidence_sql(domain, 'c')}) AS worked,
+                   COUNT(*) FILTER (WHERE {worked_sql(domain, 'c')}) AS worked,
                    COUNT(*) FILTER (WHERE {established_condition(domain, 'c')}) AS relationships
             FROM {table} c
             WHERE c.deleted_at IS NULL AND ($1::TEXT IS NULL OR c.organization_id = $1)
@@ -2050,11 +2051,11 @@ class InventoryService:
         page = max(1, int(page or 1))
         per_page = min(max(1, int(per_page or 50)), 100)
         cfg = ENTITY_CONFIG[domain]
-        params: list[Any] = [domain]
+        params: list[Any] = []
         org_clause = ""
         if organization_id:
             params.append(organization_id)
-            org_clause = "AND c.organization_id = $2"
+            org_clause = "AND c.organization_id = $1"
         idx = len(params) + 1
         where = f"c.deleted_at IS NULL AND {review_sql(domain, 'c')} {org_clause}"
         total = await self.db.fetchval(

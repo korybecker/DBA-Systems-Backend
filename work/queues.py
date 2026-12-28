@@ -30,15 +30,14 @@ from inventory.eligibility import (
     cold_condition,
     contact_row_sql,
     contactable_phone_sql,
-    completed_outreach_sql,
     disqualified_condition,
     established_condition,
-    evidence_sql,
     maintenance_ready_sql,
     normalize_domain,
     pending_event_sql,
     ready_core_sql,
     restricted_sql,
+    worked_sql,
 )
 
 NO_CONTACT_OUTCOMES = ("no_answer", "voicemail", "busy")
@@ -282,7 +281,7 @@ def queue_condition_sql(
     owner = f"c.{owner_col} = {ph(operator_id)}"
     deleted = "c.deleted_at IS NULL"
     cold = cold_condition(entity, "c")
-    evidence = evidence_sql(entity, "c")
+    evidence = worked_sql(entity, "c")
     ready_cold = ready_core_sql(entity, "c")
     ready_maint = maintenance_ready_sql(entity, "c")
 
