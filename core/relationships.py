@@ -560,15 +560,19 @@ async def apply_relationship_status_change(
         param_idx += 1
 
     # Legacy one-way compatibility sync (relationship status -> system list).
+    # Phase 3 dynamic relationship views replace list-backed placement; stop
+    # overwriting the campaign pointer when work queues are enabled.
+    from core.feature_flags import work_queues_enabled
     current_list_id = existing.get("list_id")
     legacy_lists = RELATIONSHIP_LEGACY_LIST_IDS.get(entity_type, frozenset())
     target_list = STATUS_TO_LEGACY_LIST.get(entity_type, {}).get(canonical_input)
-    if target_list and current_list_id != target_list:
+    if not work_queues_enabled() and target_list and current_list_id != target_list:
         update_parts.append(f"list_id = ${param_idx}")
         params.append(target_list)
         param_idx += 1
     elif (
-        not target_list
+        not work_queues_enabled()
+        and not target_list
         and current_list_id in legacy_lists
     ):
         update_parts.append(f"list_id = ${param_idx}")
