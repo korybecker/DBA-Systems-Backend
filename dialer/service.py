@@ -69,11 +69,21 @@ from db.system_lists import (
     PROSPECT_CALL_AGAIN_LIST_ID,
 )
 from lists.memberships import membership_queue_condition
+from dialer.eligibility_policy import (
+    DEFAULT_RETRY_INTERVAL_MINUTES,
+    RETRY_EXEMPT_DISPOSITIONS as _RETRY_EXEMPT_DISPOSITIONS,
+    RETRY_EXEMPT_LIST_IDS as _EXEMPT_RETRY_LIST_IDS,
+    RETRY_EXEMPT_OUTCOMES as _RETRY_EXEMPT_OUTCOMES,
+    callback_hold_clause as _callback_hold_clause,
+    get_retry_cutoff_iso,
+    get_retry_policy,
+    message_response_hold_clause as _message_response_hold_clause,
+    retry_restriction_sql,
+)
 
 DEFAULT_RESERVATION_TTL_SECONDS = 180
 MAX_RESERVATION_TTL_SECONDS = 3600
 ACTIVE_CALL_EXPIRY_SECONDS = 4 * 60 * 60
-DEFAULT_RETRY_INTERVAL_MINUTES = 30
 
 ENTITY_TYPE_LEAD = "lead"
 ENTITY_TYPE_AGENT = "agent"
@@ -85,26 +95,13 @@ QUEUE_MODE_MINE = "mine"
 QUEUE_MODE_COVERAGE = "owner"
 VALID_MODES = (QUEUE_MODE_SHARED, QUEUE_MODE_MINE, QUEUE_MODE_COVERAGE)
 
-# Recent call dispositions that must not block a legitimate redial. Anything
-# else (No Answer, Voicemail, busy/missed, NULL = in-flight) is treated as an
-# unsuccessful attempt for the retry window.
-_RETRY_EXEMPT_DISPOSITIONS = ("Answered", "Call Again", "Nurture", "Active Deals")
 # Phase 2D structured-outcome mirror of the retry exemption / answered count.
-_RETRY_EXEMPT_OUTCOMES = (
-    "brief_contact", "productive_conversation", "requested_callback",
-    "not_interested", "do_not_contact", "wrong_number",
-)
 _ANSWERED_OUTCOME_SQL = (
     "(COALESCE(business_outcome, '') IN "
     "('brief_contact','productive_conversation','requested_callback',"
     "'not_interested','do_not_contact') "
     "OR (business_outcome IS NULL AND disposition = 'Answered'))"
 )
-_EXEMPT_RETRY_LIST_IDS = frozenset({
-    PROSPECT_CALL_AGAIN_LIST_ID,
-    BUYER_CALL_AGAIN_LIST_ID,
-    "agent-call-again-list",
-})
 
 _FACEBOOK_DIAL_LISTS = frozenset({
     "prospect-facebook-list",
@@ -126,71 +123,10 @@ def _normalize_entity_type(value: str) -> str:
 
 
 def _clamp_retry_minutes(value: Optional[int]) -> int:
-    return max(1, min(int(value or DEFAULT_RETRY_INTERVAL_MINUTES), 24 * 60))
-
-
-def _callback_hold_clause(alias: str, entity_type: str, phone_expr: str) -> str:
-    """Phase 2C: exclude contacts/phones with outstanding callback obligations.
-
-    Applies across every queue mode (shared/mine/coverage) and to future
-    scheduled callbacks as well as pending Needs Callback work. Deliberate
-    returns happen through the Calls workspace, not automated campaign queues.
-    """
-    return f"""
-        NOT EXISTS (
-            SELECT 1 FROM communication_obligations co
-            WHERE co.kind = 'callback'
-              AND co.state IN ('needs_callback', 'scheduled')
-              AND (
-                    co.organization_id IS NULL
-                    OR {alias}.organization_id IS NULL
-                    OR co.organization_id = {alias}.organization_id
-              )
-              AND (
-                    (co.contact_type = '{entity_type}' AND co.contact_id = {alias}.id)
-                    OR (
-                        co.phone_key IS NOT NULL AND co.phone_key <> ''
-                        AND co.phone_key = {phone_expr}
-                    )
-              )
-        )
-    """
-
-
-def _message_response_hold_clause(alias: str, entity_type: str, phone_expr: str) -> str:
-    """Phase 2E: hold ordinary campaign dialing for open Needs Response texts.
-
-    Only `needs_response` is held; Awaiting Customer does not block calling.
-    Deliberate calls from Messages/Calls/callback workflows bypass this queue
-    clause while still obeying reservation, DNC, and eligibility protections.
-    The clause is inert unless the coordinated response workflow is enabled.
-    """
-    try:
-        from sms.workflow import response_workflow_enabled
-
-        if not response_workflow_enabled():
-            return "TRUE"
-    except Exception:
-        return "TRUE"
-    return f"""
-        NOT EXISTS (
-            SELECT 1 FROM communication_obligations co_msg
-            WHERE co_msg.kind = 'message_response'
-              AND co_msg.state = 'needs_response'
-              AND (
-                    co_msg.organization_id IS NULL
-                    OR {alias}.organization_id IS NULL
-                    OR co_msg.organization_id = {alias}.organization_id
-              )
-              AND (
-                    (co_msg.contact_type = '{entity_type}' AND co_msg.contact_id = {alias}.id)
-                    OR (
-                        co_msg.phone_key IS NOT NULL AND co_msg.phone_key <> ''
-                        AND co_msg.phone_key = {phone_expr}
-                    )
-              )
-        )
-    """
+    """Compatibility wrapper: the centralized policy now owns validation."""
+    if value is None:
+        return get_retry_policy().minutes
+    return max(1, min(int(value), 24 * 60))
 
 
 def _phone_reservation_clause(alias: str, phone_expr: str) -> str:
@@ -446,21 +382,9 @@ class DialerQueueService:
         where.append(_message_response_hold_clause("l", "lead", "l.owner_phone_key"))
         where.append(_phone_reservation_clause("l", "l.owner_phone_key"))
         if list_id not in _EXEMPT_RETRY_LIST_IDS:
-            where.append(
-                f"""
-                NOT EXISTS (
-                    SELECT 1 FROM call_logs cl
-                    WHERE cl.lead_id = l.id
-                      AND cl.direction = 'outbound'
-                      AND cl.created_at >= ${idx}
-                      AND COALESCE(cl.disposition, '') NOT IN
-                          ('Answered', 'Call Again', 'Nurture', 'Active Deals', 'Active')
-                      AND COALESCE(cl.business_outcome, '') NOT IN
-                          ('brief_contact', 'productive_conversation', 'requested_callback',
-                           'not_interested', 'do_not_contact', 'wrong_number')
-                )
-                """
-            )
+            where.append(retry_restriction_sql(
+                contact_alias="l", fk_column="lead_id", cutoff_placeholder=f"${idx}",
+            ))
             params.append(cutoff_iso)
             idx += 1
 
@@ -622,22 +546,10 @@ class DialerQueueService:
         where.append(_callback_hold_clause("a", "agent", "a.phone_key"))
         where.append(_message_response_hold_clause("a", "agent", "a.phone_key"))
         where.append(_phone_reservation_clause("a", "a.phone_key"))
-        if list_id != "agent-call-again-list":
-            where.append(
-                f"""
-                NOT EXISTS (
-                    SELECT 1 FROM call_logs cl
-                    WHERE cl.agent_id = a.id
-                      AND cl.direction = 'outbound'
-                      AND cl.created_at >= ${idx}
-                      AND COALESCE(cl.disposition, '') NOT IN
-                          ('Answered', 'Call Again', 'Nurture', 'Active Deals', 'Active')
-                      AND COALESCE(cl.business_outcome, '') NOT IN
-                          ('brief_contact', 'productive_conversation', 'requested_callback',
-                           'not_interested', 'do_not_contact', 'wrong_number')
-                )
-                """
-            )
+        if list_id not in _EXEMPT_RETRY_LIST_IDS:
+            where.append(retry_restriction_sql(
+                contact_alias="a", fk_column="agent_id", cutoff_placeholder=f"${idx}",
+            ))
             params.append(cutoff_iso)
             idx += 1
         if exclude_ids:
@@ -905,22 +817,10 @@ class DialerQueueService:
         where.append(_callback_hold_clause("b", "buyer", "b.phone_key"))
         where.append(_message_response_hold_clause("b", "buyer", "b.phone_key"))
         where.append(_phone_reservation_clause("b", "b.phone_key"))
-        if list_id != BUYER_CALL_AGAIN_LIST_ID:
-            where.append(
-                f"""
-                NOT EXISTS (
-                    SELECT 1 FROM call_logs cl
-                    WHERE cl.buyer_id = b.id
-                      AND cl.direction = 'outbound'
-                      AND cl.created_at >= ${idx}
-                      AND COALESCE(cl.disposition, '') NOT IN
-                          ('Answered', 'Call Again', 'Nurture', 'Active Deals', 'Active')
-                      AND COALESCE(cl.business_outcome, '') NOT IN
-                          ('brief_contact', 'productive_conversation', 'requested_callback',
-                           'not_interested', 'do_not_contact', 'wrong_number')
-                )
-                """
-            )
+        if list_id not in _EXEMPT_RETRY_LIST_IDS:
+            where.append(retry_restriction_sql(
+                contact_alias="b", fk_column="buyer_id", cutoff_placeholder=f"${idx}",
+            ))
             params.append(cutoff_iso)
             idx += 1
         if exclude_ids:
@@ -1025,9 +925,7 @@ class DialerQueueService:
         # = unassigned eligible prospects, mine/coverage = assigned rep.
         ttl = int(ttl_seconds or DEFAULT_RESERVATION_TTL_SECONDS)
         ttl = max(5, min(ttl, MAX_RESERVATION_TTL_SECONDS))
-        retry_minutes = _clamp_retry_minutes(
-            int(os.getenv("DIALER_RETRY_INTERVAL_MINUTES", DEFAULT_RETRY_INTERVAL_MINUTES))
-        )
+        retry_minutes = get_retry_policy().minutes
 
         now = _now()
         now_iso = now.isoformat()

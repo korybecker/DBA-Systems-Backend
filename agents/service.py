@@ -389,7 +389,12 @@ class AgentService:
         result["relationship_status"] = effective
         return result
 
-    async def get_agent_by_email(self, email: str, include_deleted: bool = False) -> Optional[dict]:
+    async def get_agent_by_email(
+        self,
+        email: str,
+        include_deleted: bool = False,
+        organization_id: Optional[str] = None,
+    ) -> Optional[dict]:
         """
         Look up an agent by exact email match.
 
@@ -399,19 +404,28 @@ class AgentService:
                 Used by webhook ingestion so a re-scraped agent that was
                 trashed can be restored instead of crashing on the UNIQUE
                 email constraint or creating a duplicate.
+            organization_id: When provided, restricts the lookup to that
+                organization (phase 3 org isolation).
         """
         cleaned = normalize_email_value(email)
         if cleaned is None or is_synthetic_placeholder_email(cleaned):
             return None
         deleted_clause = "" if include_deleted else "AND deleted_at IS NULL"
+        org_clause = "AND organization_id = $2" if organization_id else ""
+        params = [cleaned]
+        if organization_id:
+            params.append(organization_id)
         row = await self.db.fetchrow(
-            f"SELECT * FROM agents WHERE email = $1 {deleted_clause}",
-            cleaned
+            f"SELECT * FROM agents WHERE email = $1 {deleted_clause} {org_clause}",
+            *params,
         )
         return dict(row) if row else None
 
     async def get_agent_by_phone(
-        self, phone: str, include_deleted: bool = False
+        self,
+        phone: str,
+        include_deleted: bool = False,
+        organization_id: Optional[str] = None,
     ) -> Optional[dict]:
         """
         Look up an agent by phone number using digit-only normalization
@@ -429,20 +443,27 @@ class AgentService:
         if key is None:
             return None
         deleted_clause = "" if include_deleted else "AND deleted_at IS NULL"
+        org_clause = "AND organization_id = $2" if organization_id else ""
+        params = [key]
+        if organization_id:
+            params.append(organization_id)
         row = await self.db.fetchrow(
             f"""
             SELECT * FROM agents
             WHERE phone_key = $1
               AND COALESCE(phone_type, '') <> 'broker'
               {deleted_clause}
+              {org_clause}
             ORDER BY created_at ASC
             LIMIT 1
             """,
-            key
+            *params,
         )
         return dict(row) if row else None
 
-    async def get_agent_by_secondary_phone(self, phone: str) -> Optional[dict]:
+    async def get_agent_by_secondary_phone(
+        self, phone: str, organization_id: Optional[str] = None
+    ) -> Optional[dict]:
         """
         Resolve an active non-broker agent whose `phone_secondary` matches.
 
@@ -459,6 +480,10 @@ class AgentService:
         if key is None:
             return None
         secondary_key = PHONE_KEY_SQL_EXPRESSION.format(column="COALESCE(phone_secondary, '')")
+        org_clause = "AND organization_id = $2" if organization_id else ""
+        params = [key]
+        if organization_id:
+            params.append(organization_id)
         rows = await self.db.fetch(
             f"""
             SELECT * FROM agents
@@ -466,10 +491,11 @@ class AgentService:
               AND COALESCE(phone_type, '') <> 'broker'
               AND phone_secondary IS NOT NULL
               AND {secondary_key} = $1
+              {org_clause}
             ORDER BY created_at ASC
             LIMIT 2
             """,
-            key,
+            *params,
         )
         if len(rows) != 1:
             return None
@@ -510,22 +536,30 @@ class AgentService:
         return [dict(row) for row in rows]
 
     async def get_agent_by_license(
-        self, license_number: str, include_deleted: bool = False
+        self,
+        license_number: str,
+        include_deleted: bool = False,
+        organization_id: Optional[str] = None,
     ) -> Optional[dict]:
         """Look up an agent by real-estate license number."""
         license_key = (license_number or "").strip()
         if not license_key:
             return None
         deleted_clause = "" if include_deleted else "AND deleted_at IS NULL"
+        org_clause = "AND organization_id = $2" if organization_id else ""
+        params = [license_key]
+        if organization_id:
+            params.append(organization_id)
         row = await self.db.fetchrow(
             f"""
             SELECT * FROM agents
             WHERE license_number = $1
               {deleted_clause}
+              {org_clause}
             ORDER BY created_at ASC
             LIMIT 1
             """,
-            license_key,
+            *params,
         )
         return dict(row) if row else None
 
@@ -534,6 +568,7 @@ class AgentService:
         full_name: str,
         brokerage: Optional[str] = None,
         include_deleted: bool = False,
+        organization_id: Optional[str] = None,
     ) -> Optional[dict]:
         """
         Look up a scraped agent by normalized name, optionally narrowed to a
@@ -551,7 +586,11 @@ class AgentService:
             return None
         brokerage_key = _normalize_brokerage(brokerage)
         deleted_clause = "" if include_deleted else "AND deleted_at IS NULL"
+        org_clause = "AND organization_id = $3" if organization_id else ""
         if brokerage_key:
+            params = [name_key, brokerage_key]
+            if organization_id:
+                params.append(organization_id)
             row = await self.db.fetchrow(
                 f"""
                 SELECT * FROM agents
@@ -559,28 +598,35 @@ class AgentService:
                   AND lower(btrim(COALESCE(brokerage, ''))) LIKE '%' || $2 || '%'
                   AND (is_scraped = 1 OR email LIKE '%@scraped.com')
                   {deleted_clause}
+                  {org_clause}
                 ORDER BY created_at ASC
                 LIMIT 1
                 """,
-                name_key,
-                brokerage_key,
+                *params,
             )
         else:
+            params = [name_key]
+            if organization_id:
+                params.append(organization_id)
             row = await self.db.fetchrow(
                 f"""
                 SELECT * FROM agents
                 WHERE lower(btrim(full_name)) = $1
                   AND (is_scraped = 1 OR email LIKE '%@scraped.com')
                   {deleted_clause}
+                  {"AND organization_id = $2" if organization_id else ""}
                 ORDER BY created_at ASC
                 LIMIT 1
                 """,
-                name_key,
+                *params,
             )
         return dict(row) if row else None
 
     async def get_scraped_agent_by_name(
-        self, full_name: str, include_deleted: bool = False
+        self,
+        full_name: str,
+        include_deleted: bool = False,
+        organization_id: Optional[str] = None,
     ) -> Optional[dict]:
         """
         Look up a scraped agent by normalized full name.
@@ -594,16 +640,21 @@ class AgentService:
         if not name_key:
             return None
         deleted_clause = "" if include_deleted else "AND deleted_at IS NULL"
+        org_clause = "AND organization_id = $2" if organization_id else ""
+        params = [name_key]
+        if organization_id:
+            params.append(organization_id)
         row = await self.db.fetchrow(
             f"""
             SELECT * FROM agents
             WHERE lower(btrim(full_name)) = $1
               AND (is_scraped = 1 OR email LIKE '%@scraped.com')
               {deleted_clause}
+              {org_clause}
             ORDER BY created_at ASC
             LIMIT 1
             """,
-            name_key
+            *params
         )
         return dict(row) if row else None
 

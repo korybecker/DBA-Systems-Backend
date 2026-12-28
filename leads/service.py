@@ -1708,15 +1708,17 @@ class LeadService:
         auto-prune lifecycle (its flag is upgraded), so a market list that
         predates migration 058 cannot stay permanently exempt from pruning.
         """
+        org_id = organization_id or DEFAULT_ORG_ID
         async with transaction(self.db) as conn:
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext($1))",
-                f"agent-list:{list_name}",
+                f"agent-list:{org_id}:{list_name}",
             )
             row = await conn.fetchrow(
                 "SELECT id, auto_prune FROM campaign_lists WHERE name = $1 AND list_type = 'AGENT' "
-                "AND is_directory = 0 AND deleted_at IS NULL",
-                list_name,
+                "AND is_directory = 0 AND deleted_at IS NULL "
+                "AND COALESCE(organization_id, $2) = $2",
+                list_name, org_id,
             )
             if row:
                 # Adopt a pre-existing market list into the prune lifecycle.
@@ -1738,9 +1740,10 @@ class LeadService:
                 WHERE name = $1 AND list_type = 'AGENT' AND deleted_at IS NOT NULL
                   AND is_directory = 0
                   AND auto_prune = 1
+                  AND COALESCE(organization_id, $2) = $2
                 ORDER BY created_at DESC LIMIT 1
                 """,
-                list_name,
+                list_name, org_id,
             )
             if pruned:
                 await conn.execute(
@@ -1760,7 +1763,7 @@ class LeadService:
                 INSERT INTO campaign_lists (id, name, list_type, created_at, organization_id, auto_prune)
                 VALUES ($1, $2, 'AGENT', $3, $4, 1)
                 """,
-                list_id, list_name, now, organization_id or DEFAULT_ORG_ID
+                list_id, list_name, now, org_id
             )
             return list_id
 
@@ -1775,18 +1778,20 @@ class LeadService:
         their own section. A market can therefore have both an active-agent
         list and a directory list with the same "City, ST" name.
         """
+        org_id = organization_id or DEFAULT_ORG_ID
         async with transaction(self.db) as conn:
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext($1))",
-                f"agent-directory-list:{list_name}",
+                f"agent-directory-list:{org_id}:{list_name}",
             )
             row = await conn.fetchrow(
                 """
                 SELECT id, auto_prune FROM campaign_lists
                 WHERE name = $1 AND list_type = 'AGENT'
                   AND is_directory = 1 AND deleted_at IS NULL
+                  AND COALESCE(organization_id, $2) = $2
                 """,
-                list_name,
+                list_name, org_id,
             )
             if row:
                 if row.get("auto_prune") != 1:
@@ -1802,9 +1807,10 @@ class LeadService:
                 SELECT id FROM campaign_lists
                 WHERE name = $1 AND list_type = 'AGENT' AND is_directory = 1
                   AND deleted_at IS NOT NULL AND auto_prune = 1
+                  AND COALESCE(organization_id, $2) = $2
                 ORDER BY created_at DESC LIMIT 1
                 """,
-                list_name,
+                list_name, org_id,
             )
             if pruned:
                 await conn.execute(
@@ -1824,7 +1830,7 @@ class LeadService:
                 list_id,
                 list_name,
                 now,
-                organization_id or DEFAULT_ORG_ID,
+                org_id,
             )
             return list_id
 
@@ -1875,15 +1881,19 @@ class LeadService:
             # move a confirmed active agent into the unconfirmed queue.
             real_email = _real_email_or_none(item.email)
             existing = await agent_service.get_agent_by_email(
-                real_email, include_deleted=True
+                real_email, include_deleted=True, organization_id=org_id
             ) if real_email else None
             if not existing and item.license:
-                existing = await agent_service.get_agent_by_license(item.license)
+                existing = await agent_service.get_agent_by_license(
+                    item.license, organization_id=org_id
+                )
             if not existing:
-                existing = await agent_service.get_agent_by_phone(item.phone or "")
+                existing = await agent_service.get_agent_by_phone(
+                    item.phone or "", organization_id=org_id
+                )
             if not existing:
                 existing = await agent_service.get_scraped_agent_by_name_and_brokerage(
-                    name, item.brokerage
+                    name, item.brokerage, organization_id=org_id
                 )
 
             if existing:
@@ -2035,29 +2045,35 @@ class LeadService:
         matched_by = None
         if incoming_email:
             existing_agent = await agent_service.get_agent_by_email(
-                incoming_email, include_deleted=True
+                incoming_email, include_deleted=True, organization_id=organization_id
             )
             matched_by = "email" if existing_agent else None
 
         if existing_agent is None and agent_license:
-            existing_agent = await agent_service.get_agent_by_license(agent_license)
+            existing_agent = await agent_service.get_agent_by_license(
+                agent_license, organization_id=organization_id
+            )
             if existing_agent:
                 matched_by = "license"
 
         if existing_agent is None and direct_key:
-            existing_agent = await agent_service.get_agent_by_phone(agent_phone or "")
+            existing_agent = await agent_service.get_agent_by_phone(
+                agent_phone or "", organization_id=organization_id
+            )
             if existing_agent:
                 matched_by = "phone"
 
         if existing_agent is None:
             existing_agent = await agent_service.get_scraped_agent_by_name_and_brokerage(
-                agent_name, agent_broker
+                agent_name, agent_broker, organization_id=organization_id
             )
             if existing_agent:
                 matched_by = "name_brokerage"
 
         if existing_agent is None:
-            existing_agent = await agent_service.get_scraped_agent_by_name(agent_name)
+            existing_agent = await agent_service.get_scraped_agent_by_name(
+                agent_name, organization_id=organization_id
+            )
             if existing_agent:
                 matched_by = "name"
 
@@ -2067,19 +2083,19 @@ class LeadService:
         # instead of creating a duplicate.
         if existing_agent is None and agent_license:
             existing_agent = await agent_service.get_agent_by_license(
-                agent_license, include_deleted=True
+                agent_license, include_deleted=True, organization_id=organization_id
             )
             if existing_agent:
                 matched_by = "license_restore"
         if existing_agent is None and direct_key:
             existing_agent = await agent_service.get_agent_by_phone(
-                agent_phone or "", include_deleted=True
+                agent_phone or "", include_deleted=True, organization_id=organization_id
             )
             if existing_agent:
                 matched_by = "phone_restore"
         if existing_agent is None:
             existing_agent = await agent_service.get_scraped_agent_by_name_and_brokerage(
-                agent_name, agent_broker, include_deleted=True
+                agent_name, agent_broker, include_deleted=True, organization_id=organization_id
             )
             if existing_agent:
                 matched_by = "name_brokerage_restore"
