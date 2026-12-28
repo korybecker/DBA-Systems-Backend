@@ -334,6 +334,7 @@ async def bulk_import_leads(
             market_city=data.market_city,
             market_state=data.market_state,
             actor_operator_id=current_user.get("operator_id"),
+            target_campaign_list_id=data.campaign_list_id,
         )
     except Exception:
         # Log the real cause server-side; never leak str(e) to the client

@@ -284,6 +284,31 @@ class AgentService:
                 actor_operator_id=acquired_by_operator_id,
                 origin="created",
             )
+            if list_id:
+                from core.feature_flags import inventory_allocation_enabled
+                if inventory_allocation_enabled():
+                    await self.db.execute(
+                        """
+                        UPDATE agents
+                        SET original_campaign_list_id = COALESCE(original_campaign_list_id, $2)
+                        WHERE id = $1
+                        """,
+                        agent_id, list_id,
+                    )
+                    await self.db.execute(
+                        """
+                        UPDATE campaign_memberships
+                        SET membership_kind = 'original_import', is_inventory_origin = 1
+                        WHERE entity_type = 'agent' AND entity_id = $1
+                          AND campaign_list_id = $2 AND removed_at IS NULL
+                          AND EXISTS (
+                              SELECT 1 FROM campaign_lists cl
+                              WHERE cl.id = campaign_memberships.campaign_list_id
+                                AND cl.campaign_role IN ('import_inventory','curated')
+                          )
+                        """,
+                        agent_id, list_id,
+                    )
         except AttributeError:
             pass
         return agent_id
@@ -1548,6 +1573,9 @@ class AgentService:
         The soft-deleted agent keeps its list_id, so the list is resolved from
         the agent row and pruned only when no live member remains.
         """
+        from core.feature_flags import inventory_allocation_enabled
+        if inventory_allocation_enabled():
+            return
         now = datetime.now(timezone.utc).isoformat()
         await self.db.execute(
             """

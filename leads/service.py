@@ -180,6 +180,8 @@ async def insert_leads_into_list(
     acquisition_source: Optional[str] = None,
     acquired_by_operator_id: Optional[str] = None,
     acquisition_evidence_prefix: Optional[str] = None,
+    target_campaign_list_id: Optional[str] = None,
+    stats: Optional[dict] = None,
 ) -> tuple[str, list[str]]:
     """
     Create a campaign_list plus its leads with the guarded NOT EXISTS(address)
@@ -195,6 +197,9 @@ async def insert_leads_into_list(
     correct when the guard suppresses a duplicate.
     """
     from collections import defaultdict
+    from core.feature_flags import inventory_allocation_enabled
+
+    allocation_enabled = inventory_allocation_enabled() or bool(target_campaign_list_id)
 
     if import_request_id:
         # Serialize retries of the same client request id and replay a prior
@@ -216,34 +221,105 @@ async def insert_leads_into_list(
             )
             return existing_id, [r["id"] for r in id_rows]
 
-    list_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc).isoformat()
-
-    if import_request_id:
-        await conn.execute(
+    batch_id = str(uuid.uuid4())
+    campaign_row = None
+    if target_campaign_list_id:
+        campaign_row = await conn.fetchrow(
             """
-            INSERT INTO campaign_lists (
-                id, name, created_at, organization_id, is_buyer_list, list_type,
-                import_request_id
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            SELECT id, name, campaign_role, archived_at, list_type
+            FROM campaign_lists
+            WHERE id = $1 AND deleted_at IS NULL
+              AND ($2::TEXT IS NULL OR organization_id = $2 OR organization_id IS NULL)
             """,
-            list_id, list_name, now, organization_id, 1 if is_buyer_list else 0,
-            list_type or "PROSPECT", import_request_id,
+            target_campaign_list_id, organization_id,
         )
+        if not campaign_row:
+            raise ValueError("Target campaign not found.")
+        if campaign_row["list_type"] not in ("PROSPECT", list_type or "PROSPECT"):
+            raise ValueError("Target campaign type does not match this import.")
+        if campaign_row["campaign_role"] not in ("import_inventory", "curated", "inbound_source"):
+            raise ValueError("Target campaign does not support imports.")
+        if campaign_row["archived_at"]:
+            # Appending to an archived/exhausted campaign intentionally reopens it.
+            await conn.execute(
+                "UPDATE campaign_lists SET archived_at = NULL, archived_by_operator_id = NULL WHERE id = $1",
+                target_campaign_list_id,
+            )
+        list_id = campaign_row["id"]
+        list_name = campaign_row["name"]
+        existing_campaign = True
     else:
+        existing_campaign = False
+        list_id = str(uuid.uuid4())
+        if import_request_id:
+            await conn.execute(
+                """
+                INSERT INTO campaign_lists (
+                    id, name, created_at, organization_id, is_buyer_list, list_type,
+                    import_request_id, campaign_role
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, 'import_inventory')
+                """,
+                list_id, list_name, now, organization_id, 1 if is_buyer_list else 0,
+                list_type or "PROSPECT", import_request_id,
+            )
+        else:
+            await conn.execute(
+                """
+                INSERT INTO campaign_lists (
+                    id, name, created_at, organization_id, is_buyer_list, list_type,
+                    campaign_role
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, 'import_inventory')
+                """,
+                list_id, list_name, now, organization_id, 1 if is_buyer_list else 0,
+                list_type or "PROSPECT",
+            )
+
+    if allocation_enabled:
         await conn.execute(
             """
-            INSERT INTO campaign_lists (id, name, created_at, organization_id, is_buyer_list, list_type)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO campaign_import_batches (
+                id, organization_id, campaign_list_id, entity_type,
+                acquisition_method, acquisition_source, imported_by_operator_id,
+                rows_received, created_count, matched_existing_count,
+                duplicate_count, invalid_count, import_request_id, created_at
+            ) VALUES ($1,$2,$3,'lead',$4,$5,$6,$7,0,0,0,0,$8,$9)
+            ON CONFLICT (id) DO NOTHING
             """,
-            list_id, list_name, now, organization_id, 1 if is_buyer_list else 0,
-            list_type or "PROSPECT",
+            batch_id, organization_id, list_id,
+            acquisition_method or ACQUISITION_CSV_IMPORT,
+            acquisition_source or list_name, acquired_by_operator_id,
+            len(leads_data), import_request_id, now,
         )
 
     address_groups: dict[str, list[dict]] = defaultdict(list)
     for lead_data in leads_data:
         address_groups[lead_data["address"]].append(lead_data)
+
+    duplicate_in_batch = sum(max(0, len(rows) - 1) for rows in address_groups.values())
+    existing_active: dict[str, str] = {}
+    existing_deleted: dict[str, str] = {}
+    if allocation_enabled:
+        existing_rows = await conn.fetch(
+            """
+            SELECT id, address, deleted_at
+            FROM leads
+            WHERE address = ANY($1::TEXT[])
+              AND organization_id IS NOT DISTINCT FROM $2
+            ORDER BY (deleted_at IS NULL) DESC, created_at ASC, id ASC
+            """,
+            list(address_groups.keys()), organization_id,
+        )
+        for row in existing_rows:
+            addr = row["address"]
+            if row["deleted_at"] is None and addr not in existing_active:
+                existing_active[addr] = row["id"]
+            elif row["deleted_at"] is not None and addr not in existing_active and addr not in existing_deleted:
+                existing_deleted[addr] = row["id"]
+    matched_existing_addresses: dict[str, str] = {}
+    matched_deleted_addresses: dict[str, str] = {}
 
     # Build the guarded INSERT's parameter sets once, then send the whole batch
     # with executemany (asyncpg pipelines them) instead of one round-trip per
@@ -271,6 +347,16 @@ async def insert_leads_into_list(
     candidate_ids: list[str] = []
 
     for address, rows in address_groups.items():
+        # Rediscovery/duplicate handling: active matches get a membership and
+        # supplementary acquisition evidence; trashed matches are intentionally
+        # not silently restored. Neither creates a duplicate contact or returns
+        # processed contacts to shared inventory.
+        if address in existing_active:
+            matched_existing_addresses[address] = existing_active[address]
+            continue
+        if address in existing_deleted:
+            matched_deleted_addresses[address] = existing_deleted[address]
+            continue
         contacts_map: dict[str, set[str]] = {}
         for row in rows:
             name = row.get("owner_name")
@@ -415,8 +501,9 @@ async def insert_leads_into_list(
                 """
                 INSERT INTO campaign_memberships (
                     id, organization_id, entity_type, entity_id, campaign_list_id,
-                    added_at, added_by_operator_id, membership_origin
-                ) VALUES ($1, $2, 'lead', $3, $4, $5, $6, 'import')
+                    added_at, added_by_operator_id, membership_origin,
+                    membership_kind, import_batch_id, is_inventory_origin
+                ) VALUES ($1, $2, 'lead', $3, $4, $5, $6, 'import', 'original_import', $7, 1)
                 ON CONFLICT DO NOTHING
                 """,
                 [
@@ -427,12 +514,105 @@ async def insert_leads_into_list(
                         list_id,
                         now,
                         acquired_by_operator_id,
+                        batch_id,
                     )
                     for lid in lead_ids
                 ],
             )
+            await conn.execute(
+                """
+                UPDATE leads
+                SET original_campaign_list_id = COALESCE(original_campaign_list_id, $2)
+                WHERE id = ANY($1::TEXT[])
+                """,
+                lead_ids, list_id,
+            )
         except (AssertionError, KeyError, AttributeError):
             pass
+
+    # Existing active rediscoveries: add campaign membership + supplementary
+    # evidence without changing ownership, list pointer or work history.
+    matched_ids = list(matched_existing_addresses.values())
+    if matched_ids:
+        resolved_method = acquisition_method or ACQUISITION_CSV_IMPORT
+        resolved_source = acquisition_source or list_name
+        evidence_prefix = acquisition_evidence_prefix or f"import-list:{list_id}"
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('import:' || $1))",
+            import_request_id or f"{list_id}:{batch_id}",
+        )
+        await conn.executemany(
+            """
+            INSERT INTO campaign_memberships (
+                id, organization_id, entity_type, entity_id, campaign_list_id,
+                added_at, added_by_operator_id, membership_origin,
+                membership_kind, import_batch_id, is_inventory_origin
+            ) VALUES ($1,$2,'lead',$3,$4,$5,$6,'import','rediscovery',$7,0)
+            ON CONFLICT DO NOTHING
+            """,
+            [
+                (
+                    str(uuid.uuid4()), organization_id, lid, list_id, now,
+                    acquired_by_operator_id, batch_id,
+                )
+                for lid in matched_ids
+            ],
+        )
+        await conn.executemany(
+            """
+            INSERT INTO contact_acquisition_events (
+                id, organization_id, entity_type, entity_id,
+                acquisition_method, acquisition_source,
+                acquired_by_operator_id, acquired_at, metadata,
+                evidence_key, created_at
+            ) VALUES ($1,$2,'lead',$3,$4,$5,$6,$7,$8,$9,$7)
+            ON CONFLICT DO NOTHING
+            """,
+            [
+                (
+                    str(uuid.uuid4()), organization_id, lid, resolved_method,
+                    resolved_source, acquired_by_operator_id, now,
+                    json.dumps({"import_batch_id": batch_id, "rediscovery": True}),
+                    f"{evidence_prefix}:rediscovery:{batch_id}:{lid}",
+                )
+                for lid in matched_ids
+            ],
+        )
+        await conn.execute(
+            """
+            UPDATE leads
+            SET original_campaign_list_id = COALESCE(original_campaign_list_id, $2)
+            WHERE id = ANY($1::TEXT[])
+            """,
+            matched_ids, list_id,
+        )
+
+    created_count = len(lead_ids)
+    matched_existing_count = len(matched_existing_addresses) + len(matched_deleted_addresses)
+    if allocation_enabled:
+        await conn.execute(
+            """
+            UPDATE campaign_import_batches
+            SET rows_received = $2, created_count = $3,
+                matched_existing_count = $4, duplicate_count = $5, invalid_count = $6,
+                acquisition_method = $7, acquisition_source = $8
+            WHERE id = $1
+            """,
+            batch_id, len(leads_data), created_count, matched_existing_count,
+            duplicate_in_batch, len(matched_deleted_addresses),
+            acquisition_method or ACQUISITION_CSV_IMPORT,
+            acquisition_source or list_name,
+        )
+    if stats is not None:
+        stats.update({
+            "batch_id": batch_id,
+            "rows_received": len(leads_data),
+            "created_count": created_count,
+            "matched_existing_count": len(matched_existing_addresses),
+            "duplicate_count": duplicate_in_batch + len(matched_deleted_addresses),
+            "invalid_count": len(matched_deleted_addresses),
+            "deleted_matches": len(matched_deleted_addresses),
+        })
     return list_id, lead_ids
 
 
@@ -1545,6 +1725,7 @@ class LeadService:
         market_city: Optional[str] = None,
         market_state: Optional[str] = None,
         actor_operator_id: Optional[str] = None,
+        target_campaign_list_id: Optional[str] = None,
     ) -> dict:
         """
         Create a campaign list and import validated lead/buyer rows.
@@ -1632,6 +1813,7 @@ class LeadService:
                 acquisition_batch_key=(
                     f"import-batch:{request_id}" if request_id else None
                 ),
+                target_campaign_list_id=target_campaign_list_id,
             )
             invalid_count = int(stats.get("invalid_count", 0))
             duplicate_count = int(stats.get("duplicate_count", 0))
@@ -1655,6 +1837,7 @@ class LeadService:
         # the sourcing commit path reuses the exact bulk-import semantics.
         async with self.db.acquire() as conn:
             async with conn.transaction():
+                lead_stats: dict = {}
                 list_id, lead_ids = await insert_leads_into_list(
                     conn,
                     list_name=list_name,
@@ -1669,6 +1852,8 @@ class LeadService:
                     acquisition_evidence_prefix=(
                         f"import-batch:{request_id}" if request_id else None
                     ),
+                    target_campaign_list_id=target_campaign_list_id,
+                    stats=lead_stats,
                 )
 
         return {
@@ -1677,11 +1862,11 @@ class LeadService:
             "imported_count": len(lead_ids),
             "lead_ids": lead_ids,
             "request_id": request_id,
-            "skipped_count": 0,
+            "skipped_count": int(lead_stats.get("matched_existing_count", 0)) + int(lead_stats.get("duplicate_count", 0)),
             "created_count": len(lead_ids),
-            "enriched_count": 0,
-            "duplicate_count": 0,
-            "invalid_count": 0,
+            "enriched_count": int(lead_stats.get("matched_existing_count", 0)),
+            "duplicate_count": int(lead_stats.get("duplicate_count", 0)),
+            "invalid_count": int(lead_stats.get("invalid_count", 0)),
         }
 
     # ==========================================================================
@@ -1747,7 +1932,11 @@ class LeadService:
             )
             if pruned:
                 await conn.execute(
-                    "UPDATE campaign_lists SET deleted_at = NULL WHERE id = $1",
+                    """
+                    UPDATE campaign_lists
+                    SET deleted_at = NULL, archived_at = NULL, campaign_role = 'import_inventory'
+                    WHERE id = $1
+                    """,
                     pruned["id"],
                 )
                 return pruned["id"]
@@ -1760,8 +1949,9 @@ class LeadService:
             # list as silently removable once it falls empty.
             await conn.execute(
                 """
-                INSERT INTO campaign_lists (id, name, list_type, created_at, organization_id, auto_prune)
-                VALUES ($1, $2, 'AGENT', $3, $4, 1)
+                INSERT INTO campaign_lists
+                    (id, name, list_type, created_at, organization_id, auto_prune, campaign_role)
+                VALUES ($1, $2, 'AGENT', $3, $4, 1, 'import_inventory')
                 """,
                 list_id, list_name, now, org_id
             )
@@ -1814,7 +2004,11 @@ class LeadService:
             )
             if pruned:
                 await conn.execute(
-                    "UPDATE campaign_lists SET deleted_at = NULL WHERE id = $1",
+                    """
+                    UPDATE campaign_lists
+                    SET deleted_at = NULL, archived_at = NULL, campaign_role = 'import_inventory'
+                    WHERE id = $1
+                    """,
                     pruned["id"],
                 )
                 return pruned["id"]
@@ -1824,8 +2018,9 @@ class LeadService:
             await conn.execute(
                 """
                 INSERT INTO campaign_lists
-                    (id, name, list_type, created_at, organization_id, auto_prune, is_directory)
-                VALUES ($1, $2, 'AGENT', $3, $4, 1, 1)
+                    (id, name, list_type, created_at, organization_id, auto_prune, is_directory,
+                     campaign_role, source_channel)
+                VALUES ($1, $2, 'AGENT', $3, $4, 1, 1, 'import_inventory', 'Homes.com')
                 """,
                 list_id,
                 list_name,
@@ -1864,6 +2059,7 @@ class LeadService:
         results: list[dict] = []
         existing_count = 0
         skipped_count = 0
+        list_id: Optional[str] = None
 
         for item in data.agents:
             name = (item.name or "").strip()
@@ -1906,10 +2102,13 @@ class LeadService:
                     })
                     continue
                 # Directory rediscovery evidence: never overwrite a known
-                # original acquisition; append an idempotent supplementary
-                # event keyed on the profile URL / phone.
+                # original acquisition, ownership or list pointer; append an
+                # idempotent supplementary event and a membership association
+                # for this directory campaign.
                 evidence = item.profile_url or f"{source}:{phone}:{name.lower()}"
                 try:
+                    if list_id is None:
+                        list_id = await self.get_or_create_agent_directory_list(list_name, org_id)
                     await record_supplementary_acquisition(
                         self.db,
                         entity_type="agent",
@@ -1919,6 +2118,16 @@ class LeadService:
                         source=source,
                         acquired_by_operator_id=actor_operator_id,
                         evidence_key=f"directory:{evidence}",
+                        metadata={"rediscovery": True, "directory_list_id": list_id},
+                    )
+                    await add_membership_for_list_if_durable(
+                        self.db,
+                        entity_type="agent",
+                        entity_id=existing["id"],
+                        list_id=list_id,
+                        organization_id=existing.get("organization_id") or org_id,
+                        added_by_operator_id=actor_operator_id,
+                        origin="directory_rediscovery",
                     )
                 except Exception:
                     pass

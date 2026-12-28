@@ -2922,6 +2922,7 @@ class BuyerService:
         acquisition_method: Optional[str] = None,
         acquisition_source: Optional[str] = None,
         acquisition_batch_key: Optional[str] = None,
+        target_campaign_list_id: Optional[str] = None,
     ) -> tuple[str, int]:
         """Create a BUYER campaign list and insert buyer rows into it.
 
@@ -2951,6 +2952,7 @@ class BuyerService:
                     acquisition_method=acquisition_method,
                     acquisition_source=acquisition_source,
                     acquisition_batch_key=acquisition_batch_key,
+                    target_campaign_list_id=target_campaign_list_id,
                 )
 
     async def _import_buyers_with_conn(
@@ -2968,6 +2970,7 @@ class BuyerService:
         acquisition_method: Optional[str] = None,
         acquisition_source: Optional[str] = None,
         acquisition_batch_key: Optional[str] = None,
+        target_campaign_list_id: Optional[str] = None,
     ) -> tuple[str, int]:
         """Import buyers inside an existing transaction (sourcing reuse).
 
@@ -2996,6 +2999,9 @@ class BuyerService:
         after an ambiguous timeout, or the status endpoint) returns the
         already-created list/count instead of inserting a duplicate list.
         """
+        from core.feature_flags import inventory_allocation_enabled
+
+        allocation_enabled = inventory_allocation_enabled() or bool(target_campaign_list_id)
         if import_request_id:
             # Serialize concurrent retries for the same client request id, then
             # check whether an earlier attempt already committed.
@@ -3022,8 +3028,8 @@ class BuyerService:
                     stats["invalid_count"] = 0
                 return existing_id, int(count or 0)
 
-        list_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
+        batch_id = str(uuid.uuid4())
 
         # Explicit campaign investment markets only: legacy single-market args
         # (sourcing jobs) plus zero-or-more selections from the buyer import.
@@ -3036,52 +3042,93 @@ class BuyerService:
         primary_city = campaign_markets[0][0] if campaign_markets else None
         primary_state = campaign_markets[0][1] if campaign_markets else None
 
-        if import_request_id:
-            await conn.execute(
+        if target_campaign_list_id:
+            campaign_row = await conn.fetchrow(
                 """
-                INSERT INTO campaign_lists (
-                    id, name, list_type, is_buyer_list,
-                    organization_id, market_city, market_state, created_at,
-                    import_request_id
-                ) VALUES ($1, $2, 'BUYER', 1, $3, $4, $5, $6, $7)
+                SELECT id, name, campaign_role, archived_at
+                FROM campaign_lists
+                WHERE id = $1 AND deleted_at IS NULL AND list_type = 'BUYER'
+                  AND ($2::TEXT IS NULL OR organization_id = $2 OR organization_id IS NULL)
                 """,
-                list_id,
-                list_name,
-                organization_id,
-                primary_city,
-                primary_state,
-                now,
-                import_request_id,
+                target_campaign_list_id, organization_id,
             )
+            if not campaign_row:
+                raise ValueError("Target campaign not found.")
+            if campaign_row["campaign_role"] not in ("import_inventory", "curated", "inbound_source"):
+                raise ValueError("Target campaign does not support imports.")
+            if campaign_row["archived_at"]:
+                await conn.execute(
+                    "UPDATE campaign_lists SET archived_at = NULL, archived_by_operator_id = NULL WHERE id = $1",
+                    target_campaign_list_id,
+                )
+            list_id = campaign_row["id"]
+            list_name = campaign_row["name"]
         else:
-            await conn.execute(
-                """
-                INSERT INTO campaign_lists (
-                    id, name, list_type, is_buyer_list,
-                    organization_id, market_city, market_state, created_at
-                ) VALUES ($1, $2, 'BUYER', 1, $3, $4, $5, $6)
-                """,
-                list_id,
-                list_name,
-                organization_id,
-                primary_city,
-                primary_state,
-                now,
-            )
-        if campaign_markets:
-            await conn.executemany(
-                """
-                INSERT INTO campaign_list_markets (
-                    id, campaign_list_id, city, state, created_at
-                ) VALUES ($1, $2, $3, $4, $5)
-                """,
-                [
-                    (str(uuid.uuid4()), list_id, city, state, now)
-                    for city, state in campaign_markets
-                ],
-            )
+            list_id = str(uuid.uuid4())
+            if import_request_id:
+                await conn.execute(
+                    """
+                    INSERT INTO campaign_lists (
+                        id, name, list_type, is_buyer_list,
+                        organization_id, market_city, market_state, created_at,
+                        import_request_id, campaign_role
+                    ) VALUES ($1, $2, 'BUYER', 1, $3, $4, $5, $6, $7, 'import_inventory')
+                    """,
+                    list_id,
+                    list_name,
+                    organization_id,
+                    primary_city,
+                    primary_state,
+                    now,
+                    import_request_id,
+                )
+            else:
+                await conn.execute(
+                    """
+                    INSERT INTO campaign_lists (
+                        id, name, list_type, is_buyer_list,
+                        organization_id, market_city, market_state, created_at,
+                        campaign_role
+                    ) VALUES ($1, $2, 'BUYER', 1, $3, $4, $5, $6, 'import_inventory')
+                    """,
+                    list_id,
+                    list_name,
+                    organization_id,
+                    primary_city,
+                    primary_state,
+                    now,
+                )
+            if campaign_markets:
+                await conn.executemany(
+                    """
+                    INSERT INTO campaign_list_markets (
+                        id, campaign_list_id, city, state, created_at
+                    ) VALUES ($1, $2, $3, $4, $5)
+                    """,
+                    [
+                        (str(uuid.uuid4()), list_id, city, state, now)
+                        for city, state in campaign_markets
+                    ],
+                )
 
         # ── Pass 1: in-batch sanitization + dedupe ────────────────────────────
+        if allocation_enabled:
+            await conn.execute(
+                """
+                INSERT INTO campaign_import_batches (
+                    id, organization_id, campaign_list_id, entity_type,
+                    acquisition_method, acquisition_source, imported_by_operator_id,
+                    rows_received, created_count, matched_existing_count,
+                    duplicate_count, invalid_count, import_request_id, created_at
+                ) VALUES ($1,$2,$3,'buyer',$4,$5,$6,$7,0,0,0,0,$8,$9)
+                ON CONFLICT (id) DO NOTHING
+                """,
+                batch_id, organization_id, list_id,
+                acquisition_method or ACQUISITION_CSV_IMPORT,
+                acquisition_source, actor_operator_id, len(buyers or []),
+                import_request_id, now,
+            )
+
         invalid_count = 0
         duplicate_count = 0
         seen_phones: set[str] = set()
@@ -3423,8 +3470,9 @@ class BuyerService:
                 INSERT INTO campaign_memberships (
                     id, organization_id, entity_type, entity_id,
                     campaign_list_id, added_at, added_by_operator_id,
-                    membership_origin
-                ) VALUES ($1, $2, 'buyer', $3, $4, $5, $6, 'import')
+                    membership_origin, membership_kind, import_batch_id,
+                    is_inventory_origin
+                ) VALUES ($1, $2, 'buyer', $3, $4, $5, $6, 'import', 'original_import', $7, 1)
                 ON CONFLICT DO NOTHING
                 """,
                 [
@@ -3435,12 +3483,92 @@ class BuyerService:
                         list_id,
                         now,
                         actor_operator_id,
+                        batch_id,
                     )
                     for buyer_id in imported_ids
                 ],
             )
+            await conn.execute(
+                """
+                UPDATE buyers
+                SET original_campaign_list_id = COALESCE(original_campaign_list_id, $2)
+                WHERE id = ANY($1::TEXT[])
+                """,
+                imported_ids, list_id,
+            )
         except (AssertionError, KeyError, AttributeError):
             pass
+
+        # Matched existing buyers: preserve original acquisition/ownership/work
+        # state, attach campaign membership + supplementary evidence, and fill
+        # original_campaign only when it is still null.
+        matched_ids = sorted({c["matched_buyer_id"] for c in matched_candidates if c.get("matched_buyer_id")}) if allocation_enabled else []
+        if matched_ids:
+            try:
+                await conn.executemany(
+                    """
+                    INSERT INTO campaign_memberships (
+                        id, organization_id, entity_type, entity_id,
+                        campaign_list_id, added_at, added_by_operator_id,
+                        membership_origin, membership_kind, import_batch_id,
+                        is_inventory_origin
+                    ) VALUES ($1,$2,'buyer',$3,$4,$5,$6,'listing_rediscovery','rediscovery',$7,0)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    [
+                        (
+                            str(uuid.uuid4()), organization_id, buyer_id, list_id,
+                            now, actor_operator_id, batch_id,
+                        )
+                        for buyer_id in matched_ids
+                    ],
+                )
+                await conn.executemany(
+                    """
+                    INSERT INTO contact_acquisition_events (
+                        id, organization_id, entity_type, entity_id,
+                        acquisition_method, acquisition_source,
+                        acquired_by_operator_id, acquired_at, metadata,
+                        evidence_key, created_at
+                    ) VALUES ($1,$2,'buyer',$3,$4,$5,$6,$7,$8,$9,$7)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    [
+                        (
+                            str(uuid.uuid4()), organization_id, buyer_id,
+                            resolved_method, resolved_source, actor_operator_id, now,
+                            json.dumps({"import_batch_id": batch_id, "rediscovery": True}),
+                            f"{evidence_prefix}:rediscovery:{batch_id}:{buyer_id}",
+                        )
+                        for buyer_id in matched_ids
+                    ],
+                )
+                await conn.execute(
+                    """
+                    UPDATE buyers
+                    SET original_campaign_list_id = COALESCE(original_campaign_list_id, $2)
+                    WHERE id = ANY($1::TEXT[])
+                    """,
+                    matched_ids, list_id,
+                )
+            except (AssertionError, KeyError, AttributeError):
+                pass
+
+        rows_received = len(buyers or [])
+        if allocation_enabled:
+            await conn.execute(
+                """
+                UPDATE campaign_import_batches
+                SET acquisition_method = $2, acquisition_source = $3,
+                    rows_received = $4, created_count = $5,
+                    matched_existing_count = $6, duplicate_count = $7,
+                    invalid_count = $8
+                WHERE id = $1
+                """,
+                batch_id, resolved_method, resolved_source, rows_received,
+                len(buyer_params), len(matched_candidates), duplicate_count,
+                invalid_count,
+            )
 
         if stats is not None:
             stats["created_count"] = len(buyer_params)
@@ -3448,6 +3576,8 @@ class BuyerService:
             stats["duplicate_count"] = duplicate_count
             stats["invalid_count"] = invalid_count
             stats["skipped_count"] = invalid_count + duplicate_count
+            stats["matched_existing_count"] = len(matched_candidates)
+            stats["batch_id"] = batch_id
         return list_id, len(buyer_params)
 
     async def soft_delete_buyer(

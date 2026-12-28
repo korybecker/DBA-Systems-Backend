@@ -389,6 +389,10 @@ async def prune_empty_auto_list(executor, list_id: Optional[str]) -> None:
     """
     if not list_id:
         return
+    from core.feature_flags import inventory_allocation_enabled
+    if inventory_allocation_enabled():
+        # Phase 3: exhausted campaigns stay accessible as archives.
+        return
     try:
         now = datetime.now(timezone.utc).isoformat()
         await executor.execute(
