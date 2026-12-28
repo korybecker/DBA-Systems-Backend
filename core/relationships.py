@@ -629,6 +629,22 @@ async def apply_relationship_status_change(
                 timestamp,
             )
 
+    if canonical_input in ESTABLISHED_RELATIONSHIP_STATUSES:
+        # Establishing Nurture/Active/Dormant closes any active outreach
+        # allocation while ownership remains with the relationship owner.
+        try:
+            await executor.execute(
+                """
+                UPDATE work_allocations
+                SET state = 'relationship_established', closed_at = $3,
+                    closed_by_operator_id = $4, close_reason = 'relationship_established'
+                WHERE entity_type = $1 AND entity_id = $2 AND state = 'active'
+                """,
+                entity_type, entity_id, timestamp, actor_operator_id,
+            )
+        except Exception:
+            pass
+
     ownership_assigned = False
     if (
         canonical_input in AUTO_OWNERSHIP_STATUSES

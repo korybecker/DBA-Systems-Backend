@@ -426,7 +426,11 @@ def test_callback_resolution_requested_callback_and_dnc():
     _run(run())
 
 
-def test_automatic_technical_outcomes_queue_mechanics_and_employee_precedence():
+def test_automatic_technical_outcomes_queue_mechanics_and_employee_precedence(monkeypatch):
+    # Legacy scalar-list mechanics are explicitly the rollback path; Phase 3
+    # dynamic queue behavior is covered in test_phase3_corrections_db.py.
+    for flag in ("PHASE3_ALLOCATION_ENABLED", "PHASE3_WORK_QUEUES_ENABLED"):
+        monkeypatch.setenv(flag, "0")
     async def run():
         conn = await _connect()
         fx = await Fixture(conn).setup()

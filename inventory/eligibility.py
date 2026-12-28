@@ -144,15 +144,39 @@ def contactable_phone_sql(entity: str, alias: str = "c") -> str:
     return f"({cfg['phone_key_expr'].format(c=alias) if '{c}' in cfg['phone_key_expr'] else cfg['phone_key_expr'].replace('c.', f'{alias}.')} IS NOT NULL AND {cfg['phone_key_expr'].replace('c.', f'{alias}.')} <> '')"
 
 
-def evidence_sql(entity: str, alias: str = "c") -> str:
-    """True when the contact has real work/engagement evidence.
+def completed_outreach_sql(entity: str, alias: str = "c") -> str:
+    """Authoritative completed outreach (contact_work_state / ledger only).
 
-    Deliberately excludes allocation/ownership history so an untouched
-    allocation returned to inventory becomes eligible again.
+    Raw call logs, conversations, events or obligations never independently
+    establish outreach completion — provider failures suggest an attempt but
+    leave first_outreach_completed_at/last_completed_outcome untouched.
+    """
+    return f"""(
+        EXISTS (
+            SELECT 1 FROM contact_work_state ws_done
+            WHERE ws_done.entity_type = '{entity}' AND ws_done.entity_id = {alias}.id
+              AND (
+                    ws_done.first_outreach_completed_at IS NOT NULL
+                    OR ws_done.last_completed_outcome IS NOT NULL
+                    OR COALESCE(ws_done.no_contact_attempt_count, 0) > 0
+              )
+        )
+    )"""
+
+
+def evidence_sql(entity: str, alias: str = "c") -> str:
+    """Backward-compatible name: now authoritative completed outreach only."""
+    return completed_outreach_sql(entity, alias)
+
+
+def historical_legacy_evidence_sql(entity: str, alias: str = "c") -> str:
+    """Raw historical migration evidence for unowned inventory / Needs Review.
+
+    Deliberately excludes live events/obligations (temporary restrictions) and
+    provider-failure-only work-state rows.
     """
     cfg = ENTITY_CONFIG[entity]
     call_col = cfg["call_col"]
-    event_col = cfg["event_col"]
     sms_kind = cfg["sms_kind"]
     stamp = ""
     if cfg["has_legacy_contact_stamp"]:
@@ -161,27 +185,43 @@ def evidence_sql(entity: str, alias: str = "c") -> str:
             OR COALESCE({alias}.last_contacted_at, '') <> ''
         """
     return f"""(
-        EXISTS (SELECT 1 FROM call_logs cl WHERE cl.{call_col} = {alias}.id)
-        OR EXISTS (SELECT 1 FROM sms_conversations sc WHERE sc.entity_kind = '{sms_kind}' AND sc.entity_id = {alias}.id AND sc.deleted_at IS NULL)
-        OR EXISTS (SELECT 1 FROM events e WHERE e.{event_col} = {alias}.id AND e.deleted_at IS NULL)
-        OR EXISTS (SELECT 1 FROM communication_obligations co2 WHERE co2.contact_type = '{entity}' AND co2.contact_id = {alias}.id)
+        EXISTS (SELECT 1 FROM call_logs cl_hist WHERE cl_hist.{call_col} = {alias}.id)
         OR EXISTS (
-            SELECT 1 FROM contact_work_state ws
-            WHERE ws.entity_type = '{entity}' AND ws.entity_id = {alias}.id
+            SELECT 1 FROM sms_conversations sc_hist
+            WHERE sc_hist.entity_kind = '{sms_kind}' AND sc_hist.entity_id = {alias}.id
+        )
+        OR EXISTS (
+            SELECT 1 FROM contact_work_state ws_hist
+            WHERE ws_hist.entity_type = '{entity}' AND ws_hist.entity_id = {alias}.id
               AND (
-                    ws.first_outreach_completed_at IS NOT NULL
-                    OR ws.last_completed_attempt_at IS NOT NULL
-                    OR ws.last_completed_outcome IS NOT NULL
-                    OR COALESCE(ws.no_contact_attempt_count, 0) > 0
-                    OR ws.manual_call_again_at IS NOT NULL
-                    OR ws.parked_at IS NOT NULL
-                    OR COALESCE(ws.needs_review, 0) = 1
+                    COALESCE(ws_hist.needs_review, 0) = 1
+                    OR ws_hist.manual_call_again_at IS NOT NULL
+                    OR ws_hist.parked_at IS NOT NULL
               )
         )
         {stamp}
         OR COALESCE({alias}.list_id, '') = ANY(ARRAY[{LEGACY_OPERATIONAL_LISTS_SQL}]::TEXT[])
         OR COALESCE({alias}.list_id, '') IN ('prospect-no-answer-text-list')
     )"""
+
+
+def pending_event_sql(entity: str, alias: str = "c") -> str:
+    """A pending scheduled event temporarily blocks ordinary outreach."""
+    cfg = ENTITY_CONFIG[entity]
+    event_col = cfg["event_col"]
+    return f"""(
+        EXISTS (
+            SELECT 1 FROM events e_pending
+            WHERE e_pending.{event_col} = {alias}.id
+              AND e_pending.deleted_at IS NULL
+              AND LOWER(COALESCE(e_pending.status, '')) = 'pending'
+        )
+    )"""
+
+
+def active_commitment_sql(entity: str, alias: str = "c") -> str:
+    """Temporary readiness blocker from pending commitments/holds."""
+    return f"(NOT {active_hold_sql(entity, alias)} OR {pending_event_sql(entity, alias)})"
 
 
 def restricted_sql(entity: str, alias: str = "c") -> str:
@@ -217,6 +257,7 @@ def reservation_sql(entity: str, alias: str = "c") -> str:
     cfg = ENTITY_CONFIG[entity]
     pk = cfg["phone_key_expr"].replace("c.", f"{alias}.")
     now_placeholder = "TO_CHAR(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')"
+    active_call_cutoff = "TO_CHAR((clock_timestamp() AT TIME ZONE 'UTC') - INTERVAL '4 hours','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')"
     return f"""(
         NOT EXISTS (
             SELECT 1 FROM contact_reservations cr
@@ -231,7 +272,7 @@ def reservation_sql(entity: str, alias: str = "c") -> str:
             SELECT 1 FROM call_logs cl_active
             WHERE cl_active.{cfg['call_col']} = {alias}.id
               AND cl_active.direction = 'outbound'
-              AND cl_active.created_at > {now_placeholder}
+              AND cl_active.created_at > {active_call_cutoff}
               AND COALESCE(cl_active.disposition, '') = ''
               AND COALESCE(cl_active.business_outcome, '') = ''
               AND cl_active.call_sid IS NOT NULL
@@ -248,7 +289,18 @@ def buyer_cold_eligible_sql(alias: str = "c") -> str:
 
 def ownerless_untouched_sql(entity: str, alias: str = "c") -> str:
     cfg = ENTITY_CONFIG[entity]
-    return f"({alias}.{cfg['owner_col']} IS NULL AND {cold_condition(entity, alias)} AND {contactable_phone_sql(entity, alias)} AND NOT {evidence_sql(entity, alias)})"
+    return f"""(
+        {alias}.{cfg['owner_col']} IS NULL
+        AND {cold_condition(entity, alias)}
+        AND {contactable_phone_sql(entity, alias)}
+        AND NOT {completed_outreach_sql(entity, alias)}
+        AND NOT {historical_legacy_evidence_sql(entity, alias)}
+        AND NOT EXISTS (
+            SELECT 1 FROM contact_work_state ws_untouched
+            WHERE ws_untouched.entity_type = '{entity}' AND ws_untouched.entity_id = {alias}.id
+              AND (ws_untouched.manual_call_again_at IS NOT NULL OR ws_untouched.parked_at IS NOT NULL)
+        )
+    )"""
 
 
 def maintenance_ready_sql(entity: str, alias: str = "c") -> str:
@@ -258,6 +310,7 @@ def maintenance_ready_sql(entity: str, alias: str = "c") -> str:
         contactable_phone_sql(entity, alias),
         f"NOT {restricted_sql(entity, alias)}",
         active_hold_sql(entity, alias),
+        f"NOT {pending_event_sql(entity, alias)}",
         reservation_sql(entity, alias),
     ]
     if entity == "buyer":
@@ -273,6 +326,7 @@ def ready_core_sql(entity: str, alias: str = "c") -> str:
         contactable_phone_sql(entity, alias),
         f"NOT {restricted_sql(entity, alias)}",
         active_hold_sql(entity, alias),
+        f"NOT {pending_event_sql(entity, alias)}",
         reservation_sql(entity, alias),
     ]
     if entity == "buyer":
@@ -280,19 +334,39 @@ def ready_core_sql(entity: str, alias: str = "c") -> str:
     return "(" + " AND ".join(parts) + ")"
 
 
+def readiness_reason_sql(entity: str, alias: str = "c") -> str:
+    """Specific temporary blocker for this contact, or NULL when dial-ready."""
+    buyer_reason = buyer_ineligible_reason_sql(alias) if entity == "buyer" else "NULL::TEXT"
+    return f"""(
+        CASE
+          WHEN {restricted_sql(entity, alias)} THEN 'Do not contact or suppressed'
+          WHEN {buyer_reason} = 'buyer_paused' THEN 'Buyer temporarily paused'
+          WHEN {buyer_reason} = 'no_longer_buying' THEN 'Buyer no longer buying'
+          WHEN {buyer_reason} = 'buyer_disqualified' THEN 'Buyer qualification disqualified'
+          WHEN NOT {contactable_phone_sql(entity, alias)} THEN 'No dialable phone number'
+          WHEN NOT {active_hold_sql(entity, alias)} THEN 'Open callback or text response obligation'
+          WHEN {pending_event_sql(entity, alias)} THEN 'Pending scheduled commitment'
+          WHEN NOT {reservation_sql(entity, alias)} THEN 'Active call or reservation'
+          ELSE NULL
+        END
+    )"""
+
+
 def inventory_state_sql(entity: str, alias: str = "c") -> str:
     """Mutually exclusive primary inventory bucket per contact."""
     cfg = ENTITY_CONFIG[entity]
     owner = f"{alias}.{cfg['owner_col']}"
+    completed = completed_outreach_sql(entity, alias)
+    historical = historical_legacy_evidence_sql(entity, alias)
     return f"""(
         CASE
           WHEN {restricted_sql(entity, alias)} THEN 'restricted'
           WHEN {disqualified_condition(entity, alias)} THEN 'disqualified'
           WHEN {established_condition(entity, alias)} THEN 'relationships'
-          WHEN {owner} IS NOT NULL AND {evidence_sql(entity, alias)} THEN 'assigned_worked'
+          WHEN {owner} IS NOT NULL AND {completed} THEN 'assigned_worked'
           WHEN {owner} IS NOT NULL AND {ready_core_sql(entity, alias)} THEN 'assigned_unworked_ready'
           WHEN {owner} IS NOT NULL THEN 'assigned_unworked_blocked'
-          WHEN {evidence_sql(entity, alias)} THEN 'worked_unowned'
+          WHEN ({completed} OR {historical}) THEN 'worked_unowned'
           WHEN {available_sql(entity, alias)} THEN 'available'
           ELSE 'unallocated_blocked'
         END
@@ -300,12 +374,12 @@ def inventory_state_sql(entity: str, alias: str = "c") -> str:
 
 
 def available_sql(entity: str, alias: str = "c") -> str:
-    cfg = ENTITY_CONFIG[entity]
     parts = [
         f"{alias}.deleted_at IS NULL",
         ownerless_untouched_sql(entity, alias),
         f"NOT {restricted_sql(entity, alias)}",
         active_hold_sql(entity, alias),
+        f"NOT {pending_event_sql(entity, alias)}",
         reservation_sql(entity, alias),
     ]
     if entity == "buyer":
@@ -314,17 +388,18 @@ def available_sql(entity: str, alias: str = "c") -> str:
 
 
 def review_sql(entity: str, alias: str = "c") -> str:
-    """Needs Review: unowned Cold non-deleted contacts with evidence or flagged."""
+    """Needs Review: unowned Cold contacts with historical/completed evidence."""
     return f"""(
         {alias}.deleted_at IS NULL
         AND {alias}.{ENTITY_CONFIG[entity]['owner_col']} IS NULL
         AND {cold_condition(entity, alias)}
         AND (
-            {evidence_sql(entity, alias)}
+            {completed_outreach_sql(entity, alias)}
+            OR {historical_legacy_evidence_sql(entity, alias)}
             OR EXISTS (
-                SELECT 1 FROM contact_work_state ws
-                WHERE ws.entity_type = '{entity}' AND ws.entity_id = {alias}.id
-                  AND ws.needs_review = 1
+                SELECT 1 FROM contact_work_state ws_rev
+                WHERE ws_rev.entity_type = '{entity}' AND ws_rev.entity_id = {alias}.id
+                  AND ws_rev.needs_review = 1
             )
         )
     )"""
@@ -336,9 +411,11 @@ def contact_row_sql(entity: str, alias: str = "c") -> str:
     avail = available_sql(entity, alias)
     review = review_sql(entity, alias)
     restricted = restricted_sql(entity, alias)
-    evid = evidence_sql(entity, alias)
+    completed = completed_outreach_sql(entity, alias)
+    historical = historical_legacy_evidence_sql(entity, alias)
     buyer_reason = buyer_ineligible_reason_sql(alias) if entity == "buyer" else "NULL::TEXT"
-    hold = active_hold_sql(entity, alias)
+    ready = ready_core_sql(entity, alias)
+    reason = readiness_reason_sql(entity, alias)
     return f"""
         SELECT
             {alias}.id,
@@ -362,31 +439,33 @@ def contact_row_sql(entity: str, alias: str = "c") -> str:
             ws.last_completed_outcome,
             ws.no_contact_attempt_count,
             ws.needs_review,
+            ws.last_attempt_at,
+            ws.last_completed_attempt_at,
+            ws.manual_call_again_at,
+            ws.parked_at,
+            ws.parked_note,
+            ws.parked_follow_up_at,
+            wa_active.allocated_at,
+            wa_active.allocated_to_operator_id,
+            {inventory_state_sql(entity, alias)} AS inventory_state,
             CASE
-                WHEN {restricted} THEN 'restricted'
-                WHEN {buyer_reason} IS NOT NULL THEN {buyer_reason}
-                WHEN {avail} THEN 'available'
-                WHEN {evid} THEN 'worked'
-                WHEN NOT ({hold}) THEN 'held'
-                WHEN NOT {reservation_sql(entity, alias)} THEN 'in_flight'
-                ELSE 'blocked'
-            END AS inventory_state,
-            CASE
-                WHEN {restricted} THEN 'Do not contact / suppressed'
+                WHEN {restricted} THEN 'Do not contact or suppressed'
                 WHEN {buyer_reason} = 'buyer_paused' THEN 'Buyer temporarily paused'
                 WHEN {buyer_reason} = 'no_longer_buying' THEN 'Buyer no longer buying'
                 WHEN {buyer_reason} = 'buyer_disqualified' THEN 'Buyer qualification disqualified'
-                WHEN {avail} THEN NULL
-                WHEN {evid} THEN 'Has prior outreach or legacy evidence'
-                WHEN NOT ({hold}) THEN 'Open communication hold or callback'
-                WHEN NOT {reservation_sql(entity, alias)} THEN 'Active call or reservation'
-                WHEN {review} THEN 'Needs review before shared inventory'
-                ELSE 'Temporarily unavailable'
+                WHEN {alias}.{owner} IS NOT NULL AND {completed} THEN {reason}
+                WHEN {alias}.{owner} IS NOT NULL AND {ready} THEN NULL
+                WHEN {alias}.{owner} IS NULL AND {avail} THEN NULL
+                WHEN {alias}.{owner} IS NULL AND {review} THEN 'Needs review before shared inventory'
+                ELSE {reason}
             END AS exclusion_reason
         FROM {cfg['table']} {alias}
         LEFT JOIN contact_work_state ws
           ON ws.entity_type = '{entity}' AND ws.entity_id = {alias}.id
         LEFT JOIN operators own ON own.id = {alias}.{owner}
+        LEFT JOIN work_allocations wa_active
+          ON wa_active.entity_type = '{entity}' AND wa_active.entity_id = {alias}.id
+         AND wa_active.state = 'active'
     """
 
 

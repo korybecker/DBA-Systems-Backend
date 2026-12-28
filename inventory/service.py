@@ -208,6 +208,24 @@ class InventoryService:
             "no_contact_attempt_cap": NO_CONTACT_ATTEMPT_CAP,
         }
 
+    async def get_capacity(self, *, current_user: dict, domain: str) -> dict:
+        self._require_allocation_enabled()
+        domain = normalize_domain(domain)
+        self._require_domain_access(current_user, domain)
+        actor_id = current_user.get("operator_id")
+        org = current_user.get("organization_id")
+        if not actor_id:
+            raise InventoryForbiddenError("Unknown representative.")
+        cap, _, _ = await self._organization_cap(self.db, org)
+        active_unworked = await self._count_active_unworked_for_operator(self.db, org, actor_id)
+        return {
+            "domain": domain,
+            "operator_id": actor_id,
+            "cap": cap,
+            "active_unworked": active_unworked,
+            "remaining_capacity": max(0, cap - active_unworked),
+        }
+
     # ── Guards ──────────────────────────────────────────────────────────────
     def _require_allocation_enabled(self) -> None:
         if not inventory_allocation_enabled():
@@ -468,12 +486,14 @@ class InventoryService:
         where = ["1=1", match]
         params: list[Any] = [campaign_id]
         idx = 2
+        # Organization isolation applies even to historical membership views
+        # so inconsistent cross-org membership rows can never leak contacts.
+        if organization_id:
+            where.append(f"c.organization_id = ${idx}")
+            params.append(organization_id)
+            idx += 1
         if not history:
             where.append("c.deleted_at IS NULL")
-            if organization_id:
-                where.append(f"c.organization_id = ${idx}")
-                params.append(organization_id)
-                idx += 1
         if view == "available":
             where.append(available_sql(domain, "c"))
         elif view == "assigned":
@@ -596,7 +616,7 @@ class InventoryService:
                 JOIN {cfg['table']} c ON c.id = wa.entity_id
                 WHERE wa.entity_type = $1 AND wa.allocated_to_operator_id = $3
                   AND wa.state = 'active' AND c.deleted_at IS NULL
-                  {org_clause}
+                  AND ($2::TEXT IS NULL OR c.organization_id = $2)
                   AND ($2::TEXT IS NULL OR wa.organization_id = $2 OR wa.organization_id IS NULL)
                   AND NOT {evidence_sql(entity, 'c')}
                 """,
@@ -629,6 +649,26 @@ class InventoryService:
             clauses.append(f"LOWER({cfg['method_expr']}) = LOWER(${idx})")
             params.append(str(method).strip())
             idx += 1
+        search = filters.get("search")
+        if search and str(search).strip():
+            like = f"%{str(search).strip().lower()}%"
+            digits = "".join(ch for ch in str(search) if ch.isdigit())
+            phone_part = ""
+            if digits:
+                phone_part = f" OR COALESCE({cfg['phone_key_expr']}, '') LIKE ${idx + 2}"
+            clauses.append(
+                f"""(
+                    LOWER(COALESCE({cfg['name_expr']}, '')) LIKE ${idx}
+                    OR LOWER(COALESCE({cfg['email_expr']}, '')) LIKE ${idx + 1}
+                    {phone_part}
+                )"""
+            )
+            params.extend([like, like])
+            if digits:
+                params.append(f"%{digits}%")
+                idx += 3
+            else:
+                idx += 2
         return clauses, idx
 
     async def allocate(
@@ -639,6 +679,7 @@ class InventoryService:
         campaign_id: str,
         count: int = 1,
         entity_id: Optional[str] = None,
+        entity_ids: Optional[list[str]] = None,
         target_operator_id: Optional[str] = None,
         filters: Optional[dict] = None,
         idempotency_key: Optional[str] = None,
@@ -652,8 +693,15 @@ class InventoryService:
         org = current_user.get("organization_id")
         actor_id = current_user.get("operator_id")
         role = current_user.get("role")
+        selected_ids: list[str] = []
+        if entity_ids:
+            selected_ids = list(dict.fromkeys(str(x) for x in entity_ids if x))
+            if not selected_ids:
+                raise InventoryValidationError("Select at least one contact.")
         if entity_id:
-            count = 1
+            selected_ids = [str(entity_id)]
+        if selected_ids:
+            count = len(selected_ids)
         if count < 1:
             raise InventoryValidationError("Count must be at least 1.")
         if cap_override is not None and role not in (ROLE_ADMIN, ROLE_MANAGER):
@@ -753,12 +801,13 @@ class InventoryService:
             where = ["c.deleted_at IS NULL", available_sql(domain, "c"), match]
             params: list[Any] = [campaign_id]
             idx = 2
-            if entity_id:
-                where.append(f"c.id = ${idx}")
-                params.append(entity_id)
+            if selected_ids:
+                where.append(f"c.id = ANY(${idx}::TEXT[])")
+                params.append(selected_ids)
                 idx += 1
-            filter_clauses, idx = self._apply_campaign_filters(campaign, domain, filters, params, idx)
-            where.extend(filter_clauses)
+            else:
+                filter_clauses, idx = self._apply_campaign_filters(campaign, domain, filters, params, idx)
+                where.extend(filter_clauses)
             # If an entity id is explicitly selected, make sure it is in this
             # campaign; otherwise single-select would silently allocate foreign contacts.
             where_sql = " AND ".join(where)
@@ -968,6 +1017,7 @@ class InventoryService:
         self, *, current_user: dict, campaign_id: str, domain: str, reason: Optional[str] = None
     ) -> dict:
         self._require_allocation_enabled()
+        self._require_manager_or_admin(current_user)
         domain = normalize_domain(domain)
         self._require_domain_access(current_user, domain)
         org = current_user.get("organization_id")
@@ -976,6 +1026,12 @@ class InventoryService:
             if campaign.get("archived_at"):
                 counts = await self._campaign_counts_by_id(conn, domain, org, [campaign_id], {campaign_id: campaign})
                 return _campaign_dict(campaign, domain, counts.get(campaign_id))
+            counts = await self._campaign_counts_by_id(conn, domain, org, [campaign_id], {campaign_id: campaign})
+            available = int((counts.get(campaign_id) or {}).get("available") or 0)
+            if available > 0:
+                raise InventoryConflictError(
+                    f"Cannot archive while {available} contacts remain available to pull. Allocate them first or keep the campaign active."
+                )
             now = _now()
             await conn.execute(
                 "UPDATE campaign_lists SET archived_at = $2, archived_by_operator_id = $3 WHERE id = $1",
@@ -987,6 +1043,7 @@ class InventoryService:
 
     async def restore_campaign(self, *, current_user: dict, campaign_id: str, domain: str) -> dict:
         self._require_allocation_enabled()
+        self._require_manager_or_admin(current_user)
         domain = normalize_domain(domain)
         self._require_domain_access(current_user, domain)
         org = current_user.get("organization_id")
@@ -1104,7 +1161,7 @@ class InventoryService:
                     f"SELECT id, organization_id, {owner_col} AS owner_id, deleted_at FROM {table} WHERE id=$1",
                     entity_id,
                 )
-                if not row or row["deleted_at"] or (org and row["organization_id"] not in (org, None)):
+                if not row or row["deleted_at"] or (org and row["organization_id"] != org):
                     skipped.append({"entity_id": entity_id, "reason": "not_found"})
                     continue
                 old_owner = row["owner_id"]
@@ -1181,6 +1238,12 @@ class InventoryService:
         idempotency_key: Optional[str] = None,
         override_reason: Optional[str] = None,
     ) -> dict:
+        """Single-transaction balanced allocation across multiple reps.
+
+        All representative locks are acquired in sorted order, caps are checked
+        before any row changes, and any error rolls back the entire operation.
+        Insufficient inventory is reported as an explicit partial result.
+        """
         self._require_allocation_enabled()
         self._require_manager_or_admin(current_user)
         domain = normalize_domain(domain)
@@ -1191,39 +1254,231 @@ class InventoryService:
         if count < len(targets):
             raise InventoryValidationError("Total count must be at least the number of selected representatives.")
         org = current_user.get("organization_id")
+        actor_id = current_user.get("operator_id")
+        role = current_user.get("role")
         scoped = await get_scoped_operator_ids(current_user, self.db)
-        for target in targets:
-            if scoped is not None and target not in scoped:
-                raise InventoryForbiddenError("Target representative is outside your team scope.")
-            await self._validate_receiver_access(self.db, target, org, domain)
-        # Split as evenly as possible; remainder goes to first selected reps.
-        base, rem = divmod(int(count), len(targets))
-        shares = [base + (1 if i < rem else 0) for i in range(len(targets))]
-        results = []
-        total_allocated = 0
-        for idx, (target, share) in enumerate(zip(targets, shares)):
-            if share <= 0:
-                continue
-            sub_key = f"{idempotency_key}:{target}" if idempotency_key else None
-            res = await self.allocate(
-                current_user=current_user,
-                domain=domain,
-                campaign_id=campaign_id,
-                count=share,
-                target_operator_id=target,
-                filters=filters,
-                idempotency_key=sub_key,
-                override_reason=override_reason,
-                method="balanced",
+        cfg = ENTITY_CONFIG[domain]
+        table = cfg["table"]
+        owner_col = cfg["owner_col"]
+        ordered_targets = sorted(targets)
+
+        async with transaction(self.db) as conn:
+            if idempotency_key:
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext($1))",
+                    f"alloc-idem:{org or ''}:{domain}:{idempotency_key}",
+                )
+                existing = await conn.fetchrow(
+                    """
+                    SELECT * FROM allocation_batches
+                    WHERE COALESCE(organization_id, '') = COALESCE($1, '')
+                      AND entity_type = $2 AND idempotency_key = $3
+                    """,
+                    org, domain, idempotency_key,
+                )
+                if existing:
+                    rows = await conn.fetch(
+                        "SELECT entity_id, allocated_to_operator_id FROM work_allocations WHERE allocation_batch_id = $1 ORDER BY allocated_at, id",
+                        existing["id"],
+                    )
+                    by_rep: dict[str, list[str]] = {t: [] for t in targets}
+                    for r in rows:
+                        by_rep.setdefault(r["allocated_to_operator_id"], []).append(r["entity_id"])
+                    campaign = await self._get_campaign_row(conn, campaign_id, org, domain)
+                    remaining = await self._remaining_eligible(conn, domain, campaign, org, filters)
+                    batches = [
+                        {
+                            "batch_id": existing["id"], "domain": domain, "campaign_id": campaign_id,
+                            "requested_count": 0, "allocated_count": len(ids),
+                            "status": "completed" if ids else "empty", "contact_ids": ids,
+                            "remaining_eligible": remaining, "cap": DEFAULT_ALLOCATION_CAP,
+                            "active_unworked_before": 0, "cap_limited": False,
+                            "cap_override_applied": False, "idempotent_replay": True,
+                        }
+                        for _, ids in by_rep.items()
+                    ]
+                    return {
+                        "batch_id": existing["id"],
+                        "requested_count": int(existing["requested_count"] or 0),
+                        "allocated_count": int(existing["allocated_count"] or 0),
+                        "batches": batches,
+                        "targets": targets,
+                        "status": existing["status"],
+                        "idempotent_replay": True,
+                    }
+
+            # Deadlock-safe per-rep serialization, sorted by operator id.
+            for target in ordered_targets:
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext($1))",
+                    f"alloc-rep:{org or ''}:{target}",
+                )
+            for target in ordered_targets:
+                await self._resolve_target_operator(conn, current_user, domain, target)
+                await self._validate_receiver_access(conn, target, org, domain)
+
+            campaign = await self._get_campaign_row(conn, campaign_id, org, domain)
+            if campaign.get("archived_at"):
+                raise InventoryConflictError("This campaign is archived. Restore it before allocating contacts.")
+            if campaign.get("campaign_role") not in VALID_ALLOCATABLE_ROLES:
+                raise InventoryValidationError("This campaign does not support shared allocation.")
+            if not int(campaign.get("shared_allocation_enabled") if campaign.get("shared_allocation_enabled") is not None else 1):
+                raise InventoryValidationError("Shared allocation is disabled for this campaign.")
+
+            org_cap, _, _ = await self._organization_cap(conn, org)
+            active_before: dict[str, int] = {}
+            capacity: dict[str, int] = {}
+            for target in targets:
+                before = await self._count_active_unworked_for_operator(conn, org, target)
+                active_before[target] = before
+                capacity[target] = max(0, org_cap - before)
+            if sum(capacity.values()) < count:
+                raise InventoryCapError(
+                    "Not enough active-unworked allocation capacity across the selected representatives: "
+                    + ", ".join(f"{t}: {capacity[t]} remaining" for t in targets)
+                )
+
+            # Equal split with remainder, then move excess above a rep's
+            # remaining cap to reps that still have capacity.
+            base, rem = divmod(int(count), len(targets))
+            desired = {target: base + (1 if i < rem else 0) for i, target in enumerate(targets)}
+            excess = sum(max(0, share - capacity[t]) for t, share in desired.items())
+            for target, share in list(desired.items()):
+                if share > capacity[target]:
+                    desired[target] = capacity[target]
+            idx = 0
+            while excess > 0:
+                progressed = False
+                for target in targets:
+                    if excess <= 0:
+                        break
+                    room = capacity[target] - desired[target]
+                    if room > 0:
+                        add = min(room, excess)
+                        desired[target] += add
+                        excess -= add
+                        progressed = True
+                if not progressed:
+                    break
+            if excess > 0:
+                raise InventoryCapError("Not enough active-unworked allocation capacity across the selected representatives.")
+
+            now = _now()
+            batch_id = str(uuid.uuid4())
+            await conn.execute(
+                """
+                INSERT INTO allocation_batches (
+                    id, organization_id, entity_type, campaign_list_id,
+                    created_by_operator_id, method, requested_count, allocated_count,
+                    status, filters_json, idempotency_key, notes, created_at
+                ) VALUES ($1,$2,$3,$4,$5,'balanced',$6,0,'empty',$7,$8,$9,$10)
+                """,
+                batch_id, org, domain, campaign_id, actor_id, int(count),
+                None if not filters else str(filters), idempotency_key,
+                (override_reason or "").strip() or None, now,
             )
-            results.append(res)
-            total_allocated += res["allocated_count"]
-        return {
-            "requested_count": int(count),
-            "allocated_count": total_allocated,
-            "batches": results,
-            "targets": targets,
-        }
+
+            match = self._campaign_match_sql(campaign, domain, "c")
+            allocated_by_target: dict[str, list[str]] = {t: [] for t in targets}
+            for target in targets:
+                share = desired[target]
+                if share <= 0:
+                    continue
+                where = ["c.deleted_at IS NULL", available_sql(domain, "c"), match]
+                params: list[Any] = [campaign_id]
+                pidx = 2
+                if org:
+                    where.append(f"c.organization_id = ${pidx}")
+                    params.append(org)
+                    pidx += 1
+                filter_clauses, pidx = self._apply_campaign_filters(campaign, domain, filters, params, pidx)
+                where.extend(filter_clauses)
+                where_sql = " AND ".join(where)
+                owner_param = pidx
+                now_param = pidx + 1
+                limit_param = pidx + 2
+                params.extend([target, now, share])
+                rows = await conn.fetch(
+                    f"""
+                    WITH candidates AS (
+                        SELECT c.id
+                        FROM {table} c
+                        WHERE {where_sql}
+                        ORDER BY c.created_at ASC NULLS LAST, c.id ASC
+                        FOR UPDATE SKIP LOCKED
+                        LIMIT ${limit_param}
+                    )
+                    UPDATE {table} c
+                    SET {owner_col} = ${owner_param}, updated_at = ${now_param}
+                    FROM candidates cand
+                    WHERE c.id = cand.id
+                      AND c.{owner_col} IS NULL
+                      AND c.deleted_at IS NULL
+                    RETURNING c.id, c.organization_id
+                    """,
+                    *params,
+                )
+                for row in rows:
+                    alloc_id = str(uuid.uuid4())
+                    await conn.execute(
+                        """
+                        INSERT INTO work_allocations (
+                            id, organization_id, entity_type, entity_id,
+                            campaign_list_id, allocation_batch_id,
+                            allocated_to_operator_id, allocated_by_operator_id,
+                            allocated_at, method, state
+                        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'balanced','active')
+                        """,
+                        alloc_id, row["organization_id"] or org, domain, row["id"],
+                        campaign_id, batch_id, target, actor_id, now,
+                    )
+                    await record_ownership_history(
+                        conn,
+                        organization_id=row["organization_id"] or org,
+                        entity_type=domain,
+                        entity_id=row["id"],
+                        previous_owner_operator_id=None,
+                        new_owner_operator_id=target,
+                        changed_by_operator_id=actor_id,
+                        action="assigned",
+                        trigger_source="inventory_allocation",
+                        operation_id=batch_id,
+                        created_at=now,
+                        assignment_purpose="work_allocation",
+                        source_campaign_list_id=campaign_id,
+                        work_allocation_id=alloc_id,
+                    )
+                    allocated_by_target[target].append(row["id"])
+
+            total_allocated = sum(len(v) for v in allocated_by_target.values())
+            status = "completed" if total_allocated >= int(count) else ("empty" if total_allocated == 0 else "partial")
+            await conn.execute(
+                "UPDATE allocation_batches SET allocated_count = $2, status = $3 WHERE id = $1",
+                batch_id, total_allocated, status,
+            )
+            remaining = await self._remaining_eligible(conn, domain, campaign, org, filters)
+            batches = [
+                {
+                    "batch_id": batch_id, "domain": domain, "campaign_id": campaign_id,
+                    "requested_count": desired[t], "allocated_count": len(allocated_by_target[t]),
+                    "status": "completed" if len(allocated_by_target[t]) >= desired[t] else ("empty" if not allocated_by_target[t] else "partial"),
+                    "contact_ids": allocated_by_target[t],
+                    "remaining_eligible": remaining, "cap": org_cap,
+                    "active_unworked_before": active_before[t], "cap_limited": False,
+                    "cap_override_applied": False, "idempotent_replay": False,
+                }
+                for t in targets
+            ]
+            return {
+                "batch_id": batch_id,
+                "requested_count": int(count),
+                "allocated_count": total_allocated,
+                "status": status,
+                "batches": batches,
+                "targets": targets,
+                "remaining_eligible": remaining,
+                "idempotent_replay": False,
+            }
 
     async def return_untouched_for_operator(
         self, *, current_user: dict, operator_id: str, domain: Optional[str] = None,
@@ -1308,16 +1563,22 @@ class InventoryService:
                 "work_queue": 0,
                 "blocked": 0,
                 "assigned_worked": 0,
-                "assigned_other": 0,
+                "established_relationships": 0,
+                "disqualified": 0,
+                "restricted": 0,
+                "other_owned": 0,
                 "total_owned": 0,
+                "oldest_unworked_allocated_at": None,
+                "oldest_unworked_age_days": None,
+                "last_activity_at": None,
             }
         state_map = {
             "assigned_unworked_ready": "work_queue",
             "assigned_unworked_blocked": "blocked",
             "assigned_worked": "assigned_worked",
-            "relationships": "assigned_other",
-            "disqualified": "assigned_other",
-            "restricted": "assigned_other",
+            "relationships": "established_relationships",
+            "disqualified": "disqualified",
+            "restricted": "restricted",
         }
         for row in rows:
             key = state_map.get(row["inventory_state"])
@@ -1326,24 +1587,149 @@ class InventoryService:
                 by_rep[op_id] = {
                     "operator_id": op_id, "username": "(inactive/unknown)", "name": "Inactive or removed representative",
                     "role": "unknown", "is_active": False, "work_queue": 0, "blocked": 0,
-                    "assigned_worked": 0, "assigned_other": 0, "total_owned": 0,
+                    "assigned_worked": 0, "established_relationships": 0,
+                    "disqualified": 0, "restricted": 0, "other_owned": 0,
+                    "total_owned": 0, "oldest_unworked_allocated_at": None,
+                    "oldest_unworked_age_days": None, "last_activity_at": None,
                 }
             count = int(row["count"] or 0)
             by_rep[op_id]["total_owned"] += count
             if key:
                 by_rep[op_id][key] += count
+            else:
+                by_rep[op_id]["other_owned"] += count
+        # Oldest active unworked allocation and most recent activity per rep.
+        oldest_rows = await self.db.fetch(
+            f"""
+            SELECT wa.allocated_to_operator_id AS operator_id, MIN(wa.allocated_at) AS oldest
+            FROM work_allocations wa
+            JOIN {table} c ON c.id = wa.entity_id
+            WHERE wa.entity_type = $2 AND wa.state = 'active'
+              AND c.deleted_at IS NULL AND c.{owner_col} = wa.allocated_to_operator_id
+              AND ($1::TEXT IS NULL OR c.organization_id = $1)
+              AND NOT {evidence_sql(domain, 'c')}
+            GROUP BY wa.allocated_to_operator_id
+            """,
+            org, domain,
+        )
+        now_dt = datetime.now(timezone.utc)
+        for row in oldest_rows:
+            bucket = by_rep.get(row["operator_id"])
+            if not bucket:
+                continue
+            bucket["oldest_unworked_allocated_at"] = row["oldest"]
+            parsed = None
+            try:
+                parsed = datetime.fromisoformat(str(row["oldest"]).replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+            except Exception:
+                parsed = None
+            if parsed:
+                bucket["oldest_unworked_age_days"] = round(max(0.0, (now_dt - parsed).total_seconds() / 86400.0), 1)
+        activity_rows = await self.db.fetch(
+            f"""
+            SELECT c.{owner_col} AS operator_id, MAX(cl.created_at) AS last_activity
+            FROM call_logs cl
+            JOIN {table} c ON c.id = cl.{cfg['call_col']}
+            WHERE c.deleted_at IS NULL AND c.{owner_col} IS NOT NULL
+              AND ($1::TEXT IS NULL OR c.organization_id = $1)
+            GROUP BY c.{owner_col}
+            """,
+            org,
+        )
+        for row in activity_rows:
+            bucket = by_rep.get(row["operator_id"])
+            if bucket:
+                bucket["last_activity_at"] = row["last_activity"]
         items = list(by_rep.values())
+        total_fields = (
+            "work_queue", "blocked", "assigned_worked", "established_relationships",
+            "disqualified", "restricted", "other_owned", "total_owned",
+        )
         return {
             "domain": domain,
             "items": items,
             "total": len(items),
-            "totals": {
-                "work_queue": sum(i["work_queue"] for i in items),
-                "blocked": sum(i["blocked"] for i in items),
-                "assigned_worked": sum(i["assigned_worked"] for i in items),
-                "total_owned": sum(i["total_owned"] for i in items),
-            },
+            "totals": {field: sum(int(i.get(field) or 0) for i in items) for field in total_fields},
         }
+
+    async def workload_contacts(
+        self, *, current_user: dict, domain: str, operator_id: str,
+        bucket: Optional[str] = None, search: Optional[str] = None,
+    ) -> dict:
+        """Manager drill-down for one representative's workload bucket."""
+        self._require_allocation_enabled()
+        self._require_manager_or_admin(current_user)
+        domain = normalize_domain(domain)
+        self._require_domain_access(current_user, domain)
+        org = current_user.get("organization_id")
+        cfg = ENTITY_CONFIG[domain]
+        bucket_map = {
+            "work_queue": "assigned_unworked_ready",
+            "blocked": "assigned_unworked_blocked",
+            "assigned_worked": "assigned_worked",
+            "established_relationships": "relationships",
+            "relationships": "relationships",
+            "disqualified": "disqualified",
+            "restricted": "restricted",
+        }
+        target_state = bucket_map.get((bucket or "total_owned").strip().lower())
+        base = contact_row_sql(domain, "c")
+        params: list[Any] = [operator_id]
+        where = ["q.owner_operator_id = $1"]
+        if org:
+            params.append(org)
+            where.append(f"q.organization_id = ${len(params)}")
+        if target_state:
+            params.append(target_state)
+            where.append(f"q.inventory_state = ${len(params)}")
+        if search and search.strip():
+            params.append(f"%{search.strip().lower()}%")
+            idx = len(params)
+            where.append(
+                f"(LOWER(COALESCE(q.name,'')) LIKE ${idx} OR COALESCE(q.phone,'') LIKE ${idx} OR LOWER(COALESCE(q.email,'')) LIKE ${idx})"
+            )
+        rows = await self.db.fetch(
+            f"""
+            SELECT q.* FROM ({base}) q
+            WHERE {' AND '.join(where)}
+            ORDER BY (q.allocated_at IS NULL), q.allocated_at ASC NULLS LAST,
+                     COALESCE(q.last_attempt_at, q.created_at) ASC
+            LIMIT 500
+            """,
+            *params,
+        )
+        items = []
+        for row in rows:
+            row = dict(row)
+            owner_name = " ".join(
+                p for p in [row.get("owner_first_name"), row.get("owner_last_name")] if p
+            ).strip() or row.get("owner_username")
+            items.append({
+                "id": row["id"],
+                "name": row.get("name"),
+                "phone": row.get("phone"),
+                "email": row.get("email"),
+                "city": row.get("city"),
+                "state": row.get("state"),
+                "status": row.get("status"),
+                "acquisition_source": row.get("acquisition_source"),
+                "acquisition_method": row.get("acquisition_method"),
+                "owner_operator_id": row.get("owner_operator_id") or operator_id,
+                "owner_username": row.get("owner_username"),
+                "owner_name": owner_name,
+                "original_campaign_list_id": row.get("original_campaign_list_id"),
+                "created_at": row.get("created_at"),
+                "allocated_at": row.get("allocated_at"),
+                "last_attempt_at": row.get("last_attempt_at") or row.get("last_completed_attempt_at"),
+                "first_outreach_completed_at": row.get("first_outreach_completed_at"),
+                "last_completed_outcome": row.get("last_completed_outcome"),
+                "no_contact_attempt_count": int(row.get("no_contact_attempt_count") or 0),
+                "inventory_state": row.get("inventory_state"),
+                "exclusion_reason": row.get("exclusion_reason"),
+            })
+        return {"domain": domain, "operator_id": operator_id, "bucket": bucket or "total_owned", "items": items, "total": len(items)}
 
     async def list_needs_attention(self, *, current_user: dict, domain: str) -> dict:
         """Owned contacts flagged under inactive owners (management view)."""
@@ -1358,6 +1744,7 @@ class InventoryService:
             f"""
             SELECT q.* FROM ({base}) q
             JOIN operators o ON o.id = q.owner_operator_id
+                             AND (o.organization_id = q.organization_id OR o.organization_id IS NULL)
             WHERE q.owner_operator_id IS NOT NULL AND o.is_active = 0
               AND ($1::TEXT IS NULL OR q.organization_id = $1)
             ORDER BY q.created_at ASC NULLS LAST, q.id ASC
@@ -1571,10 +1958,11 @@ class InventoryService:
             ):
                 rep_bucket(row["op"])["opportunities_progressed"] += int(row["count"] or 0)
 
-        # Source performance
+        # Source performance — normalize equivalent labels (manual/Manual,
+        # whitespace/underscore differences) before grouping.
         source_rows = await self.db.fetch(
             f"""
-            SELECT {cfg['source_expr']} AS source,
+            SELECT LOWER(TRIM(REPLACE({cfg['source_expr']}, '_', ' '))) AS source,
                    COUNT(*) AS contacts,
                    COUNT(*) FILTER (WHERE {state_sql} = 'available') AS available,
                    COUNT(*) FILTER (WHERE c.{owner_col} IS NOT NULL) AS assigned,
@@ -1582,7 +1970,7 @@ class InventoryService:
                    COUNT(*) FILTER (WHERE {established_condition(domain, 'c')}) AS relationships
             FROM {table} c
             WHERE c.deleted_at IS NULL AND ($1::TEXT IS NULL OR c.organization_id = $1)
-            GROUP BY {cfg['source_expr']}
+            GROUP BY LOWER(TRIM(REPLACE({cfg['source_expr']}, '_', ' ')))
             ORDER BY contacts DESC
             """,
             org,
@@ -1721,7 +2109,7 @@ class InventoryService:
                     f"SELECT id, organization_id, {cfg['owner_col']} AS owner_id, deleted_at FROM {table} WHERE id = $1",
                     entity_id,
                 )
-                if not row or row["deleted_at"] or (org and row["organization_id"] not in (org, None)):
+                if not row or row["deleted_at"] or (org and row["organization_id"] != org):
                     skipped.append({"entity_id": entity_id, "reason": "not_found"})
                     continue
                 if row["owner_id"]:

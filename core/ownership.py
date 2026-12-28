@@ -238,7 +238,7 @@ _ENTITY_CONTEXT_SQL = {
     """,
     ENTITY_BUYER: """
         SELECT organization_id, original_campaign_list_id, list_id,
-               COALESCE(relationship_status, connection_status, 'Cold') AS relationship_status,
+               COALESCE(relationship_status, 'Cold') AS relationship_status,
                0 AS buyer_intent
         FROM buyers WHERE id = $1
     """,

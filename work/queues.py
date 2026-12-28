@@ -24,16 +24,19 @@ from dialer.eligibility_policy import (
 )
 from inventory.eligibility import (
     ENTITY_CONFIG,
+    active_hold_sql,
     available_sql,
     buyer_cold_eligible_sql,
     cold_condition,
     contact_row_sql,
     contactable_phone_sql,
+    completed_outreach_sql,
     disqualified_condition,
     established_condition,
     evidence_sql,
     maintenance_ready_sql,
     normalize_domain,
+    pending_event_sql,
     ready_core_sql,
     restricted_sql,
 )
@@ -82,9 +85,10 @@ def queue_key(queue: str) -> str:
 def normalize_queue_name(value: str) -> str:
     from urllib.parse import unquote
 
-    cleaned = unquote(str(value or "")).strip().lower().replace("-", "_").replace(" ", "_")
-    if cleaned.startswith("work:"):
-        cleaned = cleaned[5:]
+    raw = unquote(str(value or "")).strip()
+    if raw.lower().startswith("work:"):
+        raw = raw[5:]
+    cleaned = raw.split(":", 1)[0].strip().lower().replace("-", "_").replace(" ", "_")
     aliases = {
         "my_work": "work_queue",
         "my_work_queue": "work_queue",
@@ -106,6 +110,55 @@ def normalize_queue_name(value: str) -> str:
         "notinterested": "not_interested",
     }
     return aliases.get(cleaned, cleaned)
+
+
+def encode_work_queue_key(queue: str, filters: Optional[dict] = None) -> str:
+    """Encode an optional filter scope into the synthetic queue key so the
+    same scope is enforced by selection, eligibility summary and pre-dispatch."""
+    import base64
+    import json
+
+    q = normalize_queue_name(queue)
+    base = f"{WORK_QUEUE_PREFIX}{q}"
+    cleaned = {}
+    if isinstance(filters, dict):
+        for key, value in filters.items():
+            if value is None or value == "" or value == [] or value == {}:
+                continue
+            if isinstance(value, str):
+                value = value.strip()
+                if not value:
+                    continue
+            cleaned[key] = value
+    if not cleaned:
+        return base
+    payload = base64.urlsafe_b64encode(
+        json.dumps(cleaned, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    return f"{base}:{payload}"
+
+
+def decode_work_queue_key(value: Optional[str]) -> tuple[str, dict]:
+    import base64
+    import json
+    from urllib.parse import unquote
+
+    q = normalize_queue_name(value or "")
+    if not value:
+        return q, {}
+    raw = unquote(str(value)).strip()
+    if raw.lower().startswith("work:"):
+        raw = raw[5:]
+    parts = raw.split(":", 1)
+    if len(parts) < 2 or not parts[1]:
+        return q, {}
+    payload = parts[1]
+    payload += "=" * (-len(payload) % 4)
+    try:
+        decoded = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8"))
+        return q, decoded if isinstance(decoded, dict) else {}
+    except Exception:
+        return q, {}
 
 
 def is_work_queue_key(list_id: Optional[str]) -> bool:
@@ -193,10 +246,21 @@ def queue_condition_sql(
             AND ws.manual_call_again_at IS NULL
             AND ws.parked_at IS NULL
             AND NOT {restricted_sql(entity, 'c')}
+            AND NOT {pending_event_sql(entity, 'c')}
+            AND {active_hold_sql(entity, 'c')}
+            AND NOT EXISTS (
+                SELECT 1 FROM communication_obligations co_decision
+                WHERE co_decision.contact_type = '{entity}' AND co_decision.contact_id = c.id
+                  AND (
+                    (co_decision.kind = 'callback' AND co_decision.state IN ('needs_callback','scheduled'))
+                    OR (co_decision.kind = 'message_response' AND co_decision.state = 'needs_response')
+                  )
+            )
             AND (
                 (COALESCE(ws.no_contact_attempt_count, 0) >= {NO_CONTACT_ATTEMPT_CAP}
                  AND ws.last_completed_outcome IN ({NO_CONTACT_OUTCOMES_SQL}))
-                OR ws.last_completed_outcome IN ('legacy_worked','wrong_number')
+                OR ws.last_completed_outcome IN
+                   ('legacy_worked','wrong_number','brief_contact','productive_conversation')
             )
         )"""
 
@@ -317,6 +381,37 @@ def queue_from_clause(entity: str) -> str:
     """
 
 
+async def _filter_ids_with_sql(conn, *, entity: str, ids: list[str], filters: Optional[dict], organization_id: Optional[str]) -> list[str]:
+    if not ids:
+        return []
+    from work.filters import work_filter_sql
+
+    if not filters:
+        return ids
+    params: list[Any] = [ids]
+
+    def ph(value):
+        params.append(value)
+        return f"${len(params)}"
+
+    clauses = work_filter_sql(entity, "c", filters, ph)
+    if organization_id:
+        clauses.append(f"c.organization_id = {ph(organization_id)}")
+    if not clauses:
+        return ids
+    rows = await conn.fetch(
+        f"""
+        SELECT c.id FROM {ENTITY_CONFIG[entity]['table']} c
+        LEFT JOIN contact_work_state ws
+          ON ws.entity_type = '{entity}' AND ws.entity_id = c.id
+        WHERE c.id = ANY($1::TEXT[]) AND {' AND '.join(clauses)}
+        """,
+        *params,
+    )
+    allowed = {r["id"] for r in rows}
+    return [cid for cid in ids if cid in allowed]
+
+
 async def count_queue(
     conn,
     *,
@@ -327,7 +422,22 @@ async def count_queue(
     now_iso: str,
     horizon_iso: str,
     ready_only: bool = False,
+    filters: Optional[dict] = None,
 ) -> int:
+    q = normalize_queue_name(queue)
+    if q in ("followups_due", "overdue"):
+        from work.commitments import collect_commitments
+        from datetime import datetime
+
+        result = await collect_commitments(
+            conn, entity=entity, organization_id=organization_id,
+            operator_id=operator_id, now=datetime.fromisoformat(now_iso),
+        )
+        rows = result["overdue" if q == "overdue" else "due"]
+        ids = [r["entity_id"] for r in rows]
+        if filters:
+            ids = await _filter_ids_with_sql(conn, entity=entity, ids=ids, filters=filters, organization_id=organization_id)
+        return len(ids)
     params: list[Any] = []
 
     def ph(value):
@@ -335,14 +445,19 @@ async def count_queue(
         return f"${len(params)}"
 
     cond = queue_condition_sql(
-        entity, queue, ph=ph, operator_id=operator_id,
+        entity, q, ph=ph, operator_id=operator_id,
         now_iso=now_iso, horizon_iso=horizon_iso, ready_only=ready_only,
     )
-    org_sql = ""
     if organization_id:
-        org_sql = f" AND c.organization_id = {ph(organization_id)}"
+        cond += f" AND c.organization_id = {ph(organization_id)}"
+    if filters:
+        from work.filters import work_filter_sql
+
+        extra = work_filter_sql(entity, "c", filters, ph)
+        if extra:
+            cond += " AND " + " AND ".join(extra)
     value = await conn.fetchval(
-        f"SELECT COUNT(*) {queue_from_clause(entity)} WHERE {cond} {org_sql}",
+        f"SELECT COUNT(*) {queue_from_clause(entity)} WHERE {cond}",
         *params,
     )
     return int(value or 0)
@@ -406,7 +521,23 @@ async def list_queue_contact_ids(
     page: int,
     per_page: int,
     ready_only: bool = False,
+    filters: Optional[dict] = None,
 ) -> tuple[list[str], int]:
+    q = normalize_queue_name(queue)
+    if q in ("followups_due", "overdue"):
+        from work.commitments import collect_commitments
+        from datetime import datetime
+
+        result = await collect_commitments(
+            conn, entity=entity, organization_id=organization_id,
+            operator_id=operator_id, now=datetime.fromisoformat(now_iso),
+        )
+        rows = result["overdue" if q == "overdue" else "due"]
+        ids = [r["entity_id"] for r in rows]
+        if filters:
+            ids = await _filter_ids_with_sql(conn, entity=entity, ids=ids, filters=filters, organization_id=organization_id)
+        start = (page - 1) * per_page
+        return ids[start:start + per_page], len(ids)
     params: list[Any] = []
 
     def ph(value):
@@ -414,11 +545,17 @@ async def list_queue_contact_ids(
         return f"${len(params)}"
 
     cond = queue_condition_sql(
-        entity, queue, ph=ph, operator_id=operator_id,
+        entity, q, ph=ph, operator_id=operator_id,
         now_iso=now_iso, horizon_iso=horizon_iso, ready_only=ready_only,
     )
     if organization_id:
         cond += f" AND c.organization_id = {ph(organization_id)}"
+    if filters:
+        from work.filters import work_filter_sql
+
+        extra = work_filter_sql(entity, "c", filters, ph)
+        if extra:
+            cond += " AND " + " AND ".join(extra)
     total = await conn.fetchval(
         f"SELECT COUNT(*) {queue_from_clause(entity)} WHERE {cond}", *params
     ) or 0
@@ -451,6 +588,7 @@ async def select_next_work_queue_contact(
     exclude_ids: list[str],
     now_iso: str,
     horizon_iso: str,
+    filters: Optional[dict] = None,
 ) -> Optional[dict]:
     q = normalize_queue_name(queue)
     if q not in DIALER_QUEUES:
@@ -469,6 +607,12 @@ async def select_next_work_queue_contact(
         cond += f" AND c.organization_id = {ph(organization_id)}"
     if exclude_ids:
         cond += f" AND NOT (c.id = ANY({ph([str(x) for x in exclude_ids])}::TEXT[]))"
+    if filters:
+        from work.filters import work_filter_sql
+
+        extra = work_filter_sql(entity, "c", filters, ph)
+        if extra:
+            cond += " AND " + " AND ".join(extra)
     row = await conn.fetchrow(
         f"""
         SELECT c.*
@@ -496,6 +640,7 @@ async def contact_matches_work_queue(
     operator_id: str,
     now_iso: str,
     horizon_iso: str,
+    filters: Optional[dict] = None,
 ) -> bool:
     q = normalize_queue_name(queue)
     if q not in DIALER_QUEUES:
@@ -513,6 +658,12 @@ async def contact_matches_work_queue(
     cond += f" AND c.id = {ph(entity_id)}"
     if organization_id:
         cond += f" AND c.organization_id = {ph(organization_id)}"
+    if filters:
+        from work.filters import work_filter_sql
+
+        extra = work_filter_sql(entity, "c", filters, ph)
+        if extra:
+            cond += " AND " + " AND ".join(extra)
     found = await conn.fetchval(
         f"SELECT 1 {queue_from_clause(entity)} WHERE {cond} LIMIT 1",
         *params,

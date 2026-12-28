@@ -49,6 +49,9 @@ RETRY_EXEMPT_OUTCOMES = (
     "not_interested",
     "do_not_contact",
     "wrong_number",
+    # Provider/technical failures must not start or extend the retry window;
+    # they are retried from the ready Work Queue.
+    "failed",
 )
 
 RETRY_EXEMPT_DISPOSITIONS_SQL = ", ".join(f"'{v}'" for v in RETRY_EXEMPT_DISPOSITIONS)
@@ -108,8 +111,12 @@ def is_retry_exempt_list(list_id: Optional[str]) -> bool:
         return False
     if list_id in RETRY_EXEMPT_LIST_IDS:
         return True
-    # Phase 3 synthetic work queues: only Call Again is retry-exempt.
-    return str(list_id) == "work:call_again" or str(list_id) == "work:call-again"
+    # Phase 3 synthetic work queues: only Call Again is retry-exempt. Queue
+    # keys may encode a filter payload after a second colon.
+    from urllib.parse import unquote
+
+    raw = unquote(str(list_id)).strip().lower()
+    return raw.startswith("work:call_again") or raw.startswith("work:call-again")
 
 
 def retry_restriction_sql(

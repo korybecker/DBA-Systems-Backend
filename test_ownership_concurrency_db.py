@@ -440,8 +440,9 @@ def test_retry_protection_after_unsuccessful_call():
             )
             assert blocked is None
 
-            # After the retry interval, a legitimate future attempt resolves.
-            old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+            # After the canonical retry interval (240 minutes default), a
+            # legitimate future attempt resolves.
+            old = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat()
             await conn.execute(
                 "UPDATE call_logs SET created_at = $1 WHERE id = $2",
                 old, f"cl-{fx.tag}",

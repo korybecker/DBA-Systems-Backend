@@ -90,6 +90,19 @@ async def list_inventory_representatives(
         raise _problem(exc, "/api/inventory/representatives")
 
 
+@router.get("/capacity", summary="Remaining personal active-unworked allocation capacity")
+async def get_inventory_capacity(
+    request: Request,
+    domain: Literal["agent", "buyer", "lead"] = Query("agent"),
+    current_user: dict = Depends(get_current_user),
+):
+    service = InventoryService(get_db(request))
+    try:
+        return await service.get_capacity(current_user=current_user, domain=domain)
+    except InventoryError as exc:
+        raise _problem(exc, "/api/inventory/capacity")
+
+
 @router.get(
     "/campaigns",
     response_model=CampaignListResponse,
@@ -199,6 +212,7 @@ async def allocate_inventory(
             campaign_id=data.campaign_id,
             count=data.count,
             entity_id=data.entity_id,
+            entity_ids=data.entity_ids,
             target_operator_id=data.target_operator_id,
             filters=data.filters,
             idempotency_key=data.idempotency_key,
@@ -291,6 +305,28 @@ async def get_inventory_attribution(
         return await service.attribution_summary(current_user=current_user, domain=domain)
     except InventoryError as exc:
         raise _problem(exc, "/api/inventory/attribution")
+
+
+@router.get(
+    "/workload/contacts",
+    summary="Manager drill-down of one representative's workload contacts",
+)
+async def get_inventory_workload_contacts(
+    request: Request,
+    operator_id: str = Query(...),
+    domain: Literal["agent", "buyer", "lead"] = Query("agent"),
+    bucket: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    current_user: dict = Depends(get_current_user),
+):
+    service = InventoryService(get_db(request))
+    try:
+        return await service.workload_contacts(
+            current_user=current_user, domain=domain, operator_id=operator_id,
+            bucket=bucket, search=search,
+        )
+    except InventoryError as exc:
+        raise _problem(exc, "/api/inventory/workload/contacts")
 
 
 @router.get(

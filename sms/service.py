@@ -2051,23 +2051,19 @@ class SmsService:
             origin="manual",
             actor=actor,
         )
-        # Phase 3C: confirmed individual outbound SMS counts as initial
-        # outreach; failed/undelivered sends do not. Batch sends use a
-        # separate path and are intentionally excluded.
+        # Phase 3 correction: only confirmed 1:1 sent/delivered SMS count as
+        # initial outreach. Queued/accepted/failed/undelivered and bulk or
+        # automated messages never contribute; status webhooks reconcile later
+        # transitions through the same ledger key.
         try:
-            status_value = str((result or {}).get("status") or "").lower()
-            if status_value not in ("failed", "undelivered"):
-                message_id = (result or {}).get("message_id") or (result or {}).get("id")
-                if message_id and kind in ("agent", "buyer", "prospect", "lead") and entity_id:
-                    from work.state import record_individual_sms_outreach
-                    entity_type = "lead" if kind in ("prospect", "lead") else kind
-                    await record_individual_sms_outreach(
-                        self.db,
-                        entity_type=entity_type,
-                        entity_id=entity_id,
-                        organization_id=organization_id,
-                        source_key=f"sms-out:{message_id}",
-                    )
+            if result and result.get("id"):
+                from work.state import reconcile_sms_message_work_state
+                await reconcile_sms_message_work_state(
+                    self.db,
+                    message=result,
+                    provider_status=result.get("provider_status"),
+                    normalized_status=result.get("status"),
+                )
         except Exception:
             # Never fail an already-delivered SMS because derived state failed.
             pass
@@ -4203,6 +4199,15 @@ class SmsService:
         updated["provider_status"] = raw
         updated["error_code"] = None if normalized == "delivered" else (error_code or row.get("error_code"))
         updated["status_updated_at"] = now
+
+        try:
+            from work.state import reconcile_sms_message_work_state
+            await reconcile_sms_message_work_state(
+                self.db, message=updated, provider_status=raw,
+                normalized_status=normalized, occurred_at=now,
+            )
+        except Exception:
+            logger.debug("Failed to reconcile SMS work state", exc_info=True)
 
         if normalized == "failed":
             if row.get("operator_id"):

@@ -103,7 +103,7 @@ async def cleanup(conn: asyncpg.Connection) -> None:
     await conn.execute("DELETE FROM events WHERE id LIKE $1", like)
     await conn.execute("DELETE FROM contact_meaningful_interactions WHERE id LIKE $1 OR entity_id LIKE $1", like)
     await conn.execute("DELETE FROM call_logs WHERE id LIKE $1 OR call_sid LIKE $2", like, "CA-phase3-qa-%")
-    await conn.execute("DELETE FROM contact_reservations WHERE id LIKE $1", like)
+    await conn.execute("DELETE FROM contact_reservations WHERE id LIKE $1 OR entity_id LIKE $1", like)
     await conn.execute("DELETE FROM relationship_status_history WHERE entity_id LIKE $1", like)
     await conn.execute("DELETE FROM relationship_ownership_history WHERE entity_id LIKE $1 OR operation_id LIKE $1", like)
     await conn.execute("DELETE FROM work_state_call_events WHERE entity_id LIKE $1 OR source_key LIKE $1", like)
@@ -684,7 +684,7 @@ async def main() -> None:
                 "password_source": "SEED_ADMIN_PASSWORD in backend/.env.test",
             },
             "continuous_allocation_org_enabled": True,
-            "how_to_test": "Login admin; open Shared Inventory -> Agents -> Nashville Zillow campaign; Pull Contacts or Allocate 1 & Dial; open My Work; open Workload as admin/manager; open Team -> Deactivate shows return-untouched option.",
+            "how_to_test": "Login admin; open Shared Inventory -> Agents -> Nashville Zillow campaign; Pull Contacts, Pull Selected or Pull & Dial; open My Work; open Workload as admin/manager; open Team -> Deactivate shows return-untouched option.",
         }, indent=2))
     finally:
         await conn.close()
