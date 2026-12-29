@@ -141,6 +141,8 @@ class Seed:
                 ("communication_suppressions", "organization_id"),
                 ("communication_consents", "organization_id"),
                 ("organization_communication_numbers", "organization_id"),
+                ("contact_reservations", "organization_id"),
+                ("active_call_sessions", "organization_id"),
                 ("buyer_markets", "organization_id"),
                 ("leads", "organization_id"),
                 ("buyers", "organization_id"),
