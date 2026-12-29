@@ -155,6 +155,8 @@ class AuthService:
         if not await anyio.to_thread.run_sync(
             AuthService.verify_password, password, operator["password_hash"]
         ):
+            # Operator UUID only; never log passwords, hashes, or tokens.
+            # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
             logger.warning("LOGIN FAILED: credential mismatch for operator %s", operator["id"])
             return None
 
@@ -182,7 +184,7 @@ class AuthService:
                 o.training_requalification_required,
                 TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name,
                 o.prospect_dialer_access, o.agent_dialer_access,
-                o.buyer_dialer_access,
+                o.buyer_dialer_access, o.receives_inbound_calls,
                 org.name AS organization_name, org.is_approved AS organization_is_approved,
                 COALESCE(org.is_demo, 0) AS organization_is_demo
             FROM operators o

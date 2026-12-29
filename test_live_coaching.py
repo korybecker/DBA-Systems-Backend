@@ -271,6 +271,23 @@ class MockDB:
                     "voicemail_tts_message", DEFAULT_VOICEMAIL_TTS_MESSAGE
                 ),
             }
+        # Phase 2A entity snapshot helper.
+        if "relationship_owner_operator_id" in q and (
+            "FROM leads l LEFT JOIN agents la" in q
+            or "FROM agents WHERE id = $1" in q
+            or "FROM buyers WHERE id = $1" in q
+        ):
+            if "FROM leads l" in q:
+                lead = self.leads.get(str(params[0]))
+                if not lead:
+                    return None
+                return {
+                    "organization_id": lead.get("organization_id"),
+                    "relationship_owner_operator_id": None,
+                    "contact_phone": lead.get("owner_phone"),
+                    "contact_name": lead.get("owner_name") or lead.get("address"),
+                }
+            return None
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetchval(self, query, *params):

@@ -125,6 +125,13 @@ class MockDB:
                         "operator_id": row.get("operator_id"),
                     }
             return None
+        # Phase 2A entity snapshot helper (no entity fixtures here).
+        if "relationship_owner_operator_id" in q and (
+            "FROM leads l LEFT JOIN agents la" in q
+            or "FROM agents WHERE id = $1" in q
+            or "FROM buyers WHERE id = $1" in q
+        ):
+            return None
         # org-guard lookup for the attribution tenant check (no org on test rows)
         if "SELECT organization_id FROM" in q:
             return None
@@ -197,6 +204,9 @@ def test_token_endpoint_returns_mock_when_unconfigured(client, auth_headers):
     body = resp.json()
     assert body["mock"] is True
     assert body["expires_in"] > 0
+    # Test-only assertion on the mock-mode token payload; production callers
+    # always verify JWTs through core/auth.py.
+    # nosemgrep: python.jwt.security.unverified-jwt-decode.unverified-jwt-decode
     decoded = jwt.decode(body["token"], options={"verify_signature": False})
     assert decoded["mock"] is True
     assert decoded["sub"] == "admin"

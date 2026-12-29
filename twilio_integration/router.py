@@ -609,6 +609,7 @@ async def attribute_inbound_call(
         call_sid=req.call_sid,
         operator_id=current_user.get("username"),
         organization_id=current_user.get("organization_id"),
+        operator_uuid=current_user.get("operator_id"),
     )
     if result is None:
         raise not_found("Call log entry not found.", instance=request.url.path)
@@ -768,7 +769,9 @@ async def get_recording_audio(
     #     rules — organization boundary, domain scope (prospect/agent/buyer)
     #     and employee/manager/admin call-ownership scoping.
     log_row = await db.fetchrow(
-        "SELECT lead_id, agent_id, buyer_id, operator_id FROM call_logs WHERE recording_sid = $1",
+        "SELECT lead_id, agent_id, buyer_id, operator_id, organization_id, "
+        "initiated_by_operator_id, answered_by_operator_id "
+        "FROM call_logs WHERE recording_sid = $1",
         recording_sid,
     )
     if log_row is None:
@@ -777,6 +780,14 @@ async def get_recording_audio(
             instance=f"/api/twilio/recordings/{recording_sid}/audio",
         )
     log = dict(log_row)
+    is_unlinked = not any(log.get(k) for k in ("lead_id", "agent_id", "buyer_id"))
+    if is_unlinked and identity.get("role") != ROLE_ADMIN:
+        # Communication assignment or a historical operator tag does not grant
+        # access to unknown/unlinked recordings; they require admin review.
+        raise not_found(
+            detail="Recording not found or not available.",
+            instance=f"/api/twilio/recordings/{recording_sid}/audio",
+        )
     if log.get("buyer_id") and not has_buyer_access(identity):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -812,6 +823,12 @@ async def get_recording_audio(
         )
     caller_org = identity.get("organization_id")
     if caller_org:
+        log_org = log.get("organization_id")
+        if log_org and log_org != caller_org:
+            raise not_found(
+                detail="Recording not found or not available.",
+                instance=f"/api/twilio/recordings/{recording_sid}/audio",
+            )
         entity_table = (
             "leads" if log.get("lead_id") else
             "agents" if log.get("agent_id") else
@@ -829,6 +846,14 @@ async def get_recording_audio(
                     detail="Recording not found or not available.",
                     instance=f"/api/twilio/recordings/{recording_sid}/audio",
                 )
+        elif identity.get("role") == ROLE_ADMIN:
+            # Unknown/unlinked admin review requires a verifiable tenant match;
+            # org admins must not fall through to cross-org unlinked audio.
+            if not log_org:
+                raise not_found(
+                    detail="Recording not found or not available.",
+                    instance=f"/api/twilio/recordings/{recording_sid}/audio",
+                )
     if identity["role"] != ROLE_ADMIN:
         allowed_ids = await get_scoped_operator_ids(identity, db)
         if allowed_ids is not None:
@@ -841,7 +866,11 @@ async def get_recording_audio(
                 allowed_usernames = {
                     dict(r).get("username") for r in username_rows if r.get("username")
                 }
-            if log.get("operator_id") not in allowed_usernames:
+            uuid_allowed = (
+                log.get("initiated_by_operator_id") in set(allowed_ids)
+                or log.get("answered_by_operator_id") in set(allowed_ids)
+            )
+            if not uuid_allowed and log.get("operator_id") not in allowed_usernames:
                 raise not_found(
                     detail="Recording not found or not available.",
                     instance=f"/api/twilio/recordings/{recording_sid}/audio",

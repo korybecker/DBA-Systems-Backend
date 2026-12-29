@@ -33,6 +33,7 @@ from loi.router import router as loi_router
 from agents.router import router as agents_router
 from dashboard.router import router as dashboard_router
 from communications.router import router as communications_router
+from calls.router import router as calls_router
 from prospects.router import router as prospects_router
 from app_calendar.router import router as calendar_router
 from markets.router import router as markets_router
@@ -305,6 +306,7 @@ app.include_router(loi_router)
 app.include_router(agents_router)
 app.include_router(dashboard_router)
 app.include_router(communications_router)
+app.include_router(calls_router)
 app.include_router(prospects_router)
 app.include_router(calendar_router)
 app.include_router(markets_router)

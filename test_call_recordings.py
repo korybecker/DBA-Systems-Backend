@@ -261,6 +261,29 @@ class MockDB:
         if "SELECT organization_id FROM leads WHERE id = $1" in q:
             lead = self.leads.get(str(params[0]))
             return {"organization_id": lead.get("organization_id")} if lead else None
+        # Phase 2A entity snapshot helper (lead + linked agent owner).
+        if "FROM leads l LEFT JOIN agents la" in q and "relationship_owner_operator_id" in q:
+            lead = self.leads.get(str(params[0]))
+            if not lead:
+                return None
+            return {
+                "organization_id": lead.get("organization_id"),
+                "relationship_owner_operator_id": None,
+                "contact_phone": lead.get("owner_phone"),
+                "contact_name": lead.get("owner_name") or lead.get("address"),
+            }
+        if "relationship_owner_operator_id" in q and "FROM agents WHERE id = $1" in q:
+            agent = self.agents.get(str(params[0]))
+            if not agent:
+                return None
+            return {
+                "organization_id": agent.get("organization_id"),
+                "relationship_owner_operator_id": None,
+                "contact_phone": agent.get("phone"),
+                "contact_name": agent.get("full_name"),
+            }
+        if "relationship_owner_operator_id" in q and "FROM buyers WHERE id = $1" in q:
+            return None
         if "SELECT organization_id FROM agents WHERE id = $1" in q or (
             "SELECT organization_id, list_id FROM agents WHERE id = $1" in q
         ):
@@ -505,6 +528,15 @@ class MockDB:
                 "deleted_at": None,
             }
             return "INSERT 0 1"
+        # Phase 2A missed/busy fallback snapshot update.
+        if q.startswith("UPDATE call_logs SET disposition = $1, provider_status = $2"):
+            sid = str(params[13])
+            row = self.call_logs.get(sid)
+            if row is None:
+                return "UPDATE 0"
+            row["disposition"] = params[0]
+            row["provider_status"] = params[1]
+            return "UPDATE 1"
         # handle_voice_fallback: known entity -> move to a callbacks list.
         if q.startswith("UPDATE leads SET list_id = $2"):
             lead = self.leads.get(str(params[0]))
@@ -534,7 +566,7 @@ class MockDB:
                 row["buyer_id"] = params[5]
             return "UPDATE 1"
         # handle_recording fallback insert (browser row was missing).
-        if q.startswith("INSERT INTO call_logs"):
+        if q.startswith("INSERT INTO call_logs") and "recording_sid" in q:
             sid = str(params[1])
             row = self.call_logs.get(sid)
             if row is None:
@@ -555,6 +587,20 @@ class MockDB:
             row["recording_url"] = params[7]
             if row.get("operator_id") is None:
                 row["operator_id"] = params[8]
+            return "INSERT 0 1"
+        # Phase 2A call log inserts (initiation / fallback).
+        if q.startswith("INSERT INTO call_logs"):
+            sid = str(params[1])
+            row = self.call_logs.get(sid)
+            if row is None:
+                row = {
+                    "call_sid": sid, "recording_sid": None,
+                    "recording_url": None, "duration": 0,
+                    "lead_id": None, "agent_id": None, "buyer_id": None,
+                    "direction": "outbound", "operator_id": None,
+                    "disposition": None,
+                }
+                self.call_logs[sid] = row
             return "INSERT 0 1"
         # Real talk-time capture (handle_customer_call_status for outbound,
         # handle_voice_fallback for an answered inbound call): record the

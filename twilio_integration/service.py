@@ -745,6 +745,74 @@ class CallService:
         """
         return await ContactGuard(self.db).resolve(to_number)
 
+    async def _operator_uuid(
+        self, db, operator_ref: str | None, organization_id: str | None = None
+    ) -> str | None:
+        """Resolve a username-or-UUID operator reference to its stable UUID."""
+        if not operator_ref:
+            return None
+        row = await db.fetchrow(
+            """
+            SELECT id FROM operators
+            WHERE (id = $1 OR LOWER(username) = LOWER($1))
+              AND deleted_at IS NULL
+              AND ($2::TEXT IS NULL OR organization_id = $2)
+            LIMIT 1
+            """,
+            str(operator_ref),
+            organization_id,
+        )
+        return row.get("id") if row else None
+
+    async def _entity_snapshot(
+        self,
+        db,
+        *,
+        lead_id: str | None = None,
+        agent_id: str | None = None,
+        buyer_id: str | None = None,
+    ) -> dict:
+        """Fetch available factual call snapshot fields for a linked entity."""
+        if agent_id:
+            row = await db.fetchrow(
+                """
+                SELECT organization_id, owner_operator_id AS relationship_owner_operator_id,
+                       phone AS contact_phone, full_name AS contact_name
+                FROM agents WHERE id = $1
+                """,
+                str(agent_id),
+            )
+            return dict(row) if row else {}
+        if buyer_id:
+            row = await db.fetchrow(
+                """
+                SELECT organization_id,
+                       assigned_representative_id AS relationship_owner_operator_id,
+                       phone AS contact_phone, full_name AS contact_name
+                FROM buyers WHERE id = $1
+                """,
+                str(buyer_id),
+            )
+            return dict(row) if row else {}
+        if lead_id:
+            row = await db.fetchrow(
+                """
+                SELECT l.organization_id,
+                       COALESCE(
+                           NULLIF(l.assigned_representative_id, ''),
+                           la.owner_operator_id
+                       ) AS relationship_owner_operator_id,
+                       l.owner_phone AS contact_phone,
+                       COALESCE(NULLIF(l.owner_name, ''), l.address) AS contact_name
+                FROM leads l
+                LEFT JOIN agents la ON la.id = l.agent_id
+                WHERE l.id = $1
+                """,
+                str(lead_id),
+            )
+            return dict(row) if row else {}
+        return {}
+
     async def prepare_outbound_call(
         self,
         lead_id: str | None,
@@ -840,7 +908,7 @@ class CallService:
         if operator_id and (lead_id or agent_id or buyer_id or to_number):
             scope_row = await db.fetchrow(
                 """
-                SELECT role, prospect_dialer_access, agent_dialer_access,
+                SELECT id, role, prospect_dialer_access, agent_dialer_access,
                        buyer_dialer_access, organization_id, is_active
                 FROM operators
                 WHERE (id = $1 OR LOWER(username) = LOWER($1))
@@ -987,18 +1055,63 @@ class CallService:
         if call_sid:
             log_id = str(uuid.uuid4())
             now = datetime.now(timezone.utc).isoformat()
+            snapshot = await self._entity_snapshot(
+                db, lead_id=lead_id, agent_id=agent_id, buyer_id=buyer_id
+            )
+            contact_phone = (
+                snapshot.get("contact_phone")
+                or dial_phone
+                or (entity_row or {}).get("phone")
+                or (entity_row or {}).get("owner_phone")
+            )
+            contact_phone_key = phone_key(contact_phone) if contact_phone else None
+            contact_name_snapshot = (
+                snapshot.get("contact_name")
+                or (entity_row or {}).get("full_name")
+                or (entity_row or {}).get("owner_name")
+                or (entity_row or {}).get("address")
+            )
+            effective_org = (
+                snapshot.get("organization_id")
+                or (entity_row or {}).get("organization_id")
+                or sender_org
+            )
+            initiated_by = (
+                scope_row.get("id") if scope_row else await self._operator_uuid(
+                    db, operator_id, sender_org
+                )
+            )
+            owner_at_call = snapshot.get("relationship_owner_operator_id")
             # Call-log upsert and the agent's last-contacted stamp are one unit
             # of work (a crash between them leaves "Last Contacted" stale on an
             # attempt that did connect).
             async with transaction(db) as conn:
                 await conn.execute("""
-                    INSERT INTO call_logs (id, call_sid, lead_id, agent_id, buyer_id, direction, operator_id, created_at)
-                    VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7)
+                    INSERT INTO call_logs (
+                        id, call_sid, lead_id, agent_id, buyer_id, direction,
+                        operator_id, created_at, organization_id,
+                        contact_phone, contact_phone_key, contact_name_snapshot,
+                        from_phone_key, to_phone_key, provider_status,
+                        initiated_by_operator_id, relationship_owner_operator_id_at_call
+                    )
+                    VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, $8, $9, $10, $11,
+                            $12, $13, 'initiated', $14, $15)
                     ON CONFLICT (call_sid) DO UPDATE
                     SET lead_id = EXCLUDED.lead_id, agent_id = EXCLUDED.agent_id,
                         buyer_id = EXCLUDED.buyer_id,
-                        operator_id = COALESCE(EXCLUDED.operator_id, call_logs.operator_id)
-                """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, str(buyer_id) if buyer_id else None, operator_id, now)
+                        operator_id = COALESCE(EXCLUDED.operator_id, call_logs.operator_id),
+                        organization_id = COALESCE(EXCLUDED.organization_id, call_logs.organization_id),
+                        contact_phone = COALESCE(EXCLUDED.contact_phone, call_logs.contact_phone),
+                        contact_phone_key = COALESCE(EXCLUDED.contact_phone_key, call_logs.contact_phone_key),
+                        contact_name_snapshot = COALESCE(EXCLUDED.contact_name_snapshot, call_logs.contact_name_snapshot),
+                        from_phone_key = COALESCE(EXCLUDED.from_phone_key, call_logs.from_phone_key),
+                        to_phone_key = COALESCE(EXCLUDED.to_phone_key, call_logs.to_phone_key),
+                        initiated_by_operator_id = COALESCE(call_logs.initiated_by_operator_id, EXCLUDED.initiated_by_operator_id),
+                        relationship_owner_operator_id_at_call = COALESCE(
+                            call_logs.relationship_owner_operator_id_at_call,
+                            EXCLUDED.relationship_owner_operator_id_at_call
+                        )
+                """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, str(buyer_id) if buyer_id else None, operator_id, now, effective_org, contact_phone, contact_phone_key, contact_name_snapshot, phone_key(caller_id) if caller_id else None, phone_key(to_number) if to_number else None, initiated_by, owner_at_call)
 
                 # Stamp the agent's "Last Contacted" on every outbound attempt —
                 # the agents list and details modal surface this timestamp.
@@ -1284,11 +1397,28 @@ class CallService:
         if call_sid:
             log_id = str(uuid.uuid4())
             now = datetime.now(timezone.utc).isoformat()
+            snapshot = await self._entity_snapshot(
+                db, lead_id=lead_id, agent_id=agent_id, buyer_id=buyer_id
+            )
+            if not organization_id:
+                organization_id = snapshot.get("organization_id")
+            contact_phone = from_number or snapshot.get("contact_phone")
+            contact_phone_key = phone_key(contact_phone) if contact_phone else None
             await db.execute("""
-                INSERT INTO call_logs (id, call_sid, lead_id, agent_id, buyer_id, direction, created_at)
-                VALUES ($1, $2, $3, $4, $5, 'inbound', $6)
+                INSERT INTO call_logs (
+                    id, call_sid, lead_id, agent_id, buyer_id, direction, created_at,
+                    organization_id, contact_phone, contact_phone_key,
+                    contact_name_snapshot, from_phone_key, to_phone_key,
+                    provider_status, relationship_owner_operator_id_at_call
+                )
+                VALUES ($1, $2, $3, $4, $5, 'inbound', $6, $7, $8, $9, $10, $11, $12,
+                        'ringing', $13)
                 ON CONFLICT (call_sid) DO NOTHING
-            """, log_id, call_sid, lead_id, agent_id, buyer_id, now)
+            """, log_id, call_sid, lead_id, agent_id, buyer_id, now, organization_id,
+                contact_phone, contact_phone_key, snapshot.get("contact_name"),
+                phone_key(from_number) if from_number else None,
+                phone_key(to_number) if to_number else None,
+                snapshot.get("relationship_owner_operator_id"))
 
         # 2b. Offline overflow: when no inbound-call-eligible operator in the
         # caller's org has a live WebRTC device, ring the configured
@@ -1556,10 +1686,14 @@ class CallService:
             if call_sid and duration > 0:
                 await db.execute(
                     """
-                    UPDATE call_logs SET duration = $1
+                    UPDATE call_logs
+                    SET duration = $1,
+                        provider_status = 'completed',
+                        answered_at = COALESCE(answered_at, $3),
+                        ended_at = COALESCE(ended_at, $3)
                     WHERE call_sid = $2 AND COALESCE(duration, 0) < $1
                     """,
-                    duration, call_sid,
+                    duration, call_sid, datetime.now(timezone.utc).isoformat(),
                 )
             return EMPTY_TWIML
 
@@ -1684,6 +1818,84 @@ class CallService:
                             display_name = from_number
                             display_detail = "unknown caller"
                             destination_label = "the Callbacks Unknown list"
+
+                # Persist the missed/busy call result and available factual
+                # snapshots for every caller type. Historically only the
+                # no-from-number branch wrote this disposition, leaving known
+                # missed calls without a result and hiding them from history.
+                if call_sid:
+                    snapshot = await self._entity_snapshot(
+                        conn, lead_id=lead_id, agent_id=agent_id, buyer_id=buyer_id
+                    )
+                    contact_phone = snapshot.get("contact_phone") or from_number
+                    contact_name = snapshot.get("contact_name") or display_name
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    updated = await conn.execute(
+                        """
+                        UPDATE call_logs
+                        SET disposition = $1,
+                            provider_status = $2,
+                            lead_id = COALESCE(lead_id, $3),
+                            agent_id = COALESCE(agent_id, $4),
+                            buyer_id = COALESCE(buyer_id, $5),
+                            organization_id = COALESCE(organization_id, $6),
+                            contact_phone = COALESCE(contact_phone, $7),
+                            contact_phone_key = COALESCE(contact_phone_key, $8),
+                            contact_name_snapshot = COALESCE(contact_name_snapshot, $9),
+                            from_phone_key = COALESCE(from_phone_key, $10),
+                            to_phone_key = COALESCE(to_phone_key, $11),
+                            relationship_owner_operator_id_at_call = COALESCE(
+                                relationship_owner_operator_id_at_call, $12
+                            ),
+                            ended_at = COALESCE(ended_at, $13)
+                        WHERE call_sid = $14
+                        """,
+                        disposition,
+                        disposition,
+                        lead_id,
+                        agent_id,
+                        buyer_id,
+                        snapshot.get("organization_id"),
+                        contact_phone,
+                        phone_key(contact_phone) if contact_phone else None,
+                        contact_name,
+                        phone_key(from_number) if from_number else None,
+                        phone_key(to_number) if to_number else None,
+                        snapshot.get("relationship_owner_operator_id"),
+                        now_iso,
+                        call_sid,
+                    )
+                    if int(str(updated).split()[-1]) == 0:
+                        log_id = str(uuid.uuid4())
+                        await conn.execute(
+                            """
+                            INSERT INTO call_logs (
+                                id, call_sid, lead_id, agent_id, buyer_id, direction,
+                                disposition, created_at, organization_id, contact_phone,
+                                contact_phone_key, contact_name_snapshot,
+                                from_phone_key, to_phone_key, provider_status,
+                                relationship_owner_operator_id_at_call, ended_at
+                            )
+                            VALUES ($1,$2,$3,$4,$5,'inbound',$6,$7,$8,$9,$10,$11,$12,$13,$6,$14,$7)
+                            ON CONFLICT (call_sid) DO UPDATE
+                            SET disposition = EXCLUDED.disposition,
+                                provider_status = EXCLUDED.provider_status
+                            """,
+                            log_id,
+                            call_sid,
+                            lead_id,
+                            agent_id,
+                            buyer_id,
+                            disposition,
+                            now_iso,
+                            snapshot.get("organization_id"),
+                            contact_phone,
+                            phone_key(contact_phone) if contact_phone else None,
+                            contact_name,
+                            phone_key(from_number) if from_number else None,
+                            phone_key(to_number) if to_number else None,
+                            snapshot.get("relationship_owner_operator_id"),
+                        )
             else:
                 display_name = None
                 display_detail = None
@@ -2139,10 +2351,12 @@ class CallService:
         if agent_call_sid and duration > 0:
             await self.db.execute(
                 """
-                UPDATE call_logs SET duration = $1
+                UPDATE call_logs SET duration = $1,
+                    provider_status = 'completed',
+                    ended_at = COALESCE(ended_at, $3)
                 WHERE call_sid = $2 AND COALESCE(duration, 0) < $1
                 """,
-                duration, agent_call_sid,
+                duration, agent_call_sid, datetime.now(timezone.utc).isoformat(),
             )
 
         # The customer leg is done; release the contact reservation. The
@@ -2352,17 +2566,18 @@ class CallService:
         # fixtures without a stored entity keep the legacy dev behavior.
         entity_kind = "prospect" if lead_id else ("agent" if agent_id else ("buyer" if buyer_id else None))
         entity_id = str(lead_id or agent_id or buyer_id) if entity_kind else None
+        entity_row = None
         if entity_kind and entity_id:
             eligibility = CommunicationEligibilityService(self.db)
-            row = await eligibility.load_entity(entity_kind, entity_id)
-            if row is not None:
+            entity_row = await eligibility.load_entity(entity_kind, entity_id)
+            if entity_row is not None:
                 decision = await eligibility.evaluate(
                     channel=CHANNEL_CALL,
                     purpose=PURPOSE_PROMOTIONAL,
                     entity_type=entity_kind,
                     entity_id=entity_id,
-                    phone=row.get("phone"),
-                    entity=row,
+                    phone=entity_row.get("phone"),
+                    entity=entity_row,
                     sender_identity=operator_id,
                 )
                 if not decision.eligible:
@@ -2372,12 +2587,43 @@ class CallService:
                         source=decision.source,
                         suppression_reason=decision.suppression_reason,
                     )
+        snapshot = await self._entity_snapshot(
+            self.db, lead_id=lead_id, agent_id=agent_id, buyer_id=buyer_id
+        )
+        contact_phone = (
+            snapshot.get("contact_phone")
+            or (entity_row or {}).get("phone")
+            or (entity_row or {}).get("owner_phone")
+        )
+        contact_phone_key = phone_key(contact_phone) if contact_phone else None
+        contact_name = (
+            snapshot.get("contact_name")
+            or (entity_row or {}).get("full_name")
+            or (entity_row or {}).get("owner_name")
+            or (entity_row or {}).get("address")
+        )
+        organization_id = (
+            snapshot.get("organization_id") or (entity_row or {}).get("organization_id")
+        )
+        operator_uuid = await self._operator_uuid(
+            self.db, operator_id, organization_id
+        )
         await self.db.execute(
             """
-            INSERT INTO call_logs (id, call_sid, lead_id, agent_id, buyer_id, direction, operator_id, duration, created_at)
-            VALUES ($1, $2, $3, $4, $5, 'outbound', $6, 0, $7)
+            INSERT INTO call_logs (
+                id, call_sid, lead_id, agent_id, buyer_id, direction,
+                operator_id, duration, created_at, organization_id,
+                contact_phone, contact_phone_key, contact_name_snapshot,
+                to_phone_key, provider_status, initiated_by_operator_id,
+                relationship_owner_operator_id_at_call
+            )
+            VALUES ($1, $2, $3, $4, $5, 'outbound', $6, 0, $7, $8, $9, $10, $11,
+                    $12, 'initiated', $13, $14)
             """,
             call_id, call_sid, lead_id, agent_id, buyer_id, operator_id, now,
+            organization_id, contact_phone, contact_phone_key, contact_name,
+            contact_phone_key, operator_uuid,
+            snapshot.get("relationship_owner_operator_id"),
         )
         return {"call_sid": call_sid, "id": call_id, "created_at": now}
 
@@ -2409,6 +2655,7 @@ class CallService:
         call_sid: str,
         operator_id: str,
         organization_id: str | None,
+        operator_uuid: str | None = None,
     ) -> dict | None:
         """
         Attribute an answered inbound call to the operator who accepted it.
@@ -2430,7 +2677,8 @@ class CallService:
           - {"status": "org_mismatch", "operator_id": ...} (router maps to 403)
         """
         row = await self.db.fetchrow(
-            "SELECT id, direction, operator_id, lead_id, agent_id FROM call_logs WHERE call_sid = $1",
+            "SELECT id, direction, operator_id, lead_id, agent_id, buyer_id, organization_id "
+            "FROM call_logs WHERE call_sid = $1",
             call_sid,
         )
         if not row:
@@ -2440,13 +2688,16 @@ class CallService:
         if row["operator_id"]:
             return {"status": "already_attributed", "operator_id": row["operator_id"]}
 
-        # Tenant guard: the accepting operator must belong to the caller's
-        # organization when the call resolves to a lead/agent. Unknown
-        # callers (no lead/agent link) ring the default identity and are
-        # attributable by anyone the system allowed to answer.
-        if organization_id and (row["lead_id"] or row["agent_id"]):
-            table = "leads" if row["lead_id"] else "agents"
-            entity_id = row["lead_id"] or row["agent_id"]
+        # Tenant guard: the accepting operator must belong to the call's
+        # organization and the contact organization when one is linked.
+        if organization_id and row.get("organization_id") and row["organization_id"] != organization_id:
+            return {"status": "org_mismatch", "operator_id": None}
+        if organization_id and (row.get("lead_id") or row.get("agent_id") or row.get("buyer_id")):
+            table = (
+                "leads" if row.get("lead_id") else
+                "agents" if row.get("agent_id") else "buyers"
+            )
+            entity_id = row.get("lead_id") or row.get("agent_id") or row.get("buyer_id")
             org_row = await self.db.fetchrow(
                 f"SELECT organization_id FROM {table} WHERE id = $1",
                 entity_id,
@@ -2454,9 +2705,24 @@ class CallService:
             if org_row and org_row["organization_id"] and org_row["organization_id"] != organization_id:
                 return {"status": "org_mismatch", "operator_id": None}
 
+        resolved_uuid = operator_uuid or await self._operator_uuid(
+            self.db, operator_id, organization_id
+        )
+        now = datetime.now(timezone.utc).isoformat()
         await self.db.execute(
-            "UPDATE call_logs SET operator_id = $1 WHERE call_sid = $2",
-            operator_id, call_sid,
+            """
+            UPDATE call_logs
+            SET operator_id = $1,
+                answered_by_operator_id = COALESCE(answered_by_operator_id, $3),
+                answered_at = COALESCE(answered_at, $4),
+                provider_status = CASE
+                    WHEN provider_status IN ('initiated', 'ringing') OR provider_status IS NULL
+                    THEN 'in_progress'
+                    ELSE provider_status
+                END
+            WHERE call_sid = $2
+            """,
+            operator_id, call_sid, resolved_uuid, now,
         )
         return {"status": "attributed", "operator_id": operator_id}
 
