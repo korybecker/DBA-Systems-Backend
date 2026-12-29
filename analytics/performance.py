@@ -380,6 +380,273 @@ class PerformanceAnalyticsService:
                 return await db.fetch(sql, *args)
         return await db.fetch(sql, *args)
 
+    async def _collect_acquisition_milestones(
+        self,
+        organization_id: str,
+        period: Any,
+        username_map: dict[str, str],
+    ) -> list[dict[str, Any]]:
+        """Resolve one canonical event per lead+stage across the lead lifetime,
+        then return only events whose canonical timestamp falls in the period.
+
+        Canonical precedence matches the original full-history collector:
+        1. earliest stage-history row (even when outside the period);
+        2. otherwise the lead's milestone timestamp column;
+        3. otherwise the earliest resolved contribution for the stage.
+        This keeps an existing out-of-period milestone from being recreated by
+        a later repeated contribution or timestamp fallback.
+        """
+        start = _parse_dt(period.start)
+        end = _parse_dt(period.end)
+        assert start is not None and end is not None
+        stage_map = {
+            "Draft Sent": "drafts_sent",
+            "Offer Submitted": "offers_submitted",
+            "Under Contract": "contracts_signed",
+        }
+
+        # Earliest stage evidence is selected in SQL over the lifetime, then
+        # period-filtered; timestamp fallbacks retain the "no prior evidence"
+        # guard across the full lifetime as well.
+        milestone_rows = await self.db.fetch(
+            """
+            WITH earliest_stage AS (
+              SELECT DISTINCT ON (lsh.lead_id, lsh.to_stage)
+                     lsh.id, lsh.lead_id, lsh.to_stage, lsh.operator_id,
+                     lsh.changed_at, l.offer_price
+              FROM lead_stage_history lsh
+              JOIN leads l ON l.id = lsh.lead_id
+              WHERE l.organization_id = $1
+                AND lsh.to_stage IN ('Draft Sent', 'Offer Submitted', 'Under Contract')
+              ORDER BY lsh.lead_id, lsh.to_stage,
+                       CAST(lsh.changed_at AS TIMESTAMPTZ) ASC, lsh.id ASC
+            ),
+            stage_period AS (
+              SELECT 'stage'::text AS row_kind, es.id AS source_id,
+                     es.lead_id, es.to_stage, es.operator_id,
+                     es.changed_at, CAST(COALESCE(es.offer_price, 0) AS BIGINT) AS offer_price
+              FROM earliest_stage es
+              WHERE CAST(es.changed_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                AND CAST(es.changed_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+            ),
+            timestamp_period AS (
+              SELECT 'timestamp'::text AS row_kind, l.id AS source_id,
+                     l.id AS lead_id, 'Draft Sent'::text AS to_stage,
+                     NULL::text AS operator_id, l.draft_sent_at AS changed_at,
+                     CAST(COALESCE(l.offer_price, 0) AS BIGINT) AS offer_price
+              FROM leads l
+              WHERE l.organization_id = $1 AND l.draft_sent_at IS NOT NULL
+                AND CAST(l.draft_sent_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                AND CAST(l.draft_sent_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                AND NOT EXISTS (
+                  SELECT 1 FROM lead_stage_history h
+                  WHERE h.lead_id = l.id AND h.to_stage = 'Draft Sent'
+                )
+              UNION ALL
+              SELECT 'timestamp'::text, l.id, l.id, 'Offer Submitted'::text,
+                     NULL::text, l.offer_submitted_at,
+                     CAST(COALESCE(l.offer_price, 0) AS BIGINT)
+              FROM leads l
+              WHERE l.organization_id = $1 AND l.offer_submitted_at IS NOT NULL
+                AND CAST(l.offer_submitted_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                AND CAST(l.offer_submitted_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                AND NOT EXISTS (
+                  SELECT 1 FROM lead_stage_history h
+                  WHERE h.lead_id = l.id AND h.to_stage = 'Offer Submitted'
+                )
+              UNION ALL
+              SELECT 'timestamp'::text, l.id, l.id, 'Under Contract'::text,
+                     NULL::text, l.contract_signed_at,
+                     CAST(COALESCE(l.offer_price, 0) AS BIGINT)
+              FROM leads l
+              WHERE l.organization_id = $1 AND l.contract_signed_at IS NOT NULL
+                AND CAST(l.contract_signed_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                AND CAST(l.contract_signed_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                AND NOT EXISTS (
+                  SELECT 1 FROM lead_stage_history h
+                  WHERE h.lead_id = l.id AND h.to_stage = 'Under Contract'
+                )
+            )
+            SELECT * FROM stage_period
+            UNION ALL SELECT * FROM timestamp_period
+            ORDER BY changed_at ASC
+            """,
+            organization_id,
+            period.start,
+            period.end,
+        )
+        candidate_lead_ids = sorted({
+            row["lead_id"] for row in milestone_rows if row.get("lead_id")
+        })
+        all_org_operator_ids = set(username_map.values())
+
+        def resolve_actor_global(raw_ref: Any) -> Optional[str]:
+            if not raw_ref:
+                return None
+            ref = str(raw_ref)
+            if ref in all_org_operator_ids:
+                return ref
+            return username_map.get(str(ref).strip().lower())
+
+        # Contributions resolve attribution for period events (all-time earliest
+        # resolved contribution per lead+type) AND provide contribution-only
+        # fallback events when no stage/timestamp evidence ever existed for that
+        # lead+stage. fallback_eligible enforces the lifetime guard in SQL.
+        all_contribs = await self.db.fetch(
+            """
+            WITH username_map AS (
+              SELECT DISTINCT ON (LOWER(BTRIM(username)))
+                     LOWER(BTRIM(username)) AS uname, id
+              FROM operators
+              WHERE organization_id = $1
+                AND deleted_at IS NULL
+                AND BTRIM(COALESCE(username, '')) <> ''
+              ORDER BY LOWER(BTRIM(username)), is_active DESC, created_at ASC
+            ),
+            all_org_ids AS (SELECT id FROM username_map),
+            resolved AS (
+              SELECT rc.id, rc.lead_id, rc.entity_id, rc.operator_id,
+                     rc.contribution_type, rc.occurred_at, rc.source_type,
+                     rc.source_id, rc.attribution_basis,
+                     COALESCE(
+                       CASE WHEN EXISTS (
+                         SELECT 1 FROM all_org_ids a WHERE a.id = rc.operator_id
+                       ) THEN rc.operator_id END,
+                       (SELECT um.id FROM username_map um
+                        WHERE um.uname = LOWER(BTRIM(COALESCE(rc.operator_id, ''))))
+                     ) AS resolved_operator_id,
+                     CASE
+                       WHEN rc.contribution_type IN ('draft_sent', 'offer_submitted') THEN (
+                         NOT EXISTS (
+                           SELECT 1 FROM lead_stage_history h
+                           WHERE h.lead_id = COALESCE(rc.lead_id, rc.entity_id)
+                             AND h.to_stage = CASE rc.contribution_type
+                               WHEN 'draft_sent' THEN 'Draft Sent' ELSE 'Offer Submitted' END
+                         )
+                         AND NOT EXISTS (
+                           SELECT 1 FROM leads l
+                           WHERE l.id = COALESCE(rc.lead_id, rc.entity_id)
+                             AND (CASE rc.contribution_type
+                               WHEN 'draft_sent' THEN l.draft_sent_at IS NOT NULL
+                               ELSE l.offer_submitted_at IS NOT NULL END)
+                         )
+                       )
+                       ELSE FALSE
+                     END AS fallback_eligible
+              FROM relationship_contributions rc
+              WHERE rc.organization_id = $1
+                AND rc.contribution_type IN (
+                  'acquisition_contract_secured', 'draft_sent', 'offer_submitted'
+                )
+                AND (
+                  rc.lead_id = ANY($2::text[])
+                  OR rc.entity_id = ANY($2::text[])
+                  OR (
+                    rc.contribution_type IN ('draft_sent', 'offer_submitted')
+                    AND NOT EXISTS (
+                      SELECT 1 FROM lead_stage_history h
+                      WHERE h.lead_id = COALESCE(rc.lead_id, rc.entity_id)
+                        AND h.to_stage = CASE rc.contribution_type
+                          WHEN 'draft_sent' THEN 'Draft Sent' ELSE 'Offer Submitted' END
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1 FROM leads l
+                      WHERE l.id = COALESCE(rc.lead_id, rc.entity_id)
+                        AND (CASE rc.contribution_type
+                          WHEN 'draft_sent' THEN l.draft_sent_at IS NOT NULL
+                          ELSE l.offer_submitted_at IS NOT NULL END)
+                    )
+                  )
+                )
+            ),
+            earliest AS (
+              SELECT DISTINCT ON (COALESCE(lead_id, entity_id), contribution_type)
+                     *
+              FROM resolved
+              WHERE resolved_operator_id IS NOT NULL
+              ORDER BY COALESCE(lead_id, entity_id), contribution_type,
+                       CAST(occurred_at AS TIMESTAMPTZ) ASC, id ASC
+            )
+            SELECT * FROM earliest
+            WHERE (COALESCE(lead_id, entity_id) = ANY($2::text[]))
+               OR (
+                 fallback_eligible
+                 AND contribution_type IN ('draft_sent', 'offer_submitted')
+                 AND CAST(occurred_at AS TIMESTAMPTZ) >= CAST($3::text AS TIMESTAMPTZ)
+                 AND CAST(occurred_at AS TIMESTAMPTZ) < CAST($4::text AS TIMESTAMPTZ)
+               )
+            ORDER BY CAST(occurred_at AS TIMESTAMPTZ) ASC, id ASC
+            """,
+            organization_id,
+            candidate_lead_ids,
+            period.start,
+            period.end,
+        )
+        contrib_by_lead_stage: dict[tuple[str, str], dict[str, Any]] = {}
+        for raw in all_contribs:
+            row = dict(raw)
+            resolved = row.get("resolved_operator_id")
+            if not resolved:
+                continue
+            row["_resolved_operator_id"] = resolved
+            key = (row.get("lead_id") or row.get("entity_id"), row["contribution_type"])
+            if key not in contrib_by_lead_stage:
+                contrib_by_lead_stage[key] = row
+
+        events_by_lead_stage: dict[tuple[str, str], dict[str, Any]] = {}
+        for raw in milestone_rows:
+            row = dict(raw)
+            stage = row["to_stage"]
+            key = (row["lead_id"], stage)
+            row_kind = row.get("row_kind")
+            actor = resolve_actor_global(row.get("operator_id"))
+            basis = "recorded" if actor else "unattributed"
+            if stage == "Under Contract":
+                contrib = contrib_by_lead_stage.get((row["lead_id"], "acquisition_contract_secured"))
+                if contrib:
+                    actor = contrib["_resolved_operator_id"]
+                    basis = contrib.get("attribution_basis") or "recorded"
+            elif actor is None:
+                ctype = "draft_sent" if stage == "Draft Sent" else "offer_submitted"
+                contrib = contrib_by_lead_stage.get((row["lead_id"], ctype))
+                if contrib:
+                    actor = contrib["_resolved_operator_id"]
+                    basis = contrib.get("attribution_basis") or "recorded"
+            events_by_lead_stage[key] = {
+                "lead_id": row["lead_id"],
+                "stage": stage,
+                "metric": stage_map[stage],
+                "occurred_at": row.get("changed_at"),
+                "actor_id": actor,
+                "basis": basis,
+                "offer_price": int(row.get("offer_price") or 0),
+                "source_id": row.get("source_id"),
+                "source_type": "lead_stage_history" if row_kind == "stage" else "lead_timestamp",
+            }
+
+        # Contribution-only fallback: only when no stage history OR timestamp
+        # ever existed for that lead+stage, using the earliest resolved
+        # contribution; period filter is applied after lifetime resolution.
+        for (lead_id, ctype), contrib in contrib_by_lead_stage.items():
+            stage = {"draft_sent": "Draft Sent", "offer_submitted": "Offer Submitted"}.get(ctype)
+            if not stage or not contrib.get("fallback_eligible"):
+                continue
+            if (lead_id, stage) in events_by_lead_stage:
+                continue
+            occurred_at = contrib.get("occurred_at")
+            if not _in_range(occurred_at, start, end):
+                continue
+            events_by_lead_stage[(lead_id, stage)] = {
+                "lead_id": lead_id, "stage": stage, "metric": stage_map[stage],
+                "occurred_at": occurred_at,
+                "actor_id": contrib["_resolved_operator_id"],
+                "basis": contrib.get("attribution_basis") or "recorded",
+                "offer_price": 0, "source_id": contrib["source_id"],
+                "source_type": "contribution",
+            }
+
+        return list(events_by_lead_stage.values())
+
     # â”€â”€ Fact collection â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     async def _collect(
         self,
@@ -670,7 +937,7 @@ class PerformanceAnalyticsService:
                     add_evidence("human_contacts", {
                         "operator_id": actor, "occurred_at": at,
                         "entity_type": entity_type or "call", "entity_id": entity_id or row["id"],
-                        "label": f"Human contact: {outcome.replace('_', ' ')}",
+                        "label": f"Live contact: {outcome.replace('_', ' ')}",
                         "source_type": "call_log", "source_id": row["id"],
                     })
 
@@ -1068,226 +1335,18 @@ class PerformanceAnalyticsService:
             # Milestones are deduplicated across periods, corrections, repeated
             # transitions and multiple contributors: only the earliest recorded
             # achievement per lead + stage counts, in the period it occurred.
-            all_org_operator_ids = set(username_map.values())
-
-            def resolve_actor_global(raw_ref: Any) -> Optional[str]:
-                if not raw_ref:
-                    return None
-                ref = str(raw_ref)
-                if ref in all_org_operator_ids:
-                    return ref
-                return username_map.get(str(ref).strip().lower())
-
-            # Earliest stage evidence is selected in SQL and already filtered
-            # to the reporting period; timestamp/contribution fallbacks retain
-            # the original "no prior evidence for this lead+stage" guards.
-            milestone_rows = await self.db.fetch(
-                """
-                WITH earliest_stage AS (
-                  SELECT DISTINCT ON (lsh.lead_id, lsh.to_stage)
-                         lsh.id, lsh.lead_id, lsh.to_stage, lsh.operator_id,
-                         lsh.changed_at, l.offer_price
-                  FROM lead_stage_history lsh
-                  JOIN leads l ON l.id = lsh.lead_id
-                  WHERE l.organization_id = $1
-                    AND lsh.to_stage IN ('Draft Sent', 'Offer Submitted', 'Under Contract')
-                  ORDER BY lsh.lead_id, lsh.to_stage,
-                           CAST(lsh.changed_at AS TIMESTAMPTZ) ASC, lsh.id ASC
-                ),
-                stage_period AS (
-                  SELECT 'stage'::text AS row_kind, es.id AS source_id,
-                         es.lead_id, es.to_stage, es.operator_id,
-                         es.changed_at, CAST(COALESCE(es.offer_price, 0) AS BIGINT) AS offer_price,
-                         NULL::text AS attribution_basis, NULL::text AS resolved_operator_id
-                  FROM earliest_stage es
-                  WHERE CAST(es.changed_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-                    AND CAST(es.changed_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-                ),
-                timestamp_period AS (
-                  SELECT 'timestamp'::text AS row_kind, l.id AS source_id,
-                         l.id AS lead_id, 'Draft Sent'::text AS to_stage,
-                         NULL::text AS operator_id, l.draft_sent_at AS changed_at,
-                         CAST(COALESCE(l.offer_price, 0) AS BIGINT) AS offer_price,
-                         NULL::text AS attribution_basis, NULL::text AS resolved_operator_id
-                  FROM leads l
-                  WHERE l.organization_id = $1 AND l.draft_sent_at IS NOT NULL
-                    AND CAST(l.draft_sent_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-                    AND CAST(l.draft_sent_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-                    AND NOT EXISTS (
-                      SELECT 1 FROM lead_stage_history h
-                      WHERE h.lead_id = l.id AND h.to_stage = 'Draft Sent'
-                    )
-                  UNION ALL
-                  SELECT 'timestamp'::text, l.id, l.id, 'Offer Submitted'::text,
-                         NULL::text, l.offer_submitted_at,
-                         CAST(COALESCE(l.offer_price, 0) AS BIGINT), NULL::text, NULL::text
-                  FROM leads l
-                  WHERE l.organization_id = $1 AND l.offer_submitted_at IS NOT NULL
-                    AND CAST(l.offer_submitted_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-                    AND CAST(l.offer_submitted_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-                    AND NOT EXISTS (
-                      SELECT 1 FROM lead_stage_history h
-                      WHERE h.lead_id = l.id AND h.to_stage = 'Offer Submitted'
-                    )
-                  UNION ALL
-                  SELECT 'timestamp'::text, l.id, l.id, 'Under Contract'::text,
-                         NULL::text, l.contract_signed_at,
-                         CAST(COALESCE(l.offer_price, 0) AS BIGINT), NULL::text, NULL::text
-                  FROM leads l
-                  WHERE l.organization_id = $1 AND l.contract_signed_at IS NOT NULL
-                    AND CAST(l.contract_signed_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-                    AND CAST(l.contract_signed_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-                    AND NOT EXISTS (
-                      SELECT 1 FROM lead_stage_history h
-                      WHERE h.lead_id = l.id AND h.to_stage = 'Under Contract'
-                    )
-                )
-                SELECT * FROM stage_period
-                UNION ALL SELECT * FROM timestamp_period
-                ORDER BY changed_at ASC
-                """,
-                organization_id,
-                period.start,
-                period.end,
+            milestone_events = await self._collect_acquisition_milestones(
+                organization_id, period, username_map,
             )
-
-            candidate_lead_ids = sorted({
-                row["lead_id"] for row in milestone_rows
-                if row.get("lead_id")
-            })
-            contrib_by_lead_stage: dict[tuple[str, str], dict[str, Any]] = {}
-            all_contribs = await self.db.fetch(
-                """
-                WITH username_map AS (
-                  SELECT DISTINCT ON (LOWER(BTRIM(username)))
-                         LOWER(BTRIM(username)) AS uname, id
-                  FROM operators
-                  WHERE organization_id = $1
-                    AND deleted_at IS NULL
-                    AND BTRIM(COALESCE(username, '')) <> ''
-                  ORDER BY LOWER(BTRIM(username)), is_active DESC, created_at ASC
-                ),
-                all_org_ids AS (SELECT id FROM username_map),
-                resolved AS (
-                  SELECT rc.id, rc.lead_id, rc.entity_id, rc.operator_id,
-                         rc.contribution_type, rc.occurred_at, rc.source_type,
-                         rc.source_id, rc.attribution_basis,
-                         COALESCE(
-                           CASE WHEN EXISTS (
-                             SELECT 1 FROM all_org_ids a WHERE a.id = rc.operator_id
-                           ) THEN rc.operator_id END,
-                           (SELECT um.id FROM username_map um
-                            WHERE um.uname = LOWER(BTRIM(COALESCE(rc.operator_id, ''))))
-                         ) AS resolved_operator_id
-                  FROM relationship_contributions rc
-                  WHERE rc.organization_id = $1
-                    AND rc.contribution_type IN (
-                      'acquisition_contract_secured', 'draft_sent', 'offer_submitted'
-                    )
-                    AND (
-                      rc.lead_id = ANY($2::text[])
-                      OR rc.entity_id = ANY($2::text[])
-                      OR (
-                        rc.contribution_type IN ('draft_sent', 'offer_submitted')
-                        AND NOT EXISTS (
-                          SELECT 1 FROM lead_stage_history h
-                          WHERE h.lead_id = COALESCE(rc.lead_id, rc.entity_id)
-                            AND h.to_stage = CASE rc.contribution_type
-                              WHEN 'draft_sent' THEN 'Draft Sent' ELSE 'Offer Submitted' END
-                        )
-                        AND NOT EXISTS (
-                          SELECT 1 FROM leads l
-                          WHERE l.id = COALESCE(rc.lead_id, rc.entity_id)
-                            AND (CASE rc.contribution_type
-                              WHEN 'draft_sent' THEN l.draft_sent_at IS NOT NULL
-                              ELSE l.offer_submitted_at IS NOT NULL END)
-                        )
-                      )
-                    )
-                ),
-                earliest AS (
-                  SELECT DISTINCT ON (COALESCE(lead_id, entity_id), contribution_type)
-                         *
-                  FROM resolved
-                  WHERE resolved_operator_id IS NOT NULL
-                  ORDER BY COALESCE(lead_id, entity_id), contribution_type,
-                           CAST(occurred_at AS TIMESTAMPTZ) ASC, id ASC
-                )
-                SELECT * FROM earliest
-                WHERE (COALESCE(lead_id, entity_id) = ANY($2::text[]))
-                   OR (
-                     contribution_type IN ('draft_sent', 'offer_submitted')
-                     AND CAST(occurred_at AS TIMESTAMPTZ) >= CAST($3::text AS TIMESTAMPTZ)
-                     AND CAST(occurred_at AS TIMESTAMPTZ) < CAST($4::text AS TIMESTAMPTZ)
-                   )
-                ORDER BY CAST(occurred_at AS TIMESTAMPTZ) ASC, id ASC
-                """,
-                organization_id,
-                candidate_lead_ids,
-                period.start,
-                period.end,
-            )
-            for raw in all_contribs:
-                row = dict(raw)
-                resolved = row.get("resolved_operator_id")
-                if not resolved:
-                    continue
-                row["_resolved_operator_id"] = resolved
-                contrib_by_lead_stage.setdefault(
-                    (row.get("lead_id") or row.get("entity_id"), row["contribution_type"]),
-                    row,
-                )
-
-            stage_map = {"Draft Sent": "drafts_sent", "Offer Submitted": "offers_submitted", "Under Contract": "contracts_signed"}
-            events_by_lead_stage: dict[tuple[str, str], dict[str, Any]] = {}
-            for raw in milestone_rows:
-                row = dict(raw)
-                stage = row["to_stage"]
-                key = (row["lead_id"], stage)
-                row_kind = row.get("row_kind")
-                actor = resolve_actor_global(row.get("operator_id"))
-                basis = "recorded" if actor else "unattributed"
-                if stage == "Under Contract":
-                    contrib = contrib_by_lead_stage.get((row["lead_id"], "acquisition_contract_secured"))
-                    if contrib:
-                        actor = contrib["_resolved_operator_id"]
-                        basis = contrib.get("attribution_basis") or "recorded"
-                elif actor is None:
-                    ctype = "draft_sent" if stage == "Draft Sent" else "offer_submitted"
-                    contrib = contrib_by_lead_stage.get((row["lead_id"], ctype))
-                    if contrib:
-                        actor = contrib["_resolved_operator_id"]
-                        basis = contrib.get("attribution_basis") or "recorded"
-                events_by_lead_stage[key] = {
-                    "lead_id": row["lead_id"],
-                    "stage": stage,
-                    "metric": stage_map[stage],
-                    "occurred_at": row.get("changed_at"),
-                    "actor_id": actor,
-                    "basis": basis,
-                    "offer_price": int(row.get("offer_price") or 0),
-                    "source_id": row.get("source_id"),
-                    "source_type": "lead_stage_history" if row_kind == "stage" else "lead_timestamp",
-                }
-            # Explicit draft/offer contributions when no stage history/timestamp row exists.
-            for (lead_id, ctype), contrib in contrib_by_lead_stage.items():
-                stage = {"draft_sent": "Draft Sent", "offer_submitted": "Offer Submitted"}.get(ctype)
-                if stage and (lead_id, stage) not in events_by_lead_stage:
-                    events_by_lead_stage[(lead_id, stage)] = {
-                        "lead_id": lead_id, "stage": stage, "metric": stage_map[stage],
-                        "occurred_at": contrib["occurred_at"],
-                        "actor_id": contrib["_resolved_operator_id"],
-                        "basis": contrib.get("attribution_basis") or "recorded",
-                        "offer_price": 0, "source_id": contrib["source_id"],
-                        "source_type": "contribution",
-                    }
 
             org_milestone_counts = {
                 "drafts_sent": 0, "offers_submitted": 0, "contracts_signed": 0,
                 "acquisition_contract_value_cents": 0,
             }
             contract_events_period: list[dict[str, Any]] = []
-            for (lead_id, stage), ev in events_by_lead_stage.items():
+            for ev in milestone_events:
+                lead_id = ev["lead_id"]
+                stage = ev["stage"]
                 occurred_at = ev.get("occurred_at")
                 if not _in_range(occurred_at, start, end):
                     continue
@@ -1546,22 +1605,22 @@ class PerformanceAnalyticsService:
             def _events_up_to(events: list[dict[str, Any]], cutoff: Optional[datetime]) -> set[str]:
                 if not events:
                     return set()
-                if cutoff is None:
-                    latest = events[-1].get("occurred_at")
-                else:
-                    valid = [e for e in events if _parse_dt(e.get("occurred_at")) and _parse_dt(e.get("occurred_at")) <= cutoff]
-                    if not valid:
-                        return set()
-                    latest = max(_parse_dt(e.get("occurred_at")) for e in valid)
+                parsed: list[tuple[dict[str, Any], datetime]] = []
+                for event in events:
+                    occurred = _parse_dt(event.get("occurred_at"))
+                    if not occurred:
+                        continue
+                    if cutoff is not None and occurred > cutoff:
+                        continue
+                    parsed.append((event, occurred))
+                if not parsed:
+                    return set()
+                latest = max(occurred for _, occurred in parsed)
                 return {
-                    str(e.get("performer_id") or e.get("operator_id"))
-                    for e in valid
-                    if _parse_dt(e.get("occurred_at")) == latest and (e.get("performer_id") or e.get("operator_id"))
-                }
-                return {
-                    str(e["performer_id"] or e.get("operator_id"))
-                    for e in events
-                    if e.get("occurred_at") == latest and (e.get("performer_id") or e.get("operator_id"))
+                    str(event.get("performer_id") or event.get("operator_id"))
+                    for event, occurred in parsed
+                    if occurred == latest
+                    and (event.get("performer_id") or event.get("operator_id"))
                 }
 
             def assignment_credit_actors(lead_id: str, deal: Optional[dict[str, Any]]) -> set[str]:
@@ -1696,6 +1755,8 @@ class PerformanceAnalyticsService:
                     closed_dt = _parse_dt(closed_at)
                     actors = disposition_credit_actors(lead_id, deal)
                     visible_actors = actors & people_set
+                    coordinator = deal.get("closing_coordinator_operator_id")
+                    days_contract_to_close = _days_between(deal.get("contract_signed_at"), closed_at)
                     actual_fee = deal.get("actual_assignment_fee_cents")
                     costs = deal.get("actual_assignment_costs_cents")
                     gross = int(actual_fee) - int(costs) if actual_fee is not None and costs is not None else None
@@ -1734,9 +1795,8 @@ class PerformanceAnalyticsService:
                                 apply(actor, closed_at, "gross_profit_known_count")
                             else:
                                 apply(actor, closed_at, "gross_profit_unknown_count")
-                            days = _days_between(deal.get("contract_signed_at"), closed_at)
-                            if days is not None:
-                                apply(actor, closed_at, "days_contract_to_close_sum", int(round(days * 100)))
+                            if days_contract_to_close is not None:
+                                apply(actor, closed_at, "days_contract_to_close_sum", int(round(days_contract_to_close * 100)))
                                 apply(actor, closed_at, "days_contract_to_close_count")
                             add_evidence("deals_closed", {
                                 "operator_id": actor, "occurred_at": closed_at,
@@ -1758,15 +1818,20 @@ class PerformanceAnalyticsService:
                             dedup_counts["gross_profit_unknown_count"] += 1
                         if not closed_receipts:
                             dedup_counts["funds_receipts_unknown_deals"] += 1
-                        days = _days_between(deal.get("contract_signed_at"), closed_at)
-                        if days is not None:
-                            dedup_counts["days_contract_to_close_sum"] += int(round(days * 100))
-                            dedup_counts["days_contract_to_close_count"] += 1
+                    coordinator_visible = bool(coordinator and coordinator in people_set)
+                    if days_contract_to_close is not None and (
+                        visible_actors or coordinator_visible or whole_org
+                    ):
+                        dedup_counts["days_contract_to_close_sum"] += int(round(days_contract_to_close * 100))
+                        dedup_counts["days_contract_to_close_count"] += 1
                     # Transaction coordinator closing coordination (current deal
-                    # state, deduped per deal).
-                    coordinator = deal.get("closing_coordinator_operator_id")
-                    if coordinator and coordinator in people_set:
+                    # state, deduped per deal; coordinator timing is distinct from
+                    # disposition credit but counted once in company totals).
+                    if coordinator_visible:
                         apply(coordinator, closed_at, "closings_coordinated")
+                        if days_contract_to_close is not None and coordinator not in visible_actors:
+                            apply(coordinator, closed_at, "days_contract_to_close_sum", int(round(days_contract_to_close * 100)))
+                            apply(coordinator, closed_at, "days_contract_to_close_count")
                         dedup_counts["closings_coordinated"] += 1
                         target = deal.get("closing_target_date")
                         timely: Optional[bool] = None
@@ -3078,7 +3143,7 @@ class PerformanceAnalyticsService:
                         hum = ("answered", "spoke", "interested", "not interested", "callback", "do not call", "hot lead", "warm lead")
                         if legacy_era and not any(t in disposition_text for t in neg):
                             matched = duration > 30 or any(t in disposition_text for t in hum)
-                        label = "Legacy human-contact estimate"
+                        label = "Legacy live-contact estimate"
                     elif metric == "pending_outcomes":
                         matched = valid and outcome_state == "required" and not outcome
                         label = "Outbound call pending required outcome"
@@ -3093,7 +3158,7 @@ class PerformanceAnalyticsService:
                         label = f"Completed outreach: {outcome.replace('_', ' ')}"
                     elif metric == "human_contacts":
                         matched = finalized and outcome in HUMAN_OUTCOMES
-                        label = f"Human contact: {outcome.replace('_', ' ')}"
+                        label = f"Live contact: {outcome.replace('_', ' ')}"
                 if matched:
                     rows.append({
                         "operator_id": actor,
@@ -3185,81 +3250,27 @@ class PerformanceAnalyticsService:
 
         if metric in ("drafts_sent", "offers_submitted", "contracts_signed"):
             stage_target = {"drafts_sent": "Draft Sent", "offers_submitted": "Offer Submitted", "contracts_signed": "Under Contract"}[metric]
-            stage_rows = await self.db.fetch(
-                """
-                SELECT DISTINCT ON (lsh.lead_id) lsh.id, lsh.lead_id, lsh.operator_id, lsh.changed_at,
-                       l.offer_price
-                FROM lead_stage_history lsh
-                JOIN leads l ON l.id = lsh.lead_id
-                WHERE l.organization_id = $1 AND lsh.to_stage = $2
-                ORDER BY lsh.lead_id, CAST(lsh.changed_at AS TIMESTAMPTZ) ASC, lsh.id ASC
-                """,
-                organization_id, stage_target,
+            milestone_events = await self._collect_acquisition_milestones(
+                organization_id, period_info, username_map,
             )
-            contrib_type = {"Draft Sent": "draft_sent", "Offer Submitted": "offer_submitted", "Under Contract": "acquisition_contract_secured"}[stage_target]
-            contrib_rows = await self.db.fetch(
-                """
-                SELECT DISTINCT ON (COALESCE(lead_id, entity_id)) lead_id, entity_id, operator_id, occurred_at
-                FROM relationship_contributions
-                WHERE organization_id = $1 AND contribution_type = $2
-                ORDER BY COALESCE(lead_id, entity_id), CAST(occurred_at AS TIMESTAMPTZ) ASC
-                """,
-                organization_id, contrib_type,
-            )
-            contrib_map = {(r["lead_id"] or r["entity_id"]): r for r in contrib_rows}
-            all_ids = set(username_map.values())
             rows = []
-            seen_leads = set()
-            for raw in stage_rows:
-                row = dict(raw)
-                if not _in_range(row.get("changed_at"), period_start, period_end):
+            for ev in milestone_events:
+                if ev["metric"] != metric:
                     continue
-                seen_leads.add(row["lead_id"])
-                op_ref = str(row.get("operator_id") or "")
-                actor = op_ref if op_ref in all_ids else username_map.get(op_ref.strip().lower())
-                basis = "recorded"
-                if stage_target == "Under Contract" or actor is None:
-                    contrib = contrib_map.get(row["lead_id"])
-                    if contrib:
-                        actor = contrib.get("operator_id")
-                        basis = "recorded"
+                actor = ev.get("actor_id")
                 if not in_scope(actor):
                     continue
                 rows.append({
                     "operator_id": actor,
                     "employee_name": people_names.get(actor, "Unattributed / unknown") if actor else "Unattributed / unknown",
-                    "occurred_at": row.get("changed_at"), "entity_type": "lead", "entity_id": row["lead_id"],
+                    "occurred_at": ev.get("occurred_at"),
+                    "entity_type": "lead",
+                    "entity_id": ev["lead_id"],
                     "label": (f"Unattributed {stage_target} milestone" if actor is None else f"{stage_target} milestone"),
-                    "source_type": "lead_stage_history",
-                    "source_id": row["id"], "basis": basis if actor else "unattributed",
+                    "source_type": ev.get("source_type"),
+                    "source_id": ev.get("source_id"),
+                    "basis": ev.get("basis") or ("recorded" if actor else "unattributed"),
                 })
-            # Timestamp fallback for leads with no stage history at all.
-            if metric in ("drafts_sent", "offers_submitted", "contracts_signed"):
-                ts_col = {"drafts_sent": "draft_sent_at", "offers_submitted": "offer_submitted_at", "contracts_signed": "contract_signed_at"}[metric]
-                ts_rows = await self.db.fetch(
-                    f"""
-                    SELECT id, {ts_col} AS ts FROM leads
-                    WHERE organization_id = $1 AND {ts_col} IS NOT NULL
-                      AND CAST({ts_col} AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-                      AND CAST({ts_col} AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-                    """,
-                    organization_id, period_info.start, period_info.end,
-                )
-                for r in ts_rows:
-                    if r["id"] in seen_leads:
-                        continue
-                    contrib = contrib_map.get(r["id"])
-                    actor = contrib.get("operator_id") if contrib else None
-                    if not in_scope(actor):
-                        continue
-                    rows.append({
-                        "operator_id": actor,
-                        "employee_name": people_names.get(actor, "Unattributed / unknown") if actor else "Unattributed / unknown",
-                        "occurred_at": r["ts"], "entity_type": "lead", "entity_id": r["id"],
-                        "label": (f"Unattributed {stage_target} milestone" if actor is None else f"{stage_target} milestone"),
-                        "source_type": "lead_timestamp",
-                        "source_id": r["id"], "basis": "recorded" if actor else "unattributed",
-                    })
 
         if metric in ("assignments_secured", "deals_closed", "deal_fell_through", "closings_coordinated",
                       "on_time_closings", "late_closings", "unknown_target_closings", "funds_received_cents",

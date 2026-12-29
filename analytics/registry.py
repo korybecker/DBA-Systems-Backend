@@ -47,7 +47,7 @@ CATEGORY_LABELS: dict[str, str] = {
 
 THRESHOLD_LABELS: dict[str, str] = {
     "valid_attempts": "valid attempts",
-    "human_contacts": "human contacts",
+    "human_contacts": "live contacts",
     "meaningful_conversations": "meaningful conversations",
     "eligible_appointments": "eligible appointments",
     "eligible_offers": "eligible offers",
@@ -58,7 +58,7 @@ THRESHOLD_LABELS: dict[str, str] = {
 METRICS: dict[str, dict[str, Any]] = {
     # ── Activity (event-period, performed actor) ───────────────────────────
     "valid_attempts": {
-        "label": "Valid outbound attempts",
+        "label": "Valid call attempts",
         "category": CATEGORY_ACTIVITY,
         "unit": "count",
         "basis": "recorded",
@@ -111,21 +111,21 @@ METRICS: dict[str, dict[str, Any]] = {
         "category": CATEGORY_ACTIVITY,
         "unit": "count",
         "basis": "recorded",
-        "description": "Valid outbound attempts awaiting a required post-call outcome; not counted as human contact or conversion denominator.",
+        "description": "Valid call attempts awaiting a required post-call outcome; not counted as a live contact or in the contact-rate conversion denominator.",
     },
     "human_contacts": {
-        "label": "Human contacts",
+        "label": "Live contacts",
         "category": CATEGORY_ACTIVITY,
         "unit": "count",
         "basis": "recorded",
-        "description": "Outbound calls with a finalized structured human business outcome (brief contact, productive conversation, callback request, not interested, do not contact). Excludes wrong number, voicemail, no answer and pending outcomes.",
+        "description": "Live contacts count valid outbound calls with recorded outcomes indicating that the intended person was reached (brief contact, productive conversation, callback request, not interested, do not contact). Multiple successful calls to the same person may count separately. No Answer, Voicemail, Busy, Wrong Number, Gatekeeper, technical failures and pending outcomes are excluded.",
     },
     "meaningful_human_contacts": {
-        "label": "Human contacts with meaningful conversation",
+        "label": "Live contacts with meaningful conversation",
         "category": CATEGORY_ACTIVITY,
         "unit": "count",
         "basis": "recorded",
-        "description": "Unique finalized structured human outbound contacts with a linked confirmed meaningful conversation. Numerator for the meaningful conversation rate (aligned subset of human contacts).",
+        "description": "Unique finalized structured live outbound contacts with a linked confirmed meaningful conversation. Numerator for the meaningful conversation rate (aligned subset of live contacts).",
     },
     "completed_outreach": {
         "label": "Completed outreach",
@@ -139,7 +139,7 @@ METRICS: dict[str, dict[str, Any]] = {
         "category": CATEGORY_ACTIVITY,
         "unit": "count",
         "basis": "recorded",
-        "description": "Confirmed meaningful interactions attributed to the employee across calls, SMS episodes or manual conversation records. Ordinary dials and technical call activity never count.",
+        "description": "Meaningful conversations represent substantive interactions attributed to the employee and may include multiple communication channels such as calls, SMS episodes or manual conversation records. Ordinary dials and technical call activity never count.",
     },
     "call_meaningful_conversations": {
         "label": "Meaningful call conversations",
@@ -156,11 +156,11 @@ METRICS: dict[str, dict[str, Any]] = {
         "description": "Pre-structured-outcome outbound calls where outcome recording was not required. Kept separate from structured metrics.",
     },
     "legacy_human_contacts_estimate": {
-        "label": "Legacy human contacts (estimate)",
+        "label": "Legacy live contacts (estimate)",
         "category": CATEGORY_ACTIVITY,
         "unit": "count",
         "basis": "legacy_estimate",
-        "description": "Legacy duration/disposition heuristic estimate; never combined with structured human contacts or used for rankings.",
+        "description": "Legacy duration/disposition heuristic estimate; never combined with structured live contacts or used for rankings.",
     },
     "appointments_booked": {
         "label": "Appointments booked",
@@ -240,11 +240,11 @@ METRICS: dict[str, dict[str, Any]] = {
         "description": "Buyer qualification/profile transitions to qualified performed by the employee in the period.",
     },
     "buyer_human_contacts": {
-        "label": "Buyer human contacts",
+        "label": "Buyer live contacts",
         "category": CATEGORY_DISPOSITIONS,
         "unit": "count",
         "basis": "recorded",
-        "description": "Structured human contacts with buyer relationships in the period.",
+        "description": "Structured live contacts with buyer relationships in the period.",
     },
     "contacts_worked": {
         "label": "Contacts worked",
@@ -438,7 +438,7 @@ METRICS: dict[str, dict[str, Any]] = {
         "denominator": "finalized_attempts",
         "threshold_key": "valid_attempts",
         "basis": "recorded",
-        "description": "Structured human contacts divided by finalized structured outbound attempts. Pending outcomes and uncertain/failed dispatches are excluded; legacy attempts are reported separately.",
+        "description": "Live contacts divided by finalized structured outbound call attempts. Pending outcomes and uncertain/failed dispatches are excluded; legacy attempts are reported separately.",
     },
     "attempts_per_worked_contact": {
         "label": "Attempts per contact worked",
@@ -468,7 +468,7 @@ METRICS: dict[str, dict[str, Any]] = {
         "denominator": "human_contacts",
         "threshold_key": "human_contacts",
         "basis": "recorded",
-        "description": "Finalized structured human outbound contacts with a linked confirmed meaningful conversation divided by structured human contacts (aligned numerator/denominator).",
+        "description": "Finalized structured live outbound contacts with a linked confirmed meaningful conversation divided by structured live contacts (aligned numerator/denominator).",
     },
     "appointment_booking_rate": {
         "label": "Appointment booking rate",
@@ -528,7 +528,7 @@ METRICS: dict[str, dict[str, Any]] = {
         "denominator": "buyer_human_contacts",
         "threshold_key": "human_contacts",
         "basis": "recorded",
-        "description": "Buyer qualification transitions performed by the employee divided by structured human contacts with buyers.",
+        "description": "Buyer qualification transitions performed by the employee divided by structured live contacts with buyers.",
     },
     "offer_to_assignment_rate": {
         "label": "Buyer offer to assignment rate",

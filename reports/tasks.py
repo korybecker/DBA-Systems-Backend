@@ -395,7 +395,7 @@ async def _build_weekly_team_performance(
         <table border="1" cellpadding="8" cellspacing="10" style="border-collapse:collapse; border: 1px solid #ddd; width: 100%;">
         <thead>
         <tr style="background-color: #f4f4f4;">
-        <th>Employee</th><th>Valid Attempts</th><th>Human Contacts</th><th>Meaningful</th><th>Appointments Booked</th><th>Contracts Secured</th><th>Talk Time</th>
+        <th>Employee</th><th>Valid Attempts</th><th>Live Contacts</th><th>Meaningful</th><th>Appointments Booked</th><th>Contracts Secured</th><th>Talk Time</th>
         </tr>
         </thead>
         <tbody>

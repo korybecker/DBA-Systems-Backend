@@ -321,6 +321,24 @@ def test_deal_lifecycle_corrections_creative_receipts_and_financials():
             # early + on-time are timely; late is not (reversed comparison bug fixed).
             assert rows[tc_id]["raw_counts"]["on_time_closings"] == 2
             assert rows[dispo_id]["raw_counts"]["deals_closed"] == 3
+            # TC average contract-to-close uses eligible deals coordinated by TC
+            # (not only deals where TC was the disposition performer).
+            assert rows[tc_id]["raw_counts"]["days_contract_to_close_count"] == 3
+            assert rows[tc_id]["raw_counts"]["days_contract_to_close_sum"] > 0
+            tc_avg = rows[tc_id]["role_scorecards"]["transaction_coordinator"]["all_metrics"]["results"]["avg_days_contract_to_close"]
+            assert tc_avg["sample_size"] == 3
+            assert tc_avg["available"] is True and tc_avg["value"] > 0
+            assert rows[dispo_id]["raw_counts"]["days_contract_to_close_count"] == 3
+            # Company/team aggregate averages dedupe each closed deal once even
+            # when both disposition performer and coordinator are in scope.
+            assert perf["aggregate"]["raw_counts"]["days_contract_to_close_count"] == 3
+            assert perf["aggregate"]["raw_counts"]["closings_coordinated"] == 3
+            assert perf["aggregate"]["metrics"]["results"]["closings_coordinated"]["value"] == 3
+            agg_avg = perf["aggregate"]["metrics"]["results"]["avg_days_contract_to_close"]
+            assert agg_avg["sample_size"] == 3
+            assert agg_avg["value"] == round(
+                perf["aggregate"]["raw_counts"]["days_contract_to_close_sum"] / 100.0 / 3, 2
+            )
             # Zero-duplicate aggregate recalc.
             assert rows[tc_id]["role_scorecards"]["transaction_coordinator"]["all_metrics"]["results"]["closings_coordinated"]["value"] == 3
 
@@ -358,6 +376,9 @@ def test_deal_lifecycle_corrections_creative_receipts_and_financials():
             )
             rows2 = {p["operator_id"]: p for p in after_reopen["people"]}
             assert rows2[dispo_id]["raw_counts"]["deals_closed"] == 2
+            assert rows2[tc_id]["raw_counts"]["closings_coordinated"] == 2
+            assert rows2[tc_id]["raw_counts"]["days_contract_to_close_count"] == 2
+            assert after_reopen["aggregate"]["raw_counts"]["days_contract_to_close_count"] == 2
 
             # Malformed dates / monetary inputs rejected; numeric strings accepted and converted to cents.
             bad_cases = [

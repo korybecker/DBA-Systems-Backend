@@ -887,3 +887,57 @@ def test_selective_performance_matches_full_and_data_quality_nonzero():
 
     _run(scenario())
 
+
+def test_selective_sections_omit_uncomputed_metric_groups():
+    """Skipped collector sections must be absent, not reported as zeros."""
+
+    async def scenario():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            started = _iso(days_ago=14)
+            setter_id, full_id, dispo_id, tc_id, _d, _t = await _setup_roles(conn, fx, started)
+            mgr_id = fx.operator_ids["mgr"]
+            del dispo_id, tc_id
+            args = _period_args()
+            svc = PerformanceAnalyticsService(conn)
+
+            rel = await svc.get_performance(
+                organization_id=fx.org_id,
+                visible_operator_ids=[mgr_id, setter_id, full_id],
+                is_admin=False, is_manager=True, view="team",
+                sections={"relationships"}, **args,
+            )
+            assert set(rel["aggregate"]["metrics"].keys()) == {"relationships", "workload"}
+            assert set(rel["aggregate"]["metrics"]["workload"].keys()) == {
+                "overdue_relationship_maintenance"
+            }
+            for person in rel["people"]:
+                assert set(person["metrics"].keys()) <= {"relationships", "workload"}
+                assert "activity" not in person["metrics"]
+
+            dq = await svc.get_performance(
+                organization_id=fx.org_id, visible_operator_ids=None,
+                is_admin=True, is_manager=False, view="company",
+                sections={"data_quality"}, **args,
+            )
+            assert set(dq["aggregate"]["metrics"].keys()) == {"data_quality"}
+            assert dq["data_quality"]["metrics"] is not None
+            assert "results" not in dq["aggregate"]["metrics"]
+
+            scorecards = await svc.get_performance(
+                organization_id=fx.org_id, visible_operator_ids=None,
+                is_admin=True, is_manager=False, view="company",
+                sections={"scorecards"}, **args,
+            )
+            assert set(scorecards["aggregate"]["metrics"].keys()) == {
+                "activity", "productivity", "conversion", "results", "dispositions"
+            }
+            assert scorecards["data_quality"]["metrics"] is None
+            assert "data_quality" not in scorecards["aggregate"]["metrics"]
+        finally:
+            await _cleanup_phase4(conn, fx)
+            await conn.close()
+
+    _run(scenario())
+

@@ -108,6 +108,7 @@ class MockDB:
         self.organizations = {}   # id -> row
         self.lists = {}           # id -> row
         self.audit_log = []       # admin_audit_log rows
+        self.role_history = {}    # snapshot id -> operator_role_history row
 
     def acquire(self):
         return MockAcquire(self)
@@ -175,6 +176,14 @@ class MockDB:
             if len(params) > 1 and params[1] is not None and op.get("organization_id") != params[1]:
                 return None
             return dict(op)
+        # core.role_history.record_role_snapshot active snapshot lookup
+        if "FROM operator_role_history" in q and "effective_to IS NULL" in q:
+            active = [
+                row for row in self.role_history.values()
+                if row.get("operator_id") == params[0] and row.get("effective_to") is None
+            ]
+            active.sort(key=lambda r: (r.get("effective_from") or "", r.get("created_at") or ""), reverse=True)
+            return dict(active[0]) if active else None
         # admin.service.update_employee employee-by-id lookup (with manager join)
         if "FROM operators o LEFT JOIN operators m" in q and "WHERE o.id = $1" in q:
             op = self.operators.get(params[0])
@@ -300,6 +309,17 @@ class MockDB:
         # admin.service.list_employees affiliations
         if "FROM operator_departments" in q or "FROM operator_responsibilities" in q:
             return []
+        # core.role_history.load_role_snapshots
+        if "FROM operator_role_history" in q:
+            ids = set(params[0] or [])
+            org_id = params[1] if len(params) > 1 else None
+            rows = [
+                dict(row) for row in self.role_history.values()
+                if row.get("operator_id") in ids
+                and (org_id is None or row.get("organization_id") == org_id)
+            ]
+            rows.sort(key=lambda r: (r.get("operator_id") or "", r.get("effective_from") or "", r.get("created_at") or ""))
+            return rows
         # admin.service.list_audit_log
         if "FROM admin_audit_log" in q:
             org_id, target_id, limit = params[0], params[1], params[2]
@@ -395,6 +415,21 @@ class MockDB:
             if op is not None:
                 op["primary_department"] = params[0]
             return "UPDATE 1"
+        if q.startswith("UPDATE operator_role_history SET effective_to = $1 WHERE id = $2"):
+            row = self.role_history.get(params[1])
+            if row is None:
+                return "UPDATE 0"
+            row["effective_to"] = params[0]
+            return "UPDATE 1"
+        if q.startswith("INSERT INTO operator_role_history"):
+            self.role_history[params[0]] = {
+                "id": params[0], "organization_id": params[1], "operator_id": params[2],
+                "primary_department": params[3], "department_ids_json": params[4],
+                "responsibility_ids_json": params[5], "effective_from": params[6],
+                "effective_to": None, "changed_by_operator_id": params[7],
+                "change_source": params[8], "created_at": params[9],
+            }
+            return "INSERT 0 1"
         if q.startswith("DELETE FROM operator_departments") or q.startswith(
             "DELETE FROM operator_responsibilities"
         ):

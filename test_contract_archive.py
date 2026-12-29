@@ -148,6 +148,18 @@ class MockDB:
             if not lead or lead.get("deleted_at") is not None:
                 return None
             return {"organization_id": lead.get("organization_id")}
+        # documenso completion contract-archive attribution (Phase 4F):
+        # resolve the envelope document creator/tenant before recording the
+        # acquisition_contract_secured contribution.
+        if "SELECT id, created_by, organization_id FROM documents WHERE documenso_document_id" in q:
+            for doc in self.documents.values():
+                if doc.get("documenso_document_id") == params[0] and doc.get("deleted_at") is None:
+                    return {
+                        "id": doc["id"],
+                        "created_by": doc.get("created_by"),
+                        "organization_id": doc.get("organization_id"),
+                    }
+            return None
         # documents.service.get_document_by_id (org-scoped)
         if "FROM documents WHERE id = $1" in q:
             doc = self.documents.get(params[0])
