@@ -208,6 +208,9 @@ async def inbound_sms_webhook(
         message_sid=form_data.get("MessageSid"),
         media=media or None,
         background_tasks=background_tasks,
+        to_number=form_data.get("To"),
+        messaging_service_sid=form_data.get("MessagingServiceSid"),
+        opt_out_type=form_data.get("OptOutType"),
     )
 
     # Empty TwiML ACK so Twilio knows we received it.
@@ -244,6 +247,7 @@ async def sms_status_webhook(
         service.update_message_status,
         message_sid=form_data.get("MessageSid"),
         status=form_data.get("MessageStatus", ""),
+        error_code=form_data.get("ErrorCode"),
     )
 
     return Response(status_code=200)

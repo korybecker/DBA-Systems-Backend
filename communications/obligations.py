@@ -299,11 +299,19 @@ class CommunicationObligationService:
         message_id: str,
         occurred_at: Optional[str] = None,
         idle_reopen: bool = True,
+        relationship_owner_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Mark a conversation as needing response (Phase 2E wiring point).
 
         Responsibility stays on sms_conversations; assigned_operator_id is
         deliberately NULL for message_response obligations.
+
+        Phase 2E cycle rules:
+        - Repeated inbound during an unanswered cycle adds evidence only and
+          never resets first_required_attention_at / cycle_started_at.
+        - Inbound after an awaiting_reply cycle starts a NEW response cycle on
+          the same open row: cycle_started_at and cycle-addressed fields reset
+          while append-only events/sources preserve the prior cycle's evidence.
         """
         async with transaction(self.db) as conn:
             conv = await conn.fetchrow(
@@ -359,25 +367,53 @@ class CommunicationObligationService:
                 )
                 now = _now_iso()
                 if next_state != obligation["state"]:
+                    started_new_cycle = obligation["state"] == "awaiting_reply"
                     await conn.execute(
                         """
                         UPDATE communication_obligations
-                        SET state = $3, updated_at = $4
+                        SET state = $3, updated_at = $4,
+                            cycle_started_at = CASE WHEN $5 THEN $6 ELSE cycle_started_at END,
+                            first_addressed_at = CASE WHEN $5 THEN NULL ELSE first_addressed_at END,
+                            first_addressed_by_operator_id = CASE WHEN $5 THEN NULL ELSE first_addressed_by_operator_id END,
+                            first_response_message_id = CASE WHEN $5 THEN NULL ELSE first_response_message_id END,
+                            last_reopened_at = CASE WHEN $5 THEN $6 ELSE last_reopened_at END,
+                            reopened_count = CASE WHEN $5 THEN COALESCE(reopened_count, 0) + 1 ELSE reopened_count END,
+                            relationship_owner_id = COALESCE(relationship_owner_id, $7)
                         WHERE id = $1 AND organization_id = $2
                         """,
                         obligation["id"],
                         organization_id,
                         next_state,
                         now,
+                        started_new_cycle,
+                        happened_at,
+                        relationship_owner_id,
                     )
+                    update_fields: dict[str, Any] = {
+                        "state": next_state,
+                        "updated_at": now,
+                        "relationship_owner_id": obligation.get("relationship_owner_id") or relationship_owner_id,
+                    }
+                    if started_new_cycle:
+                        update_fields.update({
+                            "cycle_started_at": happened_at,
+                            "first_addressed_at": None,
+                            "first_addressed_by_operator_id": None,
+                            "first_response_message_id": None,
+                            "last_reopened_at": happened_at,
+                            "reopened_count": int(obligation.get("reopened_count") or 0) + 1,
+                        })
+                    obligation.update(update_fields)
                     await self._insert_event(
                         conn,
                         obligation["id"],
                         organization_id,
                         "state_changed",
-                        from_state=obligation["state"],
+                        from_state=existing["state"],
                         to_state=next_state,
-                        reason="inbound_message",
+                        reason="inbound_message_after_response" if started_new_cycle else "inbound_message",
+                        source_type="sms_message",
+                        source_id=message_id,
                     )
                 return await self._add_sources(
                     conn,
@@ -401,6 +437,7 @@ class CommunicationObligationService:
                     id, organization_id, kind, channel, state, phone_key, context_key,
                     contact_type, contact_id, conversation_id, origin,
                     assigned_operator_id, first_required_attention_at,
+                    cycle_started_at, relationship_owner_id,
                     last_activity_at, source_count, attempt_count,
                     created_at, updated_at
                 )
@@ -408,8 +445,9 @@ class CommunicationObligationService:
                     $1,$2,'message_response','sms','needs_response',$3,'',
                     $4,$5,$6,'inbound_message',
                     NULL,$7,
+                    $7,$8,
                     $7,0,0,
-                    $8,$8
+                    $9,$9
                 )
                 ON CONFLICT DO NOTHING
                 RETURNING *
@@ -421,6 +459,7 @@ class CommunicationObligationService:
                 contact_id,
                 conversation_id,
                 happened_at,
+                relationship_owner_id,
                 now,
             )
             if row is None:
@@ -485,6 +524,7 @@ class CommunicationObligationService:
         conversation_id: str,
         message_id: str,
         occurred_at: Optional[str] = None,
+        operator_id: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
         """A human 1:1 reply moves open response work to awaiting_reply.
 
@@ -523,6 +563,8 @@ class CommunicationObligationService:
                     UPDATE communication_obligations
                     SET state = 'awaiting_reply',
                         first_addressed_at = COALESCE(first_addressed_at, $3),
+                        first_addressed_by_operator_id = COALESCE(first_addressed_by_operator_id, $5),
+                        first_response_message_id = COALESCE(first_response_message_id, $6),
                         updated_at = $4
                     WHERE id = $1 AND organization_id = $2
                       AND state = 'needs_response'
@@ -531,6 +573,8 @@ class CommunicationObligationService:
                     organization_id,
                     happened_at,
                     _now_iso(),
+                    operator_id,
+                    message_id,
                 )
                 await self._insert_event(
                     conn,
@@ -539,6 +583,7 @@ class CommunicationObligationService:
                     "state_changed",
                     from_state=old_state,
                     to_state="awaiting_reply",
+                    actor_operator_id=operator_id,
                     reason="outbound_message",
                     source_type="sms_message",
                     source_id=message_id,
@@ -554,8 +599,113 @@ class CommunicationObligationService:
                         "occurred_at": happened_at,
                     }
                 ],
-                None,
+                operator_id,
             )
+
+    async def reopen_after_failed_response(
+        self,
+        *,
+        organization_id: str,
+        conversation_id: str,
+        message_id: str,
+        occurred_at: Optional[str] = None,
+        reason: str = "delivery_failed",
+    ) -> Optional[dict[str, Any]]:
+        """Return an awaiting cycle to needs_response after reply delivery fails.
+
+        Preserves the cycle deadline. Never overwrites newer customer activity,
+        a newer valid human outbound reply, or independently resolved work.
+        """
+        async with transaction(self.db) as conn:
+            msg = await conn.fetchrow(
+                """
+                SELECT id, created_at, operator_id, is_batch, origin
+                FROM sms_messages
+                WHERE id = $1 AND conversation_id = $2
+                """,
+                message_id,
+                conversation_id,
+            )
+            if msg is None:
+                return None
+            msg = dict(msg)
+            failed_at = msg.get("created_at") or _now_iso()
+            existing = await conn.fetchrow(
+                """
+                SELECT * FROM communication_obligations
+                WHERE organization_id = $1 AND kind = 'message_response'
+                  AND conversation_id = $2
+                  AND state IN ('needs_response', 'awaiting_reply')
+                """,
+                organization_id,
+                conversation_id,
+            )
+            if existing is None or existing["state"] != "awaiting_reply":
+                return dict(existing) if existing else None
+            obligation = dict(existing)
+            # A newer inbound customer message is already a new activity; do
+            # not erase it or mutate its cycle.
+            newer_inbound = await conn.fetchrow(
+                """
+                SELECT 1 FROM sms_messages
+                WHERE conversation_id = $1 AND direction = 'inbound'
+                  AND created_at > $2
+                LIMIT 1
+                """,
+                conversation_id, failed_at,
+            )
+            if newer_inbound:
+                return obligation
+            # A newer accepted human 1:1 outbound reply already satisfies the
+            # response; this delayed failure for an older message must not
+            # reopen the thread.
+            newer_reply = await conn.fetchrow(
+                """
+                SELECT 1 FROM sms_messages
+                WHERE conversation_id = $1 AND direction = 'outbound'
+                  AND id <> $2 AND is_batch = 0
+                  AND COALESCE(origin, 'manual') = 'manual'
+                  AND status IN ('sent', 'delivered', 'accepted')
+                  AND created_at >= $3
+                LIMIT 1
+                """,
+                conversation_id, message_id, failed_at,
+            )
+            if newer_reply:
+                return obligation
+            first_msg = obligation.get("first_response_message_id")
+            if first_msg and str(first_msg) != message_id:
+                return obligation
+            happened_at = occurred_at or _now_iso()
+            await conn.execute(
+                """
+                UPDATE communication_obligations
+                SET state = 'needs_response',
+                    first_addressed_at = NULL,
+                    first_addressed_by_operator_id = NULL,
+                    first_response_message_id = NULL,
+                    cycle_started_at = COALESCE(cycle_started_at, first_required_attention_at),
+                    last_reopened_at = $3,
+                    reopened_count = COALESCE(reopened_count, 0) + 1,
+                    updated_at = $3
+                WHERE id = $1 AND organization_id = $2
+                  AND state = 'awaiting_reply'
+                """,
+                obligation["id"], organization_id, happened_at,
+            )
+            await self._insert_event(
+                conn,
+                obligation["id"],
+                organization_id,
+                "reopened",
+                from_state="awaiting_reply",
+                to_state="needs_response",
+                reason=reason,
+                source_type="sms_message",
+                source_id=message_id,
+                metadata={"failed_message_id": message_id},
+            )
+            return await self._reload(conn, obligation["id"], organization_id)
 
     async def assign(
         self,

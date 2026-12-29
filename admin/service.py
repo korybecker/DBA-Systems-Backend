@@ -861,6 +861,7 @@ class AdminService:
         if is_active is False and employee_id == requesting_admin_id:
             raise SelfModificationError()
 
+        released_sms_conversations: list[dict] = []
         async with self.db.acquire() as conn:
             async with conn.transaction():
                 row = await conn.fetchrow(
@@ -1086,6 +1087,24 @@ class AdminService:
                         # always execute the release (even during rollback so
                         # existing migrated obligations are never stranded).
                         pass
+                    # Phase 2E: release explicit SMS conversation assignments;
+                    # effective responsibility falls back to an active
+                    # relationship owner or the shared unassigned queue.
+                    try:
+                        from sms.assignment import (
+                            release_conversations_for_deactivated_operator,
+                        )
+
+                        released_sms_conversations = (
+                            await release_conversations_for_deactivated_operator(
+                                conn,
+                                operator_id=employee_id,
+                                organization_id=emp.get("organization_id") or organization_id,
+                                actor_operator_id=requesting_admin_id,
+                            )
+                        )
+                    except (NotImplementedError, AssertionError):
+                        released_sms_conversations = []
                     # Safely release unused contact reservations while
                     # protecting genuinely in-progress calls (reservation has a
                     # call_sid tied to an active call session).
@@ -1124,6 +1143,23 @@ class AdminService:
                     WHERE claimed_by_user_id = $1
                       AND deleted_at IS NULL
                     """,
+                    employee_id,
+                )
+
+        if released_sms_conversations:
+            try:
+                from sms.assignment import (
+                    notify_management_of_released_conversations,
+                )
+
+                await notify_management_of_released_conversations(
+                    self.db,
+                    released=released_sms_conversations,
+                    organization_id=emp.get("organization_id") or organization_id,
+                )
+            except Exception:
+                logger.exception(
+                    "SMS reassignment notification emit failed for operator %s (best-effort)",
                     employee_id,
                 )
 
