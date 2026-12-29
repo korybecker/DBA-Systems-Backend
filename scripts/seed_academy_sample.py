@@ -33,6 +33,7 @@ from db.academy_sample import (
     seed_academy_experience_sample,
 )
 from db.connection import get_db_context
+from db.environment import assert_safe_database_environment
 
 
 async def _resolve_organization(db, org_id: str | None, username: str | None) -> str:
@@ -79,7 +80,8 @@ async def main() -> None:
     )
     args = parser.parse_args()
 
-    async with get_db_context() as db:
+    assert_safe_database_environment("write")
+    async with get_db_context(operation="write") as db:
         organization_id = await _resolve_organization(
             db, args.organization_id, args.activate_for
         )

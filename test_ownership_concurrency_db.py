@@ -47,6 +47,9 @@ def _configure_test_environment() -> None:
         os.environ["DOTENV_FILE"] = ".env.test"
         os.environ["DATABASE_URL"] = dsn
         os.environ.setdefault("DB_SSL", "disable")
+        # Tests explicitly identify as the test environment; the DB target
+        # guard still refuses production-like or ambiguous hosts/databases.
+        os.environ.setdefault("APP_ENV", "test")
     else:
         os.environ["DATABASE_URL"] = ""
 
@@ -79,6 +82,11 @@ async def _connect() -> asyncpg.Connection:
     dsn = _dsn()
     if not dsn:
         pytest.skip("DATABASE_URL not configured; skipping PostgreSQL integration test")
+    # Fail closed before any connection attempt: missing/misconfigured APP_ENV
+    # or a production-looking target must never be reached by test fixtures.
+    from db.environment import assert_safe_database_environment
+
+    assert_safe_database_environment("write")
     try:
         return await asyncpg.connect(dsn, statement_cache_size=0, timeout=4)
     except Exception as exc:  # pragma: no cover - environment dependent

@@ -22,6 +22,9 @@ from dotenv import load_dotenv
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(BACKEND_DIR / ".env.test")
+sys.path.insert(0, str(BACKEND_DIR))
+
+from db.environment import assert_safe_database_environment  # noqa: E402
 
 PREFIX = "phase1-qa-"
 ORG_ID = "org-driven-by-assets"
@@ -37,6 +40,7 @@ def iso(dt: datetime) -> str:
 
 
 async def main() -> None:
+    assert_safe_database_environment("seed")
     dsn = os.getenv("DATABASE_URL")
     if not dsn:
         raise SystemExit("DATABASE_URL missing in .env.test")

@@ -37,6 +37,8 @@ jobs:
 
       - name: Run report
         env:
+          APP_ENV: production
+          ALLOW_PRODUCTION_DATABASE_WRITES: "true"
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
         run: |

@@ -27,6 +27,7 @@ from pathlib import Path
 from auth.router import router as auth_router, bearer_scheme
 from auth.service import SECRET_KEY, ALGORITHM
 from db.connection import init_database, get_db_context, DATABASE_URL
+from db.environment import DatabaseEnvironmentError, assert_safe_database_environment
 from db.seed import seed_operators_if_empty, seed_expense_items
 from db.demo_seed import seed_demo_tenant
 from leads.router import router as leads_router
@@ -36,6 +37,7 @@ from dashboard.router import router as dashboard_router
 from communications.router import router as communications_router
 from calls.router import router as calls_router
 from callbacks.router import router as callbacks_router
+from post_call.router import router as post_call_router
 from prospects.router import router as prospects_router
 from app_calendar.router import router as calendar_router
 from markets.router import router as markets_router
@@ -83,12 +85,22 @@ def validate_required_config() -> None:
         missing.append("ALGORITHM")
     if not DATABASE_URL:
         missing.append("DATABASE_URL")
+    if not (os.getenv("APP_ENV") or os.getenv("ENVIRONMENT")):
+        missing.append("APP_ENV")
     if missing:
         raise RuntimeError(
             "Missing required environment variables: "
             + ", ".join(missing)
             + ". Set them in the environment (Render dashboard / .env) before starting."
         )
+
+    try:
+        # Startup runs migrations + idempotent seeds; fail closed unless the
+        # environment is explicitly identified and the database target is safe
+        # (and production writes are explicitly confirmed).
+        assert_safe_database_environment("migrate")
+    except DatabaseEnvironmentError as exc:
+        raise RuntimeError(f"Unsafe database environment configuration: {exc}") from exc
 
     if len(SECRET_KEY) < 32:
         # [WARNING] tag is ASCII-only: the warning-triangle emoji's UTF-8
@@ -342,6 +354,7 @@ app.include_router(dashboard_router)
 app.include_router(communications_router)
 app.include_router(calls_router)
 app.include_router(callbacks_router)
+app.include_router(post_call_router)
 app.include_router(prospects_router)
 app.include_router(calendar_router)
 app.include_router(markets_router)

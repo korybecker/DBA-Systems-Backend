@@ -23,9 +23,11 @@ from analytics.schemas import (
     FunnelResponse,
     SourcesResponse,
     OperatorsResponse,
+    OutcomeMetricsResponse,
     TeamMetricsResponse,
 )
-from analytics.service import AnalyticsService, Period
+from analytics.outcomes import OutcomeMetricsService
+from analytics.service import AnalyticsService, Period, period_bounds
 
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
@@ -90,6 +92,22 @@ async def get_operators(
         period, organization_id=current_user.get("organization_id")
     )
     return OperatorsResponse(period=period, **data)
+
+
+@router.get("/outcomes", response_model=OutcomeMetricsResponse)
+async def get_outcome_metrics(
+    request: Request,
+    period: Period = Query("monthly"),
+    current_user: dict = Depends(get_current_user),
+):
+    """Phase 2D foundational outcome metrics with employee, ownership,
+    contact-type, and responsibility attribution (no dashboard redesign)."""
+    start, end = period_bounds(period)
+    service = OutcomeMetricsService(get_db(request))
+    data = await service.get_outcome_metrics(
+        start, end, organization_id=current_user.get("organization_id")
+    )
+    return OutcomeMetricsResponse(**data)
 
 
 @router.get("/team", response_model=TeamMetricsResponse)

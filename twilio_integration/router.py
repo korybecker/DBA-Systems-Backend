@@ -8,6 +8,7 @@ live in twilio_integration/service.py (CallService / TwilioService).
 """
 
 import logging
+from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, Query, status
 
@@ -293,7 +294,7 @@ async def outbound_voice_webhook(
     # must still perform the voicemail drop but must not rewrite list
     # membership. Untrusted form value -> whitelist, default to normal queues.
     dial_mode = form_data.get("dial_mode") or form_data.get("dialMode")
-    if dial_mode not in ("queue", "adhoc"):
+    if dial_mode not in ("queue", "adhoc", "direct"):
         dial_mode = "queue"
     callback_obligation_id = (
         form_data.get("callback_obligation_id")
@@ -589,6 +590,7 @@ async def initiate_mock_call(
             operator_id=current_user.get("username"),
             callback_obligation_id=req.callback_obligation_id,
             to_number=req.to_number,
+            dial_mode=req.dial_mode if req.dial_mode in ("queue", "adhoc", "direct") else "queue",
         )
     except CommunicationSuppressed as exc:
         raise HTTPException(
@@ -639,12 +641,13 @@ async def initiate_mock_call(
 async def end_mock_call(
     call_sid: str,
     request: Request,
+    simulated_result: Optional[str] = Query(None),
     current_user: dict = Depends(require_not_demo),
 ):
     """Simulated provider call-end for dev mock calls; releases confirmed reservations."""
     service = CallService(get_db(request))
     try:
-        return await service.end_mock_call(call_sid)
+        return await service.end_mock_call(call_sid, simulated_result=simulated_result)
     except ObligationNotFound as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

@@ -89,6 +89,17 @@ VALID_MODES = (QUEUE_MODE_SHARED, QUEUE_MODE_MINE, QUEUE_MODE_COVERAGE)
 # else (No Answer, Voicemail, busy/missed, NULL = in-flight) is treated as an
 # unsuccessful attempt for the retry window.
 _RETRY_EXEMPT_DISPOSITIONS = ("Answered", "Call Again", "Nurture", "Active Deals")
+# Phase 2D structured-outcome mirror of the retry exemption / answered count.
+_RETRY_EXEMPT_OUTCOMES = (
+    "brief_contact", "productive_conversation", "requested_callback",
+    "not_interested", "do_not_contact", "wrong_number",
+)
+_ANSWERED_OUTCOME_SQL = (
+    "(COALESCE(business_outcome, '') IN "
+    "('brief_contact','productive_conversation','requested_callback',"
+    "'not_interested','do_not_contact') "
+    "OR (business_outcome IS NULL AND disposition = 'Answered'))"
+)
 _EXEMPT_RETRY_LIST_IDS = frozenset({
     PROSPECT_CALL_AGAIN_LIST_ID,
     BUYER_CALL_AGAIN_LIST_ID,
@@ -407,6 +418,9 @@ class DialerQueueService:
                       AND cl.created_at >= ${idx}
                       AND COALESCE(cl.disposition, '') NOT IN
                           ('Answered', 'Call Again', 'Nurture', 'Active Deals', 'Active')
+                      AND COALESCE(cl.business_outcome, '') NOT IN
+                          ('brief_contact', 'productive_conversation', 'requested_callback',
+                           'not_interested', 'do_not_contact', 'wrong_number')
                 )
                 """
             )
@@ -430,7 +444,7 @@ class DialerQueueService:
                        MAX(created_at) FILTER (WHERE direction = 'inbound') AS last_inbound_call_at,
                        COUNT(*) FILTER (WHERE direction = 'outbound') AS call_count,
                        COUNT(*) FILTER (
-                           WHERE direction = 'outbound' AND disposition = 'Answered'
+                           WHERE direction = 'outbound' AND {_ANSWERED_OUTCOME_SQL}
                        ) AS answered_count
                 FROM call_logs
                 WHERE lead_id IS NOT NULL
@@ -580,6 +594,9 @@ class DialerQueueService:
                       AND cl.created_at >= ${idx}
                       AND COALESCE(cl.disposition, '') NOT IN
                           ('Answered', 'Call Again', 'Nurture', 'Active Deals', 'Active')
+                      AND COALESCE(cl.business_outcome, '') NOT IN
+                          ('brief_contact', 'productive_conversation', 'requested_callback',
+                           'not_interested', 'do_not_contact', 'wrong_number')
                 )
                 """
             )
@@ -618,7 +635,7 @@ class DialerQueueService:
                        MAX(created_at) FILTER (WHERE direction = 'inbound') AS last_inbound_call_at,
                        COUNT(*) FILTER (WHERE direction = 'outbound') AS call_count,
                        COUNT(*) FILTER (
-                           WHERE direction = 'outbound' AND disposition = 'Answered'
+                           WHERE direction = 'outbound' AND {_ANSWERED_OUTCOME_SQL}
                        ) AS answered_count
                 FROM call_logs
                 WHERE agent_id IS NOT NULL
@@ -875,6 +892,9 @@ class DialerQueueService:
                       AND cl.created_at >= ${idx}
                       AND COALESCE(cl.disposition, '') NOT IN
                           ('Answered', 'Call Again', 'Nurture', 'Active Deals', 'Active')
+                      AND COALESCE(cl.business_outcome, '') NOT IN
+                          ('brief_contact', 'productive_conversation', 'requested_callback',
+                           'not_interested', 'do_not_contact', 'wrong_number')
                 )
                 """
             )

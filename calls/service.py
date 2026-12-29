@@ -33,6 +33,7 @@ from calls.constants import (
     CONTACT_TYPE_LABELS,
     CONTACT_TYPES,
     DIRECTIONS,
+    OUTCOME_STATE_FILTERS,
     RELATIONSHIP_STATUSES,
     RESOLUTION_STATUS_FILTERS,
 )
@@ -336,6 +337,7 @@ class CallService:
         WITH base AS (
             SELECT
                 cl.id,
+                cl.call_sid,
                 cl.direction,
                 cl.created_at,
                 COALESCE(cl.duration, 0)::INTEGER AS duration,
@@ -344,6 +346,10 @@ class CallService:
                 cl.answered_by_operator_id,
                 cl.business_outcome,
                 cl.business_outcome_source,
+                cl.outcome_state,
+                cl.outcome_recorded_at,
+                cl.outcome_recorded_by_operator_id,
+                cl.call_context,
                 cl.provider_status,
                 cl.disposition AS legacy_disposition,
                 cl.recording_sid,
@@ -391,6 +397,7 @@ class CallService:
             SELECT
                 b.*,
                 {_operator_name('rel_owner')} AS relationship_owner_name,
+                {_operator_name('outcome_op')} AS outcome_recorded_by_name,
                 COALESCE(init_op.id, ans_op.id, legacy_op.id) AS employee_id,
                 COALESCE(
                     {_operator_name('init_op')},
@@ -421,6 +428,7 @@ class CallService:
                 ) AS open_obligation_state
             FROM base b
             LEFT JOIN operators rel_owner ON rel_owner.id = b.relationship_owner_id
+            LEFT JOIN operators outcome_op ON outcome_op.id = b.outcome_recorded_by_operator_id
             LEFT JOIN operators init_op ON init_op.id = b.initiated_by_operator_id
             LEFT JOIN operators ans_op ON ans_op.id = b.answered_by_operator_id
             LEFT JOIN LATERAL (
@@ -519,6 +527,7 @@ class CallService:
         contact_type: Optional[str] = None,
         direction: Optional[str] = None,
         outcome: Optional[str] = None,
+        outcome_state: Optional[str] = None,
         resolution_status: Optional[str] = None,
         campaign: Optional[str] = None,
         market: Optional[str] = None,
@@ -660,6 +669,12 @@ class CallService:
             p = pb.add(outcome)
             clauses.append(f"e.business_outcome = {p}")
 
+        if outcome_state:
+            if outcome_state not in OUTCOME_STATE_FILTERS:
+                raise CallQueryInvalid("Unsupported outcome state")
+            p = pb.add(outcome_state)
+            clauses.append(f"e.outcome_state = {p}")
+
         if resolution_status:
             if resolution_status not in RESOLUTION_STATUS_FILTERS:
                 raise CallQueryInvalid("Unsupported resolution status")
@@ -787,6 +802,7 @@ class CallService:
         contact_type: Optional[str] = None,
         direction: Optional[str] = None,
         outcome: Optional[str] = None,
+        outcome_state: Optional[str] = None,
         resolution_status: Optional[str] = None,
         campaign: Optional[str] = None,
         market: Optional[str] = None,
@@ -818,6 +834,7 @@ class CallService:
                 contact_type=contact_type,
                 direction=direction,
                 outcome=outcome,
+                outcome_state=outcome_state,
                 resolution_status=resolution_status,
                 campaign=campaign,
                 market=market,
@@ -833,6 +850,15 @@ class CallService:
             *pb.values,
         )
         total = int((count_row or {}).get("total") or 0)
+
+        required_pb = self._Params([ctx["organization_id"]])
+        required_visibility = self._visibility_clause(required_pb, ctx)
+        required_count_row = await self.db.fetchrow(
+            f"{cte_sql} SELECT COUNT(*)::INTEGER AS total FROM enriched e "
+            f"WHERE ({required_visibility}) AND e.outcome_state = 'required'",
+            *required_pb.values,
+        )
+        outcome_required_count = int((required_count_row or {}).get("total") or 0)
 
         limit_p = pb.add(per_page)
         offset_p = pb.add((page - 1) * per_page)
@@ -855,6 +881,7 @@ class CallService:
             "page": page,
             "per_page": per_page,
             "pages": pages,
+            "outcome_required_count": outcome_required_count,
         }
 
     # ── Calls detail ─────────────────────────────────────────────────────
@@ -914,6 +941,10 @@ class CallService:
             recent_calls = await self._recent_calls_for_row(row_dict, ctx)
             recent_messages = await self._recent_messages_for_row(row_dict, ctx)
 
+        linked_actions = await self._call_linked_actions(
+            call_id, row_dict.get("call_sid"), ctx
+        )
+
         return {
             "call": call_item,
             "contact": contact,
@@ -922,6 +953,103 @@ class CallService:
             "recent_calls": recent_calls,
             "recent_messages": recent_messages,
             "associated_context": associated,
+            "linked_actions": linked_actions,
+        }
+
+    async def _call_linked_actions(
+        self, call_id: str, call_sid: Optional[str], ctx: dict
+    ) -> dict[str, Any]:
+        """Outcome-linked actions for the Calls detail timeline (Phase 2D)."""
+        org = ctx.get("organization_id")
+
+        async def _fetch(sql: str, *args: Any):
+            try:
+                return await self.db.fetch(sql, *args)
+            except (NotImplementedError, AssertionError, AttributeError):
+                return []
+
+        events = await _fetch(
+            """
+            SELECT e.id, e.event_time, e.event_purpose, e.status, e.outcome_notes AS notes,
+                   e.assigned_operator_id,
+                   TRIM(COALESCE(ass_op.first_name, '') || ' ' || COALESCE(ass_op.last_name, ''))
+                       AS assigned_operator_name,
+                   e.booked_by_operator_id,
+                   TRIM(COALESCE(book_op.first_name, '') || ' ' || COALESCE(book_op.last_name, ''))
+                       AS booked_by_operator_name,
+                   e.completed_by_operator_id, e.completed_at, e.no_show_at,
+                   e.rescheduled_at, e.reschedule_count, e.created_at
+            FROM events e
+            LEFT JOIN operators ass_op ON ass_op.id = e.assigned_operator_id
+            LEFT JOIN operators book_op ON book_op.id = e.booked_by_operator_id
+            WHERE e.source_call_log_id = $1 AND e.deleted_at IS NULL
+              AND ($2::TEXT IS NULL OR e.organization_id = $2)
+            ORDER BY e.event_time ASC
+            """,
+            call_id, org,
+        )
+        relationship_changes = await _fetch(
+            """
+            SELECT h.id, h.entity_type, h.entity_id, h.previous_status, h.new_status,
+                   h.reason, h.notes, h.changed_by_operator_id, h.created_at,
+                   TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, ''))
+                       AS changed_by_name
+            FROM relationship_status_history h
+            LEFT JOIN operators op ON op.id = h.changed_by_operator_id
+            WHERE h.source_call_log_id = $1
+              AND ($2::TEXT IS NULL OR h.organization_id = $2)
+            ORDER BY h.created_at ASC
+            """,
+            call_id, org,
+        )
+        suppressions = await _fetch(
+            """
+            SELECT id, channel, scope, reason, created_at
+            FROM communication_suppressions
+            WHERE source_entity_type = 'call_log' AND source_entity_id = $1
+              AND ($2::TEXT IS NULL OR organization_id = $2)
+            ORDER BY created_at ASC
+            """,
+            call_id, org,
+        )
+        submissions = await _fetch(
+            """
+            SELECT s.id, s.submission_type, s.business_outcome, s.previous_outcome,
+                   s.previous_outcome_source, s.correction_reason, s.actor_operator_id,
+                   TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, ''))
+                       AS actor_name,
+                   s.created_at
+            FROM call_outcome_submissions s
+            LEFT JOIN operators op ON op.id = s.actor_operator_id
+            WHERE s.call_log_id = $1
+              AND ($2::TEXT IS NULL OR s.organization_id = $2)
+            ORDER BY s.created_at ASC
+            """,
+            call_id, org,
+        )
+        meaningful_rows = await _fetch(
+            """
+            SELECT id, entity_type, entity_id, notes, logged_by_operator_id,
+                   occurred_at, created_at
+            FROM contact_meaningful_interactions
+            WHERE source_type = 'call' AND source_id = ANY($1::TEXT[])
+              AND ($2::TEXT IS NULL OR organization_id = $2)
+            ORDER BY created_at ASC
+            LIMIT 1
+            """,
+            [call_id, call_sid or call_id], org,
+        )
+        meaningful = dict(meaningful_rows[0]) if meaningful_rows else None
+
+        def _rows(rows: Any) -> list[dict[str, Any]]:
+            return [dict(r) for r in (rows or [])]
+
+        return {
+            "events": _rows(events),
+            "relationship_changes": _rows(relationship_changes),
+            "suppressions": _rows(suppressions),
+            "outcome_submissions": _rows(submissions),
+            "meaningful_interaction": meaningful,
         }
 
     # ── Needs callback grouped list (read-only) ──────────────────────────
@@ -1410,6 +1538,51 @@ class CallService:
             prospect_access=ctx["prospect_scope"],
         )
 
+    def _outcome_permissions(self, row: dict, ctx: dict) -> dict[str, bool]:
+        """Who may record or correct this call's outcome (Phase 2D)."""
+        operator_id = ctx.get("operator_id")
+        is_admin = bool(ctx.get("is_admin"))
+        is_call_employee = bool(
+            operator_id
+            and (
+                row.get("initiated_by_operator_id") == operator_id
+                or row.get("answered_by_operator_id") == operator_id
+                or (
+                    row.get("legacy_operator_id")
+                    and str(row.get("legacy_operator_id")).lower()
+                    == str(ctx.get("username") or "").lower()
+                )
+            )
+        )
+        team_ids = set(ctx.get("team_ids") or [])
+        team_usernames = {
+            str(u).lower() for u in (ctx.get("team_usernames") or []) if u
+        }
+        manager_covers = bool(
+            ctx.get("is_manager")
+            and (
+                row.get("initiated_by_operator_id") in team_ids
+                or row.get("answered_by_operator_id") in team_ids
+                or (
+                    row.get("legacy_operator_id")
+                    and str(row.get("legacy_operator_id")).lower() in team_usernames
+                )
+            )
+        )
+        privileged = is_admin or manager_covers
+        source = row.get("business_outcome_source")
+        has_employee_outcome = bool(row.get("business_outcome")) and source == "employee"
+        can_correct = bool(row.get("business_outcome")) and (
+            privileged
+            or row.get("outcome_recorded_by_operator_id") == operator_id
+            or (not has_employee_outcome and is_call_employee)
+        )
+        can_record = (not has_employee_outcome) and (privileged or is_call_employee)
+        return {
+            "can_record_outcome": can_record,
+            "can_correct_outcome": can_correct,
+        }
+
     def _row_to_call_item(self, row: dict, ctx: dict) -> dict[str, Any]:
         contact_type = row.get("contact_type")
         result_code = row.get("result_code") or "unknown"
@@ -1453,6 +1626,13 @@ class CallService:
             "business_outcome_label": (
                 CALL_OUTCOME_LABELS.get(business_outcome) if business_outcome else None
             ),
+            "business_outcome_source": row.get("business_outcome_source"),
+            "outcome_state": row.get("outcome_state") or "not_required",
+            "outcome_recorded_at": row.get("outcome_recorded_at"),
+            "outcome_recorded_by_operator_id": row.get("outcome_recorded_by_operator_id"),
+            "outcome_recorded_by_name": row.get("outcome_recorded_by_name"),
+            "call_context": row.get("call_context") or "direct",
+            **self._outcome_permissions(row, ctx),
             "result_code": result_code,
             "result_label": result_label,
             "legacy_disposition": row.get("legacy_disposition"),

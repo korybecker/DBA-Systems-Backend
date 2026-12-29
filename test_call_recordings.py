@@ -157,12 +157,19 @@ class MockDB:
         }
 
     def add_call_log(self, call_sid, operator_id=None, recording_sid=None,
-                     duration=0):
+                     duration=0, lead_id=None, agent_id=None, buyer_id=None,
+                     organization_id=None, call_context="queue"):
         self.call_logs[call_sid] = {
-            "call_sid": call_sid, "recording_sid": recording_sid,
+            "id": call_sid, "call_sid": call_sid, "recording_sid": recording_sid,
             "recording_url": None, "duration": duration,
-            "lead_id": None, "agent_id": None, "direction": "outbound",
+            "lead_id": lead_id, "agent_id": agent_id, "buyer_id": buyer_id,
+            "direction": "outbound",
             "operator_id": operator_id, "disposition": None,
+            "organization_id": organization_id,
+            "call_context": call_context,
+            "outcome_state": "required",
+            "business_outcome": None, "business_outcome_source": None,
+            "outcome_recorded_at": None, "outcome_recorded_by_operator_id": None,
         }
 
     def add_lead(self, lead_id, list_id=None, organization_id=None):
@@ -426,6 +433,13 @@ class MockDB:
             }
         if "SELECT id FROM communication_obligations" in q:
             return None
+        if q.startswith("SELECT * FROM call_logs WHERE call_sid = $1"):
+            row = self.call_logs.get(str(params[0]))
+            return dict(row) if row else None
+        if q.startswith("SELECT id, list_id FROM leads WHERE id = $1"):
+            return self.leads.get(str(params[0]))
+        if q.startswith("SELECT id, list_id FROM agents WHERE id = $1"):
+            return self.agents.get(str(params[0]))
         if "SELECT id, organization_id FROM call_logs WHERE call_sid" in q:
             row = self.call_logs.get(str(params[0]))
             if row:
@@ -561,6 +575,27 @@ class MockDB:
                 "deleted_at": None,
             }
             return "INSERT 0 1"
+        # Phase 2D automatic technical outcome persistence.
+        if q.startswith("UPDATE call_logs SET business_outcome = $2"):
+            for row in self.call_logs.values():
+                if row.get("id") == str(params[0]) or row.get("call_sid") == str(params[0]):
+                    row["business_outcome"] = params[1]
+                    row["business_outcome_source"] = params[2]
+                    row["outcome_state"] = "recorded"
+                    row["outcome_recorded_at"] = params[3]
+                    row["disposition"] = params[4]
+                    if params[4] == "No Answer (VM Drop)":
+                        self.disposition_updates.append(row["call_sid"])
+                    return "UPDATE 1"
+            return "UPDATE 0"
+        if q.startswith("UPDATE agents SET list_id = $2, last_contacted_at = $3"):
+            agent = self.agents.get(str(params[0]))
+            if agent is None or agent.get("deleted_at"):
+                return "UPDATE 0"
+            agent["list_id"] = params[1]
+            agent["last_contacted_at"] = params[2]
+            agent["updated_at"] = params[2]
+            return "UPDATE 1"
         # Phase 2A missed/busy fallback snapshot update.
         if q.startswith("UPDATE call_logs SET disposition = $1, provider_status = $2"):
             sid = str(params[13])
@@ -1094,31 +1129,37 @@ async def _run_amd_routing_scenario():
 
     # 1. Inbound Facebook lead hits voicemail -> DIALABLE Facebook no-answer list.
     db.add_lead("lead-fb", list_id="prospect-facebook-list")
+    db.add_call_log("CA1", lead_id="lead-fb", call_context="queue")
     await svc.handle_amd("machine_end_silence", "CA1", "lead-fb", None)
     assert db.leads["lead-fb"]["list_id"] == "prospect-facebook-no-answer-list"
 
     # 2. Already on the Facebook redial queue -> idempotent (stays put).
+    db.add_call_log("CA2", lead_id="lead-fb", call_context="queue")
     await svc.handle_amd("machine_end_silence", "CA2", "lead-fb", None)
     assert db.leads["lead-fb"]["list_id"] == "prospect-facebook-no-answer-list"
 
     # 3. Any other prospect list -> generic No Answer list (unchanged).
     db.add_lead("lead-plain", list_id="prospect-callbacks-list")
+    db.add_call_log("CA3", lead_id="lead-plain", call_context="queue")
     await svc.handle_amd("machine_end_silence", "CA3", "lead-plain", None)
     assert db.leads["lead-plain"]["list_id"] == "prospect-no-answer-list"
 
     # A lead with no list at all also routes to the generic list.
     db.add_lead("lead-none", list_id=None)
+    db.add_call_log("CA4", lead_id="lead-none", call_context="queue")
     await svc.handle_amd("machine_end_silence", "CA4", "lead-none", None)
     assert db.leads["lead-none"]["list_id"] == "prospect-no-answer-list"
 
     # 4. Agent branch: routing target unchanged (agent no-answer list).
     db.add_agent("agent-1", list_id="agent-nurture-list")
+    db.add_call_log("CA5", agent_id="agent-1", call_context="queue")
     await svc.handle_amd("machine_end_silence", "CA5", None, "agent-1")
     assert db.agents["agent-1"]["list_id"] == "agent-no-answer-list"
 
     # AMD is a dial-out too: an agent on a market list moves to No Answer and
     # the emptied City/State list is pruned (system lists above are exempt).
     db.add_agent("agent-market", list_id="Austin, TX")
+    db.add_call_log("CA7", agent_id="agent-market", call_context="queue")
     await svc.handle_amd("machine_end_silence", "CA7", None, "agent-market")
     assert db.agents["agent-market"]["list_id"] == "agent-no-answer-list"
     assert "Austin, TX" in db.pruned_lists
@@ -1146,6 +1187,7 @@ async def _run_amd_adhoc_preserves_lists_scenario():
     svc = CallService(db, twilio=FakeTwilioService())
 
     db.add_lead("lead-adhoc", list_id="prospect-callbacks-list")
+    db.add_call_log("CA-browser-adhoc", lead_id="lead-adhoc", call_context="adhoc")
     db.add_active_call_session(
         "call-adhoc", agent_call_sid="CA-browser-adhoc", customer_call_sid="CA-adhoc",
     )
@@ -1158,6 +1200,7 @@ async def _run_amd_adhoc_preserves_lists_scenario():
 
     # Agent path is normally AMD-off, but the guard is domain-agnostic.
     db.add_agent("agent-adhoc", list_id="agent-active-deals-list")
+    db.add_call_log("CA-browser-adhoc-2", agent_id="agent-adhoc", call_context="adhoc")
     db.add_active_call_session(
         "call-adhoc-agent", agent_call_sid="CA-browser-adhoc-2", customer_call_sid="CA-adhoc-2",
     )
@@ -1185,6 +1228,7 @@ async def _run_amd_voicemail_toggle_scenario():
     db.add_org(DEFAULT_ORG_ID, record_calls=1, voicemail_message=custom)
     svc = CallService(db, twilio=FakeTwilioService())
     db.add_lead("lead-on", list_id="prospect-callbacks-list")
+    db.add_call_log("CA-browser-on", lead_id="lead-on", call_context="queue")
     # Live session maps the customer leg (AMD callback) to the browser leg
     # (the row call_logs actually stores) — the drop disposition must land on
     # the browser leg.
@@ -1215,6 +1259,7 @@ async def _run_amd_voicemail_toggle_scenario():
     db3.add_org(DEFAULT_ORG_ID, record_calls=1, voicemail_message="Call <us> & ask for A > B")
     svc3 = CallService(db3, twilio=FakeTwilioService())
     db3.add_agent("agent-x", list_id="agent-nurture-list")
+    db3.add_call_log("CA-esc", agent_id="agent-x", call_context="queue")
     await svc3.handle_amd("machine_end_silence", "CA-esc", None, "agent-x")
     assert db3.agents["agent-x"]["list_id"] == "agent-no-answer-list"
     esc_twiml = svc3.twilio.client.call_updates[-1]["twiml"]

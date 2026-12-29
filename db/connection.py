@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 
 from db.system_lists import SYSTEM_LIST_IDS
+from db.environment import assert_safe_database_environment, validate_database_environment
 
 load_dotenv(os.getenv("DOTENV_FILE", ".env"))
 
@@ -19,22 +20,37 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 # set DB_SSL=disable only for a local Postgres without TLS support.
 DB_SSL = os.getenv("DB_SSL", "require")
 
+
+def _safe_dsn(operation: str = "read") -> str:
+    """Validate the explicit environment + database target before connecting."""
+    validate_database_environment(operation=operation)
+    dsn = os.getenv("DATABASE_URL")
+    if not dsn:
+        # Preserve the legacy module-level override when tests inject it
+        # explicitly through the environment (never fall back to a stale
+        # production-looking default).
+        raise RuntimeError("DATABASE_URL is not set.")
+    return dsn
+
+
 async def get_db() -> AsyncGenerator[asyncpg.Connection, None]:
     """
     FastAPI dependency that provides an asyncpg database connection.
     """
-    conn = await asyncpg.connect(DATABASE_URL, statement_cache_size=0, ssl=DB_SSL)
+    dsn = _safe_dsn("read")
+    conn = await asyncpg.connect(dsn, statement_cache_size=0, ssl=DB_SSL)
     try:
         yield conn
     finally:
         await conn.close()
 
 @asynccontextmanager
-async def get_db_context() -> AsyncGenerator[asyncpg.Connection, None]:
+async def get_db_context(operation: str = "read") -> AsyncGenerator[asyncpg.Connection, None]:
     """
     Context manager for database connections outside of FastAPI routes.
     """
-    conn = await asyncpg.connect(DATABASE_URL, statement_cache_size=0, ssl=DB_SSL)
+    dsn = _safe_dsn(operation)
+    conn = await asyncpg.connect(dsn, statement_cache_size=0, ssl=DB_SSL)
     try:
         yield conn
     finally:
@@ -48,7 +64,11 @@ async def init_database(max_migration_version: Optional[int] = None) -> None:
     upgrade compatibility from an earlier schema head; production calls use
     the default (apply every migration).
     """
-    async with get_db_context() as conn:
+    # Fail closed BEFORE opening a connection: migrations/initialization are
+    # production writes and require explicit APP_ENV=production plus
+    # ALLOW_PRODUCTION_DATABASE_WRITES=true in production.
+    assert_safe_database_environment("migrate")
+    async with get_db_context(operation="migrate") as conn:
         # Create operators table (Removed COLLATE NOCASE)
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS operators (
@@ -190,7 +210,7 @@ async def init_database(max_migration_version: Optional[int] = None) -> None:
                 event_time TEXT NOT NULL,
                 outcome_notes TEXT,
                 status TEXT NOT NULL DEFAULT 'Pending'
-                    CHECK (status IN ('Pending', 'Completed', 'Canceled')),
+                    CHECK (status IN ('Pending', 'Completed', 'Canceled', 'No Show')),
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )

@@ -33,6 +33,15 @@ VALID_EVENT_STATUSES = frozenset([
     "Pending",
     "Completed",
     "Canceled",
+    "No Show",
+])
+
+# Phase 2D event purpose vocabulary — mirrors the events_event_purpose_check
+# constraint (migration 102) and the frontend EventPurpose union.
+VALID_EVENT_PURPOSES = frozenset([
+    "follow_up",
+    "appointment",
+    "callback",
 ])
 
 # ISO 8601 weekday numbers: 1=Monday .. 7=Sunday (matches date.isoweekday()
@@ -74,6 +83,19 @@ class CreateEventRequest(BaseModel):
     recurrence_weekdays: Optional[list[int]] = None
     recurrence_times: Optional[dict[str, str]] = None
     recurrence_until: Optional[str] = None
+    # Phase 2D: follow_up (employee task), appointment (mutually agreed
+    # meeting), callback (scheduled callback obligation). Historical rows
+    # default to follow_up and are never retroactively reclassified.
+    event_purpose: str = "follow_up"
+    source_call_log_id: Optional[str] = None
+
+    @field_validator("event_purpose")
+    @classmethod
+    def validate_event_purpose(cls, v: str) -> str:
+        if v not in VALID_EVENT_PURPOSES:
+            valid = ", ".join(sorted(VALID_EVENT_PURPOSES))
+            raise ValueError(f"Invalid event purpose '{v}'. Must be one of: {valid}.")
+        return v
 
     @model_validator(mode='after')
     def validate_polymorphic_owner(self) -> 'CreateEventRequest':
@@ -224,6 +246,15 @@ class EventResponse(BaseModel):
     recurrence_times: Optional[dict[str, str]] = None
     recurrence_until: Optional[str] = None
     recurrence_canceled_at: Optional[str] = None
+    # Phase 2D appointment/outcome attribution (migration 102).
+    event_purpose: Optional[str] = None
+    source_call_log_id: Optional[str] = None
+    booked_by_operator_id: Optional[str] = None
+    booked_by_operator_name: Optional[str] = None
+    booked_at: Optional[str] = None
+    rescheduled_at: Optional[str] = None
+    reschedule_count: Optional[int] = None
+    no_show_at: Optional[str] = None
 
     @field_validator("recurrence_weekdays", mode="before")
     @classmethod

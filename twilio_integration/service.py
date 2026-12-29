@@ -2044,6 +2044,17 @@ class CallService:
             # Call-log upsert and the agent's last-contacted stamp are one unit
             # of work (a crash between them leaves "Last Contacted" stale on an
             # attempt that did connect).
+            # Phase 2D call context: queue/adhoc/direct/callback. Only queue
+            # calls may execute automatic No Answer/Voicemail queue mechanics.
+            call_context = (
+                "callback"
+                if callback_obligation_id
+                else "adhoc"
+                if dial_mode == "adhoc"
+                else "direct"
+                if dial_mode == "direct"
+                else "queue"
+            )
             async with transaction(db) as conn:
                 claimed_row = await conn.fetchrow("""
                     INSERT INTO call_logs (
@@ -2053,11 +2064,12 @@ class CallService:
                         from_phone_key, to_phone_key, provider_status,
                         initiated_by_operator_id, relationship_owner_operator_id_at_call,
                         outbound_dispatch_state, outbound_dispatch_reservation_id,
-                        outbound_dispatch_claimed_at
+                        outbound_dispatch_claimed_at,
+                        call_context, outcome_state
                     )
                     VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, $8, $9, $10, $11,
                             $12, $13, 'initiated', $14, $15,
-                            'initiating', $16, $7)
+                            'initiating', $16, $7, $17, 'required')
                     ON CONFLICT (call_sid) DO UPDATE
                     SET lead_id = EXCLUDED.lead_id, agent_id = EXCLUDED.agent_id,
                         buyer_id = EXCLUDED.buyer_id,
@@ -2100,7 +2112,7 @@ class CallService:
                            )
                        )
                     RETURNING id
-                """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, str(buyer_id) if buyer_id else None, operator_id, now, effective_org, contact_phone, contact_phone_key, contact_name_snapshot, phone_key(caller_id) if caller_id else None, phone_key(to_number) if to_number else None, initiated_by, owner_at_call, reservation_id)
+                """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, str(buyer_id) if buyer_id else None, operator_id, now, effective_org, contact_phone, contact_phone_key, contact_name_snapshot, phone_key(caller_id) if caller_id else None, phone_key(to_number) if to_number else None, initiated_by, owner_at_call, reservation_id, call_context)
 
                 if claimed_row is None:
                     duplicate_dispatch = True
@@ -2528,10 +2540,11 @@ class CallService:
                     id, call_sid, lead_id, agent_id, buyer_id, direction, created_at,
                     organization_id, contact_phone, contact_phone_key,
                     contact_name_snapshot, from_phone_key, to_phone_key,
-                    provider_status, relationship_owner_operator_id_at_call
+                    provider_status, relationship_owner_operator_id_at_call,
+                    call_context, outcome_state
                 )
                 VALUES ($1, $2, $3, $4, $5, 'inbound', $6, $7, $8, $9, $10, $11, $12,
-                        'ringing', $13)
+                        'ringing', $13, 'inbound', 'not_required')
                 ON CONFLICT (call_sid) DO NOTHING
             """, log_id, call_sid, lead_id, agent_id, buyer_id, now, organization_id,
                 contact_phone, contact_phone_key, snapshot.get("contact_name"),
@@ -3940,7 +3953,10 @@ class CallService:
         Idempotent: a non-completed event, a missing session, or a session
         without a conference yet is a no-op.
         """
-        if not call_id or (call_status or "").lower() != "completed":
+        raw_status = (call_status or "").lower()
+        if not call_id or raw_status not in (
+            "completed", "no-answer", "busy", "failed", "canceled"
+        ):
             return
         row = await self.db.fetchrow(
             "SELECT * FROM active_call_sessions WHERE id = $1 AND deleted_at IS NULL",
@@ -3953,11 +3969,11 @@ class CallService:
         # machine that was dropped before its early media bridged).
         if call_sid and not session.get("customer_call_sid"):
             await self.set_customer_call_sid(str(call_id), call_sid)
-        # A completed customer-leg status callback is provider evidence that a
+        # A terminal customer-leg status callback is provider evidence that a
         # customer leg existed; resolve any pending/uncertain dispatch marker
         # to initiated so that CallSid can never redial.
         await self._mark_dispatch_initiated_from_evidence(
-            session.get("agent_call_sid"), "customer_call_status_completed"
+            session.get("agent_call_sid"), f"customer_call_status_{raw_status.replace('-', '_')}"
         )
 
         # Talk time: the completed customer leg carries CallDuration. The
@@ -3967,7 +3983,7 @@ class CallService:
         # written one, and CallDuration of 0 (declined/missed) never clobbers.
         agent_call_sid = session.get("agent_call_sid")
         duration = int(call_duration or 0)
-        if agent_call_sid and duration > 0:
+        if raw_status == "completed" and agent_call_sid and duration > 0:
             await self.db.execute(
                 """
                 UPDATE call_logs SET duration = $1,
@@ -3977,6 +3993,40 @@ class CallService:
                 """,
                 duration, agent_call_sid, datetime.now(timezone.utc).isoformat(),
             )
+        elif raw_status != "completed" and agent_call_sid:
+            # Reliable provider failure signals map to technical business
+            # outcomes exactly once. Employee-confirmed outcomes are never
+            # overwritten, and non-queue calls skip list/counter mechanics.
+            mapped_outcome = {
+                "no-answer": "no_answer",
+                "busy": "busy",
+                "failed": "failed",
+                "canceled": "failed",
+            }[raw_status]
+            try:
+                await self.db.execute(
+                    """
+                    UPDATE call_logs
+                    SET provider_status = $2,
+                        ended_at = COALESCE(ended_at, $3)
+                    WHERE call_sid = $1
+                    """,
+                    agent_call_sid, raw_status.replace("-", "_"),
+                    datetime.now(timezone.utc).isoformat(),
+                )
+                from post_call.service import PostCallService
+
+                await PostCallService(self.db).record_automatic_technical_outcome(
+                    agent_call_sid,
+                    mapped_outcome,
+                    source="provider",
+                    apply_queue_mechanics=True,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to record automatic technical outcome for CallSid %s",
+                    agent_call_sid,
+                )
 
         # The customer leg is done; release the contact reservation. The
         # session stays active until the conference-end webhook (or the stale
@@ -4166,6 +4216,7 @@ class CallService:
         operator_id: str | None = None,
         callback_obligation_id: str | None = None,
         to_number: str | None = None,
+        dial_mode: str = "queue",
     ) -> dict:
         """
         Simulated outbound call bootstrap for dev environments (no Twilio).
@@ -4299,6 +4350,15 @@ class CallService:
                     reason="mock_reservation_conflict",
                 )
             raise
+        call_context = (
+            "callback"
+            if callback_obligation_id
+            else "adhoc"
+            if dial_mode == "adhoc"
+            else "direct"
+            if dial_mode == "direct"
+            else "queue"
+        )
         await self.db.execute(
             """
             INSERT INTO call_logs (
@@ -4306,15 +4366,15 @@ class CallService:
                 operator_id, duration, created_at, organization_id,
                 contact_phone, contact_phone_key, contact_name_snapshot,
                 to_phone_key, provider_status, initiated_by_operator_id,
-                relationship_owner_operator_id_at_call
+                relationship_owner_operator_id_at_call, call_context, outcome_state
             )
             VALUES ($1, $2, $3, $4, $5, 'outbound', $6, 0, $7, $8, $9, $10, $11,
-                    $12, 'initiated', $13, $14)
+                    $12, 'initiated', $13, $14, $15, 'required')
             """,
             call_id, call_sid, lead_id, agent_id, buyer_id, operator_id, now,
             organization_id, contact_phone, contact_phone_key, contact_name,
             contact_phone_key, operator_uuid,
-            snapshot.get("relationship_owner_operator_id"),
+            snapshot.get("relationship_owner_operator_id"), call_context,
         )
         if mock_reservation:
             await reservation_service.confirm_started(
@@ -4337,9 +4397,17 @@ class CallService:
             "reservation_id": mock_reservation["id"] if mock_reservation else None,
         }
 
-    async def end_mock_call(self, call_sid: str) -> dict:
+    async def end_mock_call(
+        self, call_sid: str, simulated_result: str | None = None
+    ) -> dict:
         """Complete a simulated call and release its confirmed reservation via the
-        provider call-end path (never via a frontend unused-release request)."""
+        provider call-end path (never via a frontend unused-release request).
+
+        Phase 2D dev hook: `simulated_result` in no_answer/voicemail/busy/failed
+        records a reliable technical outcome through the shared automatic-outcome
+        path so the Power Dialer auto-advance QA flow can be exercised without a
+        live provider status callback.
+        """
         if not call_sid or not call_sid.startswith("mock_"):
             raise ObligationNotFound("Mock call not found")
         row = await self.db.fetchrow(
@@ -4348,21 +4416,69 @@ class CallService:
         if row is None:
             raise ObligationNotFound("Mock call not found")
         now = datetime.now(timezone.utc).isoformat()
-        await self.db.execute(
-            """
-            UPDATE call_logs
-            SET provider_status = 'completed',
-                duration = GREATEST(COALESCE(duration, 0), 1),
-                answered_at = COALESCE(answered_at, $2),
-                ended_at = COALESCE(ended_at, $2)
-            WHERE call_sid = $1
-            """,
-            call_sid, now,
+        technical = (
+            simulated_result
+            if simulated_result in ("no_answer", "voicemail", "busy", "failed")
+            else None
         )
+        if technical:
+            provider_status = {
+                "no_answer": "no_answer",
+                "voicemail": "completed",
+                "busy": "busy",
+                "failed": "failed",
+            }[technical]
+            await self.db.execute(
+                """
+                UPDATE call_logs
+                SET provider_status = $2,
+                    duration = 0,
+                    ended_at = COALESCE(ended_at, $3)
+                WHERE call_sid = $1
+                """,
+                call_sid, provider_status, now,
+            )
+            outcome_result = None
+            try:
+                from post_call.service import PostCallService
+
+                outcome_result = await PostCallService(
+                    self.db
+                ).record_automatic_technical_outcome(
+                    call_sid, technical, source="provider", apply_queue_mechanics=True
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to record automatic mock technical outcome for CallSid %s",
+                    call_sid,
+                )
+        else:
+            await self.db.execute(
+                """
+                UPDATE call_logs
+                SET provider_status = 'completed',
+                    duration = GREATEST(COALESCE(duration, 0), 1),
+                    answered_at = COALESCE(answered_at, $2),
+                    ended_at = COALESCE(ended_at, $2),
+                    outcome_state = CASE
+                        WHEN outcome_state = 'not_required' THEN 'required'
+                        ELSE outcome_state
+                    END
+                WHERE call_sid = $1
+                """,
+                call_sid, now,
+            )
+            outcome_result = None
         await ReservationService(self.db).release_for_call_sid(
             call_sid, reason="mock_call_ended"
         )
-        return {"status": "completed", "call_sid": call_sid, "ended_at": now}
+        return {
+            "status": "completed",
+            "call_sid": call_sid,
+            "call_id": row["id"],
+            "ended_at": now,
+            "outcome": outcome_result,
+        }
 
     async def apply_disposition(self, call_sid: str, disposition: str) -> dict:
         """
@@ -4452,6 +4568,11 @@ class CallService:
             SET operator_id = $1,
                 answered_by_operator_id = COALESCE(answered_by_operator_id, $3),
                 answered_at = COALESCE(answered_at, $4),
+                call_context = 'inbound',
+                outcome_state = CASE
+                    WHEN business_outcome IS NOT NULL THEN outcome_state
+                    ELSE 'required'
+                END,
                 provider_status = CASE
                     WHEN provider_status IN ('initiated', 'ringing') OR provider_status IS NULL
                     THEN 'in_progress'
@@ -4554,60 +4675,36 @@ class CallService:
             call_sid, answered_by,
         )
 
-        # 1. Update contact list in DB to 'No Answer'. Ad-hoc sessions skip
-        # this entirely: they are global views, so a machine answer must not
-        # pull a contact out of Active Deals/Nurture or bump the buyer counter.
-        if dial_mode != "adhoc":
-            if lead_id:
-                # Single atomic, read-free CASE: a Facebook-retained lead
-                # (inbound queue or already on the Facebook redial queue) lands
-                # on the dialable Facebook no-answer list; any other prospect
-                # list keeps the generic No Answer list. Idempotent when the
-                # lead is already on the Facebook no-answer list.
-                await self.db.execute(
-                    """
-                    UPDATE leads
-                    SET list_id = CASE
-                            WHEN list_id = $3 THEN $4
-                            WHEN list_id = $4 THEN $4
-                            ELSE $5
-                        END,
-                        updated_at = $2
-                    WHERE id = $1
-                    """,
-                    lead_id,
-                    datetime.now(timezone.utc).isoformat(),
-                    FACEBOOK_LIST_ID,
-                    FACEBOOK_NO_ANSWER_LIST_ID,
-                    PROSPECT_NO_ANSWER_LIST_ID,
-                )
-            elif agent_id:
-                now = datetime.now(timezone.utc).isoformat()
-                # Same transaction so a retried callback still sees the original
-                # market list when the prune fails mid-write.
-                async with transaction(self.db) as conn:
-                    await conn.execute(
-                        "UPDATE agents SET list_id = 'agent-no-answer-list', last_contacted_at = $2, updated_at = $2 WHERE id = $1",
-                        agent_id, now
-                    )
-                    # Lazy import: agents.service imports this module at module load
-                    # (the Twilio singleton), so a top-level import would be circular.
-                    # An AMD drop is a dial-out and can empty the source market list.
-                    from agents.service import prune_empty_auto_list
+        # Resolve the browser-leg call_logs row for this customer-leg AMD
+        # callback. call_logs.call_sid holds the BROWSER leg; executing queue
+        # mechanics and the automatic voicemail outcome once happens inside
+        # PostCallService (employee outcomes are never overwritten).
+        target_sid = call_sid
+        if call_sid:
+            session_row = await self.db.fetchrow(
+                """
+                SELECT agent_call_sid FROM active_call_sessions
+                WHERE customer_call_sid = $1 AND deleted_at IS NULL
+                ORDER BY started_at DESC LIMIT 1
+                """,
+                call_sid,
+            )
+            if session_row and session_row.get("agent_call_sid"):
+                target_sid = session_row["agent_call_sid"]
+        if target_sid:
+            try:
+                from post_call.service import PostCallService
 
-                    await prune_empty_auto_list(conn, previous_list_id)
-            elif buyer_id:
-                now = datetime.now(timezone.utc).isoformat()
-                await self.db.execute(
-                    """
-                    UPDATE buyers
-                    SET list_id = $2,
-                        no_answer_count = no_answer_count + 1,
-                        last_contacted_at = $3,
-                        updated_at = $3
-                    WHERE id = $1
-                    """,
-                    buyer_id, BUYER_NO_ANSWER_LIST_ID, now,
+                await PostCallService(self.db).record_automatic_technical_outcome(
+                    target_sid,
+                    "voicemail",
+                    source="provider",
+                    apply_queue_mechanics=True,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to record automatic voicemail outcome for CallSid %s",
+                    target_sid,
                 )
 
         # 2. Redirect live call via Twilio REST API to speak the configured
@@ -4625,29 +4722,6 @@ class CallService:
             await asyncio.to_thread(
                 lambda: self.twilio.client.calls(call_sid).update(twiml=tts_twiml)
             )
-
-            # Update call log disposition. call_logs.call_sid holds the BROWSER
-            # leg, but the AMD callback carries the CUSTOMER leg's CallSid, so
-            # resolve the browser leg via the active session — otherwise the
-            # update matches zero rows and VM drops are never recorded.
-            if call_sid:
-                session_row = await self.db.fetchrow(
-                    """
-                    SELECT agent_call_sid FROM active_call_sessions
-                    WHERE customer_call_sid = $1 AND deleted_at IS NULL
-                    ORDER BY started_at DESC LIMIT 1
-                    """,
-                    call_sid,
-                )
-                target_sid = (
-                    session_row["agent_call_sid"]
-                    if session_row and session_row.get("agent_call_sid")
-                    else call_sid
-                )
-                await self.db.execute(
-                    "UPDATE call_logs SET disposition = 'No Answer (VM Drop)' WHERE call_sid = $1",
-                    target_sid,
-                )
 
         except Exception:
             logger.exception("[WARNING] Failed to execute VM drop on CallSid %s", call_sid)

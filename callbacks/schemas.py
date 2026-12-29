@@ -20,7 +20,7 @@ AssignmentSource = Literal[
 ]
 DismissalReason = Literal[
     "duplicate", "spam", "wrong_number", "vendor",
-    "already_handled", "no_action_required", "other",
+    "already_handled", "no_action_required", "other", "do_not_contact",
 ]
 ClassificationValue = Literal["spam", "vendor", "wrong_number", "unrelated"]
 ContactType = Literal["agent", "buyer", "lead"]

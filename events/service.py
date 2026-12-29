@@ -90,7 +90,9 @@ _EVENT_COLS = """
     completed_by_operator_id, completed_at,
     recurrence_id, recurrence_start, recurrence_weekdays,
     recurrence_times, recurrence_until, recurrence_canceled_at,
-    recurrence_occurrence_date
+    recurrence_occurrence_date,
+    event_purpose, source_call_log_id, booked_by_operator_id, booked_at,
+    rescheduled_at, reschedule_count, no_show_at
 """
 
 
@@ -238,12 +240,14 @@ class EventService:
             row.setdefault("assigned_by_operator_name", None)
             row.setdefault("completed_by_operator_name", None)
             row.setdefault("created_by_operator_name", None)
+            row.setdefault("booked_by_operator_name", None)
         ids = set()
         for row in rows:
             for key in (
                 "assigned_operator_id",
                 "assigned_by_operator_id",
                 "completed_by_operator_id",
+                "booked_by_operator_id",
             ):
                 if row.get(key):
                     ids.add(row[key])
@@ -281,6 +285,8 @@ class EventService:
             row["assigned_by_operator_name"] = names_by_id.get(by_id) if by_id else None
             cid = row.get("completed_by_operator_id")
             row["completed_by_operator_name"] = names_by_id.get(cid) if cid else None
+            bid = row.get("booked_by_operator_id")
+            row["booked_by_operator_name"] = names_by_id.get(bid) if bid else None
             uname = row.get("operator_id")
             row["created_by_operator_name"] = (
                 names_by_username.get(uname) if uname else None
@@ -320,17 +326,23 @@ class EventService:
         event_id = str(uuid.uuid4())
         now_utc = datetime.now(timezone.utc).isoformat()
 
+        purpose = getattr(data, "event_purpose", None) or "follow_up"
+        source_call_log_id = getattr(data, "source_call_log_id", None)
         await self.db.execute(
             """
             INSERT INTO events (id, lead_id, agent_id, buyer_id, event_time,
                                 outcome_notes, status, operator_id, created_at,
                                 updated_at, organization_id, assigned_operator_id,
-                                assigned_by_operator_id, assigned_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                                assigned_by_operator_id, assigned_at,
+                                event_purpose, source_call_log_id,
+                                booked_by_operator_id, booked_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                    $15, $16, $17, $18)
             """,
             event_id, data.lead_id, data.agent_id, data.buyer_id, data.event_time,
             data.notes, 'Pending', operator_id, now_utc, now_utc, organization_id,
             assignee_id, actor_operator_id, now_utc,
+            purpose, source_call_log_id, actor_operator_id, now_utc,
         )
 
         await self._record_followup_assignment(
@@ -414,6 +426,8 @@ class EventService:
         now_utc = datetime.now(timezone.utc).isoformat()
         weekdays_json = json.dumps(data.recurrence_weekdays)
         times_json = json.dumps(data.recurrence_times)
+        purpose = getattr(data, "event_purpose", None) or "follow_up"
+        source_call_log_id = getattr(data, "source_call_log_id", None)
 
         rows = []
         for event_time in instances:
@@ -441,6 +455,10 @@ class EventService:
                 "assigned_operator_id": assigned_operator_id,
                 "assigned_by_operator_id": actor_operator_id,
                 "assigned_at": now_utc,
+                "event_purpose": purpose,
+                "source_call_log_id": source_call_log_id,
+                "booked_by_operator_id": actor_operator_id,
+                "booked_at": now_utc,
             })
 
         await self._insert_events(rows)
@@ -462,8 +480,11 @@ class EventService:
                                 recurrence_canceled_at,
                                 recurrence_occurrence_date,
                                 assigned_operator_id,
-                                assigned_by_operator_id, assigned_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+                                assigned_by_operator_id, assigned_at,
+                                event_purpose, source_call_log_id,
+                                booked_by_operator_id, booked_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
+                    $22, $23, $24, $25)
             ON CONFLICT (recurrence_id, recurrence_occurrence_date)
                 WHERE recurrence_id IS NOT NULL AND recurrence_occurrence_date IS NOT NULL
             DO NOTHING
@@ -486,6 +507,10 @@ class EventService:
                         r.get("assigned_operator_id"),
                         r.get("assigned_by_operator_id"),
                         r.get("assigned_at"),
+                        r.get("event_purpose") or "follow_up",
+                        r.get("source_call_log_id"),
+                        r.get("booked_by_operator_id"),
+                        r.get("booked_at"),
                     )
                     for r in rows
                 ],
@@ -830,26 +855,49 @@ class EventService:
             # Per-instance reschedule of a recurring occurrence: move the row
             # but leave recurrence_occurrence_date alone so the original
             # pattern slot is never re-materialized (migration 034 exception).
-            updates.append(f"event_time = ${idx}")
+            time_idx = idx
+            updates.append(f"event_time = ${time_idx}")
             values.append(data.event_time)
             idx += 1
+            # Phase 2D: rescheduling is distinguishable from initial booking
+            # while booked_by/operator_id keep original booking attribution.
+            updates.append(
+                f"rescheduled_at = CASE WHEN event_time IS DISTINCT FROM ${time_idx} "
+                f"THEN ${idx} ELSE rescheduled_at END"
+            )
+            values.append(now_utc)
+            idx += 1
+            updates.append(
+                f"reschedule_count = CASE WHEN event_time IS DISTINCT FROM ${time_idx} "
+                f"THEN COALESCE(reschedule_count, 0) + 1 ELSE COALESCE(reschedule_count, 0) END"
+            )
 
         if data.status is not None:
-            # Explicit lifecycle transition: 'Completed' (finished) or
-            # 'Canceled' (called off). Never touches deleted_at.
+            # Explicit lifecycle transition: 'Completed' (finished),
+            # 'Canceled' (called off) or 'No Show' (appointment not attended).
+            # Never touches deleted_at.
             updates.append(f"status = ${idx}")
             values.append(data.status)
             idx += 1
-            if data.status == "Completed" and actor_operator_id:
-                updates.append(f"completed_by_operator_id = ${idx}")
-                values.append(actor_operator_id)
-                idx += 1
+            if data.status == "Completed":
+                if actor_operator_id:
+                    updates.append(f"completed_by_operator_id = ${idx}")
+                    values.append(actor_operator_id)
+                    idx += 1
                 updates.append(f"completed_at = ${idx}")
                 values.append(now_utc)
                 idx += 1
-            elif data.status != "Completed":
+                updates.append("no_show_at = NULL")
+            elif data.status == "No Show":
+                updates.append(f"no_show_at = ${idx}")
+                values.append(now_utc)
+                idx += 1
                 updates.append("completed_by_operator_id = NULL")
                 updates.append("completed_at = NULL")
+            else:
+                updates.append("completed_by_operator_id = NULL")
+                updates.append("completed_at = NULL")
+                updates.append("no_show_at = NULL")
         elif data.event_time is not None:
             # DIAGRAMS.md 6c: Canceled --> Pending when rescheduled to a new
             # event_time. An explicit status in the same request wins.

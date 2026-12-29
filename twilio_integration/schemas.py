@@ -39,6 +39,7 @@ class MockCallRequest(BaseModel):
     buyer_id: str | None = None
     callback_obligation_id: str | None = None
     to_number: str | None = None
+    dial_mode: str = "queue"
 
 
 class PresenceRequest(BaseModel):

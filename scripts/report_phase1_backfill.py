@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 from pathlib import Path
 
 import asyncpg
@@ -19,9 +20,13 @@ from dotenv import load_dotenv
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(BACKEND_DIR / ".env.test")
+sys.path.insert(0, str(BACKEND_DIR))
+
+from db.environment import assert_safe_database_environment  # noqa: E402
 
 
 async def main() -> None:
+    assert_safe_database_environment("read")
     dsn = os.getenv("DATABASE_URL")
     if not dsn:
         raise SystemExit("DATABASE_URL missing in .env.test")
