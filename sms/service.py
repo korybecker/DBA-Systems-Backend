@@ -2038,7 +2038,7 @@ class SmsService:
             )
             if not original:
                 raise SmsContactUnavailable("The original failed message was not found.")
-        return await self._deliver_message(
+        result = await self._deliver_message(
             kind=kind, entity_id=entity_id, body=body,
             operator_id=operator_id, organization_id=organization_id,
             include_all_contacts=True,
@@ -2051,6 +2051,27 @@ class SmsService:
             origin="manual",
             actor=actor,
         )
+        # Phase 3C: confirmed individual outbound SMS counts as initial
+        # outreach; failed/undelivered sends do not. Batch sends use a
+        # separate path and are intentionally excluded.
+        try:
+            status_value = str((result or {}).get("status") or "").lower()
+            if status_value not in ("failed", "undelivered"):
+                message_id = (result or {}).get("message_id") or (result or {}).get("id")
+                if message_id and kind in ("agent", "buyer", "prospect", "lead") and entity_id:
+                    from work.state import record_individual_sms_outreach
+                    entity_type = "lead" if kind in ("prospect", "lead") else kind
+                    await record_individual_sms_outreach(
+                        self.db,
+                        entity_type=entity_type,
+                        entity_id=entity_id,
+                        organization_id=organization_id,
+                        source_key=f"sms-out:{message_id}",
+                    )
+        except Exception:
+            # Never fail an already-delivered SMS because derived state failed.
+            pass
+        return result
 
     async def send_conversation_message(
         self,
@@ -3115,6 +3136,23 @@ class SmsService:
 
         if message_id is None:
             return
+
+        # Phase 3C: substantive inbound engagement is reflected in work state
+        # (first outreach completion / remove from No Answer). Automated STOP/
+        # HELP handling returned above; bulk/outbound paths never reach here.
+        if entity_kind in ("agent", "buyer", "prospect", "lead") and entity_id:
+            try:
+                from work.state import record_inbound_engagement
+                await record_inbound_engagement(
+                    self.db,
+                    entity_type="lead" if entity_kind in ("prospect", "lead") else entity_kind,
+                    entity_id=entity_id,
+                    organization_id=org_id,
+                    source_key=f"sms-in:{message_id}",
+                    occurred_at=now,
+                )
+            except Exception:
+                pass
 
         obligation = None
         if workflow_on:

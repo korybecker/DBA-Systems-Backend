@@ -3005,6 +3005,21 @@ class CallbackService(SchedulingMixin, NotificationMixin, LegacyReconciliationMi
             )
         if result.get("skipped"):
             return result
+        # Phase 3C: an inbound missed call from a known contact is substantive
+        # engagement — complete initial outreach and surface in callback work.
+        if contact_type and contact_id:
+            try:
+                from work.state import record_inbound_engagement
+                await record_inbound_engagement(
+                    self.db,
+                    entity_type=contact_type,
+                    entity_id=str(contact_id),
+                    organization_id=organization_id,
+                    source_key=f"inbound-call:{result.get('obligation_id') or call_log_id}",
+                    occurred_at=occurred_at or datetime.now(timezone.utc).isoformat(),
+                )
+            except Exception:
+                logger.exception("Work-state inbound engagement update failed for call %s", call_log_id)
         # Notification emission happens after commit; failures never lose the
         # obligation or source.
         try:

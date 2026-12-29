@@ -949,7 +949,26 @@ class DialerQueueService:
             )
             await self._expire_stale_reservations(conn, now_iso)
 
-            if etype == ENTITY_TYPE_LEAD:
+            from work.queues import (
+                FOLLOW_UP_HORIZON_DAYS,
+                is_work_queue_key,
+                select_next_work_queue_contact,
+            )
+            if is_work_queue_key(list_id):
+                if mode_norm != QUEUE_MODE_MINE:
+                    raise ValueError("Personal work queues dial only in My Queue mode.")
+                horizon_iso = (now + timedelta(days=FOLLOW_UP_HORIZON_DAYS)).isoformat()
+                contact = await select_next_work_queue_contact(
+                    conn,
+                    queue=list_id,
+                    entity=etype,
+                    organization_id=organization_id,
+                    operator_id=operator_id,
+                    exclude_ids=exclude,
+                    now_iso=now_iso,
+                    horizon_iso=horizon_iso,
+                )
+            elif etype == ENTITY_TYPE_LEAD:
                 contact = await self._select_lead(
                     conn,
                     organization_id=organization_id,

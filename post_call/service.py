@@ -675,6 +675,23 @@ class PostCallService:
                 LEGACY_DISPOSITION_MIRROR.get(outcome),
             )
 
+            # 3b) Derive Phase 3 work state (initial outreach, retry count,
+            # last outcome). Ledger-based reconciliation keeps corrections
+            # idempotent; provider failure (`failed`) never consumes outreach.
+            if contact_type and contact_id:
+                from work.state import record_call_outcome
+
+                await record_call_outcome(
+                    conn,
+                    entity_type=contact_type,
+                    entity_id=str(contact_id),
+                    organization_id=org,
+                    outcome=outcome,
+                    source_call_log_id=str(call_id),
+                    source_key=f"call:{call_id}",
+                    completed_at=final_call.get("created_at") or now,
+                )
+
             # 4) Append-only communication note linked to call (+ obligation).
             note_body = _clean(req.note)
             if note_body:

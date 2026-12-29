@@ -104,7 +104,12 @@ def get_retry_cutoff_iso(now: Optional[datetime] = None) -> str:
 
 
 def is_retry_exempt_list(list_id: Optional[str]) -> bool:
-    return bool(list_id) and list_id in RETRY_EXEMPT_LIST_IDS
+    if not list_id:
+        return False
+    if list_id in RETRY_EXEMPT_LIST_IDS:
+        return True
+    # Phase 3 synthetic work queues: only Call Again is retry-exempt.
+    return str(list_id) == "work:call_again" or str(list_id) == "work:call-again"
 
 
 def retry_restriction_sql(

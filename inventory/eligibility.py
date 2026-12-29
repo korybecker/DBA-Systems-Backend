@@ -251,6 +251,20 @@ def ownerless_untouched_sql(entity: str, alias: str = "c") -> str:
     return f"({alias}.{cfg['owner_col']} IS NULL AND {cold_condition(entity, alias)} AND {contactable_phone_sql(entity, alias)} AND NOT {evidence_sql(entity, alias)})"
 
 
+def maintenance_ready_sql(entity: str, alias: str = "c") -> str:
+    """Dialable contact regardless of relationship status (maintenance/No Answer)."""
+    parts = [
+        f"{alias}.deleted_at IS NULL",
+        contactable_phone_sql(entity, alias),
+        f"NOT {restricted_sql(entity, alias)}",
+        active_hold_sql(entity, alias),
+        reservation_sql(entity, alias),
+    ]
+    if entity == "buyer":
+        parts.append(buyer_cold_eligible_sql(alias))
+    return "(" + " AND ".join(parts) + ")"
+
+
 def ready_core_sql(entity: str, alias: str = "c") -> str:
     """Contact-level readiness for outreach (ignores ownership/evidence)."""
     parts = [

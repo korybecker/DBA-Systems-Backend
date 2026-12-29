@@ -409,6 +409,42 @@ async def inspect_queue_eligibility(
         target_owner_id = owner_operator_id or operator_id
     cutoff_iso = get_retry_policy().cutoff_iso()
     exclude = {str(x) for x in (exclude_ids or []) if x}
+    from work.queues import (
+        DIALER_QUEUES,
+        FOLLOW_UP_HORIZON_DAYS,
+        count_queue,
+        is_work_queue_key,
+        normalize_queue_name,
+    )
+    if is_work_queue_key(list_id):
+        q = normalize_queue_name(list_id)
+        if q not in DIALER_QUEUES:
+            raise ValueError("This work queue is not a Power Dialer queue.")
+        if mode_norm != QUEUE_MODE_MINE:
+            raise ValueError("Personal work queues inspect only in My Queue mode.")
+        now = datetime.now(timezone.utc)
+        horizon_iso = (now + timedelta(days=FOLLOW_UP_HORIZON_DAYS)).isoformat()
+        async with transaction(db) as conn:
+            scope_total = await count_queue(
+                conn, entity=etype, queue=q, organization_id=org,
+                operator_id=target_owner_id or operator_id or "",
+                now_iso=now.isoformat(), horizon_iso=horizon_iso, ready_only=False,
+            )
+            eligible = await count_queue(
+                conn, entity=etype, queue=q, organization_id=org,
+                operator_id=target_owner_id or operator_id or "",
+                now_iso=now.isoformat(), horizon_iso=horizon_iso, ready_only=True,
+            )
+        summary = _empty_summary(etype, mode_norm, list_id, ad_hoc)
+        summary.update({
+            "scope_total": scope_total,
+            "eligible_count": eligible,
+            "eligible_available_count": eligible,
+            "excluded": ({"other": scope_total - eligible} if scope_total > eligible else {}),
+            "dominant_reason": "other" if scope_total > eligible else None,
+            "dominant_reason_label": "temporarily unavailable, held or inside retry window" if scope_total > eligible else None,
+        })
+        return summary
     async with transaction(db) as conn:
         if etype == "agent":
             return await _inspect_agents(
@@ -544,6 +580,33 @@ async def revalidate_campaign_dispatch(
                 expected = queue_owner_operator_id or operator_id
                 if str(owner_id or "") != str(expected or ""):
                     return {"allowed": False, "reason": "ownership_changed", "detail": "Ownership changed after this prospect was queued for coverage."}
+
+        # Phase 3 synthetic work queues validate the shared dynamic predicate
+        # (including Call Again retry exemption, No Answer window/cap, retry).
+        from work.queues import (
+            FOLLOW_UP_HORIZON_DAYS,
+            contact_matches_work_queue,
+            is_work_queue_key,
+            normalize_queue_name,
+        )
+        if is_work_queue_key(queue_list_id):
+            now_dt = datetime.now(timezone.utc)
+            matched = await contact_matches_work_queue(
+                conn,
+                queue=normalize_queue_name(queue_list_id or ""),
+                entity=etype,
+                entity_id=str(entity_id),
+                organization_id=organization_id,
+                operator_id=str(operator_id or ""),
+                now_iso=now_dt.isoformat(),
+                horizon_iso=(now_dt + timedelta(days=FOLLOW_UP_HORIZON_DAYS)).isoformat(),
+            )
+            if not matched:
+                return {
+                    "allowed": False,
+                    "reason": "work_queue_changed",
+                    "detail": "This contact no longer matches the personal work queue.",
+                }
 
         # Hard DNC/suppression/consent check via central eligibility.
         eligibility = CommunicationEligibilityService(conn)

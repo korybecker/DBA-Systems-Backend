@@ -1346,6 +1346,21 @@ class LeadService:
     ) -> Optional[dict]:
         now = datetime.now(timezone.utc).isoformat()
 
+        from core.feature_flags import work_queues_enabled
+        queue_action: Optional[str] = None
+        if work_queues_enabled() and isinstance(fields, dict) and "list_id" in fields:
+            target_list = fields.get("list_id")
+            mapping = {
+                "prospect-no-answer-list": "no_answer",
+                "prospect-facebook-no-answer-list": "no_answer",
+                "prospect-call-again-list": "call_again",
+                "prospect-nurture-list": "parked",
+            }
+            if target_list in mapping:
+                fields = dict(fields)
+                fields.pop("list_id", None)
+                queue_action = mapping[target_list]
+
         set_clauses = []
         params = []
         param_idx = 1
@@ -1364,7 +1379,7 @@ class LeadService:
             params.append(now)
             param_idx += 1
 
-        if not set_clauses:
+        if not set_clauses and not queue_action:
             return await self.get_lead_by_id(lead_id, organization_id=organization_id)
 
         set_clauses.append(f"updated_at = ${param_idx}")
@@ -1407,6 +1422,29 @@ class LeadService:
             )
             if old_list_id and old_list_id != fields.get("list_id"):
                 await prune_empty_auto_list_central(self.db, old_list_id)
+
+        if queue_action:
+            lead_row = await self.get_lead_by_id(lead_id, organization_id=organization_id)
+            lead_org = (lead_row or {}).get("organization_id") or organization_id
+            if queue_action == "no_answer":
+                from work.state import record_call_outcome
+                await record_call_outcome(
+                    self.db, entity_type="lead", entity_id=lead_id,
+                    organization_id=lead_org, outcome="no_answer",
+                    source_key=f"manual-no-answer:{uuid.uuid4()}", completed_at=now,
+                )
+            elif queue_action == "call_again":
+                from work.state import set_call_again
+                await set_call_again(
+                    self.db, entity_type="lead", entity_id=lead_id,
+                    organization_id=lead_org, now=now,
+                )
+            elif queue_action == "parked":
+                from work.state import set_parked
+                await set_parked(
+                    self.db, entity_type="lead", entity_id=lead_id,
+                    organization_id=lead_org, note="Moved from legacy Nurture list", now=now,
+                )
 
         return await self.get_lead_by_id(lead_id, organization_id=organization_id)
 

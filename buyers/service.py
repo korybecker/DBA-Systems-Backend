@@ -2858,6 +2858,15 @@ class BuyerService:
         Optional `notes` persists the dialer notes draft alongside the attempt.
         """
         now = datetime.now(timezone.utc).isoformat()
+        from core.feature_flags import work_queues_enabled
+        phase3_work = work_queues_enabled()
+        prev_list_id = None
+        prev_org = organization_id
+        if phase3_work:
+            prev = await self.db.fetchrow("SELECT list_id, organization_id FROM buyers WHERE id = $1", buyer_id)
+            if prev:
+                prev_list_id = prev["list_id"]
+                prev_org = prev["organization_id"] or organization_id
         if notes is not None and organization_id:
             status = await self.db.execute(
                 f"""
@@ -2906,6 +2915,22 @@ class BuyerService:
             )
         if int(status.split()[-1]) == 0:
             return None
+        if phase3_work:
+            # Dynamic No Answer queue: preserve the campaign pointer and
+            # derive placement from contact_work_state.
+            await self.db.execute(
+                "UPDATE buyers SET list_id = $2 WHERE id = $1", buyer_id, prev_list_id
+            )
+            from work.state import record_call_outcome
+            await record_call_outcome(
+                self.db,
+                entity_type="buyer",
+                entity_id=buyer_id,
+                organization_id=prev_org,
+                outcome="no_answer",
+                source_key=f"manual-no-answer:{uuid.uuid4()}",
+                completed_at=now,
+            )
         return await self.get_buyer_by_id(buyer_id, organization_id=organization_id)
 
     async def import_buyers_into_list(

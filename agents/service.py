@@ -1557,12 +1557,30 @@ class AgentService:
                 """,
                 *params,
             )
+            from core.feature_flags import work_queues_enabled
+            if work_queues_enabled():
+                # Dynamic No Answer queue: keep campaign pointer intact and
+                # derive queue placement from contact_work_state.
+                await conn.execute(
+                    "UPDATE agents SET list_id = $2 WHERE id = $1",
+                    agent_id, existing.get("list_id"),
+                )
+                from work.state import record_call_outcome
+                await record_call_outcome(
+                    conn,
+                    entity_type="agent",
+                    entity_id=agent_id,
+                    organization_id=organization_id or existing.get("organization_id"),
+                    outcome="no_answer",
+                    source_key=f"manual-no-answer:{uuid.uuid4()}",
+                    completed_at=now,
+                )
             # No Answer is a dial-out: the source market list may now be empty
             # and must leave the sidebar like any other move. Same transaction
             # so a failed prune cannot leave the list permanently orphaned.
             # Skipped when the agent was already on the No-Answer queue (a
             # system list, never pruned).
-            if existing.get("list_id") != AGENT_NO_ANSWER_LIST_ID:
+            if existing.get("list_id") != AGENT_NO_ANSWER_LIST_ID and not work_queues_enabled():
                 await prune_empty_auto_list(conn, existing.get("list_id"))
         return await self.get_agent_by_id(agent_id, organization_id=organization_id)
 
