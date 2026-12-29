@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import asyncpg
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Optional
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 
@@ -40,9 +40,13 @@ async def get_db_context() -> AsyncGenerator[asyncpg.Connection, None]:
     finally:
         await conn.close()
 
-async def init_database() -> None:
+async def init_database(max_migration_version: Optional[int] = None) -> None:
     """
     Initialize the database schema on application startup.
+
+    ``max_migration_version`` is an optional test/CI hook for exercising
+    upgrade compatibility from an earlier schema head; production calls use
+    the default (apply every migration).
     """
     async with get_db_context() as conn:
         # Create operators table (Removed COLLATE NOCASE)
@@ -232,7 +236,7 @@ async def init_database() -> None:
         await conn.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS draft_sent_at TEXT;")
         await conn.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS buyer_intent INTEGER NOT NULL DEFAULT 0;")
 
-        await _apply_migrations(conn)
+        await _apply_migrations(conn, max_migration_version=max_migration_version)
 
         # Seed system campaign lists after migrations: the BUYER list_type
         # needs migration 067/073's CHECK before those rows can be inserted.
@@ -244,7 +248,10 @@ async def init_database() -> None:
             """, list_id, list_name, list_type)
 
 
-async def _apply_migrations(conn: asyncpg.Connection) -> None:
+async def _apply_migrations(
+    conn: asyncpg.Connection,
+    max_migration_version: Optional[int] = None,
+) -> None:
     # Ensure migration tracking table exists
     await conn.execute("""
         CREATE TABLE IF NOT EXISTS _migrations (
@@ -289,6 +296,8 @@ async def _apply_migrations(conn: asyncpg.Connection) -> None:
 
         version = getattr(module, "MIGRATION_VERSION", None)
         if version is None or not hasattr(module, "get_migration_sql"):
+            continue
+        if max_migration_version is not None and version > max_migration_version:
             continue
         if version in applied_versions:
             continue
