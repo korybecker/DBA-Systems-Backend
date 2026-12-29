@@ -143,7 +143,18 @@ class CalendarService:
             SELECT
                 e.id, e.event_time, e.status, e.lead_id, e.agent_id, e.buyer_id,
                 e.operator_id, e.assigned_operator_id,
-                e.assigned_by_operator_id, e.completed_by_operator_id,
+                e.assigned_by_operator_id, e.assigned_at,
+                e.completed_by_operator_id, e.completed_at,
+                e.event_purpose, e.booked_by_operator_id, e.booked_at,
+                e.rescheduled_at, e.reschedule_count, e.no_show_at,
+                e.conducted_by_operator_id, e.no_show_by_operator_id,
+                e.completion_evidence_type, e.completion_evidence_id,
+                COALESCE(
+                    NULLIF(TRIM(COALESCE(bo.first_name, '') || ' ' || COALESCE(bo.last_name, '')), ''),
+                    bo.username
+                ) AS booked_by_operator_name,
+                NULLIF(TRIM(COALESCE(cdo.first_name, '') || ' ' || COALESCE(cdo.last_name, '')), '')
+                    AS conducted_by_operator_name,
                 COALESCE(
                     NULLIF(TRIM(COALESCE(ao.first_name, '') || ' ' || COALESCE(ao.last_name, '')), ''),
                     ao.username
@@ -168,6 +179,8 @@ class CalendarService:
             LEFT JOIN operators ao ON e.assigned_operator_id = ao.id
             LEFT JOIN operators ab ON e.assigned_by_operator_id = ab.id
             LEFT JOIN operators co ON e.completed_by_operator_id = co.id
+            LEFT JOIN operators bo ON e.booked_by_operator_id = bo.id
+            LEFT JOIN operators cdo ON e.conducted_by_operator_id = cdo.id
             LEFT JOIN operators creator ON creator.username = e.operator_id
             WHERE e.event_time >= $1
               AND e.event_time < $2
@@ -200,8 +213,22 @@ class CalendarService:
                 "assigned_operator_name": row.get("assigned_operator_name"),
                 "assigned_by_operator_id": row.get("assigned_by_operator_id"),
                 "assigned_by_operator_name": row.get("assigned_by_operator_name"),
+                "assigned_at": row.get("assigned_at"),
                 "completed_by_operator_id": row.get("completed_by_operator_id"),
                 "completed_by_operator_name": row.get("completed_by_operator_name"),
+                "completed_at": row.get("completed_at"),
+                "event_purpose": row.get("event_purpose") or "follow_up",
+                "booked_by_operator_id": row.get("booked_by_operator_id"),
+                "booked_by_operator_name": row.get("booked_by_operator_name"),
+                "booked_at": row.get("booked_at"),
+                "rescheduled_at": row.get("rescheduled_at"),
+                "reschedule_count": row.get("reschedule_count"),
+                "no_show_at": row.get("no_show_at"),
+                "conducted_by_operator_id": row.get("conducted_by_operator_id"),
+                "conducted_by_operator_name": row.get("conducted_by_operator_name"),
+                "no_show_by_operator_id": row.get("no_show_by_operator_id"),
+                "completion_evidence_type": row.get("completion_evidence_type"),
+                "completion_evidence_id": row.get("completion_evidence_id"),
                 "created_by_operator_name": row.get("created_by_operator_name"),
                 "address": row["address"],
                 "kanban_stage": row["kanban_stage"], "owner_name": row["owner_name"],

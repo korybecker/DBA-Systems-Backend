@@ -128,10 +128,14 @@ class FakeEventsDB:
             eid = params[2]
             for r in self.rows:
                 if r["id"] == eid:
+                    previous_event_time = r["event_time"]
+                    previous_assigned_operator_id = r.get("assigned_operator_id")
                     r["status"] = params[0]
                     r["updated_at"] = params[1]
                     row = dict(r)
                     row["notes"] = r["outcome_notes"]
+                    row["previous_event_time"] = previous_event_time
+                    row["previous_assigned_operator_id"] = previous_assigned_operator_id
                     return row
             return None
         if "SELECT recurrence_id FROM events WHERE id" in query:

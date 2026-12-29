@@ -409,6 +409,8 @@ app.include_router(academy_router)
 app.include_router(relationships_router)
 app.include_router(inventory_router)
 app.include_router(work_router)
+from deals.router import router as deals_router
+app.include_router(deals_router)
 
 @app.get("/")
 async def root():

@@ -125,7 +125,7 @@ class MockDB:
         self.work_states = {}          # (entity_type, entity_id) -> contact_work_state row
         self.work_call_events = {}     # source_key -> work_state_call_events row
         self.disposition_updates = []  # call_sids flipped to 'No Answer (VM Drop)'
-        self.duration_updates = []  # (duration, call_sid) talk-time captures
+        self.duration_updates = []     # (duration, call_sid) talk-time captures
         self.pruned_lists = []        # market list ids auto-pruned after a move
 
     def acquire(self):
@@ -433,7 +433,7 @@ class MockDB:
                 "confirmed_at": params[1] if len(params) > 1 else _now().isoformat(),
                 "purpose": "direct", "obligation_id": None,
             }
-        if "SELECT id FROM communication_obligations" in q:
+        if "FROM communication_obligations" in q and q.startswith("SELECT id FROM communication_obligations"):
             return None
         if "FROM contact_reservations cr" in q:
             return None
@@ -444,13 +444,7 @@ class MockDB:
         if q.startswith("SELECT id FROM operators WHERE id = $1 OR LOWER(username) = LOWER($1)"):
             match = self.operators.get(str(params[0]))
             if match is None:
-                match = next(
-                    (
-                        op for op in self.operators.values()
-                        if str(op.get("username", "")).lower() == str(params[0]).lower()
-                    ),
-                    None,
-                )
+                match = next((op for op in self.operators.values() if str(op.get("username", "")).lower() == str(params[0]).lower()), None)
             return {"id": match["id"]} if match else None
         if q.startswith("SELECT * FROM contact_work_state WHERE entity_type = $1 AND entity_id = $2"):
             state = self.work_states.get((params[0], params[1]))
@@ -518,10 +512,7 @@ class MockDB:
                 row for row in self.work_call_events.values()
                 if row.get("entity_type") == params[0] and row.get("entity_id") == params[1]
             ]
-            events.sort(
-                key=lambda r: (r.get("completed_at") or "", r.get("updated_at") or "", r.get("id") or ""),
-                reverse=True,
-            )
+            events.sort(key=lambda r: (r.get("completed_at") or "", r.get("updated_at") or "", r.get("id") or ""), reverse=True)
             return events
         raise AssertionError(f"Unexpected fetch: {q}")
 

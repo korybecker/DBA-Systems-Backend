@@ -245,6 +245,27 @@ class InventoryService:
         if current_user.get("role") not in (ROLE_ADMIN, ROLE_MANAGER):
             raise InventoryForbiddenError("Manager or administrator access is required.")
 
+    async def _scoped_operator_ids_for(self, current_user: dict) -> Optional[list[str]]:
+        """Phase 4: manager sees self + direct reports (incl. inactive), admin all."""
+        role = current_user.get("role")
+        if role == ROLE_ADMIN:
+            return None
+        if role != ROLE_MANAGER:
+            raise InventoryForbiddenError("Manager or administrator access is required.")
+        actor_id = current_user.get("operator_id")
+        org = current_user.get("organization_id")
+        if not actor_id:
+            raise InventoryForbiddenError("Unknown manager identity.")
+        rows = await self.db.fetch(
+            """
+            SELECT id FROM operators
+            WHERE manager_id = $1 AND deleted_at IS NULL
+              AND ($2::TEXT IS NULL OR organization_id = $2)
+            """,
+            actor_id, org,
+        )
+        return [actor_id] + [r["id"] for r in rows if r["id"] != actor_id]
+
     async def _resolve_target_operator(
         self, conn, current_user: dict, domain: str, target_operator_id: Optional[str]
     ) -> str:
@@ -1549,6 +1570,7 @@ class InventoryService:
         domain = normalize_domain(domain)
         self._require_domain_access(current_user, domain)
         org = current_user.get("organization_id")
+        scope_ids = await self._scoped_operator_ids_for(current_user)
         cfg = ENTITY_CONFIG[domain]
         table = cfg["table"]
         owner_col = cfg["owner_col"]
@@ -1561,9 +1583,10 @@ class InventoryService:
             FROM {table} c
             WHERE c.deleted_at IS NULL AND c.{owner_col} IS NOT NULL
               AND ($1::TEXT IS NULL OR c.organization_id = $1)
+              AND ($2::TEXT[] IS NULL OR c.{owner_col} = ANY($2::TEXT[]))
             GROUP BY c.{owner_col}, inventory_state
             """,
-            org,
+            org, scope_ids,
         )
         ops = await self.db.fetch(
             """
@@ -1572,9 +1595,10 @@ class InventoryService:
             FROM operators
             WHERE ($1::TEXT IS NULL OR organization_id = $1)
               AND ($2::BOOLEAN OR is_active = 1)
+              AND ($3::TEXT[] IS NULL OR id = ANY($3::TEXT[]))
             ORDER BY is_active DESC, first_name NULLS LAST, username
             """,
-            org, include_inactive,
+            org, include_inactive, scope_ids,
         )
         by_rep: dict[str, dict] = {}
         for op in ops:
@@ -1632,10 +1656,11 @@ class InventoryService:
             WHERE wa.entity_type = $2 AND wa.state = 'active'
               AND c.deleted_at IS NULL AND c.{owner_col} = wa.allocated_to_operator_id
               AND ($1::TEXT IS NULL OR c.organization_id = $1)
+              AND ($3::TEXT[] IS NULL OR wa.allocated_to_operator_id = ANY($3::TEXT[]))
               AND NOT {worked_sql(domain, 'c')}
             GROUP BY wa.allocated_to_operator_id
             """,
-            org, domain,
+            org, domain, scope_ids,
         )
         now_dt = datetime.now(timezone.utc)
         for row in oldest_rows:
@@ -1659,9 +1684,10 @@ class InventoryService:
             JOIN {table} c ON c.id = cl.{cfg['call_col']}
             WHERE c.deleted_at IS NULL AND c.{owner_col} IS NOT NULL
               AND ($1::TEXT IS NULL OR c.organization_id = $1)
+              AND ($2::TEXT[] IS NULL OR c.{owner_col} = ANY($2::TEXT[]))
             GROUP BY c.{owner_col}
             """,
-            org,
+            org, scope_ids,
         )
         for row in activity_rows:
             bucket = by_rep.get(row["operator_id"])
@@ -1689,6 +1715,9 @@ class InventoryService:
         domain = normalize_domain(domain)
         self._require_domain_access(current_user, domain)
         org = current_user.get("organization_id")
+        scope_ids = await self._scoped_operator_ids_for(current_user)
+        if scope_ids is not None and operator_id not in scope_ids:
+            raise InventoryForbiddenError("Representative is outside your team scope.")
         cfg = ENTITY_CONFIG[domain]
         bucket_map = {
             "work_queue": "assigned_unworked_ready",
@@ -1763,6 +1792,7 @@ class InventoryService:
         domain = normalize_domain(domain)
         self._require_domain_access(current_user, domain)
         org = current_user.get("organization_id")
+        scope_ids = await self._scoped_operator_ids_for(current_user)
         cfg = ENTITY_CONFIG[domain]
         base = contact_row_sql(domain, "c")
         rows = await self.db.fetch(
@@ -1772,10 +1802,11 @@ class InventoryService:
                              AND (o.organization_id = q.organization_id OR o.organization_id IS NULL)
             WHERE q.owner_operator_id IS NOT NULL AND o.is_active = 0
               AND ($1::TEXT IS NULL OR q.organization_id = $1)
+              AND ($2::TEXT[] IS NULL OR q.owner_operator_id = ANY($2::TEXT[]))
             ORDER BY q.created_at ASC NULLS LAST, q.id ASC
             LIMIT 500
             """,
-            org,
+            org, scope_ids,
         )
         items = []
         for row in rows:
@@ -1793,11 +1824,16 @@ class InventoryService:
     async def attribution_summary(
         self, *, current_user: dict, domain: str
     ) -> dict:
-        """Phase 3E attribution foundations (minimal, additive reporting)."""
+        """Phase 3E attribution foundations (minimal, additive reporting).
+
+        Phase 4: management-only and scoped to the manager's direct reports
+        (or the full organization for administrators)."""
         self._require_allocation_enabled()
+        self._require_manager_or_admin(current_user)
         domain = normalize_domain(domain)
         self._require_domain_access(current_user, domain)
         org = current_user.get("organization_id")
+        scope_ids = await self._scoped_operator_ids_for(current_user)
         cfg = ENTITY_CONFIG[domain]
         table = cfg["table"]
         call_col = cfg["call_col"]
@@ -1808,9 +1844,10 @@ class InventoryService:
             SELECT {state_sql} AS inventory_state, COUNT(*) AS count
             FROM {table} c
             WHERE c.deleted_at IS NULL AND ($1::TEXT IS NULL OR c.organization_id = $1)
+              AND ($2::TEXT[] IS NULL OR c.{owner_col} = ANY($2::TEXT[]))
             GROUP BY inventory_state
             """,
-            org,
+            org, scope_ids,
         )
         inventory = {row["inventory_state"]: int(row["count"] or 0) for row in state_rows}
         import_row = await self.db.fetchrow(
@@ -1822,28 +1859,30 @@ class InventoryService:
                    COALESCE(SUM(invalid_count),0) AS invalid
             FROM campaign_import_batches
             WHERE entity_type = $1 AND ($2::TEXT IS NULL OR organization_id = $2)
+              AND ($3::TEXT[] IS NULL OR imported_by_operator_id = ANY($3::TEXT[]))
             """,
-            domain, org,
+            domain, org, scope_ids,
         )
         alloc_rows = await self.db.fetch(
             """
             SELECT method, state, COUNT(*) AS count
             FROM work_allocations
             WHERE entity_type = $1 AND ($2::TEXT IS NULL OR organization_id = $2)
+              AND ($3::TEXT[] IS NULL OR allocated_to_operator_id = ANY($3::TEXT[]))
             GROUP BY method, state
             """,
-            domain, org,
+            domain, org, scope_ids,
         )
         allocations: dict[str, int] = {}
         for row in alloc_rows:
             allocations[row["state"]] = allocations.get(row["state"], 0) + int(row["count"] or 0)
         attempts = await self.db.fetchval(
-            f"SELECT COUNT(*) FROM call_logs cl JOIN {table} c ON c.id = cl.{call_col} WHERE cl.direction='outbound' AND ($1::TEXT IS NULL OR c.organization_id=$1)",
-            org,
+            f"SELECT COUNT(*) FROM call_logs cl JOIN {table} c ON c.id = cl.{call_col} WHERE cl.direction='outbound' AND ($1::TEXT IS NULL OR c.organization_id=$1) AND ($2::TEXT[] IS NULL OR c.{owner_col} = ANY($2::TEXT[]))",
+            org, scope_ids,
         ) or 0
         attempted_contacts = await self.db.fetchval(
-            f"SELECT COUNT(DISTINCT cl.{call_col}) FROM call_logs cl JOIN {table} c ON c.id = cl.{call_col} WHERE cl.direction='outbound' AND ($1::TEXT IS NULL OR c.organization_id=$1)",
-            org,
+            f"SELECT COUNT(DISTINCT cl.{call_col}) FROM call_logs cl JOIN {table} c ON c.id = cl.{call_col} WHERE cl.direction='outbound' AND ($1::TEXT IS NULL OR c.organization_id=$1) AND ($2::TEXT[] IS NULL OR c.{owner_col} = ANY($2::TEXT[]))",
+            org, scope_ids,
         ) or 0
         contact_attempts = await self.db.fetchval(
             f"""
@@ -1852,20 +1891,27 @@ class InventoryService:
               AND (cl.meaningful_interaction = 1 OR COALESCE(cl.business_outcome,'') IN
                    ('brief_contact','productive_conversation','requested_callback','not_interested','do_not_contact'))
               AND ($1::TEXT IS NULL OR c.organization_id=$1)
+              AND ($2::TEXT[] IS NULL OR c.{owner_col} = ANY($2::TEXT[]))
             """,
-            org,
+            org, scope_ids,
         ) or 0
         meaningful = await self.db.fetchval(
-            "SELECT COUNT(*) FROM contact_meaningful_interactions WHERE entity_type=$1 AND ($2::TEXT IS NULL OR organization_id=$2)",
-            domain, org,
+            f"""
+            SELECT COUNT(*) FROM contact_meaningful_interactions mi
+            JOIN {table} c ON c.id = mi.entity_id
+            WHERE mi.entity_type=$1 AND ($2::TEXT IS NULL OR mi.organization_id=$2)
+              AND ($3::TEXT[] IS NULL OR c.{owner_col} = ANY($3::TEXT[]))
+            """,
+            domain, org, scope_ids,
         ) or 0
         completed_outreach = await self.db.fetchval(
             f"""
             SELECT COUNT(*) FROM {table} c
             WHERE c.deleted_at IS NULL AND ($1::TEXT IS NULL OR c.organization_id=$1)
+              AND ($2::TEXT[] IS NULL OR c.{owner_col} = ANY($2::TEXT[]))
               AND ({evidence_sql(domain, 'c')})
             """,
-            org,
+            org, scope_ids,
         ) or 0
         # Median allocation -> first completed outreach (hours), from real
         # allocation/work-state timestamps only; null when no completed sample.
@@ -1925,9 +1971,10 @@ class InventoryService:
             SELECT allocated_to_operator_id AS op, COUNT(*) AS count
             FROM work_allocations
             WHERE entity_type=$1 AND ($2::TEXT IS NULL OR organization_id=$2)
+              AND ($3::TEXT[] IS NULL OR allocated_to_operator_id = ANY($3::TEXT[]))
             GROUP BY allocated_to_operator_id
             """,
-            domain, org,
+            domain, org, scope_ids,
         ):
             rep_bucket(row["op"])["allocated"] += int(row["count"] or 0)
         for row in await self.db.fetch(
@@ -1958,14 +2005,15 @@ class InventoryService:
                 rep_bucket(row["op"])["relationships_established"] += int(row["count"] or 0)
         for row in await self.db.fetch(
             """
-            SELECT assigned_by_operator_id AS op,
+            SELECT COALESCE(booked_by_operator_id, operator_id) AS op,
                    SUM(CASE WHEN event_purpose='appointment' THEN 1 ELSE 0 END) AS scheduled,
                    SUM(CASE WHEN event_purpose='appointment' AND status='Completed' THEN 1 ELSE 0 END) AS completed
             FROM events
             WHERE deleted_at IS NULL AND ($1::TEXT IS NULL OR organization_id=$1)
-            GROUP BY assigned_by_operator_id
+              AND ($2::TEXT[] IS NULL OR COALESCE(booked_by_operator_id, operator_id) = ANY($2::TEXT[]))
+            GROUP BY COALESCE(booked_by_operator_id, operator_id)
             """,
-            org,
+            org, scope_ids,
         ):
             b = rep_bucket(row["op"])
             b["appointments_scheduled"] += int(row["scheduled"] or 0)
@@ -1977,9 +2025,10 @@ class InventoryService:
                 FROM lead_stage_history lsh JOIN leads l ON l.id = lsh.lead_id
                 WHERE lsh.to_stage NOT IN ('Ingested','Prospect','Agent Listing')
                   AND ($1::TEXT IS NULL OR l.organization_id=$1)
+                  AND ($2::TEXT[] IS NULL OR lsh.operator_id = ANY($2::TEXT[]))
                 GROUP BY lsh.operator_id
                 """,
-                org,
+                org, scope_ids,
             ):
                 rep_bucket(row["op"])["opportunities_progressed"] += int(row["count"] or 0)
 
@@ -1995,10 +2044,11 @@ class InventoryService:
                    COUNT(*) FILTER (WHERE {established_condition(domain, 'c')}) AS relationships
             FROM {table} c
             WHERE c.deleted_at IS NULL AND ($1::TEXT IS NULL OR c.organization_id = $1)
+              AND ($2::TEXT[] IS NULL OR c.{owner_col} = ANY($2::TEXT[]))
             GROUP BY LOWER(TRIM(REPLACE({cfg['source_expr']}, '_', ' ')))
             ORDER BY contacts DESC
             """,
-            org,
+            org, scope_ids,
         )
         return {
             "domain": domain,

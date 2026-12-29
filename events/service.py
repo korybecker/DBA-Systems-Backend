@@ -92,7 +92,9 @@ _EVENT_COLS = """
     recurrence_times, recurrence_until, recurrence_canceled_at,
     recurrence_occurrence_date,
     event_purpose, source_call_log_id, booked_by_operator_id, booked_at,
-    rescheduled_at, reschedule_count, no_show_at
+    rescheduled_at, reschedule_count, no_show_at,
+    conducted_by_operator_id, no_show_by_operator_id,
+    completion_evidence_type, completion_evidence_id
 """
 
 
@@ -888,20 +890,40 @@ class EventService:
                 values.append(now_utc)
                 idx += 1
                 updates.append("no_show_at = NULL")
+                updates.append("no_show_by_operator_id = NULL")
             elif data.status == "No Show":
                 updates.append(f"no_show_at = ${idx}")
                 values.append(now_utc)
                 idx += 1
+                if actor_operator_id:
+                    updates.append(f"no_show_by_operator_id = ${idx}")
+                    values.append(actor_operator_id)
+                    idx += 1
                 updates.append("completed_by_operator_id = NULL")
                 updates.append("completed_at = NULL")
             else:
                 updates.append("completed_by_operator_id = NULL")
                 updates.append("completed_at = NULL")
                 updates.append("no_show_at = NULL")
+                updates.append("no_show_by_operator_id = NULL")
         elif data.event_time is not None:
             # DIAGRAMS.md 6c: Canceled --> Pending when rescheduled to a new
             # event_time. An explicit status in the same request wins.
             updates.append("status = CASE WHEN status = 'Canceled' THEN 'Pending' ELSE status END")
+
+        if data.conducted_by_operator_id is not None:
+            await self._validate_assignee(data.conducted_by_operator_id, organization_id)
+            updates.append(f"conducted_by_operator_id = ${idx}")
+            values.append(data.conducted_by_operator_id)
+            idx += 1
+        if data.completion_evidence_type is not None:
+            updates.append(f"completion_evidence_type = ${idx}")
+            values.append(data.completion_evidence_type)
+            idx += 1
+        if data.completion_evidence_id is not None:
+            updates.append(f"completion_evidence_id = ${idx}")
+            values.append(data.completion_evidence_id)
+            idx += 1
 
         if reassign_requested:
             # Reassignment updates Assigned To / Assigned By while leaving the
@@ -958,6 +980,33 @@ class EventService:
         changed_fields = set(getattr(data, "model_fields_set", set()))
         async with transaction(self.db) as conn:
             row = await conn.fetchrow(query, *values)
+            if row and row.get("previous_event_time") != row.get("event_time"):
+                # Phase 4C: preserve reschedule history; reschedules never
+                # create a new appointment booking row.
+                insert_idx = 1
+                resched_params: list[Any] = [
+                    str(uuid.uuid4()),
+                    organization_id,
+                    event_id,
+                    row.get("previous_event_time"),
+                    row.get("event_time"),
+                    row.get("previous_assigned_operator_id"),
+                    row.get("assigned_operator_id"),
+                    actor_operator_id,
+                    getattr(data, "reschedule_reason", None),
+                    now_utc,
+                ]
+                await conn.execute(
+                    """
+                    INSERT INTO event_reschedule_history (
+                        id, organization_id, event_id, previous_event_time,
+                        new_event_time, previous_assigned_operator_id,
+                        new_assigned_operator_id, rescheduled_by_operator_id,
+                        reason, created_at
+                    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                    """,
+                    *resched_params,
+                )
             if row and reassign_requested and previous_assignee != data.assigned_operator_id:
                 # Record the reassignment actor/timestamp without altering the
                 # original creation attribution.

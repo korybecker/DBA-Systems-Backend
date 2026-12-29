@@ -229,6 +229,8 @@ class FakeEventsDB:
             return "DELETE 1"
         if q.startswith("UPDATE buyers"):
             return "UPDATE 1"
+        if q.startswith("INSERT INTO event_reschedule_history"):
+            return "INSERT 1"
         raise AssertionError(f"Unexpected execute: {q}")
 
     async def fetchrow(self, query, *params):

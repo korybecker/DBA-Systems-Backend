@@ -11,10 +11,10 @@ One content builder per REPORT_CATALOG entry (reports/schemas.py):
                            including the best-effort followup.due in-app
                            notification emission).
 - monthly_financial_summary: month-to-date infrastructure costs (BillingService),
-                           deal activity (DashboardService + contract revenue
-                           proxy), all org-scoped.
-- weekly_team_performance: per-operator dials/talk time/claims/conversions
-                           (AnalyticsService.get_team_last_days).
+                           canonical deal activity and actual disposition financials
+                           (PerformanceAnalyticsService), all org-scoped.
+- weekly_team_performance: per-employee canonical activity/results over the
+                           trailing 7 days (PerformanceAnalyticsService).
 
 Delivery is unified on ResendService (mock/log-only mode without an API
 key). Every recipient of an org's subscription gets one email; delivery
@@ -34,8 +34,9 @@ from typing import Awaitable, Callable
 import asyncpg
 
 from billing.service import BillingService
-from dashboard.service import DashboardService
-from analytics.service import AnalyticsService
+from analytics.performance import PerformanceAnalyticsService
+from analytics.periods import resolve_period, safe_timezone
+from analytics.settings import get_analytics_settings
 from notifications.service import NotificationService
 from resend.service import ResendService
 from reports.service import ReportsService
@@ -241,33 +242,44 @@ async def _build_monthly_financial_summary(
 ) -> tuple[str, str]:
     """
     Month-to-date financial summary: static + Twilio infrastructure costs
-    (BillingService.get_summary), offer/contract activity (DashboardService),
-    and a contract-revenue proxy (signed offers in the month, integer cents).
+    (BillingService), canonical acquisition/assignment activity and actual
+    disposition financials for the organization. Purchase price is reported as
+    acquisition contract value, never as revenue; unknown financial values stay
+    unknown. ROI/ROAS is deferred until authoritative campaign costs exist.
     """
     billing = await BillingService(db).get_summary(org_id)
-    dashboard = await DashboardService(db).get_metrics(org_id)
-
-    now_utc = datetime.now(timezone.utc)
-    month_start = now_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    revenue_cents = await db.fetchval(
-        """
-        SELECT COALESCE(SUM(offer_price), 0)
-        FROM leads
-        WHERE contract_signed_at >= $1
-          AND contract_signed_at < $2
-          AND deleted_at IS NULL
-          AND organization_id = $3
-        """,
-        # Full ISO-8601 UTC bounds: contract_signed_at is a UTC timestamp
-        # string, so a date-only upper bound ('YYYY-MM-DD') compares
-        # lexicographically and excludes everything signed today.
-        month_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        org_id,
+    perf = await PerformanceAnalyticsService(db).get_performance(
+        organization_id=org_id,
+        visible_operator_ids=None,
+        selected_operator_id=None,
+        is_admin=True,
+        is_manager=False,
+        period="this_month",
+        view="company",
+        sections={"scorecards"},
     )
+    raw = perf["aggregate"]["raw_counts"]
 
-    offers_monthly = dashboard["offers"]["monthly"]["count"]
-    contracts_monthly = dashboard["contracts"]["monthly"]["count"]
+    def money(cents_key: str, known_key: str, unknown_key: str) -> str:
+        value = int(raw.get(cents_key) or 0)
+        known_raw = raw.get(known_key)
+        unknown_raw = int(raw.get(unknown_key) or 0)
+        if known_raw is None:
+            # Compatibility with simple test doubles that only provide sums.
+            has_data = value > 0
+        else:
+            has_data = int(known_raw or 0) > 0
+        if not has_data:
+            if unknown_raw > 0 or known_raw is not None:
+                return "Unknown"
+            return _fmt_dollars(0)
+        return _fmt_dollars(value)
+
+    offers_monthly = int(raw.get("offers_submitted") or 0)
+    contracts_monthly = int(raw.get("contracts_signed") or 0)
+    acq_value_cents = int(raw.get("acquisition_contract_value_cents") or 0)
+    assignments_monthly = int(raw.get("assignments_secured") or 0)
+    closed_monthly = int(raw.get("deals_closed") or 0)
 
     rows_html = f"""
     <tr style="background: #f5f5f5;"><td><strong>Monthly run rate (projected)</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(billing['monthly_run_rate']))}</td></tr>
@@ -277,11 +289,17 @@ async def _build_monthly_financial_summary(
     <tr style="background: #f5f5f5;"><td><strong>Month-to-date total costs</strong></td><td style="text-align:right; font-weight:bold;">{html.escape(_fmt_dollars(billing['mtd_total']))}</td></tr>
     <tr><td><strong>Active expense items</strong></td><td style="text-align:right;">{billing['active_expense_count']}</td></tr>
     <tr style="background: #f5f5f5;"><td><strong>Offers submitted this month</strong></td><td style="text-align:right;">{offers_monthly}</td></tr>
-    <tr><td><strong>Contracts signed this month</strong></td><td style="text-align:right;">{contracts_monthly}</td></tr>
-    <tr style="background: #f5f5f5;"><td><strong>Contract revenue proxy (signed offers)</strong></td><td style="text-align:right; font-weight:bold; color: #1a6d1a;">{html.escape(_fmt_dollars(revenue_cents))}</td></tr>
+    <tr><td><strong>Acquisition contracts secured this month</strong></td><td style="text-align:right;">{contracts_monthly}</td></tr>
+    <tr style="background: #f5f5f5;"><td><strong>Acquisition contract value (purchase price)</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(acq_value_cents))}</td></tr>
+    <tr><td><strong>Assignment agreements secured</strong></td><td style="text-align:right;">{assignments_monthly}</td></tr>
+    <tr style="background: #f5f5f5;"><td><strong>Deals closed</strong></td><td style="text-align:right;">{closed_monthly}</td></tr>
+    <tr><td><strong>Actual assignment fees recorded</strong></td><td style="text-align:right;">{html.escape(money("actual_assignment_fee_cents", "actual_fee_known_count", "actual_fee_unknown_count"))}</td></tr>
+    <tr style="background: #f5f5f5;"><td><strong>Funds received</strong></td><td style="text-align:right;">{html.escape(money("funds_received_cents", "funds_received_known_count", "funds_receipts_unknown_deals"))}</td></tr>
+    <tr><td><strong>Outstanding assignment fees</strong></td><td style="text-align:right;">{html.escape(money("outstanding_receivables_cents", "outstanding_known_count", "outstanding_unknown_count"))}</td></tr>
+    <tr style="background: #f5f5f5;"><td><strong>Gross profit (when actual revenue and costs known)</strong></td><td style="text-align:right;">{html.escape(money("deal_gross_profit_cents", "gross_profit_known_count", "gross_profit_unknown_count"))}</td></tr>
     """
 
-    month_label = now_utc.strftime("%B %Y")
+    month_label = datetime.now(timezone.utc).strftime("%B %Y")
     subject = f"{org_name} Financial Summary: {month_label}"
     html_body = f"""\
 <html>
@@ -289,14 +307,13 @@ async def _build_monthly_financial_summary(
 <body style="font-family: Arial, sans-serif; color: #333; line-height: 1.6;">
 <h2>{html.escape(org_name)} — Financial Summary</h2>
 <p>Your organization's activity and costs for <strong>{month_label}</strong>:</p>
-<table cellpadding="8" style="border-collapse: collapse; border: 1px solid #ddd; width: 100%; max-width: 520px;">
+<table cellpadding="8" style="border-collapse: collapse; border: 1px solid #ddd; width: 100%; max-width: 600px;">
 <tbody>
 {rows_html}
 </tbody>
 </table>
 <p style="color: #888; font-size: 12px; margin-top: 16px;">
-Revenue proxy = sum of offer prices on leads with a contract signed this month.
-Twilio and Meta figures come from the last synced usage snapshot.
+Acquisition contract value is purchase price, not revenue. Actual assignment fees, funds received, outstanding fees and gross profit are shown only where recorded; unknown values are not coerced to zero. ROI/ROAS is not calculated until authoritative campaign-level costs are available. Twilio and Meta figures come from the last synced usage snapshot.
 </p>
 </body>
 </html>"""
@@ -306,30 +323,79 @@ Twilio and Meta figures come from the last synced usage snapshot.
 async def _build_weekly_team_performance(
     db: asyncpg.Connection, org_id: str, org_name: str
 ) -> tuple[str, str]:
-    """Per-operator leaderboard over the trailing 7 days (org-wide scope)."""
-    team = await AnalyticsService(db).get_team_last_days(7, organization_id=org_id)
-    operators = team.get("operators") or []
+    """Per-employee canonical activity/results over the trailing 7 days.
+
+    Uses the same PerformanceAnalyticsService and metric registry as
+    Analytics/Dashboard so equivalent filters reconcile. Employees with
+    historical activity remain visible even when inactive.
+    """
+    settings = await get_analytics_settings(db, org_id)
+    now_local_period = resolve_period("today", settings.get("timezone"))
+    from datetime import date, timedelta
+    end_day = date.fromisoformat(now_local_period.end_date)
+    start_day = end_day - timedelta(days=6)
+    perf = await PerformanceAnalyticsService(db).get_performance(
+        organization_id=org_id,
+        visible_operator_ids=None,
+        selected_operator_id=None,
+        is_admin=True,
+        is_manager=False,
+        period="custom",
+        start_date=start_day.isoformat(),
+        end_date=end_day.isoformat(),
+        view="team",
+        sections={"scorecards"},
+    )
+    operators = []
+    for person in perf.get("people", []):
+        metrics = person["metrics"]
+        activity = metrics["activity"]
+        results = metrics["results"]
+        def val(group: dict, key: str) -> int:
+            return int((group.get(key) or {}).get("value") or 0)
+        if (
+            val(activity, "valid_attempts") == 0
+            and val(activity, "inbound_calls_answered") == 0
+            and not person.get("is_active")
+        ):
+            continue
+        if not person.get("is_active") and val(activity, "valid_attempts") == 0 and val(results, "contracts_signed") == 0:
+            continue
+        operators.append({
+            "name": person["name"],
+            "is_active": person.get("is_active", True),
+            "valid_attempts": val(activity, "valid_attempts"),
+            "human_contacts": val(activity, "human_contacts"),
+            "meaningful_conversations": val(activity, "meaningful_conversations"),
+            "appointments_booked": val(activity, "appointments_booked"),
+            "contracts_signed": val(results, "contracts_signed"),
+            "talk_seconds": val(activity, "talk_time_seconds"),
+        })
 
     if operators:
         rows_html = ""
         for op in operators:
-            talk_seconds = int(op.get("talk_time_seconds") or 0)
+            talk_seconds = int(op.get("talk_seconds") or 0)
             talk_display = f"{talk_seconds // 60}:{talk_seconds % 60:02d}"
+            name = op.get("name") or "Unknown employee"
+            if not op.get("is_active"):
+                name += " (inactive)"
             rows_html += (
                 f"<tr>"
-                f"<td style='padding:8px;'><strong>{html.escape(op.get('operator_name') or 'Unknown')}</strong></td>"
-                f"<td style='padding:8px; text-align:center;'>{op.get('dials_count') or 0}</td>"
-                f"<td style='padding:8px; text-align:center;'>{op.get('buyer_dials_count') or 0}</td>"
+                f"<td style='padding:8px;'><strong>{html.escape(name)}</strong></td>"
+                f"<td style='padding:8px; text-align:center;'>{op.get('valid_attempts') or 0}</td>"
+                f"<td style='padding:8px; text-align:center;'>{op.get('human_contacts') or 0}</td>"
+                f"<td style='padding:8px; text-align:center;'>{op.get('meaningful_conversations') or 0}</td>"
+                f"<td style='padding:8px; text-align:center;'>{op.get('appointments_booked') or 0}</td>"
+                f"<td style='padding:8px; text-align:center;'>{op.get('contracts_signed') or 0}</td>"
                 f"<td style='padding:8px; text-align:center;'>{talk_display}</td>"
-                f"<td style='padding:8px; text-align:center;'>{op.get('leads_claimed') or 0}</td>"
-                f"<td style='padding:8px; text-align:center;'>{op.get('leads_converted') or 0}</td>"
                 f"</tr>\n"
             )
         content_html = f"""
-        <table border="1" cellpadding="8" cellspacing="0" style="border-collapse:collapse; border: 1px solid #ddd; width: 100%;">
+        <table border="1" cellpadding="8" cellspacing="10" style="border-collapse:collapse; border: 1px solid #ddd; width: 100%;">
         <thead>
         <tr style="background-color: #f4f4f4;">
-        <th>Operator</th><th>Dials</th><th>Buyer Dials</th><th>Talk Time</th><th>Leads Claimed</th><th>Converted</th>
+        <th>Employee</th><th>Valid Attempts</th><th>Live Contacts</th><th>Meaningful</th><th>Appointments Booked</th><th>Contracts Secured</th><th>Talk Time</th>
         </tr>
         </thead>
         <tbody>
@@ -341,20 +407,20 @@ async def _build_weekly_team_performance(
         content_html = """
         <div style="padding: 20px; background-color: #f9f9f9; border: 1px solid #e0e0e0; border-radius: 6px; text-align: center; color: #555;">
             <p style="margin: 0; font-size: 16px; font-weight: bold;">No activity</p>
-            <p style="margin: 6px 0 0 0; font-size: 14px;">No operator activity was recorded in the last 7 days.</p>
+            <p style="margin: 6px 0 0 0; font-size: 14px;">No employee activity was recorded in the last 7 days.</p>
         </div>
         """
 
-    week_end = datetime.now(timezone.utc).date()
-    week_start = date.fromisoformat(team["period_start"][:10])
-    subject = f"{org_name} Team Performance: {week_start.strftime('%b %d')} – {week_end.strftime('%b %d, %Y')}"
+    period = perf["period"]
+    subject = f"{org_name} Team Performance: {period['start_date']} – {period['end_date']}"
     html_body = f"""\
 <html>
 <head><meta charset="utf-8"></head>
 <body style="font-family: Arial, sans-serif; color: #333; line-height: 1.5;">
 <h2>{html.escape(org_name)} — Team Performance</h2>
-<p>Per-operator activity for the last 7 days:</p>
+<p>Per-employee activity for the last 7 days ({html.escape(period['start_date'])} to {html.escape(period['end_date'])}, {html.escape(settings.get('timezone', 'America/New_York'))}):</p>
 {content_html}
+<p style="color: #888; font-size: 12px; margin-top: 12px;">Definitions match the canonical Performance metric registry; technical failures and uncertain dispatches are excluded from valid attempts.</p>
 </body>
 </html>"""
     return subject, html_body

@@ -22,6 +22,7 @@ from core.models import DEFAULT_ORG_ID
 from core.storage import R2Storage, get_storage
 from documents.schemas import TEMPLATE_KEY_TO_DEAL_TYPE
 from core.lead_events import record_initial_stage
+from core.contributions import record_contribution
 from leads.constants import DRAFT_SENT_ADVANCEABLE_STAGES
 from loi.generator import LOIGenerator
 from resend.service import ResendService
@@ -1003,7 +1004,13 @@ class OfferService:
             existing.get("documenso_document_id"),
         )
 
-    async def send_draft_offer(self, req: DraftOfferRequest, organization_id: Optional[str] = None) -> dict:
+    async def send_draft_offer(
+        self,
+        req: DraftOfferRequest,
+        organization_id: Optional[str] = None,
+        operator_id: Optional[str] = None,
+        operator_username: Optional[str] = None,
+    ) -> dict:
         """
         Review-and-Trigger draft path: compile the Jinja HTML, render a flat PDF
         in RAM via WeasyPrint, and email it as a Resend attachment. This path
@@ -1207,10 +1214,29 @@ class OfferService:
                     await conn.execute(
                         """
                         INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
-                        VALUES ($1, $2, $3, 'Draft Sent', NULL, $4)
+                        VALUES ($1, $2, $3, 'Draft Sent', $4, $5)
                         """,
-                        str(uuid.uuid4()), lead_id, current["kanban_stage"], now_iso,
+                        str(uuid.uuid4()), lead_id, current["kanban_stage"],
+                        operator_username or operator_id, now_iso,
                     )
+                    # Phase 4C: preserve evidence-backed employee draft
+                    # contribution even though legacy stage history stores a
+                    # username. Never attribute to current lead ownership.
+                    if operator_id:
+                        await record_contribution(
+                            conn,
+                            organization_id=organization_id,
+                            entity_type="lead",
+                            entity_id=lead_id,
+                            lead_id=lead_id,
+                            operator_id=operator_id,
+                            contribution_type="draft_sent",
+                            source_type="document",
+                            source_id=doc_id,
+                            occurred_at=now_iso,
+                            attribution_basis="recorded",
+                            metadata={"source": "draft_offer"},
+                        )
                 else:
                     # Already at Draft Sent or further: refresh the marker only,
                     # so a re-send never regresses the pipeline.
@@ -1725,6 +1751,49 @@ class OfferService:
                                     INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
                                     VALUES ($1, $2, $3, 'Under Contract', NULL, $4)
                                 """, str(uuid.uuid4()), lead_row["id"], observed, now_iso)
+                                # Phase 4F: preserve evidence-backed employee
+                                # contribution from the document creator rather
+                                # than attributing to the system transition or
+                                # whichever employee currently owns the lead.
+                                doc_row = await conn.fetchrow(
+                                    """
+                                    SELECT id, created_by, organization_id
+                                    FROM documents
+                                    WHERE documenso_document_id = $1 AND deleted_at IS NULL
+                                    LIMIT 1
+                                    """,
+                                    doc_id,
+                                )
+                                if doc_row and doc_row.get("created_by"):
+                                    creator = await conn.fetchrow(
+                                        """
+                                        SELECT id FROM operators
+                                        WHERE LOWER(username) = LOWER($1)
+                                          AND deleted_at IS NULL
+                                          AND ($2::TEXT IS NULL OR organization_id = $2)
+                                        LIMIT 1
+                                        """,
+                                        doc_row["created_by"],
+                                        lead_row.get("organization_id"),
+                                    )
+                                    if creator:
+                                        await record_contribution(
+                                            conn,
+                                            organization_id=lead_row.get("organization_id"),
+                                            entity_type="lead",
+                                            entity_id=lead_row["id"],
+                                            lead_id=lead_row["id"],
+                                            operator_id=creator["id"],
+                                            contribution_type="acquisition_contract_secured",
+                                            source_type="document",
+                                            source_id=doc_row["id"],
+                                            occurred_at=now_iso,
+                                            attribution_basis="recorded",
+                                            metadata={
+                                                "documenso_document_id": doc_id,
+                                                "evidence": "document_creator_webhook",
+                                            },
+                                        )
                         else:
                             # Already Under Contract: refresh the signed-at ratchet
                             # without touching the stage or re-running side effects.

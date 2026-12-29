@@ -217,12 +217,12 @@ class Fixture:
         orgs = [self.org_id, self.org2_id]
         # Delete in FK-safe order, scoped to this test's unique organizations.
         statements = [
+            "DELETE FROM work_state_call_events WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM communication_obligations WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM work_allocations WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM allocation_batches WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM campaign_import_batches WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM contact_work_state WHERE organization_id = ANY($1::TEXT[])",
-            "DELETE FROM work_state_call_events WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM event_assignment_history WHERE event_id IN (SELECT id FROM events WHERE organization_id = ANY($1::TEXT[]))",
             "DELETE FROM events WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM relationship_status_history WHERE organization_id = ANY($1::TEXT[])",
