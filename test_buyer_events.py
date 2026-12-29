@@ -266,7 +266,7 @@ class FakeEventsDB:
             if "buyer_id IS NULL" in q and row.get("buyer_id"):
                 return None
             return dict(row)
-        if q.startswith("UPDATE events") and "RETURNING" in q:
+        if "UPDATE events" in q and "RETURNING" in q:
             # Parse simple SET col = $n assignments and apply them.
             m = re.search(r"WHERE id = \$(\d+)", q)
             if not m:
@@ -281,7 +281,8 @@ class FakeEventsDB:
             m_org = re.search(r"organization_id = \$(\d+)", q)
             if m_org and row.get("organization_id") != params[int(m_org.group(1)) - 1]:
                 return None
-            set_part = q[q.index("SET ") + 4:q.index(" WHERE ")]
+            set_start = q.index("SET ") + 4
+            set_part = q[set_start:q.index(" WHERE ", set_start)]
             for col, idx_str in re.findall(r"(\w+) = \$(\d+)", set_part):
                 row[col] = params[int(idx_str) - 1]
             if "CASE WHEN status = 'Canceled' THEN 'Pending'" in set_part and row.get("status") == "Canceled":

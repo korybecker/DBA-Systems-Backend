@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+import asyncio
 import asyncpg
 import logging
 import os
@@ -34,6 +35,7 @@ from agents.router import router as agents_router
 from dashboard.router import router as dashboard_router
 from communications.router import router as communications_router
 from calls.router import router as calls_router
+from callbacks.router import router as callbacks_router
 from prospects.router import router as prospects_router
 from app_calendar.router import router as calendar_router
 from markets.router import router as markets_router
@@ -192,9 +194,41 @@ async def lifespan(app: FastAPI):
     outputs_dir = Path(__file__).parent.parent / "outputs"
     outputs_dir.mkdir(parents=True, exist_ok=True)
     app.state.outputs_dir = str(outputs_dir)
-    
+
+    # Phase 2C: lightweight, idempotent overdue callback processor. Controlled
+    # by CALLBACK_OVERDUE_WORKER_ENABLED; the same processor is exposed through
+    # scripts/process_callback_overdue.py for external scheduling.
+    overdue_task = None
+    try:
+        from callbacks.service import (
+            CallbackService,
+            overdue_worker_enabled,
+            overdue_worker_interval_seconds,
+        )
+
+        if overdue_worker_enabled():
+            async def _overdue_loop():
+                while True:
+                    await asyncio.sleep(overdue_worker_interval_seconds())
+                    try:
+                        async with get_db_context() as worker_conn:
+                            await CallbackService(worker_conn).process_overdue_callbacks()
+                    except Exception:
+                        logger.exception("Overdue callback worker pass failed")
+
+            overdue_task = asyncio.create_task(_overdue_loop())
+            app.state.callback_overdue_task = overdue_task
+    except Exception:
+        logger.exception("Failed to start overdue callback worker")
+
     yield
-    
+
+    if overdue_task is not None:
+        overdue_task.cancel()
+        try:
+            await overdue_task
+        except BaseException:
+            pass
     if _app_db:
         await _app_db.close()
 
@@ -307,6 +341,7 @@ app.include_router(agents_router)
 app.include_router(dashboard_router)
 app.include_router(communications_router)
 app.include_router(calls_router)
+app.include_router(callbacks_router)
 app.include_router(prospects_router)
 app.include_router(calendar_router)
 app.include_router(markets_router)

@@ -111,6 +111,7 @@ REASON_INACTIVE = "inactive"
 REASON_ORG_MISMATCH = "org_mismatch"
 REASON_CAMPAIGN_RESTRICTED = "campaign_restricted"
 REASON_NOT_FOUND = "not_found"
+REASON_PHONE_CLASSIFIED = "phone_classified"
 
 # Reasons that block any outbound channel for the recipient.
 HARD_BLOCK_REASONS = frozenset({
@@ -119,6 +120,7 @@ HARD_BLOCK_REASONS = frozenset({
     REASON_DELETED,
     REASON_ORG_MISMATCH,
     REASON_NOT_FOUND,
+    REASON_PHONE_CLASSIFIED,
 })
 
 _SAFE_MESSAGES = {
@@ -155,6 +157,9 @@ _SAFE_MESSAGES = {
         "The campaign's current settings do not allow sending to this recipient."
     ),
     REASON_NOT_FOUND: "This contact could not be found.",
+    REASON_PHONE_CLASSIFIED: (
+        "This phone number has a persistent classification that restricts outbound communication."
+    ),
 }
 
 _CHANNEL_LABELS = {
@@ -542,6 +547,50 @@ class CommunicationEligibilityService:
                 entity_type=kind, entity_id=target_id, address_key=address_key,
             )
         scope_org = organization_id if organization_id is not None else entity_org
+
+        # ── Persistent phone classifications (Phase 2C) ──────────────────
+        # Global classifications apply to every contact; entity-specific
+        # (wrong-number) rows apply only to that association so a shared
+        # number remains usable for other legitimate contacts.
+        if norm_channel in (CHANNEL_SMS, CHANNEL_CALL) and scope_org:
+            try:
+                from callbacks.service import callback_workflow_enabled
+
+                classification_checks_enabled = callback_workflow_enabled()
+            except Exception:
+                classification_checks_enabled = False
+            class_entity_type = "lead" if kind == "prospect" else kind
+            classified = None
+            if classification_checks_enabled:
+                classified = await self.db.fetchrow(
+                    """
+                    SELECT classification
+                    FROM communication_phone_classifications
+                    WHERE organization_id = $1
+                      AND phone_key = $2
+                      AND cleared_at IS NULL
+                      AND classification IN ('spam', 'vendor', 'wrong_number')
+                      AND (
+                          entity_type IS NULL
+                          OR ($3::TEXT IS NOT NULL AND entity_type = $3 AND entity_id = $4)
+                      )
+                    ORDER BY CASE classification
+                        WHEN 'wrong_number' THEN 0
+                        WHEN 'spam' THEN 1
+                        ELSE 2
+                    END
+                    LIMIT 1
+                    """,
+                    scope_org, address_key, class_entity_type, target_id,
+                )
+            if classified:
+                cls_name = classified["classification"]
+                return self._result(
+                    False, REASON_PHONE_CLASSIFIED, norm_channel, norm_purpose,
+                    entity_type=kind, entity_id=target_id, address_key=address_key,
+                    source=f"classification:{cls_name}",
+                    suppression_reason=cls_name,
+                )
 
         policy = get_policy()
 

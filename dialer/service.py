@@ -118,6 +118,67 @@ def _clamp_retry_minutes(value: Optional[int]) -> int:
     return max(1, min(int(value or DEFAULT_RETRY_INTERVAL_MINUTES), 24 * 60))
 
 
+def _callback_hold_clause(alias: str, entity_type: str, phone_expr: str) -> str:
+    """Phase 2C: exclude contacts/phones with outstanding callback obligations.
+
+    Applies across every queue mode (shared/mine/coverage) and to future
+    scheduled callbacks as well as pending Needs Callback work. Deliberate
+    returns happen through the Calls workspace, not automated campaign queues.
+    """
+    return f"""
+        NOT EXISTS (
+            SELECT 1 FROM communication_obligations co
+            WHERE co.kind = 'callback'
+              AND co.state IN ('needs_callback', 'scheduled')
+              AND (
+                    co.organization_id IS NULL
+                    OR {alias}.organization_id IS NULL
+                    OR co.organization_id = {alias}.organization_id
+              )
+              AND (
+                    (co.contact_type = '{entity_type}' AND co.contact_id = {alias}.id)
+                    OR (
+                        co.phone_key IS NOT NULL AND co.phone_key <> ''
+                        AND co.phone_key = {phone_expr}
+                    )
+              )
+        )
+    """
+
+
+def _phone_reservation_clause(alias: str, phone_expr: str) -> str:
+    """Block dialing a phone already held by any callback/inbound/campaign lock."""
+    return f"""
+        NOT EXISTS (
+            SELECT 1 FROM contact_reservations cr_phone
+            WHERE cr_phone.status = 'active'
+              AND cr_phone.phone_key IS NOT NULL AND cr_phone.phone_key <> ''
+              AND cr_phone.phone_key = {phone_expr}
+              AND (
+                    cr_phone.organization_id IS NULL
+                    OR {alias}.organization_id IS NULL
+                    OR cr_phone.organization_id = {alias}.organization_id
+              )
+        )
+    """
+
+
+def _is_legacy_callback_list(list_id: Optional[str]) -> bool:
+    if not list_id:
+        return False
+    try:
+        from callbacks.service import LEGACY_CALLBACK_LIST_IDS
+
+        return list_id in LEGACY_CALLBACK_LIST_IDS
+    except Exception:
+        return list_id in {
+            "agent-callbacks-list",
+            "buyer-callbacks-list",
+            "prospect-callbacks-list",
+            "prospect-callbacks-unknown-list",
+        }
+
+
 class DialerQueueService:
     """Atomic shared-queue allocation and reservation lifecycle."""
 
@@ -134,21 +195,69 @@ class DialerQueueService:
         """
         await conn.execute(
             """
-            UPDATE contact_reservations cr
-            SET status = 'expired', released_at = $1, release_reason = 'expired'
-            WHERE cr.status = 'active'
-              AND cr.expires_at <= $1
-              AND NOT EXISTS (
-                  SELECT 1 FROM active_call_sessions acs
-                  WHERE acs.status = 'active'
-                    AND acs.deleted_at IS NULL
-                    AND (
-                        (cr.entity_type = 'lead' AND acs.lead_id = cr.entity_id)
-                        OR (cr.entity_type = 'agent' AND acs.agent_id = cr.entity_id)
-                        OR (cr.entity_type = 'buyer' AND acs.buyer_id = cr.entity_id)
-                        OR (cr.call_sid IS NOT NULL AND acs.agent_call_sid = cr.call_sid)
-                    )
-              )
+            WITH candidates AS (
+                SELECT cr.id,
+                       cr.confirmed_at,
+                       cl.id AS call_log_id,
+                       cl.outbound_dispatch_state AS dispatch_state
+                FROM contact_reservations cr
+                LEFT JOIN call_logs cl
+                  ON cl.outbound_dispatch_reservation_id = cr.id
+                  OR (
+                      cl.outbound_dispatch_reservation_id IS NULL
+                      AND cr.initiation_call_sid IS NOT NULL
+                      AND cl.call_sid = cr.initiation_call_sid
+                  )
+                WHERE cr.status = 'active'
+                  AND cr.expires_at <= $1
+                  AND NOT EXISTS (
+                      SELECT 1 FROM active_call_sessions acs
+                      WHERE acs.status = 'active'
+                        AND acs.deleted_at IS NULL
+                        AND (
+                            (cr.entity_type = 'lead' AND acs.lead_id = cr.entity_id)
+                            OR (cr.entity_type = 'agent' AND acs.agent_id = cr.entity_id)
+                            OR (cr.entity_type = 'buyer' AND acs.buyer_id = cr.entity_id)
+                            OR (cr.call_sid IS NOT NULL AND acs.agent_call_sid = cr.call_sid)
+                            OR (
+                                cr.initiation_call_sid IS NOT NULL
+                                AND acs.agent_call_sid = cr.initiation_call_sid
+                            )
+                        )
+                  )
+            ),
+            transitioned AS (
+                UPDATE call_logs cl
+                SET outbound_dispatch_state = 'interrupted',
+                    outbound_dispatch_interrupted_at = COALESCE(cl.outbound_dispatch_interrupted_at, $1),
+                    outbound_dispatch_failure_reason = 'interrupted_dispatch'
+                FROM candidates c
+                WHERE cl.id = c.call_log_id
+                  AND cl.outbound_dispatch_state = 'dispatching'
+                RETURNING cl.id
+            ),
+            expired AS (
+                UPDATE contact_reservations cr
+                SET status = 'expired', released_at = $1, release_reason = 'expired',
+                    initiation_call_sid = NULL, initiation_started_at = NULL
+                WHERE cr.id IN (
+                    SELECT c.id
+                    FROM candidates c
+                    WHERE c.confirmed_at IS NOT NULL
+                       OR c.call_log_id IS NULL
+                       OR c.dispatch_state IS NULL
+                       OR c.dispatch_state IN ('failed', 'initiating')
+                )
+                RETURNING cr.id
+            )
+            UPDATE call_logs cl
+            SET outbound_dispatch_state = 'failed',
+                outbound_dispatch_failed_at = $1,
+                outbound_dispatch_failure_reason = 'expired_before_dispatch'
+            FROM candidates c
+            WHERE cl.id = c.call_log_id
+              AND cl.outbound_dispatch_state = 'initiating'
+              AND c.id IN (SELECT id FROM expired)
             """,
             now_iso,
         )
@@ -164,6 +273,7 @@ class DialerQueueService:
         operator_id: str,
         now_iso: str,
         expires_at: str,
+        phone_key: Optional[str] = None,
     ) -> Optional[str]:
         reservation_id = str(uuid.uuid4())
         try:
@@ -171,9 +281,10 @@ class DialerQueueService:
                 """
                 INSERT INTO contact_reservations (
                     id, organization_id, entity_type, entity_id, list_id,
-                    operator_id, status, acquired_at, expires_at
+                    operator_id, status, acquired_at, expires_at, phone_key,
+                    purpose
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8)
+                VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, 'campaign')
                 """,
                 reservation_id,
                 organization_id,
@@ -183,6 +294,7 @@ class DialerQueueService:
                 operator_id,
                 now_iso,
                 expires_at,
+                phone_key,
             )
         except Exception as exc:
             # Unique partial index uq_contact_reservations_active: another
@@ -283,6 +395,8 @@ class DialerQueueService:
             )
             """
         )
+        where.append(_callback_hold_clause("l", "lead", "l.owner_phone_key"))
+        where.append(_phone_reservation_clause("l", "l.owner_phone_key"))
         if list_id not in _EXEMPT_RETRY_LIST_IDS:
             where.append(
                 f"""
@@ -454,6 +568,8 @@ class DialerQueueService:
             )
             """
         )
+        where.append(_callback_hold_clause("a", "agent", "a.phone_key"))
+        where.append(_phone_reservation_clause("a", "a.phone_key"))
         if list_id != "agent-call-again-list":
             where.append(
                 f"""
@@ -747,6 +863,8 @@ class DialerQueueService:
             )
             """
         )
+        where.append(_callback_hold_clause("b", "buyer", "b.phone_key"))
+        where.append(_phone_reservation_clause("b", "b.phone_key"))
         if list_id != BUYER_CALL_AGAIN_LIST_ID:
             where.append(
                 f"""
@@ -822,6 +940,18 @@ class DialerQueueService:
             raise ValueError("mode must be shared, mine, or owner")
         if not ad_hoc and not list_id:
             raise ValueError("list_id is required for list-based shared queues")
+        if not ad_hoc and _is_legacy_callback_list(list_id):
+            try:
+                from callbacks.service import callback_workflow_enabled
+
+                if callback_workflow_enabled():
+                    raise ValueError(
+                        "Legacy callback lists are read-only; manage callbacks in the Calls workspace"
+                    )
+            except ImportError:
+                raise ValueError(
+                    "Legacy callback lists are read-only; manage callbacks in the Calls workspace"
+                )
 
         organization_id = current_user.get("organization_id")
         operator_id = current_user.get("operator_id")
@@ -900,6 +1030,11 @@ class DialerQueueService:
             if contact is None:
                 return None
 
+            phone_key_value = (
+                contact.get("owner_phone_key")
+                if etype == ENTITY_TYPE_LEAD
+                else contact.get("phone_key")
+            )
             reservation_id = await self._insert_reservation(
                 conn,
                 organization_id=organization_id,
@@ -909,6 +1044,7 @@ class DialerQueueService:
                 operator_id=operator_id,
                 now_iso=now_iso,
                 expires_at=expires_iso,
+                phone_key=phone_key_value,
             )
             if reservation_id is None:
                 return None
@@ -921,6 +1057,7 @@ class DialerQueueService:
                     "entity_id": str(contact["id"]),
                     "operator_id": operator_id,
                     "list_id": list_id,
+                    "phone_key": phone_key_value,
                     "acquired_at": now_iso,
                     "expires_at": expires_iso,
                 },
@@ -940,17 +1077,23 @@ class DialerQueueService:
             result = await self.db.execute(
                 """
                 UPDATE contact_reservations
-                SET status = 'released', released_at = $1, release_reason = $2
+                SET status = 'released', released_at = $1, release_reason = $2,
+                    released_by_operator_id = $4
                 WHERE id = $3 AND status = 'active'
+                  AND confirmed_at IS NULL AND call_sid IS NULL
+                  AND initiation_call_sid IS NULL
                 """,
-                now_iso, reason, reservation_id,
+                now_iso, reason, reservation_id, operator_id,
             )
         else:
             result = await self.db.execute(
                 """
                 UPDATE contact_reservations
-                SET status = 'released', released_at = $1, release_reason = $2
+                SET status = 'released', released_at = $1, release_reason = $2,
+                    released_by_operator_id = $4
                 WHERE id = $3 AND operator_id = $4 AND status = 'active'
+                  AND confirmed_at IS NULL AND call_sid IS NULL
+                  AND initiation_call_sid IS NULL
                 """,
                 now_iso, reason, reservation_id, operator_id,
             )
@@ -975,18 +1118,24 @@ class DialerQueueService:
             result = await self.db.execute(
                 """
                 UPDATE contact_reservations
-                SET status = 'released', released_at = $1, release_reason = $2
+                SET status = 'released', released_at = $1, release_reason = $2,
+                    released_by_operator_id = $5
                 WHERE entity_type = $3 AND entity_id = $4 AND status = 'active'
+                  AND confirmed_at IS NULL AND call_sid IS NULL
+                  AND initiation_call_sid IS NULL
                 """,
-                now_iso, reason, etype, entity_id,
+                now_iso, reason, etype, entity_id, operator_id,
             )
         else:
             result = await self.db.execute(
                 """
                 UPDATE contact_reservations
-                SET status = 'released', released_at = $1, release_reason = $2
+                SET status = 'released', released_at = $1, release_reason = $2,
+                    released_by_operator_id = $5
                 WHERE entity_type = $3 AND entity_id = $4
                   AND operator_id = $5 AND status = 'active'
+                  AND confirmed_at IS NULL AND call_sid IS NULL
+                  AND initiation_call_sid IS NULL
                 """,
                 now_iso, reason, etype, entity_id, operator_id,
             )
@@ -1042,11 +1191,13 @@ class DialerQueueService:
         result = await self.db.execute(
             """
             UPDATE contact_reservations
-            SET call_sid = $1, expires_at = $2
+            SET call_sid = COALESCE(call_sid, $1),
+                confirmed_at = COALESCE(confirmed_at, $6),
+                expires_at = $2
             WHERE entity_type = $3 AND entity_id = $4
               AND operator_id = $5 AND status = 'active'
             """,
-            call_sid, expires_iso, etype, entity_id, operator_id,
+            call_sid, expires_iso, etype, entity_id, operator_id, now_iso,
         )
         try:
             updated = int(str(result).split()[-1])
@@ -1059,11 +1210,11 @@ class DialerQueueService:
                 """
                 INSERT INTO contact_reservations (
                     id, organization_id, entity_type, entity_id, list_id,
-                    operator_id, status, call_sid, acquired_at, expires_at
+                    operator_id, status, call_sid, acquired_at, expires_at,
+                    confirmed_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9)
-                ON CONFLICT (entity_type, entity_id) WHERE status = 'active'
-                DO NOTHING
+                VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $8)
+                ON CONFLICT DO NOTHING
                 """,
                 str(uuid.uuid4()), organization_id, etype, entity_id, list_id,
                 operator_id, call_sid, now_iso, expires_iso,
@@ -1077,13 +1228,46 @@ class DialerQueueService:
         """Release the reservation attached to a call when the call ends."""
         if not call_sid:
             return
+        now_iso = _now().isoformat()
         await self.db.execute(
             """
             UPDATE contact_reservations
-            SET status = 'released', released_at = $1, release_reason = $2
-            WHERE call_sid = $3 AND status = 'active'
+            SET status = 'released', released_at = $1, release_reason = $2,
+                initiation_call_sid = NULL, initiation_started_at = NULL
+            WHERE (call_sid = $3 OR initiation_call_sid = $3) AND status = 'active'
             """,
-            _now().isoformat(), reason, call_sid,
+            now_iso, reason, call_sid,
+        )
+        await self.db.execute(
+            "DELETE FROM operator_call_occupancy WHERE call_sid = $1", call_sid
+        )
+        await self.db.execute(
+            """
+            UPDATE call_logs
+            SET outbound_dispatch_state = CASE
+                    WHEN outbound_dispatch_state = 'initiating' THEN 'failed'
+                    ELSE 'initiated'
+                END,
+                outbound_dispatch_failed_at = CASE
+                    WHEN outbound_dispatch_state = 'initiating' THEN $1
+                    ELSE outbound_dispatch_failed_at
+                END,
+                outbound_dispatch_failure_reason = CASE
+                    WHEN outbound_dispatch_state = 'initiating' THEN $2
+                    ELSE NULL
+                END,
+                outbound_dispatch_initiated_at = CASE
+                    WHEN outbound_dispatch_state = 'initiating' THEN outbound_dispatch_initiated_at
+                    ELSE COALESCE(outbound_dispatch_initiated_at, $1)
+                END,
+                outbound_dispatch_reconciled_at = $1,
+                outbound_dispatch_reconciliation_source = 'call_termination_webhook'
+            WHERE call_sid = $3
+              AND outbound_dispatch_state IN (
+                  'initiating', 'dispatching', 'uncertain', 'interrupted'
+              )
+            """,
+            now_iso, reason, call_sid,
         )
 
     async def list_active_reservations(

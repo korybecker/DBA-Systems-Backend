@@ -61,6 +61,10 @@ from communications.eligibility import (
     CommunicationEligibilityService,
     CommunicationSuppressed,
 )
+from communications.identity import CommunicationOrganizationService, PhoneIdentityService
+from callbacks.service import CallbackService, callback_workflow_enabled, get_ring_config
+from callbacks.reservations import ReservationService
+from communications.obligations import ObligationConflict
 from core.lead_events import record_initial_stage
 
 logger = logging.getLogger(__name__)
@@ -118,6 +122,53 @@ def _display_name(row: dict) -> str:
     """Operator display name: 'First Last', falling back to the username."""
     full = f"{row.get('first_name') or ''} {row.get('last_name') or ''}".strip()
     return full or row.get("username") or "Unknown"
+
+
+# ── Dispatch exception classification (Phase 2C uncertain outcomes) ──────────
+# ONLY positively established pre-dispatch failures (handled by call-phase
+# checks before the provider request) or definitive provider rejections with a
+# structured HTTP status (4xx other than timeout/conflict/rate-limit) may mark
+# a dispatch retryable. Exception class names and message text are NOT proof:
+# JSON decode errors (ValueError), TypeError/KeyError, timeouts, connection
+# errors, and arbitrary provider/parsing exceptions after the request was sent
+# are always ambiguous and must be reconciled conservatively.
+_AMBIGUOUS_HTTP_STATUSES = (408, 409, 425, 429)
+
+
+def _extract_provider_http_status(exc: BaseException) -> int | None:
+    for attr in ("status", "status_code", "http_status"):
+        value = getattr(exc, attr, None)
+        if value is not None:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                pass
+    response = getattr(exc, "response", None)
+    if response is not None:
+        for attr in ("status_code", "status"):
+            value = getattr(response, attr, None)
+            if value is not None:
+                try:
+                    return int(value)
+                except (TypeError, ValueError):
+                    pass
+    return None
+
+
+def _classify_provider_dispatch_exception(exc: BaseException) -> tuple[str, str]:
+    """Return ``(outcome, reason)`` for an exception from participant create.
+
+    Called only AFTER the durable ``dispatching`` marker means the provider
+    request may have reached Twilio. ``"failed"`` is returned solely for a
+    definitive structured provider rejection (HTTP 4xx excluding ambiguous
+    statuses); every other exception is ``"uncertain"``.
+    """
+    status_code = _extract_provider_http_status(exc)
+    if status_code is not None:
+        if 400 <= status_code < 500 and status_code not in _AMBIGUOUS_HTTP_STATUSES:
+            return "failed", f"provider_rejected_http_{status_code}"
+        return "uncertain", f"provider_ambiguous_http_{status_code}"
+    return "uncertain", "provider_outcome_unknown"
 
 
 # Self-healing ceiling for the live-calls list. A session is flipped to
@@ -697,7 +748,9 @@ class CallService:
         return (row["offline_forward_number"] or "").strip() or None
 
     @staticmethod
-    def _offline_forward_twiml(to_number: str | None, forward_number: str) -> str:
+    def _offline_forward_twiml(
+        to_number: str | None, forward_number: str, *, stage: str | None = None
+    ) -> str:
         """
         TwiML that dials the offline-forward number (a PSTN cell) directly.
 
@@ -708,12 +761,247 @@ class CallService:
         and lands the caller on the Callbacks list.
         """
         caller_id_attr = f' callerId="{_xml_attr(to_number)}"' if to_number else ""
+        action = "/api/twilio/webhooks/voice/fallback"
+        if stage:
+            action += f"?stage={_xml_attr(stage)}"
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Dial{caller_id_attr} timeout="{OFFLINE_FORWARD_TIMEOUT_SECONDS}" action="/api/twilio/webhooks/voice/fallback">
+    <Dial{caller_id_attr} timeout="{OFFLINE_FORWARD_TIMEOUT_SECONDS}" action="{action}">
         <Number>{_xml_attr(forward_number)}</Number>
     </Dial>
 </Response>"""
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # Phase 2C staged inbound routing / availability
+    # ══════════════════════════════════════════════════════════════════════════
+
+    async def _resolve_receiving_organization(self, to_number: str | None) -> str | None:
+        return await CommunicationOrganizationService(self.db).resolve_inbound(to_number)
+
+    async def _record_unmapped_intake(
+        self, *, call_sid: str | None, from_number: str | None, to_number: str | None
+    ) -> None:
+        """Persist a restricted intake exception and alert platform admins."""
+        try:
+            await CommunicationOrganizationService(self.db).record_intake_exception(
+                channel="call",
+                reason="unmapped_or_ambiguous_receiving_number",
+                provider_sid=call_sid,
+                from_phone=from_number,
+                to_phone=to_number,
+            )
+        except Exception:
+            logger.exception("Failed to record unmapped receiving-number intake exception")
+        try:
+            from notifications.service import NotificationService
+            from db.seed import DEFAULT_ORG_ID
+
+            admin_rows = await self.db.fetch(
+                """
+                SELECT id FROM operators
+                WHERE deleted_at IS NULL AND is_active = 1
+                  AND LOWER(role) = 'admin'
+                """
+            )
+            recipients = [str(r["id"]) for r in admin_rows or []]
+            if recipients:
+                await NotificationService(self.db).emit(
+                    event_type="communication.intake_exception",
+                    organization_id=DEFAULT_ORG_ID,
+                    title="Unmapped inbound phone number",
+                    body=(
+                        "An inbound call reached a receiving number without a verified "
+                        "organization mapping and was not routed. Review the intake exception."
+                    ),
+                    entity_type="call",
+                    entity_id=call_sid or str(uuid.uuid4()),
+                    link="/calls?tab=restricted",
+                    recipient_operator_ids=recipients,
+                )
+        except Exception:
+            logger.exception("Failed to emit unmapped intake alert")
+
+    async def _available_inbound_operators(
+        self, organization_id: str | None, contact_type: str | None = None
+    ) -> list[dict]:
+        """Inbound-enabled, online, idle operators with fresh presence, filtered
+        by applicable communication access scopes for known contacts.
+
+        Unknown callers (contact_type None) preserve authorized general inbound
+        handling: active account + inbound enabled + available browser + idle.
+        Known agent/buyer/seller contacts additionally require the matching
+        agent/buyer/prospect dialer access scope (admins bypass domain flags).
+        Availability includes fresh browser presence and not already on a call
+        (active outbound session or inbound/return occupancy lock).
+        """
+        if not organization_id:
+            return []
+        now = datetime.now(timezone.utc)
+        cutoff = (now - timedelta(seconds=PRESENCE_TTL_SECONDS)).isoformat()
+        now_iso = now.isoformat()
+        await self.db.execute(
+            """
+            DELETE FROM operator_call_occupancy
+            WHERE expires_at IS NOT NULL AND expires_at <= $1
+            """,
+            now_iso,
+        )
+        rows = await self.db.fetch(
+            """
+            SELECT o.id, o.username, o.first_name, o.last_name, o.role,
+                   o.prospect_dialer_access, o.agent_dialer_access,
+                   o.buyer_dialer_access, o.receives_inbound_calls
+            FROM operators o
+            JOIN operator_presence p ON p.operator_id = o.id
+            WHERE o.organization_id = $1
+              AND o.deleted_at IS NULL
+              AND COALESCE(o.is_active, 1) = 1
+              AND COALESCE(o.receives_inbound_calls, 1) = 1
+              AND p.organization_id = $1
+              AND p.is_online = 1
+              AND p.last_seen_at > $2
+              AND NOT EXISTS (
+                  SELECT 1 FROM active_call_sessions s
+                  WHERE s.operator_id = o.id
+                    AND s.status = 'active'
+                    AND s.deleted_at IS NULL
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM operator_call_occupancy oc
+                  WHERE oc.operator_id = o.id
+                    AND oc.expires_at > $3
+              )
+            ORDER BY o.username ASC
+            """,
+            organization_id, cutoff, now_iso,
+        )
+        available: list[dict] = []
+        for raw in rows or []:
+            row = dict(raw)
+            role = str(row.get("role") or "").lower()
+            if role == ROLE_ADMIN:
+                available.append(row)
+                continue
+            if contact_type == "agent":
+                allowed = bool(row.get("agent_dialer_access"))
+            elif contact_type == "buyer":
+                allowed = bool(row.get("buyer_dialer_access"))
+            elif contact_type == "lead":
+                allowed = bool(row.get("prospect_dialer_access"))
+            else:
+                allowed = True  # general inbound handling for unknown callers
+            if allowed:
+                available.append(row)
+        return available
+
+    async def _open_callback_assignee_for_inbound(
+        self,
+        *,
+        organization_id: str | None,
+        phone: str | None,
+        contact_type: str | None,
+        contact_id: str | None,
+        allow_unknown_context: bool = False,
+    ) -> str | None:
+        if not organization_id or not phone:
+            return None
+        pk = phone_key(phone)
+        context_key = f"{contact_type}:{contact_id}" if contact_type and contact_id else ""
+        if not context_key and not allow_unknown_context:
+            return None
+        row = await self.db.fetchrow(
+            """
+            SELECT assigned_operator_id
+            FROM communication_obligations
+            WHERE organization_id = $1 AND phone_key = $2 AND context_key = $3
+              AND kind = 'callback'
+              AND state IN ('needs_callback', 'scheduled')
+              AND assigned_operator_id IS NOT NULL
+            ORDER BY CASE WHEN state = 'scheduled' THEN 0 ELSE 1 END, created_at ASC
+            LIMIT 1
+            """,
+            organization_id, pk, context_key,
+        )
+        return row.get("assigned_operator_id") if row else None
+
+    async def _preferred_inbound_username(
+        self,
+        *,
+        organization_id: str | None,
+        phone: str | None,
+        contact_type: str | None,
+        contact_id: str | None,
+        relationship_owner_id: str | None,
+        available: list[dict],
+        allow_unknown_context: bool = False,
+    ) -> str | None:
+        """First available preferred individual (callback assignee -> owner)."""
+        if not available:
+            return None
+        available_by_id = {str(r["id"]): r for r in available}
+        assignee = await self._open_callback_assignee_for_inbound(
+            organization_id=organization_id, phone=phone,
+            contact_type=contact_type, contact_id=contact_id,
+            allow_unknown_context=allow_unknown_context,
+        )
+        if assignee and assignee in available_by_id:
+            return available_by_id[assignee]["username"]
+        if relationship_owner_id and relationship_owner_id in available_by_id:
+            return available_by_id[relationship_owner_id]["username"]
+        return None
+
+    async def _stage_dial_twiml(
+        self,
+        usernames: list[str],
+        *,
+        timeout_seconds: int,
+        stage: str,
+        to_number: str | None,
+        record_calls: bool,
+        recording_callback: str,
+    ) -> str:
+        action = f"/api/twilio/webhooks/voice/fallback?stage={_xml_attr(stage)}"
+        record_attr = ""
+        if record_calls:
+            record_attr = (
+                f' record="record-from-answer"'
+                f' recordingStatusCallback="{_xml_attr(recording_callback)}"'
+            )
+        clients = "\n".join(
+            f'        <Client>{_xml_attr(username)}</Client>'
+            for username in usernames if username
+        )
+        return f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Dial timeout="{int(timeout_seconds)}" action="{action}"{record_attr}>
+{clients}
+    </Dial>
+</Response>"""
+
+    @staticmethod
+    def _empty_twiml() -> str:
+        return '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'
+
+    @staticmethod
+    def _unavailable_twiml() -> str:
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Response><Say>This number is not configured to receive calls.</Say><Hangup/></Response>'
+        )
+
+    def _recording_callback_url(
+        self, lead_id: str | None, agent_id: str | None, buyer_id: str | None
+    ) -> str:
+        params = []
+        if lead_id:
+            params.append(f"lead_id={lead_id}")
+        if agent_id:
+            params.append(f"agent_id={agent_id}")
+        if buyer_id:
+            params.append(f"buyer_id={buyer_id}")
+        query_str = f"?{'&'.join(params)}" if params else ""
+        base_url = os.getenv("BACKEND_URL", "https://dba-systems-backend.onrender.com").rstrip("/")
+        return f"{base_url}/api/twilio/webhooks/recording{query_str}"
 
     async def opt_out_by_phone(self, from_number: str) -> None:
         """Permanently flag a lead as do-not-contact (Rule 4)."""
@@ -813,6 +1101,502 @@ class CallService:
             return dict(row) if row else {}
         return {}
 
+    async def _duplicate_outbound_twiml(self, call_sid: str | None) -> str:
+        """Idempotent TwiML for a replayed outbound request.
+
+        A previously processed agent CallSid must never create a second
+        customer leg. If the original session is still live the browser joins
+        the existing conference; otherwise empty TwiML is returned.
+        """
+        if call_sid:
+            existing_session = await self.db.fetchrow(
+                """
+                SELECT id FROM active_call_sessions
+                WHERE agent_call_sid = $1 AND status = 'active' AND deleted_at IS NULL
+                ORDER BY started_at DESC LIMIT 1
+                """,
+                call_sid,
+            )
+            if existing_session:
+                conf_name = f"conf_{existing_session['id']}"
+                return f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Dial>
+        <Conference startConferenceOnEnter="true" endConferenceOnExit="true" waitUrl="" beep="false">
+            {conf_name}
+        </Conference>
+    </Dial>
+</Response>"""
+        return self._empty_twiml()
+
+    @staticmethod
+    def _execute_rowcount(status: object) -> int:
+        try:
+            return int(str(status).split()[-1])
+        except (ValueError, IndexError):
+            return 0
+
+    async def _fail_outbound_dispatch(
+        self, call_sid: str | None, reservation_id: str | None, reason: str
+    ) -> None:
+        """Mark a confirmed pre-dispatch/rejected claim as failed (retryable)."""
+        if not call_sid:
+            return
+        await self.db.execute(
+            """
+            UPDATE call_logs
+            SET outbound_dispatch_state = 'failed',
+                outbound_dispatch_failed_at = $3,
+                outbound_dispatch_failure_reason = $4
+            WHERE call_sid = $1
+              AND outbound_dispatch_state IN ('initiating', 'dispatching')
+              AND outbound_dispatch_reservation_id IS NOT DISTINCT FROM $2
+            """,
+            call_sid, reservation_id,
+            datetime.now(timezone.utc).isoformat(), reason,
+        )
+
+    async def _mark_outbound_dispatching(
+        self, db, call_sid: str, reservation_id: str | None
+    ) -> bool:
+        """Durably record that the provider request is about to be sent.
+
+        This commit MUST happen before the provider network call so a crash
+        after the provider accepted the participant leaves a non-retryable
+        ``dispatching`` marker instead of the pre-dispatch ``initiating`` state.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        result = await db.execute(
+            """
+            UPDATE call_logs
+            SET outbound_dispatch_state = 'dispatching',
+                outbound_dispatch_requested_at = $3
+            WHERE call_sid = $1
+              AND outbound_dispatch_state = 'initiating'
+              AND outbound_dispatch_reservation_id IS NOT DISTINCT FROM $2
+            """,
+            call_sid, reservation_id, now,
+        )
+        return self._execute_rowcount(result) > 0
+
+    async def _mark_dispatch_initiated_from_evidence(
+        self, agent_call_sid: str | None, source: str
+    ) -> None:
+        """Resolve a pending/uncertain dispatch when webhook evidence proves a leg."""
+        if not agent_call_sid:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        await self.db.execute(
+            """
+            UPDATE call_logs
+            SET outbound_dispatch_state = 'initiated',
+                outbound_dispatch_initiated_at = COALESCE(outbound_dispatch_initiated_at, $2),
+                outbound_dispatch_failed_at = NULL,
+                outbound_dispatch_failure_reason = NULL,
+                outbound_dispatch_reconciled_at = $2,
+                outbound_dispatch_reconciliation_source = $3
+            WHERE call_sid = $1
+              AND outbound_dispatch_state IN (
+                  'initiating', 'dispatching', 'uncertain', 'interrupted'
+              )
+            """,
+            agent_call_sid, now, source,
+        )
+
+    async def _end_sessions_for_agent_call_sid(
+        self, agent_call_sid: str | None, now: str
+    ) -> None:
+        if not agent_call_sid:
+            return
+        await self.db.execute(
+            """
+            UPDATE active_call_sessions
+            SET status = 'ended', ended_at = COALESCE(ended_at, $2)
+            WHERE agent_call_sid = $1 AND status = 'active' AND deleted_at IS NULL
+            """,
+            agent_call_sid, now,
+        )
+
+    @staticmethod
+    def _participant_field(participant: object, name: str):
+        if isinstance(participant, dict):
+            return participant.get(name)
+        value = getattr(participant, name, None)
+        if value is None and name == "to":
+            value = getattr(participant, "to", None)
+        return value
+
+    async def _provider_participant_evidence(
+        self, log: dict, session: dict | None
+    ) -> tuple[str, str, str | None, str, str]:
+        """Gather provider evidence; absence is never proof of dispatch failure.
+
+        Twilio's Participants API only exposes current participants and retains
+        no historical participation records. An empty participant list or the
+        absence of a matching participant is therefore ``inconclusive``; only a
+        present customer participant or recorded customer-leg/completed-call
+        evidence establishes ``leg_exists``. The fifth tuple item is ``active``
+        or ``terminal`` for an existing leg (``unknown`` otherwise); callers
+        treat unknown activity as active to retain reservation protection.
+        """
+        provider_status = (log.get("provider_status") or "").lower()
+        if provider_status == "completed":
+            return (
+                "leg_exists", "call_log_provider_status", None,
+                "call log completed", "terminal",
+            )
+        if provider_status in {
+            "queued", "ringing", "in-progress", "in_progress", "answered",
+        }:
+            return (
+                "leg_exists", "call_log_provider_status", None,
+                f"call log provider_status={provider_status}", "active",
+            )
+        if provider_status in {
+            "busy", "failed", "no-answer", "no_answer", "canceled", "cancelled",
+        }:
+            return (
+                "leg_exists", "call_log_provider_status", None,
+                f"call log provider_status={provider_status}", "terminal",
+            )
+
+        db_customer_sid = session.get("customer_call_sid") if session else None
+        session_leg_state = "active"
+        if session and str(session.get("status") or "").lower() in {
+            "ended", "completed", "closed",
+        }:
+            session_leg_state = "terminal"
+
+        if session:
+            conference_ref = session.get("conference_sid") or f"conf_{session['id']}"
+            try:
+                participants_api = self.twilio.client.conferences(conference_ref).participants
+                list_fn = getattr(participants_api, "list", None)
+                if not callable(list_fn):
+                    if db_customer_sid:
+                        return (
+                            "leg_exists", "call_session_customer_call_sid",
+                            db_customer_sid, "customer leg SID recorded",
+                            session_leg_state,
+                        )
+                    return (
+                        "inconclusive", "provider_list_unavailable", None,
+                        "Provider participants list API unavailable", "unknown",
+                    )
+                items = await asyncio.to_thread(lambda: list(list_fn()))
+            except Exception as exc:
+                if db_customer_sid:
+                    return (
+                        "leg_exists", "call_session_customer_call_sid",
+                        db_customer_sid, "customer leg SID recorded",
+                        session_leg_state,
+                    )
+                return (
+                    "inconclusive", "provider_list_failed", None,
+                    f"{type(exc).__name__}: {exc}"[:200], "unknown",
+                )
+
+            target_key = log.get("to_phone_key") or log.get("contact_phone_key")
+            agent_sid = session.get("agent_call_sid")
+            for item in items:
+                call_sid_val = self._participant_field(item, "call_sid")
+                if call_sid_val and agent_sid and call_sid_val == agent_sid:
+                    continue
+                to_val = self._participant_field(item, "to")
+                to_key = phone_key(str(to_val)) if to_val else None
+                if target_key and to_key and to_key != target_key:
+                    continue
+                status = str(self._participant_field(item, "status") or "").lower()
+                terminal = status in {
+                    "completed", "busy", "failed", "no-answer", "no_answer",
+                    "canceled", "cancelled", "ended",
+                }
+                return (
+                    "leg_exists", "provider_participants", call_sid_val,
+                    f"participant present (status={status or 'unknown'})",
+                    "terminal" if terminal else "active",
+                )
+            if db_customer_sid:
+                return (
+                    "leg_exists", "call_session_customer_call_sid",
+                    db_customer_sid, "customer leg SID recorded",
+                    session_leg_state,
+                )
+            if not items:
+                return (
+                    "inconclusive", "provider_participants_empty", None,
+                    "Participants list is empty (current-only API; absence is not proof)",
+                    "unknown",
+                )
+            return (
+                "inconclusive", "provider_participants_no_match", None,
+                f"{len(items)} participant(s), no matching customer participant "
+                "(current-only API; absence is not proof)",
+                "unknown",
+            )
+
+        if db_customer_sid:
+            return (
+                "leg_exists", "call_session_customer_call_sid",
+                db_customer_sid, "customer leg SID recorded", session_leg_state,
+            )
+        return (
+            "inconclusive", "no_session", None,
+            "No call session available for provider evidence lookup", "unknown",
+        )
+
+    async def reconcile_outbound_dispatch(
+        self, call_sid: str, *, reason: str = "reconcile"
+    ) -> dict:
+        """Reconcile an uncertain/interrupted dispatch using provider evidence.
+
+        - Confirmed leg existence -> ``initiated`` (same CallSid never redials).
+          While provider evidence reports an ACTIVE customer call, an existing
+          expired/unconfirmed reservation is retained and renewed via
+          ``confirm_started`` so new-SID dialing is blocked until terminal
+          evidence or audited recovery. Terminal provider evidence releases the
+          reservation/session safely.
+        - Authoritative evidence of no leg -> ``failed`` + release; the same
+          CallSid may be legitimately retried. Empty/missing participant lists
+          are NOT authoritative and stay inconclusive.
+        - Inconclusive -> stays ``uncertain``/``interrupted``; reservation stays
+          protected and no redispatch is authorized. Management audited release
+          is the explicit recovery mechanism for this case.
+        """
+        row = await self.db.fetchrow(
+            "SELECT * FROM call_logs WHERE call_sid = $1", call_sid
+        )
+        if not row:
+            return {"status": "not_found", "state": None, "call_sid": call_sid}
+        log = dict(row)
+        state = log.get("outbound_dispatch_state")
+        now = datetime.now(timezone.utc).isoformat()
+        if state in (None, "failed", "initiated"):
+            return {
+                "status": state or "none", "state": state,
+                "call_sid": call_sid, "reason": reason,
+            }
+
+        reservation = None
+        reservation_id = log.get("outbound_dispatch_reservation_id")
+        if reservation_id:
+            res_row = await self.db.fetchrow(
+                "SELECT * FROM contact_reservations WHERE id = $1", reservation_id
+            )
+            reservation = dict(res_row) if res_row else None
+
+        if state == "initiating":
+            res_active = bool(reservation and reservation.get("status") == "active")
+            res_unexpired = bool(
+                res_active
+                and reservation.get("expires_at")
+                and reservation["expires_at"] > now
+            )
+            if res_unexpired:
+                return {
+                    "status": "in_progress", "state": state, "call_sid": call_sid,
+                    "reason": reason,
+                }
+            await self.db.execute(
+                """
+                UPDATE call_logs
+                SET outbound_dispatch_state = 'failed',
+                    outbound_dispatch_failed_at = $2,
+                    outbound_dispatch_failure_reason = 'abandoned_before_dispatch',
+                    outbound_dispatch_reconciled_at = $2,
+                    outbound_dispatch_reconciliation_source = 'pre_dispatch_expiry'
+                WHERE call_sid = $1
+                  AND outbound_dispatch_state = 'initiating'
+                """,
+                call_sid, now,
+            )
+            if res_active and reservation_id:
+                await ReservationService(self.db).release_unused_by_id(
+                    reservation_id,
+                    reason="abandoned_before_dispatch",
+                    clear_dispatch=False,
+                )
+            return {
+                "status": "reconciled_no_leg", "state": "failed",
+                "call_sid": call_sid, "reason": reason,
+            }
+
+        if state not in ("dispatching", "uncertain", "interrupted"):
+            return {
+                "status": "noop", "state": state,
+                "call_sid": call_sid, "reason": reason,
+            }
+
+        session = await self.db.fetchrow(
+            """
+            SELECT * FROM active_call_sessions
+            WHERE agent_call_sid = $1 AND deleted_at IS NULL
+            ORDER BY started_at DESC LIMIT 1
+            """,
+            call_sid,
+        )
+        session_row = dict(session) if session else None
+
+        if (
+            state == "dispatching"
+            and reservation
+            and reservation.get("status") == "active"
+            and reservation.get("expires_at")
+            and reservation["expires_at"] > now
+        ):
+            return {
+                "status": "in_progress", "state": state,
+                "call_sid": call_sid, "reason": reason,
+            }
+
+        outcome, source, customer_sid, detail, leg_state = (
+            await self._provider_participant_evidence(log, session_row)
+        )
+        if outcome == "leg_exists":
+            await self.db.execute(
+                """
+                UPDATE call_logs
+                SET outbound_dispatch_state = 'initiated',
+                    outbound_dispatch_initiated_at = COALESCE(outbound_dispatch_initiated_at, $2),
+                    outbound_dispatch_failed_at = NULL,
+                    outbound_dispatch_failure_reason = NULL,
+                    outbound_dispatch_reconciled_at = $2,
+                    outbound_dispatch_reconciliation_source = $3
+                WHERE call_sid = $1
+                  AND outbound_dispatch_state IN (
+                      'dispatching', 'uncertain', 'interrupted'
+                  )
+                """,
+                call_sid, now, source,
+            )
+            if session_row and customer_sid:
+                await self.set_customer_call_sid(session_row["id"], customer_sid)
+            if leg_state == "terminal":
+                # Provider reports the customer call is over: safe to release
+                # the reservation/session and allow a new SID later.
+                await ReservationService(self.db).release_for_call_sid(
+                    call_sid, reason="provider_evidence_terminal"
+                )
+                await self._end_sessions_for_agent_call_sid(call_sid, now)
+            elif (
+                reservation
+                and reservation.get("status") == "active"
+                and reservation_id
+            ):
+                # Provider reports an ACTIVE customer call: retain/renew phone
+                # and entity reservation protection (including an expired
+                # stale hold and its ghost session) so no new SID can dial
+                # until terminal evidence or verified safe recovery.
+                await ReservationService(self.db).confirm_started(
+                    call_sid=call_sid, reservation_id=reservation_id
+                )
+            return {
+                "status": "reconciled_existing_leg", "state": "initiated",
+                "source": source, "customer_call_sid": customer_sid,
+                "leg_state": leg_state,
+                "detail": detail, "call_sid": call_sid, "reason": reason,
+            }
+
+        if outcome == "no_leg":
+            await self.db.execute(
+                """
+                UPDATE call_logs
+                SET outbound_dispatch_state = 'failed',
+                    outbound_dispatch_failed_at = $2,
+                    outbound_dispatch_failure_reason = 'provider_evidence_no_leg',
+                    outbound_dispatch_reconciled_at = $2,
+                    outbound_dispatch_reconciliation_source = $3
+                WHERE call_sid = $1
+                  AND outbound_dispatch_state IN (
+                      'dispatching', 'uncertain', 'interrupted'
+                  )
+                """,
+                call_sid, now, source,
+            )
+            if (
+                reservation
+                and reservation.get("status") == "active"
+                and not reservation.get("confirmed_at")
+                and reservation_id
+            ):
+                await ReservationService(self.db).release_unused_by_id(
+                    reservation_id,
+                    reason="provider_evidence_no_leg",
+                    clear_dispatch=False,
+                )
+            if session_row and session_row.get("status") == "active":
+                await self.close_active_call(session_row["id"])
+            return {
+                "status": "reconciled_no_leg", "state": "failed",
+                "source": source, "detail": detail,
+                "call_sid": call_sid, "reason": reason,
+            }
+
+        # Inconclusive: never rewrite to failed and never release the
+        # reservation because the provider request may have succeeded.
+        new_state = state
+        if state == "dispatching":
+            await self.db.execute(
+                """
+                UPDATE call_logs
+                SET outbound_dispatch_state = 'interrupted',
+                    outbound_dispatch_interrupted_at = COALESCE(outbound_dispatch_interrupted_at, $2),
+                    outbound_dispatch_failure_reason = 'interrupted_dispatch'
+                WHERE call_sid = $1
+                  AND outbound_dispatch_state = 'dispatching'
+                """,
+                call_sid, now,
+            )
+            new_state = "interrupted"
+        return {
+            "status": "inconclusive", "state": new_state,
+            "source": source, "detail": detail,
+            "call_sid": call_sid, "reason": reason,
+        }
+
+    async def _precheck_outbound_dispatch_guard(self, call_sid: str) -> str:
+        """Consult the durable dispatch record before reservation/eligibility.
+
+        Returns ``proceed`` only when no potentially-successful provider request
+        exists for this CallSid, or reconciliation has proven no leg was created.
+        """
+        row = await self.db.fetchrow(
+            "SELECT * FROM call_logs WHERE call_sid = $1", call_sid
+        )
+        if not row:
+            return "proceed"
+        data = dict(row)
+        state = data.get("outbound_dispatch_state")
+        if not state or state in ("failed", "initiating"):
+            return "proceed"
+        if state == "initiated":
+            return "duplicate"
+        if state in ("dispatching", "uncertain", "interrupted"):
+            reservation = None
+            reservation_id = data.get("outbound_dispatch_reservation_id")
+            if reservation_id:
+                res_row = await self.db.fetchrow(
+                    "SELECT * FROM contact_reservations WHERE id = $1", reservation_id
+                )
+                reservation = dict(res_row) if res_row else None
+            now = datetime.now(timezone.utc).isoformat()
+            in_flight = bool(
+                state == "dispatching"
+                and reservation
+                and reservation.get("status") == "active"
+                and reservation.get("expires_at")
+                and reservation["expires_at"] > now
+            )
+            if in_flight:
+                return "duplicate"
+            result = await self.reconcile_outbound_dispatch(
+                call_sid, reason="retry_precheck"
+            )
+            if result.get("state") == "failed":
+                return "proceed"
+            return "duplicate"
+        return "duplicate"
+
     async def prepare_outbound_call(
         self,
         lead_id: str | None,
@@ -822,12 +1606,53 @@ class CallService:
         call_sid: str | None,
         buyer_id: str | None = None,
         dial_mode: str = "queue",
+        callback_obligation_id: str | None = None,
     ) -> str:
         """
         Resolve (or assign) the Sticky Caller ID for an outbound WebRTC call,
         create the initial call_logs record, and return the bridging TwiML.
         """
         db = self.db
+        # Durable dispatch guard: consult any existing record for this agent
+        # CallSid before touching eligibility or reservations. Both confirmed
+        # successes and unresolved possibly-successful dispatches are blocked
+        # here; only provider evidence proving no leg (or an audited management
+        # override recorded on the dispatch row) can turn a pending claim into
+        # a retryable `failed` state.
+        if call_sid:
+            guard_action = await self._precheck_outbound_dispatch_guard(call_sid)
+            if guard_action == "duplicate":
+                return await self._duplicate_outbound_twiml(call_sid)
+        callback_obligation_ready = False
+        callback_phone: str | None = None
+        callback_operator_uuid: str | None = None
+
+        async def _release_cb_reservation(reason: str) -> None:
+            if callback_obligation_ready and callback_obligation_id and callback_operator_uuid:
+                try:
+                    await CallbackService(db).release_reservation_for_operator(
+                        callback_obligation_id,
+                        operator_id=callback_operator_uuid,
+                        reason=reason,
+                    )
+                except Exception:
+                    logger.exception("Failed to release callback reservation after %s", reason)
+
+        async def _record_callback_attempt() -> None:
+            if callback_obligation_ready and callback_obligation_id and call_sid:
+                call_row = await db.fetchrow(
+                    "SELECT id, organization_id FROM call_logs WHERE call_sid = $1",
+                    call_sid,
+                )
+                if call_row:
+                    await CallbackService(db).record_callback_attempt(
+                        obligation_id=callback_obligation_id,
+                        call_log_id=str(call_row["id"]),
+                        call_sid=call_sid,
+                        actor_operator_id=callback_operator_uuid,
+                        organization_id=call_row.get("organization_id")
+                        or (scope_row or {}).get("organization_id"),
+                    )
         active_numbers = self.twilio.get_active_caller_ids()
         caller_id = None
 
@@ -908,14 +1733,73 @@ class CallService:
         if operator_id and (lead_id or agent_id or buyer_id or to_number):
             scope_row = await db.fetchrow(
                 """
-                SELECT id, role, prospect_dialer_access, agent_dialer_access,
-                       buyer_dialer_access, organization_id, is_active
+                SELECT id, username, role, prospect_dialer_access, agent_dialer_access,
+                       buyer_dialer_access, receives_inbound_calls, organization_id,
+                       is_active, deleted_at, first_name, last_name
                 FROM operators
                 WHERE (id = $1 OR LOWER(username) = LOWER($1))
                   AND deleted_at IS NULL
                 """,
                 str(operator_id),
             )
+
+        # Phase 2C callback return: atomically claim (if needed), validate
+        # restrictions/eligibility, and acquire the phone/contact reservation.
+        if callback_obligation_id:
+            if not scope_row or not scope_row.get("is_active"):
+                logger.warning(
+                    "[BLOCKED] Callback return rejected: inactive or unknown operator (CallSid: %s)",
+                    call_sid,
+                )
+                return SCOPE_REJECT_TWIML
+            cb_user = {
+                "operator_id": scope_row["id"],
+                "username": scope_row.get("username"),
+                "sub": scope_row.get("username"),
+                "role": scope_row.get("role"),
+                "organization_id": scope_row.get("organization_id"),
+                "prospect_dialer_access": bool(scope_row.get("prospect_dialer_access")),
+                "agent_dialer_access": bool(scope_row.get("agent_dialer_access")),
+                "buyer_dialer_access": bool(scope_row.get("buyer_dialer_access")),
+                "receives_inbound_calls": bool(scope_row.get("receives_inbound_calls")),
+            }
+            try:
+                prepared_cb = await CallbackService(db).prepare_return_call(
+                    callback_obligation_id, cb_user
+                )
+            except Exception:
+                logger.warning(
+                    "[BLOCKED] Callback return rejected by state/authorization/reservation (CallSid: %s)",
+                    call_sid,
+                )
+                return SCOPE_REJECT_TWIML
+            ob_data = prepared_cb.get("obligation") or {}
+            expected_key = ob_data.get("phone_key")
+            supplied_key = phone_key(to_number) if to_number else None
+            if not supplied_key:
+                to_number = prepared_cb.get("phone")
+                supplied_key = phone_key(to_number) if to_number else None
+            if not supplied_key or (expected_key and supplied_key != expected_key):
+                await CallbackService(db).release_reservation_for_operator(
+                    callback_obligation_id,
+                    operator_id=scope_row["id"], reason="phone_mismatch",
+                )
+                logger.warning(
+                    "[BLOCKED] Callback return rejected: dialed number does not match obligation (CallSid: %s)",
+                    call_sid,
+                )
+                return SCOPE_REJECT_TWIML
+            callback_obligation_ready = True
+            callback_phone = prepared_cb.get("phone")
+            callback_operator_uuid = scope_row["id"]
+            contact_type = ob_data.get("contact_type")
+            contact_id = ob_data.get("contact_id")
+            if contact_type == "lead" and contact_id and not lead_id:
+                lead_id = contact_id
+            elif contact_type == "agent" and contact_id and not agent_id:
+                agent_id = contact_id
+            elif contact_type == "buyer" and contact_id and not buyer_id:
+                buyer_id = contact_id
 
         entity_kind = None
         entity_id = None
@@ -950,6 +1834,7 @@ class CallService:
                         "[BLOCKED] Outbound call rejected: organization mismatch (CallSid: %s)",
                         call_sid,
                     )
+                    await _release_cb_reservation("eligibility_org_mismatch")
                     return SCOPE_REJECT_TWIML
                 if entity_row is None and not to_number:
                     pass  # legacy unlinked fall-through
@@ -966,17 +1851,21 @@ class CallService:
                     REASON_CAMPAIGN_RESTRICTED,
                 ):
                     logger.info("[BLOCKED] DNC/suppressed (CallSid: %s)", call_sid)
+                    await _release_cb_reservation("eligibility_blocked")
                     return DNC_BLOCKED_TWIML
                 elif decision.reason != REASON_NOT_FOUND:
                     logger.info("[BLOCKED] Ineligible call target (CallSid: %s)", call_sid)
+                    await _release_cb_reservation("eligibility_ineligible")
                     return DNC_BLOCKED_TWIML
         elif entity_row is not None:
             # No dialable number on the resolved row: still honor hard flags.
             if entity_row.get("deleted_at"):
                 logger.info("[BLOCKED] Deleted call target (CallSid: %s)", call_sid)
+                await _release_cb_reservation("entity_deleted")
                 return DNC_BLOCKED_TWIML
             if entity_row.get("do_not_contact"):
                 logger.info("[BLOCKED] DNC (CallSid: %s)", call_sid)
+                await _release_cb_reservation("dnc_blocked")
                 return DNC_BLOCKED_TWIML
 
         # Domain-scope backstop at dial time: list claiming and the dialer
@@ -995,6 +1884,7 @@ class CallService:
                     "[BLOCKED] Outbound call rejected: inactive or unknown operator (CallSid: %s)",
                     call_sid,
                 )
+                await _release_cb_reservation("operator_inactive")
                 return SCOPE_REJECT_TWIML
             if scope_row["role"] != ROLE_ADMIN:
                 if agent_id:
@@ -1012,7 +1902,69 @@ class CallService:
                         "[BLOCKED] Outbound call rejected: operator lacks %s dialer scope (CallSid: %s)",
                         domain, call_sid,
                     )
+                    await _release_cb_reservation("domain_scope")
                     return SCOPE_REJECT_TWIML
+
+        # 3c. Universal outbound dialing reservation: enforce phone-level and
+        # applicable entity-level protection BEFORE initiating any customer leg
+        # (campaign, direct/manual, callback return, or unlinked/legacy bridge).
+        reservation_id: str | None = None
+        reservation_init_status = "none"
+        reservation_service = ReservationService(db)
+        if dial_phone:
+            res_operator = (
+                scope_row.get("id")
+                if scope_row and scope_row.get("id")
+                else (str(operator_id) if operator_id else "system")
+            )
+            res_org = (
+                (scope_row or {}).get("organization_id")
+                or sender_org
+                or (entity_row or {}).get("organization_id")
+            )
+            res_entity_type = (
+                "lead" if lead_id else ("agent" if agent_id else ("buyer" if buyer_id else None))
+            )
+            res_entity_id = lead_id or agent_id or buyer_id
+            res_purpose = (
+                "callback" if callback_obligation_id
+                else ("campaign" if dial_mode == "queue" else "direct")
+            )
+            initiation_sid = call_sid or f"preinit-{uuid.uuid4()}"
+            try:
+                begin_result = await reservation_service.begin_outbound_initiation(
+                    organization_id=res_org,
+                    operator_id=res_operator,
+                    phone=dial_phone,
+                    call_sid=initiation_sid,
+                    entity_type=res_entity_type,
+                    entity_id=str(res_entity_id) if res_entity_id else None,
+                    purpose=res_purpose,
+                    obligation_id=callback_obligation_id,
+                )
+                reservation = begin_result["reservation"]
+                reservation_id = reservation["id"]
+                reservation_init_status = begin_result["status"]
+            except ObligationConflict:
+                logger.warning(
+                    "[BLOCKED] Outbound call rejected: active dialing reservation conflict (CallSid: %s)",
+                    call_sid,
+                )
+                await _release_cb_reservation("reservation_conflict")
+                return SCOPE_REJECT_TWIML
+            except Exception:
+                logger.exception(
+                    "[BLOCKED] Outbound call rejected: unable to acquire dialing reservation (CallSid: %s)",
+                    call_sid,
+                )
+                await _release_cb_reservation("reservation_error")
+                return SCOPE_REJECT_TWIML
+
+            if reservation_init_status in ("duplicate_in_progress", "already_confirmed"):
+                # Idempotent duplicate provider/browser request for the same
+                # call SID: never dial a second customer leg. Join the existing
+                # conference when the original request already created it.
+                return await self._duplicate_outbound_twiml(call_sid)
 
         # 4. Final Fallback if unlinked call
         if not caller_id:
@@ -1082,20 +2034,30 @@ class CallService:
                 )
             )
             owner_at_call = snapshot.get("relationship_owner_operator_id")
+            # Durable dispatch guard: a previously initiated call SID must never
+            # dial a second customer leg, even after its reservation is released
+            # and its conference ended. The claim is atomic on the unique
+            # call_logs.call_sid row; only confirmed pre-dispatch/provider
+            # rejection failures become retryable `failed`; potentially-sent or
+            # ambiguous attempts are never reclaimed by elapsed time alone.
+            duplicate_dispatch = False
             # Call-log upsert and the agent's last-contacted stamp are one unit
             # of work (a crash between them leaves "Last Contacted" stale on an
             # attempt that did connect).
             async with transaction(db) as conn:
-                await conn.execute("""
+                claimed_row = await conn.fetchrow("""
                     INSERT INTO call_logs (
                         id, call_sid, lead_id, agent_id, buyer_id, direction,
                         operator_id, created_at, organization_id,
                         contact_phone, contact_phone_key, contact_name_snapshot,
                         from_phone_key, to_phone_key, provider_status,
-                        initiated_by_operator_id, relationship_owner_operator_id_at_call
+                        initiated_by_operator_id, relationship_owner_operator_id_at_call,
+                        outbound_dispatch_state, outbound_dispatch_reservation_id,
+                        outbound_dispatch_claimed_at
                     )
                     VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, $8, $9, $10, $11,
-                            $12, $13, 'initiated', $14, $15)
+                            $12, $13, 'initiated', $14, $15,
+                            'initiating', $16, $7)
                     ON CONFLICT (call_sid) DO UPDATE
                     SET lead_id = EXCLUDED.lead_id, agent_id = EXCLUDED.agent_id,
                         buyer_id = EXCLUDED.buyer_id,
@@ -1110,21 +2072,63 @@ class CallService:
                         relationship_owner_operator_id_at_call = COALESCE(
                             call_logs.relationship_owner_operator_id_at_call,
                             EXCLUDED.relationship_owner_operator_id_at_call
-                        )
-                """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, str(buyer_id) if buyer_id else None, operator_id, now, effective_org, contact_phone, contact_phone_key, contact_name_snapshot, phone_key(caller_id) if caller_id else None, phone_key(to_number) if to_number else None, initiated_by, owner_at_call)
+                        ),
+                        outbound_dispatch_state = 'initiating',
+                        outbound_dispatch_reservation_id = EXCLUDED.outbound_dispatch_reservation_id,
+                        outbound_dispatch_claimed_at = EXCLUDED.outbound_dispatch_claimed_at,
+                        outbound_dispatch_requested_at = NULL,
+                        outbound_dispatch_uncertain_at = NULL,
+                        outbound_dispatch_interrupted_at = NULL,
+                        outbound_dispatch_initiated_at = NULL,
+                        outbound_dispatch_failed_at = NULL,
+                        outbound_dispatch_failure_reason = NULL,
+                        outbound_dispatch_reconciled_at = NULL,
+                        outbound_dispatch_reconciliation_source = NULL,
+                        outbound_dispatch_resolved_by_operator_id = NULL,
+                        outbound_dispatch_resolution_notes = NULL
+                    WHERE call_logs.outbound_dispatch_state IS NULL
+                       OR call_logs.outbound_dispatch_state = 'failed'
+                       OR (
+                           call_logs.outbound_dispatch_state = 'initiating'
+                           AND (
+                               call_logs.outbound_dispatch_reservation_id IS NULL
+                               OR NOT EXISTS (
+                                   SELECT 1 FROM contact_reservations cr
+                                   WHERE cr.id = call_logs.outbound_dispatch_reservation_id
+                                     AND cr.status = 'active'
+                               )
+                           )
+                       )
+                    RETURNING id
+                """, log_id, call_sid, str(lead_id) if lead_id else None, str(agent_id) if agent_id else None, str(buyer_id) if buyer_id else None, operator_id, now, effective_org, contact_phone, contact_phone_key, contact_name_snapshot, phone_key(caller_id) if caller_id else None, phone_key(to_number) if to_number else None, initiated_by, owner_at_call, reservation_id)
 
-                # Stamp the agent's "Last Contacted" on every outbound attempt —
-                # the agents list and details modal surface this timestamp.
-                if agent_id:
-                    await conn.execute(
-                        "UPDATE agents SET last_contacted_at = $2, updated_at = $2 WHERE id = $1",
-                        agent_id, now
+                if claimed_row is None:
+                    duplicate_dispatch = True
+                else:
+                    # Stamp the agent's "Last Contacted" on every outbound attempt —
+                    # the agents list and details modal surface this timestamp.
+                    if agent_id:
+                        await conn.execute(
+                            "UPDATE agents SET last_contacted_at = $2, updated_at = $2 WHERE id = $1",
+                            agent_id, now
+                        )
+                    elif buyer_id:
+                        await conn.execute(
+                            "UPDATE buyers SET last_contacted_at = $2, updated_at = $2 WHERE id = $1",
+                            buyer_id, now
+                        )
+
+            if duplicate_dispatch:
+                # This request acquired a fresh reservation only to reach the
+                # durable check; undo only that reservation without touching the
+                # existing dispatch state.
+                if reservation_id:
+                    await reservation_service.release_unused_by_id(
+                        reservation_id,
+                        reason="duplicate_call_sid",
+                        clear_dispatch=False,
                     )
-                elif buyer_id:
-                    await conn.execute(
-                        "UPDATE buyers SET last_contacted_at = $2, updated_at = $2 WHERE id = $1",
-                        buyer_id, now
-                    )
+                return await self._duplicate_outbound_twiml(call_sid)
 
         # 2. Start tracking the conference for the browser leg
         call_id = str(uuid.uuid4())
@@ -1157,30 +2161,6 @@ class CallService:
                 str(buyer_id) if buyer_id else None,
                 "agent" if agent_id else ("buyer" if buyer_id else "prospect"), datetime.now(timezone.utc).isoformat(),
             )
-
-            # Protect the contact's dialer reservation for the duration of the
-            # live call: link the call_sid and extend expiry so an expired TTL
-            # can never release a contact that is actively being called.
-            try:
-                from dialer.service import DialerQueueService
-
-                entity_type = (
-                    "lead" if lead_id else ("agent" if agent_id else ("buyer" if buyer_id else None))
-                )
-                entity_id = str(lead_id or agent_id or buyer_id) if entity_type else None
-                if entity_type and entity_id and call_sid:
-                    await DialerQueueService(db).attach_active_call(
-                        entity_type=entity_type,
-                        entity_id=entity_id,
-                        operator_id=operator_row["id"],
-                        call_sid=call_sid,
-                        organization_id=operator_row.get("organization_id"),
-                    )
-            except Exception:
-                logger.exception(
-                    "Failed to attach dialer reservation to call %s (best-effort)",
-                    call_sid,
-                )
 
             # In-app notification (best-effort): managers/admins learn a team
             # member is on a live call, so the Live Call Monitor never depends
@@ -1221,7 +2201,10 @@ class CallService:
         record_calls = await self._recordings_enabled(
             operator_row["organization_id"] if operator_row else None
         )
-        if to_number and self.twilio.is_configured():
+        provider_attempted = bool(to_number and self.twilio.is_configured())
+        customer_leg_initiated = False
+        dispatch_requested = False
+        if provider_attempted:
             try:
                 # AMD + the voicemail drop are armed only for PROSPECT calls in
                 # an org that has the auto-TTS voicemail drop enabled. Two gates:
@@ -1294,6 +2277,24 @@ class CallService:
                     participant_params["record"] = True
                     participant_params["recording_status_callback"] = f"{base_url}{recording_callback}"
 
+                # Durable in-flight marker MUST commit BEFORE the provider
+                # network call. A crash after the provider accepted the leg then
+                # leaves `dispatching` (potentially successful), never the
+                # pre-dispatch `initiating` state.
+                if call_sid:
+                    marked = await self._mark_outbound_dispatching(
+                        db, call_sid, reservation_id
+                    )
+                    if not marked:
+                        if reservation_id:
+                            await reservation_service.release_unused_by_id(
+                                reservation_id,
+                                reason="dispatch_claim_lost",
+                                clear_dispatch=False,
+                            )
+                        return await self._duplicate_outbound_twiml(call_sid)
+                dispatch_requested = True
+
                 # The Twilio REST SDK is synchronous — run the participant
                 # dial in a worker thread so the event loop is never blocked on
                 # the network round-trip (AGENTS.md async rule).
@@ -1301,12 +2302,126 @@ class CallService:
                     lambda: self.twilio.client.conferences(conference_name)
                     .participants.create(**participant_params)
                 )
-            except Exception:
+                # Durable success marker MUST commit immediately after the
+                # provider customer leg exists, before any bookkeeping below.
+                customer_leg_initiated = True
+                if call_sid:
+                    await db.execute(
+                        """
+                        UPDATE call_logs
+                        SET outbound_dispatch_state = 'initiated',
+                            outbound_dispatch_initiated_at = $2,
+                            outbound_dispatch_failed_at = NULL,
+                            outbound_dispatch_failure_reason = NULL
+                        WHERE call_sid = $1
+                          AND outbound_dispatch_state IN ('initiating', 'dispatching')
+                        """,
+                        call_sid, datetime.now(timezone.utc).isoformat(),
+                    )
+                if reservation_id and call_sid:
+                    await reservation_service.confirm_started(
+                        call_sid=call_sid,
+                        reservation_id=reservation_id,
+                    )
+                await _record_callback_attempt()
+            except Exception as exc:
                 logger.exception(
                     "[ERROR] Failed to dial customer participant into conference (CallSid: %s)",
                     call_sid,
                 )
+                if not dispatch_requested or not call_sid:
+                    # Failure happened before the provider request was sent (or
+                    # legacy no-CallSid path): confirmed pre-dispatch failure.
+                    await self.close_active_call(call_id)
+                    if reservation_id:
+                        await reservation_service.release_unused_by_id(
+                            reservation_id, reason="provider_dial_failed"
+                        )
+                    elif call_sid:
+                        await self._fail_outbound_dispatch(
+                            call_sid, reservation_id, "provider_dial_failed"
+                        )
+                    await _release_cb_reservation("provider_dial_failed")
+                elif customer_leg_initiated:
+                    # Provider leg exists and its success marker is durable;
+                    # post-initiation bookkeeping failed. Never release the
+                    # reservation/dispatch guard for a live customer leg.
+                    await self.close_active_call(call_id)
+                    await _release_cb_reservation("provider_post_initiation_failed")
+                else:
+                    outcome, reason = _classify_provider_dispatch_exception(exc)
+                    if outcome == "failed":
+                        # Confirmed provider rejection/request-shape failure: no
+                        # customer leg was created, safe to retry same CallSid.
+                        await self.close_active_call(call_id)
+                        if reservation_id:
+                            await reservation_service.release_unused_by_id(
+                                reservation_id, reason=reason
+                            )
+                        else:
+                            await self._fail_outbound_dispatch(
+                                call_sid, reservation_id, reason
+                            )
+                        await _release_cb_reservation(reason)
+                    else:
+                        # Ambiguous provider response (timeout/network/5xx):
+                        # the request may have succeeded. Persist `uncertain`,
+                        # keep the reservation protected, and reconcile against
+                        # provider evidence before any retry is allowed.
+                        now_iso = datetime.now(timezone.utc).isoformat()
+                        await db.execute(
+                            """
+                            UPDATE call_logs
+                            SET outbound_dispatch_state = 'uncertain',
+                                outbound_dispatch_uncertain_at = $2,
+                                outbound_dispatch_failure_reason = $3
+                            WHERE call_sid = $1
+                              AND outbound_dispatch_state IN ('initiating', 'dispatching')
+                              AND outbound_dispatch_reservation_id IS NOT DISTINCT FROM $4
+                            """,
+                            call_sid, now_iso, reason, reservation_id,
+                        )
+                        reconciled = await self.reconcile_outbound_dispatch(
+                            call_sid, reason="provider_exception"
+                        )
+                        if reconciled.get("state") == "initiated":
+                            # Provider evidence confirmed the customer leg exists:
+                            # complete success bookkeeping, never redial.
+                            customer_leg_initiated = True
+                            try:
+                                if reservation_id:
+                                    await reservation_service.confirm_started(
+                                        call_sid=call_sid,
+                                        reservation_id=reservation_id,
+                                    )
+                                await _record_callback_attempt()
+                            except Exception:
+                                logger.exception(
+                                    "Post-reconciliation bookkeeping failed for CallSid %s",
+                                    call_sid,
+                                )
+                        elif reconciled.get("state") == "failed":
+                            # Provider evidence proved no leg exists (already
+                            # released by reconciliation); clean local state.
+                            await self.close_active_call(call_id)
+                            await _release_cb_reservation(reason)
+                        else:
+                            logger.warning(
+                                "[DISPATCH UNCERTAIN] CallSid %s outcome unresolved (%s); "
+                                "reservation retained and redispatch blocked",
+                                call_sid, reconciled.get("status"),
+                            )
 
+        if not provider_attempted:
+            if reservation_id:
+                await self.close_active_call(call_id)
+                await reservation_service.release_unused_by_id(
+                    reservation_id, reason="provider_not_configured"
+                )
+            elif call_sid:
+                await self._fail_outbound_dispatch(
+                    call_sid, reservation_id, "provider_not_configured"
+                )
         # 4. Return the browser TwiML: operator enters the conference silently and hears the early_media ringing
         return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
@@ -1327,6 +2442,10 @@ class CallService:
         Resolve the calling entity, lock the Sticky Caller ID, log the call,
         and return the TwiML bridging the call to the WebRTC browser client.
         """
+        if callback_workflow_enabled():
+            return await self._handle_inbound_voice_phase2c(
+                from_number=from_number, to_number=to_number, call_sid=call_sid
+            )
         db = self.db
         lead_id = None
         agent_id = None
@@ -1477,6 +2596,179 @@ class CallService:
 {client_twiml}
     </Dial>
 </Response>"""
+
+    async def _handle_inbound_voice_phase2c(
+        self,
+        *,
+        from_number: str | None,
+        to_number: str | None,
+        call_sid: str | None,
+    ) -> str:
+        """Phase 2C inbound routing: receiving-number org → canonical caller
+        identity → staged availability ring → forwarding/voicemail.
+        """
+        db = self.db
+        organization_id = await self._resolve_receiving_organization(to_number)
+        now = datetime.now(timezone.utc).isoformat()
+
+        if not organization_id:
+            if call_sid:
+                await db.execute(
+                    """
+                    INSERT INTO call_logs (
+                        id, call_sid, direction, created_at, provider_status,
+                        from_phone_key, to_phone_key
+                    ) VALUES ($1,$2,'inbound',$3,'failed',$4,$5)
+                    ON CONFLICT (call_sid) DO NOTHING
+                    """,
+                    str(uuid.uuid4()), call_sid, now,
+                    phone_key(from_number) if from_number else None,
+                    phone_key(to_number) if to_number else None,
+                )
+            await self._record_unmapped_intake(
+                call_sid=call_sid, from_number=from_number, to_number=to_number
+            )
+            return self._unavailable_twiml()
+
+        lead_id = None
+        agent_id = None
+        buyer_id = None
+        relationship_owner_id = None
+        identity_ambiguous = False
+        if from_number:
+            resolved = await PhoneIdentityService(db).resolve(
+                from_number, organization_id=organization_id
+            )
+            selected = resolved.get("selected") if resolved.get("unambiguous") else None
+            if not selected and (resolved.get("matches") or []):
+                identity_ambiguous = True
+            if selected:
+                if selected.get("entity_type") == "lead":
+                    lead_id = selected.get("entity_id")
+                elif selected.get("entity_type") == "agent":
+                    agent_id = selected.get("entity_id")
+                elif selected.get("entity_type") == "buyer":
+                    buyer_id = selected.get("entity_id")
+                relationship_owner_id = selected.get("owner_operator_id")
+
+        # Sticky Caller ID is preserved for matched entities.
+        if from_number and to_number and (lead_id or agent_id or buyer_id):
+            if to_number in self.twilio.get_active_caller_ids():
+                table = "leads" if lead_id else "agents" if agent_id else "buyers"
+                entity_id = lead_id or agent_id or buyer_id
+                row = await db.fetchrow(
+                    f"SELECT assigned_caller_id FROM {table} WHERE id = $1", entity_id
+                )
+                if row and not row.get("assigned_caller_id"):
+                    await db.execute(
+                        f"UPDATE {table} SET assigned_caller_id = $1 WHERE id = $2",
+                        to_number, entity_id,
+                    )
+
+        snapshot = await self._entity_snapshot(
+            db, lead_id=lead_id, agent_id=agent_id, buyer_id=buyer_id
+        )
+        if snapshot.get("relationship_owner_operator_id"):
+            relationship_owner_id = snapshot["relationship_owner_operator_id"]
+        contact_phone = from_number or snapshot.get("contact_phone")
+
+        if call_sid:
+            await db.execute(
+                """
+                INSERT INTO call_logs (
+                    id, call_sid, lead_id, agent_id, buyer_id, direction, created_at,
+                    organization_id, contact_phone, contact_phone_key,
+                    contact_name_snapshot, from_phone_key, to_phone_key,
+                    provider_status, relationship_owner_operator_id_at_call
+                ) VALUES ($1,$2,$3,$4,$5,'inbound',$6,$7,$8,$9,$10,$11,$12,'ringing',$13)
+                ON CONFLICT (call_sid) DO NOTHING
+                """,
+                str(uuid.uuid4()), call_sid, lead_id, agent_id, buyer_id, now,
+                organization_id, contact_phone,
+                phone_key(contact_phone) if contact_phone else None,
+                snapshot.get("contact_name"),
+                phone_key(from_number) if from_number else None,
+                phone_key(to_number) if to_number else None,
+                relationship_owner_id,
+            )
+
+        contact_type = "lead" if lead_id else "agent" if agent_id else "buyer" if buyer_id else None
+        contact_id = lead_id or agent_id or buyer_id
+        available = await self._available_inbound_operators(organization_id, contact_type)
+        preferred_username = await self._preferred_inbound_username(
+            organization_id=organization_id,
+            phone=from_number,
+            contact_type=contact_type,
+            contact_id=contact_id,
+            relationship_owner_id=relationship_owner_id,
+            available=available,
+            allow_unknown_context=not identity_ambiguous,
+        )
+        record_calls = await self._recordings_enabled(organization_id)
+        recording_callback = self._recording_callback_url(lead_id, agent_id, buyer_id)
+        ring_cfg = get_ring_config()
+
+        if preferred_username:
+            if call_sid:
+                await db.execute(
+                    """
+                    UPDATE call_logs
+                    SET inbound_primary_username = $2, runtime_routing_stage = 'priority'
+                    WHERE call_sid = $1
+                    """,
+                    call_sid, preferred_username,
+                )
+            return await self._stage_dial_twiml(
+                [preferred_username],
+                timeout_seconds=ring_cfg["priority_seconds"],
+                stage="priority",
+                to_number=to_number,
+                record_calls=record_calls,
+                recording_callback=recording_callback,
+            )
+
+        pool = [r["username"] for r in available if r.get("username")]
+        if pool:
+            if call_sid:
+                await db.execute(
+                    "UPDATE call_logs SET runtime_routing_stage = 'pool' WHERE call_sid = $1",
+                    call_sid,
+                )
+            return await self._stage_dial_twiml(
+                pool,
+                timeout_seconds=ring_cfg["pool_seconds"],
+                stage="pool",
+                to_number=to_number,
+                record_calls=record_calls,
+                recording_callback=recording_callback,
+            )
+
+        # No available browser representative: forward if configured, otherwise
+        # voicemail now. A call that reaches voicemail without an answer is
+        # genuinely missed and creates callback work immediately (no <Dial>
+        # action callback will fire when no Dial verb was returned).
+        forward_number = await self._offline_forward_number(organization_id)
+        if forward_number:
+            if call_sid:
+                await db.execute(
+                    "UPDATE call_logs SET runtime_routing_stage = 'forward' WHERE call_sid = $1",
+                    call_sid,
+                )
+            logger.info(
+                "[OFFLINE FORWARD] Routing inbound call directly to offline forward number (CallSid: %s)",
+                call_sid,
+            )
+            return self._offline_forward_twiml(to_number, forward_number, stage="forward")
+
+        if call_sid:
+            await self._finalize_missed_inbound_phase2c(
+                call_sid=call_sid,
+                status="no-answer",
+                stage="voicemail",
+                from_number=from_number,
+                to_number=to_number,
+            )
+        return VOICEMAIL_TWIML if record_calls else VOICEMAIL_TWIML_NO_RECORD
 
     async def _relationship_owner_username(
         self,
@@ -1656,6 +2948,7 @@ class CallService:
         call_sid: str | None,
         dial_status: str,
         dial_duration: int = 0,
+        stage: str | None = None,
     ) -> str:
         """
         Handle an unanswered/busy/rejected inbound call: move the caller to the
@@ -1666,9 +2959,18 @@ class CallService:
 
         DialCallStatus from Twilio after <Dial>: completed | busy | no-answer |
         failed | canceled. When every Client rejects (Option A soft-reject or
-        single default identity busy), status is busy → disposition "busy";
+        single default identity busy), status is busy â†’ disposition "busy";
         mixed offline/timeout remains "missed".
         """
+        if callback_workflow_enabled():
+            return await self._handle_voice_fallback_phase2c(
+                from_number=from_number,
+                to_number=to_number,
+                call_sid=call_sid,
+                dial_status=dial_status,
+                dial_duration=dial_duration,
+                stage=stage,
+            )
         db = self.db
         lead_id = None
         agent_id = None
@@ -1988,6 +3290,302 @@ class CallService:
             return VOICEMAIL_TWIML
         return VOICEMAIL_TWIML_NO_RECORD
 
+    async def _get_or_create_inbound_call_for_fallback(
+        self,
+        *,
+        call_sid: str,
+        from_number: str | None,
+        to_number: str | None,
+    ) -> dict | None:
+        if not call_sid:
+            return None
+        row = await self.db.fetchrow("SELECT * FROM call_logs WHERE call_sid = $1", call_sid)
+        if row:
+            return dict(row)
+        organization_id = await self._resolve_receiving_organization(to_number)
+        now = datetime.now(timezone.utc).isoformat()
+        call_id = str(uuid.uuid4())
+        await self.db.execute(
+            """
+            INSERT INTO call_logs (
+                id, call_sid, direction, created_at, organization_id, contact_phone,
+                contact_phone_key, from_phone_key, to_phone_key, provider_status
+            ) VALUES ($1,$2,'inbound',$3,$4,$5,$6,$7,$8,'ringing')
+            ON CONFLICT (call_sid) DO NOTHING
+            """,
+            call_id, call_sid, now, organization_id, from_number,
+            phone_key(from_number) if from_number else None,
+            phone_key(from_number) if from_number else None,
+            phone_key(to_number) if to_number else None,
+        )
+        row = await self.db.fetchrow("SELECT * FROM call_logs WHERE call_sid = $1", call_sid)
+        return dict(row) if row else None
+
+    @staticmethod
+    def _call_is_confirmed_answered(call: dict) -> bool:
+        if call.get("answered_at") or call.get("answered_by_operator_id"):
+            return True
+        if str(call.get("provider_status") or "").lower() in ("completed", "in_progress"):
+            return True
+        return call.get("inbound_handling") in (
+            "answered_employee", "forwarded_unconfirmed", "forwarded_confirmed"
+        )
+
+    async def _handle_voice_fallback_phase2c(
+        self,
+        *,
+        from_number: str | None,
+        to_number: str | None,
+        call_sid: str | None,
+        dial_status: str,
+        dial_duration: int,
+        stage: str | None,
+    ) -> str:
+        """Idempotent Phase 2C fallback: staged ringing, forwarding, voicemail,
+        missed-call obligation creation, and terminal-state precedence."""
+        db = self.db
+        status_norm = (dial_status or "").strip().lower()
+        stage_norm = (stage or "").strip().lower() or None
+        call = await self._get_or_create_inbound_call_for_fallback(
+            call_sid=call_sid or "", from_number=from_number, to_number=to_number
+        )
+        if call is None:
+            return self._empty_twiml()
+        call_id = str(call["id"])
+        effective_stage = stage_norm or call.get("runtime_routing_stage")
+
+        if status_norm == "completed":
+            duration = max(0, int(dial_duration or 0))
+            now_iso = datetime.now(timezone.utc).isoformat()
+            if effective_stage == "forward":
+                # Provider-completed forwarded call: preserve provider result,
+                # mark handling unconfirmed, never attribute/resolve.
+                await db.execute(
+                    """
+                    UPDATE call_logs
+                    SET provider_status = 'completed',
+                        duration = CASE
+                            WHEN duration IS NULL OR duration < $2 THEN $2
+                            ELSE duration END,
+                        ended_at = COALESCE(ended_at, $3),
+                        runtime_routing_stage = 'forward',
+                        inbound_handling = CASE
+                            WHEN inbound_handling = 'forwarded_confirmed'
+                            THEN inbound_handling
+                            ELSE 'forwarded_unconfirmed' END
+                    WHERE id = $1
+                    """,
+                    call_id, duration, now_iso,
+                )
+                await CallbackService(db).release_active_call_reservation(
+                    call_sid or "", reason="forwarded_completed"
+                )
+                return self._empty_twiml()
+
+            # Confirmed browser/employee answer. Delayed duplicate fallback
+            # events must never downgrade this terminal answer to missed.
+            await db.execute(
+                """
+                UPDATE call_logs
+                SET provider_status = 'completed',
+                    duration = CASE
+                        WHEN duration IS NULL OR duration < $2 THEN $2
+                        ELSE duration END,
+                    answered_at = COALESCE(answered_at, $3),
+                    ended_at = COALESCE(ended_at, $3),
+                    inbound_handling = CASE
+                        WHEN inbound_handling = 'forwarded_confirmed'
+                             OR inbound_handling = 'forwarded_unconfirmed'
+                        THEN inbound_handling
+                        ELSE 'answered_employee' END
+                WHERE id = $1
+                """,
+                call_id, duration, now_iso,
+            )
+            await CallbackService(db).release_active_call_reservation(
+                call_sid or "", reason="call_ended"
+            )
+            return self._empty_twiml()
+
+        # Never let a delayed non-answer callback downgrade a confirmed answer.
+        if self._call_is_confirmed_answered(call):
+            await CallbackService(db).release_active_call_reservation(
+                call_sid or "", reason="stale_fallback_ignored"
+            )
+            return self._empty_twiml()
+
+        if status_norm == "canceled":
+            # Caller abandoned before any answer: genuinely missed, no voicemail.
+            if call.get("organization_id"):
+                await self._finalize_missed_inbound_phase2c(
+                    call_sid=call_sid or call.get("call_sid"),
+                    status="canceled",
+                    stage=effective_stage or "abandoned",
+                    from_number=from_number,
+                    to_number=to_number,
+                )
+            return self._empty_twiml()
+
+        ring_cfg = get_ring_config()
+        record_calls = await self._recordings_enabled(call.get("organization_id"))
+        recording_callback = self._recording_callback_url(
+            call.get("lead_id"), call.get("agent_id"), call.get("buyer_id")
+        )
+
+        if stage_norm == "priority":
+            fallback_contact_type = (
+                "lead" if call.get("lead_id")
+                else ("agent" if call.get("agent_id")
+                      else ("buyer" if call.get("buyer_id") else None))
+            )
+            available = await self._available_inbound_operators(
+                call.get("organization_id"), fallback_contact_type
+            )
+            primary_username = call.get("inbound_primary_username")
+            remaining = [
+                r["username"] for r in available
+                if r.get("username")
+                and str(r.get("username") or "").lower() != str(primary_username or "").lower()
+            ]
+            if remaining:
+                await db.execute(
+                    "UPDATE call_logs SET runtime_routing_stage = 'pool' WHERE id = $1",
+                    call_id,
+                )
+                return await self._stage_dial_twiml(
+                    remaining,
+                    timeout_seconds=ring_cfg["pool_seconds"],
+                    stage="pool",
+                    to_number=to_number,
+                    record_calls=record_calls,
+                    recording_callback=recording_callback,
+                )
+            # No remaining pool → stage 3 (forward or voicemail).
+        elif stage_norm == "pool":
+            # Pool exhausted/rejected → stage 3.
+            pass
+        elif stage_norm == "forward":
+            # Forward leg did not complete → voicemail + missed work.
+            if call.get("organization_id"):
+                await self._finalize_missed_inbound_phase2c(
+                    call_sid=call_sid or call.get("call_sid"),
+                    status=status_norm or "no-answer",
+                    stage="forward",
+                    from_number=from_number,
+                    to_number=to_number,
+                )
+            return VOICEMAIL_TWIML if record_calls else VOICEMAIL_TWIML_NO_RECORD
+        elif stage_norm is None:
+            # Legacy in-flight Dial started before activation: terminate in
+            # voicemail and create callback work; never jump backward to forward.
+            if call.get("organization_id"):
+                await self._finalize_missed_inbound_phase2c(
+                    call_sid=call_sid or call.get("call_sid"),
+                    status=status_norm or "no-answer",
+                    stage="legacy_final",
+                    from_number=from_number,
+                    to_number=to_number,
+                )
+            return VOICEMAIL_TWIML if record_calls else VOICEMAIL_TWIML_NO_RECORD
+
+        # Stage 3: existing forwarding configuration, else voicemail.
+        forward_number = await self._offline_forward_number(call.get("organization_id"))
+        if forward_number and effective_stage != "forward":
+            await db.execute(
+                "UPDATE call_logs SET runtime_routing_stage = 'forward' WHERE id = $1",
+                call_id,
+            )
+            logger.info(
+                "[OFFLINE FORWARD] Routing unanswered inbound call to forward number (CallSid: %s)",
+                call_sid,
+            )
+            return self._offline_forward_twiml(
+                to_number or (call.get("to_phone_key") or None),
+                forward_number,
+                stage="forward",
+            )
+
+        if call.get("organization_id"):
+            await self._finalize_missed_inbound_phase2c(
+                call_sid=call_sid or call.get("call_sid"),
+                status=status_norm or "no-answer",
+                stage=effective_stage or "voicemail",
+                from_number=from_number,
+                to_number=to_number,
+            )
+        return VOICEMAIL_TWIML if record_calls else VOICEMAIL_TWIML_NO_RECORD
+
+    async def _finalize_missed_inbound_phase2c(
+        self,
+        *,
+        call_sid: str | None,
+        status: str,
+        stage: str,
+        from_number: str | None = None,
+        to_number: str | None = None,
+    ) -> None:
+        """Finalize a genuinely missed inbound call and create/merge callback work."""
+        if not call_sid:
+            return
+        disposition = "busy" if (status or "").lower() == "busy" else "missed"
+        now = datetime.now(timezone.utc).isoformat()
+        async with transaction(self.db) as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM call_logs WHERE call_sid = $1 FOR UPDATE", call_sid
+            )
+            if row is None:
+                return
+            call = dict(row)
+            if self._call_is_confirmed_answered(call):
+                return
+            already_final = (
+                call.get("inbound_handling") in ("missed", "voicemail")
+                and str(call.get("provider_status") or "").lower() in ("missed", "busy")
+            )
+            if not already_final:
+                await conn.execute(
+                    """
+                    UPDATE call_logs
+                    SET provider_status = $2,
+                        disposition = $2,
+                        inbound_handling = 'missed',
+                        runtime_routing_stage = COALESCE($3, runtime_routing_stage),
+                        ended_at = COALESCE(ended_at, $4),
+                        from_phone_key = COALESCE(from_phone_key, $5),
+                        to_phone_key = COALESCE(to_phone_key, $6)
+                    WHERE id = $1
+                    """,
+                    call["id"], disposition, stage, now,
+                    phone_key(from_number) if from_number else None,
+                    phone_key(to_number) if to_number else None,
+                )
+                call["provider_status"] = disposition
+                call["disposition"] = disposition
+                call["inbound_handling"] = "missed"
+
+            caller_phone = (
+                from_number
+                or call.get("contact_phone")
+                or call.get("from_phone_key")
+            )
+            if call.get("organization_id") and caller_phone:
+                await CallbackService(conn).handle_missed_inbound_call(
+                    call_log_id=str(call["id"]),
+                    organization_id=call.get("organization_id"),
+                    from_number=caller_phone,
+                    occurred_at=call.get("created_at") or now,
+                    source_role="missed_call",
+                    origin="missed_call",
+                    metadata={
+                        "call_sid": call_sid,
+                        "dial_status": status,
+                        "stage": stage,
+                    },
+                )
+        await CallbackService(self.db).release_active_call_reservation(
+            call_sid, reason="inbound_missed"
+        )
+
     async def caller_lookup(
         self, phone: str, organization_id: str | None = None
     ) -> dict:
@@ -2132,14 +3730,26 @@ class CallService:
         recording_url: str | None,
         duration: int,
     ) -> None:
-        """Attach an inbound voicemail recording to its call_logs entry."""
+        """Attach an inbound voicemail recording to its call_logs entry.
+
+        Phase 2C correction: recording duration is stored separately from live
+        conversation duration. Positive recording length must never convert a
+        missed/voicemail call into an answered call.
+        """
         if call_sid and recording_url:
             mp3_url = f"{recording_url}.mp3"
             await self.db.execute("""
                 UPDATE call_logs
-                SET recording_sid = $1, recording_url = $2, duration = $3
+                SET recording_sid = $1,
+                    recording_url = $2,
+                    recording_duration = $3,
+                    duration = COALESCE(duration, 0),
+                    inbound_handling = CASE
+                        WHEN inbound_handling IN ('forwarded_confirmed', 'forwarded_unconfirmed')
+                        THEN inbound_handling
+                        ELSE 'voicemail' END
                 WHERE call_sid = $4
-            """, recording_sid, mp3_url, duration, call_sid)
+            """, recording_sid, mp3_url, max(0, int(duration or 0)), call_sid)
 
     async def get_call_logs(
         self,
@@ -2288,6 +3898,9 @@ class CallService:
             await self.set_conference_sid(call_id, conference_sid)
         elif event == "participant-join" and call_sid and call_sid != session.get("agent_call_sid"):
             await self.set_customer_call_sid(call_id, call_sid)
+            await self._mark_dispatch_initiated_from_evidence(
+                session.get("agent_call_sid"), "conference_participant_join"
+            )
         elif event == "conference-end":
             await self.close_active_call(call_id)
             try:
@@ -2340,6 +3953,12 @@ class CallService:
         # machine that was dropped before its early media bridged).
         if call_sid and not session.get("customer_call_sid"):
             await self.set_customer_call_sid(str(call_id), call_sid)
+        # A completed customer-leg status callback is provider evidence that a
+        # customer leg existed; resolve any pending/uncertain dispatch marker
+        # to initiated so that CallSid can never redial.
+        await self._mark_dispatch_initiated_from_evidence(
+            session.get("agent_call_sid"), "customer_call_status_completed"
+        )
 
         # Talk time: the completed customer leg carries CallDuration. The
         # call_logs row is keyed by the BROWSER leg's CallSid (agent_call_sid),
@@ -2545,6 +4164,8 @@ class CallService:
         agent_id: str | None = None,
         buyer_id: str | None = None,
         operator_id: str | None = None,
+        callback_obligation_id: str | None = None,
+        to_number: str | None = None,
     ) -> dict:
         """
         Simulated outbound call bootstrap for dev environments (no Twilio).
@@ -2555,12 +4176,49 @@ class CallService:
 
         operator_id (the calling operator's username) is stored like the real
         Twilio bridge stores it, so the analytics leaderboard credits the
-        operator for dev calls too — without it every mock call is invisible
+        operator for dev calls too â€” without it every mock call is invisible
         to the operator leaderboard.
         """
         call_id = str(uuid.uuid4())
         call_sid = f"mock_{call_id}"
         now = datetime.now(timezone.utc).isoformat()
+        callback_user = None
+        callback_phone_value = None
+        if callback_obligation_id:
+            operator_row = await self.db.fetchrow(
+                """
+                SELECT id, username, role, organization_id, is_active, deleted_at,
+                       prospect_dialer_access, agent_dialer_access,
+                       buyer_dialer_access, receives_inbound_calls
+                FROM operators
+                WHERE (id = $1 OR LOWER(username) = LOWER($1)) AND deleted_at IS NULL
+                """,
+                str(operator_id or ""),
+            )
+            if not operator_row or not operator_row.get("is_active"):
+                raise ObligationForbidden("Your account is not active")
+            callback_user = {
+                "operator_id": operator_row["id"],
+                "username": operator_row["username"],
+                "sub": operator_row["username"],
+                "role": operator_row["role"],
+                "organization_id": operator_row["organization_id"],
+                "prospect_dialer_access": bool(operator_row["prospect_dialer_access"]),
+                "agent_dialer_access": bool(operator_row["agent_dialer_access"]),
+                "buyer_dialer_access": bool(operator_row["buyer_dialer_access"]),
+                "receives_inbound_calls": bool(operator_row["receives_inbound_calls"]),
+            }
+            prepared = await CallbackService(self.db).prepare_return_call(
+                callback_obligation_id, callback_user
+            )
+            ob = prepared["obligation"]
+            callback_phone_value = prepared.get("phone")
+            if not lead_id and ob.get("contact_type") == "lead":
+                lead_id = ob.get("contact_id")
+            if not agent_id and ob.get("contact_type") == "agent":
+                agent_id = ob.get("contact_id")
+            if not buyer_id and ob.get("contact_type") == "buyer":
+                buyer_id = ob.get("contact_id")
         # Simulated calls are still outbound dispatch: apply the same central
         # eligibility gate when the entity row resolves. Unknown/mock-only
         # fixtures without a stored entity keep the legacy dev behavior.
@@ -2576,11 +4234,17 @@ class CallService:
                     purpose=PURPOSE_PROMOTIONAL,
                     entity_type=entity_kind,
                     entity_id=entity_id,
-                    phone=entity_row.get("phone"),
+                    phone=callback_phone_value or entity_row.get("phone"),
                     entity=entity_row,
                     sender_identity=operator_id,
                 )
                 if not decision.eligible:
+                    if callback_obligation_id and callback_user:
+                        await CallbackService(self.db).release_reservation_for_operator(
+                            callback_obligation_id,
+                            operator_id=callback_user["operator_id"],
+                            reason="mock_eligibility_blocked",
+                        )
                     raise CommunicationSuppressed(
                         decision.reason,
                         decision.detail,
@@ -2591,9 +4255,11 @@ class CallService:
             self.db, lead_id=lead_id, agent_id=agent_id, buyer_id=buyer_id
         )
         contact_phone = (
-            snapshot.get("contact_phone")
+            to_number
+            or snapshot.get("contact_phone")
             or (entity_row or {}).get("phone")
             or (entity_row or {}).get("owner_phone")
+            or callback_phone_value
         )
         contact_phone_key = phone_key(contact_phone) if contact_phone else None
         contact_name = (
@@ -2608,6 +4274,31 @@ class CallService:
         operator_uuid = await self._operator_uuid(
             self.db, operator_id, organization_id
         )
+        reservation_service = ReservationService(self.db)
+        mock_reservation = None
+        try:
+            if contact_phone or lead_id or agent_id or buyer_id or callback_obligation_id:
+                begin_mock = await reservation_service.begin_outbound_initiation(
+                    organization_id=organization_id,
+                    operator_id=str(operator_uuid or operator_id or "system"),
+                    phone=contact_phone,
+                    call_sid=call_sid,
+                    entity_type=("lead" if lead_id else ("agent" if agent_id else ("buyer" if buyer_id else None))),
+                    entity_id=str(lead_id or agent_id or buyer_id) if (lead_id or agent_id or buyer_id) else None,
+                    purpose="callback" if callback_obligation_id else "direct",
+                    obligation_id=callback_obligation_id,
+                )
+                if begin_mock["status"] not in ("initiated", "already_confirmed"):
+                    raise ObligationConflict("This number is already being dialed by another request")
+                mock_reservation = begin_mock["reservation"]
+        except Exception:
+            if callback_obligation_id and callback_user:
+                await CallbackService(self.db).release_reservation_for_operator(
+                    callback_obligation_id,
+                    operator_id=callback_user["operator_id"],
+                    reason="mock_reservation_conflict",
+                )
+            raise
         await self.db.execute(
             """
             INSERT INTO call_logs (
@@ -2625,7 +4316,53 @@ class CallService:
             contact_phone_key, operator_uuid,
             snapshot.get("relationship_owner_operator_id"),
         )
-        return {"call_sid": call_sid, "id": call_id, "created_at": now}
+        if mock_reservation:
+            await reservation_service.confirm_started(
+                call_sid=call_sid,
+                reservation_id=mock_reservation["id"],
+            )
+        if callback_obligation_id and callback_user:
+            await CallbackService(self.db).record_callback_attempt(
+                obligation_id=callback_obligation_id,
+                call_log_id=call_id,
+                call_sid=call_sid,
+                actor_operator_id=callback_user["operator_id"],
+                organization_id=organization_id or callback_user.get("organization_id"),
+            )
+        return {
+            "call_sid": call_sid,
+            "id": call_id,
+            "created_at": now,
+            "callback_obligation_id": callback_obligation_id,
+            "reservation_id": mock_reservation["id"] if mock_reservation else None,
+        }
+
+    async def end_mock_call(self, call_sid: str) -> dict:
+        """Complete a simulated call and release its confirmed reservation via the
+        provider call-end path (never via a frontend unused-release request)."""
+        if not call_sid or not call_sid.startswith("mock_"):
+            raise ObligationNotFound("Mock call not found")
+        row = await self.db.fetchrow(
+            "SELECT id, direction FROM call_logs WHERE call_sid = $1", call_sid
+        )
+        if row is None:
+            raise ObligationNotFound("Mock call not found")
+        now = datetime.now(timezone.utc).isoformat()
+        await self.db.execute(
+            """
+            UPDATE call_logs
+            SET provider_status = 'completed',
+                duration = GREATEST(COALESCE(duration, 0), 1),
+                answered_at = COALESCE(answered_at, $2),
+                ended_at = COALESCE(ended_at, $2)
+            WHERE call_sid = $1
+            """,
+            call_sid, now,
+        )
+        await ReservationService(self.db).release_for_call_sid(
+            call_sid, reason="mock_call_ended"
+        )
+        return {"status": "completed", "call_sid": call_sid, "ended_at": now}
 
     async def apply_disposition(self, call_sid: str, disposition: str) -> dict:
         """
@@ -2719,12 +4456,35 @@ class CallService:
                     WHEN provider_status IN ('initiated', 'ringing') OR provider_status IS NULL
                     THEN 'in_progress'
                     ELSE provider_status
+                END,
+                inbound_handling = CASE
+                    WHEN inbound_handling IN ('forwarded_unconfirmed', 'forwarded_confirmed')
+                    THEN inbound_handling
+                    ELSE 'answered_employee'
                 END
             WHERE call_sid = $2
             """,
             operator_id, call_sid, resolved_uuid, now,
         )
-        return {"status": "attributed", "operator_id": operator_id}
+        callback_obligation = None
+        if callback_workflow_enabled():
+            try:
+                fresh = await self.db.fetchrow(
+                    "SELECT * FROM call_logs WHERE call_sid = $1", call_sid
+                )
+                if fresh:
+                    callback_obligation = await CallbackService(self.db).on_inbound_call_answered(
+                        call_sid=call_sid,
+                        call_row=dict(fresh),
+                        operator_id=resolved_uuid,
+                        now=now,
+                    )
+            except Exception:
+                logger.exception("Inbound callback association failed for CallSid %s", call_sid)
+        response = {"status": "attributed", "operator_id": operator_id}
+        if callback_obligation:
+            response["callback_obligation"] = callback_obligation
+        return response
 
     async def handle_amd(
         self,

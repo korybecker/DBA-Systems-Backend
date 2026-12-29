@@ -284,6 +284,8 @@ class MockDB:
             ]
             matches.sort(key=lambda r: r.get("created_at") or "", reverse=True)
             return matches[0] if matches else None
+        if "FROM communication_phone_classifications" in q:
+            return None
         if q.startswith("SELECT do_not_contact FROM leads WHERE id = $1"):
             row = self.leads.get(str(params[0]))
             if row is None or row.get("deleted_at"):
@@ -558,6 +560,34 @@ class MockDB:
             row["version"] = int(row.get("version") or 1) + 1
             row["updated_at"] = params[4]
             return dict(row)
+        if "FROM communication_phone_classifications" in q:
+            return None
+        if "FROM contact_reservations" in q and q.startswith("SELECT"):
+            return None
+        if q.startswith("INSERT INTO contact_reservations"):
+            return {
+                "id": str(params[0]), "organization_id": params[1],
+                "entity_type": params[2], "entity_id": params[3],
+                "phone_key": params[4], "operator_id": params[5],
+                "call_sid": None, "status": "active", "acquired_at": params[6],
+                "expires_at": params[7], "purpose": params[8],
+                "obligation_id": params[9], "confirmed_at": None,
+            }
+        if "UPDATE contact_reservations" in q and "RETURNING *" in q:
+            return {
+                "id": str(params[0]) if params else "res", "status": "active",
+                "phone_key": None, "entity_type": None, "entity_id": None,
+                "operator_id": None, "call_sid": params[0] if params else None,
+                "confirmed_at": params[1] if len(params) > 1 else _now().isoformat() if callable(globals().get("_now")) else "2026-01-01T00:00:00+00:00",
+                "purpose": "direct", "obligation_id": None,
+            }
+        if "FROM leads WHERE owner_phone = $1" in q or "FROM agents WHERE phone = $1" in q:
+            return None
+        if "SELECT id, organization_id FROM call_logs WHERE call_sid" in q:
+            row = self.call_logs.get(str(params[0])) if hasattr(self, "call_logs") else None
+            if row:
+                return {"id": row.get("id", str(params[0])), "organization_id": row.get("organization_id")}
+            return None
         raise AssertionError(f"MockDB.fetchrow unhandled: {q}")
 
     async def fetch(self, query, *params):
@@ -814,6 +844,8 @@ class MockDB:
             return []
         if "FROM buyer_qualification_history" in q:
             return []
+        if "FROM contact_reservations" in q or "FROM operator_call_occupancy" in q or "FROM active_call_sessions" in q:
+            return []
         raise AssertionError(f"MockDB.fetch unhandled: {q}")
 
     def _list_conversations(self, q: str, params: list) -> list[dict]:
@@ -948,6 +980,8 @@ class MockDB:
                 return None
             conv = self.conversations.get(msg["conversation_id"])
             return conv["organization_id"] if conv else None
+        if "contact_reservations" in q or "operator_call_occupancy" in q or "active_call_sessions" in q:
+            return None
         raise AssertionError(f"MockDB.fetchval unhandled: {q}")
 
     async def execute(self, query, *params):
@@ -1249,6 +1283,10 @@ class MockDB:
                 row["last_texted_at"] = params[0]
                 updated += 1
             return f"UPDATE {updated}"
+        if "operator_call_occupancy" in q or "contact_reservations" in q or "active_call_sessions" in q:
+            return "UPDATE 0"
+        if q.startswith("UPDATE leads SET assigned_caller_id") or q.startswith("UPDATE agents SET assigned_caller_id"):
+            return "UPDATE 1"
         raise AssertionError(f"MockDB.execute unhandled: {q}")
 
     async def executemany(self, query, args):

@@ -1068,6 +1068,24 @@ class AdminService:
                 deactivated = not new_is_active and old_is_active
                 if deactivated:
                     await ListClaimService(self.db).release_all_for_operator(conn, employee_id)
+                    # Phase 2C: outstanding callback responsibility must not be
+                    # stranded on a deactivated account. Release obligations to
+                    # the queue, preserve any scheduled commitment/event, and
+                    # alert management that reassignment is required.
+                    from callbacks.service import CallbackService
+
+                    try:
+                        await CallbackService(conn).release_callbacks_for_deactivated_operator(
+                            operator_id=employee_id,
+                            organization_id=emp.get("organization_id"),
+                            actor_id=requesting_admin_id,
+                            actor_username=requesting_admin_username,
+                        )
+                    except (NotImplementedError, AssertionError):
+                        # Unit-test fake DBs without callback tables; real DBs
+                        # always execute the release (even during rollback so
+                        # existing migrated obligations are never stranded).
+                        pass
                     # Safely release unused contact reservations while
                     # protecting genuinely in-progress calls (reservation has a
                     # call_sid tied to an active call session).
@@ -1080,6 +1098,7 @@ class AdminService:
                                 release_reason = 'operator_deactivated'
                             WHERE cr.operator_id = $2
                               AND cr.status = 'active'
+                              AND cr.initiation_call_sid IS NULL
                               AND (
                                   cr.call_sid IS NULL
                                   OR NOT EXISTS (

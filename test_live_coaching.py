@@ -288,11 +288,40 @@ class MockDB:
                     "contact_name": lead.get("owner_name") or lead.get("address"),
                 }
             return None
+        if "FROM communication_phone_classifications" in q:
+            return None
+        if "FROM contact_reservations" in q and q.startswith("SELECT"):
+            return None
+        if q.startswith("INSERT INTO contact_reservations"):
+            return {
+                "id": str(params[0]), "organization_id": params[1],
+                "entity_type": params[2], "entity_id": params[3],
+                "phone_key": params[4], "operator_id": params[5],
+                "call_sid": None, "status": "active", "acquired_at": params[6],
+                "expires_at": params[7], "purpose": params[8],
+                "obligation_id": params[9], "confirmed_at": None,
+            }
+        if "UPDATE contact_reservations" in q and "RETURNING *" in q:
+            return {
+                "id": str(params[0]) if params else "res", "status": "active",
+                "phone_key": None, "entity_type": None, "entity_id": None,
+                "operator_id": None, "call_sid": params[0] if params else None,
+                "confirmed_at": params[1] if len(params) > 1 else datetime.now(timezone.utc).isoformat(),
+                "purpose": "direct", "obligation_id": None,
+            }
+        if "FROM leads WHERE owner_phone = $1" in q or "FROM agents WHERE phone = $1" in q:
+            return None
+        if "FROM call_logs WHERE call_sid = $1" in q:
+            return None
+        if q.startswith("INSERT INTO call_logs"):
+            return {"id": str(params[0])}
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetchval(self, query, *params):
         q = " ".join(query.split())
         if "SELECT 1 FROM email_unsubscribes" in q:
+            return None
+        if "contact_reservations" in q or "operator_call_occupancy" in q:
             return None
         raise AssertionError(f"Unexpected fetchval: {q}")
 
@@ -344,12 +373,16 @@ class MockDB:
                 rows.append(row)
             rows.sort(key=lambda r: r["started_at"], reverse=True)
             return rows
+        if "FROM contact_reservations" in q or "FROM operator_call_occupancy" in q or "FROM active_call_sessions" in q:
+            return []
         raise AssertionError(f"Unexpected fetch: {q}")
 
     async def execute(self, query, *params):
         q = " ".join(query.split())
         if q.startswith("INSERT INTO call_logs"):
             return "INSERT 0 1"
+        if q.startswith("UPDATE call_logs"):
+            return "UPDATE 1"
         if q.startswith("INSERT INTO active_call_sessions"):
             # params: call_id, operator_id, org, agent_call_sid, lead_id,
             # agent_id, buyer_id, lead_type, started_at
@@ -401,8 +434,10 @@ class MockDB:
                 session["status"] = "ended"
                 session["ended_at"] = params[0]
             return "UPDATE 1"
-        if q.startswith("UPDATE leads SET assigned_caller_id"):
+        if q.startswith("UPDATE leads SET assigned_caller_id") or q.startswith("UPDATE agents SET assigned_caller_id"):
             return "UPDATE 1"
+        if "operator_call_occupancy" in q or "contact_reservations" in q or "active_call_sessions" in q:
+            return "UPDATE 0"
         raise AssertionError(f"Unexpected execute: {q}")
 
 
@@ -414,7 +449,7 @@ def _service_scenario():
     db = MockDB()
     db.add_operator("emp-1", "emp1", role="employee", first_name="Emp", last_name="One")
     db.add_lead("lead-1", assigned_caller_id="+15551234567")
-    svc = CallService(db, twilio=FakeTwilio())
+    svc = CallService(db, twilio=FakeTwilioConfigured())
 
     async def run():
         xml = await svc.prepare_outbound_call(
