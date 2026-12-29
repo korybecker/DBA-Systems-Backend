@@ -433,6 +433,17 @@ class MockDB:
             }
         if "SELECT id FROM communication_obligations" in q:
             return None
+        if "FROM contact_reservations cr" in q:
+            return None
+        if q.startswith("SELECT 1 FROM active_call_sessions"):
+            return None
+        if q in (
+            "SELECT * FROM leads WHERE id = $1",
+            "SELECT * FROM agents WHERE id = $1",
+            "SELECT * FROM buyers WHERE id = $1",
+        ):
+            table = q.split(" FROM ")[1].split(" WHERE")[0]
+            return getattr(self, table).get(str(params[0]))
         if q.startswith("SELECT * FROM call_logs WHERE call_sid = $1"):
             row = self.call_logs.get(str(params[0]))
             return dict(row) if row else None
@@ -469,6 +480,8 @@ class MockDB:
             or "FROM operator_call_occupancy" in q
             or "FROM active_call_sessions" in q
         ):
+            return []
+        if q.startswith("SELECT id FROM operators WHERE deleted_at IS NULL"):
             return []
         raise AssertionError(f"Unexpected fetch: {q}")
 
