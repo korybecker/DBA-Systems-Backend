@@ -6,20 +6,64 @@ on:
   pull_request:
 
 jobs:
-  test:
+  unit-tests:
+    name: unit-tests
     runs-on: ubuntu-latest
+    env:
+      # Explicit unit-only mode: PostgreSQL integration modules are reported as
+      # skipped by conftest.py with a visible reason; the `test` job below runs
+      # the complete suite with a disposable PostgreSQL database and fails if
+      # integration tests cannot execute.
+      UNIT_ONLY_TESTS: "1"
+      SECRET_KEY: ci-test-secret-key-not-for-production-0123456789abcdef
+      ALGORITHM: HS256
+      DOTENV_FILE: ".env.test"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - run: pip install -r requirements.txt
-      - name: Run pytest
-        # Dummy crypto values — the test suite only needs well-formed
-        # SECRET_KEY+ALGORITHM for JWT signing; it never connects to a
-        # real database (in-memory MockDB), and paid API keys are blanked
-        # by each test file so no real network call is possible.
+      - name: Run unit and mock tests (unit-only mode)
+        run: python -m pytest -q -rs
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
         env:
-          SECRET_KEY: ci-test-secret-key-not-for-production-0123456789abcdef
-          ALGORITHM: HS256
-        run: python -m pytest -q
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: testdb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d testdb"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      # Explicit isolated test environment: loopback disposable PostgreSQL,
+      # synthetic credentials, no production secrets, paid integrations absent
+      # (mock/log-only). DB_SSL=disable is for the local service container.
+      APP_ENV: test
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/testdb
+      DB_SSL: disable
+      DOTENV_FILE: ".env.test"
+      RUN_DB_INTEGRATION_TESTS: "1"
+      REQUIRE_DB_INTEGRATION: "1"
+      CI_DISPOSABLE_DB_BOOTSTRAP: "true"
+      SECRET_KEY: ci-test-secret-key-not-for-production-0123456789abcdef
+      ALGORITHM: HS256
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - name: Bootstrap disposable PostgreSQL database (fresh init + upgrade compatibility)
+        run: python scripts/ci_prepare_test_database.py
+      - name: Run complete backend suite with mandatory PostgreSQL integration tests
+        run: python -m pytest -q -rs
