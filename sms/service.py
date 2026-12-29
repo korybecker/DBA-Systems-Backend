@@ -1459,6 +1459,7 @@ class SmsService:
         retry_of_message_id: Optional[str] = None,
         sender_operator_id: Optional[str] = None,
         origin: Optional[str] = None,
+        actor: Optional[dict] = None,
     ) -> dict:
         """
         Full outbound pipeline for ONE recipient: resolve, DNC-guard, normalize,
@@ -1579,6 +1580,15 @@ class SmsService:
         sender_uid = sender_operator_id or await self._resolve_sender_operator_row(
             self.db, operator_id, org_id
         )
+
+        # Phase 2E reply permission + atomic claim for manual 1:1 sends.
+        if not is_batch and message_origin == "manual" and actor and sender_uid:
+            from sms.access import ensure_reply_permission
+
+            if conversation is not None:
+                conversation = await ensure_reply_permission(
+                    self.db, conversation_id=conversation["id"], actor=actor,
+                )
 
         # ── Durable claim before dispatch ───────────────────────────────────
         message_id = str(uuid.uuid4())
@@ -1775,6 +1785,43 @@ class SmsService:
                     """,
                     now, 1 if is_batch else 0, conv_id,
                 )
+                # A manual 1:1 send to a genuinely unowned/new conversation
+                # establishes sender responsibility (precedence step 3) without
+                # touching relationship ownership.
+                if not is_batch and message_origin == "manual" and sender_uid:
+                    eff_row = await conn.fetchrow(
+                        f"""
+                        SELECT {_effective_inbox_owner_sql('c')} AS effective_owner
+                        FROM sms_conversations c
+                        WHERE c.id = $1
+                        """,
+                        conv_id,
+                    )
+                    if eff_row is not None and not eff_row.get("effective_owner"):
+                        claimed = await conn.execute(
+                            """
+                            UPDATE sms_conversations
+                            SET assigned_operator_id = $1, assigned_at = $2,
+                                assigned_by_operator_id = $1
+                            WHERE id = $3 AND assigned_operator_id IS NULL
+                            """,
+                            sender_uid, now, conv_id,
+                        )
+                        if int(str(claimed).split()[-1]) > 0:
+                            try:
+                                await conn.execute(
+                                    """
+                                    INSERT INTO sms_conversation_assignment_history (
+                                        id, conversation_id, previous_operator_id,
+                                        new_operator_id, assigned_by_operator_id,
+                                        assigned_at, assignment_reason
+                                    ) VALUES ($1,$2,NULL,$3,$4,$5,'first_send_claim')
+                                    """,
+                                    str(uuid.uuid4()), conv_id, sender_uid,
+                                    sender_uid, now,
+                                )
+                            except Exception:
+                                pass
                 await self._bump_last_contacted(conn, kind, entity_id, now)
 
         if response_workflow_enabled() and not is_batch:
@@ -1968,6 +2015,7 @@ class SmsService:
         reply_to_message_id: Optional[str] = None,
         retry_of_message_id: Optional[str] = None,
         sender_operator_id: Optional[str] = None,
+        actor: Optional[dict] = None,
     ) -> dict:
         """1:1 send. Raises SmsContactUnavailable / SmsOptedOut for the router.
 
@@ -2001,7 +2049,104 @@ class SmsService:
             retry_of_message_id=retry_of_message_id,
             sender_operator_id=sender_operator_id,
             origin="manual",
+            actor=actor,
         )
+
+    async def send_conversation_message(
+        self,
+        conversation_id: str,
+        actor: dict,
+        data: Any,
+    ) -> dict:
+        """Send a 1:1 reply inside an existing conversation."""
+        from sms.access import (
+            allowed_kinds_for_user,
+            ensure_reply_permission,
+            get_conversation_record,
+        )
+
+        conv = await get_conversation_record(self.db, conversation_id)
+        if not conv or conv.get("organization_id") != actor.get("organization_id"):
+            from sms.response import MessageResponseNotFound
+
+            raise MessageResponseNotFound("SMS conversation not found.")
+        allowed = allowed_kinds_for_user(actor)
+        if allowed is not None and conv.get("entity_kind") not in allowed:
+            from sms.response import MessageResponseNotFound
+
+            raise MessageResponseNotFound("SMS conversation not found.")
+        if conv.get("entity_kind") not in ("agent", "buyer", "prospect") or not conv.get("entity_id"):
+            raise SmsContactUnavailable(
+                "Associate this unknown sender with a contact before replying."
+            )
+        await ensure_reply_permission(
+            self.db, conversation_id=conversation_id, actor=actor
+        )
+        return await self.send_message(
+            kind=conv["entity_kind"],
+            entity_id=conv["entity_id"],
+            body=data.body,
+            operator_id=actor.get("username"),
+            organization_id=conv["organization_id"],
+            media_ids=data.media_ids,
+            client_request_id=data.client_request_id,
+            contact_phone=data.contact_phone,
+            reply_to_message_id=data.reply_to_message_id,
+            retry_of_message_id=data.retry_of_message_id,
+            sender_operator_id=actor.get("operator_id"),
+            actor=actor,
+        )
+
+    async def retry_conversation_message(
+        self,
+        conversation_id: str,
+        message_id: str,
+        actor: dict,
+        data: Any,
+    ) -> dict:
+        """Manually retry a failed/undelivered outbound message as a NEW message.
+
+        The original failed message and its sender remain untouched; the retry
+        is attributed to the retrying employee and linked via retry_of_message_id.
+        """
+        from sms.response import MessageResponseConflict, MessageResponseInvalid
+
+        row = await self.db.fetchrow(
+            """
+            SELECT m.*, c.organization_id, c.entity_kind, c.entity_id
+            FROM sms_messages m
+            JOIN sms_conversations c ON c.id = m.conversation_id
+            WHERE m.id = $1 AND m.conversation_id = $2
+              AND c.deleted_at IS NULL
+            """,
+            message_id, conversation_id,
+        )
+        if not row:
+            from sms.response import MessageResponseNotFound
+
+            raise MessageResponseNotFound("Message not found in this conversation.")
+        msg = dict(row)
+        if msg.get("organization_id") != actor.get("organization_id"):
+            from sms.response import MessageResponseNotFound
+
+            raise MessageResponseNotFound("Message not found in this conversation.")
+        if msg.get("direction") != "outbound" or msg.get("status") not in ("failed", "undelivered"):
+            raise MessageResponseConflict(
+                "Only failed or undelivered outbound messages can be retried."
+            )
+        if not (msg.get("body") or "").strip() and int(msg.get("num_media") or 0) > 0:
+            raise MessageResponseInvalid(
+                "This failed message contained media only. Re-attach the image and send a new message."
+            )
+        from sms.schemas import SmsConversationSendRequest
+
+        req = SmsConversationSendRequest(
+            body=msg.get("body") or "",
+            client_request_id=data.client_request_id,
+            contact_phone=data.contact_phone or msg.get("to_phone"),
+            retry_of_message_id=message_id,
+        )
+        return await self.send_conversation_message(conversation_id, actor, req)
 
     # ── batch ──────────────────────────────────────────────────────────────
 
@@ -2956,14 +3101,22 @@ class SmsService:
         if message_id is None:
             return
 
+        obligation = None
         if workflow_on:
             if classification.get("requires_response"):
-                await self._on_inbound_requires_response(
+                obligation = await self._on_inbound_requires_response(
                     organization_id=org_id,
                     conversation_id=conversation["id"],
                     message_id=message_id,
                     occurred_at=now,
                 )
+                if obligation:
+                    await self._emit_needs_response_notification(
+                        obligation=obligation,
+                        conversation=conversation,
+                        contact_name=contact_name,
+                        from_number=from_number,
+                    )
             # Meaningful SMS interaction recording is episode-based in Phase
             # 2E-4; per-message legacy writes are disabled under workflow mode.
         elif entity_kind in ("agent", "buyer", "prospect", "lead") and entity_id:
@@ -2997,12 +3150,17 @@ class SmsService:
                 contact_name=contact_name,
                 from_number=from_number,
                 body=cleaned,
-                emit_received=True,
+                emit_received=not workflow_on,
             )
             if background_tasks is not None:
                 background_tasks.add_task(self.ingest_inbound_media, **ingest_kwargs)
             else:
                 await self.ingest_inbound_media(**ingest_kwargs)
+            return
+
+        if workflow_on:
+            # Obligation-centric notification already emitted (deduped per
+            # cycle); skip the legacy per-message sms.received bell.
             return
 
         emit_kwargs: dict[str, Any] = dict(
@@ -3641,8 +3799,9 @@ class SmsService:
                 """
                 INSERT INTO sms_conversation_assignment_history (
                     id, conversation_id, previous_operator_id,
-                    new_operator_id, assigned_by_operator_id, assigned_at
-                ) VALUES ($1, $2, $3, $4, $5, $6)
+                    new_operator_id, assigned_by_operator_id, assigned_at,
+                    assignment_reason
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7)
                 """,
                 str(uuid.uuid4()),
                 conversation_id,
@@ -3650,7 +3809,15 @@ class SmsService:
                 new_operator_id,
                 actor_operator_id,
                 now,
+                "manual_assignment" if new_operator_id else "released",
             )
+            if new_operator_id and new_operator_id != actor_operator_id:
+                await self._emit_assignment_notification(
+                    conversation_id=conversation_id,
+                    organization_id=conv.get("organization_id") or organization_id,
+                    new_operator_id=new_operator_id,
+                    assigned_at=now,
+                )
 
         if new_operator_id:
             effective_owner = new_operator_id
@@ -4023,16 +4190,40 @@ class SmsService:
         except Exception:
             logger.exception("sms.failed notification emit failed (best-effort)")
 
+    async def _emit_assignment_notification(
+        self,
+        *,
+        conversation_id: str,
+        organization_id: Optional[str],
+        new_operator_id: str,
+        assigned_at: str,
+    ) -> None:
+        """Notify a newly assigned conversation owner (deduped per assignment)."""
+        try:
+            from notifications.service import NotificationService
+
+            await NotificationService(self.db).emit(
+                event_type="sms.assigned",
+                organization_id=organization_id,
+                title="Text conversation assigned to you",
+                body="A conversation was assigned or transferred to you in Messages.",
+                entity_type="sms",
+                entity_id=conversation_id,
+                link=f"/messages?conversation={conversation_id}",
+                recipient_operator_ids=[new_operator_id],
+                dedupe_suffix=f"assigned:{conversation_id}:{new_operator_id}:{assigned_at}",
+            )
+        except Exception:
+            logger.exception("sms.assigned notification emit failed (best-effort)")
+
     async def _emit_reopened_notification(self, message: dict, obligation: dict) -> None:
-        """Notify the responsible employee that a failed reply reopened work."""
+        """Notify the responsible employee (or managers if unassigned)."""
         try:
             from notifications.service import NotificationService
 
             conv_id = message.get("conversation_id")
             owner_id = await self._conversation_inbox_owner_id(conv_id) if conv_id else None
-            if not owner_id:
-                return
-            await NotificationService(self.db).emit(
+            kwargs: dict[str, Any] = dict(
                 event_type="sms.reopened",
                 organization_id=message.get("organization_id") or obligation.get("organization_id"),
                 title="Text response reopened",
@@ -4040,11 +4231,49 @@ class SmsService:
                 entity_type="sms",
                 entity_id=message.get("message_sid") or message["id"],
                 link=f"/messages?conversation={conv_id}",
-                recipient_operator_ids=[owner_id],
                 dedupe_suffix=(
                     f"reopened:{obligation.get('id')}:"
                     f"{obligation.get('cycle_started_at')}"
                 ),
             )
+            if owner_id:
+                kwargs["recipient_operator_ids"] = [owner_id]
+            else:
+                kwargs["recipient_roles"] = ["admin", "manager"]
+            await NotificationService(self.db).emit(**kwargs)
         except Exception:
             logger.exception("sms.reopened notification emit failed (best-effort)")
+
+    async def _emit_needs_response_notification(
+        self,
+        *,
+        obligation: dict,
+        conversation: dict,
+        contact_name: Optional[str],
+        from_number: str,
+    ) -> None:
+        """Deduped per response cycle; unassigned work alerts managers/admins."""
+        try:
+            from notifications.service import NotificationService
+
+            owner_id = await self._conversation_inbox_owner_id(conversation["id"])
+            kwargs: dict[str, Any] = dict(
+                event_type="sms.needs_response",
+                organization_id=conversation.get("organization_id"),
+                title="Text needs a response",
+                body=f"{contact_name or from_number} replied and needs a response.",
+                entity_type="sms",
+                entity_id=str(obligation.get("id") or conversation["id"]),
+                link=f"/messages?conversation={conversation['id']}",
+                dedupe_suffix=(
+                    f"needs:{obligation.get('id')}:"
+                    f"{obligation.get('cycle_started_at') or obligation.get('first_required_attention_at')}"
+                ),
+            )
+            if owner_id:
+                kwargs["recipient_operator_ids"] = [owner_id]
+            else:
+                kwargs["recipient_roles"] = ["admin", "manager"]
+            await NotificationService(self.db).emit(**kwargs)
+        except Exception:
+            logger.exception("sms.needs_response notification emit failed (best-effort)")

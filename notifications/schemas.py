@@ -209,6 +209,11 @@ NOTIFICATION_CATALOG: dict[str, dict[str, str]] = {
         "label": "Text response overdue",
         "description": "A conversation needing response passed its configured deadline.",
     },
+    "sms.commitment_overdue": {
+        "tier": TIER_MANDATORY,
+        "label": "Text follow-up overdue",
+        "description": "A follow-up, callback, or appointment scheduled from Messages passed its due time.",
+    },
     "sms.reopened": {
         "tier": TIER_MANDATORY,
         "label": "Text response reopened",

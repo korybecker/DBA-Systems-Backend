@@ -378,6 +378,7 @@ class CommunicationObligationService:
                             first_response_message_id = CASE WHEN $5 THEN NULL ELSE first_response_message_id END,
                             last_reopened_at = CASE WHEN $5 THEN $6 ELSE last_reopened_at END,
                             reopened_count = CASE WHEN $5 THEN COALESCE(reopened_count, 0) + 1 ELSE reopened_count END,
+                            overdue_notified_at = CASE WHEN $5 THEN NULL ELSE overdue_notified_at END,
                             relationship_owner_id = COALESCE(relationship_owner_id, $7)
                         WHERE id = $1 AND organization_id = $2
                         """,
@@ -1023,6 +1024,7 @@ class CommunicationObligationService:
         successful_contact: bool = True,
         source_type: Optional[str] = None,
         source_id: Optional[str] = None,
+        resolution_channel: Optional[str] = None,
     ) -> dict[str, Any]:
         """Atomically resolve active work. First resolver wins; others conflict."""
         async with transaction(self.db) as conn:
@@ -1060,6 +1062,7 @@ class CommunicationObligationService:
                     resolved_at = $3,
                     resolved_by_operator_id = $4,
                     resolution_reason = $5,
+                    resolution_channel = COALESCE($8, resolution_channel),
                     first_addressed_at = COALESCE(first_addressed_at, $3),
                     first_successful_contact_at = CASE
                         WHEN $6 THEN COALESCE(first_successful_contact_at, $3)
@@ -1078,6 +1081,7 @@ class CommunicationObligationService:
                 reason,
                 bool(successful_contact),
                 _now_iso(),
+                resolution_channel,
             )
             if updated is None:
                 raise ObligationConflict(
@@ -1109,7 +1113,10 @@ class CommunicationObligationService:
                 source_type=source_type,
                 source_id=source_id,
                 reason=reason,
-                metadata={"successful_contact": bool(successful_contact)},
+                metadata={
+                    "successful_contact": bool(successful_contact),
+                    "resolution_channel": resolution_channel,
+                },
             )
             return dict(updated)
 
@@ -1226,6 +1233,11 @@ class CommunicationObligationService:
                     dismissed_by_operator_id = NULL,
                     dismissal_reason = NULL,
                     dismissal_notes = NULL,
+                    cycle_started_at = $4,
+                    first_addressed_at = NULL,
+                    first_addressed_by_operator_id = NULL,
+                    first_response_message_id = NULL,
+                    overdue_notified_at = NULL,
                     reopened_count = reopened_count + 1,
                     last_reopened_at = $4,
                     updated_at = $5
@@ -1256,6 +1268,52 @@ class CommunicationObligationService:
             return dict(updated)
 
     # ── Internal helpers ────────────────────────────────────────────────
+
+    async def mark_overdue_notified(
+        self,
+        obligation_id: str,
+        *,
+        organization_id: str,
+        notified_at: Optional[str] = None,
+        reason: str = "response_overdue",
+    ) -> bool:
+        """Atomically stamp overdue notification once per needs_response cycle."""
+        now = notified_at or _now_iso()
+        async with transaction(self.db) as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT * FROM communication_obligations
+                WHERE id = $1 AND organization_id = $2
+                  AND kind = 'message_response' AND state = 'needs_response'
+                """,
+                obligation_id, organization_id,
+            )
+            if row is None or row.get("overdue_notified_at"):
+                return False
+            updated = await conn.fetchrow(
+                """
+                UPDATE communication_obligations
+                SET overdue_notified_at = $3, updated_at = $3
+                WHERE id = $1 AND organization_id = $2
+                  AND state = 'needs_response'
+                  AND overdue_notified_at IS NULL
+                RETURNING id
+                """,
+                obligation_id, organization_id, now,
+            )
+            if updated is None:
+                return False
+            await self._insert_event(
+                conn,
+                obligation_id,
+                organization_id,
+                "notification_emitted",
+                from_state="needs_response",
+                to_state="needs_response",
+                reason=reason,
+                metadata={"cycle_started_at": row.get("cycle_started_at")},
+            )
+            return True
 
     def _normalize_sources(
         self, sources: Optional[Iterable[dict[str, Any]]]

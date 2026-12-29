@@ -123,7 +123,20 @@ class CommunicationNoteService:
                 contact_id,
                 now,
             )
-            return await self.get_note(note_id, organization_id)
+            # Read the row back on the same connection/transaction so callers
+            # using a pool never miss the just-inserted uncommitted note.
+            row = await conn.fetchrow(
+                """
+                SELECT n.*,
+                       COALESCE(NULLIF(TRIM(CONCAT_WS(' ', o.first_name, o.last_name)), ''), o.username) AS author_name
+                FROM communication_notes n
+                LEFT JOIN operators o ON o.id = n.author_operator_id
+                WHERE n.id = $1 AND ($2::TEXT IS NULL OR n.organization_id = $2)
+                """,
+                note_id,
+                organization_id,
+            )
+            return dict(row) if row else None
 
     async def get_note(
         self, note_id: str, organization_id: Optional[str]

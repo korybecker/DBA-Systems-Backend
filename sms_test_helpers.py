@@ -269,6 +269,23 @@ class MockDB:
                     if len(params) < 2 or not params[1] or op.get("organization_id") == params[1]:
                         return {"id": op["id"]}
             return None
+        if q.startswith("SELECT COALESCE(CASE WHEN c.assigned_operator_id IS NOT NULL"):
+            conv = self.conversations.get(str(params[0]))
+            if not conv:
+                return None
+
+            def active(op_id):
+                op = self.operators.get(str(op_id)) if op_id else None
+                return op_id if op and not op.get("deleted_at") and op.get("is_active", 1) else None
+
+            eff = active(conv.get("assigned_operator_id"))
+            if not eff and conv.get("entity_kind") == "agent":
+                eff = active((self.agents.get(conv.get("entity_id")) or {}).get("owner_operator_id"))
+            elif not eff and conv.get("entity_kind") == "buyer":
+                eff = active((self.buyers.get(conv.get("entity_id")) or {}).get("assigned_representative_id"))
+            elif not eff and conv.get("entity_kind") == "prospect":
+                eff = active((self.leads.get(conv.get("entity_id")) or {}).get("assigned_representative_id"))
+            return {"effective_owner": eff}
         if q.startswith("SELECT organization_id FROM sms_conversations WHERE id = $1"):
             conv = self.conversations.get(str(params[0]))
             return {"organization_id": conv.get("organization_id")} if conv else None
@@ -1348,12 +1365,20 @@ class MockDB:
         if q.startswith("INSERT INTO communication_phone_associations") or q.startswith("UPDATE communication_phone_associations"):
             return "INSERT 0 1"
         if q.startswith("UPDATE sms_conversations SET assigned_operator_id = $1"):
-            conv = self.conversations.get(str(params[3]))
+            if "assigned_by_operator_id = $1" in q:
+                conv_id = str(params[2])
+                assigned_by = params[0]
+            else:
+                conv_id = str(params[3])
+                assigned_by = params[2]
+            conv = self.conversations.get(conv_id)
             if not conv:
+                return "UPDATE 0"
+            if conv.get("assigned_operator_id") is not None and "assigned_operator_id IS NULL" in q:
                 return "UPDATE 0"
             conv["assigned_operator_id"] = params[0]
             conv["assigned_at"] = params[1]
-            conv["assigned_by_operator_id"] = params[2]
+            conv["assigned_by_operator_id"] = assigned_by
             return "UPDATE 1"
         # ── Phase 2E additive tables (audit/status/batch/identity) end ────
         # ── conversations ────────────────────────────────────────────────

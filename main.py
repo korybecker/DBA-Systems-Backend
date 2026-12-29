@@ -233,14 +233,40 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.exception("Failed to start overdue callback worker")
 
+    # Phase 2E: idempotent response-obligation / commitment overdue worker.
+    # Only active while SMS_RESPONSE_WORKFLOW_ENABLED is on (local QA/test).
+    sms_overdue_task = None
+    try:
+        from sms.response import (
+            SmsResponseOverdueWorker,
+            response_overdue_worker_enabled,
+            response_overdue_worker_interval_seconds,
+        )
+
+        if response_overdue_worker_enabled():
+            async def _sms_overdue_loop():
+                while True:
+                    await asyncio.sleep(response_overdue_worker_interval_seconds())
+                    try:
+                        async with get_db_context() as worker_conn:
+                            await SmsResponseOverdueWorker(worker_conn).process_overdue()
+                    except Exception:
+                        logger.exception("Overdue SMS response worker pass failed")
+
+            sms_overdue_task = asyncio.create_task(_sms_overdue_loop())
+            app.state.sms_overdue_task = sms_overdue_task
+    except Exception:
+        logger.exception("Failed to start overdue SMS response worker")
+
     yield
 
-    if overdue_task is not None:
-        overdue_task.cancel()
-        try:
-            await overdue_task
-        except BaseException:
-            pass
+    for task in (overdue_task, sms_overdue_task):
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
     if _app_db:
         await _app_db.close()
 
