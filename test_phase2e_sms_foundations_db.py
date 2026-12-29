@@ -181,6 +181,11 @@ class Seed:
                 "DELETE FROM communication_intake_exceptions WHERE provider_sid LIKE $1",
                 f"%{self.tag}%",
             )
+            for table in ("contact_reservations", "active_call_sessions"):
+                try:
+                    await c.execute(f"DELETE FROM {table} WHERE organization_id = ANY($1::text[])", orgs)
+                except Exception:
+                    pass
             await c.execute(
                 "DELETE FROM buyer_markets WHERE buyer_id IN (SELECT id FROM buyers WHERE organization_id = ANY($1::text[]))",
                 orgs,
