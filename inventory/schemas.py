@@ -104,7 +104,10 @@ class AllocationRequest(BaseModel):
     domain: Literal["agent", "buyer", "lead"]
     campaign_id: str
     count: int = Field(1, ge=1, le=5000, description="Number of contacts to allocate")
-    entity_id: Optional[str] = Field(None, description="Single selected contact for Allocate One")
+    entity_id: Optional[str] = Field(None, description="Single selected contact for Pull & Dial")
+    entity_ids: Optional[list[str]] = Field(
+        None, max_length=500, description="Selected contacts to allocate as a subset"
+    )
     target_operator_id: Optional[str] = Field(None, description="Manager/admin target representative; defaults to self")
     filters: dict[str, Any] = Field(default_factory=dict, description="Optional market/source/method filters")
     idempotency_key: Optional[str] = Field(None, max_length=160)

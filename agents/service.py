@@ -718,14 +718,25 @@ class AgentService:
             param_idx += 1
 
         if list_id:
-            # Durable campaign membership or legacy list_id pointer (queue and
-            # relationship system lists only ever use list_id).
-            conditions.append(
-                membership_queue_condition("a", ENTITY_AGENT, f"${param_idx}")
+            from core.feature_flags import inventory_allocation_enabled, work_queues_enabled
+            from inventory.eligibility import available_sql
+
+            phase3_inventory = (
+                (inventory_allocation_enabled() or work_queues_enabled())
+                and list_id not in SYSTEM_LIST_IDS_SET
             )
+            membership_clause = membership_queue_condition("a", ENTITY_AGENT, f"${param_idx}")
+            if phase3_inventory:
+                membership_clause = f"({membership_clause} OR a.original_campaign_list_id = ${param_idx})"
+            conditions.append(membership_clause)
             params.append(list_id)
             list_param_idx = param_idx
             param_idx += 1
+            if phase3_inventory:
+                # Phase 3: existing campaign views default to remaining
+                # available shared inventory; processed/allocated contacts stay
+                # accessible through Shared Inventory history/Assigned views.
+                conditions.append(available_sql("agent", "a"))
 
         if acquisition_method:
             if str(acquisition_method).strip().lower() == "directory":

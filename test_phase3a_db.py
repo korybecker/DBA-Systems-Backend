@@ -62,7 +62,11 @@ def test_retry_policy_default_override_and_validation(monkeypatch):
             get_retry_policy()
 
 
-def test_retry_policy_agrees_across_acquisition_summary_and_preflight():
+def test_retry_policy_agrees_across_acquisition_summary_and_preflight(monkeypatch):
+    # Explicitly exercise the legacy shared-queue dispatch path; Phase 3
+    # work-queue retry behavior is covered in the correction regression tests.
+    monkeypatch.setenv("PHASE3_ALLOCATION_ENABLED", "0")
+    monkeypatch.setenv("PHASE3_WORK_QUEUES_ENABLED", "0")
     async def scenario():
         pool = await _pool()
         seed = await Seed(pool).setup()
@@ -147,6 +151,8 @@ def test_retry_policy_agrees_across_acquisition_summary_and_preflight():
 
 def test_secondary_phone_sms_hold_blocks_campaign_dispatch_and_respects_org(monkeypatch):
     monkeypatch.setenv("SMS_RESPONSE_WORKFLOW_ENABLED", "1")
+    monkeypatch.setenv("PHASE3_ALLOCATION_ENABLED", "0")
+    monkeypatch.setenv("PHASE3_WORK_QUEUES_ENABLED", "0")
 
     async def scenario():
         pool = await _pool()

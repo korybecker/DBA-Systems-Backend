@@ -70,6 +70,16 @@ async def get_work_items(
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=100),
     operator_id: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    market: Optional[str] = Query(None),
+    campaign_id: Optional[str] = Query(None),
+    source: Optional[str] = Query(None),
+    method: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    outcome: Optional[str] = Query(None),
+    readiness: Optional[str] = Query(None),
+    sort: Optional[str] = Query(None),
+    direction: Optional[str] = Query(None),
     current_user: dict = Depends(get_current_user),
 ):
     service = WorkService(get_db(request))
@@ -77,6 +87,9 @@ async def get_work_items(
         return await service.list_items(
             current_user=current_user, domain=domain, queue=queue,
             page=page, per_page=per_page, target_operator_id=operator_id,
+            search=search, market=market, campaign_id=campaign_id,
+            source=source, method=method, status=status, outcome=outcome,
+            readiness=readiness, sort=sort, direction=direction,
         )
     except Exception as exc:
         raise _problem(exc, "/api/work/items")
@@ -94,6 +107,20 @@ async def mark_work_call_again(
         return await service.mark_call_again(current_user=current_user, domain=domain, entity_id=entity_id)
     except Exception as exc:
         raise _problem(exc, f"/api/work/contacts/{domain}/{entity_id}/call-again")
+
+
+@router.post("/contacts/{domain}/{entity_id}/clear-call-again", summary="Clear a manual Call Again deferral")
+async def clear_work_call_again(
+    domain: Literal["agent", "buyer", "lead"],
+    entity_id: str,
+    request: Request,
+    current_user: dict = Depends(require_not_demo),
+):
+    service = WorkService(get_db(request))
+    try:
+        return await service.clear_call_again_contact(current_user=current_user, domain=domain, entity_id=entity_id)
+    except Exception as exc:
+        raise _problem(exc, f"/api/work/contacts/{domain}/{entity_id}/clear-call-again")
 
 
 @router.post("/contacts/{domain}/{entity_id}/park", summary="Park a contact (seller prospect Nurture replacement)")

@@ -2056,12 +2056,23 @@ class BuyerService:
             param_idx += 1
 
         if list_id:
-            where_clauses.append(
-                membership_queue_condition("buyers", ENTITY_BUYER, f"${param_idx}")
+            from core.feature_flags import inventory_allocation_enabled, work_queues_enabled
+            from db.system_lists import SYSTEM_LIST_IDS_SET
+            from inventory.eligibility import available_sql
+
+            phase3_inventory = (
+                (inventory_allocation_enabled() or work_queues_enabled())
+                and list_id not in SYSTEM_LIST_IDS_SET
             )
+            membership_clause = membership_queue_condition("buyers", ENTITY_BUYER, f"${param_idx}")
+            if phase3_inventory:
+                membership_clause = f"({membership_clause} OR buyers.original_campaign_list_id = ${param_idx})"
+            where_clauses.append(membership_clause)
             list_param_idx = param_idx
             params.append(list_id)
             param_idx += 1
+            if phase3_inventory:
+                where_clauses.append(available_sql("buyer", "buyers"))
 
         if relationship_status:
             try:

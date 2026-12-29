@@ -224,19 +224,37 @@ class AnalyticsService:
 
         # Leads claimed: leads in lists the operator claimed inside the window
         # (claim = list-level; claimed_at is the current claim's timestamp).
-        claim_rows = await self.db.fetch(
-            """
-            SELECT cl.claimed_by_user_id AS operator_id,
-                   COUNT(DISTINCT l.id) AS leads_claimed
-            FROM campaign_lists cl
-            JOIN leads l ON l.list_id = cl.id AND l.deleted_at IS NULL
-            WHERE cl.claimed_by_user_id = ANY($1)
-              AND cl.deleted_at IS NULL
-              AND cl.claimed_at >= $2 AND cl.claimed_at < $3
-            GROUP BY cl.claimed_by_user_id
-            """,
-            op_ids, start, end,
-        )
+        # Phase 3: when shared inventory allocation is enabled, claims are
+        # retired and the legacy `leads_claimed` metric is sourced from the
+        # allocation ledger (lead allocations in the period).
+        from core.feature_flags import inventory_allocation_enabled
+        if inventory_allocation_enabled():
+            claim_rows = await self.db.fetch(
+                """
+                SELECT wa.allocated_to_operator_id AS operator_id,
+                       COUNT(DISTINCT wa.entity_id) AS leads_claimed
+                FROM work_allocations wa
+                WHERE wa.entity_type = 'lead'
+                  AND wa.allocated_to_operator_id = ANY($1)
+                  AND wa.allocated_at >= $2 AND wa.allocated_at < $3
+                GROUP BY wa.allocated_to_operator_id
+                """,
+                op_ids, start, end,
+            )
+        else:
+            claim_rows = await self.db.fetch(
+                """
+                SELECT cl.claimed_by_user_id AS operator_id,
+                       COUNT(DISTINCT l.id) AS leads_claimed
+                FROM campaign_lists cl
+                JOIN leads l ON l.list_id = cl.id AND l.deleted_at IS NULL
+                WHERE cl.claimed_by_user_id = ANY($1)
+                  AND cl.deleted_at IS NULL
+                  AND cl.claimed_at >= $2 AND cl.claimed_at < $3
+                GROUP BY cl.claimed_by_user_id
+                """,
+                op_ids, start, end,
+            )
 
         calls_by_username = {r["operator_id"]: r for r in call_rows}
         conv_by_username = {r["operator_id"]: r["leads_converted"] for r in conversion_rows}

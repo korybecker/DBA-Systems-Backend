@@ -413,36 +413,53 @@ async def inspect_queue_eligibility(
         DIALER_QUEUES,
         FOLLOW_UP_HORIZON_DAYS,
         count_queue,
+        decode_work_queue_key,
         is_work_queue_key,
-        normalize_queue_name,
     )
     if is_work_queue_key(list_id):
-        q = normalize_queue_name(list_id)
+        q, encoded_filters = decode_work_queue_key(list_id)
         if q not in DIALER_QUEUES:
             raise ValueError("This work queue is not a Power Dialer queue.")
-        if mode_norm != QUEUE_MODE_MINE:
-            raise ValueError("Personal work queues inspect only in My Queue mode.")
+        if mode_norm not in (QUEUE_MODE_MINE, QUEUE_MODE_COVERAGE):
+            raise ValueError("Personal work queues inspect only in My Queue or authorized Coverage mode.")
+        merged_filters = {**(encoded_filters or {}), **((filters or {}) if isinstance(filters, dict) else {})}
         now = datetime.now(timezone.utc)
         horizon_iso = (now + timedelta(days=FOLLOW_UP_HORIZON_DAYS)).isoformat()
+        queue_operator = target_owner_id or operator_id or ""
         async with transaction(db) as conn:
             scope_total = await count_queue(
                 conn, entity=etype, queue=q, organization_id=org,
-                operator_id=target_owner_id or operator_id or "",
+                operator_id=queue_operator,
                 now_iso=now.isoformat(), horizon_iso=horizon_iso, ready_only=False,
+                filters=merged_filters or None,
             )
             eligible = await count_queue(
                 conn, entity=etype, queue=q, organization_id=org,
-                operator_id=target_owner_id or operator_id or "",
+                operator_id=queue_operator,
                 now_iso=now.isoformat(), horizon_iso=horizon_iso, ready_only=True,
+                filters=merged_filters or None,
             )
         summary = _empty_summary(etype, mode_norm, list_id, ad_hoc)
+        single = bool(merged_filters.get("entity_ids"))
+        if single and scope_total == 0:
+            excluded = {"selected_contact_unavailable": 1}
+            reason = "selected_contact_unavailable"
+            reason_label = "The selected contact is no longer in this queue or is temporarily blocked."
+        elif scope_total > eligible:
+            excluded = {"other": scope_total - eligible}
+            reason = "other"
+            reason_label = "temporarily unavailable, held or inside the retry window"
+        else:
+            excluded = {}
+            reason = None
+            reason_label = None
         summary.update({
             "scope_total": scope_total,
             "eligible_count": eligible,
             "eligible_available_count": eligible,
-            "excluded": ({"other": scope_total - eligible} if scope_total > eligible else {}),
-            "dominant_reason": "other" if scope_total > eligible else None,
-            "dominant_reason_label": "temporarily unavailable, held or inside retry window" if scope_total > eligible else None,
+            "excluded": excluded,
+            "dominant_reason": reason,
+            "dominant_reason_label": reason_label,
         })
         return summary
     async with transaction(db) as conn:
@@ -507,9 +524,37 @@ async def revalidate_campaign_dispatch(
     if not entity_type or not entity_id:
         return {"allowed": True, "reason": None, "detail": None}
     etype = _normalize_entity_type(entity_type)
+    from core.feature_flags import inventory_allocation_enabled, work_queues_enabled
+    from work.queues import (
+        FOLLOW_UP_HORIZON_DAYS,
+        contact_matches_work_queue,
+        decode_work_queue_key,
+        is_work_queue_key,
+    )
+
     qmode = (queue_mode or "").strip().lower() or None
     if qmode == "coverage":
         qmode = QUEUE_MODE_COVERAGE
+    phase3_active = inventory_allocation_enabled() or work_queues_enabled()
+    if phase3_active and (qmode is not None or queue_list_id):
+        if not is_work_queue_key(queue_list_id):
+            return {
+                "allowed": False,
+                "reason": "legacy_queue_retired",
+                "detail": "Campaign and ad hoc queue dialing is disabled. Pull contacts in Shared Inventory or use Direct Call / authorized callback return.",
+            }
+        if not work_queues_enabled():
+            return {
+                "allowed": False,
+                "reason": "work_queues_disabled",
+                "detail": "Personal work queues are currently disabled.",
+            }
+        if qmode == QUEUE_MODE_SHARED:
+            return {
+                "allowed": False,
+                "reason": "work_queue_changed",
+                "detail": "Shared queue dialing is disabled; use Work Queue or Call Again.",
+            }
     table = {"lead": "leads", "agent": "agents", "buyer": "buyers"}[etype]
     async with transaction(db) as conn:
         row = await conn.fetchrow(f"SELECT * FROM {table} WHERE id = $1", entity_id)
@@ -582,31 +627,65 @@ async def revalidate_campaign_dispatch(
                     return {"allowed": False, "reason": "ownership_changed", "detail": "Ownership changed after this prospect was queued for coverage."}
 
         # Phase 3 synthetic work queues validate the shared dynamic predicate
-        # (including Call Again retry exemption, No Answer window/cap, retry).
-        from work.queues import (
-            FOLLOW_UP_HORIZON_DAYS,
-            contact_matches_work_queue,
-            is_work_queue_key,
-            normalize_queue_name,
-        )
+        # (including Call Again retry exemption, No Answer window/cap, filters)
+        # plus final buyer/commitment eligibility.
         if is_work_queue_key(queue_list_id):
             now_dt = datetime.now(timezone.utc)
+            from work.queues import WorkQueueScopeError, decode_work_queue_key
+
+            try:
+                queue_name_key, encoded_filters = decode_work_queue_key(queue_list_id)
+            except WorkQueueScopeError as exc:
+                return {
+                    "allowed": False,
+                    "reason": "invalid_scope",
+                    "detail": str(exc),
+                }
+            queue_operator = (
+                queue_owner_operator_id if qmode == QUEUE_MODE_COVERAGE else operator_id
+            ) or operator_id or ""
+            parked = await conn.fetchval(
+                "SELECT 1 FROM contact_work_state WHERE entity_type=$1 AND entity_id=$2 AND parked_at IS NOT NULL LIMIT 1",
+                etype, str(entity_id),
+            )
+            if parked:
+                return {
+                    "allowed": False,
+                    "reason": "parked",
+                    "detail": "This contact is parked. Unpark it from My Work before dialing.",
+                }
             matched = await contact_matches_work_queue(
                 conn,
-                queue=normalize_queue_name(queue_list_id or ""),
+                queue=queue_name_key,
                 entity=etype,
                 entity_id=str(entity_id),
                 organization_id=organization_id,
-                operator_id=str(operator_id or ""),
+                operator_id=str(queue_operator),
                 now_iso=now_dt.isoformat(),
                 horizon_iso=(now_dt + timedelta(days=FOLLOW_UP_HORIZON_DAYS)).isoformat(),
+                filters=encoded_filters or None,
             )
             if not matched:
                 return {
                     "allowed": False,
                     "reason": "work_queue_changed",
-                    "detail": "This contact no longer matches the personal work queue.",
+                    "detail": "This contact no longer matches the selected work queue or filter scope.",
                 }
+            if etype == "buyer":
+                if str(row.get("qualification_status") or "unqualified") == "disqualified":
+                    return {"allowed": False, "reason": "buyer_disqualified", "detail": "The buyer's qualification status was set to disqualified after queueing."}
+                availability = str(row.get("purchasing_availability") or "")
+                if availability == "temporarily_paused":
+                    return {"allowed": False, "reason": "buyer_paused", "detail": "The buyer was temporarily paused after queueing."}
+                if availability == "no_longer_buying":
+                    return {"allowed": False, "reason": "no_longer_buying", "detail": "The buyer is no longer buying."}
+            event_col = {"lead": "lead_id", "agent": "agent_id", "buyer": "buyer_id"}[etype]
+            pending_event = await conn.fetchval(
+                f"SELECT 1 FROM events WHERE {event_col} = $1 AND deleted_at IS NULL AND LOWER(COALESCE(status,''))='pending' LIMIT 1",
+                str(entity_id),
+            )
+            if pending_event:
+                return {"allowed": False, "reason": "pending_commitment", "detail": "A pending scheduled follow-up now blocks ordinary outreach for this contact."}
 
         # Hard DNC/suppression/consent check via central eligibility.
         eligibility = CommunicationEligibilityService(conn)

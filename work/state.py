@@ -56,7 +56,72 @@ async def _ensure_state_row(conn, entity_type: str, entity_id: str, organization
     )
 
 
-async def _recompute_state_from_ledger(conn, entity_type: str, entity_id: str, now: str) -> dict:
+async def _materialize_legacy_ledger(conn, entity_type: str, entity_id: str, now: str) -> int:
+    """Preserve pre-ledger attempts/outcomes when initializing work_state_call_events.
+
+    Returns the number of historical ledger rows created (0 if ledger already
+    has rows or the work-state row carries no historical contribution).
+    """
+    existing = await conn.fetchval(
+        "SELECT COUNT(*) FROM work_state_call_events WHERE entity_type = $1 AND entity_id = $2",
+        entity_type, entity_id,
+    )
+    if int(existing or 0) > 0:
+        return 0
+    state = await conn.fetchrow(
+        "SELECT * FROM contact_work_state WHERE entity_type = $1 AND entity_id = $2",
+        entity_type, entity_id,
+    )
+    if not state:
+        return 0
+    count = int(state.get("no_contact_attempt_count") or 0)
+    last_outcome = state.get("last_completed_outcome")
+    last_at = (
+        state.get("last_completed_attempt_at")
+        or state.get("first_outreach_completed_at")
+        or state.get("updated_at")
+        or now
+    )
+    first_at = state.get("first_outreach_completed_at") or last_at
+    events: list[tuple[str, int]] = []
+    if count > 0:
+        if last_outcome in NO_CONTACT_OUTCOMES:
+            for _ in range(max(0, count - 1)):
+                events.append(("no_answer", 1))
+            events.append((last_outcome, 1))
+        else:
+            for _ in range(count):
+                events.append(("no_answer", 1))
+            if last_outcome:
+                events.append((last_outcome, 0))
+    elif last_outcome:
+        events.append((last_outcome, 0))
+    if not events:
+        return 0
+    created = 0
+    for idx, (outcome, counted) in enumerate(events):
+        completed_at = first_at if idx == 0 and count > 1 else last_at
+        result = await conn.execute(
+            """
+            INSERT INTO work_state_call_events (
+                id, source_key, source_call_log_id, organization_id, entity_type,
+                entity_id, outcome, counted_no_contact, completed_at, created_at, updated_at
+            ) VALUES ($1,$2,NULL,$3,$4,$5,$6,$7,$8,$9,$9)
+            ON CONFLICT (source_key) DO NOTHING
+            """,
+            str(uuid.uuid4()),
+            f"legacy-state:{entity_type}:{entity_id}:{idx}",
+            state.get("organization_id"),
+            entity_type, entity_id, outcome, counted, completed_at, now,
+        )
+        if result.endswith(" 1"):
+            created += 1
+    return created
+
+
+async def _recompute_state_from_ledger(
+    conn, entity_type: str, entity_id: str, now: str, *, reset_if_empty: bool = False
+) -> dict:
     rows = await conn.fetch(
         """
         SELECT outcome, counted_no_contact, completed_at
@@ -67,7 +132,26 @@ async def _recompute_state_from_ledger(conn, entity_type: str, entity_id: str, n
         entity_type, entity_id,
     )
     if not rows:
-        return {}
+        if reset_if_empty:
+            await conn.execute(
+                """
+                UPDATE contact_work_state
+                SET first_outreach_completed_at = NULL,
+                    last_completed_attempt_at = NULL,
+                    last_completed_outcome = NULL,
+                    no_contact_attempt_count = 0,
+                    updated_at = $3
+                WHERE entity_type = $1 AND entity_id = $2
+                """,
+                entity_type, entity_id, now,
+            )
+        return {
+            "first_outreach_completed_at": None,
+            "last_completed_attempt_at": None,
+            "last_completed_outcome": None,
+            "no_contact_attempt_count": 0,
+            "capped": False,
+        }
     no_contact_count = sum(1 for r in rows if r["counted_no_contact"])
     first_at = min(r["completed_at"] for r in rows)
     last_row = rows[0]
@@ -115,6 +199,7 @@ async def _record_completed_event(
 ) -> dict:
     now = _now()
     await _ensure_state_row(conn, entity_type, entity_id, organization_id, now)
+    await _materialize_legacy_ledger(conn, entity_type, entity_id, now)
     await conn.execute(
         """
         INSERT INTO work_state_call_events (
@@ -150,6 +235,17 @@ async def record_call_outcome(
     etype = _normalize_entity(entity_type)
     now = _now()
     if outcome == "failed":
+        key = source_key or (f"call:{source_call_log_id}" if source_call_log_id else None)
+        if key:
+            deleted = await conn.fetchval(
+                "DELETE FROM work_state_call_events WHERE source_key = $1 RETURNING id",
+                key,
+            )
+            if deleted:
+                await _ensure_state_row(conn, etype, str(entity_id), organization_id, now)
+                await _recompute_state_from_ledger(
+                    conn, etype, str(entity_id), now, reset_if_empty=True
+                )
         return await record_provider_failure(
             conn, entity_type=etype, entity_id=entity_id,
             organization_id=organization_id, attempted_at=completed_at or now,
@@ -272,6 +368,29 @@ async def set_call_again(
     return dict(row) if row else {}
 
 
+async def clear_call_again(
+    conn, *, entity_type: str, entity_id: str, organization_id: Optional[str],
+    now: Optional[str] = None,
+) -> dict:
+    """Explicitly remove the manual Call Again deferral without touching attempts/history."""
+    etype = _normalize_entity(entity_type)
+    ts = now or _now()
+    await _ensure_state_row(conn, etype, str(entity_id), organization_id, ts)
+    await conn.execute(
+        """
+        UPDATE contact_work_state
+        SET manual_call_again_at = NULL, updated_at = $3
+        WHERE entity_type = $1 AND entity_id = $2
+        """,
+        etype, str(entity_id), ts,
+    )
+    row = await conn.fetchrow(
+        "SELECT * FROM contact_work_state WHERE entity_type = $1 AND entity_id = $2",
+        etype, str(entity_id),
+    )
+    return dict(row) if row else {}
+
+
 async def set_parked(
     conn, *, entity_type: str, entity_id: str, organization_id: Optional[str],
     note: Optional[str] = None, follow_up_at: Optional[str] = None,
@@ -294,6 +413,73 @@ async def set_parked(
         etype, str(entity_id),
     )
     return dict(row) if row else {}
+
+
+async def reconcile_sms_message_work_state(
+    conn,
+    *,
+    message: dict,
+    provider_status: Optional[str] = None,
+    normalized_status: Optional[str] = None,
+    occurred_at: Optional[str] = None,
+) -> dict:
+    """Keep work-state outreach in sync with SMS queued/sent/delivered/failed.
+
+    Only confirmed 1:1 outbound SMS (`origin='manual'`, `is_batch=0`, provider
+    status sent/delivered) contributes. Bulk marketing/automated messages and
+    failed/undelivered sends never consume initial outreach; a previously
+    counted send that later fails is removed from the ledger.
+    """
+    if not message:
+        return {}
+    if str(message.get("direction") or "").lower() != "outbound":
+        return {}
+    if int(message.get("is_batch") or 0) != 0:
+        return {}
+    if str(message.get("origin") or "manual") != "manual":
+        return {}
+    conv = await conn.fetchrow(
+        "SELECT id, organization_id, entity_kind, entity_id FROM sms_conversations WHERE id = $1",
+        message.get("conversation_id"),
+    )
+    if not conv:
+        return {}
+    entity_type = _normalize_entity(conv["entity_kind"]) if conv.get("entity_kind") in (
+        "agent", "buyer", "lead", "prospect"
+    ) else None
+    entity_id = conv.get("entity_id")
+    if not entity_type or not entity_id:
+        return {}
+    raw = str(provider_status or message.get("provider_status") or "").strip().lower()
+    norm = str(normalized_status or message.get("status") or "").strip().lower()
+    confirmed = raw in ("sent", "delivered") and norm in ("sent", "delivered")
+    source_key = f"sms-out:{message['id']}"
+    if confirmed:
+        ts = occurred_at or message.get("status_updated_at") or message.get("created_at") or _now()
+        return await _record_completed_event(
+            conn,
+            entity_type=entity_type,
+            entity_id=str(entity_id),
+            organization_id=message.get("organization_id") or conv.get("organization_id"),
+            outcome="sms_outreach",
+            completed_at=ts,
+            source_key=source_key,
+        )
+    # Failed/undelivered/queued/accepted: ensure no outreach contribution.
+    deleted = await conn.fetchval(
+        "DELETE FROM work_state_call_events WHERE source_key = $1 RETURNING id",
+        source_key,
+    )
+    if not deleted:
+        return {}
+    now = _now()
+    await _ensure_state_row(
+        conn, entity_type, str(entity_id),
+        message.get("organization_id") or conv.get("organization_id"), now,
+    )
+    return await _recompute_state_from_ledger(
+        conn, entity_type, str(entity_id), now, reset_if_empty=True
+    )
 
 
 async def get_work_state(conn, entity_type: str, entity_id: str) -> Optional[dict]:

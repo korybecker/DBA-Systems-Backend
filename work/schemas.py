@@ -42,10 +42,20 @@ class WorkItem(BaseModel):
     no_contact_attempt_count: int = 0
     inventory_state: Optional[str] = None
     exclusion_reason: Optional[str] = None
+    allocated_at: Optional[str] = None
+    last_attempt_at: Optional[str] = None
+    manual_call_again_at: Optional[str] = None
+    parked_at: Optional[str] = None
+    parked_note: Optional[str] = None
+    parked_follow_up_at: Optional[str] = None
     queue: str
     queue_label: str
     available_to_dial: bool = False
     dialer_key: Optional[str] = None
+    commitment_label: Optional[str] = None
+    commitment_type: Optional[str] = None
+    commitment_due_at: Optional[str] = None
+    commitment_action_url: Optional[str] = None
 
 
 class WorkListResponse(BaseModel):

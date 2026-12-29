@@ -1833,6 +1833,21 @@ class PostCallService:
                 """,
                 call_id, outcome, now, actor_id, LEGACY_DISPOSITION_MIRROR.get(outcome),
             )
+            # Phase 3 correction: reconcile the canonical call ledger so
+            # corrected outcomes update last outcome/retry counts chronologically.
+            if contact_type and contact_id:
+                from work.state import record_call_outcome
+
+                await record_call_outcome(
+                    conn,
+                    entity_type=contact_type,
+                    entity_id=str(contact_id),
+                    organization_id=org,
+                    outcome=outcome,
+                    source_call_log_id=str(call_id),
+                    source_key=f"call:{call_id}",
+                    completed_at=call.get("created_at") or now,
+                )
 
             meaningful_id = None
             meaningful_created = False
@@ -1960,6 +1975,27 @@ class PostCallService:
                     "business_outcome": call.get("business_outcome"),
                 }
             if call.get("business_outcome"):
+                # Heal work state for automatic outcomes recorded before the
+                # canonical ledger existed; idempotent by call_logs id.
+                if call.get("business_outcome_source") != "employee":
+                    existing_ct = (
+                        "lead" if call.get("lead_id") else
+                        "agent" if call.get("agent_id") else
+                        "buyer" if call.get("buyer_id") else None
+                    )
+                    existing_cid = call.get("lead_id") or call.get("agent_id") or call.get("buyer_id")
+                    if existing_ct and existing_cid and call.get("business_outcome") in TECHNICAL_OUTCOMES:
+                        from work.state import record_call_outcome
+                        await record_call_outcome(
+                            conn,
+                            entity_type=existing_ct,
+                            entity_id=str(existing_cid),
+                            organization_id=call.get("organization_id"),
+                            outcome=call["business_outcome"],
+                            source_call_log_id=str(call["id"]),
+                            source_key=f"call:{call['id']}",
+                            completed_at=call.get("created_at"),
+                        )
                 return {
                     "status": "already_recorded",
                     "call_id": call["id"],
@@ -1980,11 +2016,38 @@ class PostCallService:
                 """,
                 call["id"], outcome, source, now, LEGACY_DISPOSITION_MIRROR.get(outcome),
             )
+            # Phase 3 correction: all automatic technical outcomes (including
+            # busy/voicemail/no_answer/failed) feed the canonical call-ledger
+            # work state exactly once using the call_logs id as source key.
+            contact_type = (
+                "lead" if call.get("lead_id") else
+                "agent" if call.get("agent_id") else
+                "buyer" if call.get("buyer_id") else None
+            )
+            contact_id = (
+                call.get("lead_id") or call.get("agent_id") or call.get("buyer_id")
+            )
+            if contact_type and contact_id:
+                from work.state import record_call_outcome
+
+                await record_call_outcome(
+                    conn,
+                    entity_type=contact_type,
+                    entity_id=str(contact_id),
+                    organization_id=call.get("organization_id"),
+                    outcome=outcome,
+                    source_call_log_id=str(call["id"]),
+                    source_key=f"call:{call['id']}",
+                    completed_at=call.get("created_at") or now,
+                )
+
             mechanics_applied = False
             call_context = call.get("call_context") or "direct"
             valid_context = call_context if call_context in CALL_CONTEXTS else "direct"
+            from core.feature_flags import work_queues_enabled
             if (
                 apply_queue_mechanics
+                and not work_queues_enabled()
                 and valid_context == "queue"
                 and outcome in QUEUE_OUTCOMES
             ):

@@ -18,6 +18,7 @@ from lists.service import (
     AlreadyClaimedError,
     ClaimLimitReachedError,
     ClaimRetiredError,
+    ListArchiveBlockedError,
     ScopeForbiddenError,
     NotClaimOwnerError,
     SystemListProtectedError,
@@ -294,6 +295,17 @@ async def delete_list(
                 error_type="https://dba-system.example.com/errors/forbidden",
                 title="Forbidden",
                 detail="System lists are shared infrastructure and cannot be deleted.",
+                instance=f"/api/lists/{list_id}",
+            ),
+        )
+    except ListArchiveBlockedError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=create_problem_detail(
+                status_code=409,
+                error_type="https://dba-system.example.com/errors/archive-blocked",
+                title="Campaign Has Available Inventory",
+                detail=str(e),
                 instance=f"/api/lists/{list_id}",
             ),
         )

@@ -35,7 +35,8 @@ from work.queues import (
     queue_key,
     summary_counts,
 )
-from work.state import set_call_again, set_parked
+from work.commitments import collect_commitments
+from work.state import clear_call_again, set_call_again, set_parked
 
 
 class WorkDisabledError(Exception):
@@ -127,6 +128,16 @@ class WorkService:
         page: int = 1,
         per_page: int = 50,
         target_operator_id: Optional[str] = None,
+        search: Optional[str] = None,
+        market: Optional[str] = None,
+        campaign_id: Optional[str] = None,
+        source: Optional[str] = None,
+        method: Optional[str] = None,
+        status: Optional[str] = None,
+        outcome: Optional[str] = None,
+        readiness: Optional[str] = None,
+        sort: Optional[str] = None,
+        direction: Optional[str] = None,
     ) -> dict:
         self._require_enabled()
         domain = normalize_domain(domain)
@@ -138,18 +149,29 @@ class WorkService:
         page = max(1, int(page or 1))
         per_page = min(max(1, int(per_page or 50)), 100)
         now = _now()
-        ids, total = await list_queue_contact_ids(
-            self.db,
-            entity=domain,
-            queue=q,
-            organization_id=current_user.get("organization_id"),
-            operator_id=target,
-            now_iso=now.isoformat(),
-            horizon_iso=(now + timedelta(days=FOLLOW_UP_HORIZON_DAYS)).isoformat(),
-            page=page,
-            per_page=per_page,
-            ready_only=(q == "work_queue"),
-        )
+        org = current_user.get("organization_id")
+        meta_by_entity: dict[str, dict] = {}
+        if q in ("followups_due", "overdue"):
+            commitment_result = await collect_commitments(
+                self.db, entity=domain, organization_id=org,
+                operator_id=target, now=now,
+            )
+            rows_meta = commitment_result["overdue" if q == "overdue" else "due"]
+            ids = [r["entity_id"] for r in rows_meta]
+            meta_by_entity = {r["entity_id"]: r for r in rows_meta}
+        else:
+            ids, _total = await list_queue_contact_ids(
+                self.db,
+                entity=domain,
+                queue=q,
+                organization_id=org,
+                operator_id=target,
+                now_iso=now.isoformat(),
+                horizon_iso=(now + timedelta(days=FOLLOW_UP_HORIZON_DAYS)).isoformat(),
+                page=1,
+                per_page=100000,
+                ready_only=(q == "work_queue"),
+            )
         items: list[dict] = []
         if ids:
             base = contact_row_sql(domain, "c")
@@ -165,6 +187,7 @@ class WorkService:
                 owner_name = " ".join(
                     p for p in [row.get("owner_first_name"), row.get("owner_last_name")] if p
                 ).strip() or row.get("owner_username")
+                meta = meta_by_entity.get(cid) or {}
                 items.append({
                     "id": row["id"],
                     "name": row.get("name"),
@@ -185,18 +208,116 @@ class WorkService:
                     "no_contact_attempt_count": int(row.get("no_contact_attempt_count") or 0),
                     "inventory_state": row.get("inventory_state"),
                     "exclusion_reason": row.get("exclusion_reason"),
+                    "allocated_at": row.get("allocated_at"),
+                    "last_attempt_at": (
+                        row.get("last_attempt_at")
+                        or row.get("last_completed_attempt_at")
+                        or row.get("first_outreach_completed_at")
+                    ),
+                    "manual_call_again_at": row.get("manual_call_again_at"),
+                    "parked_at": row.get("parked_at"),
+                    "parked_note": row.get("parked_note"),
+                    "parked_follow_up_at": row.get("parked_follow_up_at"),
                     "queue": q,
                     "queue_label": QUEUE_LABELS[q],
                     "available_to_dial": q in DIALER_QUEUES,
                     "dialer_key": queue_key(q) if q in DIALER_QUEUES else None,
+                    "commitment_label": meta.get("label"),
+                    "commitment_type": meta.get("commitment_type"),
+                    "commitment_due_at": (
+                        meta.get("due_at").isoformat() if meta.get("due_at") else None
+                    ),
+                    "commitment_action_url": meta.get("action_url"),
                 })
+
+        # Server-side filtering (also used by scoped Power Dialer launch).
+        def _norm(v: Optional[str]) -> str:
+            return (v or "").strip().lower()
+
+        search_l = _norm(search)
+        search_digits = "".join(ch for ch in (search or "") if ch.isdigit())
+        market_l = _norm(market)
+        campaign_l = _norm(campaign_id)
+        source_l = _norm(source)
+        method_l = _norm(method)
+        status_l = _norm(status)
+        outcome_l = _norm(outcome)
+        readiness_l = _norm(readiness)
+        filtered: list[dict] = []
+        for item in items:
+            if search_l:
+                name_ok = search_l in _norm(item.get("name"))
+                email_ok = search_l in _norm(item.get("email"))
+                phone_digits = "".join(ch for ch in str(item.get("phone") or "") if ch.isdigit())
+                phone_ok = bool(search_digits) and search_digits in phone_digits
+                if not (name_ok or email_ok or phone_ok):
+                    continue
+            if market_l:
+                city = _norm(item.get("city"))
+                state = _norm(item.get("state"))
+                combined = f"{city}, {state}".strip(", ")
+                if market_l not in (city, state, combined) and market_l not in combined:
+                    continue
+            if campaign_l and _norm(item.get("original_campaign_list_id")) != campaign_l:
+                continue
+            if source_l and _norm(item.get("acquisition_source")) != source_l:
+                continue
+            if method_l and _norm(item.get("acquisition_method")) != method_l:
+                continue
+            if status_l and _norm(item.get("status")) != status_l:
+                continue
+            if outcome_l:
+                current_outcome = _norm(item.get("last_completed_outcome"))
+                if outcome_l == "none":
+                    if current_outcome:
+                        continue
+                elif current_outcome != outcome_l:
+                    continue
+            if readiness_l:
+                is_blocked = bool(item.get("exclusion_reason"))
+                if readiness_l == "ready" and is_blocked:
+                    continue
+                if readiness_l == "blocked" and not is_blocked:
+                    continue
+            filtered.append(item)
+
+        sort_key = _norm(sort)
+        reverse = _norm(direction) == "desc"
+        if sort_key == "allocation_date":
+            filtered.sort(
+                key=lambda i: (i.get("allocated_at") is None, i.get("allocated_at") or "", i["id"]),
+                reverse=reverse,
+            )
+        elif sort_key == "last_attempt":
+            filtered.sort(
+                key=lambda i: (i.get("last_attempt_at") is None, i.get("last_attempt_at") or "", i["id"]),
+                reverse=reverse,
+            )
+        elif sort_key == "readiness":
+            filtered.sort(
+                key=lambda i: (bool(i.get("exclusion_reason")), _norm(i.get("name")), i["id"]),
+                reverse=reverse,
+            )
+        elif sort_key == "due":
+            filtered.sort(
+                key=lambda i: (i.get("commitment_due_at") is None, i.get("commitment_due_at") or "", i["id"]),
+                reverse=reverse,
+            )
+        elif sort_key == "name":
+            filtered.sort(key=lambda i: (_norm(i.get("name")), i["id"]), reverse=reverse)
+        elif reverse:
+            filtered.reverse()
+
+        total = len(filtered)
+        start = (page - 1) * per_page
+        paged = filtered[start:start + per_page]
         return {
             "domain": domain,
             "operator_id": target,
             "queue": q,
             "queue_label": QUEUE_LABELS[q],
             "dialer_queue_key": queue_key(q) if q in DIALER_QUEUES else None,
-            "items": items,
+            "items": paged,
             "total": int(total),
             "page": page,
             "per_page": per_page,
@@ -234,6 +355,16 @@ class WorkService:
         ctx = await self._authorize_contact_action(current_user, domain, entity_id)
         async with transaction(self.db) as conn:
             state = await set_call_again(
+                conn, entity_type=ctx["domain"], entity_id=entity_id,
+                organization_id=ctx["organization_id"],
+            )
+        return {"entity_type": ctx["domain"], "entity_id": entity_id, "work_state": state}
+
+    async def clear_call_again_contact(self, *, current_user: dict, domain: str, entity_id: str) -> dict:
+        self._require_enabled()
+        ctx = await self._authorize_contact_action(current_user, domain, entity_id)
+        async with transaction(self.db) as conn:
+            state = await clear_call_again(
                 conn, entity_type=ctx["domain"], entity_id=entity_id,
                 organization_id=ctx["organization_id"],
             )

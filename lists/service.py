@@ -61,6 +61,10 @@ class ClaimRetiredError(Exception):
     """Raised when a claim write is attempted while Phase 3 allocation is on."""
 
 
+class ListArchiveBlockedError(Exception):
+    """Raised when archiving would orphan available shared inventory."""
+
+
 class DuplicateListNameError(Exception):
     """Raised when a live list with the same name already exists in scope."""
 
@@ -405,6 +409,25 @@ class ListClaimService:
                 # Phase 3: normal deletion is replaced by archiving. Contacts,
                 # ownership, memberships and acquisition history stay attached.
                 if inventory_allocation_enabled():
+                    from inventory.eligibility import ENTITY_CONFIG, available_sql
+
+                    domain = {"AGENT": "agent", "BUYER": "buyer", "PROSPECT": "lead"}.get(
+                        str(lst.get("list_type") or "").upper(), "lead"
+                    )
+                    cfg = ENTITY_CONFIG[domain]
+                    available = await conn.fetchval(
+                        f"""
+                        SELECT COUNT(*) FROM {cfg['table']} c
+                        WHERE c.deleted_at IS NULL
+                          AND (c.original_campaign_list_id = $1 OR c.list_id = $1)
+                          AND {available_sql(domain, 'c')}
+                        """,
+                        list_id,
+                    ) or 0
+                    if int(available) > 0:
+                        raise ListArchiveBlockedError(
+                            f"Cannot archive while {available} contacts remain available to pull. Allocate them first."
+                        )
                     await conn.execute(
                         """
                         UPDATE campaign_lists

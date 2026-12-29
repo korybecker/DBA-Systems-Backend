@@ -889,17 +889,38 @@ class DialerQueueService:
         ttl_seconds: Optional[int] = None,
     ) -> Optional[dict]:
         """Atomically reserve and return the next eligible contact, or None."""
-        from core.feature_flags import inventory_allocation_enabled
+        from core.feature_flags import (
+            inventory_allocation_enabled,
+            work_queues_enabled,
+        )
+        from work.queues import decode_work_queue_key, is_work_queue_key
+
         etype = _normalize_entity_type(entity_type)
         mode_norm = (mode or QUEUE_MODE_SHARED).strip().lower()
-        if inventory_allocation_enabled() and mode_norm == QUEUE_MODE_SHARED and not ad_hoc:
-            raise ValueError(
-                "Shared dialing has been replaced by persistent allocation. Pull contacts into My Work Queue from Shared Inventory."
-            )
+        phase3_active = inventory_allocation_enabled() or work_queues_enabled()
         if mode_norm == "coverage":
             mode_norm = QUEUE_MODE_COVERAGE
         if mode_norm not in VALID_MODES:
             raise ValueError("mode must be shared, mine, or owner")
+        if phase3_active:
+            if ad_hoc:
+                raise ValueError(
+                    "Ad hoc queue dialing is disabled. Use Direct Call for an intentional one-off call or work contacts from My Work."
+                )
+            if not list_id or not is_work_queue_key(list_id):
+                raise ValueError(
+                    "Campaign queues are managed through Shared Inventory and My Work. Pull contacts or use an authorized direct/callback call."
+                )
+            if not work_queues_enabled():
+                raise ValueError("Personal work queues are currently disabled.")
+            if mode_norm == QUEUE_MODE_SHARED:
+                raise ValueError(
+                    "Shared dialing has been replaced by persistent allocation. Pull contacts into My Work Queue from Shared Inventory."
+                )
+        elif inventory_allocation_enabled() and mode_norm == QUEUE_MODE_SHARED and not ad_hoc:
+            raise ValueError(
+                "Shared dialing has been replaced by persistent allocation. Pull contacts into My Work Queue from Shared Inventory."
+            )
         if not ad_hoc and not list_id:
             raise ValueError("list_id is required for list-based shared queues")
         if not ad_hoc and _is_legacy_callback_list(list_id):
@@ -955,18 +976,22 @@ class DialerQueueService:
                 select_next_work_queue_contact,
             )
             if is_work_queue_key(list_id):
-                if mode_norm != QUEUE_MODE_MINE:
-                    raise ValueError("Personal work queues dial only in My Queue mode.")
+                if mode_norm not in (QUEUE_MODE_MINE, QUEUE_MODE_COVERAGE):
+                    raise ValueError("Personal work queues dial only in My Queue or authorized Coverage mode.")
+                queue_name_key, encoded_filters = decode_work_queue_key(list_id)
+                merged_filters = {**(encoded_filters or {}), **((filters or {}) if isinstance(filters, dict) else {})}
+                queue_owner_id = target_owner_id or operator_id
                 horizon_iso = (now + timedelta(days=FOLLOW_UP_HORIZON_DAYS)).isoformat()
                 contact = await select_next_work_queue_contact(
                     conn,
-                    queue=list_id,
+                    queue=queue_name_key,
                     entity=etype,
                     organization_id=organization_id,
-                    operator_id=operator_id,
+                    operator_id=queue_owner_id,
                     exclude_ids=exclude,
                     now_iso=now_iso,
                     horizon_iso=horizon_iso,
+                    filters=merged_filters or None,
                 )
             elif etype == ENTITY_TYPE_LEAD:
                 contact = await self._select_lead(

@@ -183,7 +183,11 @@ def test_work_state_ledger_failure_cap_and_dynamic_queues(monkeypatch):
                 )
             summary = await work.get_summary(current_user=rep, domain="agent")
             assert summary["counts"]["no_answer"] == 0
-            assert summary["counts"]["needs_followup"] == 1
+            # Both the capped contact and the earlier Productive Conversation
+            # (worked Cold requiring a decision) are visible in Needs Follow-up.
+            assert summary["counts"]["needs_followup"] == 2
+            needs_items = await work.list_items(current_user=rep, domain="agent", queue="needs_followup")
+            assert {i["id"] for i in needs_items["items"]} == {first_id, second_id}
 
             # Manual Call Again is its own queue and retry-exempt.
             third_id = ids[2]

@@ -219,6 +219,15 @@ def test_same_rep_cap_serialization_override_return_and_archive(monkeypatch):
             assert skipped["returned_count"] == 0
             assert skipped["skipped"][0]["reason"] == "already_worked_or_not_eligible"
 
+            # Archiving must not orphan available inventory; it becomes
+            # allowed once no contacts remain available to pull.
+            with pytest.raises(InventoryConflictError):
+                await svc.archive_campaign(current_user=admin, campaign_id=cid, domain="agent", reason="QA")
+            async with pool.acquire() as c:
+                await c.execute(
+                    "UPDATE agents SET do_not_contact = 1 WHERE original_campaign_list_id=$1 AND owner_operator_id IS NULL",
+                    cid,
+                )
             archived = await svc.archive_campaign(current_user=admin, campaign_id=cid, domain="agent", reason="QA")
             assert archived["archived_at"] is not None
             with pytest.raises(InventoryConflictError):

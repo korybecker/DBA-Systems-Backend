@@ -122,6 +122,8 @@ class MockDB:
         self.agents = {}          # id -> row (AMD list routing)
         self.active_call_sessions = {}  # id -> row (browser/customer leg mapping)
         self.call_logs = {}            # call_sid -> row (recording attribution)
+        self.work_states = {}          # (entity_type, entity_id) -> contact_work_state row
+        self.work_call_events = {}     # source_key -> work_state_call_events row
         self.disposition_updates = []  # call_sids flipped to 'No Answer (VM Drop)'
         self.duration_updates = []  # (duration, call_sid) talk-time captures
         self.pruned_lists = []        # market list ids auto-pruned after a move
@@ -437,6 +439,22 @@ class MockDB:
             return None
         if q.startswith("SELECT 1 FROM active_call_sessions"):
             return None
+        if q.startswith("SELECT 1 FROM call_logs"):
+            return None
+        if q.startswith("SELECT id FROM operators WHERE id = $1 OR LOWER(username) = LOWER($1)"):
+            match = self.operators.get(str(params[0]))
+            if match is None:
+                match = next(
+                    (
+                        op for op in self.operators.values()
+                        if str(op.get("username", "")).lower() == str(params[0]).lower()
+                    ),
+                    None,
+                )
+            return {"id": match["id"]} if match else None
+        if q.startswith("SELECT * FROM contact_work_state WHERE entity_type = $1 AND entity_id = $2"):
+            state = self.work_states.get((params[0], params[1]))
+            return dict(state) if state else None
         if q in (
             "SELECT * FROM leads WHERE id = $1",
             "SELECT * FROM agents WHERE id = $1",
@@ -464,6 +482,18 @@ class MockDB:
             return None
         if "contact_reservations" in q or "operator_call_occupancy" in q:
             return None
+        if "SELECT 1 FROM events WHERE" in q:
+            return None
+        if "SELECT 1 FROM contact_work_state WHERE entity_type=$1 AND entity_id=$2 AND parked_at" in q:
+            state = self.work_states.get((params[0], params[1]))
+            return 1 if state and state.get("parked_at") else None
+        if q.startswith("SELECT COUNT(*) FROM work_state_call_events WHERE entity_type = $1 AND entity_id = $2"):
+            return sum(
+                1 for row in self.work_call_events.values()
+                if row.get("entity_type") == params[0] and row.get("entity_id") == params[1]
+            )
+        if q.startswith("DELETE FROM work_state_call_events WHERE source_key = $1"):
+            return "1" if self.work_call_events.pop(str(params[0]), None) else None
         raise AssertionError(f"Unexpected fetchval: {q}")
 
     async def fetch(self, query, *params):
@@ -483,10 +513,86 @@ class MockDB:
             return []
         if q.startswith("SELECT id FROM operators WHERE deleted_at IS NULL"):
             return []
+        if q.startswith("SELECT outcome, counted_no_contact, completed_at FROM work_state_call_events"):
+            events = [
+                row for row in self.work_call_events.values()
+                if row.get("entity_type") == params[0] and row.get("entity_id") == params[1]
+            ]
+            events.sort(
+                key=lambda r: (r.get("completed_at") or "", r.get("updated_at") or "", r.get("id") or ""),
+                reverse=True,
+            )
+            return events
         raise AssertionError(f"Unexpected fetch: {q}")
 
     async def execute(self, query, *params):
         q = " ".join(query.split())
+        if q.startswith("INSERT INTO contact_work_state"):
+            key = (params[0], params[1])
+            if key in self.work_states:
+                return "INSERT 0 0"
+            self.work_states[key] = {
+                "entity_type": params[0],
+                "entity_id": params[1],
+                "organization_id": params[2],
+                "created_at": params[3],
+                "updated_at": params[3],
+                "first_outreach_completed_at": None,
+                "last_completed_attempt_at": None,
+                "last_completed_outcome": None,
+                "no_contact_attempt_count": 0,
+                "last_attempt_at": None,
+            }
+            return "INSERT 0 1"
+        if q.startswith("INSERT INTO work_state_call_events"):
+            row = {
+                "id": params[0],
+                "source_key": params[1],
+                "source_call_log_id": params[2],
+                "organization_id": params[3],
+                "entity_type": params[4],
+                "entity_id": params[5],
+                "outcome": params[6],
+                "counted_no_contact": params[7],
+                "completed_at": params[8],
+                "created_at": params[9],
+                "updated_at": params[9],
+            }
+            self.work_call_events[str(params[1])] = row
+            return "INSERT 0 1"
+        if q.startswith("UPDATE contact_work_state") and "last_completed_outcome = $5" in q:
+            state = self.work_states.get((params[0], params[6]))
+            if state is not None:
+                first_at = state.get("first_outreach_completed_at")
+                state["first_outreach_completed_at"] = (
+                    params[2] if first_at is None or first_at > params[2] else first_at
+                )
+                last_at = state.get("last_completed_attempt_at")
+                state["last_completed_attempt_at"] = (
+                    params[3] if last_at is None or last_at < params[3] else last_at
+                )
+                state["last_completed_outcome"] = params[4]
+                state["no_contact_attempt_count"] = params[5]
+                last_attempt = state.get("last_attempt_at")
+                state["last_attempt_at"] = (
+                    params[3] if last_attempt is None or last_attempt < params[3] else last_attempt
+                )
+                state["updated_at"] = params[1]
+            return "UPDATE 1"
+        if q.startswith("UPDATE contact_work_state") and "last_attempt_at = CASE" in q:
+            state = self.work_states.get((params[0], params[1]))
+            if state is not None:
+                last_attempt = state.get("last_attempt_at")
+                state["last_attempt_at"] = (
+                    params[2] if last_attempt is None or last_attempt < params[2] else last_attempt
+                )
+                state["updated_at"] = params[3]
+            return "UPDATE 1"
+        if q.startswith("UPDATE contact_work_state") and "WHERE entity_type = $1 AND entity_id = $2" in q:
+            state = self.work_states.get((params[0], params[1]))
+            if state is not None:
+                state["updated_at"] = params[-1]
+            return "UPDATE 1"
         if "INSERT INTO organizations" in q and "ON CONFLICT (id) DO UPDATE" in q:
             # params: id, name, created_at, record_bit, auto_bit, message,
             # default_message, sms_numbers_json (None = leave unchanged via
