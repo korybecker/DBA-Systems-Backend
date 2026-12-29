@@ -1,0 +1,43 @@
+"""
+backend/core/feature_flags.py
+
+Process-environment feature flags for Phase 3 production-facing workflows.
+
+Defaults are OFF so deploying code/migrations does not change production
+behaviour. Local `.env.test` enables the flags for QA. Existing Phase 2 legacy
+list/dialer paths stay available for rollback when flags are disabled.
+"""
+
+from __future__ import annotations
+
+import os
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def inventory_allocation_enabled() -> bool:
+    """Shared Inventory allocation, campaign archiving and claim retirement."""
+    return _env_bool("PHASE3_ALLOCATION_ENABLED", False)
+
+
+def work_queues_enabled() -> bool:
+    """Dynamic My Work / relationship / No Answer / Call Again work queues."""
+    return _env_bool("PHASE3_WORK_QUEUES_ENABLED", False)
+
+
+def continuous_allocation_flag_enabled() -> bool:
+    """Master kill-switch for optional continuous-pull allocation."""
+    return _env_bool("PHASE3_CONTINUOUS_ALLOCATION_ENABLED", True)
+
+
+def phase3_flags() -> dict:
+    return {
+        "inventory_allocation": inventory_allocation_enabled(),
+        "work_queues": work_queues_enabled(),
+        "continuous_allocation": continuous_allocation_flag_enabled(),
+    }

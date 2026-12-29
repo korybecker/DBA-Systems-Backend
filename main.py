@@ -63,6 +63,7 @@ from marketing.router import router as marketing_router
 from sourcing.router import router as sourcing_router
 from academy.router import router as academy_router
 from relationships.router import router as relationships_router
+from inventory.router import router as inventory_router
 
 
 # Global database pool for the app
@@ -405,6 +406,7 @@ app.include_router(marketing_router)
 app.include_router(sourcing_router)
 app.include_router(academy_router)
 app.include_router(relationships_router)
+app.include_router(inventory_router)
 
 @app.get("/")
 async def root():

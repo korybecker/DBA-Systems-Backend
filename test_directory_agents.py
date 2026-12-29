@@ -20,13 +20,13 @@ class _FakeAgentService:
     def __init__(self, db):
         self.db = db
 
-    async def get_agent_by_email(self, email, include_deleted=True):
+    async def get_agent_by_email(self, email, include_deleted=True, **kwargs):
         return None
 
-    async def get_agent_by_phone(self, phone):
+    async def get_agent_by_phone(self, phone, **kwargs):
         return None
 
-    async def get_scraped_agent_by_name_and_brokerage(self, name, brokerage):
+    async def get_scraped_agent_by_name_and_brokerage(self, name, brokerage, **kwargs):
         return None
 
     async def create_agent(self, data, organization_id=None, **kwargs):

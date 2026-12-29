@@ -42,6 +42,13 @@ from dialer.service import (
     membership_queue_condition,
     shared_org_visibility_sql,
 )
+from dialer.eligibility_policy import (
+    RETRY_EXEMPT_DISPOSITIONS_SQL as _RETRY_EXEMPT_DISPOSITIONS_SQL,
+    RETRY_EXEMPT_OUTCOMES_SQL as _RETRY_EXEMPT_OUTCOMES_SQL,
+    contact_hold_reason,
+    get_retry_policy,
+    is_retry_exempt_list,
+)
 
 REASON_LABELS = {
     "assigned_to_representative": "assigned to another representative",
@@ -400,8 +407,7 @@ async def inspect_queue_eligibility(
         target_owner_id = operator_id
     elif mode_norm == QUEUE_MODE_COVERAGE:
         target_owner_id = owner_operator_id or operator_id
-    retry_minutes = int(os.getenv("DIALER_RETRY_INTERVAL_MINUTES", "240") or 240)
-    cutoff_iso = (datetime.now(timezone.utc) - timedelta(minutes=max(0, retry_minutes))).isoformat()
+    cutoff_iso = get_retry_policy().cutoff_iso()
     exclude = {str(x) for x in (exclude_ids or []) if x}
     async with transaction(db) as conn:
         if etype == "agent":
@@ -425,41 +431,22 @@ async def inspect_queue_eligibility(
 
 # ── Pre-dispatch campaign revalidation ──────────────────────────────────────
 
-async def _hold_blocks_campaign(conn, *, entity_type: str, entity_id: str, phone: str, org: Optional[str]) -> Optional[dict]:
-    pk = phone_key(phone) if phone else None
-    if response_workflow_enabled() and pk:
-        sms = await conn.fetchrow(
-            """
-            SELECT id FROM communication_obligations
-            WHERE kind = 'message_response' AND state = 'needs_response'
-              AND phone_key = $1
-              AND ($2::TEXT IS NULL OR organization_id = $2 OR organization_id IS NULL)
-            LIMIT 1
-            """,
-            pk, org,
-        )
-        if sms:
-            return {
-                "reason": "sms_hold",
-                "detail": "An inbound text created a Needs Response obligation after this contact was queued.",
-            }
-    if pk:
-        cb = await conn.fetchrow(
-            """
-            SELECT id FROM communication_obligations
-            WHERE kind = 'callback' AND state IN ('needs_callback', 'scheduled')
-              AND phone_key = $1
-              AND ($2::TEXT IS NULL OR organization_id = $2 OR organization_id IS NULL)
-            LIMIT 1
-            """,
-            pk, org,
-        )
-        if cb:
-            return {
-                "reason": "callback_hold",
-                "detail": "A callback hold was created after this contact was queued.",
-            }
-    return None
+async def _hold_blocks_campaign(
+    conn,
+    *,
+    entity_type: str,
+    entity_id: str,
+    phone: str,
+    org: Optional[str],
+) -> Optional[dict]:
+    """Pre-dispatch hold check using the centralized contact-OR-phone rule."""
+    return await contact_hold_reason(
+        conn,
+        entity_type=entity_type,
+        entity_id=str(entity_id),
+        phone=phone or None,
+        organization_id=org,
+    )
 
 
 async def revalidate_campaign_dispatch(
@@ -613,24 +600,25 @@ async def revalidate_campaign_dispatch(
         if active:
             return {"allowed": False, "reason": "active_call_or_reservation", "detail": "This contact already has an active call."}
 
-        # Retry-window recheck when list context is known and not exempt.
-        if queue_list_id and etype in ("agent", "buyer"):
-            exempt = (queue_list_id == "agent-call-again-list" if etype == "agent" else queue_list_id == BUYER_CALL_AGAIN_LIST_ID)
-            if not exempt:
-                cutoff = (datetime.now(timezone.utc) - timedelta(minutes=int(os.getenv("DIALER_RETRY_INTERVAL_MINUTES", "240") or 240))).isoformat()
-                col = "agent_id" if etype == "agent" else "buyer_id"
-                recent = await conn.fetchrow(
-                    f"""
-                    SELECT 1 FROM call_logs
-                    WHERE {col} = $1 AND direction='outbound' AND created_at >= $2
-                      AND COALESCE(disposition,'') NOT IN ('Answered','Call Again','Nurture','Active Deals','Active')
-                      AND COALESCE(business_outcome,'') NOT IN ('brief_contact','productive_conversation','requested_callback','not_interested','do_not_contact','wrong_number')
-                    LIMIT 1
-                    """,
-                    str(entity_id), cutoff,
-                )
-                if recent:
-                    return {"allowed": False, "reason": "retry_restriction", "detail": "A newer call placed this contact inside the retry window."}
+        # Retry-window recheck for ordinary queue dispatch (shared/mine/
+        # coverage/adhoc). Direct/callback callers do not invoke this helper.
+        # Same cutoff and exemptions as queue acquisition and summaries.
+        enforce_retry = (qmode is not None or queue_list_id is not None) and not is_retry_exempt_list(queue_list_id)
+        if enforce_retry:
+            cutoff = get_retry_policy().cutoff_iso()
+            col = {"agent": "agent_id", "buyer": "buyer_id", "lead": "lead_id"}[etype]
+            recent = await conn.fetchrow(
+                f"""
+                SELECT 1 FROM call_logs
+                WHERE {col} = $1 AND direction='outbound' AND created_at >= $2
+                  AND COALESCE(disposition,'') NOT IN ({_RETRY_EXEMPT_DISPOSITIONS_SQL})
+                  AND COALESCE(business_outcome,'') NOT IN ({_RETRY_EXEMPT_OUTCOMES_SQL})
+                LIMIT 1
+                """,
+                str(entity_id), cutoff,
+            )
+            if recent:
+                return {"allowed": False, "reason": "retry_restriction", "detail": "A newer call placed this contact inside the retry window."}
     return {"allowed": True, "reason": None, "detail": None}
 
 
