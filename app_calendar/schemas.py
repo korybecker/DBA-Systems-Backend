@@ -86,6 +86,15 @@ class CalendarDayItem(BaseModel):
     recurrence_canceled_at: Optional[str] = Field(None, description="Set when the whole series is canceled")
     # Phase 4C appointment taxonomy and attribution.
     event_purpose: Optional[str] = Field(None, description="follow_up, appointment, or callback")
+    callback_obligation_id: Optional[str] = Field(
+        None, description="Linked callback obligation id when authorized"
+    )
+    callback_obligation_state: Optional[str] = Field(
+        None, description="Linked callback obligation state when authorized"
+    )
+    callback_scheduled_for: Optional[str] = Field(
+        None, description="Linked callback obligation scheduled time when authorized"
+    )
     booked_by_operator_id: Optional[str] = Field(None, description="Operator UUID who booked the event")
     booked_by_operator_name: Optional[str] = Field(None, description="Display name of booking operator")
     booked_at: Optional[str] = Field(None, description="Booking timestamp")

@@ -1556,7 +1556,7 @@ class ContactTimelineService:
                     performed_by=performed,
                     recorded_by=recorded,
                     context=context,
-                    detail_href=f"/calendar?event={row['id']}",
+                    detail_href=f"/calendar?event={row['id']}&date={str(row.get('event_time') or '')[:10]}",
                     related_events=related,
                     metadata={
                         "purpose": purpose,
@@ -2616,158 +2616,15 @@ class ContactTimelineService:
     async def _upcoming_commitments(
         self, ctx: dict[str, Any], ctype: str, contact_id: str
     ) -> list[dict[str, Any]]:
-        now = _now_iso()
-        items: list[dict[str, Any]] = []
-        # Visible pending calendar events for this contact.
-        pb = _Params([ctx["organization_id"], ctype, contact_id, now])
-        contact_match = (
-            "(($2 = 'lead' AND e.lead_id = $3) OR ($2 = 'agent' AND e.agent_id = $3) "
-            "OR ($2 = 'buyer' AND e.buyer_id = $3))"
+        """Delegate to the Phase 5B canonical commitment projection."""
+        from commitments.service import collect_contact_commitments
+
+        return await collect_contact_commitments(
+            self.db,
+            contact_type=ctype,
+            contact_id=contact_id,
+            context=ctx,
         )
-        visibility = "TRUE"
-        if not ctx["is_admin"]:
-            team_p = pb.add(ctx["team_ids"])
-            un_p = pb.add(str(ctx["username"] or "").lower())
-            visibility = (
-                f"(e.assigned_operator_id IS NULL OR e.assigned_operator_id = ANY({team_p}::TEXT[]) "
-                f"OR LOWER(COALESCE(e.operator_id, '')) = {un_p})"
-            )
-        rows = await self.db.fetch(
-            f"""
-            SELECT e.id, e.event_purpose, e.event_time, e.status, e.assigned_operator_id,
-                   e.operator_id, e.booked_by_operator_id, e.created_at,
-                   COALESCE(NULLIF(TRIM(COALESCE(assignee.first_name, '') || ' ' || COALESCE(assignee.last_name, '')), ''), assignee.username) AS assignee_name
-            FROM events e
-            LEFT JOIN operators assignee ON assignee.id = e.assigned_operator_id
-            WHERE e.organization_id = $1 AND e.deleted_at IS NULL
-              AND {contact_match}
-              AND e.status = 'Pending' AND e.event_time >= $4
-              AND {visibility}
-              AND NOT EXISTS (SELECT 1 FROM communication_obligations o WHERE o.scheduled_event_id = e.id)
-            ORDER BY e.event_time ASC
-            LIMIT 20
-            """,
-            *pb.values,
-        )
-        for raw in rows:
-            row = dict(raw)
-            purpose = row.get("event_purpose") or "follow_up"
-            label = {"appointment": "Appointment", "callback": "Callback", "follow_up": "Follow-up"}.get(purpose, "Commitment")
-            items.append(
-                {
-                    "commitment_id": f"event:{row['id']}",
-                    "commitment_type": purpose,
-                    "status": "scheduled",
-                    "scheduled_for": row.get("event_time"),
-                    "due_at": row.get("event_time"),
-                    "summary": f"{label} scheduled",
-                    "assigned_operator": _operator_ref(row.get("assigned_operator_id") or row.get("operator_id"), row.get("assignee_name")),
-                    "source_entity": "event",
-                    "source_record_id": row["id"],
-                    "detail_href": f"/calendar?event={row['id']}",
-                    "contact": {"type": ctype, "id": contact_id},
-                }
-            )
-        # Open callbacks visible to the viewer.
-        callbacks = await self._fetch_callback_obligations(ctx, ctype, contact_id)
-        for row in callbacks:
-            if row.get("merged_into_obligation_id"):
-                continue
-            if row.get("state") not in ("needs_callback", "scheduled"):
-                continue
-            items.append(
-                {
-                    "commitment_id": f"callback:{row['id']}",
-                    "commitment_type": "callback",
-                    "status": row.get("state"),
-                    "scheduled_for": row.get("scheduled_for") or row.get("scheduled_event_time"),
-                    "due_at": row.get("scheduled_for") or row.get("scheduled_event_time") or row.get("first_required_attention_at"),
-                    "summary": "Callback scheduled" if row.get("state") == "scheduled" else "Callback needed",
-                    "assigned_operator": _operator_ref(row.get("assigned_operator_id"), row.get("assignee_name")),
-                    "source_entity": "communication_obligation",
-                    "source_record_id": row["id"],
-                    "detail_href": f"/calls?obligation={row['id']}",
-                    "contact": {"type": ctype, "id": contact_id},
-                }
-            )
-        # Open SMS response obligations for visible conversations.
-        if ctx["sms_enabled"] and (
-            ctx["allowed_sms_kinds"] is None or SMS_KINDS[ctype] in (ctx["allowed_sms_kinds"] or [])
-        ):
-            conv_map = await self._sms_contact_intervals(ctx, ctype, contact_id)
-            if conv_map:
-                pb2 = _Params([ctx["organization_id"], list(conv_map.keys()), now])
-                rows2 = await self.db.fetch(
-                    """
-                    SELECT o.id, o.state, o.first_required_attention_at, o.assigned_operator_id,
-                           o.created_at, o.conversation_id,
-                           COALESCE(NULLIF(TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')), ''), op.username) AS assignee_name
-                    FROM communication_obligations o
-                    LEFT JOIN operators op ON op.id = o.assigned_operator_id
-                    WHERE o.organization_id = $1 AND o.kind = 'message_response'
-                      AND o.conversation_id = ANY($2::TEXT[])
-                      AND o.state IN ('needs_response', 'awaiting_reply', 'acknowledged')
-                      AND o.merged_into_obligation_id IS NULL
-                    ORDER BY o.first_required_attention_at ASC
-                    LIMIT 20
-                    """,
-                    *pb2.values[:2],
-                )
-                for raw in rows2:
-                    row = dict(raw)
-                    items.append(
-                        {
-                            "commitment_id": f"sms_response:{row['id']}",
-                            "commitment_type": "sms_response",
-                            "status": row.get("state"),
-                            "scheduled_for": None,
-                            "due_at": row.get("first_required_attention_at"),
-                            "summary": "SMS response due",
-                            "assigned_operator": _operator_ref(row.get("assigned_operator_id"), row.get("assignee_name")),
-                            "source_entity": "communication_obligation",
-                            "source_record_id": row["id"],
-                            "detail_href": f"/messages?conversation={row['conversation_id']}",
-                            "contact": {"type": ctype, "id": contact_id},
-                        }
-                    )
-        # Parked review date for the contact (read-only; never unparks).
-        table = CONTACT_TABLES[ctype]
-        owner_col = {
-            "agent": "owner_operator_id",
-            "buyer": "assigned_representative_id",
-            "lead": "assigned_representative_id",
-        }[ctype]
-        parked = await self.db.fetchrow(
-            f"""
-            SELECT c.parked_at, c.parked_follow_up_at, c.parked_note,
-                   {owner_col} AS owner_id
-            FROM contact_work_state c
-            JOIN {table} t ON t.id = c.entity_id
-            WHERE c.entity_type = $1 AND c.entity_id = $2
-              AND (c.organization_id = $3 OR t.organization_id = $3)
-              AND c.parked_follow_up_at IS NOT NULL
-            """,
-            ctype, contact_id, ctx["organization_id"],
-        )
-        if parked:
-            row = dict(parked)
-            items.append(
-                {
-                    "commitment_id": f"parked:{ctype}:{contact_id}",
-                    "commitment_type": "parked_review",
-                    "status": "scheduled",
-                    "scheduled_for": row.get("parked_follow_up_at"),
-                    "due_at": row.get("parked_follow_up_at"),
-                    "summary": "Parked contact review",
-                    "assigned_operator": _operator_ref(row.get("owner_id"), None),
-                    "source_entity": "contact_work_state",
-                    "source_record_id": contact_id,
-                    "detail_href": self._contact_href(ctype, contact_id),
-                    "contact": {"type": ctype, "id": contact_id},
-                }
-            )
-        items.sort(key=lambda it: (it.get("due_at") or it.get("scheduled_for") or "9999", it.get("commitment_id") or ""))
-        return items[:25]
 
 
 class _FallbackNames:
