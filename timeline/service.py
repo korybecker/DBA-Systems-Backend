@@ -2368,7 +2368,7 @@ class ContactTimelineService:
                         performed_by=performer,
                         recorded_by=recorder,
                         context=context,
-                        detail_href=f"/deals?deal={deal_id}",
+                        detail_href=f"/deals?lead={lead_id}",
                         metadata=metadata,
                     )
                 )

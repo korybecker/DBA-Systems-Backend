@@ -817,6 +817,55 @@ async def collect_contact_commitments(
                     "business_hours_sla": True,
                     "relationship_owner_id": owner_id,
                 })
+            # Legacy/unlinked SMS conversation commitments (linked events are
+            # represented authoritatively in the event section above).
+            unlinked_rows = await db.fetch(
+                """
+                SELECT cm.id, cm.commitment_type, cm.scheduled_for, cm.created_at,
+                       cm.created_by_operator_id, cm.conversation_id,
+                       COALESCE(cm.assigned_operator_id, conv.assigned_operator_id, $3) AS responsible,
+                       COALESCE(NULLIF(TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')), ''), op.username) AS assignee_name
+                FROM sms_conversation_commitments cm
+                JOIN sms_conversations conv ON conv.id = cm.conversation_id AND conv.deleted_at IS NULL
+                LEFT JOIN operators op ON op.id = COALESCE(cm.assigned_operator_id, conv.assigned_operator_id, $3)
+                WHERE cm.organization_id = $2
+                  AND cm.conversation_id = ANY($1::TEXT[])
+                  AND cm.status = 'pending'
+                  AND cm.callback_obligation_id IS NULL
+                  AND cm.obligation_id IS NULL
+                  AND (
+                    cm.event_id IS NULL
+                    OR NOT EXISTS (SELECT 1 FROM events ev WHERE ev.id = cm.event_id)
+                  )
+                ORDER BY cm.scheduled_for ASC
+                LIMIT 25
+                """,
+                conv_ids, org, owner_id,
+            )
+            for row in unlinked_rows:
+                deadline = _parse_dt(row.get("scheduled_for"))
+                if not deadline:
+                    continue
+                subtype = row.get("commitment_type") or "follow_up"
+                items.append({
+                    "commitment_id": f"sms_commitment:{row['id']}",
+                    "commitment_type": "sms_commitment",
+                    "type": "sms_commitment",
+                    "status": "pending",
+                    "scheduled_for": row.get("scheduled_for"),
+                    "due_at": deadline.isoformat(),
+                    "summary": f"{str(subtype).replace('_', ' ').title()} from Messages",
+                    "assigned_operator": {
+                        "operator_id": row.get("responsible"),
+                        "name": row.get("assignee_name") or "Unassigned",
+                    } if row.get("responsible") or row.get("assignee_name") else None,
+                    "source_entity": "sms_conversation_commitment",
+                    "source_record_id": row["id"],
+                    "detail_href": f"/messages?conversation={row['conversation_id']}",
+                    "contact": {"type": ctype, "id": contact_id},
+                    "relationship_owner_id": owner_id,
+                    "metadata": {"subtype": subtype, "legacy_fallback": True},
+                })
 
     # Parked review date (read-only; personal My Work source visibility:
     # relationship owner or their manager team, or admin).
