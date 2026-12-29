@@ -680,6 +680,10 @@ class BulkImportRequest(BaseModel):
     reuses the already-created list instead of duplicating it.
     """
     list_name: str = Field(..., min_length=1, description="Name for the campaign list")
+    campaign_list_id: Optional[str] = Field(
+        None,
+        description="Optional existing campaign to append to instead of creating a new campaign",
+    )
     is_buyer_list: bool = Field(
         False,
         description="Flag the created list as a buyer list (dialer offers Qualify to Buyer)",

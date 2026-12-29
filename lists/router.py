@@ -17,6 +17,7 @@ from lists.service import (
     ListNotFoundError,
     AlreadyClaimedError,
     ClaimLimitReachedError,
+    ClaimRetiredError,
     ScopeForbiddenError,
     NotClaimOwnerError,
     SystemListProtectedError,
@@ -170,6 +171,17 @@ async def claim_list(
                 instance=f"/api/lists/{list_id}/claim",
             ),
         )
+    except ClaimRetiredError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=create_problem_detail(
+                status_code=409,
+                error_type="https://dba-system.example.com/errors/claim-retired",
+                title="List Claiming Retired",
+                detail=str(e),
+                instance=f"/api/lists/{list_id}/claim",
+            ),
+        )
 
     return ClaimStateResponse(**result, message="List claimed.")
 
@@ -218,6 +230,17 @@ async def unclaim_list(
                 error_type="https://dba-system.example.com/errors/forbidden",
                 title="Forbidden",
                 detail="Only the claiming caller or an administrator can release this list.",
+                instance=f"/api/lists/{list_id}/unclaim",
+            ),
+        )
+    except ClaimRetiredError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=create_problem_detail(
+                status_code=409,
+                error_type="https://dba-system.example.com/errors/claim-retired",
+                title="List Claiming Retired",
+                detail=str(e),
                 instance=f"/api/lists/{list_id}/unclaim",
             ),
         )

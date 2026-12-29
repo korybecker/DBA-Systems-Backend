@@ -30,6 +30,7 @@ from typing import Optional
 import asyncpg
 
 from core.deps import ROLE_ADMIN
+from core.feature_flags import inventory_allocation_enabled
 from core.models import DEFAULT_ORG_ID
 from db.system_lists import SYSTEM_LIST_IDS_SET
 
@@ -54,6 +55,10 @@ class ListNotFoundError(Exception):
 
 class SystemListProtectedError(Exception):
     """Raised when deletion is attempted on a seeded system list."""
+
+
+class ClaimRetiredError(Exception):
+    """Raised when a claim write is attempted while Phase 3 allocation is on."""
 
 
 class DuplicateListNameError(Exception):
@@ -211,6 +216,8 @@ class ListClaimService:
         }
 
     async def claim_list(self, list_id: str, user: dict) -> dict:
+        if inventory_allocation_enabled():
+            raise ClaimRetiredError("List claiming is retired under shared inventory allocation.")
         """
         Atomically claim a list for the given operator.
 
@@ -296,6 +303,8 @@ class ListClaimService:
         }
 
     async def unclaim_list(self, list_id: str, user: dict) -> dict:
+        if inventory_allocation_enabled():
+            raise ClaimRetiredError("List claiming is retired under shared inventory allocation.")
         """
         Release a claim. The owner may unclaim their own list; admins may
         force-release any list (the "Admin Release" action).
@@ -392,6 +401,30 @@ class ListClaimService:
                 self._check_tenant_scope(lst, user)
                 if lst["id"] in SYSTEM_LIST_IDS:
                     raise SystemListProtectedError(lst["id"])
+
+                # Phase 3: normal deletion is replaced by archiving. Contacts,
+                # ownership, memberships and acquisition history stay attached.
+                if inventory_allocation_enabled():
+                    await conn.execute(
+                        """
+                        UPDATE campaign_lists
+                        SET archived_at = COALESCE(archived_at, $1),
+                            archived_by_operator_id = COALESCE(archived_by_operator_id, $2),
+                            claimed_by_user_id = NULL, claimed_at = NULL
+                        WHERE id = $3 AND deleted_at IS NULL
+                        """,
+                        now, user.get("operator_id"), list_id,
+                    )
+                    return {
+                        "list_id": lst["id"],
+                        "list_name": lst["name"],
+                        "trashed_prospects": 0,
+                        "trashed_agents": 0,
+                        "message": (
+                            f'Archived campaign "{lst["name"]}". Contacts, ownership, '
+                            "acquisition and campaign history were preserved."
+                        ),
+                    }
 
                 # Phase 1 (campaign deletion semantics): deleting/retiring a
                 # campaign NEVER deletes contacts, relationships, ownership,

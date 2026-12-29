@@ -889,8 +889,13 @@ class DialerQueueService:
         ttl_seconds: Optional[int] = None,
     ) -> Optional[dict]:
         """Atomically reserve and return the next eligible contact, or None."""
+        from core.feature_flags import inventory_allocation_enabled
         etype = _normalize_entity_type(entity_type)
         mode_norm = (mode or QUEUE_MODE_SHARED).strip().lower()
+        if inventory_allocation_enabled() and mode_norm == QUEUE_MODE_SHARED and not ad_hoc:
+            raise ValueError(
+                "Shared dialing has been replaced by persistent allocation. Pull contacts into My Work Queue from Shared Inventory."
+            )
         if mode_norm == "coverage":
             mode_norm = QUEUE_MODE_COVERAGE
         if mode_norm not in VALID_MODES:
