@@ -37,6 +37,9 @@ sys.path.insert(0, str(BACKEND_DIR))
 # migration head. This lets every branch in the sequential PR stack prove an
 # upgrade across the migrations it introduces without depending on later phases.
 _UPGRADE_BASELINES = {
+    95: 93,
+    101: 95,
+    102: 101,
     103: 102,
     104: 103,
     105: 104,
@@ -226,6 +229,8 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
     expected_delta = {version for version in expected if version > baseline}
     admin = await _connect(maintenance_dsn)
     previous_dsn = os.environ.get("DATABASE_URL")
+    previous_connection_dsn = None
+    connection_module = None
     try:
         # PostgreSQL cannot parameterize DDL identifiers; upgrade_db is a
         # strictly validated short lowercase identifier generated above.
@@ -233,7 +238,12 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
         await admin.execute(f'CREATE DATABASE "{upgrade_db}"')  # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
 
         os.environ["DATABASE_URL"] = upgrade_dsn
-        from db.connection import init_database
+        import db.connection as connection_module
+
+        if hasattr(connection_module, "DATABASE_URL"):
+            previous_connection_dsn = connection_module.DATABASE_URL
+            connection_module.DATABASE_URL = upgrade_dsn
+        init_database = connection_module.init_database
 
         await init_database(max_migration_version=baseline)
         applied_base = await _applied_versions(upgrade_dsn)
@@ -275,6 +285,8 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
             os.environ.pop("DATABASE_URL", None)
         else:
             os.environ["DATABASE_URL"] = previous_dsn
+        if connection_module is not None and previous_connection_dsn is not None:
+            connection_module.DATABASE_URL = previous_connection_dsn
         try:
             await admin.execute(f'DROP DATABASE IF EXISTS "{upgrade_db}" WITH (FORCE)')  # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
         finally:
