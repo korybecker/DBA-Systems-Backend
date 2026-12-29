@@ -143,7 +143,12 @@ class CalendarService:
         # obligation id/state when the viewer could see that obligation under
         # the callback source visibility rules (assigned/owner/team/unassigned).
         cb_join_cond = ""
-        if viewer_operator_id and not viewer_is_admin:
+        unrestricted = (
+            not viewer_operator_id
+            or viewer_is_admin
+            or (scope == "all" and not scoped_operator_ids)
+        )
+        if viewer_operator_id and not unrestricted:
             team = list(scoped_operator_ids or [viewer_operator_id])
             if viewer_operator_id not in team:
                 team.append(viewer_operator_id)

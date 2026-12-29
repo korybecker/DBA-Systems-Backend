@@ -664,6 +664,16 @@ class EventService:
             """,
             event_id
         )
+        if row:
+            from commitments.service import sync_sms_commitments_for_event
+
+            await sync_sms_commitments_for_event(
+                self.db,
+                event_id=event_id,
+                event_time=row.get("event_time"),
+                assigned_operator_id=row.get("assigned_operator_id"),
+                status=row.get("status"),
+            )
         return await self._attach_assignee_name(dict(row) if row else None)
 
     async def permanent_delete_event(self, event_id: str, organization_id: str | None = None, include_buyer_events: bool = True, include_lead_events: bool = True, include_agent_events: bool = True) -> bool:
@@ -814,20 +824,10 @@ class EventService:
         row = await self.db.fetchrow(
             f"""
             SELECT {_EVENT_COLS}
-            FROM events WHERE id = $1
+            FROM events WHERE id = $1{buyer_clause}{org_clause}
             """,
-            event_id
+            *params
         )
-        if row:
-            from commitments.service import sync_sms_commitments_for_event
-
-            await sync_sms_commitments_for_event(
-                self.db,
-                event_id=event_id,
-                event_time=row.get("event_time"),
-                assigned_operator_id=row.get("assigned_operator_id"),
-                status=row.get("status"),
-            )
         return await self._attach_assignee_name(dict(row) if row else None)
 
     async def update_event(self, event_id: str, data: UpdateEventRequest, organization_id: str | None = None, include_buyer_events: bool = True, include_lead_events: bool = True, include_agent_events: bool = True, actor_operator_id: str | None = None) -> dict | None:
