@@ -139,7 +139,7 @@ class MockDB:
         # analytics: sms aggregate (canned zeros) — checked BEFORE the leads
         # branch: the org-scoped variant embeds "FROM leads" inside its
         # lead_id IN (SELECT ...) subquery.
-        if q.startswith("SELECT COUNT(*) FILTER") and "FROM message_logs" in q:
+        if q.startswith("SELECT COUNT(*) FILTER") and ("FROM message_logs" in q or "FROM sms_messages m" in q):
             return {"sms_sent": 0, "sms_failed": 0}
         # analytics: offer activity aggregate — real count from in-memory rows
         if q.startswith("SELECT COUNT(*) FILTER") and "verbal_offer_given_at" in q:

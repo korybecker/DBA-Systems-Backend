@@ -33,7 +33,7 @@ from .schemas import (
     VALID_DISPOSITIONS,
 )
 from .security import verify_twilio_signature
-from .service import CallService, get_twilio_service, get_voice_token_ttl_seconds
+from .service import CallService, CampaignDispatchSkipped, get_twilio_service, get_voice_token_ttl_seconds
 from communications.eligibility import CommunicationSuppressed
 from communications.obligations import (
     ObligationConflict,
@@ -304,6 +304,17 @@ async def outbound_voice_webhook(
         form_data.get("callback_obligation_id")
         or form_data.get("callbackObligationId")
     )
+    queue_mode = (
+        form_data.get("queue_mode") or form_data.get("queueMode") or ""
+    ).strip().lower() or None
+    if queue_mode not in ("shared", "mine", "owner"):
+        queue_mode = None
+    queue_owner_operator_id = (
+        form_data.get("queue_owner_operator_id") or form_data.get("queueOwnerOperatorId") or None
+    )
+    queue_list_id = (
+        form_data.get("queue_list_id") or form_data.get("queueListId") or None
+    )
 
     xml_response = await service.prepare_outbound_call(
         lead_id=lead_id,
@@ -314,6 +325,9 @@ async def outbound_voice_webhook(
         call_sid=call_sid,
         dial_mode=dial_mode,
         callback_obligation_id=callback_obligation_id,
+        queue_mode=queue_mode,
+        queue_owner_operator_id=queue_owner_operator_id,
+        queue_list_id=queue_list_id,
     )
 
     return Response(content=xml_response, media_type="application/xml")
@@ -595,6 +609,20 @@ async def initiate_mock_call(
             callback_obligation_id=req.callback_obligation_id,
             to_number=req.to_number,
             dial_mode=req.dial_mode if req.dial_mode in ("queue", "adhoc", "direct") else "queue",
+            queue_mode=req.queue_mode,
+            queue_owner_operator_id=req.queue_owner_operator_id,
+            queue_list_id=req.queue_list_id,
+        )
+    except CampaignDispatchSkipped as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=create_problem_detail(
+                409,
+                "https://dba-system.example.com/errors/campaign-contact-ineligible",
+                "Contact Skipped",
+                exc.detail,
+                request.url.path,
+            ),
         )
     except CommunicationSuppressed as exc:
         raise HTTPException(

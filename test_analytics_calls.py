@@ -202,7 +202,7 @@ class MockDB:
                 "followups_canceled": 0, "followups_overdue": 0,
             }
         # analytics: sms aggregate (canned zeros)
-        if q.startswith("SELECT COUNT(*) FILTER") and "FROM message_logs" in q:
+        if q.startswith("SELECT COUNT(*) FILTER") and ("FROM message_logs" in q or "FROM sms_messages m" in q):
             return {"sms_sent": 0, "sms_failed": 0}
         raise AssertionError(f"Unexpected fetchrow: {q}")
 

@@ -408,27 +408,27 @@ class AnalyticsService:
             *prospects_params,
         )
 
+        # Phase 2E org-scoping fix: SMS rows are scoped through their
+        # conversation's organization instead of message_logs.lead_id (agent
+        # and buyer messages have lead_id NULL, which previously leaked across
+        # organizations and inflated/missed counts depending on the caller).
         sms_org = ""
         sms_params: list = [start, end]
         if organization_id:
-            if organization_id == DEMO_ORG_ID:
-                # Demo analytics only count its own seeded dummy messages;
-                # unattributed global message_logs rows must not leak in.
-                sms_org = " AND lead_id IN (SELECT id FROM leads WHERE organization_id = $3)"
-            else:
-                sms_org = " AND (lead_id IN (SELECT id FROM leads WHERE organization_id = $3) OR lead_id IS NULL)"
+            sms_org = " AND c.organization_id = $3"
             sms_params.append(organization_id)
 
-        # 'delivered' is still a successful send; only the terminal 'failed'
-        # bucket counts against deliverability. (message_logs status is mirrored
-        # from the Twilio status callback in SmsService.update_message_status.)
+        # 'delivered'/'accepted' are successful sends; terminal failed and
+        # undelivered count against deliverability.
         sms = await self.db.fetchrow(
             f"""
             SELECT
-                COUNT(*) FILTER (WHERE status IN ('sent', 'delivered')) AS sms_sent,
-                COUNT(*) FILTER (WHERE status = 'failed') AS sms_failed
-            FROM message_logs
-            WHERE created_at >= $1 AND created_at < $2{sms_org}
+                COUNT(*) FILTER (WHERE m.status IN ('sent', 'delivered', 'accepted')) AS sms_sent,
+                COUNT(*) FILTER (WHERE m.status IN ('failed', 'undelivered')) AS sms_failed
+            FROM sms_messages m
+            JOIN sms_conversations c ON c.id = m.conversation_id
+            WHERE m.created_at >= $1 AND m.created_at < $2
+              AND m.direction = 'outbound'{sms_org}
             """,
             *sms_params,
         )

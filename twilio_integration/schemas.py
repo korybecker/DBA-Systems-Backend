@@ -40,6 +40,9 @@ class MockCallRequest(BaseModel):
     callback_obligation_id: str | None = None
     to_number: str | None = None
     dial_mode: str = "queue"
+    queue_mode: str | None = None
+    queue_owner_operator_id: str | None = None
+    queue_list_id: str | None = None
 
 
 class PresenceRequest(BaseModel):

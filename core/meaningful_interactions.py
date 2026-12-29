@@ -4,7 +4,9 @@ backend/core/meaningful_interactions.py
 Durable meaningful-interaction records shared by agents, buyers and leads.
 Each record references its originating event when applicable:
 - call: originating Twilio call (`source_id` = call_sid)
-- sms: originating inbound SMS message id
+- sms: originating inbound SMS message id (legacy/per-message)
+- sms_episode: one Phase 2E response-cycle exchange (`source_id` =
+  obligation:<cycle_started_at> or a conversation fallback key)
 - manual_conversation: an explicitly logged conversation
 
 Records are append-only; duplicate records for the same underlying call or SMS
@@ -22,14 +24,16 @@ from typing import Optional
 
 SOURCE_CALL = "call"
 SOURCE_SMS = "sms"
+SOURCE_SMS_EPISODE = "sms_episode"
 SOURCE_MANUAL = "manual_conversation"
-VALID_SOURCE_TYPES = frozenset({SOURCE_CALL, SOURCE_SMS, SOURCE_MANUAL})
+VALID_SOURCE_TYPES = frozenset({SOURCE_CALL, SOURCE_SMS, SOURCE_SMS_EPISODE, SOURCE_MANUAL})
 
 ENTITY_TABLES = {"agent": "agents", "buyer": "buyers", "lead": "leads"}
 
 SOURCE_LABELS = {
     SOURCE_CALL: "Call",
     SOURCE_SMS: "SMS",
+    SOURCE_SMS_EPISODE: "SMS conversation",
     SOURCE_MANUAL: "Manual conversation",
 }
 
@@ -98,7 +102,7 @@ async def record_meaningful_interaction(
             f"Unknown meaningful-interaction source type: {source_type}"
         )
     cleaned_source_id = (source_id or "").strip() or None
-    if canonical_source in (SOURCE_CALL, SOURCE_SMS) and not cleaned_source_id:
+    if canonical_source in (SOURCE_CALL, SOURCE_SMS, SOURCE_SMS_EPISODE) and not cleaned_source_id:
         raise MeaningfulInteractionValidationError(
             f"A {canonical_source} meaningful interaction requires a source reference."
         )

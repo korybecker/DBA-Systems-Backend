@@ -33,6 +33,9 @@ from dialer.schemas import (
     CoachingJoinResponse,
     NextContactRequest,
     NextContactResponse,
+    CampaignDispatchCheckRequest,
+    CampaignDispatchCheckResponse,
+    QueueEligibilityResponse,
     QueueReservationInfo,
     ReleaseReservationRequest,
     RenewReservationResponse,
@@ -361,3 +364,127 @@ async def release_entity_reservation(
         reason=data.reason or "released",
     )
     return ReservationReleaseResponse(released=released)
+
+
+@router.post("/queue/eligibility", response_model=QueueEligibilityResponse)
+async def get_queue_eligibility(
+    request: Request,
+    data: NextContactRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """Backend-derived counts/explanations for an empty Power Dialer queue."""
+    _require_entity_scope(request, current_user, data.entity_type)
+    db = get_db(request)
+    if data.mode == "owner" and data.owner_operator_id != current_user.get("operator_id"):
+        if current_user.get("role") not in (ROLE_ADMIN, ROLE_MANAGER):
+            raise _forbidden(request, "Only a manager or administrator can inspect another representative's queue.")
+        if not data.owner_operator_id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=create_problem_detail(
+                    422, "https://dba-system.example.com/errors/validation",
+                    "Validation Error", "owner_operator_id is required when mode is 'owner'.",
+                    request.url.path,
+                ),
+            )
+        try:
+            await validate_owner_operator(db, data.owner_operator_id, current_user.get("organization_id"))
+        except OwnershipTargetInvalidError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=create_problem_detail(
+                    422, "https://dba-system.example.com/errors/validation",
+                    "Validation Error", str(exc), request.url.path,
+                ),
+            )
+        scoped = await get_scoped_operator_ids(current_user, db)
+        if scoped is not None and data.owner_operator_id not in scoped:
+            raise _forbidden(request, "That representative is outside your team scope.")
+    from dialer.queue_eligibility import inspect_queue_eligibility
+
+    try:
+        result = await inspect_queue_eligibility(
+            db,
+            current_user=current_user,
+            entity_type=data.entity_type,
+            list_id=data.list_id,
+            market=data.market,
+            mode=data.mode,
+            owner_operator_id=data.owner_operator_id,
+            exclude_ids=data.exclude_ids,
+            ad_hoc=data.ad_hoc,
+            filters=data.filters,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=create_problem_detail(
+                422, "https://dba-system.example.com/errors/validation",
+                "Validation Error", str(exc), request.url.path,
+            ),
+        )
+    return QueueEligibilityResponse(**result)
+
+
+@router.post("/dispatch-check", response_model=CampaignDispatchCheckResponse)
+async def check_campaign_dispatch(
+    request: Request,
+    data: CampaignDispatchCheckRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """Preflight check before campaign/adhoc provider dispatch (advisory; the
+    backend revalidates again immediately before the provider call)."""
+    _require_entity_scope(request, current_user, data.entity_type)
+    if data.dial_mode == "direct":
+        return CampaignDispatchCheckResponse(allowed=True)
+    db = get_db(request)
+    entity_id = data.entity_id
+    phone = data.to_number
+    if not phone:
+        table = {"lead": "leads", "agent": "agents", "buyer": "buyers"}[data.entity_type]
+        col = "owner_phone" if data.entity_type == "lead" else "phone"
+        row = await db.fetchrow(f"SELECT {col} AS phone FROM {table} WHERE id = $1", entity_id)
+        if row:
+            phone = row["phone"]
+    from dialer.queue_eligibility import revalidate_campaign_dispatch
+
+    # Ignore this operator's own unused prefetch hold for this contact; the
+    # final dispatch revalidation excludes the specific reservation it is
+    # transitioning. Other active holds/calls still block.
+    exclude_res_id = None
+    try:
+        op_row = await db.fetchrow(
+            "SELECT id FROM operators WHERE id = $1 OR LOWER(username) = LOWER($1) LIMIT 1",
+            str(current_user.get("operator_id") or ""),
+        )
+        if op_row:
+            res_row = await db.fetchrow(
+                """
+                SELECT id FROM contact_reservations
+                WHERE operator_id = $1 AND entity_type = $2 AND entity_id = $3
+                  AND status = 'active' AND confirmed_at IS NULL
+                  AND call_sid IS NULL AND initiation_call_sid IS NULL
+                  AND purpose = 'campaign'
+                LIMIT 1
+                """,
+                str(op_row["id"]), data.entity_type, entity_id,
+            )
+            if res_row:
+                exclude_res_id = res_row["id"]
+    except Exception:
+        exclude_res_id = None
+
+    result = await revalidate_campaign_dispatch(
+        db,
+        entity_type=data.entity_type,
+        entity_id=entity_id,
+        phone=phone,
+        organization_id=current_user.get("organization_id"),
+        operator_id=current_user.get("operator_id"),
+        operator_role=current_user.get("role"),
+        queue_mode=data.queue_mode,
+        queue_owner_operator_id=data.queue_owner_operator_id,
+        queue_list_id=data.queue_list_id,
+        exclude_reservation_id=exclude_res_id,
+    )
+    return CampaignDispatchCheckResponse(**result)

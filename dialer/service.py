@@ -645,21 +645,10 @@ class DialerQueueService:
             params.append(list(exclude_ids))
             idx += 1
 
-        # Preserve the agent No-Answer min-count floor so the redial queue
-        # drains one no-answer tier at a time instead of looping.
-        if list_id == "agent-no-answer-list":
-            floor = (
-                "SELECT MIN(a2.no_answer_count) FROM agents a2 "
-                f"WHERE a2.list_id = ${idx} AND a2.deleted_at IS NULL "
-                "AND COALESCE(a2.do_not_contact, 0) = 0"
-            )
-            params.append(list_id)
-            idx += 1
-            if organization_id:
-                floor += f" AND a2.organization_id = ${idx}"
-                params.append(organization_id)
-                idx += 1
-            where.append(f"a.no_answer_count = ({floor})")
+        # The No-Answer min-count floor is applied AFTER all eligibility
+        # filters (below) via the eligible_agents CTE, so an ineligible
+        # contact with a lower counter can never starve otherwise eligible ones.
+        no_answer_floor = list_id == "agent-no-answer-list"
 
         if list_id == "agent-no-answer-list":
             order = "a.last_contacted_at ASC NULLS LAST, a.id ASC"
@@ -668,7 +657,12 @@ class DialerQueueService:
 
         row = await conn.fetchrow(
             f"""
-            WITH call_stats AS (
+            WITH eligible_agents AS MATERIALIZED (
+                SELECT a.id, a.no_answer_count
+                FROM agents a
+                WHERE {' AND '.join(where)}
+            ),
+            call_stats AS (
                 SELECT agent_id,
                        MAX(created_at) FILTER (WHERE direction = 'inbound') AS last_inbound_call_at,
                        COUNT(*) FILTER (WHERE direction = 'outbound') AS call_count,
@@ -691,6 +685,7 @@ class DialerQueueService:
                    TRIM(COALESCE(notes_op.first_name, '') || ' ' || COALESCE(notes_op.last_name, ''))
                        AS notes_updated_by_name
             FROM agents a
+            JOIN eligible_agents ea ON ea.id = a.id
             LEFT JOIN operators owner_op
               ON owner_op.id = a.owner_operator_id AND owner_op.deleted_at IS NULL
             LEFT JOIN operators notes_op
@@ -702,7 +697,7 @@ class DialerQueueService:
                 ORDER BY created_at DESC LIMIT 1
             ) l ON TRUE
             LEFT JOIN call_stats cs ON cs.agent_id = a.id
-            WHERE {' AND '.join(where)}
+            WHERE {("a.no_answer_count = (SELECT MIN(no_answer_count) FROM eligible_agents)" if no_answer_floor else "TRUE")}
             ORDER BY {order}
             LIMIT 1
             """,
@@ -883,22 +878,11 @@ class DialerQueueService:
                 except (TypeError, ValueError):
                     where.append("1 = 0")
 
-        # Preserve the buyer No-Answer min-count floor (scoped by org/market).
-        if list_id == "buyer-no-answer-list" and list_param_idx is not None:
-            floor = (
-                "SELECT MIN(b2.no_answer_count) FROM buyers b2 "
-                f"WHERE b2.list_id = ${list_param_idx} AND b2.deleted_at IS NULL"
-            )
-            if org_param_idx is not None:
-                floor += f" AND ({shared_org_visibility_sql(f'${org_param_idx}', 'b2.organization_id')})"
-            if market_city_idx is not None and market_state_idx is not None:
-                floor += " AND " + buyer_market_exists_condition(
-                    buyer_table="b2",
-                    market_alias="bm2",
-                    state_param=f"${market_state_idx}",
-                    city_param=f"${market_city_idx}",
-                )
-            where.append(f"b.no_answer_count = ({floor})")
+        # Buyer No-Answer floor is applied AFTER every eligibility predicate
+        # (reservations, holds, retry window, ownership, exclude_ids) in the
+        # eligible_buyers CTE below; calculating it beforehand let an
+        # ineligible lower-count buyer starve the queue.
+        no_answer_floor = list_id == "buyer-no-answer-list"
 
         where.append(
             """
@@ -965,9 +949,23 @@ class DialerQueueService:
 
         row = await conn.fetchrow(
             f"""
+            WITH eligible_buyers AS MATERIALIZED (
+                SELECT b.id, b.no_answer_count
+                FROM buyers b
+                {(
+                    " LEFT JOIN LATERAL ("
+                    "SELECT total_transactions, avg_sale_price_cents, properties_owned, "
+                    "last_imported_at FROM buyer_intelligence bi "
+                    "WHERE bi.buyer_id = b.id AND bi.deleted_at IS NULL "
+                    "ORDER BY bi.last_imported_at DESC, bi.id DESC LIMIT 1"
+                    ") li ON TRUE"
+                    if intel_join else ""
+                )}
+                WHERE {' AND '.join(where)}
+            )
             SELECT b.*
-            {from_sql}
-            WHERE {' AND '.join(where)}
+            {from_sql.replace("FROM buyers b", "FROM buyers b JOIN eligible_buyers eb ON eb.id = b.id")}
+            WHERE {("b.no_answer_count = (SELECT MIN(no_answer_count) FROM eligible_buyers)" if no_answer_floor else "TRUE")}
             ORDER BY {order}
             LIMIT 1
             """,

@@ -52,6 +52,8 @@ from sms.schemas import (
     SmsAssociationRequest,
     SmsBatchRequest,
     SmsBatchResponse,
+    SmsContactMessagesResponse,
+    SmsContactSearchResponse,
     SmsClassifyRequest,
     SmsConversationAssignmentRequest,
     SmsConversationAssignmentResponse,
@@ -62,6 +64,7 @@ from sms.schemas import (
     SmsDncRequest,
     SmsFlexibleResponse,
     SmsListResponse,
+    SmsMeaningfulRequest,
     SmsMediaUploadResponse,
     SmsMessageItem,
     SmsMessagesResponse,
@@ -1254,3 +1257,96 @@ async def retry_failed_message(
     except (SmsReplyForbidden, SmsOptedOut, SmsContactUnavailable, MessageResponseError) as exc:
         _raise_response_http(exc, request)
     return SmsMessageItem(**message)
+
+
+@router.post(
+    "/conversations/{conversation_id}/meaningful",
+    response_model=SmsFlexibleResponse,
+    summary="Explicitly confirm a meaningful SMS exchange for the current cycle",
+)
+async def log_meaningful_conversation_exchange(
+    conversation_id: str,
+    request: Request,
+    data: SmsMeaningfulRequest | None = None,
+    current_user: dict = Depends(get_current_user),
+):
+    svc = SmsResponseService(get_db(request))
+    try:
+        return await svc.log_meaningful(
+            conversation_id, current_user, notes=(data.notes if data else None)
+        )
+    except MessageResponseError as exc:
+        _raise_response_http(exc, request)
+
+
+@router.get(
+    "/contacts/search",
+    response_model=SmsContactSearchResponse,
+    summary="Search authorized contacts for Messages association",
+)
+async def search_sms_contacts(
+    request: Request,
+    q: str = Query("", max_length=120),
+    kind: str | None = Query(None),
+    conversation_id: str | None = Query(None),
+    limit: int = Query(20, ge=1, le=50),
+    current_user: dict = Depends(get_current_user),
+):
+    from sms.contact_search import search_contacts
+
+    if kind and kind not in ("lead", "prospect", "agent", "buyer"):
+        raise HTTPException(
+            status_code=422,
+            detail=create_problem_detail(
+                422, "https://dba-system.example.com/errors/validation",
+                "Validation Error", "kind must be lead/prospect, agent, or buyer.",
+                request.url.path,
+            ),
+        )
+    result = await search_contacts(
+        get_db(request), current_user, q=q, kind=kind,
+        conversation_id=conversation_id, limit=limit,
+    )
+    return SmsContactSearchResponse(**result)
+
+
+@router.get(
+    "/contact-messages",
+    response_model=SmsContactMessagesResponse,
+    summary="Contact-scoped SMS messages for callback evidence selection",
+)
+async def list_contact_sms_messages(
+    request: Request,
+    contact_type: str | None = Query(None),
+    contact_id: str | None = Query(None),
+    phone_key: str | None = Query(None),
+    limit: int = Query(20, ge=1, le=50),
+    current_user: dict = Depends(get_current_user),
+):
+    org = current_user.get("organization_id")
+    if not org:
+        return SmsContactMessagesResponse(items=[])
+    from core.phone import phone_key as _phone_key
+    norm_kind = "prospect" if contact_type == "lead" else contact_type
+    if norm_kind:
+        allowed = _allowed_conversation_kinds(current_user)
+        if norm_kind not in allowed:
+            raise HTTPException(
+                status_code=403,
+                detail=create_problem_detail(
+                    403, "https://dba-system.example.com/errors/forbidden",
+                    "Forbidden", "You do not have access to that conversation domain.",
+                    request.url.path,
+                ),
+            )
+    pk = _phone_key(phone_key) if phone_key else None
+    if not pk and not (norm_kind and contact_id):
+        return SmsContactMessagesResponse(items=[])
+    from sms.contact_search import list_contact_messages
+
+    items = await list_contact_messages(
+        get_db(request), current_user,
+        contact_type=contact_type, contact_id=contact_id,
+        phone_key_value=phone_key, limit=limit,
+    )
+    return SmsContactMessagesResponse(items=items)

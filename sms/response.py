@@ -595,7 +595,7 @@ class SmsResponseService:
             INSERT INTO buyers (
                 id, organization_id, full_name, phone, source,
                 created_at, updated_at, do_not_contact
-            ) VALUES ($1,$2,$3,$4,'sms_inbound',$5,$5,0)
+            ) VALUES ($1,$2,$3,$4,'manual',$5,$5,0)
             """,
             new_id, org, name, phone, now,
         )
@@ -997,6 +997,31 @@ class SmsResponseService:
                     notes=notes or "Do Not Contact applied from Messages.",
                 )
         return {"conversation_id": conversation_id, "restricted": True, "do_not_contact": True}
+
+    async def log_meaningful(self, conversation_id: str, actor: dict, *, notes: Optional[str] = None) -> dict[str, Any]:
+        """Explicit employee confirmation of a substantive SMS exchange."""
+        conv = await self._conversation_for_actor(conversation_id, actor)
+        await self._require_action_permission(conv, actor)
+        if conv.get("entity_kind") not in ("prospect", "agent", "buyer") or not conv.get("entity_id"):
+            raise MessageResponseInvalid(
+                "Associate this unknown sender with a contact before logging a meaningful exchange."
+            )
+        obligation = await self._latest_obligation(conversation_id, conv["organization_id"])
+        from sms.meaningful import record_sms_cycle_meaningful
+
+        result = await record_sms_cycle_meaningful(
+            self.db,
+            conversation_id=conversation_id,
+            obligation=obligation,
+            actor_operator_id=actor.get("operator_id"),
+            explicit=True,
+            notes=notes,
+        )
+        if result is None:
+            raise MessageResponseInvalid(
+                "No substantive incoming text exists in this response cycle to log as meaningful."
+            )
+        return {**result, "conversation_id": conversation_id}
 
     # ── notes ────────────────────────────────────────────────────────────
     async def add_note(self, conversation_id: str, actor: dict, body: str) -> dict[str, Any]:

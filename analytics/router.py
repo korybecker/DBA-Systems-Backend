@@ -25,7 +25,9 @@ from analytics.schemas import (
     OperatorsResponse,
     OutcomeMetricsResponse,
     TeamMetricsResponse,
+    MessagesMetricsResponse,
 )
+from analytics.messages import MessageMetricsService
 from analytics.outcomes import OutcomeMetricsService
 from analytics.service import AnalyticsService, Period, period_bounds
 
@@ -133,3 +135,18 @@ async def get_team(
         operator_ids=operator_ids,
     )
     return TeamMetricsResponse(days=days, **data)
+
+
+@router.get("/messages", response_model=MessagesMetricsResponse)
+async def get_messages_metrics(
+    request: Request,
+    period: Period = Query("monthly"),
+    current_user: dict = Depends(get_current_user),
+):
+    """Phase 2E foundational SMS metrics: activity/responsiveness/relationship/
+    business/safety attribution with documented definitions and denominators."""
+    service = MessageMetricsService(get_db(request))
+    data = await service.get_messages_metrics(
+        period, organization_id=current_user.get("organization_id")
+    )
+    return MessagesMetricsResponse(**data)

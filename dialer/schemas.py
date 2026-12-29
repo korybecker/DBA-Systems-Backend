@@ -99,3 +99,37 @@ class RenewReservationResponse(BaseModel):
 
     renewed: bool
     expires_at: Optional[str] = None
+
+
+class QueueEligibilityResponse(BaseModel):
+    """Backend-derived empty-state counts/explanations for a queue scope."""
+
+    entity_type: str
+    mode: str
+    list_id: Optional[str] = None
+    ad_hoc: bool = False
+    scope_total: int
+    eligible_count: int
+    eligible_available_count: int
+    excluded: dict[str, int] = Field(default_factory=dict)
+    dominant_reason: Optional[str] = None
+    dominant_reason_label: Optional[str] = None
+    reason_labels: dict[str, str] = Field(default_factory=dict)
+
+
+class CampaignDispatchCheckRequest(BaseModel):
+    """Preflight check before a Power Dialer campaign/adhoc call."""
+
+    entity_type: Literal["lead", "agent", "buyer"]
+    entity_id: str
+    dial_mode: Literal["queue", "adhoc", "direct"] = "queue"
+    queue_mode: Optional[Literal["shared", "mine", "owner"]] = None
+    queue_owner_operator_id: Optional[str] = None
+    queue_list_id: Optional[str] = None
+    to_number: Optional[str] = None
+
+
+class CampaignDispatchCheckResponse(BaseModel):
+    allowed: bool
+    reason: Optional[str] = None
+    detail: Optional[str] = None
