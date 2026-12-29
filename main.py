@@ -411,6 +411,8 @@ app.include_router(inventory_router)
 app.include_router(work_router)
 from deals.router import router as deals_router
 app.include_router(deals_router)
+from timeline.router import router as timeline_router
+app.include_router(timeline_router)
 
 @app.get("/")
 async def root():
