@@ -676,8 +676,10 @@ def test_lazy_sections_targeted_drilldown_and_meaningful_workflow_dedupe():
             assert workload["sections"] == ["workload"]
             assert workload_counter.count < full_counter.count
             assert workload_ms < max(full_ms, 1.0) * 1.5
-            # Sections gate category computation: workload-only has zero activity attempts.
-            assert workload["aggregate"]["metrics"]["activity"]["valid_attempts"]["value"] == 0
+            # Sections gate category computation: workload-only omits unrelated
+            # metric groups instead of reporting them as misleading zeros.
+            assert "activity" not in workload["aggregate"]["metrics"]
+            assert "activity" not in workload["people"][0]["metrics"]
             assert full["aggregate"]["metrics"]["activity"]["valid_attempts"]["value"] >= 1
             # Company view omits per-person metrics/raw counts and role cards (lazy payload).
             company = await PerformanceAnalyticsService(conn).get_performance(
@@ -711,3 +713,177 @@ def test_lazy_sections_targeted_drilldown_and_meaningful_workflow_dedupe():
             await conn.close()
 
     _run(scenario())
+
+
+def test_selective_performance_matches_full_and_data_quality_nonzero():
+    """Data-quality aggregates must match the canonical full request and stay
+    nonzero when the lightweight data_quality-only section is requested."""
+
+    async def scenario():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            started = _iso(days_ago=14)
+            setter_id, full_id, dispo_id, tc_id, _dispo_un, _tc_un = await _setup_roles(conn, fx, started)
+            mgr_id = fx.operator_ids["mgr"]
+            setter_un = f"rep-a-{fx.tag}"
+            full_un = f"rep-b-{fx.tag}"
+            args = _period_args()
+
+            # Two pending required outcomes, one legacy-era call, an unattributed
+            # call with no actor, a legacy-username-only unattributed call, and an
+            # out-of-scope employee's call.
+            await _add_call(conn, fx, actor_id=setter_id, username=setter_un,
+                            business_outcome=None, outcome_state="required")
+            await _add_call(conn, fx, actor_id=setter_id, username=setter_un,
+                            business_outcome=None, outcome_state="required")
+            await _add_call(conn, fx, actor_id=setter_id, username=setter_un,
+                            business_outcome=None, outcome_state="not_required",
+                            disposition="no answer", duration=10)
+            await _add_call(conn, fx, actor_id=None, username=None,
+                            business_outcome="no_answer", outcome_state="recorded", duration=5)
+            await _add_call(conn, fx, actor_id=None, username=f"unknown-{fx.tag}",
+                            business_outcome="no_answer", outcome_state="recorded", duration=5)
+            await _add_call(conn, fx, actor_id=full_id, username=full_un,
+                            business_outcome="productive_conversation", duration=60)
+
+            # Closed deal missing fee, costs and receipts, credited to dispo.
+            lead = await fx.add_lead("dqfin", phone="6155550999", owner=dispo_id)
+            closed_at = _iso(days_ago=2)
+            deal_id = f"deal-dq-{fx.tag}"
+            await conn.execute(
+                """
+                INSERT INTO deals (
+                    id, organization_id, lead_id, stage, closed_at,
+                    actual_assignment_fee_cents, actual_assignment_costs_cents,
+                    created_at, updated_at
+                ) VALUES ($1,$2,$3,'closed',$4,NULL,NULL,$5,$5)
+                """,
+                deal_id, fx.org_id, lead, closed_at, _now(),
+            )
+            await conn.execute(
+                """
+                INSERT INTO relationship_contributions (
+                    id, organization_id, entity_type, entity_id, lead_id,
+                    operator_id, contribution_type, source_type, source_id,
+                    occurred_at, attribution_basis, metadata_json, created_at
+                ) VALUES ($1,$2,'deal',$3,$4,$5,'deal_closed','deal',$3,$6,'recorded','{}',$7)
+                """,
+                f"rc-dq-{fx.tag}", fx.org_id, deal_id, lead, dispo_id, closed_at, _now(),
+            )
+
+            svc = PerformanceAnalyticsService(conn)
+            full_admin = await svc.get_performance(
+                organization_id=fx.org_id, visible_operator_ids=None,
+                is_admin=True, is_manager=False, **args,
+            )
+            dq_admin = await svc.get_performance(
+                organization_id=fx.org_id, visible_operator_ids=None,
+                is_admin=True, is_manager=False, view="company",
+                sections={"data_quality"}, **args,
+            )
+            dq_keys = (
+                "calls_missing_outcome", "unattributed_calls", "legacy_calls",
+                "contacts_missing_source", "deals_missing_financials",
+                "operators_without_role_history",
+            )
+            for key in dq_keys:
+                full_value = full_admin["aggregate"]["metrics"]["data_quality"][key]["value"]
+                selective_value = dq_admin["aggregate"]["metrics"]["data_quality"][key]["value"]
+                assert selective_value == full_value, (key, selective_value, full_value)
+            admin_metrics = dq_admin["aggregate"]["metrics"]["data_quality"]
+            assert admin_metrics["calls_missing_outcome"]["value"] == 2
+            assert admin_metrics["unattributed_calls"]["value"] >= 2
+            assert admin_metrics["legacy_calls"]["value"] >= 1
+            assert admin_metrics["deals_missing_financials"]["value"] >= 1
+            assert admin_metrics["contacts_missing_source"]["value"] >= 1
+
+            # Team scope equivalence (includes dispo so missing financials are in scope).
+            team_scope = [mgr_id, setter_id, full_id, dispo_id]
+            team_full = await svc.get_performance(
+                organization_id=fx.org_id, visible_operator_ids=team_scope,
+                is_admin=False, is_manager=True, **args,
+            )
+            team_dq = await svc.get_performance(
+                organization_id=fx.org_id, visible_operator_ids=team_scope,
+                is_admin=False, is_manager=True, view="team",
+                sections={"data_quality"}, **args,
+            )
+            for key in dq_keys:
+                full_value = team_full["aggregate"]["metrics"]["data_quality"][key]["value"]
+                selective_value = team_dq["aggregate"]["metrics"]["data_quality"][key]["value"]
+                assert selective_value == full_value, (key, selective_value, full_value)
+            assert team_dq["aggregate"]["metrics"]["data_quality"]["calls_missing_outcome"]["value"] == 2
+            assert team_dq["aggregate"]["metrics"]["data_quality"]["deals_missing_financials"]["value"] == 1
+            assert team_dq["aggregate"]["metrics"]["data_quality"]["unattributed_calls"]["value"] == 0
+
+            # Personal detail equivalence and selector query scoping.
+            person_full = await svc.get_performance(
+                organization_id=fx.org_id, visible_operator_ids=[setter_id],
+                selected_operator_id=setter_id, is_admin=False, is_manager=False,
+                view="detail", **args,
+            )
+            person_dq = await svc.get_performance(
+                organization_id=fx.org_id, visible_operator_ids=[setter_id],
+                selected_operator_id=setter_id, is_admin=False, is_manager=False,
+                view="detail", sections={"data_quality"}, **args,
+            )
+            for key in dq_keys:
+                full_value = person_full["my_scorecard"]["metrics"]["data_quality"][key]["value"]
+                selective_value = person_dq["my_scorecard"]["metrics"]["data_quality"][key]["value"]
+                assert selective_value == full_value, (key, selective_value, full_value)
+            assert person_dq["my_scorecard"]["metrics"]["data_quality"]["calls_missing_outcome"]["value"] == 2
+            assert person_dq["my_scorecard"]["metrics"]["data_quality"]["unattributed_calls"]["value"] == 0
+
+            class TrackingConn:
+                def __init__(self, inner):
+                    self.inner = inner
+                    self.queries = []
+
+                async def fetch(self, q, *a, **k):
+                    rows = await self.inner.fetch(q, *a, **k)
+                    self.queries.append((q, rows))
+                    return rows
+
+                async def fetchrow(self, q, *a, **k):
+                    self.queries.append((q, []))
+                    return await self.inner.fetchrow(q, *a, **k)
+
+                async def fetchval(self, q, *a, **k):
+                    self.queries.append((q, []))
+                    return await self.inner.fetchval(q, *a, **k)
+
+                async def execute(self, q, *a, **k):
+                    self.queries.append((q, []))
+                    return await self.inner.execute(q, *a, **k)
+
+            scoped = TrackingConn(conn)
+            await PerformanceAnalyticsService(scoped).get_performance(
+                organization_id=fx.org_id, visible_operator_ids=[setter_id],
+                selected_operator_id=setter_id, is_admin=False, is_manager=False,
+                view="detail", sections={"scorecards"}, **args,
+            )
+            call_queries = [
+                rows for sql, rows in scoped.queries
+                if "FROM call_logs" in sql and "contact_meaningful_interactions" not in sql
+            ]
+            assert call_queries
+            for rows in call_queries:
+                for row in rows:
+                    record = dict(row)
+                    assert record.get("initiated_by_operator_id") in (None, setter_id)
+                    assert record.get("answered_by_operator_id") in (None, setter_id)
+
+            full_tracked = TrackingConn(conn)
+            await PerformanceAnalyticsService(full_tracked).get_performance(
+                organization_id=fx.org_id, visible_operator_ids=[setter_id],
+                selected_operator_id=setter_id, is_admin=False, is_manager=False,
+                view="detail", **args,
+            )
+            assert len(scoped.queries) < len(full_tracked.queries)
+        finally:
+            await _cleanup_phase4(conn, fx)
+            await conn.close()
+
+    _run(scenario())
+
