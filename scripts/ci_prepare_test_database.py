@@ -1,0 +1,236 @@
+"""
+backend/scripts/ci_prepare_test_database.py
+
+CI-only bootstrap for the disposable PostgreSQL integration-test database.
+
+Safety:
+- Requires GITHUB_ACTIONS=true and CI_DISPOSABLE_DB_BOOTSTRAP=true.
+- Requires APP_ENV=test, an explicitly configured DATABASE_URL whose database
+  name contains test/dev/local/qa, and refuses production write authorization.
+- Never loads plain `.env` (the workflow sets DOTENV_FILE to an isolated path).
+
+Creates and verifies:
+1. A fresh empty database bootstrapped through the application's actual
+   `db.connection.init_database()` migration mechanism to the current head,
+   followed by an idempotent re-run.
+2. A disposable `*_upgrade` database initialized at migration 110 and then
+   upgraded to the full current head, proving representative additive upgrade
+   compatibility.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import sys
+from pathlib import Path
+from urllib.parse import urlparse, urlunparse
+
+import asyncpg
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BACKEND_DIR))
+
+
+def _require_ci_safety() -> str:
+    if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("CI_DISPOSABLE_DB_BOOTSTRAP") != "true":
+        raise SystemExit(
+            "ci_prepare_test_database.py is CI-only; set GITHUB_ACTIONS=true and "
+            "CI_DISPOSABLE_DB_BOOTSTRAP=true and point DATABASE_URL at a disposable test database."
+        )
+    if str(os.getenv("ALLOW_PRODUCTION_DATABASE_WRITES") or "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }:
+        raise SystemExit("Refusing to bootstrap with ALLOW_PRODUCTION_DATABASE_WRITES set.")
+    if str(os.getenv("APP_ENV") or "").strip().lower() != "test":
+        raise SystemExit("CI database bootstrap requires APP_ENV=test.")
+
+    from db.environment import validate_database_environment
+
+    try:
+        metadata = validate_database_environment("migrate")
+    except Exception as exc:  # DatabaseEnvironmentError
+        raise SystemExit(f"Unsafe CI database environment: {exc}") from exc
+    if metadata["app_env"] != "test":
+        raise SystemExit("CI database bootstrap requires APP_ENV=test.")
+    return str(os.getenv("DATABASE_URL") or "").strip()
+
+
+def _ssl_setting() -> bool:
+    raw = str(os.getenv("DB_SSL") or "").strip().lower()
+    if raw in {"disable", "false", "0", "off"}:
+        return False
+    return True
+
+
+def _expected_migration_versions() -> set[int]:
+    versions: set[int] = set()
+    migrations_dir = BACKEND_DIR / "db" / "migrations"
+    for path in sorted(migrations_dir.glob("*.py")):
+        if path.name.startswith("__"):
+            continue
+        match = re.search(
+            r"^MIGRATION_VERSION\s*=\s*(\d+)\s*$",
+            path.read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+        if match:
+            versions.add(int(match.group(1)))
+    if not versions:
+        raise SystemExit("No migration versions discovered.")
+    return versions
+
+
+async def _connect(dsn: str) -> asyncpg.Connection:
+    return await asyncpg.connect(
+        dsn,
+        statement_cache_size=0,
+        ssl=_ssl_setting(),
+        timeout=10,
+    )
+
+
+async def _applied_versions(dsn: str) -> set[int]:
+    conn = await _connect(dsn)
+    try:
+        rows = await conn.fetch("SELECT version FROM _migrations")
+        return {int(row["version"]) for row in rows}
+    finally:
+        await conn.close()
+
+
+async def _assert_migration_112_schema(dsn: str) -> None:
+    conn = await _connect(dsn)
+    try:
+        columns = {
+            row["column_name"]
+            for row in await conn.fetch(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_name = 'deal_receipts'
+                  AND column_name IN ('idempotency_key', 'request_hash')
+                """
+            )
+        }
+        assert columns == {"idempotency_key", "request_hash"}, columns
+        indexes = {
+            row["indexname"]
+            for row in await conn.fetch(
+                """
+                SELECT indexname FROM pg_indexes
+                WHERE tablename IN ('deal_receipts', 'deal_events')
+                  AND indexname IN (
+                    'uq_deal_receipts_idempotency', 'uq_deal_events_idempotency'
+                  )
+                """
+            )
+        }
+        assert indexes == {
+            "uq_deal_receipts_idempotency", "uq_deal_events_idempotency"
+        }, indexes
+    finally:
+        await conn.close()
+
+
+async def _verify_head(dsn: str, expected: set[int], label: str) -> set[int]:
+    applied = await _applied_versions(dsn)
+    missing = expected - applied
+    if missing:
+        raise SystemExit(f"{label}: missing migrations {sorted(missing)}")
+    head = max(expected)
+    if max(applied) != head:
+        raise SystemExit(f"{label}: applied head {max(applied)} != expected {head}")
+    await _assert_migration_112_schema(dsn)
+    print(f"{label}: migrations applied={len(applied)} head={head}")
+    return applied
+
+
+async def _fresh_bootstrap(target_dsn: str, expected: set[int]) -> None:
+    # Prove migration initialization from an empty schema.
+    conn = await _connect(target_dsn)
+    try:
+        await conn.execute("DROP SCHEMA IF EXISTS public CASCADE")
+        await conn.execute("CREATE SCHEMA public")
+    finally:
+        await conn.close()
+
+    from db.connection import init_database
+
+    await init_database()
+    applied_first = await _verify_head(target_dsn, expected, "fresh database")
+    await init_database()  # idempotent rerun at head
+    applied_second = await _verify_head(target_dsn, expected, "fresh database rerun")
+    if applied_second != applied_first:
+        raise SystemExit("Idempotent migration rerun changed applied version set.")
+
+
+def _disposable_upgrade_url(target_dsn: str) -> tuple[str, str, str]:
+    parsed = urlparse(target_dsn)
+    target_db = (parsed.path or "").lstrip("/")
+    upgrade_db = f"{target_db}_upgrade"
+    if len(upgrade_db) > 60 or not any(
+        marker in upgrade_db.lower() for marker in ("test", "dev", "local", "qa")
+    ):
+        upgrade_db = "testdb_upgrade"
+    maintenance = urlunparse(parsed._replace(path="/postgres"))
+    upgrade = urlunparse(parsed._replace(path=f"/{upgrade_db}"))
+    return upgrade_db, maintenance, upgrade
+
+
+async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
+    upgrade_db, maintenance_dsn, upgrade_dsn = _disposable_upgrade_url(target_dsn)
+    admin = await _connect(maintenance_dsn)
+    previous_dsn = os.environ.get("DATABASE_URL")
+    try:
+        await admin.execute(f'DROP DATABASE IF EXISTS "{upgrade_db}" WITH (FORCE)')
+        await admin.execute(f'CREATE DATABASE "{upgrade_db}"')
+
+        os.environ["DATABASE_URL"] = upgrade_dsn
+        from db.connection import init_database
+
+        await init_database(max_migration_version=110)
+        applied_110 = await _applied_versions(upgrade_dsn)
+        if 111 in applied_110 or 112 in applied_110:
+            raise SystemExit("Upgrade bootstrap applied post-110 migrations too early.")
+        conn = await _connect(upgrade_dsn)
+        try:
+            receipts_exists = await conn.fetchval(
+                "SELECT to_regclass('public.deal_receipts') IS NOT NULL"
+            )
+        finally:
+            await conn.close()
+        if receipts_exists:
+            raise SystemExit("Upgrade bootstrap at 110 unexpectedly has deal_receipts.")
+        print(f"upgrade database at 110: migrations applied={len(applied_110)} head={max(applied_110)}")
+
+        await init_database()  # upgrade 110 -> current head
+        applied_head = await _verify_head(upgrade_dsn, expected, "upgrade database")
+        if applied_head - applied_110 != {111, 112}:
+            raise SystemExit(
+                f"Upgrade delta expected {{111, 112}}, got {sorted(applied_head - applied_110)}"
+            )
+    finally:
+        if previous_dsn is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = previous_dsn
+        try:
+            await admin.execute(f'DROP DATABASE IF EXISTS "{upgrade_db}" WITH (FORCE)')
+        finally:
+            await admin.close()
+
+
+async def main() -> None:
+    target_dsn = _require_ci_safety()
+    expected = _expected_migration_versions()
+    expected_head = max(expected)
+    if expected_head != 112:
+        raise SystemExit(f"Expected migration head 112, discovered {expected_head}.")
+    await _fresh_bootstrap(target_dsn, expected)
+    await _upgrade_bootstrap(target_dsn, expected)
+    print(f"CI test database bootstrap verified: migrations={len(expected)} head={expected_head}")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
