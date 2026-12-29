@@ -224,6 +224,7 @@ async def update_employee(
             responsibility_preset=data.responsibility_preset,
             responsibilities=patch_fields.get("responsibilities"),
             confirm_preset_change=data.confirm_preset_change,
+            return_untouched_allocations=data.return_untouched_allocations,
         )
     except PresetChangeConfirmationRequiredError as e:
         raise HTTPException(

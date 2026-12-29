@@ -667,9 +667,13 @@ class InventoryService:
         if effective_method not in ("self_pull", "manager", "single_select", "continuous_pull", "balanced"):
             raise InventoryValidationError("Unsupported allocation method.")
         if effective_method == "continuous_pull":
-            cap_value, continuous_enabled, _ = await self._organization_cap(self.db, org)
+            cap_value, continuous_enabled, batch_size = await self._organization_cap(self.db, org)
             if not (continuous_enabled and continuous_allocation_flag_enabled()):
                 raise InventoryValidationError("Continuous allocation is not enabled for this organization.")
+            if count > batch_size:
+                raise InventoryValidationError(
+                    f"Continuous allocation is bounded to {batch_size} contacts per pull."
+                )
 
         async with transaction(self.db) as conn:
             # Idempotency key is serialized independently of the target rep so
@@ -713,6 +717,8 @@ class InventoryService:
                     }
 
             target = await self._resolve_target_operator(conn, current_user, domain, target_operator_id)
+            if effective_method == "continuous_pull" and target != actor_id:
+                raise InventoryForbiddenError("Continuous allocation can only pull for yourself.")
             # Serialize all allocations for the same target rep so cap checks
             # and same-rep concurrent requests cannot over-allocate.
             await conn.execute(
@@ -993,6 +999,384 @@ class InventoryService:
             campaign["archived_at"] = None
         counts = await self._campaign_counts_by_id(self.db, domain, org, [campaign_id], {campaign_id: campaign})
         return _campaign_dict(campaign, domain, counts.get(campaign_id))
+
+    # ── Management: reassignment / balanced distribution / workload ────────
+    async def _validate_receiver_access(self, conn, target: str, org: Optional[str], domain: str) -> None:
+        op = await conn.fetchrow(
+            "SELECT role, prospect_dialer_access, agent_dialer_access, buyer_dialer_access FROM operators WHERE id=$1 AND is_active=1 AND ($2::TEXT IS NULL OR organization_id=$2)",
+            target, org,
+        )
+        if not op:
+            raise InventoryValidationError("Target representative is not active.")
+        flag = {"agent": "agent_dialer_access", "buyer": "buyer_dialer_access", "lead": "prospect_dialer_access"}[domain]
+        if op["role"] != ROLE_ADMIN and not int(op.get(flag) or 0):
+            raise InventoryValidationError("Target representative does not have access to this contact domain.")
+
+    async def _transfer_open_commitments(
+        self, conn, *, domain: str, entity_id: str, old_owner_id: Optional[str],
+        new_owner_id: str, actor_id: Optional[str], org: Optional[str], now: str,
+    ) -> dict:
+        """Audited transfer of commitments currently owned/unassigned by the old owner."""
+        cfg = ENTITY_CONFIG[domain]
+        event_col = cfg["event_col"]
+        sms_kind = "prospect" if domain == "lead" else domain
+        transferred = {"events": 0, "callbacks": 0, "conversations": 0}
+        status = await conn.execute(
+            f"""
+            UPDATE events
+            SET assigned_operator_id = $2, assigned_by_operator_id = $3, assigned_at = $4
+            WHERE {event_col} = $1 AND status = 'Pending' AND deleted_at IS NULL
+              AND (assigned_operator_id = $5 OR assigned_operator_id IS NULL)
+            """,
+            entity_id, new_owner_id, actor_id, now, old_owner_id,
+        )
+        try:
+            transferred["events"] = int(status.split()[-1])
+        except Exception:
+            pass
+        status = await conn.execute(
+            """
+            UPDATE communication_obligations
+            SET assigned_operator_id = $2, assignment_source = 'assigned_representative',
+                assigned_at = $3, assigned_by_operator_id = $4
+            WHERE kind = 'callback'
+              AND state IN ('needs_callback','scheduled')
+              AND contact_type = $5 AND contact_id = $1
+              AND ($6::TEXT IS NULL OR organization_id = $6)
+              AND (assigned_operator_id = $7 OR assigned_operator_id IS NULL)
+            """,
+            entity_id, new_owner_id, now, actor_id, domain, org, old_owner_id,
+        )
+        try:
+            transferred["callbacks"] = int(status.split()[-1])
+        except Exception:
+            pass
+        # message_response obligations must keep assigned_operator_id NULL
+        # (DB CHECK); responsibility is represented on the conversation.
+        status = await conn.execute(
+            """
+            UPDATE sms_conversations
+            SET assigned_operator_id = $2, assigned_at = $3, assigned_by_operator_id = $4
+            WHERE entity_kind = $5 AND entity_id = $1
+              AND ($6::TEXT IS NULL OR organization_id = $6)
+              AND deleted_at IS NULL
+              AND (assigned_operator_id = $7 OR assigned_operator_id IS NULL)
+            """,
+            entity_id, new_owner_id, now, actor_id, sms_kind, org, old_owner_id,
+        )
+        try:
+            transferred["conversations"] = int(status.split()[-1])
+        except Exception:
+            pass
+        return transferred
+
+    async def reassign_allocations(
+        self,
+        *,
+        current_user: dict,
+        domain: str,
+        entity_ids: list[str],
+        target_operator_id: str,
+        transfer_commitments: bool = True,
+        reason: Optional[str] = None,
+    ) -> dict:
+        self._require_allocation_enabled()
+        self._require_manager_or_admin(current_user)
+        domain = normalize_domain(domain)
+        self._require_domain_access(current_user, domain)
+        org = current_user.get("organization_id")
+        actor_id = current_user.get("operator_id")
+        role = current_user.get("role")
+        cfg = ENTITY_CONFIG[domain]
+        table = cfg["table"]
+        owner_col = cfg["owner_col"]
+        now = _now()
+        operation_id = str(uuid.uuid4())
+        reassigned = 0
+        skipped: list[dict] = []
+        transfer_summary = {"events": 0, "callbacks": 0, "conversations": 0}
+        scoped = await get_scoped_operator_ids(current_user, self.db)
+        for entity_id in list(dict.fromkeys(entity_ids)):
+            async with transaction(self.db) as conn:
+                target = await self._resolve_target_operator(conn, current_user, domain, target_operator_id)
+                await self._validate_receiver_access(conn, target, org, domain)
+                row = await conn.fetchrow(
+                    f"SELECT id, organization_id, {owner_col} AS owner_id, deleted_at FROM {table} WHERE id=$1",
+                    entity_id,
+                )
+                if not row or row["deleted_at"] or (org and row["organization_id"] not in (org, None)):
+                    skipped.append({"entity_id": entity_id, "reason": "not_found"})
+                    continue
+                old_owner = row["owner_id"]
+                if not old_owner:
+                    skipped.append({"entity_id": entity_id, "reason": "not_assigned"})
+                    continue
+                if old_owner == target:
+                    skipped.append({"entity_id": entity_id, "reason": "already_assigned"})
+                    continue
+                if scoped is not None and old_owner not in scoped:
+                    skipped.append({"entity_id": entity_id, "reason": "outside_scope"})
+                    continue
+                active_call = await conn.fetchrow(
+                    f"SELECT 1 FROM active_call_sessions WHERE status='active' AND deleted_at IS NULL AND {cfg['call_col']} = $1 LIMIT 1",
+                    entity_id,
+                )
+                reservation = await conn.fetchrow(
+                    """
+                    SELECT id FROM contact_reservations
+                    WHERE status='active' AND expires_at > $3
+                      AND (
+                        (entity_type = $1 AND entity_id = $2)
+                        OR (phone_key IS NOT NULL AND phone_key = (SELECT {pk} FROM {table} WHERE id = $2))
+                      )
+                    LIMIT 1
+                    """.replace("{pk}", cfg["phone_key_expr"].replace("c.", "")).replace("{table}", table),
+                    domain, entity_id, now,
+                )
+                if active_call or reservation:
+                    skipped.append({"entity_id": entity_id, "reason": "active_call_or_reservation"})
+                    continue
+                try:
+                    await apply_ownership_change(
+                        conn,
+                        entity_type=domain,
+                        entity_id=entity_id,
+                        organization_id=row["organization_id"] or org,
+                        current_owner_operator_id=old_owner,
+                        new_owner_operator_id=target,
+                        actor_operator_id=actor_id,
+                        actor_role=role,
+                        scoped_operator_ids=scoped,
+                        trigger_source="manager_reassignment",
+                        reason=(reason or "Reassigned by manager").strip(),
+                        operation_id=f"{operation_id}:{entity_id}",
+                    )
+                except Exception as exc:
+                    skipped.append({"entity_id": entity_id, "reason": getattr(exc, "detail", str(exc))})
+                    continue
+                if transfer_commitments:
+                    moved = await self._transfer_open_commitments(
+                        conn, domain=domain, entity_id=entity_id,
+                        old_owner_id=old_owner, new_owner_id=target,
+                        actor_id=actor_id, org=row["organization_id"] or org, now=now,
+                    )
+                    for key in transfer_summary:
+                        transfer_summary[key] += moved.get(key, 0)
+                reassigned += 1
+        return {
+            "reassigned_count": reassigned,
+            "skipped": skipped,
+            "transferred": transfer_summary,
+        }
+
+    async def allocate_balanced(
+        self,
+        *,
+        current_user: dict,
+        domain: str,
+        campaign_id: str,
+        count: int,
+        target_operator_ids: list[str],
+        filters: Optional[dict] = None,
+        idempotency_key: Optional[str] = None,
+        override_reason: Optional[str] = None,
+    ) -> dict:
+        self._require_allocation_enabled()
+        self._require_manager_or_admin(current_user)
+        domain = normalize_domain(domain)
+        self._require_domain_access(current_user, domain)
+        targets = list(dict.fromkeys(t for t in target_operator_ids if t))
+        if not targets:
+            raise InventoryValidationError("Select at least one representative.")
+        if count < len(targets):
+            raise InventoryValidationError("Total count must be at least the number of selected representatives.")
+        org = current_user.get("organization_id")
+        scoped = await get_scoped_operator_ids(current_user, self.db)
+        for target in targets:
+            if scoped is not None and target not in scoped:
+                raise InventoryForbiddenError("Target representative is outside your team scope.")
+            await self._validate_receiver_access(self.db, target, org, domain)
+        # Split as evenly as possible; remainder goes to first selected reps.
+        base, rem = divmod(int(count), len(targets))
+        shares = [base + (1 if i < rem else 0) for i in range(len(targets))]
+        results = []
+        total_allocated = 0
+        for idx, (target, share) in enumerate(zip(targets, shares)):
+            if share <= 0:
+                continue
+            sub_key = f"{idempotency_key}:{target}" if idempotency_key else None
+            res = await self.allocate(
+                current_user=current_user,
+                domain=domain,
+                campaign_id=campaign_id,
+                count=share,
+                target_operator_id=target,
+                filters=filters,
+                idempotency_key=sub_key,
+                override_reason=override_reason,
+                method="balanced",
+            )
+            results.append(res)
+            total_allocated += res["allocated_count"]
+        return {
+            "requested_count": int(count),
+            "allocated_count": total_allocated,
+            "batches": results,
+            "targets": targets,
+        }
+
+    async def return_untouched_for_operator(
+        self, *, current_user: dict, operator_id: str, domain: Optional[str] = None,
+        reason: Optional[str] = None,
+    ) -> dict:
+        self._require_allocation_enabled()
+        self._require_manager_or_admin(current_user)
+        org = current_user.get("organization_id")
+        scoped = await get_scoped_operator_ids(current_user, self.db)
+        if scoped is not None and operator_id not in scoped:
+            raise InventoryForbiddenError("Representative is outside your team scope.")
+        params: list[Any] = [operator_id]
+        where = ["state = 'active'", "allocated_to_operator_id = $1"]
+        if org:
+            params.append(org)
+            where.append(f"($2::TEXT IS NULL OR organization_id = $2 OR organization_id IS NULL)")
+        if domain:
+            params.append(domain)
+            where.append(f"entity_type = ${len(params)}")
+        rows = await self.db.fetch(
+            f"SELECT entity_type, entity_id FROM work_allocations WHERE {' AND '.join(where)}",
+            *params,
+        )
+        by_domain: dict[str, list[str]] = {}
+        for row in rows:
+            by_domain.setdefault(row["entity_type"], []).append(row["entity_id"])
+        returned = 0
+        skipped: list[dict] = []
+        for dtype, ids in by_domain.items():
+            res = await self.return_untouched(
+                current_user=current_user, domain=dtype, entity_ids=ids,
+                reason=reason or "Returned untouched during employee deactivation",
+            )
+            returned += res["returned_count"]
+            skipped.extend(res["skipped"])
+        return {"returned_count": returned, "skipped": skipped}
+
+    async def workload_summary(
+        self, *, current_user: dict, domain: str, include_inactive: bool = True
+    ) -> dict:
+        self._require_allocation_enabled()
+        self._require_manager_or_admin(current_user)
+        domain = normalize_domain(domain)
+        self._require_domain_access(current_user, domain)
+        org = current_user.get("organization_id")
+        cfg = ENTITY_CONFIG[domain]
+        table = cfg["table"]
+        owner_col = cfg["owner_col"]
+        state_sql = inventory_state_sql(domain, "c")
+        rows = await self.db.fetch(
+            f"""
+            SELECT c.{owner_col} AS operator_id,
+                   {state_sql} AS inventory_state,
+                   COUNT(*) AS count
+            FROM {table} c
+            WHERE c.deleted_at IS NULL AND c.{owner_col} IS NOT NULL
+              AND ($1::TEXT IS NULL OR c.organization_id = $1)
+            GROUP BY c.{owner_col}, inventory_state
+            """,
+            org,
+        )
+        ops = await self.db.fetch(
+            """
+            SELECT id, username, first_name, last_name, role, is_active,
+                   agent_dialer_access, buyer_dialer_access, prospect_dialer_access
+            FROM operators
+            WHERE ($1::TEXT IS NULL OR organization_id = $1)
+              AND ($2::BOOLEAN OR is_active = 1)
+            ORDER BY is_active DESC, first_name NULLS LAST, username
+            """,
+            org, include_inactive,
+        )
+        by_rep: dict[str, dict] = {}
+        for op in ops:
+            name = " ".join(p for p in [op.get("first_name"), op.get("last_name")] if p).strip() or op["username"]
+            by_rep[op["id"]] = {
+                "operator_id": op["id"],
+                "username": op["username"],
+                "name": name,
+                "role": op["role"],
+                "is_active": bool(int(op["is_active"] or 0)),
+                "work_queue": 0,
+                "blocked": 0,
+                "assigned_worked": 0,
+                "assigned_other": 0,
+                "total_owned": 0,
+            }
+        state_map = {
+            "assigned_unworked_ready": "work_queue",
+            "assigned_unworked_blocked": "blocked",
+            "assigned_worked": "assigned_worked",
+            "relationships": "assigned_other",
+            "disqualified": "assigned_other",
+            "restricted": "assigned_other",
+        }
+        for row in rows:
+            key = state_map.get(row["inventory_state"])
+            op_id = row["operator_id"]
+            if op_id not in by_rep:
+                by_rep[op_id] = {
+                    "operator_id": op_id, "username": "(inactive/unknown)", "name": "Inactive or removed representative",
+                    "role": "unknown", "is_active": False, "work_queue": 0, "blocked": 0,
+                    "assigned_worked": 0, "assigned_other": 0, "total_owned": 0,
+                }
+            count = int(row["count"] or 0)
+            by_rep[op_id]["total_owned"] += count
+            if key:
+                by_rep[op_id][key] += count
+        items = list(by_rep.values())
+        return {
+            "domain": domain,
+            "items": items,
+            "total": len(items),
+            "totals": {
+                "work_queue": sum(i["work_queue"] for i in items),
+                "blocked": sum(i["blocked"] for i in items),
+                "assigned_worked": sum(i["assigned_worked"] for i in items),
+                "total_owned": sum(i["total_owned"] for i in items),
+            },
+        }
+
+    async def list_needs_attention(self, *, current_user: dict, domain: str) -> dict:
+        """Owned contacts flagged under inactive owners (management view)."""
+        self._require_allocation_enabled()
+        self._require_manager_or_admin(current_user)
+        domain = normalize_domain(domain)
+        self._require_domain_access(current_user, domain)
+        org = current_user.get("organization_id")
+        cfg = ENTITY_CONFIG[domain]
+        base = contact_row_sql(domain, "c")
+        rows = await self.db.fetch(
+            f"""
+            SELECT q.* FROM ({base}) q
+            JOIN operators o ON o.id = q.owner_operator_id
+            WHERE q.owner_operator_id IS NOT NULL AND o.is_active = 0
+              AND ($1::TEXT IS NULL OR q.organization_id = $1)
+            ORDER BY q.created_at ASC NULLS LAST, q.id ASC
+            LIMIT 500
+            """,
+            org,
+        )
+        items = []
+        for row in rows:
+            row = dict(row)
+            items.append({
+                "id": row["id"], "name": row.get("name"), "phone": row.get("phone"),
+                "owner_operator_id": row.get("owner_operator_id"),
+                "owner_username": row.get("owner_username"),
+                "inventory_state": row.get("inventory_state"),
+                "status": row.get("status"),
+                "exclusion_reason": row.get("exclusion_reason"),
+            })
+        return {"domain": domain, "items": items, "total": len(items)}
 
     # ── Needs Review ────────────────────────────────────────────────────────
     async def list_review(

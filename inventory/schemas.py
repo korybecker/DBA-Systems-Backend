@@ -110,6 +110,10 @@ class AllocationRequest(BaseModel):
     idempotency_key: Optional[str] = Field(None, max_length=160)
     cap_override: Optional[int] = Field(None, ge=1, le=5000, description="Manager/admin cap override")
     override_reason: Optional[str] = Field(None, max_length=300)
+    continuous: bool = Field(False, description="Explicit bounded continuous-allocation pull for self")
+    target_operator_ids: Optional[list[str]] = Field(
+        None, description="Manager/admin balanced distribution across multiple representatives"
+    )
 
 
 class AllocationResponse(BaseModel):
@@ -162,3 +166,24 @@ class ReviewListResponse(BaseModel):
 
 class CampaignArchiveRequest(BaseModel):
     reason: Optional[str] = Field(None, max_length=300)
+
+
+class ReassignRequest(BaseModel):
+    domain: Literal["agent", "buyer", "lead"]
+    entity_ids: list[str] = Field(..., min_length=1, max_length=500)
+    target_operator_id: str
+    transfer_commitments: bool = True
+    reason: Optional[str] = Field(None, max_length=300)
+
+
+class ReturnForOperatorRequest(BaseModel):
+    operator_id: str
+    domain: Optional[Literal["agent", "buyer", "lead"]] = None
+    reason: Optional[str] = Field(None, max_length=300)
+
+
+class BalancedAllocationResponse(BaseModel):
+    requested_count: int
+    allocated_count: int
+    batches: list[AllocationResponse] = Field(default_factory=list)
+    targets: list[str] = Field(default_factory=list)

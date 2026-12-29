@@ -19,11 +19,14 @@ from core.feature_flags import phase3_flags
 from inventory.schemas import (
     AllocationRequest,
     AllocationResponse,
+    BalancedAllocationResponse,
     CampaignArchiveRequest,
     CampaignListResponse,
     CampaignSummary,
     InventoryConfigEnvelope,
     InventoryContactListResponse,
+    ReassignRequest,
+    ReturnForOperatorRequest,
     ReturnUntouchedRequest,
     ReturnUntouchedResponse,
     ReviewListResponse,
@@ -170,7 +173,6 @@ async def list_inventory_campaign_contacts(
 
 @router.post(
     "/allocations",
-    response_model=AllocationResponse,
     summary="Allocate contacts from campaign inventory into a representative's work queue",
 )
 async def allocate_inventory(
@@ -180,6 +182,17 @@ async def allocate_inventory(
 ):
     service = InventoryService(get_db(request))
     try:
+        if data.target_operator_ids:
+            return await service.allocate_balanced(
+                current_user=current_user,
+                domain=data.domain,
+                campaign_id=data.campaign_id,
+                count=data.count,
+                target_operator_ids=data.target_operator_ids,
+                filters=data.filters,
+                idempotency_key=data.idempotency_key,
+                override_reason=data.override_reason,
+            )
         return await service.allocate(
             current_user=current_user,
             domain=data.domain,
@@ -191,10 +204,93 @@ async def allocate_inventory(
             idempotency_key=data.idempotency_key,
             cap_override=data.cap_override,
             override_reason=data.override_reason,
-            method="single_select" if data.entity_id else None,
+            method=(
+                "continuous_pull" if data.continuous
+                else "single_select" if data.entity_id
+                else None
+            ),
         )
     except InventoryError as exc:
         raise _problem(exc, "/api/inventory/allocations")
+
+
+@router.post(
+    "/allocations/reassign",
+    summary="Reassign allocated contacts to another representative with audited commitment transfer",
+)
+async def reassign_inventory(
+    request: Request,
+    data: ReassignRequest,
+    current_user: dict = Depends(require_not_demo),
+):
+    service = InventoryService(get_db(request))
+    try:
+        return await service.reassign_allocations(
+            current_user=current_user,
+            domain=data.domain,
+            entity_ids=data.entity_ids,
+            target_operator_id=data.target_operator_id,
+            transfer_commitments=data.transfer_commitments,
+            reason=data.reason,
+        )
+    except InventoryError as exc:
+        raise _problem(exc, "/api/inventory/allocations/reassign")
+
+
+@router.post(
+    "/allocations/return-for-operator",
+    summary="Return untouched active allocations for a representative (deactivation assistance)",
+)
+async def return_for_operator(
+    request: Request,
+    data: ReturnForOperatorRequest,
+    current_user: dict = Depends(require_not_demo),
+):
+    service = InventoryService(get_db(request))
+    try:
+        return await service.return_untouched_for_operator(
+            current_user=current_user,
+            operator_id=data.operator_id,
+            domain=data.domain,
+            reason=data.reason,
+        )
+    except InventoryError as exc:
+        raise _problem(exc, "/api/inventory/allocations/return-for-operator")
+
+
+@router.get(
+    "/workload",
+    summary="Management workload distribution by representative",
+)
+async def get_inventory_workload(
+    request: Request,
+    domain: Literal["agent", "buyer", "lead"] = Query("agent"),
+    include_inactive: bool = Query(True),
+    current_user: dict = Depends(get_current_user),
+):
+    service = InventoryService(get_db(request))
+    try:
+        return await service.workload_summary(
+            current_user=current_user, domain=domain, include_inactive=include_inactive,
+        )
+    except InventoryError as exc:
+        raise _problem(exc, "/api/inventory/workload")
+
+
+@router.get(
+    "/attention",
+    summary="Owned contacts whose representative is inactive",
+)
+async def get_inventory_attention(
+    request: Request,
+    domain: Literal["agent", "buyer", "lead"] = Query("agent"),
+    current_user: dict = Depends(get_current_user),
+):
+    service = InventoryService(get_db(request))
+    try:
+        return await service.list_needs_attention(current_user=current_user, domain=domain)
+    except InventoryError as exc:
+        raise _problem(exc, "/api/inventory/attention")
 
 
 @router.post(
