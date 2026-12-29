@@ -217,6 +217,11 @@ class Fixture:
         orgs = [self.org_id, self.org2_id]
         # Delete in FK-safe order, scoped to this test's unique organizations.
         statements = [
+            "DELETE FROM communication_obligations WHERE organization_id = ANY($1::TEXT[])",
+            "DELETE FROM work_allocations WHERE organization_id = ANY($1::TEXT[])",
+            "DELETE FROM allocation_batches WHERE organization_id = ANY($1::TEXT[])",
+            "DELETE FROM campaign_import_batches WHERE organization_id = ANY($1::TEXT[])",
+            "DELETE FROM contact_work_state WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM event_assignment_history WHERE event_id IN (SELECT id FROM events WHERE organization_id = ANY($1::TEXT[]))",
             "DELETE FROM events WHERE organization_id = ANY($1::TEXT[])",
             "DELETE FROM relationship_status_history WHERE organization_id = ANY($1::TEXT[])",
@@ -441,7 +446,12 @@ def test_retry_protection_after_unsuccessful_call():
             assert blocked is None
 
             # After the retry interval, a legitimate future attempt resolves.
-            old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+            from dialer.eligibility_policy import DEFAULT_RETRY_INTERVAL_MINUTES
+
+            old = (
+                datetime.now(timezone.utc)
+                - timedelta(minutes=DEFAULT_RETRY_INTERVAL_MINUTES + 60)
+            ).isoformat()
             await conn.execute(
                 "UPDATE call_logs SET created_at = $1 WHERE id = $2",
                 old, f"cl-{fx.tag}",

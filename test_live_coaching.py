@@ -292,6 +292,17 @@ class MockDB:
             return None
         if "FROM contact_reservations" in q and q.startswith("SELECT"):
             return None
+        if q.startswith("SELECT id FROM communication_obligations"):
+            return None
+        if q.startswith("SELECT 1 FROM active_call_sessions"):
+            for session in self.active_sessions.values():
+                if (
+                    session.get("status") == "active"
+                    and session.get("deleted_at") is None
+                    and session.get("lead_id") == params[0]
+                ):
+                    return {"exists": 1}
+            return None
         if q.startswith("INSERT INTO contact_reservations"):
             return {
                 "id": str(params[0]), "organization_id": params[1],
