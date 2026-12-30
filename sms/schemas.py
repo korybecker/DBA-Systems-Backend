@@ -15,7 +15,7 @@ cannot be texted OR called again until they opt back in.
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 import re
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator

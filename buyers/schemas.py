@@ -1386,6 +1386,10 @@ class BlastApprovalPreview(BaseModel):
     preview_hash: Optional[str] = None
     distribution: Optional[BuyerDistributionResponse] = None
     available_documents: list[BuyerAvailableDocumentResponse] = Field(default_factory=list)
+    marketing_readiness: Optional[dict] = None
+    marketing_blockers: list[dict] = Field(default_factory=list)
+    approval_invalidated: bool = False
+    approval_invalidated_reason: Optional[str] = None
 
 
 class BlastApproveRequest(BaseModel):

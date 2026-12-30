@@ -265,6 +265,67 @@ NOTIFICATION_CATALOG: dict[str, dict[str, str]] = {
         "label": "Opportunity responsibility assigned",
         "description": "A manager assigned you responsibility for a property opportunity.",
     },
+    # Phase 5D deal coordination handoffs, tasks, and assignment agreements.
+    "deal_handoff.offered": {
+        "tier": TIER_MANDATORY,
+        "label": "Incoming departmental responsibility handoff",
+        "description": "A deal responsibility was handed off to you and is awaiting acceptance.",
+    },
+    "deal_handoff.queue_offer": {
+        "tier": TIER_OPTIONAL,
+        "label": "Available departmental handoff",
+        "description": "A shared department queue offer is available for eligible representatives to claim.",
+    },
+    "deal_handoff.accepted": {
+        "tier": TIER_OPTIONAL,
+        "label": "Departmental handoff accepted",
+        "description": "The receiving representative accepted a deal responsibility handoff.",
+    },
+    "deal_handoff.declined": {
+        "tier": TIER_MANDATORY,
+        "label": "Departmental handoff declined",
+        "description": "The receiving representative declined a deal responsibility handoff.",
+    },
+    "deal_handoff.withdrawn": {
+        "tier": TIER_OPTIONAL,
+        "label": "Departmental handoff withdrawn",
+        "description": "A pending deal responsibility handoff was withdrawn.",
+    },
+    "deal_handoff.returned": {
+        "tier": TIER_MANDATORY,
+        "label": "Departmental handoff returned",
+        "description": "An accepted deal responsibility was returned to the shared queue.",
+    },
+    "deal_handoff.reassigned": {
+        "tier": TIER_MANDATORY,
+        "label": "Departmental responsibility assigned / reassigned",
+        "description": "A manager assigned or reassigned departmental deal responsibility to you.",
+    },
+    "transaction_task.assigned": {
+        "tier": TIER_MANDATORY,
+        "label": "Transaction task assigned",
+        "description": "A structured transaction task was assigned or reassigned to you.",
+    },
+    "transaction_task.completed": {
+        "tier": TIER_OPTIONAL,
+        "label": "Transaction task completed",
+        "description": "A transaction task you created or coordinate was completed with recorded evidence.",
+    },
+    "transaction_task.updated": {
+        "tier": TIER_OPTIONAL,
+        "label": "Transaction task updated",
+        "description": "A transaction task was rescheduled, waived, failed, canceled, reopened, or corrected.",
+    },
+    "assignment_agreement.dispatched": {
+        "tier": TIER_OPTIONAL,
+        "label": "Assignment agreement dispatched",
+        "description": "An assignment agreement was dispatched for signature (dispatch is not execution).",
+    },
+    "assignment_agreement.executed": {
+        "tier": TIER_MANDATORY,
+        "label": "Assignment execution verified",
+        "description": "Verified execution evidence was recorded for an assignment agreement.",
+    },
 }
 
 MANDATORY_NOTIFICATION_TYPES: list[str] = [

@@ -1336,17 +1336,27 @@ class LeadService:
         # idempotent — a blast failure never fails the stage update. Runs AFTER
         # the transaction commits (enqueue_blast acquires its own connection).
         if advanced_to_under_contract:
-            try:
-                from buyers.service import BuyerService
-                await BuyerService(self.db).enqueue_blast(
-                    lead_id,
-                    organization_id=organization_id,
-                )
-            except Exception:
-                logger.exception(
-                    "Buyer blast enqueue failed for lead %s (stage -> Under Contract)",
+            from core.feature_flags import phase5d_enabled
+            if phase5d_enabled():
+                # Phase 5D replaces automatic actionable blast queueing with
+                # explicit Dispositions marketing readiness/approval. Existing
+                # queued blasts are preserved for authorized review.
+                logger.info(
+                    "Skipping automatic buyer blast enqueue for lead %s (Phase 5D released workflow)",
                     lead_id,
                 )
+            else:
+                try:
+                    from buyers.service import BuyerService
+                    await BuyerService(self.db).enqueue_blast(
+                        lead_id,
+                        organization_id=organization_id,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Buyer blast enqueue failed for lead %s (stage -> Under Contract)",
+                        lead_id,
+                    )
 
         return await self.get_lead_by_id(lead_id, organization_id=organization_id)
 

@@ -186,6 +186,11 @@ class AuthService:
                 o.prospect_dialer_access, o.agent_dialer_access,
                 o.buyer_dialer_access, o.receives_inbound_calls,
                 o.can_send_draft_offers, o.can_send_official_offers,
+                o.can_manage_dispositions, o.can_prepare_buyer_marketing,
+                o.can_approve_buyer_marketing, o.can_dispatch_assignment_agreements,
+                o.can_execute_assignment, o.can_coordinate_transactions,
+                o.can_close_transactions, o.can_view_deal_financials,
+                o.can_manage_deal_financials, o.can_manage_deal_corrections,
                 org.name AS organization_name, org.is_approved AS organization_is_approved,
                 COALESCE(org.is_demo, 0) AS organization_is_demo
             FROM operators o

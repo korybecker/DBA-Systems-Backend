@@ -1,4 +1,4 @@
-"""
+﻿"""
 backend/scripts/seed_phase5_qa.py
 
 Idempotent Phase 5A/5B QA seed (local isolated testdb ONLY). Builds on the
@@ -19,6 +19,7 @@ Run:
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import uuid
@@ -82,6 +83,17 @@ async def cleanup(conn: asyncpg.Connection) -> None:
         ("call_outcome_submissions", "id LIKE $1 OR call_log_id LIKE $1", (like,)),
         ("call_logs", "id LIKE $1 OR call_sid LIKE $2", (like, "CA-phase5-qa-%")),
         ("document_events", "id LIKE $1 OR document_id LIKE $1", (like,)),
+        ("deal_task_events", "id LIKE $1 OR deal_id LIKE $1 OR task_id LIKE $1", (like,)),
+        ("deal_tasks", "id LIKE $1 OR deal_id LIKE $1", (like,)),
+        ("deal_handoff_events", "id LIKE $1 OR handoff_id LIKE $1 OR deal_id LIKE $1", (like,)),
+        ("deal_handoffs", "id LIKE $1 OR deal_id LIKE $1", (like,)),
+        ("deal_assignment_agreements", "id LIKE $1 OR deal_id LIKE $1", (like,)),
+        ("deal_assignment_templates", "id LIKE $1", (like,)),
+        ("deal_responsibility_history", "id LIKE $1 OR deal_id LIKE $1", (like,)),
+        ("deal_responsibilities", "id LIKE $1 OR deal_id LIKE $1", (like,)),
+        ("deal_marketing_cycles", "id LIKE $1 OR deal_id LIKE $1", (like,)),
+        ("deal_collaborators", "id LIKE $1 OR deal_id LIKE $1", (like,)),
+        ("deal_readiness_items", "id LIKE $1 OR deal_id LIKE $1", (like,)),
         ("documents", "id LIKE $1", (like,)),
         ("deal_events", "id LIKE $1 OR deal_id LIKE $1", (like,)),
         ("deal_receipts", "id LIKE $1 OR deal_id LIKE $1", (like,)),
@@ -189,7 +201,7 @@ async def seed(conn: asyncpg.Connection, ops: dict[str, str]) -> None:
     other = ops["other"]
     rep_username = ops["rep_username"]
 
-    # ── Agent: shared phone duplicate + explicit conversation + treatment ──
+    # â”€â”€ Agent: shared phone duplicate + explicit conversation + treatment â”€â”€
     agent_a = f"{PREFIX}agent-a"
     agent_b = f"{PREFIX}agent-b"
     for aid, name, phone, owner in (
@@ -235,7 +247,7 @@ async def seed(conn: asyncpg.Connection, ops: dict[str, str]) -> None:
     for idx, (direction, body, status, delta, sender) in enumerate(
         [
             ("inbound", "Yes, send me the details for 123 Main St.", "delivered", 4, None),
-            ("outbound", "Just sent — let me know your thoughts.", "delivered", 3, rep),
+            ("outbound", "Just sent â€” let me know your thoughts.", "delivered", 3, rep),
         ]
     ):
         await conn.execute(
@@ -289,7 +301,7 @@ async def seed(conn: asyncpg.Connection, ops: dict[str, str]) -> None:
         f"{PHONE_BASE}01", iso(now - timedelta(days=6)),
     )
 
-    # ── Buyer: call, SMS, appointment, parked review, bulk blast + deal link ──
+    # â”€â”€ Buyer: call, SMS, appointment, parked review, bulk blast + deal link â”€â”€
     buyer_id = f"{PREFIX}buyer-1"
     await conn.execute(
         """
@@ -394,7 +406,7 @@ async def seed(conn: asyncpg.Connection, ops: dict[str, str]) -> None:
         f"{PREFIX}buyerqual-1", ORG_ID, buyer_id, rep, iso(now - timedelta(days=12)),
     )
 
-    # ── Seller Prospect: call + outcome correction + SMS + milestones + deal ──
+    # â”€â”€ Seller Prospect: call + outcome correction + SMS + milestones + deal â”€â”€
     lead_id = f"{PREFIX}lead-1"
     await conn.execute(
         """
@@ -534,7 +546,7 @@ async def seed(conn: asyncpg.Connection, ops: dict[str, str]) -> None:
     for idx, (direction, body, status, delta, sender) in enumerate(
         [
             ("outbound", "Offer is ready for your signature.", "delivered", 11, rep),
-            ("inbound", "Great — send the contract over.", "delivered", 10, None),
+            ("inbound", "Great â€” send the contract over.", "delivered", 10, None),
         ]
     ):
         await conn.execute(
@@ -650,7 +662,7 @@ async def seed(conn: asyncpg.Connection, ops: dict[str, str]) -> None:
         iso(now + timedelta(days=2)), iso(now - timedelta(hours=5)), rep,
     )
 
-    # ── Phase 5C: Acquisition handoff QA scenarios ─────────────────────────
+    # â”€â”€ Phase 5C: Acquisition handoff QA scenarios â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     # Covers pending (with appointment), accepted, declined, returned,
     # reassigned, appointment-less and self-originated opportunities.
     manager = ops["manager"]
@@ -858,6 +870,357 @@ async def seed(conn: asyncpg.Connection, ops: dict[str, str]) -> None:
         other, iso(now - timedelta(hours=5)),
     )
 
+    # â”€â”€ Phase 5D QA scenarios: responsibilities, handoffs, marketing,
+    # assignment agreement, TC tasks, closing readiness/commitments â”€â”€â”€â”€â”€â”€
+    admin_hash = admin_hash or await conn.fetchval(
+        "SELECT password_hash FROM operators WHERE organization_id=$1 AND username='admin' AND deleted_at IS NULL",
+        ORG_ID,
+    )
+    qa_disp = f"{PREFIX}operator-dispowner"
+    qa_tc = f"{PREFIX}operator-tcowner"
+    qa_mgr = f"{PREFIX}operator-dmgr"
+    if admin_hash:
+        for op_id, username, first, role, caps in (
+            (
+                qa_disp, "phase5.qa.dispowner", "Dispositions", "employee",
+                dict(
+                    can_manage_dispositions=1, can_prepare_buyer_marketing=1,
+                    can_approve_buyer_marketing=1,
+                    can_dispatch_assignment_agreements=1, can_execute_assignment=1,
+                    can_view_deal_financials=1,
+                ),
+            ),
+            (
+                qa_tc, "phase5.qa.tcowner", "Coordinator", "employee",
+                dict(
+                    can_coordinate_transactions=1, can_execute_assignment=1,
+                    can_view_deal_financials=1,
+                ),
+            ),
+            (
+                qa_mgr, "phase5.qa.dmgr", "Manager", "manager",
+                dict(
+                    can_manage_dispositions=1, can_coordinate_transactions=1,
+                    can_close_transactions=1, can_view_deal_financials=1,
+                    can_manage_deal_financials=1, can_manage_deal_corrections=1,
+                    can_dispatch_assignment_agreements=1, can_execute_assignment=1,
+                ),
+            ),
+        ):
+            exists = await conn.fetchval("SELECT 1 FROM operators WHERE id=$1", op_id)
+            if not exists:
+                await conn.execute(
+                    """
+                    INSERT INTO operators (
+                        id, username, password_hash, created_at, first_name, last_name,
+                        role, organization_id, is_active, prospect_dialer_access,
+                        agent_dialer_access, buyer_dialer_access, receives_inbound_calls,
+                        training_required, training_requalification_required,
+                        training_qualified_at,
+                        can_manage_dispositions, can_prepare_buyer_marketing,
+                        can_approve_buyer_marketing, can_dispatch_assignment_agreements,
+                        can_execute_assignment, can_coordinate_transactions,
+                        can_close_transactions, can_view_deal_financials,
+                        can_manage_deal_financials, can_manage_deal_corrections
+                    ) VALUES (
+                        $1,$2,$3,$4,$5,'QA',$6,$7,1,0,0,0,0,0,0,NULL,
+                        $8,$9,$10,$11,$12,$13,$14,$15,$16,$17
+                    )
+                    """,
+                    op_id, username, admin_hash, iso(now - timedelta(days=2)),
+                    first, role, ORG_ID,
+                    caps.get("can_manage_dispositions", 0),
+                    caps.get("can_prepare_buyer_marketing", 0),
+                    caps.get("can_approve_buyer_marketing", 0),
+                    caps.get("can_dispatch_assignment_agreements", 0),
+                    caps.get("can_execute_assignment", 0),
+                    caps.get("can_coordinate_transactions", 0),
+                    caps.get("can_close_transactions", 0),
+                    caps.get("can_view_deal_financials", 0),
+                    caps.get("can_manage_deal_financials", 0),
+                    caps.get("can_manage_deal_corrections", 0),
+                )
+
+    # Approved assignment template (synthetic QA material, not production legal terms).
+    tpl_id = f"{PREFIX}assignment-template-1"
+    await conn.execute(
+        """
+        INSERT INTO deal_assignment_templates (
+            id, organization_id, name, html_content, version, is_active,
+            notes, signatory_name, signatory_email,
+            created_by_operator_id, approved_by_operator_id, approved_at,
+            created_at, updated_at
+        ) VALUES ($1,$2,'Phase5 QA Assignment Template',$3,1,1,
+                  'Synthetic QA template only','Phase5 QA Signatory',
+                  'phase5.qa.signatory@example.test',$4,$4,$5,$5,$5)
+        """,
+        tpl_id, ORG_ID,
+        "<h1>Assignment Agreement (QA)</h1><p>Property: {{property_address}}</p>"
+        "<p>Assignor: {{assignor_name}}</p><p>Assignee: {{buyer_name}}</p>"
+        "<p>Acquisition price: {{acquisition_price}}</p>"
+        "<p>Buyer assignment price: {{buyer_assignment_price}}</p>"
+        "<p>{{signature, r1}} {{signature, r2}}</p>",
+        ops["admin"], iso(now - timedelta(days=2)),
+    )
+
+    qa_lead = f"{PREFIX}lead-deal5d"
+    qa_doc = f"{PREFIX}doc-deal5d"
+    qa_deal = f"{PREFIX}deal-5d-1"
+    await conn.execute(
+        """
+        INSERT INTO leads (
+            id, source_url, address, owner_name, owner_phone, kanban_stage,
+            created_at, updated_at, organization_id, buyer_intent, do_not_contact,
+            assigned_representative_id, opportunity_owner_operator_id,
+            city, state, contract_signed_at, notes
+        ) VALUES ($1,'https://phase5-qa.example/deal5d','801 Phase Five Deal Way',
+                  'Phase5 QA Seller 5D',$2,'Under Contract',$3,$3,$4,0,0,$5,$5,
+                  'Nashville','TN',$6,'Phase 5D QA deal responsibilities/tasks')
+        """,
+        qa_lead, f"{PHONE_BASE}11", iso(now - timedelta(days=8)), ORG_ID,
+        ops["rep"], iso(now - timedelta(days=4)),
+    )
+    await conn.execute(
+        """
+        INSERT INTO documents (
+            id, organization_id, lead_id, kind, template_key, title, status,
+            created_at, updated_at, created_by
+        ) VALUES ($1,$2,$3,'envelope','purchase_agreement',
+                  'Phase5 QA Executed Agreement','completed',$4,$4,$5)
+        """,
+        qa_doc, ORG_ID, qa_lead, iso(now - timedelta(days=4)), ops["rep"],
+    )
+    await conn.execute(
+        """
+        INSERT INTO document_events (id, document_id, event_type, actor, created_at)
+        VALUES ($1,$2,'completed',$3,$4)
+        """,
+        f"{PREFIX}doc-event-deal5d", qa_doc, ops["rep"], iso(now - timedelta(days=4)),
+    )
+    await conn.execute(
+        """
+        INSERT INTO deals (
+            id, organization_id, lead_id, stage, created_by_operator_id,
+            updated_by_operator_id, acquisition_purchase_price_cents,
+            buyer_assignment_price_cents, expected_assignment_fee_cents,
+            assignment_buyer_id, assignment_signed_at,
+            assignment_execution_evidence_type,
+            assignment_execution_evidence_document_id,
+            assignment_execution_evidence_reference,
+            assignment_execution_evidence_recorded_by_operator_id,
+            assignment_execution_evidence_recorded_at,
+            assignment_execution_evidence_agreement_id,
+            assignment_execution_evidence_buyer_id,
+            contract_execution_evidence_type,
+            contract_execution_evidence_document_id,
+            contract_execution_evidence_reference,
+            external_contract_executed_at,
+            closing_target_date, created_at, updated_at
+        ) VALUES ($1,$2,$3,'assignment_signed',$4,$4,19500000,23000000,3500000,
+                  $5,$6,'external',NULL,'Phase5 QA Contract',
+                  $4,$6,$7,$5,'documenso',$8,'Phase5 QA Contract',$6,
+                  '2027-01-15',$9,$9)
+        """,
+        qa_deal, ORG_ID, qa_lead, ops["rep"], buyer_id,
+        iso(now - timedelta(days=3)), f"{PREFIX}assignment-agr-1",
+        qa_doc, iso(now - timedelta(days=5)),
+    )
+    await conn.execute(
+        """
+        INSERT INTO deal_buyer_engagements (
+            id, organization_id, deal_id, lead_id, buyer_id, status,
+            created_by_operator_id, updated_by_operator_id, created_at, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,'selected',$6,$6,$7,$7)
+        """,
+        f"{PREFIX}engagement-5d", ORG_ID, qa_deal, qa_lead, buyer_id,
+        ops["rep"], iso(now - timedelta(days=5)),
+    )
+    await conn.execute(
+        """
+        INSERT INTO deal_assignment_agreements (
+            id, organization_id, deal_id, lead_id, buyer_id, source_type,
+            status, executed_at, execution_evidence, execution_source,
+            execution_notes, executed_recorded_by_operator_id,
+            execution_recorded_at, execution_applied, execution_applied_at,
+            created_by_operator_id, created_at, updated_at, idempotency_key,
+            provider_payload_hash
+        ) VALUES ($1,$2,$3,$4,$5,'external','executed',$6,
+                  'QA external assignment agreement','external_recorded',
+                  'QA seeded executed agreement',$7,$6,1,$6,$7,$6,$6,$8,'qa-hash')
+        """,
+        f"{PREFIX}assignment-agr-1", ORG_ID, qa_deal, qa_lead, buyer_id,
+        iso(now - timedelta(days=2)), ops["admin"],
+        f"phase5-qa-agr-{uuid.uuid4().hex[:6]}",
+    )
+    # Departamental responsibilities and history.
+    await conn.execute(
+        """
+        INSERT INTO deal_responsibilities (
+            id, organization_id, deal_id, lead_id, department, operator_id,
+            assignment_source, assigned_by_operator_id, assigned_at,
+            accepted_at, created_at, updated_at
+        ) VALUES
+          ($1,$2,$3,$4,'dispositions',$5,'accepted_handoff',$6,$7,$7,$7,$7),
+          ($8,$2,$3,$4,'transaction_coordination',$9,'accepted_handoff',$6,$7,$7,$7,$7)
+        """,
+        f"{PREFIX}responsibility-disp", ORG_ID, qa_deal, qa_lead, qa_disp,
+        ops["admin"], iso(now - timedelta(days=5)),
+        f"{PREFIX}responsibility-tc", qa_tc,
+    )
+    await conn.execute(
+        """
+        INSERT INTO deal_responsibility_history (
+            id, organization_id, deal_id, lead_id, department, action,
+            previous_operator_id, new_operator_id, assignment_source,
+            changed_by_operator_id, reason, metadata_json, created_at
+        ) VALUES
+          ($1,$2,$3,$4,'dispositions','assigned',NULL,$5,'manager_assignment',$6,
+           'QA disposition assignment','{}',$7),
+          ($8,$2,$3,$4,'transaction_coordination','assigned',NULL,$9,
+           'accepted_handoff',$10,'QA TC acceptance','{}',$7)
+        """,
+        f"{PREFIX}resp-history-disp", ORG_ID, qa_deal, qa_lead, qa_disp,
+        ops["admin"], iso(now - timedelta(days=5)),
+        f"{PREFIX}resp-history-tc", qa_tc, qa_tc,
+    )
+    # Marketing cycle active.
+    cycle_id = f"{PREFIX}marketing-cycle-5d"
+    await conn.execute(
+        """
+        INSERT INTO deal_marketing_cycles (
+            id, organization_id, deal_id, lead_id, cycle_number, status,
+            opened_by_operator_id, opened_at, created_at, updated_at
+        ) VALUES ($1,$2,$3,$4,1,'active',$5,$6,$6,$6)
+        """,
+        cycle_id, ORG_ID, qa_deal, qa_lead, ops["admin"], iso(now - timedelta(days=5)),
+    )
+    await conn.execute(
+        "UPDATE deals SET active_marketing_cycle_id=$1 WHERE id=$2",
+        cycle_id, qa_deal,
+    )
+    # Handoff history (accepted dispositions handoff) and a pending queue offer
+    # on the existing lead-1 assignment_pending deal for manual QA.
+    qa_handoff = f"{PREFIX}deal-handoff-accepted"
+    await conn.execute(
+        """
+        INSERT INTO deal_handoffs (
+            id, organization_id, deal_id, lead_id, department, status,
+            from_operator_id, to_operator_id, initiated_by_operator_id,
+            queue_offer, expected_operator_id, request_note,
+            management_assignment, resolved_at, created_at, updated_at
+        ) VALUES ($1,$2,$3,$4,'dispositions','accepted',$5,$6,$5,0,$6,
+                  'QA disposition handoff',0,$7,$8,$7)
+        """,
+        qa_handoff, ORG_ID, qa_deal, qa_lead, ops["rep"], qa_disp,
+        iso(now - timedelta(days=5)), iso(now - timedelta(days=6)),
+    )
+    await conn.execute(
+        """
+        INSERT INTO deal_handoff_events (
+            id, organization_id, handoff_id, deal_id, lead_id, event_type,
+            from_status, to_status, actor_operator_id, from_operator_id,
+            to_operator_id, reason, metadata_json, created_at
+        ) VALUES
+          ($1,$2,$3,$4,$5,'created',NULL,'pending',$6,$6,$7,
+           'QA disposition handoff','{}',$8),
+          ($9,$2,$3,$4,$5,'accepted','pending','accepted',$7,$6,$7,
+           'QA accepted','{}',$10)
+        """,
+        f"{PREFIX}deal-handoff-event-created", ORG_ID, qa_handoff, qa_deal,
+        qa_lead, ops["rep"], qa_disp, iso(now - timedelta(days=6)),
+        f"{PREFIX}deal-handoff-event-accepted", iso(now - timedelta(days=5)),
+    )
+    qa_queue_handoff = f"{PREFIX}deal-handoff-queue"
+    await conn.execute(
+        """
+        INSERT INTO deal_handoffs (
+            id, organization_id, deal_id, lead_id, department, status,
+            from_operator_id, to_operator_id, initiated_by_operator_id,
+            queue_offer, expected_operator_id, request_note,
+            management_assignment, created_at, updated_at
+        ) VALUES ($1,$2,$3,$4,'dispositions','pending',$5,NULL,$5,1,$6,
+                  'QA shared queue handoff',0,$7,$7)
+        """,
+        qa_queue_handoff, ORG_ID, deal_id, lead_id, ops["rep"], qa_disp,
+        iso(now - timedelta(hours=6)),
+    )
+    await conn.execute(
+        """
+        INSERT INTO deal_handoff_events (
+            id, organization_id, handoff_id, deal_id, lead_id, event_type,
+            from_status, to_status, actor_operator_id, from_operator_id,
+            to_operator_id, metadata_json, created_at
+        ) VALUES ($1,$2,$3,$4,$5,'created',NULL,'pending',$6,$6,
+                  NULL,'{"queue_offer": true}',$7)
+        """,
+        f"{PREFIX}deal-handoff-event-queue", ORG_ID, qa_queue_handoff,
+        deal_id, lead_id, ops["rep"], iso(now - timedelta(hours=6)),
+    )
+    # Structured TC tasks for manual QA walkthrough.
+    task_specs = (
+        (
+            f"{PREFIX}task-closing-pending", "closing_completion",
+            "Coordinate closing signing package", "transaction_coordination",
+            qa_tc, iso(now + timedelta(days=1)), "pending",
+        ),
+        (
+            f"{PREFIX}task-funds-overdue", "funds_reconciliation",
+            "Reconcile earnest money receipt", "transaction_coordination",
+            qa_tc, iso(now - timedelta(hours=12)), "pending",
+        ),
+        (
+            f"{PREFIX}task-earnest-done", "earnest_money",
+            "Confirm earnest money instructions", "dispositions",
+            qa_disp, iso(now - timedelta(days=1)), "completed",
+        ),
+    )
+    for tid, ttype, ttitle, tdept, top, due, status in task_specs:
+        await conn.execute(
+            """
+            INSERT INTO deal_tasks (
+                id, organization_id, deal_id, lead_id, task_type, title,
+                description, responsible_department, responsible_operator_id,
+                due_at, status, completion_evidence, completion_notes,
+                completed_at, completed_by_operator_id, created_by_operator_id,
+                updated_by_operator_id, created_at, updated_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,'QA seeded task',$7,$8,$9,$10,
+                      $11,$12,$13,$14,$15,$15,$16,$16)
+            """,
+            tid, ORG_ID, qa_deal, qa_lead, ttype, ttitle, tdept, top, due, status,
+            ("QA completion evidence" if status == "completed" else None),
+            ("QA completed task note" if status == "completed" else None),
+            (iso(now - timedelta(hours=6)) if status == "completed" else None),
+            (qa_disp if status == "completed" else None),
+            ops["admin"], iso(now - timedelta(days=2)),
+        )
+        await conn.execute(
+            """
+            INSERT INTO deal_task_events (
+                id, organization_id, task_id, deal_id, event_type,
+                actor_operator_id, from_status, to_status, reason,
+                metadata_json, created_at
+            ) VALUES ($1,$2,$3,$4,'created',$5,NULL,'pending',NULL,
+                      '{"qa": true}',$6)
+            """,
+            f"{tid}-ev-created", ORG_ID, tid, qa_deal, ops["admin"],
+            iso(now - timedelta(days=2)),
+        )
+        if status == "completed":
+            await conn.execute(
+                """
+                INSERT INTO deal_task_events (
+                    id, organization_id, task_id, deal_id, event_type,
+                    actor_operator_id, from_status, to_status, reason,
+                    metadata_json, created_at
+                ) VALUES ($1,$2,$3,$4,'completed',$5,'pending','completed',
+                          'QA completion',$6,$7)
+                """,
+                f"{tid}-ev-completed", ORG_ID, tid, qa_deal, qa_disp,
+                json.dumps({
+                    "completion_evidence": "QA completion evidence",
+                    "performed_by_operator_id": qa_disp,
+                }), iso(now - timedelta(hours=6)),
+            )
     print(f"Seeded Phase 5 QA data under prefix {PREFIX}")
 
 
@@ -874,3 +1237,5 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+

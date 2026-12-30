@@ -46,4 +46,5 @@ yarg==0.1.10
 twilio==9.10.9
 python-multipart==0.0.32
 pymupdf==1.28.2
+tzdata==2026.6
 weasyprint==69.0

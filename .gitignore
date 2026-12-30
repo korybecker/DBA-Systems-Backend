@@ -3,6 +3,7 @@ venv/
 __pycache__/
 *.pyc
 .env*
+!.env.test.example
 .pytest_cache/
 logs/
 *.log

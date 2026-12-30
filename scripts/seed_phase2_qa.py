@@ -198,9 +198,9 @@ async def main() -> None:
             "DELETE FROM operator_call_occupancy WHERE operator_id LIKE $1 OR call_sid LIKE $2",
             f"{PREFIX}%", f"{PREFIX}%",
         )
-        await conn.execute(
-            "DELETE FROM operators WHERE id LIKE $1", f"{PREFIX}%"
-        )
+        # QA operators are deterministic and may be referenced by later QA
+        # phases (events, responsibilities, etc.). Preserve them across reruns
+        # and upsert their seed state below instead of deleting/recreating IDs.
 
         # ── QA operators ──────────────────────────────────────────────────
         mgr_id = f"{PREFIX}op-manager"
@@ -221,6 +221,20 @@ async def main() -> None:
                     agent_dialer_access, buyer_dialer_access, receives_inbound_calls,
                     manager_id
                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1,$9,$10,$11,$12,$13)
+                ON CONFLICT (id) DO UPDATE SET
+                    username = EXCLUDED.username,
+                    password_hash = EXCLUDED.password_hash,
+                    first_name = EXCLUDED.first_name,
+                    last_name = EXCLUDED.last_name,
+                    role = EXCLUDED.role,
+                    organization_id = EXCLUDED.organization_id,
+                    is_active = EXCLUDED.is_active,
+                    prospect_dialer_access = EXCLUDED.prospect_dialer_access,
+                    agent_dialer_access = EXCLUDED.agent_dialer_access,
+                    buyer_dialer_access = EXCLUDED.buyer_dialer_access,
+                    receives_inbound_calls = EXCLUDED.receives_inbound_calls,
+                    manager_id = EXCLUDED.manager_id,
+                    deleted_at = NULL
                 """,
                 op_id, username, admin["password_hash"], iso(now),
                 first, last, role, ORG_ID, prospect, agent, buyer, inbound,

@@ -29,6 +29,8 @@ import uuid
 
 from core.contributions import record_contribution
 from core.db import transaction
+from core.feature_flags import phase5d_enabled
+from deals.closing import closing_prerequisites, closing_responsibility_state
 from core.money import cents_to_dollars
 from deals.constants import (
     DEAL_STAGE_LABELS,
@@ -61,6 +63,8 @@ ACTIVE_STAGES: tuple[str, ...] = (
 )
 TERMINAL_STAGES = {"closed", "fell_through"}
 ASSIGNMENT_TYPES = {"assignment"}
+
+
 NON_ASSIGNMENT_TYPES = {"double_close", "sub_to", "creative_financing", "other"}
 
 # Forward order for normal active transitions. Assignment stages are only
@@ -215,6 +219,27 @@ def _deal_public(row: dict[str, Any], receipts: list[dict[str, Any]], perms: Dea
         "updated_by_operator_id": row.get("updated_by_operator_id"),
         "created_at": row.get("deal_created_at") or row.get("created_at"),
         "updated_at": row.get("deal_updated_at") or row.get("updated_at"),
+        # Phase 5D workflow state fields (additive; available when present).
+        "ready_for_dispositions_at": row.get("ready_for_dispositions_at"),
+        "ready_for_dispositions_by_operator_id": row.get("ready_for_dispositions_by_operator_id"),
+        "ready_for_dispositions_note": row.get("ready_for_dispositions_note"),
+        "ready_for_marketing_at": row.get("ready_for_marketing_at"),
+        "contract_execution_evidence_type": row.get("contract_execution_evidence_type"),
+        "contract_execution_evidence_document_id": row.get("contract_execution_evidence_document_id"),
+        "contract_execution_evidence_reference": row.get("contract_execution_evidence_reference"),
+        "external_contract_executed_at": row.get("external_contract_executed_at"),
+        "stalled_at": row.get("stalled_at"),
+        "stalled_reason": row.get("stalled_reason"),
+        "stalled_follow_up_at": row.get("stalled_follow_up_at"),
+        "marketing_renewal_count": int(row.get("marketing_renewal_count") or 0),
+        "closing_responsibility_exception_reason": row.get("closing_responsibility_exception_reason"),
+        "closing_responsibility_exception_by_operator_id": row.get("closing_responsibility_exception_by_operator_id"),
+        "closing_responsibility_exception_at": row.get("closing_responsibility_exception_at"),
+        "assignment_execution_evidence_type": row.get("assignment_execution_evidence_type"),
+        "assignment_execution_evidence_document_id": row.get("assignment_execution_evidence_document_id"),
+        "assignment_execution_evidence_reference": row.get("assignment_execution_evidence_reference"),
+        "assignment_execution_evidence_recorded_by_operator_id": row.get("assignment_execution_evidence_recorded_by_operator_id"),
+        "assignment_execution_evidence_recorded_at": row.get("assignment_execution_evidence_recorded_at"),
     }
     out.update(_deal_financials(row, receipts))
     return redact_deal_public(out, perms)
@@ -313,6 +338,10 @@ async def _deal_context(conn: Any, organization_id: str, lead_id: str, existing:
         "contributor_ids": [],
         "engagement_creator_ids": [],
         "assignment_performer_ids": [],
+        "disposition_owner_id": None,
+        "tc_owner_id": None,
+        "collaborator_ids": [],
+        "task_responsible_ids": [],
     }
     if existing:
         context.update({
@@ -324,6 +353,27 @@ async def _deal_context(conn: Any, organization_id: str, lead_id: str, existing:
             "assignment_buyer_owner_id": existing.get("assignment_buyer_owner_id"),
         })
         deal_id = existing.get("id")
+        resp_rows = await conn.fetch(
+            """
+            SELECT department, operator_id
+            FROM deal_responsibilities
+            WHERE deal_id = $1 AND operator_id IS NOT NULL
+            """,
+            deal_id,
+        )
+        for rr in resp_rows:
+            if rr["department"] == "dispositions":
+                context["disposition_owner_id"] = rr["operator_id"]
+            elif rr["department"] == "transaction_coordination":
+                context["tc_owner_id"] = rr["operator_id"]
+        collab_rows = await conn.fetch(
+            """
+            SELECT operator_id FROM deal_collaborators
+            WHERE deal_id = $1 AND removed_at IS NULL
+            """,
+            deal_id,
+        )
+        context["collaborator_ids"] = [r["operator_id"] for r in collab_rows]
         contrib_rows = await conn.fetch(
             """
             SELECT DISTINCT operator_id FROM relationship_contributions
@@ -350,6 +400,15 @@ async def _deal_context(conn: Any, organization_id: str, lead_id: str, existing:
             deal_id,
         )
         context["assignment_performer_ids"] = [r["op"] for r in perf_rows]
+        task_rows = await conn.fetch(
+            """
+            SELECT DISTINCT responsible_operator_id AS op
+            FROM deal_tasks
+            WHERE deal_id = $1 AND responsible_operator_id IS NOT NULL
+            """,
+            deal_id,
+        )
+        context["task_responsible_ids"] = [r["op"] for r in task_rows]
     else:
         lead = await conn.fetchrow(
             "SELECT assigned_representative_id AS lead_owner_id, opportunity_owner_operator_id AS lead_opportunity_owner_id FROM leads WHERE id = $1 AND organization_id = $2",
@@ -489,7 +548,16 @@ class DealService:
     ) -> dict[str, Any]:
         scope = await resolve_deal_scope(self.db, current_user)
         if not scope.get("internal") and not scope["is_admin"]:
-            if not (scope["has_prospect"] or scope["has_buyer"]):
+            phase5d_cap = any(
+                scope.get(k) for k in (
+                    "can_manage_dispositions", "can_coordinate_transactions",
+                    "can_approve_buyer_marketing", "can_prepare_buyer_marketing",
+                    "can_close_transactions", "can_view_deal_financials",
+                    "can_manage_deal_financials", "can_execute_assignment",
+                    "can_dispatch_assignment_agreements",
+                )
+            )
+            if not (scope["has_prospect"] or scope["has_buyer"] or phase5d_cap):
                 raise DealForbiddenError("Deal access requires prospect or buyer domain access.")
         per_page = max(1, min(100, int(per_page or 25)))
         page = max(1, int(page or 1))
@@ -527,6 +595,12 @@ class DealService:
                     OR EXISTS (SELECT 1 FROM buyers b2
                                WHERE b2.id = d.assignment_buyer_id
                                  AND b2.assigned_representative_id = ANY(${idx}::TEXT[]))
+                    OR EXISTS (SELECT 1 FROM deal_responsibilities dr
+                               WHERE dr.deal_id = d.id
+                                 AND dr.operator_id = ANY(${idx}::TEXT[]))
+                    OR EXISTS (SELECT 1 FROM deal_collaborators dc
+                               WHERE dc.deal_id = d.id AND dc.removed_at IS NULL
+                                 AND dc.operator_id = ANY(${idx}::TEXT[]))
                 )
             """
         base_where = """
@@ -577,6 +651,12 @@ class DealService:
                          FROM deal_events de WHERE de.deal_id = d.id
                            AND de.event_type IN ('assignment_signed','closed')
                            AND COALESCE(de.performed_by_operator_id, de.actor_operator_id) IS NOT NULL) AS assignment_performer_ids,
+                   (SELECT operator_id FROM deal_responsibilities dr
+                     WHERE dr.deal_id = d.id AND dr.department = 'dispositions' LIMIT 1) AS disposition_owner_id,
+                   (SELECT operator_id FROM deal_responsibilities dr
+                     WHERE dr.deal_id = d.id AND dr.department = 'transaction_coordination' LIMIT 1) AS tc_owner_id,
+                   COALESCE((SELECT ARRAY_AGG(dc.operator_id) FROM deal_collaborators dc
+                     WHERE dc.deal_id = d.id AND dc.removed_at IS NULL), ARRAY[]::TEXT[]) AS collaborator_ids,
                    COALESCE((SELECT SUM(r.amount_cents) FROM deal_receipts r WHERE r.deal_id = d.id AND r.status = 'active'), 0) AS receipts_sum_cents,
                    (SELECT COUNT(*) FROM deal_receipts r WHERE r.deal_id = d.id AND r.status = 'active') AS receipts_count,
                    (SELECT MAX(r.received_at) FROM deal_receipts r WHERE r.deal_id = d.id AND r.status = 'active') AS latest_receipt_at,
@@ -622,6 +702,9 @@ class DealService:
                 "contributor_ids": r.get("contributor_ids") or [],
                 "engagement_creator_ids": r.get("engagement_creator_ids") or [],
                 "assignment_performer_ids": r.get("assignment_performer_ids") or [],
+                "disposition_owner_id": r.get("disposition_owner_id"),
+                "tc_owner_id": r.get("tc_owner_id"),
+                "collaborator_ids": r.get("collaborator_ids") or [],
             }
             perms = permissions_for_scope(scope, context)
             # Avoid exposing rows with a forged scope mismatch.
@@ -772,7 +855,7 @@ class DealService:
         return {
             "lead": lead_dict,
             "deal": deal,
-            "permissions": perms.as_dict(),
+            "permissions": {**perms.as_dict(), "phase5d": phase5d_enabled()},
             "receipts": receipt_public,
             "engagements": engagements,
             "email_replies": email_replies,
@@ -1036,6 +1119,194 @@ class DealService:
                         raise DealValidationError("Changing a closed deal date requires correction permission and a correction reason.")
             if existing and old_stage == "closed" and "closed_at" in db_fields and not db_fields.get("closed_at"):
                 raise DealValidationError("A closed deal must retain its closing timestamp; reopen/correct the stage instead.")
+
+            # ── Phase 5D granular authorization and lifecycle validation ───
+            # General deal-write permission must not bypass disposition,
+            # assignment-execution, closing, financial, buyer-selection, or
+            # departmental-responsibility rules when Phase 5D is enabled.
+            phase5d = bool(scope.get("phase5d"))
+            if phase5d:
+                correction_reason = (fields.get("correction_reason") or "").strip()
+
+                # Financial fields require explicit financial capability when changed.
+                for money_key in (
+                    "acquisition_purchase_price_cents", "buyer_assignment_price_cents",
+                    "expected_assignment_fee_cents", "actual_assignment_fee_cents",
+                    "actual_assignment_costs_cents",
+                ):
+                    if money_key not in db_fields:
+                        continue
+                    old_val = existing.get(money_key) if existing else None
+                    new_val = db_fields[money_key]
+                    changed = (new_val != old_val) if existing else (new_val not in (None, 0))
+                    if changed and not perms.can_manage_financials:
+                        raise DealForbiddenError(
+                            "Financial permission is required to change deal financial fields."
+                        )
+
+                # Transaction structure changes require disposition/correction authority.
+                if "transaction_type" in db_fields and new_type != old_type:
+                    if existing and not (perms.can_manage_engagements or perms.can_correct):
+                        raise DealForbiddenError(
+                            "Changing the transaction structure requires disposition management or correction authority."
+                        )
+                    if existing is None and new_type != "assignment" and not (
+                        perms.can_manage_engagements or perms.can_close or perms.can_correct
+                    ):
+                        raise DealForbiddenError(
+                            "Selecting a non-assignment transaction structure requires disposition or closing authority."
+                        )
+
+                # Selected buyer changes require disposition/correction authority,
+                # a current engagement, and cannot silently replace an executed buyer.
+                buyer_provided = "assignment_buyer_id" in db_fields
+                requested_buyer = db_fields.get("assignment_buyer_id") if buyer_provided else (
+                    existing.get("assignment_buyer_id") if existing else None
+                )
+                buyer_changed = bool(
+                    buyer_provided
+                    and (
+                        (existing is None and requested_buyer is not None)
+                        or (existing is not None and requested_buyer != existing.get("assignment_buyer_id"))
+                    )
+                )
+                if buyer_changed:
+                    if existing and (
+                        existing.get("assignment_signed_at")
+                        or existing.get("assignment_execution_evidence_recorded_at")
+                        or existing.get("assignment_execution_evidence_agreement_id")
+                        or existing.get("closed_at")
+                    ):
+                        raise DealValidationError(
+                            "The executed or closed selected buyer cannot be changed through the generic deal update; "
+                            "use renewed marketing/reopening or the canonical assignment workflow."
+                        )
+                    if existing is None and requested_buyer:
+                        raise DealValidationError(
+                            "Create the deal through the buyer engagement workflow before selecting a buyer."
+                        )
+                    if not (perms.can_manage_engagements or (perms.can_correct and correction_reason)):
+                        raise DealForbiddenError(
+                            "Changing the selected buyer requires disposition management authority or an audited correction."
+                        )
+                    if existing and requested_buyer:
+                        eng_row = await conn.fetchrow(
+                            """
+                            SELECT status FROM deal_buyer_engagements
+                            WHERE deal_id = $1 AND buyer_id = $2 AND organization_id = $3
+                            ORDER BY updated_at DESC LIMIT 1
+                            """,
+                            existing["id"], requested_buyer, organization_id,
+                        )
+                        if not eng_row or eng_row.get("status") in TERMINAL_ENGAGEMENT_STATUSES:
+                            raise DealValidationError(
+                                "Changing the selected buyer requires a current buyer engagement for that buyer on this deal."
+                            )
+
+                # Departmental responsibility changes must use the canonical
+                # deal_workflow responsibility endpoints.
+                if "closing_coordinator_operator_id" in db_fields:
+                    old_coord = existing.get("closing_coordinator_operator_id") if existing else None
+                    if db_fields.get("closing_coordinator_operator_id") != old_coord:
+                        raise DealValidationError(
+                            "Departmental responsibilities must be changed through the deal workflow responsibility assignment endpoints."
+                        )
+
+                # Stage progression protections.
+                if existing is not None and stage_changed:
+                    if new_stage == "assignment_signed":
+                        raise DealValidationError(
+                            "Assignment Signed requires verified assignment execution evidence recorded through the canonical assignment workflow."
+                        )
+                    if new_stage in ("pending_closing", "closed"):
+                        if not perms.can_close:
+                            raise DealForbiddenError(
+                                "Closing progression requires explicit closing permission."
+                            )
+                        if new_type in ASSIGNMENT_TYPES and not (
+                            existing.get("assignment_execution_evidence_recorded_at")
+                            and existing.get("assignment_execution_evidence_agreement_id")
+                        ):
+                            raise DealValidationError(
+                                "Verified assignment execution evidence is required before closing progression."
+                            )
+                        if new_stage == "closed":
+                            prerequisites = await closing_prerequisites(conn, existing)
+                            if prerequisites["blockers"]:
+                                raise DealValidationError(prerequisites["blockers"][0]["message"])
+                    if new_stage == "fell_through":
+                        if not (perms.can_close or perms.can_correct):
+                            raise DealForbiddenError(
+                                "Terminating the underlying acquisition contract (fell through) requires closing or correction authority; "
+                                "use failed-assignment handling for failed buyer assignments."
+                            )
+                    if new_stage in ACTIVE_STAGES and not backward_or_reopen and new_stage != old_stage:
+                        if new_stage in ("buyer_interest", "negotiating", "assignment_pending"):
+                            if not perms.can_manage_engagements:
+                                raise DealForbiddenError(
+                                    "Advancing disposition stages requires disposition management authority."
+                                )
+                elif existing is None:
+                    if new_stage == "assignment_signed":
+                        raise DealValidationError(
+                            "Assignment Signed requires verified assignment execution evidence recorded through the canonical assignment workflow."
+                        )
+                    if new_stage in ("pending_closing", "closed") and not perms.can_close:
+                        raise DealForbiddenError("Closing progression requires explicit closing permission.")
+                    if new_stage == "closed":
+                        raise DealValidationError(
+                            "Closing responsibility must be accepted/authorized for Transaction Coordination "
+                            "or an audited authorized exception must be recorded before closing completion."
+                        )
+                    if new_stage == "fell_through" and not (perms.can_close or perms.can_correct):
+                        raise DealForbiddenError(
+                            "Terminating the underlying acquisition contract requires closing or correction authority."
+                        )
+                    if new_stage in ("negotiating", "assignment_pending") and not perms.can_manage_engagements:
+                        raise DealForbiddenError(
+                            "Creating a deal in disposition stages requires disposition management authority."
+                        )
+
+                # Assignment Signed timestamps cannot be fabricated or erased
+                # without canonical evidence and an audited correction.
+                if "assignment_signed_at" in db_fields:
+                    old_signed = existing.get("assignment_signed_at") if existing else None
+                    new_signed = db_fields.get("assignment_signed_at")
+                    if new_signed != old_signed:
+                        if not (perms.can_correct and correction_reason):
+                            raise DealForbiddenError(
+                                "Changing assignment execution timestamps requires an authorized audited correction."
+                            )
+                        if new_signed is not None and not (
+                            existing
+                            and existing.get("assignment_execution_evidence_recorded_at")
+                            and existing.get("assignment_execution_evidence_agreement_id")
+                        ):
+                            raise DealValidationError(
+                                "Assignment execution timestamps require canonical verified assignment execution evidence."
+                            )
+
+                # Keep execution evidence coherent when an audited correction
+                # moves a deal back before assignment execution or changes structure.
+                if existing is not None:
+                    clearing_signed = bool(
+                        ("assignment_signed_at" in db_fields and db_fields.get("assignment_signed_at") is None
+                         and existing.get("assignment_signed_at"))
+                        or (stage_changed and new_stage in ("buyer_interest", "negotiating", "assignment_pending"))
+                        or (new_type != "assignment" and existing.get("transaction_type") == "assignment")
+                    )
+                    if clearing_signed:
+                        for evidence_col in (
+                            "assignment_execution_evidence_type",
+                            "assignment_execution_evidence_document_id",
+                            "assignment_execution_evidence_reference",
+                            "assignment_execution_evidence_recorded_by_operator_id",
+                            "assignment_execution_evidence_recorded_at",
+                            "assignment_execution_evidence_agreement_id",
+                            "assignment_execution_evidence_marketing_cycle_id",
+                            "assignment_execution_evidence_buyer_id",
+                        ):
+                            db_fields[evidence_col] = None
 
             # Validate transaction-type/stage compatibility.
             if new_type not in ASSIGNMENT_TYPES and new_stage in ("assignment_pending", "assignment_signed"):
@@ -1322,6 +1593,10 @@ class DealService:
                     ("closed_at" in db_fields and _parse_dt(db_fields.get("closed_at")) != existing_closed_dt)
                     or ("assignment_signed_at" in db_fields and _parse_dt(db_fields.get("assignment_signed_at")) != existing_signed_dt)
                 )
+            ) or bool(
+                phase5d and existing
+                and "assignment_signed_at" in db_fields
+                and _parse_dt(db_fields.get("assignment_signed_at")) != existing_signed_dt
             )
             if not existing:
                 event_type = "created"
@@ -1442,6 +1717,14 @@ class DealService:
                 # on closing date vs target date; early/on-time both timely).
                 if event_type == "closed" or (not stage_changed and new_stage == "closed" and event_type in ("financial_updated", "correction") and existing and old_stage == "closed" and "closed_at" in db_fields and _parse_dt(db_fields.get("closed_at")) != existing_closed_dt):
                     coordinator = coordinator_id
+                    closing_responsibility_basis = None
+                    if not coordinator and phase5d_enabled() and existing:
+                        closing_state = await closing_responsibility_state(conn, existing)
+                        if closing_state["accounted"] and closing_state["basis"] in (
+                            "accepted_handoff", "authorized_assignment"
+                        ):
+                            coordinator = closing_state["responsibility"].get("operator_id")
+                            closing_responsibility_basis = closing_state["basis"]
                     if coordinator:
                         target = target_date or (existing or {}).get("closing_target_date")
                         close_date = (closed_dt or now_dt).date().isoformat()
@@ -1469,6 +1752,11 @@ class DealService:
                                 "timely": timely,
                                 "buyer_id": buyer_id,
                                 "recorded_by_operator_id": actor_id,
+                                "responsibility_basis": (
+                                    closing_responsibility_basis
+                                    if closing_responsibility_basis is not None
+                                    else ("legacy_closing_coordinator" if coordinator_id else "explicit_coordinator")
+                                ),
                             },
                         )
                 # Selected buyer consistency: mark chosen engagement selected and

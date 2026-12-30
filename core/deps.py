@@ -134,6 +134,11 @@ async def get_current_user(request: Request) -> dict:
                prospect_dialer_access, agent_dialer_access,
                buyer_dialer_access, receives_inbound_calls,
                can_send_draft_offers, can_send_official_offers,
+               can_manage_dispositions, can_prepare_buyer_marketing,
+               can_approve_buyer_marketing, can_dispatch_assignment_agreements,
+               can_execute_assignment, can_coordinate_transactions,
+               can_close_transactions, can_view_deal_financials,
+               can_manage_deal_financials, can_manage_deal_corrections,
                training_required, training_qualified_at,
                training_requalification_required
         FROM operators
@@ -189,6 +194,17 @@ async def get_current_user(request: Request) -> dict:
         # capability is role/scope based with live revalidation at dispatch.
         "can_send_draft_offers": bool(operator.get("can_send_draft_offers", 0)),
         "can_send_official_offers": bool(operator.get("can_send_official_offers", 0)),
+        # Phase 5D explicit departmental capability flags (default denied).
+        "can_manage_dispositions": bool(operator.get("can_manage_dispositions", 0)),
+        "can_prepare_buyer_marketing": bool(operator.get("can_prepare_buyer_marketing", 0)),
+        "can_approve_buyer_marketing": bool(operator.get("can_approve_buyer_marketing", 0)),
+        "can_dispatch_assignment_agreements": bool(operator.get("can_dispatch_assignment_agreements", 0)),
+        "can_execute_assignment": bool(operator.get("can_execute_assignment", 0)),
+        "can_coordinate_transactions": bool(operator.get("can_coordinate_transactions", 0)),
+        "can_close_transactions": bool(operator.get("can_close_transactions", 0)),
+        "can_view_deal_financials": bool(operator.get("can_view_deal_financials", 0)),
+        "can_manage_deal_financials": bool(operator.get("can_manage_deal_financials", 0)),
+        "can_manage_deal_corrections": bool(operator.get("can_manage_deal_corrections", 0)),
         # DBA Academy onboarding state (migration 090). Existing accounts
         # default to training_required=0 so their access is unchanged.
         "training_required": training_required,

@@ -47,6 +47,7 @@ from analytics.registry import (
     rate_metric,
 )
 from analytics.settings import get_analytics_settings
+from core.feature_flags import phase5d_enabled
 from core.money import cents_to_dollars
 from core.role_history import (
     ROLE_ADMINISTRATOR,
@@ -163,6 +164,11 @@ COUNT_KEYS: tuple[str, ...] = (
     "unworked_overdue_count",
     "worked_needs_decision_count",
     "overdue_commitments_total",
+    "pending_transaction_tasks",
+    "overdue_transaction_tasks",
+    "tc_coordinated_active_deals",
+    "active_disposition_responsibilities",
+    "historical_disposition_responsibilities",
     "overdue_events",
     "overdue_sms_responses",
     "overdue_sms_commitments",
@@ -221,7 +227,12 @@ COMPACT_TEAM_PERSON_METRIC_KEYS: dict[str, tuple[str, ...]] = {
         "contracts_signed", "assignments_secured", "deals_closed",
         "actual_assignment_fee_cents",
     ),
-    "workload": ("overdue_commitments_total",),
+    "workload": (
+        "overdue_commitments_total", "pending_transaction_tasks",
+        "overdue_transaction_tasks", "tc_coordinated_active_deals",
+        "active_disposition_responsibilities",
+        "historical_disposition_responsibilities",
+    ),
 }
 
 
@@ -1655,7 +1666,7 @@ class PerformanceAnalyticsService:
                       SELECT 1 FROM relationship_contributions rc
                       WHERE rc.lead_id = d.lead_id
                         AND rc.organization_id = d.organization_id
-                        AND rc.contribution_type IN ('assignment_secured','deal_closed','deal_fell_through')
+                        AND rc.contribution_type IN ('assignment_secured','deal_closed','deal_fell_through','closing_coordinated')
                         AND rc.operator_id = ANY($2::text[])
                     )
                   )"""
@@ -1679,6 +1690,22 @@ class PerformanceAnalyticsService:
             )
             all_deals = [dict(r) for r in all_deals_rows]
             deal_ids = [d["id"] for d in all_deals]
+            closing_coord_map: dict[str, str] = {}
+            if deal_ids:
+                cc_rows = await self.db.fetch(
+                    """
+                    SELECT DISTINCT ON (entity_id) entity_id, operator_id
+                    FROM relationship_contributions
+                    WHERE organization_id = $1 AND entity_type = 'deal'
+                      AND contribution_type = 'closing_coordinated'
+                      AND entity_id = ANY($2::text[])
+                    ORDER BY entity_id, CAST(occurred_at AS TIMESTAMPTZ) DESC, created_at DESC
+                    """,
+                    organization_id, deal_ids,
+                )
+                for row in cc_rows:
+                    if row.get("operator_id"):
+                        closing_coord_map[row["entity_id"]] = row["operator_id"]
             deal_lead_ids = sorted({d["lead_id"] for d in all_deals if d.get("lead_id")})
             deals_by_lead = {d["lead_id"]: d for d in all_deals}
             deals_by_id = {d["id"]: d for d in all_deals}
@@ -1898,7 +1925,10 @@ class PerformanceAnalyticsService:
                     closed_dt = _parse_dt(closed_at)
                     actors = disposition_credit_actors(lead_id, deal)
                     visible_actors = actors & people_set
-                    coordinator = deal.get("closing_coordinator_operator_id")
+                    coordinator = (
+                        deal.get("closing_coordinator_operator_id")
+                        or closing_coord_map.get(deal["id"])
+                    )
                     days_contract_to_close = _days_between(deal.get("contract_signed_at"), closed_at)
                     actual_fee = deal.get("actual_assignment_fee_cents")
                     costs = deal.get("actual_assignment_costs_cents")
@@ -2655,6 +2685,200 @@ class PerformanceAnalyticsService:
                         "source_type": "work_state", "source_id": eid,
                     })
 
+        # ── Phase 5D departmental accountability workload ──────────────
+        # Reconciles with canonical commitment/responsibility eligibility:
+        # active/org/training-live operators, live department capabilities,
+        # non-deleted leads, effective department ownership, and evidence
+        # referencing actual supporting deals/tasks/history rows.
+        if "workload" in active_sections and people_ids and phase5d_enabled():
+            phase5d_now = datetime.now(timezone.utc).isoformat()
+            task_wl_rows = await self.db.fetch(
+                """
+                WITH task_effective AS (
+                  SELECT t.id, t.deal_id, t.lead_id, t.title, t.due_at, t.task_type,
+                         COALESCE(
+                           t.responsible_operator_id,
+                           CASE t.responsible_department
+                             WHEN 'acquisitions' THEN COALESCE(l.opportunity_owner_operator_id, l.assigned_representative_id)
+                             ELSE dr.operator_id
+                           END
+                         ) AS operator_id,
+                         t.responsible_department,
+                         dr.operator_id AS dept_operator_id,
+                         drop.role AS dept_role,
+                         drop.can_manage_dispositions AS dept_can_manage_dispositions,
+                         drop.can_coordinate_transactions AS dept_can_coordinate,
+                         drop.is_active AS dept_active,
+                         drop.deleted_at AS dept_deleted_at,
+                         drop.organization_id AS dept_org,
+                         drop.training_required AS dept_training_required,
+                         drop.training_qualified_at AS dept_training_qualified_at,
+                         drop.training_requalification_required AS dept_training_requalification_required
+                  FROM deal_tasks t
+                  JOIN deals d ON d.id = t.deal_id AND d.organization_id = t.organization_id
+                  JOIN leads l ON l.id = t.lead_id AND l.organization_id = t.organization_id
+                              AND l.deleted_at IS NULL
+                  LEFT JOIN deal_responsibilities dr
+                    ON dr.deal_id = t.deal_id AND dr.department = t.responsible_department
+                  LEFT JOIN operators drop
+                    ON drop.id = dr.operator_id
+                  WHERE t.organization_id = $1 AND t.status = 'pending'
+                    AND t.responsible_operator_id IS NULL
+                    AND NOT (
+                      t.responsible_department = 'dispositions'
+                      AND (dr.operator_id IS NULL
+                           OR drop.deleted_at IS NOT NULL OR drop.is_active <> 1
+                           OR drop.organization_id <> t.organization_id
+                           OR NOT (drop.role = 'admin' OR drop.can_manage_dispositions = 1)
+                           OR (drop.role <> 'admin' AND drop.training_required = 1
+                               AND (drop.training_qualified_at IS NULL
+                                    OR COALESCE(drop.training_requalification_required, 0) = 1)))
+                    )
+                    AND NOT (
+                      t.responsible_department = 'transaction_coordination'
+                      AND (dr.operator_id IS NULL
+                           OR drop.deleted_at IS NOT NULL OR drop.is_active <> 1
+                           OR drop.organization_id <> t.organization_id
+                           OR NOT (drop.role = 'admin' OR drop.can_coordinate_transactions = 1)
+                           OR (drop.role <> 'admin' AND drop.training_required = 1
+                               AND (drop.training_qualified_at IS NULL
+                                    OR COALESCE(drop.training_requalification_required, 0) = 1)))
+                    )
+                  UNION ALL
+                  SELECT t.id, t.deal_id, t.lead_id, t.title, t.due_at, t.task_type,
+                         t.responsible_operator_id AS operator_id,
+                         t.responsible_department,
+                         NULL::TEXT, NULL::TEXT, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+                  FROM deal_tasks t
+                  JOIN deals d ON d.id = t.deal_id AND d.organization_id = t.organization_id
+                  JOIN leads l ON l.id = t.lead_id AND l.organization_id = t.organization_id
+                              AND l.deleted_at IS NULL
+                  WHERE t.organization_id = $1 AND t.status = 'pending'
+                    AND t.responsible_operator_id IS NOT NULL
+                )
+                SELECT te.id AS task_id, te.deal_id, te.lead_id, te.title, te.task_type,
+                       te.due_at, te.operator_id,
+                       (te.due_at IS NOT NULL
+                        AND CAST(te.due_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)) AS is_overdue
+                FROM task_effective te
+                JOIN operators op ON op.id = te.operator_id
+                                  AND op.deleted_at IS NULL AND op.is_active = 1
+                                  AND op.organization_id = $1
+                                  AND (op.role = 'admin' OR op.training_required = 0
+                                       OR (op.training_qualified_at IS NOT NULL
+                                           AND COALESCE(op.training_requalification_required, 0) = 0))
+                WHERE te.operator_id = ANY($2::TEXT[])
+                """,
+                organization_id, people_ids, phase5d_now,
+            )
+            for row in task_wl_rows:
+                owner = row.get("operator_id")
+                if owner not in workload_counts:
+                    continue
+                workload_counts[owner]["pending_transaction_tasks"] += 1
+                if row.get("is_overdue"):
+                    workload_counts[owner]["overdue_transaction_tasks"] += 1
+                add_evidence("pending_transaction_tasks", {
+                    "operator_id": owner,
+                    "occurred_at": row.get("due_at") or phase5d_now,
+                    "entity_type": "deal", "entity_id": row.get("deal_id"),
+                    "label": f"Pending task: {row.get('title') or row.get('task_type')}",
+                    "source_type": "deal_task", "source_id": row.get("task_id"),
+                    "lead_id": row.get("lead_id"),
+                })
+                if row.get("is_overdue"):
+                    add_evidence("overdue_transaction_tasks", {
+                        "operator_id": owner,
+                        "occurred_at": row.get("due_at") or phase5d_now,
+                        "entity_type": "deal", "entity_id": row.get("deal_id"),
+                        "label": f"Overdue task: {row.get('title') or row.get('task_type')}",
+                        "source_type": "deal_task", "source_id": row.get("task_id"),
+                        "lead_id": row.get("lead_id"),
+                    })
+            resp_wl_rows = await self.db.fetch(
+                """
+                SELECT r.deal_id, r.department, r.operator_id, r.assigned_at
+                FROM deal_responsibilities r
+                JOIN deals d ON d.id = r.deal_id AND d.organization_id = r.organization_id
+                JOIN leads l ON l.id = d.lead_id AND l.organization_id = r.organization_id
+                            AND l.deleted_at IS NULL
+                JOIN operators op ON op.id = r.operator_id
+                                  AND op.deleted_at IS NULL AND op.is_active = 1
+                                  AND op.organization_id = r.organization_id
+                                  AND (op.role = 'admin' OR op.training_required = 0
+                                       OR (op.training_qualified_at IS NOT NULL
+                                           AND COALESCE(op.training_requalification_required, 0) = 0))
+                WHERE r.organization_id = $1 AND r.operator_id = ANY($2::TEXT[])
+                  AND d.stage NOT IN ('closed', 'fell_through')
+                  AND (
+                    (r.department = 'transaction_coordination'
+                     AND (r.accepted_at IS NOT NULL OR r.assignment_source = 'manager_assignment')
+                     AND (op.role = 'admin' OR op.can_coordinate_transactions = 1))
+                    OR (r.department = 'dispositions'
+                        AND (op.role = 'admin' OR op.can_manage_dispositions = 1))
+                  )
+                """,
+                organization_id, people_ids,
+            )
+            for row in resp_wl_rows:
+                owner = row.get("operator_id")
+                if owner not in workload_counts:
+                    continue
+                if row["department"] == "transaction_coordination":
+                    workload_counts[owner]["tc_coordinated_active_deals"] += 1
+                    add_evidence("tc_coordinated_active_deals", {
+                        "operator_id": owner, "occurred_at": row.get("assigned_at") or phase5d_now,
+                        "entity_type": "deal", "entity_id": row.get("deal_id"),
+                        "label": "Active Transaction Coordination responsibility",
+                        "source_type": "deal_responsibility", "source_id": row.get("deal_id"),
+                    })
+                elif row["department"] == "dispositions":
+                    workload_counts[owner]["active_disposition_responsibilities"] += 1
+                    add_evidence("active_disposition_responsibilities", {
+                        "operator_id": owner, "occurred_at": row.get("assigned_at") or phase5d_now,
+                        "entity_type": "deal", "entity_id": row.get("deal_id"),
+                        "label": "Active Dispositions responsibility",
+                        "source_type": "deal_responsibility", "source_id": row.get("deal_id"),
+                    })
+            hist_wl_rows = await self.db.fetch(
+                """
+                SELECT DISTINCT ON (h.new_operator_id, h.deal_id)
+                       h.id AS history_id, h.deal_id, h.new_operator_id AS operator_id,
+                       h.created_at, h.action
+                FROM deal_responsibility_history h
+                JOIN deals d ON d.id = h.deal_id AND d.organization_id = h.organization_id
+                JOIN leads l ON l.id = d.lead_id AND l.organization_id = h.organization_id
+                            AND l.deleted_at IS NULL
+                JOIN operators op ON op.id = h.new_operator_id
+                                  AND op.organization_id = h.organization_id
+                WHERE h.organization_id = $1 AND h.department = 'dispositions'
+                  AND h.new_operator_id = ANY($2::TEXT[])
+                  AND NOT EXISTS (
+                    SELECT 1 FROM deal_responsibilities r
+                    WHERE r.deal_id = h.deal_id AND r.department = 'dispositions'
+                      AND r.operator_id = h.new_operator_id
+                  )
+                ORDER BY h.new_operator_id, h.deal_id,
+                         CAST(h.created_at AS TIMESTAMPTZ) DESC, h.id DESC
+                """,
+                organization_id, people_ids,
+            )
+            for row in hist_wl_rows:
+                owner = row.get("operator_id")
+                if owner in workload_counts:
+                    # Metric unit is DISTINCT historical deals per operator;
+                    # repeated transfer rows for the same employee/deal do not
+                    # inflate the count. Inactive/departed employee history is
+                    # preserved (no is_active filter); drilldown evidence is one
+                    # row per supported deal with the latest history source id.
+                    workload_counts[owner]["historical_disposition_responsibilities"] += 1
+                    add_evidence("historical_disposition_responsibilities", {
+                        "operator_id": owner, "occurred_at": row.get("created_at") or phase5d_now,
+                        "entity_type": "deal", "entity_id": row.get("deal_id"),
+                        "label": "Historical Dispositions responsibility preserved for attribution",
+                        "source_type": "deal_responsibility_history", "source_id": row.get("history_id"),
+                    })
+
         # â”€â”€ Data quality attachments / per-person role coverage â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         for oid in people_ids:
             o_snaps = snapshots.get(oid) or []
@@ -2904,6 +3128,10 @@ class PerformanceAnalyticsService:
                 for key in (
                     "active_assigned_contacts", "unworked_overdue_count",
                     "worked_needs_decision_count", "overdue_commitments_total",
+                    "pending_transaction_tasks", "overdue_transaction_tasks",
+                    "tc_coordinated_active_deals",
+                    "active_disposition_responsibilities",
+                    "historical_disposition_responsibilities",
                     "overdue_events", "overdue_sms_responses",
                     "overdue_sms_commitments", "parked_due_count",
                     "overdue_relationship_maintenance",
@@ -3704,6 +3932,10 @@ class PerformanceAnalyticsService:
                 "overdue_events", "overdue_sms_responses", "overdue_sms_commitments",
                 "parked_due_count", "overdue_relationship_maintenance",
                 "active_assigned_contacts", "oldest_unworked_business_days",
+                "pending_transaction_tasks", "overdue_transaction_tasks",
+                "tc_coordinated_active_deals",
+                "active_disposition_responsibilities",
+                "historical_disposition_responsibilities",
             ):
                 fallback_sections = {"workload", "relationships"}
             elif metric.startswith("relationship") or metric in ("relationships_recent_meaningful", "relationship_checkin_adherence_rate"):

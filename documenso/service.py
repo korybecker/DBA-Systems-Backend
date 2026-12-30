@@ -160,7 +160,9 @@ class DocumensoService:
         agent_email: Optional[str] = None,
         require_agent_signature: bool = False,
         placeholder_positions: Optional[Dict[str, Any]] = None,
-        title: str = "Purchase and Sale Agreement"
+        title: str = "Purchase and Sale Agreement",
+        buyer_name: Optional[str] = None,
+        buyer_email: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Documenso API v1 lifecycle:
@@ -183,15 +185,27 @@ class DocumensoService:
             raise ValueError(
                 "Generated placeholder email addresses cannot receive Documenso envelopes."
             )
+        effective_buyer_name = buyer_name or BUYER_NAME
+        effective_buyer_email = buyer_email or BUYER_EMAIL
+        if not effective_buyer_email or not seller_email:
+            raise ValueError("Signature envelopes require both signing party email addresses.")
+        if is_synthetic_placeholder_email(effective_buyer_email):
+            raise ValueError(
+                "Generated placeholder email addresses cannot receive Documenso envelopes."
+            )
         if self.api_key == "mock_key" or "mock" in self.api_url:
-            parties = f"buyer={BUYER_EMAIL}, seller={seller_email}"
+            parties = f"buyer={effective_buyer_email}, seller={seller_email}"
             if require_agent_signature:
                 parties += f", agent={agent_email}"
             logger.info(f"📄 [MOCK DOCUMENSO] Contract prepared in-memory ({parties}) (Lead ID: {lead_id})")
+            # Include a deterministic suffix when this is not the default buyer
+            # party so assignment envelopes for different buyers/deals do not
+            # collide on one mock provider id.
+            mock_suffix = f"{lead_id}_{uuid.uuid4().hex[:8]}"
             return {
-                "document_id": f"doc_mock_{lead_id}",
+                "document_id": f"doc_mock_{mock_suffix}",
                 "status": "SENT",
-                "signing_url": f"https://sign.drivenbyassets.com/sign/mock_{lead_id}",
+                "signing_url": f"https://sign.drivenbyassets.com/sign/mock_{mock_suffix}",
                 "mock": True
             }
 
@@ -209,8 +223,8 @@ class DocumensoService:
                 #    `externalId` is the v1-sanctioned field for our internal lead tracking.
                 recipients = [
                     {
-                        "name": BUYER_NAME,
-                        "email": BUYER_EMAIL,
+                        "name": effective_buyer_name,
+                        "email": effective_buyer_email,
                         "role": "SIGNER",
                         "signingOrder": 1
                     },
@@ -274,7 +288,7 @@ class DocumensoService:
                 # (r1 = buyer, everything else = seller) would silently misroute r3
                 # fields to the seller; each suffix now binds to exactly one party.
                 party_email_by_suffix = {
-                    "r1}}": BUYER_EMAIL,
+                    "r1}}": effective_buyer_email,
                     "r2}}": seller_email,
                 }
                 if require_agent_signature and agent_email:
@@ -2334,6 +2348,26 @@ class OfferService:
             except Exception:
                 pass
 
+        # Phase 5D.4: assignment agreement provider completion. Handled
+        # independently from acquisition-contract lead progression so repeated
+        # or stale signature notifications cannot duplicate milestones/credit.
+        _assignment_doc_guess = payload.get("id") or payload.get("documentId") or payload.get("document_id")
+        if _assignment_doc_guess and (
+            "completed" in event_lower or status_lower == "completed" or payload.get("status") == "COMPLETED"
+        ):
+            try:
+                from deal_workflow.assignment_service import AssignmentDispositionService
+                await AssignmentDispositionService(self.db).handle_provider_completion(
+                    str(_assignment_doc_guess),
+                    completed_at=datetime.now(timezone.utc).isoformat(),
+                    provider_payload=payload if isinstance(payload, dict) else None,
+                )
+            except Exception:
+                logger.exception(
+                    "Assignment agreement completion reconciliation failed for document %s",
+                    _assignment_doc_guess,
+                )
+
         # Intercept document completion events (existing funnel promotion)
         if "completed" in str(event_type).lower() or payload.get("status") == "COMPLETED":
             doc_id = str(payload.get("id") or payload.get("documentId")) # <-- ADD str() HERE
@@ -2439,17 +2473,24 @@ class OfferService:
                     # webhook ACK, mirroring the archive step below. Runs AFTER
                     # the transaction commits (enqueue_blast acquires its own
                     # connection).
-                    try:
-                        from buyers.service import BuyerService
-                        await BuyerService(self.db).enqueue_blast(
-                            lead_row["id"],
-                            organization_id=lead_row["organization_id"],
-                        )
-                    except Exception:
-                        logger.exception(
-                            "Buyer blast enqueue failed for lead %s (Documenso completion)",
+                    from core.feature_flags import phase5d_enabled
+                    if phase5d_enabled():
+                        logger.info(
+                            "Skipping automatic buyer blast enqueue for lead %s (Phase 5D released workflow)",
                             lead_row["id"],
                         )
+                    else:
+                        try:
+                            from buyers.service import BuyerService
+                            await BuyerService(self.db).enqueue_blast(
+                                lead_row["id"],
+                                organization_id=lead_row["organization_id"],
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Buyer blast enqueue failed for lead %s (Documenso completion)",
+                                lead_row["id"],
+                            )
 
                     # In-app notification: every active operator in the lead's
                     # org learns a contract was signed. Best-effort and
