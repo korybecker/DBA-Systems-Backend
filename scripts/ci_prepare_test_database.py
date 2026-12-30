@@ -1,4 +1,4 @@
-﻿"""
+"""
 backend/scripts/ci_prepare_test_database.py
 
 CI-only bootstrap for the disposable PostgreSQL integration-test database.
@@ -324,6 +324,28 @@ async def _assert_head_schema(dsn: str) -> None:
             "assignment_failed_at", "closing_failed_at", "closing_delayed_at",
             "reopened_at", "active_marketing_cycle_id",
         }, lifecycle_cols
+        # Migration 119 — Phase 5D assignment dispatch integrity.
+        integrity_cols = {
+            row["column_name"]
+            for row in await conn.fetch(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE (table_name = 'deal_assignment_templates' AND column_name IN ('signatory_name', 'signatory_email'))
+                   OR (table_name = 'deal_assignment_agreements' AND column_name = 'provider_completed_at')
+                   OR (table_name = 'deals' AND column_name IN (
+                        'assignment_execution_evidence_agreement_id',
+                        'assignment_execution_evidence_marketing_cycle_id',
+                        'assignment_execution_evidence_buyer_id'
+                   ))
+                """
+            )
+        }
+        assert integrity_cols == {
+            "signatory_name", "signatory_email", "provider_completed_at",
+            "assignment_execution_evidence_agreement_id",
+            "assignment_execution_evidence_marketing_cycle_id",
+            "assignment_execution_evidence_buyer_id",
+        }, integrity_cols
     finally:
         await conn.close()
 
@@ -386,7 +408,7 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
 
         await init_database(max_migration_version=110)
         applied_110 = await _applied_versions(upgrade_dsn)
-        if any(v in applied_110 for v in (111, 112, 113, 114, 115, 116, 117, 118)):
+        if any(v in applied_110 for v in (111, 112, 113, 114, 115, 116, 117, 118, 119)):
             raise SystemExit("Upgrade bootstrap applied post-110 migrations too early.")
         conn = await _connect(upgrade_dsn)
         try:
@@ -401,9 +423,9 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
 
         await init_database()  # upgrade 110 -> current head
         applied_head = await _verify_head(upgrade_dsn, expected, "upgrade database")
-        if applied_head - applied_110 != {111, 112, 113, 114, 115, 116, 117, 118}:
+        if applied_head - applied_110 != {111, 112, 113, 114, 115, 116, 117, 118, 119}:
             raise SystemExit(
-                f"Upgrade delta expected {{111, 112, 113, 114, 115, 116, 117, 118}}, got {sorted(applied_head - applied_110)}"
+                f"Upgrade delta expected {{111, 112, 113, 114, 115, 116, 117, 118, 119}}, got {sorted(applied_head - applied_110)}"
             )
     finally:
         if previous_dsn is None:
@@ -420,8 +442,8 @@ async def main() -> None:
     target_dsn = _require_ci_safety()
     expected = _expected_migration_versions()
     expected_head = max(expected)
-    if expected_head != 118:
-        raise SystemExit(f"Expected migration head 118, discovered {expected_head}.")
+    if expected_head != 119:
+        raise SystemExit(f"Expected migration head 119, discovered {expected_head}.")
     await _fresh_bootstrap(target_dsn, expected)
     await _upgrade_bootstrap(target_dsn, expected)
     print(f"CI test database bootstrap verified: migrations={len(expected)} head={expected_head}")

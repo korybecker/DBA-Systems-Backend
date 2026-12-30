@@ -21,6 +21,7 @@ Integrates assignment agreements with the existing canonical deal, property
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -30,8 +31,10 @@ from typing import Any, Optional
 
 from core.contributions import record_contribution
 from core.db import transaction
+from core.email import is_synthetic_placeholder_email
 from core.training import is_training_restricted
 from deal_workflow.constants import ASSIGNMENT_TEMPLATE_MISSING_MESSAGE
+from loi.generator import LOIGenerator, PLACEHOLDER_TOKENS
 from deal_workflow.readiness import (
     contract_evidence,
     contract_executed,
@@ -134,10 +137,27 @@ def _buyer_email(buyer: Optional[dict]) -> Optional[str]:
     return (buyer.get("email") or "").strip() or None
 
 
+REQUIRED_ASSIGNMENT_SIGNATURE_TOKENS = ("{{signature, r1}}", "{{signature, r2}}")
+
+
+def _has_signature_token(html_content: str, party: str) -> bool:
+    token = "{{signature, " + party + "}}"
+    return token in (html_content or "")
+
+
+def _has_required_signature_tokens(html_content: str) -> bool:
+    return _has_signature_token(html_content, "r1") and _has_signature_token(html_content, "r2")
+
+
+def _valid_email(value: Any) -> bool:
+    return bool(re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", str(value or "").strip()))
+
+
 class AssignmentDispositionService:
     def __init__(self, db: Any):
         self.db = db
         self.wf = DealWorkflowService(db)
+        self.generator = LOIGenerator()
 
     # ── Shared authorization helpers ─────────────────────────────────────
     async def _load(
@@ -211,6 +231,7 @@ class AssignmentDispositionService:
             rows = await conn.fetch(
                 """
                 SELECT id, organization_id, name, version, is_active,
+                       signatory_name, signatory_email,
                        approved_by_operator_id, approved_at, notes,
                        created_by_operator_id, created_at, updated_at
                 FROM deal_assignment_templates
@@ -238,6 +259,8 @@ class AssignmentDispositionService:
             "name": tpl.get("name"),
             "version": tpl.get("version"),
             "is_active": bool(tpl.get("is_active")),
+            "signatory_name": tpl.get("signatory_name"),
+            "signatory_email": tpl.get("signatory_email"),
             "approved_by_operator_id": tpl.get("approved_by_operator_id"),
             "approved_at": tpl.get("approved_at"),
             "notes": tpl.get("notes"),
@@ -257,12 +280,26 @@ class AssignmentDispositionService:
                 )
             name = (data.name or "").strip()
             html = data.html_content or ""
+            signatory_name = str(getattr(data, "signatory_name", "") or "").strip()
+            signatory_email = str(getattr(data, "signatory_email", "") or "").strip()
             if not name:
                 raise DealWorkflowValidation("Template name is required.")
             if not html.strip():
                 raise DealWorkflowValidation("Template html_content is required.")
             if len(html) > 200_000:
                 raise DealWorkflowValidation("Template html_content is too large.")
+            if not signatory_name or not signatory_email:
+                raise DealWorkflowValidation(
+                    "An approved company signatory name and email are required on the assignment template."
+                )
+            if not _valid_email(signatory_email) or is_synthetic_placeholder_email(signatory_email):
+                raise DealWorkflowValidation("The approved signatory email must be a valid company email address.")
+            if not _has_required_signature_tokens(html):
+                raise DealWorkflowValidation(
+                    "The approved assignment template must include signature fields for both parties: "
+                    "{{signature, r1}} (buyer/assignee) and {{signature, r2}} (company assignor)."
+                )
+            notes = (data.notes or "").strip() or None
             now = _now_iso()
             current_max = await conn.fetchval(
                 "SELECT COALESCE(MAX(version), 0) FROM deal_assignment_templates WHERE organization_id = $1",
@@ -278,12 +315,13 @@ class AssignmentDispositionService:
                 """
                 INSERT INTO deal_assignment_templates (
                     id, organization_id, name, html_content, version, is_active,
-                    notes, created_by_operator_id, approved_by_operator_id,
+                    notes, signatory_name, signatory_email,
+                    created_by_operator_id, approved_by_operator_id,
                     approved_at, created_at, updated_at
-                ) VALUES ($1,$2,$3,$4,$5,1,NULL,$6,$6,$7,$7,$7)
+                ) VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8,$9,$9,$10,$10,$10)
                 """,
                 template_id, actor["organization_id"], name, html, version,
-                actor["id"], now,
+                notes, signatory_name, signatory_email, actor["id"], now,
             )
             row = dict(await conn.fetchrow(
                 "SELECT * FROM deal_assignment_templates WHERE id = $1", template_id
@@ -407,6 +445,11 @@ class AssignmentDispositionService:
                     "code": "missing_buyer_email",
                     "message": "The selected buyer's email address is required for provider dispatch.",
                 })
+            elif is_synthetic_placeholder_email(_buyer_email(buyer)):
+                blockers.append({
+                    "code": "invalid_buyer_email",
+                    "message": "The selected buyer's email cannot be a synthetic placeholder address.",
+                })
         acquisition_price = deal.get("acquisition_purchase_price_cents")
         if acquisition_price is None or int(acquisition_price) <= 0:
             blockers.append({
@@ -430,6 +473,29 @@ class AssignmentDispositionService:
                 "code": "missing_template",
                 "message": ASSIGNMENT_TEMPLATE_MISSING_MESSAGE,
             })
+        else:
+            signatory_name = str(template.get("signatory_name") or "").strip()
+            signatory_email = str(template.get("signatory_email") or "").strip()
+            if not signatory_name or not signatory_email:
+                blockers.append({
+                    "code": "missing_signatory",
+                    "message": "The approved assignment template is missing the authorized company signatory name/email; register a compliant approved template before dispatch.",
+                })
+            elif not _valid_email(signatory_email) or is_synthetic_placeholder_email(signatory_email):
+                blockers.append({
+                    "code": "invalid_signatory_email",
+                    "message": "The approved assignment template signatory email is not a valid company email address.",
+                })
+            if not _has_required_signature_tokens(template.get("html_content") or ""):
+                blockers.append({
+                    "code": "missing_signature_fields",
+                    "message": "The approved assignment template must contain signature fields for both parties: {{signature, r1}} (buyer/assignee) and {{signature, r2}} (company assignor).",
+                })
+        if deal.get("assignment_failed_at"):
+            blockers.append({
+                "code": "assignment_failed",
+                "message": "The current assignment is marked failed. Authorized renewed marketing must open a replacement cycle before dispatching a new agreement.",
+            })
         cycle = await self._active_cycle(conn, deal)
         if deal.get("stalled_at"):
             warnings.append({
@@ -446,6 +512,8 @@ class AssignmentDispositionService:
             "marketing_cycle_id": cycle.get("id") if cycle else None,
             "template_id": template.get("id") if template else None,
             "template_version": template.get("version") if template else None,
+            "template_signatory_name": template.get("signatory_name") if template else None,
+            "template_signatory_email": template.get("signatory_email") if template else None,
             "terms": terms,
         }
         return {
@@ -464,7 +532,11 @@ class AssignmentDispositionService:
             "warnings": warnings,
         }
 
-    def _render_context(self, deal: dict, buyer: Optional[dict], executed_at: str) -> dict[str, Any]:
+    def _render_context(
+        self, deal: dict, buyer: Optional[dict], executed_at: str,
+        template: Optional[dict] = None,
+    ) -> dict[str, Any]:
+        template = template or {}
         return {
             "deal_id": deal.get("id") or "",
             "lead_id": deal.get("lead_id") or "",
@@ -473,6 +545,10 @@ class AssignmentDispositionService:
             "buyer_name": _buyer_name(buyer) or "",
             "buyer_email": _buyer_email(buyer) or "",
             "buyer_id": buyer.get("id") if buyer else "",
+            "assignor_name": str(template.get("signatory_name") or "").strip(),
+            "assignor_email": str(template.get("signatory_email") or "").strip(),
+            "company_signatory_name": str(template.get("signatory_name") or "").strip(),
+            "company_signatory_email": str(template.get("signatory_email") or "").strip(),
             "acquisition_price": _money(deal.get("acquisition_purchase_price_cents")),
             "buyer_assignment_price": _money(deal.get("buyer_assignment_price_cents")),
             "expected_assignment_fee": _money(deal.get("expected_assignment_fee_cents")),
@@ -507,7 +583,7 @@ class AssignmentDispositionService:
             if template and buyer:
                 rendered = _render_template(
                     template.get("html_content") or "",
-                    self._render_context(deal, buyer, now),
+                    self._render_context(deal, buyer, now, template),
                 )
             await _insert_deal_event(
                 conn,
@@ -554,21 +630,80 @@ class AssignmentDispositionService:
             }
 
     # ── Dispatch ─────────────────────────────────────────────────────────
+    def _assignment_agreement_matches_request(
+        self,
+        existing: dict,
+        *,
+        deal: dict,
+        buyer_id: Optional[str],
+        cycle_id: Optional[str],
+        template_version: Any,
+        payload_hash: str,
+    ) -> bool:
+        return bool(
+            existing.get("organization_id") == deal.get("organization_id")
+            and existing.get("deal_id") == deal.get("id")
+            and existing.get("lead_id") == deal.get("lead_id")
+            and existing.get("source_type") == "generated"
+            and existing.get("buyer_id") == buyer_id
+            and (existing.get("marketing_cycle_id") or None) == (cycle_id or None)
+            and existing.get("template_version") == template_version
+            and existing.get("provider_payload_hash") == payload_hash
+        )
+
+    def _idempotency_conflict(self) -> DealWorkflowConflict:
+        return DealWorkflowConflict(
+            "The assignment agreement idempotency key conflicts with an earlier request. "
+            "Use the original request or a new key."
+        )
+
+    async def _build_assignment_pdf(self, rendered_html: str) -> tuple[bytes, dict]:
+        """Render the approved assignment agreement to PDF and locate the exact
+        signature-field tokens for provider field positioning."""
+        if not _has_required_signature_tokens(rendered_html):
+            raise ValueError(
+                "Rendered assignment agreement is missing required signature fields for both parties."
+            )
+        hidden_html = LOIGenerator._hide_placeholder_tokens(rendered_html)
+        pdf_bytes = await asyncio.to_thread(self.generator.generate_pdf_bytes, hidden_html)
+        positions = await asyncio.to_thread(self.generator.extract_placeholder_positions, pdf_bytes)
+        for token in REQUIRED_ASSIGNMENT_SIGNATURE_TOKENS:
+            if not positions.get(token):
+                raise ValueError(
+                    f"Rendered assignment agreement PDF is missing required signature field {token}."
+                )
+        return pdf_bytes, positions
+
     async def _send_via_provider(
-        self, *, deal: dict, buyer: dict, agreement_id: str
+        self, *, deal: dict, buyer: dict, agreement_id: str, pdf_bytes: bytes,
+        placeholder_positions: dict, template: dict, title: str,
     ) -> dict:
-        """Provider boundary; mocked by default in test/dev environments."""
+        """Provider transport boundary for the approved rendered agreement.
+
+        The buyer is the assignee (r1) and the approved company signatory is
+        the assignor (r2); neither party is duplicated or invented.
+        """
         from documenso.service import DocumensoService
-        buyer_name = _buyer_name(buyer) or "Selected Buyer"
+        buyer_name = _buyer_name(buyer) or ""
         buyer_email = _buyer_email(buyer) or ""
-        title = f"Assignment Agreement — {deal.get('lead_address') or deal['id']}"
+        assignor_name = str(template.get("signatory_name") or "").strip()
+        assignor_email = str(template.get("signatory_email") or "").strip()
+        if not buyer_name or not buyer_email or not assignor_name or not assignor_email:
+            raise ValueError(
+                "Assignment agreement dispatch requires the selected buyer identity and approved company signatory."
+            )
+        if buyer_email.strip().lower() == assignor_email.strip().lower():
+            raise ValueError(
+                "Assignment agreement signing parties must be distinct buyer/assignee and company assignor recipients."
+            )
         return await DocumensoService().send_contract_for_signature(
-            pdf_bytes=b"%PDF-1.4\n%Assignment agreement placeholder\n",
+            pdf_bytes=pdf_bytes,
             lead_id=deal["lead_id"] or "",
-            seller_name=buyer_name,
-            seller_email=buyer_email,
+            seller_name=assignor_name,
+            seller_email=assignor_email,
             buyer_name=buyer_name,
             buyer_email=buyer_email,
+            placeholder_positions=placeholder_positions,
             title=title,
         )
 
@@ -609,16 +744,26 @@ class AssignmentDispositionService:
                 deal["organization_id"], idem_key,
             )
             if existing:
-                if existing["status"] in ("dispatched", "executed"):
+                existing_dict = dict(existing)
+                if not self._assignment_agreement_matches_request(
+                    existing_dict,
+                    deal=deal,
+                    buyer_id=buyer_id,
+                    cycle_id=resolved["cycle_id"],
+                    template_version=template.get("version"),
+                    payload_hash=payload_hash,
+                ):
+                    raise self._idempotency_conflict()
+                if existing_dict["status"] in ("dispatched", "executed"):
                     return {
-                        "agreement": await self._agreement_public(conn, dict(existing), deal),
+                        "agreement": await self._agreement_public(conn, existing_dict, deal),
                         "already_dispatched": True,
                         "mock": bool(
-                            json.loads(existing.get("provider_response_json") or "{}").get("mock")
+                            json.loads(existing_dict.get("provider_response_json") or "{}").get("mock")
                         ),
                     }
                 raise DealWorkflowConflict(
-                    "An assignment agreement dispatch for these exact inputs is already in progress "
+                    "The assignment agreement dispatch for these exact inputs is already in progress "
                     "or its outcome is uncertain/failed. Reconcile the existing document instead of resending."
                 )
             active_existing = await conn.fetchrow(
@@ -641,13 +786,15 @@ class AssignmentDispositionService:
             doc_id = str(uuid.uuid4())
             rendered = _render_template(
                 template.get("html_content") or "",
-                self._render_context(deal, buyer, now),
+                self._render_context(deal, buyer, now, template),
             )
             title = f"Assignment Agreement — {deal.get('lead_address') or deal['id']}"
             recipient_json = json.dumps({
                 "buyer_name": _buyer_name(buyer),
                 "buyer_email": _buyer_email(buyer),
                 "buyer_id": buyer_id,
+                "signatory_name": str(template.get("signatory_name") or "").strip(),
+                "signatory_email": str(template.get("signatory_email") or "").strip(),
             }, sort_keys=True)
             await conn.execute(
                 """
@@ -741,8 +888,15 @@ class AssignmentDispositionService:
 
         # Phase C — external provider request (never inside a DB transaction).
         try:
+            pdf_bytes, placeholder_positions = await self._build_assignment_pdf(rendered)
             provider_res = await self._send_via_provider(
-                deal=deal, buyer=buyer, agreement_id=agreement_id
+                deal=deal,
+                buyer=buyer,
+                agreement_id=agreement_id,
+                pdf_bytes=pdf_bytes,
+                placeholder_positions=placeholder_positions,
+                template=template,
+                title=title,
             )
         except ValueError as exc:
             # Definite provider rejection before acceptance.
@@ -781,6 +935,15 @@ class AssignmentDispositionService:
             )
         now = _now_iso()
         async with transaction(self.db) as conn:
+            # Consistent lock ordering: deal -> agreement -> document.
+            await conn.fetchrow(
+                "SELECT id FROM deals WHERE id = $1 AND organization_id = $2 FOR UPDATE",
+                deal_id, deal["organization_id"],
+            )
+            await conn.fetchrow(
+                "SELECT id FROM deal_assignment_agreements WHERE id = $1 FOR UPDATE",
+                agreement_id,
+            )
             await conn.execute(
                 """
                 UPDATE documents
@@ -875,6 +1038,15 @@ class AssignmentDispositionService:
         doc_status = "dispatch_uncertain" if uncertain else "dispatch_failed"
         try:
             async with transaction(self.db) as conn:
+                agreement_deal_id = deal.get("deal_id") or deal.get("deal_id") or deal["id"]
+                await conn.fetchrow(
+                    "SELECT id FROM deals WHERE id = $1 AND organization_id = $2 FOR UPDATE",
+                    agreement_deal_id, deal["organization_id"],
+                )
+                await conn.fetchrow(
+                    "SELECT id FROM deal_assignment_agreements WHERE id = $1 FOR UPDATE",
+                    agreement_id,
+                )
                 await conn.execute(
                     """
                     UPDATE documents SET status = $2, updated_at = $3
@@ -934,10 +1106,26 @@ class AssignmentDispositionService:
     async def _execution_stale_reason(self, conn: Any, deal: dict, agreement: dict) -> Optional[str]:
         if agreement.get("status") in ("voided", "superseded"):
             return "agreement_voided"
+        if agreement.get("status") == "failed":
+            return "agreement_dispatch_failed"
+        if deal.get("assignment_failed_at"):
+            return "assignment_failed"
         if deal.get("stage") in ("closed", "fell_through"):
             return "deal_terminal"
         if agreement.get("buyer_id") and agreement.get("buyer_id") != deal.get("assignment_buyer_id"):
             return "buyer_no_longer_selected"
+        buyer_id = agreement.get("buyer_id")
+        if buyer_id:
+            engagement = await conn.fetchrow(
+                """
+                SELECT status FROM deal_buyer_engagements
+                WHERE deal_id = $1 AND buyer_id = $2
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                deal.get("id"), buyer_id,
+            )
+            if not engagement or engagement.get("status") != "selected":
+                return "buyer_engagement_not_selected"
         cycle = await self._active_cycle(conn, deal)
         active_cycle_id = cycle.get("id") if cycle else None
         if agreement.get("marketing_cycle_id") and active_cycle_id and agreement["marketing_cycle_id"] != active_cycle_id:
@@ -966,21 +1154,23 @@ class AssignmentDispositionService:
         Returns True when this agreement's evidence progressed the deal.
         """
         agreement_id = agreement["id"]
-        # Duplicate execution evidence for the same buyer/deal (e.g. a second
-        # agreement document signed for the same buyer) never duplicates the
-        # executed milestone or contribution credit.
-        prior_other_event = await conn.fetchrow(
+        # Per-agreement and per-cycle execution idempotency: a second agreement
+        # for the same buyer and marketing cycle is duplicate evidence for the
+        # current cycle, while a legitimate replacement-buyer agreement in a
+        # renewed cycle must progress normally.
+        prior_same_scope = await conn.fetchrow(
             """
-            SELECT 1 FROM deal_events
-            WHERE deal_id = $1 AND event_type = 'assignment_execution_recorded'
-              AND COALESCE(idempotency_key, '') <> $2
+            SELECT id FROM deal_assignment_agreements
+            WHERE organization_id = $1 AND deal_id = $2 AND buyer_id = $3
+              AND COALESCE(marketing_cycle_id, '') = COALESCE($4, '')
+              AND execution_applied = 1
+              AND id <> $5
             LIMIT 1
             """,
-            deal["id"], f"assignment-exec-{agreement_id}",
+            deal["organization_id"], deal["id"], buyer["id"],
+            agreement.get("marketing_cycle_id"), agreement_id,
         )
-        if prior_other_event:
-            # Evidence already recorded for this deal by a prior agreement:
-            # treat this as duplicate or stale evidence, never double-credit.
+        if prior_same_scope:
             claimed = await conn.execute(
                 """
                 UPDATE deal_assignment_agreements
@@ -1004,10 +1194,11 @@ class AssignmentDispositionService:
                     performed_by_operator_id=performed_by_id,
                     buyer_id=agreement.get("buyer_id"),
                     occurred_at=now,
-                    notes="Duplicate assignment execution evidence ignored.",
+                    notes="Duplicate current-cycle assignment execution evidence ignored.",
                     metadata={
                         "agreement_id": agreement_id,
                         "reason": "duplicate_execution_evidence",
+                        "marketing_cycle_id": agreement.get("marketing_cycle_id"),
                     },
                     idempotency_key=f"assignment-ignore-{agreement_id}",
                 )
@@ -1032,6 +1223,9 @@ class AssignmentDispositionService:
         evidence_meta = {
             "agreement_id": agreement_id,
             "buyer_id": buyer["id"],
+            "marketing_cycle_id": agreement.get("marketing_cycle_id"),
+            "buyer_engagement_id": agreement.get("buyer_engagement_id"),
+            "template_version": agreement.get("template_version"),
             "document_id": source_document_id,
             "provider_document_id": agreement.get("provider_document_id"),
             "reference": reference,
@@ -1061,22 +1255,26 @@ class AssignmentDispositionService:
                 """
                 UPDATE deals
                    SET stage = 'assignment_signed',
-                       assignment_signed_at = COALESCE(assignment_signed_at, $1),
+                       assignment_signed_at = $1,
                        assignment_buyer_id = $2,
                        assignment_execution_evidence_type = $3,
                        assignment_execution_evidence_document_id = $4,
                        assignment_execution_evidence_reference = $5,
                        assignment_execution_evidence_recorded_by_operator_id = $6,
                        assignment_execution_evidence_recorded_at = $7,
+                       assignment_execution_evidence_agreement_id = $8,
+                       assignment_execution_evidence_marketing_cycle_id = $9,
+                       assignment_execution_evidence_buyer_id = $2,
                        assignment_failed_at = NULL,
                        assignment_failure_reason = NULL,
                        assignment_failed_by_operator_id = NULL,
                        updated_by_operator_id = $6,
                        updated_at = $7
-                 WHERE id = $8 AND organization_id = $9
+                 WHERE id = $10 AND organization_id = $11
                 """,
                 executed_at, buyer["id"], evidence_type, source_document_id,
-                reference, performed_by_id, now, deal["id"], deal["organization_id"],
+                reference, performed_by_id, now, agreement_id,
+                agreement.get("marketing_cycle_id"), deal["id"], deal["organization_id"],
             )
             await _insert_deal_event(
                 conn,
@@ -1112,29 +1310,25 @@ class AssignmentDispositionService:
                        assignment_execution_evidence_reference = COALESCE(assignment_execution_evidence_reference, $3),
                        assignment_execution_evidence_recorded_by_operator_id = COALESCE(assignment_execution_evidence_recorded_by_operator_id, $4),
                        assignment_execution_evidence_recorded_at = COALESCE(assignment_execution_evidence_recorded_at, $5),
+                       assignment_execution_evidence_agreement_id = COALESCE(assignment_execution_evidence_agreement_id, $6),
+                       assignment_execution_evidence_marketing_cycle_id = COALESCE(assignment_execution_evidence_marketing_cycle_id, $7),
+                       assignment_execution_evidence_buyer_id = COALESCE(assignment_execution_evidence_buyer_id, $8),
                        updated_by_operator_id = $4,
                        updated_at = $5
-                 WHERE id = $6 AND organization_id = $7
+                 WHERE id = $9 AND organization_id = $10
                 """,
                 evidence_type, source_document_id, reference,
-                performed_by_id, now, deal["id"], deal["organization_id"],
+                performed_by_id, now, agreement_id,
+                agreement.get("marketing_cycle_id"), buyer["id"],
+                deal["id"], deal["organization_id"],
             )
 
-        # Contribution credit goes to the actual performer/recorder; duplicate
-        # notifications cannot create a second row (execution_applied guard plus
-        # unique contribution source evidence).
-        existing_credit = None
+        # Contribution credit goes to the actual performer/recorder for EACH
+        # legitimate agreement (Buyer A history remains, Buyer B adds new
+        # evidence); duplicate agreement notifications are blocked by the
+        # execution_applied guard + contribution source uniqueness. Company
+        # analytics dedup continues to count the deal/lead milestone once.
         if performed_by_id:
-            existing_credit = await conn.fetchrow(
-                """
-                SELECT id FROM relationship_contributions
-                WHERE organization_id = $1 AND entity_type = 'deal' AND entity_id = $2
-                  AND contribution_type = 'assignment_secured'
-                LIMIT 1
-                """,
-                deal["organization_id"], deal["id"],
-            )
-        if performed_by_id and not existing_credit:
             await record_contribution(
                 conn,
                 organization_id=deal["organization_id"],
@@ -1175,6 +1369,10 @@ class AssignmentDispositionService:
         if deal.get("stage") in ("closed", "fell_through"):
             raise DealWorkflowConflict(
                 "The deal is already closed or fell through; assignment execution cannot progress it."
+            )
+        if deal.get("assignment_failed_at"):
+            raise DealWorkflowConflict(
+                "The current assignment is marked failed. Authorized renewed marketing must open a replacement cycle before replacement assignment execution."
             )
         buyer_ctx = await self._selected_buyer_context(conn, deal)
         buyer = buyer_ctx["buyer"]
@@ -1478,54 +1676,61 @@ class AssignmentDispositionService:
             agreement_id = row["id"]
             try:
                 async with transaction(self.db) as conn:
-                    a_row = await conn.fetchrow(
-                        "SELECT * FROM deal_assignment_agreements WHERE id = $1 FOR UPDATE",
+                    # Consistent lock ordering: deal -> agreement.
+                    ident = await conn.fetchrow(
+                        "SELECT id, deal_id, organization_id FROM deal_assignment_agreements WHERE id = $1",
                         agreement_id,
                     )
-                    if not a_row:
+                    if not ident:
                         continue
-                    agreement = dict(a_row)
                     deal_row = await conn.fetchrow(
-                        "SELECT * FROM deals WHERE id = $1 AND organization_id = $2 FOR UPDATE",
-                        agreement["deal_id"], agreement["organization_id"],
+                        "SELECT id FROM deals WHERE id = $1 AND organization_id = $2 FOR UPDATE",
+                        ident["deal_id"], ident["organization_id"],
                     )
                     if not deal_row:
                         continue
                     deal = await self.wf._fetch_deal(
-                        conn, agreement["organization_id"], agreement["deal_id"]
+                        conn, ident["organization_id"], ident["deal_id"]
                     )
-                    if agreement["status"] not in ("executed",):
+                    a_row = await conn.fetchrow(
+                        """
+                        SELECT * FROM deal_assignment_agreements
+                        WHERE id = $1 AND deal_id = $2 AND organization_id = $3
+                        FOR UPDATE
+                        """,
+                        agreement_id, ident["deal_id"], ident["organization_id"],
+                    )
+                    if not a_row:
+                        continue
+                    agreement = dict(a_row)
+                    # Review stale eligibility BEFORE changing agreement status.
+                    stale = await self._execution_stale_reason(conn, deal, agreement)
+                    provider_ref = f"documenso:{provider_document_id}"
+                    if stale:
+                        # Preserve factual provider execution evidence separately
+                        # from authorization to progress the current deal; the
+                        # invalidated agreement status is never resurrected.
+                        had_ignored = bool(agreement.get("execution_ignored_reason"))
                         await conn.execute(
                             """
                             UPDATE deal_assignment_agreements
-                               SET status = 'executed',
-                                   provider_document_id = COALESCE(provider_document_id, $2),
-                                   executed_at = COALESCE(executed_at, $3),
+                               SET provider_document_id = COALESCE(provider_document_id, $2),
+                                   provider_completed_at = COALESCE(provider_completed_at, $3),
+                                   provider_status = CASE
+                                       WHEN provider_status IS NULL OR provider_status IN ('SENT','sent','PENDING','pending')
+                                       THEN 'completed_stale' ELSE provider_status END,
                                    execution_evidence = COALESCE(execution_evidence, $4),
                                    execution_source = COALESCE(execution_source, 'provider_webhook'),
                                    execution_recorded_at = COALESCE(execution_recorded_at, $5),
+                                   execution_ignored_reason = COALESCE(execution_ignored_reason, $6),
+                                   execution_ignored_at = COALESCE(execution_ignored_at, $5),
                                    updated_at = $5
                              WHERE id = $1
                             """,
-                            agreement_id, provider_document_id, completed,
-                            f"documenso:{provider_document_id}", now,
+                            agreement_id, provider_document_id, completed, provider_ref,
+                            now, stale,
                         )
-                        agreement = dict(await conn.fetchrow(
-                            "SELECT * FROM deal_assignment_agreements WHERE id = $1", agreement_id
-                        ))
-                    stale = await self._execution_stale_reason(conn, deal, agreement)
-                    if stale:
-                        ignored = await conn.execute(
-                            """
-                            UPDATE deal_assignment_agreements
-                               SET execution_ignored_reason = $2,
-                                   execution_ignored_at = COALESCE(execution_ignored_at, $3),
-                                   updated_at = $3
-                             WHERE id = $1 AND execution_ignored_at IS NULL
-                            """,
-                            agreement_id, stale, now,
-                        )
-                        if _status_rowcount(ignored) > 0:
+                        if not had_ignored:
                             await _insert_deal_event(
                                 conn,
                                 organization_id=deal["organization_id"],
@@ -1538,15 +1743,42 @@ class AssignmentDispositionService:
                                 performed_by_operator_id=None,
                                 buyer_id=agreement.get("buyer_id"),
                                 occurred_at=now,
-                                notes=f"Stale assignment agreement completion ignored ({stale}).",
+                                notes=f"Stale assignment agreement completion ignored ({stale}); provider evidence preserved without deal progression.",
                                 metadata={
                                     "agreement_id": agreement_id,
                                     "reason": stale,
                                     "provider_document_id": provider_document_id,
+                                    "provider_completed_at": completed,
+                                    "agreement_status_preserved": agreement.get("status"),
                                 },
                                 idempotency_key=f"assignment-ignore-{agreement_id}",
                             )
                         continue
+                    if agreement["status"] != "executed":
+                        await conn.execute(
+                            """
+                            UPDATE deal_assignment_agreements
+                               SET status = 'executed',
+                                   provider_document_id = COALESCE(provider_document_id, $2),
+                                   provider_completed_at = COALESCE(provider_completed_at, $3),
+                                   provider_status = 'completed',
+                                   executed_at = COALESCE(executed_at, $3),
+                                   execution_evidence = COALESCE(execution_evidence, $4),
+                                   execution_source = COALESCE(execution_source, 'provider_webhook'),
+                                   execution_recorded_at = COALESCE(execution_recorded_at, $5),
+                                   updated_at = $5
+                             WHERE id = $1
+                            """,
+                            agreement_id, provider_document_id, completed, provider_ref, now,
+                        )
+                        agreement = dict(await conn.fetchrow(
+                            "SELECT * FROM deal_assignment_agreements WHERE id = $1", agreement_id
+                        ))
+                    elif not agreement.get("provider_completed_at"):
+                        await conn.execute(
+                            "UPDATE deal_assignment_agreements SET provider_completed_at = COALESCE(provider_completed_at, $2), updated_at = $3 WHERE id = $1",
+                            agreement_id, completed, now,
+                        )
                     if agreement.get("execution_applied"):
                         continue
                     buyer_row = await conn.fetchrow(
@@ -1763,7 +1995,7 @@ class AssignmentDispositionService:
             agreement = None
             if data.agreement_id:
                 a_row = await conn.fetchrow(
-                    "SELECT * FROM deal_assignment_agreements WHERE id = $1 AND deal_id = $2 AND organization_id = $3",
+                    "SELECT * FROM deal_assignment_agreements WHERE id = $1 AND deal_id = $2 AND organization_id = $3 FOR UPDATE",
                     data.agreement_id, deal_id, deal["organization_id"],
                 )
                 if not a_row:
@@ -1913,15 +2145,30 @@ class AssignmentDispositionService:
             selected_buyer_id = deal.get("assignment_buyer_id")
             executed_agreement = None
             if selected_buyer_id:
-                a_row = await conn.fetchrow(
+                a_rows = await conn.fetch(
                     """
                     SELECT * FROM deal_assignment_agreements
-                    WHERE deal_id = $1 AND buyer_id = $2 AND status = 'executed'
-                    ORDER BY created_at DESC LIMIT 1
+                    WHERE deal_id = $1 AND buyer_id = $2
+                    ORDER BY created_at DESC
+                    FOR UPDATE
                     """,
                     deal_id, selected_buyer_id,
                 )
-                executed_agreement = dict(a_row) if a_row else None
+                executed_agreement = next(
+                    (dict(r) for r in a_rows if r["status"] == "executed"), None
+                )
+            evidence_present = bool(
+                deal.get("assignment_signed_at")
+                or deal.get("assignment_execution_evidence_recorded_at")
+                or deal.get("assignment_execution_evidence_agreement_id")
+                or deal.get("stage") in ("assignment_signed", "pending_closing", "closed")
+            )
+            if not data.release_buyer_selection:
+                if executed_agreement or evidence_present:
+                    raise DealWorkflowConflict(
+                        "The current selected buyer has an executed assignment or active assignment execution evidence. "
+                        "Releasing that buyer explicitly (with acknowledgement) is required before renewed marketing."
+                    )
             if data.release_buyer_selection and executed_agreement and not data.acknowledge_executed_agreement:
                 raise DealWorkflowConflict(
                     "The current selected buyer has an executed assignment agreement. "
@@ -1990,6 +2237,9 @@ class AssignmentDispositionService:
                        assignment_execution_evidence_reference = CASE WHEN $2 THEN NULL ELSE assignment_execution_evidence_reference END,
                        assignment_execution_evidence_recorded_by_operator_id = CASE WHEN $2 THEN NULL ELSE assignment_execution_evidence_recorded_by_operator_id END,
                        assignment_execution_evidence_recorded_at = CASE WHEN $2 THEN NULL ELSE assignment_execution_evidence_recorded_at END,
+                       assignment_execution_evidence_agreement_id = CASE WHEN $2 THEN NULL ELSE assignment_execution_evidence_agreement_id END,
+                       assignment_execution_evidence_marketing_cycle_id = CASE WHEN $2 THEN NULL ELSE assignment_execution_evidence_marketing_cycle_id END,
+                       assignment_execution_evidence_buyer_id = CASE WHEN $2 THEN NULL ELSE assignment_execution_evidence_buyer_id END,
                        assignment_failed_at = NULL,
                        assignment_failure_reason = NULL,
                        assignment_failed_by_operator_id = NULL,

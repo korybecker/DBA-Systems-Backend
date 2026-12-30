@@ -187,6 +187,12 @@ class DocumensoService:
             )
         effective_buyer_name = buyer_name or BUYER_NAME
         effective_buyer_email = buyer_email or BUYER_EMAIL
+        if not effective_buyer_email or not seller_email:
+            raise ValueError("Signature envelopes require both signing party email addresses.")
+        if is_synthetic_placeholder_email(effective_buyer_email):
+            raise ValueError(
+                "Generated placeholder email addresses cannot receive Documenso envelopes."
+            )
         if self.api_key == "mock_key" or "mock" in self.api_url:
             parties = f"buyer={effective_buyer_email}, seller={seller_email}"
             if require_agent_signature:

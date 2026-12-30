@@ -7,6 +7,7 @@ disposition release/readiness, transaction tasks, and assignment agreements.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
@@ -181,6 +182,25 @@ class AssignmentExternalEvidenceRequest(BaseModel):
 class AssignmentTemplateUpdateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     html_content: str = Field(..., min_length=1)
+    signatory_name: str = Field(..., min_length=1, max_length=200)
+    signatory_email: str = Field(..., min_length=3, max_length=320)
+    notes: Optional[str] = Field(None, max_length=2000)
+
+    @field_validator("signatory_email")
+    @classmethod
+    def _valid_signatory_email(cls, value: str) -> str:
+        email = str(value or "").strip()
+        if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+            raise ValueError("signatory_email must be a valid email address.")
+        return email
+
+    @field_validator("signatory_name")
+    @classmethod
+    def _valid_signatory_name(cls, value: str) -> str:
+        name = str(value or "").strip()
+        if not name:
+            raise ValueError("signatory_name is required for the approved assignment template.")
+        return name
 
 
 class WorkflowWorkspaceResponse(BaseModel):

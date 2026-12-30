@@ -20,8 +20,11 @@ disposition lifecycle:
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import re
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 
 import httpx
 import pytest
@@ -65,17 +68,20 @@ def _run(coro):
 
 
 async def _ensure_118_constraint(conn) -> None:
-    """Keep the event vocabulary at head even if an earlier check re-ran the
-    immutable 117 migration DDL (idempotent migration 118 DDL)."""
-    import importlib.util
-    from pathlib import Path
-
-    path = Path(__file__).resolve().parent / "db" / "migrations" / "118_phase5d_assignment_lifecycle.py"
-    spec = importlib.util.spec_from_file_location("mig118", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    for sql in mod.get_migration_sql():
-        await conn.execute(sql)
+    """Keep the event vocabulary and head schema columns at head even if an
+    earlier check re-ran the immutable 117 migration DDL (idempotent migration
+    118/119 DDL)."""
+    migrations_dir = Path(__file__).resolve().parent / "db" / "migrations"
+    for filename in (
+        "118_phase5d_assignment_lifecycle.py",
+        "119_phase5d_assignment_dispatch_integrity.py",
+    ):
+        path = migrations_dir / filename
+        spec = importlib.util.spec_from_file_location(filename.replace(".", "_"), path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for sql in mod.get_migration_sql():
+            await conn.execute(sql)
 
 
 async def _cleanup_deal_rows(conn, fx: Fixture) -> None:
@@ -115,11 +121,44 @@ def _iso() -> str:
 TEMPLATE_HTML = (
     "<h1>Assignment of Contract</h1>"
     "<p>Property: {{property_address}}</p>"
-    "<p>Assignor: {{owner_name}}</p>"
+    "<p>Assignor: {{assignor_name}}</p>"
     "<p>Assignee: {{buyer_name}}</p>"
     "<p>Acquisition price: {{acquisition_price}}</p>"
     "<p>Buyer assignment price: {{buyer_assignment_price}}</p>"
+    "<p>Assignee signature: {{signature, r1}}</p>"
+    "<p>Assignor signature: {{signature, r2}}</p>"
 )
+SIGNATORY_NAME = "Jordan Company Signatory"
+SIGNATORY_EMAIL = "assignments-signatory@drivenbyassets.com"
+
+
+@pytest.fixture(autouse=True)
+def _stub_pdf_generation(monkeypatch):
+    """Generate a real PDF containing the rendered agreement text and exact
+    Documenso placeholder tokens without requiring WeasyPrint native libs."""
+    import pymupdf
+    from loi.generator import LOIGenerator
+
+    def _generate(self, html_content: str) -> bytes:
+        tokens = [
+            token for token in ("{{signature, r1}}", "{{signature, r2}}")
+            if token in html_content
+        ]
+        visible = html_content
+        for token in tokens:
+            visible = visible.replace(token, " ")
+        text = re.sub(r"<[^>]+>", " ", visible)
+        text = re.sub(r"\s+", " ", text).strip()
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_textbox(pymupdf.Rect(36, 36, 560, 650), text[:2400], fontsize=8)
+        y = 690
+        for token in tokens:
+            page.insert_text((36, y), token, fontsize=8)
+            y += 14
+        return doc.tobytes()
+
+    monkeypatch.setattr(LOIGenerator, "generate_pdf_bytes", _generate)
 
 
 async def _setup_operator(conn, fx: Fixture, name: str, *, manager_id: str | None = None, **caps) -> str:
@@ -179,7 +218,12 @@ async def _selected_buyer_deal(
     )
     if template:
         await AssignmentDispositionService(conn).register_template(
-            AssignmentTemplateUpdateRequest(name="Company Assignment Agreement", html_content=TEMPLATE_HTML),
+            AssignmentTemplateUpdateRequest(
+                name="Company Assignment Agreement",
+                html_content=TEMPLATE_HTML,
+                signatory_name=SIGNATORY_NAME,
+                signatory_email=SIGNATORY_EMAIL,
+            ),
             fx.user("admin"),
         )
     return deal_id, lead_id, buyer_id, engagement_id
@@ -230,13 +274,21 @@ def test_templates_preview_missing_template_and_exact_association(monkeypatch):
             # Unauthorized template registration.
             with pytest.raises(DealWorkflowForbidden):
                 await svc.register_template(
-                    AssignmentTemplateUpdateRequest(name="Sneaky", html_content="<p>{{buyer_name}}</p>"),
+                    AssignmentTemplateUpdateRequest(
+                        name="Sneaky", html_content="<p>{{buyer_name}}</p>",
+                        signatory_name="Someone", signatory_email="someone@example.test",
+                    ),
                     fx.user("asowner"),
                 )
             # Manager with correction cap may register; admin always may.
             await _set_caps(conn, fx.operator_ids["mgr"], can_manage_deal_corrections=1)
             reg = await svc.register_template(
-                AssignmentTemplateUpdateRequest(name="Company Assignment Agreement", html_content=TEMPLATE_HTML),
+                AssignmentTemplateUpdateRequest(
+                    name="Company Assignment Agreement",
+                    html_content=TEMPLATE_HTML,
+                    signatory_name=SIGNATORY_NAME,
+                    signatory_email=SIGNATORY_EMAIL,
+                ),
                 fx.user("mgr"),
             )
             assert reg["template"]["version"] == 1
@@ -455,10 +507,10 @@ def test_concurrent_dispatch_and_provider_change_reconciliation(monkeypatch):
             calls = {"n": 0}
             orig_send = AssignmentDispositionService._send_via_provider
 
-            async def slow_send(self, *, deal, buyer, agreement_id):
+            async def slow_send(self, *, deal, buyer, agreement_id, **kwargs):
                 calls["n"] += 1
                 await asyncio.sleep(0.2)
-                return await orig_send(self, deal=deal, buyer=buyer, agreement_id=agreement_id)
+                return await orig_send(self, deal=deal, buyer=buyer, agreement_id=agreement_id, **kwargs)
 
             monkeypatch.setattr(AssignmentDispositionService, "_send_via_provider", slow_send)
             svc_a = AssignmentDispositionService(conn)
@@ -494,7 +546,7 @@ def test_concurrent_dispatch_and_provider_change_reconciliation(monkeypatch):
             )
             captured = {}
 
-            async def mutating_send(self, *, deal, buyer, agreement_id):
+            async def mutating_send(self, *, deal, buyer, agreement_id, **kwargs):
                 captured["agreement_id"] = agreement_id
                 # Revoke capability and change selected buyer concurrently.
                 await conn2.execute(
@@ -527,7 +579,11 @@ def test_concurrent_dispatch_and_provider_change_reconciliation(monkeypatch):
             agree3 = dict(await conn.fetchrow(
                 "SELECT * FROM deal_assignment_agreements WHERE id=$1", sent["agreement"]["id"]
             ))
-            assert agree3["status"] == "executed"
+            # Stale completion preserves factual provider evidence without
+            # resurrecting the agreement status or progressing the deal.
+            assert agree3["status"] == "dispatched"
+            assert agree3["provider_completed_at"] is not None
+            assert agree3["execution_evidence"] and "doc_mock_during" in agree3["execution_evidence"]
             assert agree3["execution_applied"] == 0
             assert agree3["execution_ignored_reason"] == "buyer_no_longer_selected"
             ignored = await _rows(
@@ -568,7 +624,7 @@ def test_uncertain_failed_dispatch_and_duplicate_callbacks(monkeypatch):
             user = fx.user("failrep")
             svc = AssignmentDispositionService(conn)
 
-            async def uncertain_send(self, *, deal, buyer, agreement_id):
+            async def uncertain_send(self, *, deal, buyer, agreement_id, **kwargs):
                 raise RuntimeError("provider timeout")
 
             monkeypatch.setattr(AssignmentDispositionService, "_send_via_provider", uncertain_send)
@@ -614,7 +670,7 @@ def test_uncertain_failed_dispatch_and_duplicate_callbacks(monkeypatch):
             )
             await _assign_disposition(conn, fx, deal2, rep)
 
-            async def reject_send(self, *, deal, buyer, agreement_id):
+            async def reject_send(self, *, deal, buyer, agreement_id, **kwargs):
                 raise ValueError("recipient email invalid")
 
             monkeypatch.setattr(AssignmentDispositionService, "_send_via_provider", reject_send)
@@ -636,7 +692,7 @@ def test_uncertain_failed_dispatch_and_duplicate_callbacks(monkeypatch):
                 conn, fx, "pipe", lead_owner=rep, opp_owner=rep,
             )
             await _assign_disposition(conn, fx, deal3, rep)
-            async def mock_real(self, *, deal, buyer, agreement_id):
+            async def mock_real(self, *, deal, buyer, agreement_id, **kwargs):
                 return {
                     "document_id": f"doc_mock_pipe_{fx.tag}",
                     "status": "SENT",
