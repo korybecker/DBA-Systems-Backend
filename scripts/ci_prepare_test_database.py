@@ -1,4 +1,4 @@
-"""
+﻿"""
 backend/scripts/ci_prepare_test_database.py
 
 CI-only bootstrap for the disposable PostgreSQL integration-test database.
@@ -129,7 +129,7 @@ async def _assert_head_schema(dsn: str) -> None:
         assert indexes == {
             "uq_deal_receipts_idempotency", "uq_deal_events_idempotency"
         }, indexes
-        # Migration 113 — Phase 5C opportunity responsibility and handoffs.
+        # Migration 113 â€” Phase 5C opportunity responsibility and handoffs.
         lead_columns = {
             row["column_name"]
             for row in await conn.fetch(
@@ -177,7 +177,7 @@ async def _assert_head_schema(dsn: str) -> None:
             "uq_opportunity_handoffs_one_pending",
             "uq_opportunity_handoffs_idempotency",
         }, handoff_indexes
-        # Migration 114 — Phase 5C ownership/offer permission corrections.
+        # Migration 114 â€” Phase 5C ownership/offer permission corrections.
         op_columns = {
             row["column_name"]
             for row in await conn.fetch(
@@ -236,7 +236,7 @@ async def _assert_head_schema(dsn: str) -> None:
         assert integrity_cols == {
             "retargeted_from_handoff_id", "appointment_transferred_on_accept"
         }, integrity_cols
-        # Migration 117 — Phase 5D departmental responsibility and handoffs.
+        # Migration 117 â€” Phase 5D departmental responsibility and handoffs.
         phase5d_tables = {
             row["table_name"]
             for row in await conn.fetch(
@@ -286,6 +286,44 @@ async def _assert_head_schema(dsn: str) -> None:
             )
         }
         assert len(phase5d_caps) == 10, phase5d_caps
+        # Migration 118 â€” Phase 5D assignment agreement lifecycle.
+        agreement_cols = {
+            row["column_name"]
+            for row in await conn.fetch(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_name = 'deal_assignment_agreements'
+                  AND column_name IN (
+                    'marketing_cycle_id', 'buyer_engagement_id', 'dispatched_at',
+                    'provider_status', 'execution_source', 'execution_applied',
+                    'execution_ignored_reason'
+                  )
+                """
+            )
+        }
+        assert agreement_cols == {
+            "marketing_cycle_id", "buyer_engagement_id", "dispatched_at",
+            "provider_status", "execution_source", "execution_applied",
+            "execution_ignored_reason",
+        }, agreement_cols
+        lifecycle_cols = {
+            row["column_name"]
+            for row in await conn.fetch(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_name = 'deals'
+                  AND column_name IN (
+                    'assignment_failed_at', 'closing_failed_at',
+                    'closing_delayed_at', 'reopened_at',
+                    'active_marketing_cycle_id'
+                  )
+                """
+            )
+        }
+        assert lifecycle_cols == {
+            "assignment_failed_at", "closing_failed_at", "closing_delayed_at",
+            "reopened_at", "active_marketing_cycle_id",
+        }, lifecycle_cols
     finally:
         await conn.close()
 
@@ -348,7 +386,7 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
 
         await init_database(max_migration_version=110)
         applied_110 = await _applied_versions(upgrade_dsn)
-        if any(v in applied_110 for v in (111, 112, 113, 114, 115, 116, 117)):
+        if any(v in applied_110 for v in (111, 112, 113, 114, 115, 116, 117, 118)):
             raise SystemExit("Upgrade bootstrap applied post-110 migrations too early.")
         conn = await _connect(upgrade_dsn)
         try:
@@ -363,9 +401,9 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
 
         await init_database()  # upgrade 110 -> current head
         applied_head = await _verify_head(upgrade_dsn, expected, "upgrade database")
-        if applied_head - applied_110 != {111, 112, 113, 114, 115, 116, 117}:
+        if applied_head - applied_110 != {111, 112, 113, 114, 115, 116, 117, 118}:
             raise SystemExit(
-                f"Upgrade delta expected {{111, 112, 113, 114, 115, 116, 117}}, got {sorted(applied_head - applied_110)}"
+                f"Upgrade delta expected {{111, 112, 113, 114, 115, 116, 117, 118}}, got {sorted(applied_head - applied_110)}"
             )
     finally:
         if previous_dsn is None:
@@ -382,8 +420,8 @@ async def main() -> None:
     target_dsn = _require_ci_safety()
     expected = _expected_migration_versions()
     expected_head = max(expected)
-    if expected_head != 117:
-        raise SystemExit(f"Expected migration head 117, discovered {expected_head}.")
+    if expected_head != 118:
+        raise SystemExit(f"Expected migration head 118, discovered {expected_head}.")
     await _fresh_bootstrap(target_dsn, expected)
     await _upgrade_bootstrap(target_dsn, expected)
     print(f"CI test database bootstrap verified: migrations={len(expected)} head={expected_head}")

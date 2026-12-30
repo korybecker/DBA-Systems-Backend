@@ -122,6 +122,30 @@ class RenewMarketingRequest(BaseModel):
     reason: str = Field(..., min_length=1, max_length=2000)
     release_buyer_selection: bool = Field(True, description="Explicitly release the prior selected buyer for a replacement buyer search.")
     recording_attribution: bool = Field(True, description="Preserve the failed/renewed state as a separate marketing cycle without erasing history.")
+    acknowledge_executed_agreement: bool = Field(
+        False,
+        description="Explicit acknowledgement required when releasing a selected buyer that already has an executed assignment agreement.",
+    )
+
+
+class AssignmentFailureRequest(BaseModel):
+    reason: str = Field(..., min_length=1, max_length=2000)
+    buyer_id: Optional[str] = Field(None, description="Selected buyer whose assignment failed; defaults to the current selected buyer.")
+    agreement_id: Optional[str] = Field(None, description="Optional assignment agreement record that failed.")
+    notes: Optional[str] = Field(None, max_length=4000)
+
+
+class ClosingOutcomeRequest(BaseModel):
+    reason: str = Field(..., min_length=1, max_length=2000)
+    buyer_id: Optional[str] = None
+    agreement_id: Optional[str] = None
+    notes: Optional[str] = Field(None, max_length=4000)
+
+
+class BuyerDispositionOutcomeRequest(BaseModel):
+    status: Literal["rejected", "withdrawn"]
+    reason: str = Field(..., min_length=1, max_length=2000)
+    notes: Optional[str] = Field(None, max_length=4000)
 
 
 class ClosingExceptionRequest(BaseModel):
@@ -145,6 +169,13 @@ class AssignmentExternalEvidenceRequest(BaseModel):
     document_id: Optional[str] = None
     notes: Optional[str] = Field(None, max_length=4000)
     mark_assignment_signed: bool = Field(False, description="Also advance an assignment-type deal to assignment_signed using this execution evidence.")
+
+    @field_validator("executed_at")
+    @classmethod
+    def _nonempty_time(cls, value: str) -> str:
+        if not str(value or "").strip():
+            raise ValueError("executed_at is required.")
+        return value.strip()
 
 
 class AssignmentTemplateUpdateRequest(BaseModel):

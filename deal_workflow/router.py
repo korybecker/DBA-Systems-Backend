@@ -15,6 +15,13 @@ from core.deps import get_current_user, get_db
 from core.errors import ERROR_BASE, problem
 from core.phase5d import require_phase5d
 from deal_workflow.schemas import (
+    AssignmentAgreementDispatchRequest,
+    AssignmentAgreementPreviewRequest,
+    AssignmentExternalEvidenceRequest,
+    AssignmentFailureRequest,
+    AssignmentTemplateUpdateRequest,
+    BuyerDispositionOutcomeRequest,
+    ClosingOutcomeRequest,
     CollaboratorAddRequest,
     ContractEvidenceRequest,
     DealHandoffCreateRequest,
@@ -23,7 +30,10 @@ from deal_workflow.schemas import (
     ManagerResponsibilityAssignRequest,
     ReadinessUpdateRequest,
     ReleaseRequest,
+    RenewMarketingRequest,
+    StallRequest,
 )
+from deal_workflow.assignment_service import AssignmentDispositionService
 from deal_workflow.service import (
     DealWorkflowError,
     DealWorkflowService,
@@ -320,5 +330,196 @@ async def reassign_handoff(
         return await service.reassign_handoff(
             handoff_id, data.to_operator_id, data.reason, current_user
         )
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+# ---------------------------------------------------------------------------
+# Phase 5D.4 — Assignment agreements and disposition lifecycle
+# ---------------------------------------------------------------------------
+
+
+@router.get("/assignment-templates")
+async def list_assignment_templates(
+    request: Request, current_user: dict = Depends(get_current_user)
+):
+    service = AssignmentDispositionService(get_db(request))
+    try:
+        return await service.list_templates(current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.post("/assignment-templates", status_code=201)
+async def register_assignment_template(
+    data: AssignmentTemplateUpdateRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    service = AssignmentDispositionService(get_db(request))
+    try:
+        return await service.register_template(data, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.get("/deals/{deal_id}/assignment-disposition")
+async def get_assignment_overview(
+    deal_id: str, request: Request, current_user: dict = Depends(get_current_user)
+):
+    service = AssignmentDispositionService(get_db(request))
+    try:
+        return await service.get_assignment_overview(deal_id, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.post("/deals/{deal_id}/assignment-agreements/preview")
+async def preview_assignment_agreement(
+    deal_id: str,
+    request: Request,
+    data: Optional[AssignmentAgreementPreviewRequest] = None,
+    current_user: dict = Depends(get_current_user),
+):
+    service = AssignmentDispositionService(get_db(request))
+    try:
+        buyer_id = data.buyer_id if data else None
+        return await service.preview_assignment(deal_id, buyer_id, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.post("/deals/{deal_id}/assignment-agreements/dispatch")
+async def dispatch_assignment_agreement(
+    deal_id: str,
+    request: Request,
+    data: Optional[AssignmentAgreementDispatchRequest] = None,
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+    current_user: dict = Depends(get_current_user),
+):
+    service = AssignmentDispositionService(get_db(request))
+    try:
+        payload = data or AssignmentAgreementDispatchRequest()
+        return await service.dispatch_assignment(
+            deal_id, payload, current_user, header_idempotency_key=idempotency_key
+        )
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.post("/deals/{deal_id}/assignment-agreements/external")
+async def record_external_assignment_agreement(
+    deal_id: str,
+    data: AssignmentExternalEvidenceRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    service = AssignmentDispositionService(get_db(request))
+    try:
+        return await service.record_external_assignment(deal_id, data, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.post("/deals/{deal_id}/assignment-agreements/{agreement_id}/execution")
+async def record_assignment_agreement_execution(
+    deal_id: str,
+    agreement_id: str,
+    data: AssignmentExternalEvidenceRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    service = AssignmentDispositionService(get_db(request))
+    try:
+        return await service.record_agreement_execution(
+            deal_id, agreement_id, data, current_user
+        )
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.post("/deals/{deal_id}/stall")
+async def stall_deal(
+    deal_id: str,
+    data: StallRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    service = AssignmentDispositionService(get_db(request))
+    try:
+        return await service.stall_deal(deal_id, data, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.post("/deals/{deal_id}/engagements/{engagement_id}/outcome")
+async def record_buyer_outcome(
+    deal_id: str,
+    engagement_id: str,
+    data: BuyerDispositionOutcomeRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    service = AssignmentDispositionService(get_db(request))
+    try:
+        return await service.record_buyer_outcome(
+            deal_id, engagement_id, data, current_user
+        )
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.post("/deals/{deal_id}/assignment-failed")
+async def record_assignment_failed(
+    deal_id: str,
+    data: AssignmentFailureRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    service = AssignmentDispositionService(get_db(request))
+    try:
+        return await service.record_assignment_failed(deal_id, data, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.post("/deals/{deal_id}/closing-failed")
+async def record_closing_failed(
+    deal_id: str,
+    data: ClosingOutcomeRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    service = AssignmentDispositionService(get_db(request))
+    try:
+        return await service.record_closing_outcome(deal_id, "failed", data, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.post("/deals/{deal_id}/closing-delayed")
+async def record_closing_delayed(
+    deal_id: str,
+    data: ClosingOutcomeRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    service = AssignmentDispositionService(get_db(request))
+    try:
+        return await service.record_closing_outcome(deal_id, "delayed", data, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.post("/deals/{deal_id}/renew-marketing")
+async def renew_marketing(
+    deal_id: str,
+    data: RenewMarketingRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    service = AssignmentDispositionService(get_db(request))
+    try:
+        return await service.renew_marketing(deal_id, data, current_user)
     except DealWorkflowError as exc:
         raise _workflow_error(exc, request.url.path) from exc

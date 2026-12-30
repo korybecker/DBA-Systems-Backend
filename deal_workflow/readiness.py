@@ -345,6 +345,8 @@ async def evaluate_marketing_readiness(
         "transaction_type": deal.get("transaction_type"),
         "ready_for_dispositions_at": deal.get("ready_for_dispositions_at"),
         "contract_evidence_recorded": contract_evidence(deal)["recorded"],
+        "marketing_renewal_count": int(deal.get("marketing_renewal_count") or 0),
+        "active_marketing_cycle_id": deal.get("active_marketing_cycle_id"),
     }
 
 
@@ -366,6 +368,8 @@ def approval_context_hash(readiness: dict[str, Any], recipient_emails: list[str]
         "contract_executed": bool(readiness.get("contract_executed")),
         "acquisition_price_cents": readiness.get("acquisition_price_cents"),
         "transaction_type": readiness.get("transaction_type"),
+        "marketing_renewal_count": int(readiness.get("marketing_renewal_count") or 0),
+        "active_marketing_cycle_id": readiness.get("active_marketing_cycle_id"),
         "distribution_id": readiness.get("distribution_id"),
         "distribution_version": readiness.get("distribution_version"),
         "approved_document_ids": sorted(readiness.get("approved_document_ids") or []),
