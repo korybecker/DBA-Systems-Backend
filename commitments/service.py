@@ -14,9 +14,11 @@ produce phantom or stale deadlines. No writes occur here.
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from analytics.settings import DEFAULT_TIMEZONE, get_analytics_settings
 from core.deps import (
     ROLE_ADMIN,
     ROLE_MANAGER,
@@ -47,8 +49,34 @@ def _parse_dt(value: Any) -> Optional[datetime]:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc)
-    except Exception:
+    except (TypeError, ValueError):
         return None
+
+
+def _zoneinfo(tz_name: Optional[str]) -> tuple[str, ZoneInfo]:
+    name = (tz_name or DEFAULT_TIMEZONE or "America/New_York").strip() or DEFAULT_TIMEZONE
+    try:
+        return name, ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, KeyError):
+        return DEFAULT_TIMEZONE, ZoneInfo(DEFAULT_TIMEZONE)
+
+
+async def _organization_timezone(db, organization_id: Optional[str]) -> str:
+    settings = await get_analytics_settings(db, organization_id)
+    tz_name = settings.get("timezone") or DEFAULT_TIMEZONE
+    tz_name, _ = _zoneinfo(tz_name)
+    return tz_name
+
+
+def _local_day_bounds(now_dt: datetime, tz_name: Optional[str]) -> tuple[datetime, datetime]:
+    """UTC bounds for the current local calendar day in the organization timezone."""
+    _, tz = _zoneinfo(tz_name)
+    local_now = now_dt.astimezone(tz)
+    local_date = local_now.date()
+    next_date = local_date + timedelta(days=1)
+    start_local = datetime(local_date.year, local_date.month, local_date.day, tzinfo=tz)
+    end_local = datetime(next_date.year, next_date.month, next_date.day, tzinfo=tz)
+    return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
 
 
 def _sms_kind(entity: str) -> str:
@@ -73,10 +101,7 @@ def _contact_href(entity: str, contact_id: str) -> str:
 
 async def _settings_for(db, org_id: str, cache: dict) -> dict:
     if org_id not in cache:
-        try:
-            cache[org_id] = await SmsResponseService(db).get_settings(org_id)
-        except Exception:
-            cache[org_id] = {}
+        cache[org_id] = await SmsResponseService(db).get_settings(org_id)
     return cache[org_id]
 
 
@@ -224,32 +249,29 @@ async def collect_operator_commitments(
     # ── 2. SMS response obligations (business-hours SLA) ─────────────────
     sms_kind = _sms_kind(entity)
     settings_cache: dict[str, dict] = {}
-    try:
-        response_rows = await db.fetch(
-            f"""
-            SELECT o.id, o.conversation_id, o.state, o.created_at,
-                   COALESCE(o.cycle_started_at, o.first_required_attention_at) AS cycle_start,
-                   COALESCE(conv.assigned_operator_id, c.{owner_col}) AS responsible,
-                   conv.assigned_operator_id AS conversation_assignee,
-                   c.id AS entity_id, c.{owner_col} AS relationship_owner_id,
-                   o.organization_id
-            FROM communication_obligations o
-            JOIN sms_conversations conv ON conv.id = o.conversation_id AND conv.deleted_at IS NULL
-            LEFT JOIN {table} c ON c.id = conv.entity_id
-                               AND c.organization_id = o.organization_id
-                               AND c.deleted_at IS NULL
-            WHERE o.kind = 'message_response'
-              AND o.state = 'needs_response'
-              AND o.merged_into_obligation_id IS NULL
-              AND conv.entity_kind = $3
-              AND o.organization_id = $1
-              AND c.id IS NOT NULL
-              AND COALESCE(conv.assigned_operator_id, c.{owner_col}) = $2
-            """,
-            org, operator_id, sms_kind,
-        )
-    except Exception:
-        response_rows = []
+    response_rows = await db.fetch(
+        f"""
+        SELECT o.id, o.conversation_id, o.state, o.created_at,
+               COALESCE(o.cycle_started_at, o.first_required_attention_at) AS cycle_start,
+               COALESCE(conv.assigned_operator_id, c.{owner_col}) AS responsible,
+               conv.assigned_operator_id AS conversation_assignee,
+               c.id AS entity_id, c.{owner_col} AS relationship_owner_id,
+               o.organization_id
+        FROM communication_obligations o
+        JOIN sms_conversations conv ON conv.id = o.conversation_id AND conv.deleted_at IS NULL
+        LEFT JOIN {table} c ON c.id = conv.entity_id
+                           AND c.organization_id = o.organization_id
+                           AND c.deleted_at IS NULL
+        WHERE o.kind = 'message_response'
+          AND o.state = 'needs_response'
+          AND o.merged_into_obligation_id IS NULL
+          AND conv.entity_kind = $3
+          AND o.organization_id = $1
+          AND c.id IS NOT NULL
+          AND COALESCE(conv.assigned_operator_id, c.{owner_col}) = $2
+        """,
+        org, operator_id, sms_kind,
+    )
     for row in response_rows:
         settings = await _settings_for(db, row["organization_id"], settings_cache)
         deadline_iso = response_deadline_for(row["cycle_start"], settings)
@@ -286,34 +308,31 @@ async def collect_operator_commitments(
     # ── 3. Unlinked SMS conversation commitments (legacy fallback only) ──
     # Linked commitments are represented authoritatively by their linked
     # calendar event in section 4; stale linked rows are never surfaced twice.
-    try:
-        commitment_rows = await db.fetch(
-            f"""
-            SELECT cm.id, cm.event_id, cm.commitment_type, cm.scheduled_for,
-                   cm.created_at, cm.created_by_operator_id, cm.assigned_operator_id,
-                   COALESCE(cm.assigned_operator_id, conv.assigned_operator_id, c.{owner_col}) AS responsible,
-                   conv.entity_kind, conv.entity_id, conv.id AS conversation_id,
-                   c.id AS contact_id, c.{owner_col} AS relationship_owner_id,
-                   cm.organization_id
-            FROM sms_conversation_commitments cm
-            JOIN sms_conversations conv ON conv.id = cm.conversation_id AND conv.deleted_at IS NULL
-            LEFT JOIN {table} c ON c.id = conv.entity_id
-                               AND c.organization_id = cm.organization_id
-                               AND c.deleted_at IS NULL
-            WHERE cm.status = 'pending'
-              AND cm.callback_obligation_id IS NULL
-              AND cm.obligation_id IS NULL
-              AND (cm.event_id IS NULL OR NOT EXISTS (
-                  SELECT 1 FROM events any_event WHERE any_event.id = cm.event_id
-              ))
-              AND cm.organization_id = $1
-              AND c.id IS NOT NULL
-              AND COALESCE(cm.assigned_operator_id, conv.assigned_operator_id, c.{owner_col}) = $2
-            """,
-            org, operator_id,
-        )
-    except Exception:
-        commitment_rows = []
+    commitment_rows = await db.fetch(
+        f"""
+        SELECT cm.id, cm.event_id, cm.commitment_type, cm.scheduled_for,
+               cm.created_at, cm.created_by_operator_id, cm.assigned_operator_id,
+               COALESCE(cm.assigned_operator_id, conv.assigned_operator_id, c.{owner_col}) AS responsible,
+               conv.entity_kind, conv.entity_id, conv.id AS conversation_id,
+               c.id AS contact_id, c.{owner_col} AS relationship_owner_id,
+               cm.organization_id
+        FROM sms_conversation_commitments cm
+        JOIN sms_conversations conv ON conv.id = cm.conversation_id AND conv.deleted_at IS NULL
+        LEFT JOIN {table} c ON c.id = conv.entity_id
+                           AND c.organization_id = cm.organization_id
+                           AND c.deleted_at IS NULL
+        WHERE cm.status = 'pending'
+          AND cm.callback_obligation_id IS NULL
+          AND cm.obligation_id IS NULL
+          AND (cm.event_id IS NULL OR NOT EXISTS (
+              SELECT 1 FROM events any_event WHERE any_event.id = cm.event_id
+          ))
+          AND cm.organization_id = $1
+          AND c.id IS NOT NULL
+          AND COALESCE(cm.assigned_operator_id, conv.assigned_operator_id, c.{owner_col}) = $2
+        """,
+        org, operator_id,
+    )
     for row in commitment_rows:
         if _kind_to_entity(row["entity_kind"]) != entity:
             continue
@@ -430,6 +449,7 @@ async def collect_operator_commitments(
         WHERE ws.entity_type = $2
           AND ws.parked_at IS NOT NULL
           AND COALESCE(ws.parked_follow_up_at, '') <> ''
+          AND (ws.organization_id = $1 OR ws.organization_id IS NULL)
           AND c.{owner_col} = $3
         """,
         org, entity, operator_id,
@@ -472,6 +492,7 @@ async def collect_operator_commitments(
             FROM {table} c
             LEFT JOIN contact_work_state ws
               ON ws.entity_type = $2 AND ws.entity_id = c.id
+              AND (ws.organization_id = $1 OR ws.organization_id IS NULL)
             WHERE c.organization_id = $1 AND c.deleted_at IS NULL
               AND c.{owner_col} = $3
               AND (
@@ -489,11 +510,14 @@ async def collect_operator_commitments(
                 SELECT ev.{event_col} AS entity_id, ev.event_time
                 FROM events ev
                 WHERE ev.{event_col} = ANY($1::TEXT[])
+                  AND ev.organization_id = $3
                   AND ev.deleted_at IS NULL
                   AND LOWER(COALESCE(ev.status, '')) = 'pending'
+                  AND LOWER(COALESCE(ev.event_purpose, 'follow_up')) IN ('appointment', 'follow_up', 'callback')
                   AND ev.event_time::timestamptz >= ($2::text)::timestamptz
+                  AND (ev.assigned_operator_id = $4 OR ev.assigned_operator_id IS NULL)
                 """,
-                checkin_ids, now_dt.isoformat(),
+                checkin_ids, now_dt.isoformat(), org, operator_id,
             )
             for p in pending_rows:
                 if p.get("event_time"):
@@ -501,12 +525,27 @@ async def collect_operator_commitments(
         for row in checkin_rows:
             if row.get("parked_at"):
                 continue  # parked reviews use the dedicated read-only commitment
+            preliminary = compute_maintenance_state(
+                status=row.get("relationship_status"),
+                last_meaningful_interaction_at=row.get("last_meaningful_interaction_at"),
+                relationship_established_at=row.get("relationship_established_at"),
+                next_check_in_at=row.get("next_check_in_at"),
+                pending_commitment_times=[],
+                now=now_dt,
+            )
+            window_days = int(preliminary.get("maintenance_interval_days") or 30)
+            window_end = now_dt + timedelta(days=window_days)
+            qualifying_times = []
+            for raw_time in pending_by_contact.get(row["id"], []):
+                parsed_time = _parse_dt(raw_time)
+                if parsed_time and now_dt <= parsed_time <= window_end:
+                    qualifying_times.append(raw_time)
             state = compute_maintenance_state(
                 status=row.get("relationship_status"),
                 last_meaningful_interaction_at=row.get("last_meaningful_interaction_at"),
                 relationship_established_at=row.get("relationship_established_at"),
                 next_check_in_at=row.get("next_check_in_at"),
-                pending_commitment_times=pending_by_contact.get(row["id"], []),
+                pending_commitment_times=qualifying_times,
                 now=now_dt,
             )
             # A genuine upcoming commitment on the contact suppresses a
@@ -634,12 +673,19 @@ async def collect_contact_commitments(
     now_dt = (now or _now()).astimezone(timezone.utc)
     items: list[dict[str, Any]] = []
     contact_row = await db.fetchrow(
-        f"SELECT id, {owner_col} AS owner_id, created_at FROM {table} WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+        f"""
+        SELECT c.id, c.{owner_col} AS owner_id, c.created_at,
+               COALESCE(NULLIF(TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')), ''), op.username) AS owner_name
+        FROM {table} c
+        LEFT JOIN operators op ON op.id = c.{owner_col}
+        WHERE c.id = $1 AND c.organization_id = $2 AND c.deleted_at IS NULL
+        """,
         contact_id, org,
     )
     if not contact_row:
         return []
     owner_id = contact_row["owner_id"]
+    owner_name = contact_row.get("owner_name")
 
     # Visible open callback obligations for this contact.
     cb_params: list[Any] = [org, ctype, contact_id]
@@ -657,7 +703,7 @@ async def collect_contact_commitments(
         FROM communication_obligations o
         JOIN {table} c ON c.id = o.contact_id AND c.organization_id = o.organization_id AND c.deleted_at IS NULL
         LEFT JOIN events e ON e.id = o.scheduled_event_id AND e.deleted_at IS NULL
-        LEFT JOIN operators op ON op.id = COALESCE(o.assigned_operator_id, e.assigned_operator_id)
+        LEFT JOIN operators op ON op.id = COALESCE(o.assigned_operator_id, e.assigned_operator_id, c.{owner_col})
         WHERE o.kind = 'callback'
           AND o.state IN ('needs_callback', 'scheduled')
           AND o.merged_into_obligation_id IS NULL
@@ -877,10 +923,12 @@ async def collect_contact_commitments(
         """
         SELECT parked_at, parked_follow_up_at FROM contact_work_state
         WHERE entity_type = $1 AND entity_id = $2
-          AND parked_at IS NOT NULL AND COALESCE(parked_follow_up_at, '') <> ''
+          AND (organization_id = $3 OR organization_id IS NULL)
+          AND parked_at IS NOT NULL
         """,
-        ctype, contact_id,
+        ctype, contact_id, org,
     ) if parked_allowed else None
+    is_parked = bool(parked and parked.get("parked_at"))
     if parked and parked.get("parked_follow_up_at"):
         items.append({
             "commitment_id": f"parked:{ctype}:{contact_id}:{parked['parked_follow_up_at']}",
@@ -890,7 +938,7 @@ async def collect_contact_commitments(
             "scheduled_for": parked["parked_follow_up_at"],
             "due_at": parked["parked_follow_up_at"],
             "summary": "Parked contact review",
-            "assigned_operator": {"operator_id": owner_id, "name": "Relationship owner"} if owner_id else None,
+            "assigned_operator": {"operator_id": owner_id, "name": owner_name or "Relationship owner"} if owner_id else None,
             "source_entity": "contact_work_state",
             "source_record_id": contact_id,
             "detail_href": _contact_href(ctype, contact_id),
@@ -904,7 +952,7 @@ async def collect_contact_commitments(
     checkin_allowed = bool(context.get("is_admin")) or (
         owner_id is not None and owner_id in (context.get("team_ids") or [])
     )
-    if ctype in ("agent", "buyer") and checkin_allowed and not (parked and parked.get("parked_at")):
+    if ctype in ("agent", "buyer") and checkin_allowed and not is_parked:
         status_col = "connection_status" if ctype == "agent" else "relationship_status"
         rel_row = await db.fetchrow(
             f"""
@@ -918,18 +966,36 @@ async def collect_contact_commitments(
             pending_rows = await db.fetch(
                 f"""
                 SELECT event_time FROM events
-                WHERE {event_col} = $1 AND deleted_at IS NULL
+                WHERE {event_col} = $1 AND organization_id = $2 AND deleted_at IS NULL
                   AND LOWER(COALESCE(status, '')) = 'pending'
-                  AND event_time::timestamptz >= ($2::text)::timestamptz
+                  AND LOWER(COALESCE(event_purpose, 'follow_up')) IN ('appointment', 'follow_up', 'callback')
+                  AND event_time::timestamptz >= ($3::text)::timestamptz
+                  AND (assigned_operator_id = $4 OR assigned_operator_id IS NULL)
                 """,
-                contact_id, now_dt.isoformat(),
+                contact_id, org, now_dt.isoformat(), owner_id,
             )
+            preliminary = compute_maintenance_state(
+                status=rel_row.get("relationship_status"),
+                last_meaningful_interaction_at=rel_row.get("last_meaningful_interaction_at"),
+                relationship_established_at=rel_row.get("relationship_established_at"),
+                next_check_in_at=rel_row.get("next_check_in_at"),
+                pending_commitment_times=[],
+                now=now_dt,
+            )
+            window_days = int(preliminary.get("maintenance_interval_days") or 30)
+            window_end = now_dt + timedelta(days=window_days)
+            qualifying_times = []
+            for r in pending_rows:
+                raw_time = r.get("event_time")
+                parsed_time = _parse_dt(raw_time)
+                if parsed_time and now_dt <= parsed_time <= window_end:
+                    qualifying_times.append(raw_time)
             state = compute_maintenance_state(
                 status=rel_row.get("relationship_status"),
                 last_meaningful_interaction_at=rel_row.get("last_meaningful_interaction_at"),
                 relationship_established_at=rel_row.get("relationship_established_at"),
                 next_check_in_at=rel_row.get("next_check_in_at"),
-                pending_commitment_times=[r["event_time"] for r in pending_rows if r.get("event_time")],
+                pending_commitment_times=qualifying_times,
                 now=now_dt,
             )
             if not state.get("next_commitment_at") and state.get("maintenance_due_at"):
@@ -943,7 +1009,7 @@ async def collect_contact_commitments(
                         "scheduled_for": state.get("maintenance_due_at"),
                         "due_at": due.isoformat(),
                         "summary": "Relationship check-in due",
-                        "assigned_operator": {"operator_id": owner_id, "name": "Relationship owner"} if owner_id else None,
+                        "assigned_operator": {"operator_id": owner_id, "name": owner_name or "Relationship owner"} if owner_id else None,
                         "source_entity": table,
                         "source_record_id": contact_id,
                         "detail_href": _contact_href(ctype, contact_id),
@@ -1035,17 +1101,13 @@ class CommitmentService:
             )
         return {r["id"]: {"name": r["name"], "phone": r.get("phone")} for r in rows}
 
-    def _serialize_item(self, c: dict[str, Any], now_dt: datetime) -> dict[str, Any]:
+    def _serialize_item(self, c: dict[str, Any], now_dt: datetime, end_today: datetime) -> dict[str, Any]:
         deadline = _parse_dt(c.get("deadline"))
         immediate = bool(c.get("immediate"))
         overdue = bool(deadline and deadline < now_dt and not immediate)
         due_today = bool(
             immediate
-            or (
-                deadline
-                and deadline >= now_dt
-                and deadline < now_dt.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-            )
+            or (deadline and deadline >= now_dt and deadline < end_today)
         )
         item = dict(c)
         item.update({
@@ -1093,8 +1155,8 @@ class CommitmentService:
         status_value = (status_filter or "open").strip().lower()
         if status_value not in ("open", "overdue", "due_today", "upcoming", "all"):
             raise CommitmentValidationError("Unsupported commitment status filter.")
-        openents = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
-        end_today = openents + timedelta(days=1)
+        tz_name = await _organization_timezone(self.db, org)
+        _start_today, end_today = _local_day_bounds(now_dt, tz_name)
         items: list[dict[str, Any]] = []
         for entity in entities:
             raw = await collect_operator_commitments(
@@ -1106,7 +1168,7 @@ class CommitmentService:
                     continue
                 if contact_id and c["contact_id"] != contact_id:
                     continue
-                item = self._serialize_item(c, now_dt)
+                item = self._serialize_item(c, now_dt, end_today)
                 deadline = _parse_dt(c.get("deadline"))
                 immediate = bool(c.get("immediate"))
                 if status_value == "overdue" and not item["overdue"]:
@@ -1139,11 +1201,30 @@ class CommitmentService:
         for entity in {it["contact_type"] for it in page_items}:
             ids = {it["contact_id"] for it in page_items if it["contact_type"] == entity}
             names_by_domain[entity] = await self._contact_names(entity, ids)
+        operator_ids: set[str] = set()
+        for it in page_items:
+            for key in ("assigned_operator_id", "assigning_operator_id"):
+                if it.get(key):
+                    operator_ids.add(it[key])
+        operator_names: dict[str, str] = {}
+        if operator_ids:
+            op_rows = await self.db.fetch(
+                """
+                SELECT id,
+                       COALESCE(NULLIF(TRIM(COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')), ''), username) AS name
+                FROM operators
+                WHERE id = ANY($1::TEXT[]) AND organization_id = $2
+                """,
+                list(operator_ids), org,
+            )
+            operator_names = {r["id"]: r["name"] for r in op_rows}
         for it in page_items:
             info = names_by_domain.get(it["contact_type"], {}).get(it["contact_id"], {})
             it["contact_name"] = info.get("name")
             it["contact_phone"] = info.get("phone")
             it["owner_operator_id"] = it.get("relationship_owner_id")
+            it["assigned_operator_name"] = operator_names.get(it.get("assigned_operator_id"))
+            it["assigning_operator_name"] = operator_names.get(it.get("assigning_operator_id"))
         return {
             "items": page_items,
             "total": total,
@@ -1162,8 +1243,8 @@ class CommitmentService:
         target = await self._resolve_target(current_user, target_operator_id)
         org = current_user.get("organization_id")
         now_dt = _now()
-        start_today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
-        end_today = start_today + timedelta(days=1)
+        tz_name = await _organization_timezone(self.db, org)
+        start_today, end_today = _local_day_bounds(now_dt, tz_name)
         seen: set[str] = set()
         due_today = 0
         overdue = 0
@@ -1196,9 +1277,9 @@ class CommitmentService:
         return {
             "operator_id": target,
             "generated_at": now_dt.isoformat(),
-            "timezone": "UTC",
+            "timezone": tz_name,
             "definitions": {
-                "due_today": "Open commitments due later today (UTC) or immediate unscheduled callbacks needing action now; excludes overdue.",
+                "due_today": f"Open commitments due later today in the organization timezone ({tz_name}) or immediate unscheduled callbacks needing action now; excludes overdue.",
                 "overdue": "Open commitments whose scheduled time/SLA deadline is in the past; immediate unscheduled callbacks are tracked as Due Today instead.",
             },
             "due_today": due_today,
