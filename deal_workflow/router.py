@@ -335,7 +335,7 @@ async def reassign_handoff(
 
 
 # ---------------------------------------------------------------------------
-# Phase 5D.4 � Assignment agreements and disposition lifecycle
+# Phase 5D.4 — Assignment agreements and disposition lifecycle
 # ---------------------------------------------------------------------------
 
 
@@ -521,5 +521,95 @@ async def renew_marketing(
     service = AssignmentDispositionService(get_db(request))
     try:
         return await service.renew_marketing(deal_id, data, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+# ---------------------------------------------------------------------------
+# Phase 5D.5 — Transaction Coordinator structured tasks & closing readiness
+# ---------------------------------------------------------------------------
+
+
+@router.get("/deals/{deal_id}/tasks")
+async def list_transaction_tasks(
+    deal_id: str, request: Request, current_user: dict = Depends(get_current_user)
+):
+    from deal_workflow.task_service import TransactionTaskService
+    service = TransactionTaskService(get_db(request))
+    try:
+        return await service.get_tasks(deal_id, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.post("/deals/{deal_id}/tasks", status_code=201)
+async def create_transaction_task(
+    deal_id: str,
+    data: TaskCreateRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    from deal_workflow.task_service import TransactionTaskService
+    service = TransactionTaskService(get_db(request))
+    try:
+        return await service.create_task(deal_id, data, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.get("/deals/{deal_id}/tasks/{task_id}")
+async def get_transaction_task(
+    deal_id: str,
+    task_id: str,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    from deal_workflow.task_service import TransactionTaskService
+    service = TransactionTaskService(get_db(request))
+    try:
+        return await service.get_task(deal_id, task_id, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.patch("/deals/{deal_id}/tasks/{task_id}")
+async def update_transaction_task(
+    deal_id: str,
+    task_id: str,
+    data: TaskUpdateRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    from deal_workflow.task_service import TransactionTaskService
+    service = TransactionTaskService(get_db(request))
+    try:
+        return await service.update_task(deal_id, task_id, data, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.get("/deals/{deal_id}/closing-readiness")
+async def get_closing_readiness(
+    deal_id: str, request: Request, current_user: dict = Depends(get_current_user)
+):
+    from deal_workflow.task_service import TransactionTaskService
+    service = TransactionTaskService(get_db(request))
+    try:
+        return await service.get_closing_readiness(deal_id, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.post("/deals/{deal_id}/closing-responsibility-exception")
+async def record_closing_responsibility_exception(
+    deal_id: str,
+    data: ClosingExceptionRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    from deal_workflow.task_service import TransactionTaskService
+    service = TransactionTaskService(get_db(request))
+    try:
+        return await service.record_closing_exception(deal_id, data, current_user)
     except DealWorkflowError as exc:
         raise _workflow_error(exc, request.url.path) from exc

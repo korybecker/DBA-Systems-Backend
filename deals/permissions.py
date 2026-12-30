@@ -144,7 +144,7 @@ def deal_involvement(context: dict[str, Any]) -> set[str]:
             ids.add(str(val))
     for key in (
         "contributor_ids", "engagement_creator_ids", "assignment_performer_ids",
-        "collaborator_ids",
+        "collaborator_ids", "task_responsible_ids",
     ):
         for val in context.get(key) or []:
             if val:

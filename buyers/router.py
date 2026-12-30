@@ -865,15 +865,18 @@ async def list_blasts(
     """
     from core.feature_flags import phase5d_enabled
     role = current_user.get("role")
+    db = get_db(request)
+    scope_operator_ids: Optional[list[str]] = None
     if role != "admin":
         allowed = False
         if phase5d_enabled() and role in ("manager", "employee"):
             # Live operator revalidation: cached session capabilities/training
             # must not retain legacy marketing history access.
+            from core.deps import get_scoped_operator_ids
             from core.training import is_training_restricted
-            live = await get_db(request).fetchrow(
+            live = await db.fetchrow(
                 """
-                SELECT role, organization_id, is_active,
+                SELECT id, role, organization_id, is_active,
                        can_prepare_buyer_marketing, can_approve_buyer_marketing,
                        training_required, training_qualified_at,
                        training_requalification_required
@@ -897,7 +900,18 @@ async def list_blasts(
                         live.get("training_requalification_required", 0)
                     ),
                 )
-                allowed = bool(same_org and has_cap and not restricted)
+                role_ok = live.get("role") in ("manager", "employee")
+                allowed = bool(same_org and has_cap and not restricted and role_ok)
+                if allowed:
+                    live_user = {
+                        "role": live.get("role"),
+                        "operator_id": live.get("id"),
+                        "organization_id": live.get("organization_id"),
+                    }
+                    scoped = await get_scoped_operator_ids(live_user, db) or []
+                    if live.get("id") not in scoped:
+                        scoped = [live.get("id")] + list(scoped)
+                    scope_operator_ids = list(scoped)
         if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -909,11 +923,12 @@ async def list_blasts(
                     instance=request.url.path,
                 ),
             )
-    service = BuyerService(get_db(request))
+    service = BuyerService(db)
     blasts, total = await service.list_blasts(
         page=page,
         per_page=per_page,
         organization_id=current_user.get("organization_id"),
+        scope_operator_ids=scope_operator_ids,
     )
     pages = math.ceil(total / per_page) if total > 0 else 0
     return BlastHistoryResponse(

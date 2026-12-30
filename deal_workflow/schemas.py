@@ -111,6 +111,10 @@ class TaskUpdateRequest(BaseModel):
     completion_evidence: Optional[str] = Field(None, max_length=4000)
     completion_notes: Optional[str] = Field(None, max_length=4000)
     reason: Optional[str] = Field(None, max_length=2000)
+    performed_by_operator_id: Optional[str] = Field(
+        None,
+        description="Actual performer for completion/waiver/failure; distinct from the recording actor.",
+    )
 
 
 class StallRequest(BaseModel):

@@ -5239,8 +5239,14 @@ class BuyerService:
         page: int = 1,
         per_page: int = 50,
         organization_id: Optional[str] = None,
+        scope_operator_ids: Optional[list[str]] = None,
     ) -> tuple[list[dict], int]:
-        """Paginated blast history, newest first, with the lead address joined."""
+        """Paginated blast history, newest first, with the lead address joined.
+
+        When scope_operator_ids is provided (non-admin Phase 5D callers), the
+        set-based deal-scoped visibility predicate is applied in the same SQL
+        query BEFORE counting and pagination (no N+1, no org-wide leakage).
+        """
         per_page = min(max(1, per_page), 100)
         offset = (page - 1) * per_page
 
@@ -5250,6 +5256,55 @@ class BuyerService:
         if organization_id:
             where_clauses.append(f"bq.organization_id = ${param_idx}")
             params.append(organization_id)
+            param_idx += 1
+        if scope_operator_ids is not None:
+            ids_param = f"${param_idx}::TEXT[]"
+            where_clauses.append(
+                f"""EXISTS (
+                    SELECT 1 FROM deals d
+                    JOIN leads dl ON dl.id = d.lead_id AND dl.deleted_at IS NULL
+                    LEFT JOIN buyers db ON db.id = d.assignment_buyer_id
+                    WHERE d.lead_id = bq.lead_id
+                      AND d.organization_id = bq.organization_id
+                      AND (
+                        dl.assigned_representative_id = ANY({ids_param})
+                        OR dl.opportunity_owner_operator_id = ANY({ids_param})
+                        OR d.created_by_operator_id = ANY({ids_param})
+                        OR d.updated_by_operator_id = ANY({ids_param})
+                        OR d.closing_coordinator_operator_id = ANY({ids_param})
+                        OR db.assigned_representative_id = ANY({ids_param})
+                        OR EXISTS (
+                            SELECT 1 FROM deal_responsibilities r
+                            WHERE r.deal_id = d.id AND r.operator_id = ANY({ids_param})
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM deal_collaborators c
+                            WHERE c.deal_id = d.id AND c.removed_at IS NULL
+                              AND c.operator_id = ANY({ids_param})
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM relationship_contributions rc
+                            WHERE rc.organization_id = d.organization_id
+                              AND rc.entity_type = 'deal' AND rc.entity_id = d.id
+                              AND rc.operator_id = ANY({ids_param})
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM deal_buyer_engagements e
+                            WHERE e.deal_id = d.id
+                              AND (e.created_by_operator_id = ANY({ids_param})
+                                   OR e.updated_by_operator_id = ANY({ids_param}))
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM deal_assignment_agreements a
+                            WHERE a.deal_id = d.id
+                              AND (a.created_by_operator_id = ANY({ids_param})
+                                   OR a.dispatched_by_operator_id = ANY({ids_param})
+                                   OR a.executed_recorded_by_operator_id = ANY({ids_param}))
+                        )
+                      )
+                )"""
+            )
+            params.append(list(scope_operator_ids))
             param_idx += 1
 
         where_sql = " AND ".join(where_clauses)
