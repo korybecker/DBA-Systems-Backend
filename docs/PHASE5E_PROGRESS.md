@@ -57,6 +57,8 @@ No migrations. No frontend files changed.
 - `python -m pytest -q test_phase5e_workspaces_db.py` against the local
   PostgreSQL 18 `testdb` with the tracked test-environment variables loaded:
   4 passed.
+- Combined unit + PostgreSQL run (`test_phase5e_workspaces.py` and
+  `test_phase5e_workspaces_db.py`): 12 passed.
 - Syntax compilation of changed Python modules passed.
 
 ### Design decisions recorded
@@ -122,5 +124,7 @@ No migrations. No frontend files changed.
 
 ### Checkpoint commit
 
-- Implementation commit: pending final commit.
-- Progress-record commit: pending final commit.
+- Implementation commit: `0a88e6c4b5721ebe379fdcb6bef018e746ea4831`
+  (`feat(workspaces): add Phase 5E workspace contract`).
+- Progress record: this file is updated in the follow-up documentation commit on
+  top of the implementation commit.
