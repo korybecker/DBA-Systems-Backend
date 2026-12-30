@@ -53,6 +53,15 @@ def phase5d_enabled() -> bool:
     return _env_bool("PHASE5D_ENABLED", False)
 
 
+def phase5e_enabled() -> bool:
+    """Phase 5E departmental workspaces and role-aware navigation.
+
+    Off by default so deploying the workspace contract preserves the existing
+    navigation, dashboard, and route behavior until explicitly enabled.
+    """
+    return _env_bool("PHASE5E_ENABLED", False)
+
+
 def phase3_flags() -> dict:
     return {
         "inventory_allocation": inventory_allocation_enabled(),

@@ -65,6 +65,7 @@ from academy.router import router as academy_router
 from relationships.router import router as relationships_router
 from inventory.router import router as inventory_router
 from work.router import router as work_router
+from workspaces.router import router as workspaces_router
 
 
 # Global database pool for the app
@@ -409,6 +410,7 @@ app.include_router(academy_router)
 app.include_router(relationships_router)
 app.include_router(inventory_router)
 app.include_router(work_router)
+app.include_router(workspaces_router)
 from deals.router import router as deals_router
 app.include_router(deals_router)
 from timeline.router import router as timeline_router
