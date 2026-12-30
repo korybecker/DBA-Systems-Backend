@@ -161,6 +161,24 @@ async def seed(conn: asyncpg.Connection, ops: dict[str, str]) -> None:
             """,
             f"{PREFIX}operator-training", admin_hash, iso(now - timedelta(days=1)), ORG_ID,
         )
+        # Department-restricted QA accounts for Messages identity authorization.
+        for suffix, first, prospect, agent, buyer in (
+            ("acquisitions", "Acquisitions", 1, 0, 0),
+            ("dispositions", "Dispositions", 0, 0, 1),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO operators (
+                    id, username, password_hash, created_at, first_name, last_name,
+                    role, organization_id, is_active, prospect_dialer_access,
+                    agent_dialer_access, buyer_dialer_access, receives_inbound_calls,
+                    training_required, training_requalification_required,
+                    training_qualified_at
+                ) VALUES ($1,$2,$3,$4,$5,'QA','employee',$6,1,$7,$8,$9,0,0,0,NULL)
+                """,
+                f"{PREFIX}operator-{suffix}", f"phase5.qa.{suffix}", admin_hash,
+                iso(now - timedelta(days=1)), first, ORG_ID, prospect, agent, buyer,
+            )
     rep = ops["rep"]
     other = ops["other"]
     rep_username = ops["rep_username"]
@@ -318,7 +336,7 @@ async def seed(conn: asyncpg.Connection, ops: dict[str, str]) -> None:
         ) VALUES ($1,$2,'message_response','sms','needs_response',$3,'','buyer',$4,$5,'inbound_message',$6,$6,$6,1,0,$6,$6)
         """,
         f"{PREFIX}ob-response-buyer", ORG_ID, f"{PHONE_BASE}02", buyer_id, conv_buyer,
-        iso(now - timedelta(hours=20)),
+        iso(now - timedelta(minutes=30)),
     )
     buyer_event = f"{PREFIX}event-buyer-appt"
     await conn.execute(

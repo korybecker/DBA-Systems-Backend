@@ -648,12 +648,12 @@ async def collect_commitments_bulk(
     operator_ids: list[str],
     now: Optional[datetime] = None,
 ) -> dict[str, dict[str, list[dict[str, Any]]]]:
-    """Set-based canonical commitments grouped per operator for Phase 4 Analytics.
+    """Set-based canonical commitments per operator for Phase 4 Analytics.
 
-    Uses exactly the same projection and suppression rules as My Work/Dashboard/
-    contact timelines; grouped output retains the commitment-row vs unique-
-    contact distinction consumed by analytics (one nearest row per contact per
-    bucket; callers build unique entity id sets separately).
+    Returns individual classified canonical commitments (one entry per
+    commitment_id) per operator; Analytics counts each overdue commitment and
+    builds distinct contact-ID sets for workload avoidance. My Work continues
+    to use group_operator_commitments() for unique contact-level rows.
     """
     ops = [op for op in dict.fromkeys(operator_ids or []) if op]
     if not ops:
@@ -669,7 +669,7 @@ async def collect_commitments_bulk(
         if owner in by_op:
             by_op[owner].append(entry)
     return {
-        op: group_operator_commitments(by_op[op], now=now_dt)
+        op: classify_operator_commitments(by_op[op], now=now_dt)
         for op in ops
     }
 
@@ -790,61 +790,74 @@ async def collect_relationship_checkins_status_bulk(
     return results
 
 
+def classify_operator_commitments(
+    commitments: list[dict[str, Any]],
+    *,
+    now: Optional[datetime] = None,
+    horizon_days: int = FOLLOW_UP_HORIZON_DAYS,
+) -> dict[str, list[dict[str, Any]]]:
+    """Classify individual canonical commitments into due/overdue buckets."""
+    now_dt = (now or _now()).astimezone(timezone.utc)
+    horizon_dt = now_dt + timedelta(days=horizon_days)
+    due: list[dict[str, Any]] = []
+    overdue: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for c in commitments:
+        cid = c.get("commitment_id")
+        if cid and cid in seen:
+            continue
+        if cid:
+            seen.add(cid)
+        deadline = _parse_dt(c.get("deadline"))
+        if not deadline:
+            continue
+        immediate = bool(c.get("immediate"))
+        is_overdue = (not immediate) and deadline < now_dt
+        is_due = (not is_overdue) and (immediate or now_dt <= deadline <= horizon_dt)
+        if not (is_overdue or is_due):
+            continue
+        bucket = overdue if is_overdue else due
+        bucket.append({
+            "entity_id": c["contact_id"],
+            "commitment_type": c["commitment_type"],
+            "label": c["label"],
+            "due_at": deadline,
+            "source_id": c["source_record_id"],
+            "overdue": is_overdue,
+            "action_url": c.get("action_url"),
+            "canonical_id": c["commitment_id"],
+            "canonical_type": c["type"],
+            "assigned_operator_id": c.get("assigned_operator_id"),
+            "relationship_owner_id": c.get("relationship_owner_id"),
+            "detail_href": c.get("detail_href"),
+        })
+    due.sort(key=lambda x: (x["due_at"], x["canonical_id"] or ""))
+    overdue.sort(key=lambda x: (x["due_at"], x["canonical_id"] or ""))
+    return {"due": due, "overdue": overdue}
+
+
 def group_operator_commitments(
     commitments: list[dict[str, Any]],
     *,
     now: Optional[datetime] = None,
     horizon_days: int = FOLLOW_UP_HORIZON_DAYS,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Group canonical commitments into legacy My Work due/overdue contact rows."""
-    now_dt = (now or _now()).astimezone(timezone.utc)
-    horizon_dt = now_dt + timedelta(days=horizon_days)
+    """Group canonical commitments into legacy My Work unique-contact rows."""
+    classified = classify_operator_commitments(
+        commitments, now=now, horizon_days=horizon_days,
+    )
     due_map: dict[str, dict[str, Any]] = {}
     overdue_map: dict[str, dict[str, Any]] = {}
-    for c in commitments:
-        deadline = _parse_dt(c.get("deadline"))
-        if not deadline:
-            continue
-        immediate = bool(c.get("immediate"))
-        overdue = (not immediate) and deadline < now_dt
-        if overdue:
-            entry = {
-                "entity_id": c["contact_id"],
-                "commitment_type": c["commitment_type"],
-                "label": c["label"],
-                "due_at": deadline,
-                "source_id": c["source_record_id"],
-                "overdue": True,
-                "action_url": c.get("action_url"),
-                "canonical_id": c["commitment_id"],
-                "canonical_type": c["type"],
-                "assigned_operator_id": c.get("assigned_operator_id"),
-                "relationship_owner_id": c.get("relationship_owner_id"),
-                "detail_href": c.get("detail_href"),
-            }
-            current = overdue_map.get(c["contact_id"])
-            if current is None or deadline < current["due_at"]:
-                overdue_map[c["contact_id"]] = entry
-        elif immediate or now_dt <= deadline <= horizon_dt:
-            entry = {
-                "entity_id": c["contact_id"],
-                "commitment_type": c["commitment_type"],
-                "label": c["label"],
-                "due_at": deadline,
-                "source_id": c["source_record_id"],
-                "overdue": False,
-                "action_url": c.get("action_url"),
-                "canonical_id": c["commitment_id"],
-                "canonical_type": c["type"],
-                "assigned_operator_id": c.get("assigned_operator_id"),
-                "relationship_owner_id": c.get("relationship_owner_id"),
-                "detail_href": c.get("detail_href"),
-            }
-            current = due_map.get(c["contact_id"])
-            if current is None or (deadline, c["commitment_id"]) < (
-                current["due_at"], current.get("canonical_id") or ""
-            ):
-                due_map[c["contact_id"]] = entry
+    for entry in classified["due"]:
+        current = due_map.get(entry["entity_id"])
+        if current is None or (
+            entry["due_at"], entry["canonical_id"] or ""
+        ) < (current["due_at"], current.get("canonical_id") or ""):
+            due_map[entry["entity_id"]] = entry
+    for entry in classified["overdue"]:
+        current = overdue_map.get(entry["entity_id"])
+        if current is None or entry["due_at"] < current["due_at"]:
+            overdue_map[entry["entity_id"]] = entry
     return {
         "due": sorted(due_map.values(), key=lambda x: (x["due_at"], x["entity_id"])),
         "overdue": sorted(overdue_map.values(), key=lambda x: (x["due_at"], x["entity_id"])),

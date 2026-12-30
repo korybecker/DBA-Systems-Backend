@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 
 from analytics.performance import PerformanceAnalyticsService
 from commitments.service import (
+    classify_operator_commitments,
     collect_commitments_bulk,
     collect_contact_commitments,
     collect_operator_commitments,
@@ -26,7 +27,10 @@ from sms.response import SmsResponseService
 from sms.workflow import response_deadline_for
 from test_phase2_communication_db import Fixture, _connect
 from test_phase5b_commitments_db import _cleanup as _cleanup5b, _insert_event, _iso
-from work.commitments import collect_commitments_bulk as work_bulk
+from work.commitments import (
+    collect_commitments as work_collect_commitments,
+    collect_commitments_bulk as work_bulk,
+)
 
 UTC = timezone.utc
 
@@ -254,14 +258,28 @@ def test_bulk_matches_individual_canonical_commitments_and_query_counts(monkeypa
                         conn, entity=domain, organization_id=fx.org_id,
                         operator_id=op, now=now_check,
                     )
+                    classified = classify_operator_commitments(single_entries, now=now_check)
+                    assert _normalize_grouped(bulk[op]) == _normalize_grouped(classified), (
+                        f"bulk/single commitment parity mismatch for {domain}/{op}"
+                    )
+                    assert _normalize_grouped(work_out[op]) == _normalize_grouped(classified)
                     single_group = group_operator_commitments(single_entries, now=now_check)
-                    assert _normalize_grouped(bulk[op]) == _normalize_grouped(single_group), (
-                        f"bulk/single parity mismatch for {domain}/{op}"
+                    mywork_group = await work_collect_commitments(
+                        conn, entity=domain, organization_id=fx.org_id,
+                        operator_id=op, now=now_check,
+                    )
+                    assert _normalize_grouped(mywork_group) == _normalize_grouped(single_group), (
+                        f"My Work contact grouping mismatch for {domain}/{op}"
                     )
                     for bucket in ("due", "overdue"):
-                        rows = bulk[op][bucket]
-                        ids = [r["entity_id"] for r in rows]
-                        assert len(ids) == len(set(ids)), "grouped rows must be unique per contact"
+                        grouped_ids = [r["entity_id"] for r in mywork_group[bucket]]
+                        assert len(grouped_ids) == len(set(grouped_ids)), (
+                            "My Work grouped rows must be unique per contact"
+                        )
+                        canonical_ids = [r["canonical_id"] for r in bulk[op][bucket]]
+                        assert len(canonical_ids) == len(set(canonical_ids)), (
+                            "bulk commitment rows must be deduplicated by canonical commitment"
+                        )
 
             # Canonical eligibility expectations:
             rep_a_buyer_over = {r["entity_id"]: r for r in bulk_results["buyer"][rep_a]["overdue"]}
@@ -417,6 +435,113 @@ def test_analytics_workload_and_relationship_metrics_use_canonical_commitments()
                 item.get("entity_id") == b_overdue
                 and item.get("source_type") == "relationship_checkin"
                 for item in ev_items
+            )
+        finally:
+            await _cleanup5b(conn, fx)
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_analytics_counts_individual_overdue_commitments_on_same_contact():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            rep_a = fx.operator_ids["rep-a"]
+            now = datetime.now(UTC).replace(microsecond=0)
+            buyer_id = await fx.add_buyer("multiOverdue", phone="6155557551", owner=rep_a, status="Active")
+            await conn.execute(
+                "UPDATE buyers SET relationship_established_at=$1, last_meaningful_interaction_at=NULL WHERE id=$2",
+                _iso(now - timedelta(days=60)), buyer_id,
+            )
+            event_id = await _insert_event(
+                conn, fx, contact_type="buyer", contact_id=buyer_id,
+                event_time=_iso(now - timedelta(hours=2)), purpose="follow_up", assigned=rep_a,
+                creator_username=f"rep-a-{fx.tag}",
+            )
+            conv_id = await fx.add_conversation(
+                "multiOverdue", contact_type="buyer", contact_id=buyer_id,
+                phone="6155557551", assigned_operator_id=rep_a,
+            )
+            await conn.execute(
+                "UPDATE sms_conversations SET created_at=$1 WHERE id=$2",
+                _iso(now - timedelta(days=10)), conv_id,
+            )
+            obligation_id = f"multi-msg-{fx.tag}"
+            await conn.execute(
+                """
+                INSERT INTO communication_obligations (
+                    id, organization_id, kind, channel, state, phone_key, context_key,
+                    contact_type, contact_id, conversation_id, origin, cycle_started_at,
+                    first_required_attention_at, last_activity_at, source_count, attempt_count,
+                    created_at, updated_at
+                ) VALUES ($1,$2,'message_response','sms','needs_response',$3,'','buyer',$4,$5,'inbound_message',$6,$6,$6,1,0,$6,$6)
+                """,
+                obligation_id, fx.org_id, f"phone-{obligation_id}", buyer_id, conv_id,
+                _iso(now - timedelta(days=3)),
+            )
+            # Canonical bulk: 3 individual overdue commitments on the same contact.
+            bulk = await collect_commitments_bulk(
+                conn, entity="buyer", organization_id=fx.org_id,
+                operator_ids=[rep_a], now=now,
+            )
+            overdue_rows = bulk[rep_a]["overdue"]
+            assert len(overdue_rows) == 3
+            assert {r["entity_id"] for r in overdue_rows} == {buyer_id}
+            types = sorted(r["commitment_type"] for r in overdue_rows)
+            assert types == ["follow_up", "relationship_check_in", "text_response"]
+            # My Work retains one unique-contact row for the same bucket.
+            work_group = await work_collect_commitments(
+                conn, entity="buyer", organization_id=fx.org_id,
+                operator_id=rep_a, now=now,
+            )
+            assert len(work_group["overdue"]) == 1
+            assert work_group["overdue"][0]["entity_id"] == buyer_id
+            assert work_group["overdue"][0]["commitment_type"] == "relationship_check_in"  # earliest
+
+            svc = PerformanceAnalyticsService(conn)
+            perf = await svc.get_performance(
+                organization_id=fx.org_id,
+                visible_operator_ids=[rep_a],
+                is_admin=False, is_manager=True, view="full",
+                sections={"relationships", "workload"},
+                **_period_args(),
+            )
+            counts = {p["operator_id"]: p for p in perf["people"]}[rep_a]["raw_counts"]
+            # Earliest-based contact grouping previously hid follow_up/text_response.
+            assert counts["overdue_relationship_maintenance"] == 1
+            assert counts["overdue_commitments_total"] == 2
+            assert counts["overdue_events"] == 1
+            assert counts["overdue_sms_responses"] == 1
+            assert counts["overdue_sms_commitments"] == 0
+
+            drill = await svc.drilldown(
+                organization_id=fx.org_id,
+                visible_operator_ids=[rep_a],
+                selected_operator_id=None,
+                metric="overdue_commitments_total",
+                **_period_args(),
+            )
+            evidence = drill.get("items", drill.get("evidence", []))
+            buyer_evidence = [e for e in evidence if e.get("entity_id") == buyer_id]
+            assert len(buyer_evidence) == 2, "both ordinary overdue commitments must have evidence"
+            assert {e.get("source_id") for e in buyer_evidence} == {
+                event_id, obligation_id,
+            }
+            assert all(e.get("source_type") == "commitment" for e in buyer_evidence)
+            rel_drill = await svc.drilldown(
+                organization_id=fx.org_id,
+                visible_operator_ids=[rep_a],
+                selected_operator_id=None,
+                metric="overdue_relationship_maintenance",
+                **_period_args(),
+            )
+            rel_evidence = rel_drill.get("items", rel_drill.get("evidence", []))
+            assert any(
+                e.get("entity_id") == buyer_id and e.get("source_type") == "relationship_checkin"
+                for e in rel_evidence
             )
         finally:
             await _cleanup5b(conn, fx)
