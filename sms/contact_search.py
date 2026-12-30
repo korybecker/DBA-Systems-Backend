@@ -15,6 +15,11 @@ from typing import Any, Optional
 from core.deps import ROLE_ADMIN
 from core.phone import phone_key
 from sms.access import allowed_kinds_for_user
+from sms.provenance import (
+    add_interval_sql_clause,
+    authorized_contact_intervals,
+    authorized_intervals_for_conversations,
+)
 
 
 def _digits(value: str) -> str:
@@ -264,24 +269,91 @@ async def list_contact_messages(
     phone_key_value: Optional[str] = None,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
-    """Contact/phone-scoped SMS message evidence for callback resolution."""
+    """Contact/phone-scoped SMS message evidence for callback resolution.
+
+    Authorization is resolved before ORDER BY/LIMIT so hidden merged history
+    never consumes the result window: organization scope is enforced in SQL,
+    domain and exact-contact provenance come from sms.provenance (matching the
+    Messages workspace and Contact Timeline), and phone-only requests filter
+    by the caller's authorized conversation domains.
+    """
     org = actor.get("organization_id")
     if not org:
         return []
     norm_kind = "prospect" if contact_type == "lead" else contact_type
+    if norm_kind not in ("prospect", "agent", "buyer"):
+        norm_kind = None
+    has_contact = bool(norm_kind and contact_id)
     pk = phone_key(phone_key_value) if phone_key_value else None
-    if not pk and not (norm_kind and contact_id):
+    if not pk and not has_contact:
         return []
+    allowed_kinds = allowed_kinds_for_user(actor)
+    if has_contact and allowed_kinds is not None and norm_kind not in allowed_kinds:
+        return []
+    limit_val = min(max(1, int(limit or 20)), 50)
+
     params: list[Any] = [org]
     where = ["c.organization_id = $1", "c.deleted_at IS NULL"]
     if pk:
         params.append(pk)
         where.append(f"c.contact_phone_key = ${len(params)}")
-    if norm_kind and contact_id:
-        params.append(norm_kind)
-        params.append(contact_id)
-        where.append(f"(c.entity_kind = ${len(params) - 1} AND c.entity_id = ${len(params)})")
-    params.append(min(max(1, int(limit or 20)), 50))
+
+    intervals_map: Optional[dict[str, list]] = None
+    if has_contact:
+        intervals_map = await authorized_contact_intervals(
+            db,
+            organization_id=org,
+            contact_kind=norm_kind,
+            contact_id=str(contact_id),
+            allowed_kinds=allowed_kinds,
+        )
+    elif allowed_kinds is not None:
+        conv_rows = await db.fetch(
+            """
+            SELECT id, entity_kind
+            FROM sms_conversations
+            WHERE organization_id = $1 AND deleted_at IS NULL
+              AND contact_phone_key = $2
+            """,
+            org, pk,
+        )
+        conversations = {
+            r["id"]: r["entity_kind"]
+            for r in conv_rows or []
+            if r["id"] and r["entity_kind"] in ("agent", "buyer", "prospect", "unknown")
+        }
+        intervals_map = (
+            await authorized_intervals_for_conversations(
+                db,
+                organization_id=org,
+                conversations=conversations,
+                allowed_kinds=allowed_kinds,
+            )
+            if conversations
+            else {}
+        )
+
+    provenance_parts: list[str] = []
+    if intervals_map is not None:
+        for cid, intervals in intervals_map.items():
+            if not intervals:
+                continue
+            params.append(cid)
+            cid_param = len(params)
+            iv_clause = add_interval_sql_clause(intervals, "m.created_at", params)
+            if iv_clause == "FALSE":
+                continue
+            if iv_clause:
+                provenance_parts.append(
+                    f"(m.conversation_id = ${cid_param} AND {iv_clause})"
+                )
+            else:
+                provenance_parts.append(f"(m.conversation_id = ${cid_param})")
+        if not provenance_parts:
+            return []
+        where.append("(" + " OR ".join(provenance_parts) + ")")
+
+    params.append(limit_val)
     rows = await db.fetch(
         f"""
         SELECT m.id, m.conversation_id, m.direction, m.body, m.created_at,
@@ -296,7 +368,7 @@ async def list_contact_messages(
         JOIN sms_conversations c ON c.id = m.conversation_id
         LEFT JOIN operators o ON o.id = m.sender_operator_id
         WHERE {' AND '.join(where)}
-        ORDER BY m.created_at DESC
+        ORDER BY (m.created_at)::timestamptz DESC, m.id DESC
         LIMIT ${len(params)}
         """,
         *params,
