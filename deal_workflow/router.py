@@ -16,10 +16,13 @@ from core.errors import ERROR_BASE, problem
 from core.phase5d import require_phase5d
 from deal_workflow.schemas import (
     CollaboratorAddRequest,
+    ContractEvidenceRequest,
     DealHandoffCreateRequest,
     DealHandoffReassignRequest,
     DealHandoffReasonRequest,
     ManagerResponsibilityAssignRequest,
+    ReadinessUpdateRequest,
+    ReleaseRequest,
 )
 from deal_workflow.service import (
     DealWorkflowError,
@@ -44,6 +47,59 @@ def _workflow_error(exc: DealWorkflowError, path: str) -> HTTPException:
             path,
         ),
     )
+
+
+@router.get("/deals/{deal_id}/readiness")
+async def get_release_readiness(deal_id: str, request: Request, current_user: dict = Depends(get_current_user)):
+    service = DealWorkflowService(get_db(request))
+    try:
+        return await service.get_release_readiness(deal_id, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.post("/deals/{deal_id}/contract-evidence")
+async def record_contract_evidence(
+    deal_id: str,
+    data: ContractEvidenceRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    service = DealWorkflowService(get_db(request))
+    try:
+        return await service.record_contract_evidence(deal_id, data, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.put("/deals/{deal_id}/readiness")
+async def update_readiness(
+    deal_id: str,
+    data: ReadinessUpdateRequest,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    service = DealWorkflowService(get_db(request))
+    try:
+        return await service.update_readiness(deal_id, data, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+@router.post("/deals/{deal_id}/release")
+async def release_to_dispositions(
+    deal_id: str,
+    data: Optional[ReleaseRequest],
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    service = DealWorkflowService(get_db(request))
+    try:
+        return await service.release_to_dispositions(
+            deal_id, data or ReleaseRequest(), current_user
+        )
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
 
 
 @router.get("/deals/{deal_id}/workflow")

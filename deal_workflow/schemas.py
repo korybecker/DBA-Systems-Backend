@@ -18,7 +18,11 @@ DepartmentName = Literal["dispositions", "transaction_coordination"]
 class ContractEvidenceRequest(BaseModel):
     executed_at: str = Field(..., description="ISO-8601 execution timestamp of the externally executed acquisition contract.")
     reference: Optional[str] = Field(None, max_length=500, description="Reference or storage identifier for the executed contract.")
-    document_id: Optional[str] = Field(None, description="Optional existing document library record id.")
+    document_id: Optional[str] = Field(None, description="Optional existing document library record id or Documenso-linked document id.")
+    evidence_type: Optional[Literal["documenso", "external"]] = Field(
+        None,
+        description="Optional explicit evidence type; inferred from a completed Documenso document when omitted.",
+    )
     transaction_type: Optional[Literal["assignment", "double_close", "sub_to", "creative_financing", "other"]] = None
     notes: Optional[str] = Field(None, max_length=4000)
 
@@ -32,6 +36,10 @@ class ContractEvidenceRequest(BaseModel):
 
 class ReleaseRequest(BaseModel):
     note: Optional[str] = Field(None, max_length=2000)
+    release_to_queue: bool = Field(
+        False,
+        description="When true and no dispositions responsibility/pending offer exists, also create a shared Dispositions queue offer.",
+    )
 
 
 class ReadinessItemUpdate(BaseModel):

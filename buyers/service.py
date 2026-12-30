@@ -4859,6 +4859,24 @@ class BuyerService:
                 "approving it."
             )
 
+        from core.feature_flags import phase5d_enabled
+        if phase5d_enabled():
+            from deal_workflow.readiness import evaluate_marketing_readiness
+            readiness = await evaluate_marketing_readiness(
+                self.db,
+                organization_id or row.get("organization_id"),
+                row["lead_id"],
+            )
+            if not readiness["ready"]:
+                detail = "; ".join(
+                    blocker.get("message") or blocker.get("code")
+                    for blocker in readiness.get("blockers", [])
+                )
+                raise BuyerBlastStateError(
+                    "Cannot approve blast — Phase 5D buyer-marketing readiness "
+                    f"requirements are not met: {detail}"
+                )
+
         preview, snapshot = await self._build_blast_preview_context(row, organization_id)
         missing = preview.get("missing_required_fields") or []
         if missing:

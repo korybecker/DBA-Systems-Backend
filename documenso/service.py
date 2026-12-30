@@ -2439,17 +2439,24 @@ class OfferService:
                     # webhook ACK, mirroring the archive step below. Runs AFTER
                     # the transaction commits (enqueue_blast acquires its own
                     # connection).
-                    try:
-                        from buyers.service import BuyerService
-                        await BuyerService(self.db).enqueue_blast(
-                            lead_row["id"],
-                            organization_id=lead_row["organization_id"],
-                        )
-                    except Exception:
-                        logger.exception(
-                            "Buyer blast enqueue failed for lead %s (Documenso completion)",
+                    from core.feature_flags import phase5d_enabled
+                    if phase5d_enabled():
+                        logger.info(
+                            "Skipping automatic buyer blast enqueue for lead %s (Phase 5D released workflow)",
                             lead_row["id"],
                         )
+                    else:
+                        try:
+                            from buyers.service import BuyerService
+                            await BuyerService(self.db).enqueue_blast(
+                                lead_row["id"],
+                                organization_id=lead_row["organization_id"],
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Buyer blast enqueue failed for lead %s (Documenso completion)",
+                                lead_row["id"],
+                            )
 
                     # In-app notification: every active operator in the lead's
                     # org learns a contract was signed. Best-effort and

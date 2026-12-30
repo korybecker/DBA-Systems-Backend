@@ -111,6 +111,7 @@ async def _make_deal(
     opportunity_owner: str | None = None,
     closing_coordinator: str | None = None,
     stage: str = "assignment_pending",
+    released: bool = True,
 ) -> tuple[str, str]:
     lead_id = await fx.add_lead(suffix, owner=lead_owner)
     now = _iso()
@@ -133,11 +134,15 @@ async def _make_deal(
         INSERT INTO deals (
             id, organization_id, lead_id, stage, transaction_type,
             acquisition_purchase_price_cents, closing_coordinator_operator_id,
-            created_by_operator_id, updated_by_operator_id, created_at, updated_at
-        ) VALUES ($1,$2,$3,$4,'assignment',10000000,$5,$6,$6,$7,$7)
+            created_by_operator_id, updated_by_operator_id, created_at, updated_at,
+            contract_execution_evidence_type, contract_execution_evidence_reference,
+            external_contract_executed_at, contract_evidence_recorded_at,
+            ready_for_dispositions_at, ready_for_dispositions_by_operator_id
+        ) VALUES ($1,$2,$3,$4,'assignment',10000000,$5,$6,$6,$7,$7,
+                  'external','test-contract', $7, $7, $8, $6)
         """,
         deal_id, fx.org_id, lead_id, stage, closing_coordinator,
-        opportunity_owner, now,
+        opportunity_owner, now, now if released else None,
     )
     return deal_id, lead_id
 
@@ -239,7 +244,7 @@ def test_directed_handoff_lifecycle_history_and_ownership_preservation():
             assert lead["assigned_representative_id"] == rep_a
             deal = dict(await conn.fetchrow("SELECT * FROM deals WHERE id=$1", deal_id))
             assert deal["closing_coordinator_operator_id"] is None
-            assert deal["ready_for_dispositions_at"] is None
+            assert deal["ready_for_dispositions_at"] is not None
 
             # Reassign accepted responsibility by scoped manager.
             reassigned = await svc.reassign_handoff(

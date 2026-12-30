@@ -35,15 +35,26 @@ from deal_workflow.constants import (
 )
 from deal_workflow.schemas import (
     CollaboratorAddRequest,
+    ContractEvidenceRequest,
     DealHandoffCreateRequest,
     ManagerResponsibilityAssignRequest,
+    ReadinessUpdateRequest,
+    ReleaseRequest,
+)
+from deal_workflow.readiness import (
+    build_checklist,
+    contract_evidence,
+    contract_executed,
+    effective_acquisition_price_cents,
+    release_blockers,
+    valid_iso_timestamp,
 )
 from deals.permissions import (
     DealPermission,
     permissions_for_scope,
     resolve_deal_scope,
 )
-from deals.service import _deal_context
+from deals.service import _deal_context, _insert_deal_event
 
 DEPARTMENT_CAPABILITY = {
     "dispositions": "can_manage_dispositions",
@@ -574,6 +585,448 @@ class DealWorkflowService:
         )
         return item
 
+    # ── Phase 5D.2 release / readiness ────────────────────────────────────
+    def _assert_department_available(self, deal: dict, department: str, action: str) -> None:
+        """Gate disposition vs TC responsibility actions on readiness state.
+
+        Dispositions requires explicit release to Dispositions. Transaction
+        Coordination only requires acquisition contract execution and never
+        depends on disposition release.
+        """
+        if department == "dispositions":
+            if not deal.get("ready_for_dispositions_at"):
+                raise DealWorkflowConflict(
+                    f"Deal must be released to Dispositions before {action}."
+                )
+        elif department == "transaction_coordination":
+            if not contract_executed(deal):
+                raise DealWorkflowConflict(
+                    f"Acquisition contract must be executed before {action} for Transaction Coordination."
+                )
+
+    async def _can_manage_release(self, executor, actor: dict, current_user: dict, deal: dict, context: dict) -> bool:
+        if actor.get("role") == "admin":
+            return True
+        if context.get("lead_opportunity_owner_id") == actor.get("id"):
+            return True
+        return await self._is_manager_in_deal_scope(executor, actor, current_user, context, deal)
+
+    async def _release_readiness_payload(self, conn, deal: dict, actor: dict, current_user: dict) -> dict:
+        deal_row = await self._fetch_deal(conn, deal["organization_id"], deal["id"])
+        perms, context = await self._load_permissions(conn, actor, current_user, deal_row)
+        items_rows = await conn.fetch(
+            "SELECT * FROM deal_readiness_items WHERE deal_id = $1 ORDER BY item_key",
+            deal_row["id"],
+        )
+        checklist = build_checklist([dict(r) for r in items_rows])
+        blockers = release_blockers(deal_row)
+        # Documenso evidence must still reference a completed document for the
+        # exact organization and opportunity at release time.
+        evidence = contract_evidence(deal_row)
+        if evidence["evidence_type"] == "documenso" and evidence["document_id"]:
+            doc = await conn.fetchrow(
+                """
+                SELECT id, organization_id, lead_id, status, completed_at
+                FROM documents
+                WHERE id = $1 AND deleted_at IS NULL
+                """,
+                evidence["document_id"],
+            )
+            if not doc or doc["organization_id"] != deal_row["organization_id"] \
+                    or doc["lead_id"] != deal_row["lead_id"] or doc["status"] != "completed":
+                blockers = [
+                    b for b in blockers if b["code"] != "missing_contract_evidence"
+                ] + [{
+                    "code": "missing_contract_evidence",
+                    "message": "Associated Documenso contract evidence is no longer a completed document for this opportunity.",
+                }]
+        warnings: list[dict[str, str]] = []
+        for item in checklist:
+            if item["status"] == "incomplete":
+                warnings.append({
+                    "code": f"checklist_{item['item_key']}",
+                    "message": f"{item['label'] or item['item_key']} is not marked complete.",
+                    "item_key": item["item_key"],
+                })
+        if not blockers:
+            warnings.append({
+                "code": "buyer_price_optional",
+                "message": "Buyer-facing asking price and marketing materials are not required for release to Dispositions.",
+            })
+        can_release = await self._can_manage_release(conn, actor, current_user, deal_row, context)
+        can_record_evidence = can_release
+        is_disposition_actor = bool(
+            (context.get("disposition_owner_id") == actor.get("id"))
+            or actor.get("role") == "admin"
+            or (self._has_department_capability(actor, "dispositions") and (
+                actor.get("id") in set(context.get("collaborator_ids") or [])
+                or await self._is_manager_in_deal_scope(conn, actor, current_user, context, deal_row)
+            ))
+        )
+        return {
+            "deal_id": deal_row["id"],
+            "lead_id": deal_row["lead_id"],
+            "organization_id": deal_row["organization_id"],
+            "address": deal_row.get("lead_address"),
+            "stage": deal_row.get("stage"),
+            "transaction_type": deal_row.get("transaction_type"),
+            "acquisition_price_cents": effective_acquisition_price_cents(deal_row),
+            "contract_executed": contract_executed(deal_row),
+            "contract_signed_at": deal_row.get("contract_signed_at"),
+            "evidence": evidence,
+            "ready_for_dispositions": bool(deal_row.get("ready_for_dispositions_at")),
+            "ready_for_dispositions_at": deal_row.get("ready_for_dispositions_at"),
+            "ready_for_dispositions_by_operator_id": deal_row.get("ready_for_dispositions_by_operator_id"),
+            "ready_for_dispositions_note": deal_row.get("ready_for_dispositions_note"),
+            "ready_for_marketing": bool(deal_row.get("ready_for_marketing_at")),
+            "ready_for_marketing_at": deal_row.get("ready_for_marketing_at"),
+            "tc_available": contract_executed(deal_row),
+            "blockers": blockers,
+            "warnings": warnings,
+            "checklist": checklist,
+            "permissions": {
+                "can_record_evidence": can_record_evidence,
+                "can_release": can_release and not blockers and not deal_row.get("ready_for_dispositions_at"),
+                "can_update_readiness": bool(can_release or is_disposition_actor),
+            },
+        }
+
+    async def get_release_readiness(self, deal_id: str, current_user: dict) -> dict:
+        org = current_user.get("organization_id")
+        async with transaction(self.db) as conn:
+            actor = await self._require_actor(conn, current_user)
+            deal = await self._fetch_deal(conn, org, deal_id)
+            await self._require_deal_read(conn, actor, current_user, deal)
+            return await self._release_readiness_payload(conn, deal, actor, current_user)
+
+    async def _validate_document_association(
+        self, conn, *, deal: dict, document_id: Optional[str], documenso_document_id: Optional[str]
+    ) -> Optional[dict]:
+        if document_id:
+            row = await conn.fetchrow(
+                "SELECT * FROM documents WHERE id = $1 AND deleted_at IS NULL",
+                document_id,
+            )
+        elif documenso_document_id:
+            row = await conn.fetchrow(
+                """
+                SELECT * FROM documents
+                WHERE documenso_document_id = $1 AND deleted_at IS NULL
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                documenso_document_id,
+            )
+        else:
+            return None
+        if not row:
+            raise DealWorkflowValidation("Associated contract document was not found.")
+        doc = dict(row)
+        if doc.get("organization_id") != deal["organization_id"]:
+            raise DealWorkflowValidation(
+                "Contract document must belong to the exact organization of this deal."
+            )
+        if doc.get("lead_id") != deal["lead_id"]:
+            raise DealWorkflowValidation(
+                "Contract document must be associated with the exact opportunity/deal."
+            )
+        return doc
+
+    async def record_contract_evidence(
+        self, deal_id: str, data: ContractEvidenceRequest, current_user: dict
+    ) -> dict:
+        org = current_user.get("organization_id")
+        if not valid_iso_timestamp(data.executed_at):
+            raise DealWorkflowValidation("executed_at must be a valid ISO-8601 timestamp.")
+        async with transaction(self.db) as conn:
+            actor = await self._require_actor(conn, current_user)
+            deal = await self._fetch_deal(conn, org, deal_id, for_update=True)
+            perms, context = await self._load_permissions(conn, actor, current_user, deal)
+            if not await self._can_manage_release(conn, actor, current_user, deal, context):
+                raise DealWorkflowForbidden(
+                    "Only the current acquisition opportunity owner, a scoped manager, or an administrator may record contract evidence."
+                )
+            doc = await self._validate_document_association(
+                conn,
+                deal=deal,
+                document_id=data.document_id,
+                documenso_document_id=None,
+            )
+            evidence_type = data.evidence_type
+            if evidence_type is None:
+                evidence_type = (
+                    "documenso"
+                    if doc and doc.get("documenso_document_id") and doc.get("status") == "completed"
+                    else "external"
+                )
+            reference = (data.reference or "").strip() or None
+            executed_at = data.executed_at.strip()
+            if evidence_type == "documenso":
+                if doc is None:
+                    raise DealWorkflowValidation(
+                        "Documenso evidence requires an associated document for this exact organization and opportunity."
+                    )
+                if doc.get("status") != "completed":
+                    raise DealWorkflowValidation(
+                        "Associated Documenso document is not completed/signed."
+                    )
+                if not (doc.get("documenso_document_id") or doc.get("id")):
+                    raise DealWorkflowValidation("Documenso document identifier is missing.")
+                if not executed_at and doc.get("completed_at"):
+                    executed_at = doc["completed_at"]
+                if not valid_iso_timestamp(executed_at):
+                    raise DealWorkflowValidation("Contract execution timestamp is required.")
+                reference = reference or doc.get("documenso_document_id") or doc.get("id")
+            else:
+                if not reference and not doc:
+                    raise DealWorkflowValidation(
+                        "External contract evidence requires a reference or an associated document."
+                    )
+                if not reference and doc:
+                    reference = doc.get("title") or doc.get("id")
+            now = _now_iso()
+            new_tx = data.transaction_type or deal.get("transaction_type")
+            await conn.execute(
+                """
+                UPDATE deals
+                   SET contract_execution_evidence_type = $1,
+                       contract_execution_evidence_document_id = $2,
+                       contract_execution_evidence_reference = $3,
+                       external_contract_executed_at = $4,
+                       contract_evidence_recorded_by_operator_id = $5,
+                       contract_evidence_recorded_at = $6,
+                       transaction_type = COALESCE($7, transaction_type),
+                       updated_by_operator_id = $5,
+                       updated_at = $6
+                 WHERE id = $8 AND organization_id = $9
+                """,
+                evidence_type,
+                doc["id"] if doc else None,
+                reference,
+                executed_at,
+                actor["id"],
+                now,
+                data.transaction_type,
+                deal_id,
+                org,
+            )
+            await conn.execute(
+                """
+                UPDATE leads
+                   SET contract_signed_at = COALESCE(contract_signed_at, $1),
+                       updated_at = $2
+                 WHERE id = $3 AND organization_id = $4
+                """,
+                executed_at, now, deal["lead_id"], org,
+            )
+            await _insert_deal_event(
+                conn,
+                organization_id=org,
+                deal_id=deal_id,
+                lead_id=deal["lead_id"],
+                event_type="contract_evidence_recorded",
+                from_stage=deal.get("stage"),
+                to_stage=deal.get("stage"),
+                actor_operator_id=actor["id"],
+                performed_by_operator_id=actor["id"],
+                buyer_id=None,
+                occurred_at=now,
+                notes=data.notes,
+                metadata={
+                    "evidence_type": evidence_type,
+                    "document_id": doc["id"] if doc else None,
+                    "reference": reference,
+                    "executed_at": executed_at,
+                    "transaction_type": new_tx,
+                },
+                evidence_reference=reference,
+            )
+            refreshed = await self._fetch_deal(conn, org, deal_id)
+            return await self._release_readiness_payload(conn, refreshed, actor, current_user)
+
+    async def update_readiness(
+        self, deal_id: str, data: ReadinessUpdateRequest, current_user: dict
+    ) -> dict:
+        org = current_user.get("organization_id")
+        async with transaction(self.db) as conn:
+            actor = await self._require_actor(conn, current_user)
+            deal = await self._fetch_deal(conn, org, deal_id, for_update=True)
+            perms, context = await self._load_permissions(conn, actor, current_user, deal)
+            can_manage = await self._can_manage_release(conn, actor, current_user, deal, context)
+            is_disposition = (
+                context.get("disposition_owner_id") == actor.get("id")
+                and self._has_department_capability(actor, "dispositions")
+            )
+            if not (can_manage or is_disposition):
+                raise DealWorkflowForbidden(
+                    "Only the acquisition owner, scoped manager, administrator, or accountable disposition owner may update readiness."
+                )
+            now = _now_iso()
+            for item in data.items:
+                key = (item.item_key or "").strip()
+                if not key:
+                    raise DealWorkflowValidation("Readiness item_key is required.")
+                default_label = dict(
+                    (k, lbl) for k, lbl in (
+                        ("photographs", "Photographs / property media"),
+                        ("access_information", "Access information"),
+                        ("inspection_information", "Inspection information"),
+                        ("title_information", "Title / ownership information"),
+                        ("other_materials", "Other applicable property materials"),
+                    )
+                ).get(key, key.replace("_", " ").title())
+                await conn.execute(
+                    """
+                    INSERT INTO deal_readiness_items (
+                        id, organization_id, deal_id, lead_id, item_key, label,
+                        status, notes, updated_by_operator_id, created_at, updated_at
+                    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10)
+                    ON CONFLICT (deal_id, item_key) DO UPDATE
+                       SET label = COALESCE($6, deal_readiness_items.label),
+                           status = EXCLUDED.status,
+                           notes = EXCLUDED.notes,
+                           updated_by_operator_id = EXCLUDED.updated_by_operator_id,
+                           updated_at = EXCLUDED.updated_at
+                    """,
+                    str(uuid.uuid4()),
+                    org,
+                    deal_id,
+                    deal["lead_id"],
+                    key,
+                    item.label or default_label,
+                    item.status,
+                    item.notes,
+                    actor["id"],
+                    now,
+                )
+            await conn.execute(
+                "UPDATE deals SET updated_by_operator_id = $1, updated_at = $2 WHERE id = $3",
+                actor["id"], now, deal_id,
+            )
+            refreshed = await self._fetch_deal(conn, org, deal_id)
+            return await self._release_readiness_payload(conn, refreshed, actor, current_user)
+
+    async def release_to_dispositions(
+        self, deal_id: str, data: ReleaseRequest, current_user: dict
+    ) -> dict:
+        org = current_user.get("organization_id")
+        async with transaction(self.db) as conn:
+            actor = await self._require_actor(conn, current_user)
+            deal = await self._fetch_deal(conn, org, deal_id, for_update=True)
+            perms, context = await self._load_permissions(conn, actor, current_user, deal)
+            if not await self._can_manage_release(conn, actor, current_user, deal, context):
+                raise DealWorkflowForbidden(
+                    "Only the current acquisition opportunity owner, a scoped manager, or an administrator may release to Dispositions."
+                )
+            blockers = release_blockers(deal)
+            evidence = contract_evidence(deal)
+            if evidence["evidence_type"] == "documenso" and evidence["document_id"]:
+                doc = await conn.fetchrow(
+                    "SELECT id, organization_id, lead_id, status FROM documents WHERE id = $1 AND deleted_at IS NULL",
+                    evidence["document_id"],
+                )
+                if not doc or doc["organization_id"] != org or doc["lead_id"] != deal["lead_id"] or doc["status"] != "completed":
+                    blockers.append({
+                        "code": "missing_contract_evidence",
+                        "message": "Associated Documenso contract evidence is not a completed document for this opportunity.",
+                    })
+            if blockers:
+                detail = "; ".join(b["message"] for b in blockers)
+                raise DealWorkflowConflict(f"Release to Dispositions blocked: {detail}")
+            now = _now_iso()
+            updated = await conn.execute(
+                """
+                UPDATE deals
+                   SET ready_for_dispositions_at = $1,
+                       ready_for_dispositions_by_operator_id = $2,
+                       ready_for_dispositions_note = $3,
+                       updated_by_operator_id = $2,
+                       updated_at = $1
+                 WHERE id = $4 AND organization_id = $5
+                   AND ready_for_dispositions_at IS NULL
+                """,
+                now,
+                actor["id"],
+                data.note,
+                deal_id,
+                org,
+            )
+            already_released = _status_rowcount(updated) <= 0
+            if not already_released:
+                await _insert_deal_event(
+                    conn,
+                    organization_id=org,
+                    deal_id=deal_id,
+                    lead_id=deal["lead_id"],
+                    event_type="released_to_dispositions",
+                    from_stage=deal.get("stage"),
+                    to_stage=deal.get("stage"),
+                    actor_operator_id=actor["id"],
+                    performed_by_operator_id=actor["id"],
+                    buyer_id=None,
+                    occurred_at=now,
+                    notes=data.note,
+                    metadata={
+                        "evidence_type": evidence.get("evidence_type"),
+                        "evidence_document_id": evidence.get("document_id"),
+                        "evidence_reference": evidence.get("reference"),
+                        "contract_executed_at": evidence.get("executed_at"),
+                        "acquisition_preserved": True,
+                    },
+                    evidence_reference=evidence.get("reference"),
+                )
+                if data.release_to_queue:
+                    existing_resp = await self._current_responsibility(
+                        conn, deal_id, "dispositions", for_update=True
+                    )
+                    existing_pending = await conn.fetchrow(
+                        """
+                        SELECT id FROM deal_handoffs
+                        WHERE deal_id = $1 AND department = 'dispositions' AND status = 'pending'
+                        """,
+                        deal_id,
+                    )
+                    if not existing_resp and not existing_pending:
+                        queue_id = str(uuid.uuid4())
+                        from_id = context.get("lead_opportunity_owner_id") or actor["id"]
+                        await conn.execute(
+                            """
+                            INSERT INTO deal_handoffs (
+                                id, organization_id, deal_id, lead_id, department, status,
+                                from_operator_id, to_operator_id, initiated_by_operator_id,
+                                queue_offer, expected_operator_id, request_note,
+                                management_assignment, created_at, updated_at
+                            ) VALUES ($1,$2,$3,$4,'dispositions','pending',$5,NULL,$6,1,NULL,$7,0,$8,$8)
+                            """,
+                            queue_id,
+                            org,
+                            deal_id,
+                            deal["lead_id"],
+                            from_id,
+                            actor["id"],
+                            data.note,
+                            now,
+                        )
+                        handoff_row = dict(await conn.fetchrow(
+                            "SELECT * FROM deal_handoffs WHERE id = $1", queue_id
+                        ))
+                        await self._record_event(
+                            conn,
+                            handoff=handoff_row,
+                            event_type="created",
+                            from_status=None,
+                            to_status="pending",
+                            actor_operator_id=actor["id"],
+                            from_operator_id=from_id,
+                            to_operator_id=None,
+                            reason=data.note,
+                            metadata={"queue_offer": True, "created_by_release": True},
+                            now=now,
+                        )
+            refreshed = await self._fetch_deal(conn, org, deal_id)
+            payload = await self._release_readiness_payload(conn, refreshed, actor, current_user)
+            payload["already_released"] = already_released
+            return payload
+
     # ── Workflow read surface ─────────────────────────────────────────────
     async def get_workflow(self, deal_id: str, current_user: dict) -> dict:
         org = current_user.get("organization_id")
@@ -910,6 +1363,7 @@ class DealWorkflowService:
             department = data.department
             if not perms.can_read:
                 raise DealWorkflowForbidden("You do not have access to this deal.")
+            self._assert_department_available(deal, department, "creating a handoff")
 
             current = await self._current_responsibility(conn, deal_id, department, for_update=True)
             current_operator_id = current.get("operator_id") if current else None
@@ -1070,6 +1524,7 @@ class DealWorkflowService:
             if handoff.get("to_operator_id") != actor["id"]:
                 raise DealWorkflowForbidden("Only the intended recipient may accept this handoff.")
             department = handoff["department"]
+            self._assert_department_available(deal, department, "accepting a responsibility handoff")
             if not self._is_eligible_for_department(actor, org, department):
                 raise DealWorkflowForbidden(
                     "You are not eligible to accept this departmental responsibility."
@@ -1137,6 +1592,7 @@ class DealWorkflowService:
             if not handoff.get("queue_offer") or handoff.get("to_operator_id") is not None:
                 raise DealWorkflowConflict("Only shared queue offers can be claimed.")
             department = handoff["department"]
+            self._assert_department_available(deal, department, "claiming a departmental responsibility")
             if not self._is_eligible_for_department(actor, org, department):
                 raise DealWorkflowForbidden(
                     "You are not eligible to claim this departmental responsibility."
@@ -1436,6 +1892,7 @@ class DealWorkflowService:
             handoff = await self._fetch_handoff(conn, org, handoff_id, for_update=True)
             perms, context = await self._load_permissions(conn, actor, current_user, deal)
             department = handoff["department"]
+            self._assert_department_available(deal, department, "reassigning a departmental responsibility")
             recipient = await self._fetch_operator(conn, to_operator_id)
             if not self._is_eligible_for_department(recipient, org, department):
                 raise DealWorkflowValidation(
@@ -1612,6 +2069,8 @@ class DealWorkflowService:
             actor = await self._require_actor(conn, current_user)
             deal = await self._fetch_deal(conn, org, deal_id, for_update=True)
             await self._require_management_authority(conn, actor, current_user, deal)
+            if data.operator_id is not None or department == "dispositions":
+                self._assert_department_available(deal, department, "assigning responsibility")
             if actor.get("role") == "manager" and data.operator_id:
                 scoped = set(await self._team_scope_ids(actor, current_user, conn) or [])
                 if data.operator_id not in scoped:
@@ -1771,6 +2230,7 @@ class DealWorkflowService:
                 raise DealWorkflowForbidden(
                     "Only an authorized disposition owner with capability, or a scoped manager/administrator, may manage collaborators."
                 )
+            self._assert_department_available(deal, "dispositions", "adding a collaborator")
             target = await self._fetch_operator(conn, data.operator_id)
             if not self._is_eligible_for_department(target, org, "dispositions"):
                 raise DealWorkflowValidation(

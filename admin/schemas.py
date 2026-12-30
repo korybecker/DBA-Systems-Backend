@@ -90,6 +90,10 @@ class EmployeeCreateRequest(BaseModel):
         default=False,
         description="Explicit employee capability to dispatch official Documenso offer envelopes.",
     )
+    can_manage_dispositions: bool = Field(default=False)
+    can_prepare_buyer_marketing: bool = Field(default=False)
+    can_approve_buyer_marketing: bool = Field(default=False)
+    can_coordinate_transactions: bool = Field(default=False)
     program_ids: list[str] = Field(
         default_factory=list,
         description=(
@@ -162,6 +166,10 @@ class EmployeeUpdateRequest(BaseModel):
         default=None,
         description="Explicit employee capability to dispatch official offer envelopes.",
     )
+    can_manage_dispositions: Optional[bool] = None
+    can_prepare_buyer_marketing: Optional[bool] = None
+    can_approve_buyer_marketing: Optional[bool] = None
+    can_coordinate_transactions: Optional[bool] = None
     program_ids: Optional[list[str]] = Field(
         default=None,
         description=(
@@ -244,6 +252,10 @@ class EmployeeResponse(BaseModel):
     )
     can_send_draft_offers: bool = False
     can_send_official_offers: bool = False
+    can_manage_dispositions: bool = False
+    can_prepare_buyer_marketing: bool = False
+    can_approve_buyer_marketing: bool = False
+    can_coordinate_transactions: bool = False
     manager_id: Optional[str] = None
     manager_name: Optional[str] = None
     claimed_lists: list[ClaimedListInfo] = []
