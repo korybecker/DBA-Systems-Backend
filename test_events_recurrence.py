@@ -69,6 +69,8 @@ class FakeEventsDB:
                     "assigned_at": params[20] if len(params) > 20 else None,
                 })
             return "INSERT 0 1"
+        if "UPDATE sms_conversation_commitments" in query:
+            return "UPDATE 0"
         if "SET recurrence_canceled_at = NULL" in query:
             rid = params[1]
             for r in self.rows:

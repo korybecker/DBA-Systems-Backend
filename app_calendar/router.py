@@ -120,7 +120,8 @@ async def get_calendar(
             scope=scope,
             viewer_operator_id=current_user.get("operator_id"),
             viewer_username=current_user.get("sub"),
-            scoped_operator_ids=scoped_ids if scope == "all" else None,
+            scoped_operator_ids=scoped_ids,
+            viewer_is_admin=role == ROLE_ADMIN,
         )
     except CalendarAssigneeUnavailableError as exc:
         raise not_found(str(exc), request.url.path)

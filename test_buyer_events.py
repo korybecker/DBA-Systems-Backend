@@ -198,6 +198,8 @@ class FakeEventsDB:
                 row = _event_row_from_params(params)
             self.events[row["id"]] = row
             return "INSERT 0 1"
+        if q.startswith("UPDATE sms_conversation_commitments"):
+            return "UPDATE 0"
         if q.startswith("UPDATE events"):
             if "deleted_at = $1" in q and "deleted_at IS NULL" in q and "updated_at = $2" in q:
                 now = params[0]

@@ -413,6 +413,8 @@ from deals.router import router as deals_router
 app.include_router(deals_router)
 from timeline.router import router as timeline_router
 app.include_router(timeline_router)
+from commitments.router import router as commitments_router
+app.include_router(commitments_router)
 
 @app.get("/")
 async def root():

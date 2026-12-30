@@ -38,6 +38,7 @@ class CalendarService:
         viewer_operator_id: str | None = None,
         viewer_username: str | None = None,
         scoped_operator_ids: list[str] | None = None,
+        viewer_is_admin: bool = False,
     ) -> dict:
         """
         Fetch all events in the given calendar month, grouped by date.
@@ -138,6 +139,26 @@ class CalendarService:
             )
         assignee_clause = (" AND " + " AND ".join(assignee_clauses)) if assignee_clauses else ""
 
+        # Callback obligation context (Phase 5B): only expose the linked
+        # obligation id/state when the viewer could see that obligation under
+        # the callback source visibility rules (assigned/owner/team/unassigned).
+        cb_join_cond = ""
+        unrestricted = (
+            not viewer_operator_id
+            or viewer_is_admin
+            or (scope == "all" and not scoped_operator_ids)
+        )
+        if viewer_operator_id and not unrestricted:
+            team = list(scoped_operator_ids or [viewer_operator_id])
+            if viewer_operator_id not in team:
+                team.append(viewer_operator_id)
+            p_team = _param(team)
+            cb_join_cond = (
+                f"AND (o.assigned_operator_id IS NULL "
+                f"OR o.assigned_operator_id = ANY({p_team}::TEXT[]) "
+                f"OR o.relationship_owner_id = ANY({p_team}::TEXT[]))"
+            )
+
         rows = await self.db.fetch(
             f"""
             SELECT
@@ -170,6 +191,9 @@ class CalendarService:
                 e.outcome_notes AS lead_notes,
                 a.full_name AS agent_name, a.phone AS agent_phone, a.email AS agent_email,
                 b.full_name AS buyer_name, b.phone AS buyer_phone, b.email AS buyer_email,
+                cb.id AS callback_obligation_id,
+                cb.state AS callback_obligation_state,
+                cb.scheduled_for AS callback_scheduled_for,
                 e.recurrence_id, e.recurrence_start, e.recurrence_weekdays,
                 e.recurrence_times, e.recurrence_until, e.recurrence_canceled_at
             FROM events e
@@ -182,6 +206,16 @@ class CalendarService:
             LEFT JOIN operators bo ON e.booked_by_operator_id = bo.id
             LEFT JOIN operators cdo ON e.conducted_by_operator_id = cdo.id
             LEFT JOIN operators creator ON creator.username = e.operator_id
+            LEFT JOIN LATERAL (
+                SELECT o.id, o.state, o.scheduled_for
+                FROM communication_obligations o
+                WHERE o.kind = 'callback'
+                  AND o.scheduled_event_id = e.id
+                  AND o.merged_into_obligation_id IS NULL
+                  {cb_join_cond}
+                ORDER BY o.created_at DESC
+                LIMIT 1
+            ) cb ON TRUE
             WHERE e.event_time >= $1
               AND e.event_time < $2
               AND e.deleted_at IS NULL
@@ -218,6 +252,9 @@ class CalendarService:
                 "completed_by_operator_name": row.get("completed_by_operator_name"),
                 "completed_at": row.get("completed_at"),
                 "event_purpose": row.get("event_purpose") or "follow_up",
+                "callback_obligation_id": row.get("callback_obligation_id"),
+                "callback_obligation_state": row.get("callback_obligation_state"),
+                "callback_scheduled_for": row.get("callback_scheduled_for"),
                 "booked_by_operator_id": row.get("booked_by_operator_id"),
                 "booked_by_operator_name": row.get("booked_by_operator_name"),
                 "booked_at": row.get("booked_at"),

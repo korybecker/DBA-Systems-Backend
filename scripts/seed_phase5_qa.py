@@ -1,0 +1,661 @@
+"""
+backend/scripts/seed_phase5_qa.py
+
+Idempotent Phase 5A/5B QA seed (local isolated testdb ONLY). Builds on the
+synthetic Phase 2-4 QA scenarios without modifying them: all rows use the
+`phase5-qa-` prefix and are deleted/recreated on each run. Never calls any
+external integration.
+
+Seeds representative Agents, Buyers and Seller Prospects with overlapping but
+explicitly linked calls, SMS, Calendar commitments, callback/SMS obligations,
+notes, ownership/relationship history, deal/transaction evidence and bulk
+communication recipient records.
+
+Run:
+  $env:APP_ENV='test'; $env:DOTENV_FILE='.env.test';
+  backend/venv/Scripts/python backend/scripts/seed_phase5_qa.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import asyncpg
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BACKEND_DIR))
+
+PREFIX = "phase5-qa-"
+ORG_ID = "org-driven-by-assets"
+PHONE_BASE = "61555595"
+
+
+def load_test_env() -> str:
+    if os.getenv("APP_ENV") != "test" or os.getenv("DOTENV_FILE") != ".env.test":
+        raise SystemExit("Set APP_ENV=test and DOTENV_FILE=.env.test explicitly before running.")
+    env_path = BACKEND_DIR / ".env.test"
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        if "=" not in line or line.lstrip().startswith("#"):
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if k in ("APP_ENV", "DOTENV_FILE"):
+            continue
+        os.environ.setdefault(k, v.strip().strip('"').strip("'"))
+    dsn = os.getenv("DATABASE_URL") or ""
+    lower = dsn.lower()
+    if (
+        "testdb" not in lower
+        or not ("localhost" in lower or "127.0.0.1" in lower)
+        or os.getenv("ALLOW_PRODUCTION_DATABASE_WRITES", "").lower() in ("1", "true", "yes")
+    ):
+        raise SystemExit("Refusing: only local isolated testdb is allowed.")
+    os.environ["APP_ENV"] = "test"
+    os.environ["DOTENV_FILE"] = ".env.test"
+    return dsn
+
+
+def iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+async def cleanup(conn: asyncpg.Connection) -> None:
+    like = f"{PREFIX}%"
+    statements = [
+        ("sms_batch_recipients", "id LIKE $1 OR batch_id LIKE $1", (like,)),
+        ("sms_batches", "id LIKE $1", (like,)),
+        ("sms_conversation_commitments", "id LIKE $1 OR conversation_id LIKE $1", (like,)),
+        ("sms_conversation_identity_history", "id LIKE $1 OR conversation_id LIKE $1", (like,)),
+        ("communication_notes", "id LIKE $1", (like,)),
+        ("communication_obligation_events", "id LIKE $1 OR obligation_id LIKE $1", (like,)),
+        ("communication_obligation_sources", "obligation_id LIKE $1", (like,)),
+        ("communication_obligations", "id LIKE $1", (like,)),
+        ("contact_meaningful_interactions", "id LIKE $1 OR entity_id LIKE $1", (like,)),
+        ("sms_message_status_events", "id LIKE $1 OR message_id LIKE $1", (like,)),
+        ("sms_messages", "id LIKE $1 OR conversation_id LIKE $1", (like,)),
+        ("sms_conversations", "id LIKE $1 OR entity_id LIKE $1", (like,)),
+        ("call_outcome_submissions", "id LIKE $1 OR call_log_id LIKE $1", (like,)),
+        ("call_logs", "id LIKE $1 OR call_sid LIKE $2", (like, "CA-phase5-qa-%")),
+        ("document_events", "id LIKE $1 OR document_id LIKE $1", (like,)),
+        ("documents", "id LIKE $1", (like,)),
+        ("deal_events", "id LIKE $1 OR deal_id LIKE $1", (like,)),
+        ("deal_receipts", "id LIKE $1 OR deal_id LIKE $1", (like,)),
+        ("deal_buyer_engagements", "id LIKE $1 OR deal_id LIKE $1", (like,)),
+        ("deals", "id LIKE $1", (like,)),
+        ("blast_recipients", "id LIKE $1 OR blast_id LIKE $1", (like,)),
+        ("blast_queue", "id LIKE $1", (like,)),
+        ("marketing_sends", "id LIKE $1 OR entry_id LIKE $1", (like,)),
+        ("marketing_entries", "id LIKE $1", (like,)),
+        ("event_reschedule_history", "id LIKE $1 OR event_id LIKE $1", (like,)),
+        ("event_assignment_history", "id LIKE $1 OR event_id LIKE $1", (like,)),
+        ("events", "id LIKE $1 OR lead_id LIKE $1 OR agent_id LIKE $1 OR buyer_id LIKE $1", (like,)),
+        ("lead_stage_history", "id LIKE $1 OR lead_id LIKE $1", (like,)),
+        ("buyer_qualification_history", "id LIKE $1 OR buyer_id LIKE $1", (like,)),
+        ("relationship_status_history", "id LIKE $1 OR entity_id LIKE $1", (like,)),
+        ("relationship_ownership_history", "id LIKE $1 OR entity_id LIKE $1", (like,)),
+        ("contact_acquisition_events", "id LIKE $1 OR entity_id LIKE $1", (like,)),
+        ("contact_work_state", "entity_id LIKE $1", (like,)),
+        ("leads", "id LIKE $1", (like,)),
+        ("agents", "id LIKE $1", (like,)),
+        ("buyers", "id LIKE $1", (like,)),
+        ("operators", "id LIKE $1 OR username LIKE $2", (like, "phase5.qa.%")),
+    ]
+    for table, where, params in statements:
+        try:
+            await conn.execute(f"DELETE FROM {table} WHERE {where}", *params)
+        except Exception as exc:
+            print(f"cleanup skip {table}: {exc}")
+
+
+async def resolve_operators(conn: asyncpg.Connection) -> dict[str, str]:
+    rows = await conn.fetch(
+        "SELECT id, username FROM operators WHERE organization_id = $1 AND deleted_at IS NULL",
+        ORG_ID,
+    )
+    by_name = {r["username"]: r["id"] for r in rows}
+    by_id = {r["id"]: r["username"] for r in rows}
+    admin = by_name.get("admin")
+    if not admin:
+        admin_row = await conn.fetchrow(
+            "SELECT id FROM operators WHERE organization_id=$1 AND role='admin' AND deleted_at IS NULL LIMIT 1",
+            ORG_ID,
+        )
+        admin = admin_row["id"] if admin_row else None
+    rep = by_name.get("phase4.qa.setter") or by_name.get("phase4.qa.fullcycle") or admin
+    other = by_name.get("phase4.qa.fullcycle") or by_name.get("phase4.qa.dispo") or admin
+    manager = by_name.get("phase4.qa.manager") or admin
+    if not (rep and other and manager):
+        raise SystemExit("No local operators found in org-driven-by-assets; run Phase 2-4 seeds first.")
+    return {
+        "rep": rep,
+        "other": other,
+        "manager": manager,
+        "admin": admin or manager,
+        "rep_username": by_id.get(rep, "admin"),
+        "other_username": by_id.get(other, by_id.get(rep, "admin")),
+    }
+
+
+async def seed(conn: asyncpg.Connection, ops: dict[str, str]) -> None:
+    now = datetime.now(timezone.utc)
+    # Training-restricted synthetic account (shares the dev QA password hash;
+    # no production access; training context is isolated to its sandbox).
+    admin_hash = await conn.fetchval(
+        "SELECT password_hash FROM operators WHERE organization_id=$1 AND username='admin' AND deleted_at IS NULL",
+        ORG_ID,
+    )
+    if admin_hash:
+        await conn.execute(
+            """
+            INSERT INTO operators (
+                id, username, password_hash, created_at, first_name, last_name,
+                role, organization_id, is_active, prospect_dialer_access,
+                agent_dialer_access, buyer_dialer_access, receives_inbound_calls,
+                training_required, training_requalification_required,
+                training_qualified_at
+            ) VALUES ($1,'phase5.qa.training',$2,$3,'Phase5','QA Training','employee',$4,1,0,0,0,0,1,0,NULL)
+            """,
+            f"{PREFIX}operator-training", admin_hash, iso(now - timedelta(days=1)), ORG_ID,
+        )
+        # Department-restricted QA accounts for Messages identity authorization.
+        for suffix, first, prospect, agent, buyer in (
+            ("acquisitions", "Acquisitions", 1, 0, 0),
+            ("dispositions", "Dispositions", 0, 0, 1),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO operators (
+                    id, username, password_hash, created_at, first_name, last_name,
+                    role, organization_id, is_active, prospect_dialer_access,
+                    agent_dialer_access, buyer_dialer_access, receives_inbound_calls,
+                    training_required, training_requalification_required,
+                    training_qualified_at
+                ) VALUES ($1,$2,$3,$4,$5,'QA','employee',$6,1,$7,$8,$9,0,0,0,NULL)
+                """,
+                f"{PREFIX}operator-{suffix}", f"phase5.qa.{suffix}", admin_hash,
+                iso(now - timedelta(days=1)), first, ORG_ID, prospect, agent, buyer,
+            )
+    rep = ops["rep"]
+    other = ops["other"]
+    rep_username = ops["rep_username"]
+
+    # ── Agent: shared phone duplicate + explicit conversation + treatment ──
+    agent_a = f"{PREFIX}agent-a"
+    agent_b = f"{PREFIX}agent-b"
+    for aid, name, phone, owner in (
+        (agent_a, "Phase5 QA Agent Alice", f"{PHONE_BASE}01", rep),
+        (agent_b, "Phase5 QA Agent Bob (shared line)", f"{PHONE_BASE}01", other),
+    ):
+        await conn.execute(
+            """
+            INSERT INTO agents (
+                id, full_name, phone, created_at, updated_at, source, organization_id,
+                connection_status, owner_operator_id, relationship_established_at,
+                last_meaningful_interaction_at, next_check_in_at, licensed_city,
+                licensed_state, do_not_contact
+            ) VALUES ($1,$2,$3,$4,$4,'manual',$5,'Active',$6,$7,$8,NULL,'Nashville','TN',0)
+            """,
+            aid, name, phone, iso(now - timedelta(days=60)), ORG_ID, owner,
+            iso(now - timedelta(days=50)), iso(now - timedelta(days=25)),
+        )
+    # Agent call + SMS individual + upcoming callback event + bulk SMS.
+    call_agent = f"{PREFIX}call-agent-1"
+    await conn.execute(
+        """
+        INSERT INTO call_logs (
+            id, call_sid, agent_id, direction, duration, created_at, operator_id,
+            organization_id, business_outcome, business_outcome_source,
+            outcome_recorded_at, outcome_recorded_by_operator_id,
+            initiated_by_operator_id, outcome_state, provider_status
+        ) VALUES ($1,$2,$3,'outbound',78,$4,$5,$6,'productive_conversation','employee',$4,$7,$7,'recorded','completed')
+        """,
+        call_agent, f"CA-{PREFIX}agent-1", agent_a, iso(now - timedelta(days=3)),
+        None, ORG_ID, rep,
+    )
+    conv_agent = f"{PREFIX}conv-agent-a"
+    await conn.execute(
+        """
+        INSERT INTO sms_conversations (
+            id, organization_id, entity_kind, entity_id, contact_phone, contact_name,
+            status, last_message_at, created_at, assigned_operator_id
+        ) VALUES ($1,$2,'agent',$3,$4,'Phase5 QA Agent Alice','open',$5,$5,$6)
+        """,
+        conv_agent, ORG_ID, agent_a, f"{PHONE_BASE}01", iso(now - timedelta(days=10)), rep,
+    )
+    for idx, (direction, body, status, delta, sender) in enumerate(
+        [
+            ("inbound", "Yes, send me the details for 123 Main St.", "delivered", 4, None),
+            ("outbound", "Just sent — let me know your thoughts.", "delivered", 3, rep),
+        ]
+    ):
+        await conn.execute(
+            """
+            INSERT INTO sms_messages (
+                id, conversation_id, direction, body, status, created_at,
+                organization_id, is_batch, sender_operator_id
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,0,$8)
+            """,
+            f"{PREFIX}sms-agent-{idx}", conv_agent, direction, body, status,
+            iso(now - timedelta(days=delta)), ORG_ID, sender,
+        )
+    agent_event = f"{PREFIX}event-agent-callback"
+    await conn.execute(
+        """
+        INSERT INTO events (
+            id, agent_id, event_time, status, created_at, updated_at, operator_id,
+            organization_id, assigned_operator_id, event_purpose, booked_by_operator_id,
+            booked_at, assigned_by_operator_id
+        ) VALUES ($1,$2,$3,'Pending',$4,$4,$5,$6,$7,'callback',$7,$4,$7)
+        """,
+        agent_event, agent_a, iso(now + timedelta(hours=4)), iso(now - timedelta(hours=2)),
+        rep_username, ORG_ID, rep,
+    )
+    await conn.execute(
+        """
+        INSERT INTO communication_obligations (
+            id, organization_id, kind, channel, state, phone_key, context_key,
+            contact_type, contact_id, scheduled_event_id, scheduled_for, origin,
+            first_required_attention_at, last_activity_at, source_count, attempt_count,
+            created_at, updated_at, assigned_operator_id, relationship_owner_id,
+            scheduled_by_operator_id
+        ) VALUES ($1,$2,'callback','call','scheduled',$3,'','agent',$4,$5,$6,'missed_inbound_call',$7,$7,1,0,$8,$8,$9,$9,$9)
+        """,
+        f"{PREFIX}ob-callback-agent", ORG_ID, f"{PHONE_BASE}01", agent_a, agent_event,
+        iso(now + timedelta(hours=4)), iso(now - timedelta(hours=3)), iso(now - timedelta(hours=3)), rep,
+    )
+    await conn.execute(
+        """
+        INSERT INTO sms_batches (id, organization_id, created_by_operator_id, template_key, body_preview, status, created_at, updated_at)
+        VALUES ($1,$2,$3,'agent_listing_alert','New listing alert for your market','completed',$4,$4)
+        """,
+        f"{PREFIX}batch-agent", ORG_ID, rep, iso(now - timedelta(days=6)),
+    )
+    await conn.execute(
+        """
+        INSERT INTO sms_batch_recipients (id, batch_id, organization_id, entity_kind, entity_id, phone, status, created_at, updated_at)
+        VALUES ($1,$2,$3,'agent',$4,$5,'sent',$6,$6)
+        """,
+        f"{PREFIX}batch-recip-agent", f"{PREFIX}batch-agent", ORG_ID, agent_a,
+        f"{PHONE_BASE}01", iso(now - timedelta(days=6)),
+    )
+
+    # ── Buyer: call, SMS, appointment, parked review, bulk blast + deal link ──
+    buyer_id = f"{PREFIX}buyer-1"
+    await conn.execute(
+        """
+        INSERT INTO buyers (
+            id, organization_id, full_name, phone, source, created_at, updated_at,
+            assigned_representative_id, relationship_status, do_not_contact,
+            relationship_established_at, last_meaningful_interaction_at
+        ) VALUES ($1,$2,'Phase5 QA Buyer Carla',$3,'import',$4,$4,$5,'Nurture',0,$6,$7)
+        """,
+        buyer_id, ORG_ID, f"{PHONE_BASE}02", iso(now - timedelta(days=45)), rep,
+        iso(now - timedelta(days=40)), iso(now - timedelta(days=30)),
+    )
+    call_buyer = f"{PREFIX}call-buyer-1"
+    await conn.execute(
+        """
+        INSERT INTO call_logs (
+            id, call_sid, buyer_id, direction, duration, created_at, operator_id,
+            organization_id, business_outcome, business_outcome_source,
+            outcome_recorded_at, outcome_recorded_by_operator_id,
+            initiated_by_operator_id, outcome_state, provider_status
+        ) VALUES ($1,$2,$3,'inbound',120,$4,NULL,$5,'productive_conversation','employee',$4,$6,$7,'recorded','completed')
+        """,
+        call_buyer, f"CA-{PREFIX}buyer-1", buyer_id, iso(now - timedelta(days=2)),
+        ORG_ID, rep, rep,
+    )
+    conv_buyer = f"{PREFIX}conv-buyer-1"
+    await conn.execute(
+        """
+        INSERT INTO sms_conversations (
+            id, organization_id, entity_kind, entity_id, contact_phone, contact_name,
+            status, last_message_at, created_at, assigned_operator_id
+        ) VALUES ($1,$2,'buyer',$3,$4,'Phase5 QA Buyer Carla','open',$5,$5,$6)
+        """,
+        conv_buyer, ORG_ID, buyer_id, f"{PHONE_BASE}02", iso(now - timedelta(days=8)), rep,
+    )
+    await conn.execute(
+        """
+        INSERT INTO sms_messages (id, conversation_id, direction, body, status, created_at, organization_id, is_batch, sender_operator_id)
+        VALUES ($1,$2,'inbound','I can close quickly for the right assignment fee.','delivered',$3,$4,0,NULL)
+        """,
+        f"{PREFIX}sms-buyer-0", conv_buyer, iso(now - timedelta(days=1)), ORG_ID,
+    )
+    await conn.execute(
+        """
+        INSERT INTO communication_obligations (
+            id, organization_id, kind, channel, state, phone_key, context_key,
+            contact_type, contact_id, conversation_id, origin, cycle_started_at,
+            first_required_attention_at, last_activity_at, source_count, attempt_count,
+            created_at, updated_at
+        ) VALUES ($1,$2,'message_response','sms','needs_response',$3,'','buyer',$4,$5,'inbound_message',$6,$6,$6,1,0,$6,$6)
+        """,
+        f"{PREFIX}ob-response-buyer", ORG_ID, f"{PHONE_BASE}02", buyer_id, conv_buyer,
+        iso(now - timedelta(minutes=30)),
+    )
+    buyer_event = f"{PREFIX}event-buyer-appt"
+    await conn.execute(
+        """
+        INSERT INTO events (
+            id, buyer_id, event_time, status, created_at, updated_at, operator_id,
+            organization_id, assigned_operator_id, event_purpose, booked_by_operator_id,
+            booked_at, assigned_by_operator_id
+        ) VALUES ($1,$2,$3,'Pending',$4,$4,$5,$6,$7,'appointment',$7,$4,$7)
+        """,
+        buyer_event, buyer_id, iso(now + timedelta(days=1, hours=2)), iso(now - timedelta(days=1)),
+        rep_username, ORG_ID, rep,
+    )
+    # Parked buyer review for a second buyer (read-only review date, stays parked).
+    buyer_parked = f"{PREFIX}buyer-parked"
+    await conn.execute(
+        """
+        INSERT INTO buyers (
+            id, organization_id, full_name, phone, source, created_at, updated_at,
+            assigned_representative_id, relationship_status, do_not_contact
+        ) VALUES ($1,$2,'Phase5 QA Buyer Parked',$3,'import',$4,$4,$5,'Nurture',0)
+        """,
+        buyer_parked, ORG_ID, f"{PHONE_BASE}03", iso(now - timedelta(days=20)), rep,
+    )
+    await conn.execute(
+        """
+        INSERT INTO contact_work_state (
+            entity_type, entity_id, organization_id, parked_at, parked_note,
+            parked_follow_up_at, created_at, updated_at
+        ) VALUES ('buyer',$1,$2,$3,'Review financing in two days',$4,$3,$3)
+        """,
+        buyer_parked, ORG_ID, iso(now - timedelta(days=1)), iso(now + timedelta(days=2)),
+    )
+    await conn.execute(
+        """
+        INSERT INTO relationship_status_history (
+            id, organization_id, entity_type, entity_id, previous_status,
+            new_status, changed_by_operator_id, reason, created_at
+        ) VALUES ($1,$2,'buyer',$3,'Cold','Nurture',$4,'Initial conversation',$5)
+        """,
+        f"{PREFIX}relstatus-buyer-1", ORG_ID, buyer_id, rep, iso(now - timedelta(days=30)),
+    )
+    await conn.execute(
+        """
+        INSERT INTO buyer_qualification_history (
+            id, organization_id, buyer_id, action, summary, actor_operator_id, created_at
+        ) VALUES ($1,$2,$3,'qualification_updated','Buyer qualification verified',$4,$5)
+        """,
+        f"{PREFIX}buyerqual-1", ORG_ID, buyer_id, rep, iso(now - timedelta(days=12)),
+    )
+
+    # ── Seller Prospect: call + outcome correction + SMS + milestones + deal ──
+    lead_id = f"{PREFIX}lead-1"
+    await conn.execute(
+        """
+        INSERT INTO leads (
+            id, source_url, address, owner_name, owner_phone, kanban_stage,
+            created_at, updated_at, organization_id, buyer_intent, do_not_contact,
+            assigned_representative_id, city, state, offer_submitted_at,
+            verbal_offer_given_at, contract_signed_at, notes
+        ) VALUES ($1,'https://phase5-qa.example/lead-1','742 Phase Five Lane','Phase5 QA Seller',$2,
+                  'Under Contract',$3,$3,$4,0,0,$5,'Nashville','TN',$6,$7,$8,'QA synthetic seller prospect')
+        """,
+        lead_id, f"{PHONE_BASE}04", iso(now - timedelta(days=35)), ORG_ID, rep,
+        iso(now - timedelta(days=10)), iso(now - timedelta(days=9)), iso(now - timedelta(days=6)),
+    )
+    # Buyer marketing blast recipient and campaign send (recipient-level only).
+    blast_id = f"{PREFIX}blast-1"
+    await conn.execute(
+        """
+        INSERT INTO blast_queue (
+            id, organization_id, lead_id, subject, html_body, status, created_at,
+            completed_at, approved_by, approved_at, recipient_count, sent_count,
+            failed_count, suppressed_count
+        ) VALUES ($1,$2,$3,'New assignment opportunity','<p>Check this deal out</p>','completed',$4,$4,$5,$4,1,1,0,0)
+        """,
+        blast_id, ORG_ID, f"{PREFIX}lead-1", iso(now - timedelta(days=5)), rep,
+    )
+    await conn.execute(
+        """
+        INSERT INTO blast_recipients (
+            id, blast_id, buyer_id, email, status, sent_at
+        ) VALUES ($1,$2,$3,'phase5.qa.buyer@example.test','sent',$4)
+        """,
+        f"{PREFIX}blast-recip-1", blast_id, buyer_id, iso(now - timedelta(days=5)),
+    )
+    entry_id = f"{PREFIX}marketing-entry-1"
+    await conn.execute(
+        """
+        INSERT INTO marketing_entries (
+            id, organization_id, kind, title, lead_id, created_by, status,
+            created_at, updated_at
+        ) VALUES ($1,$2,'buyer_broadcast','New Assignment Opportunity',$3,$4,'active',$5,$5)
+        """,
+        entry_id, ORG_ID, f"{PREFIX}lead-1", f"phase4.qa.marketing", iso(now - timedelta(days=5)),
+    )
+    await conn.execute(
+        """
+        INSERT INTO marketing_sends (
+            id, entry_id, organization_id, audience, buyer_id, status,
+            created_at, sent_at, is_test, recipient_email
+        ) VALUES ($1,$2,$3,'buyer',$4,'sent',$5,$5,0,'phase5.qa.buyer@example.test')
+        """,
+        f"{PREFIX}marketing-send-1", entry_id, ORG_ID, buyer_id, iso(now - timedelta(days=5)),
+    )
+    await conn.execute(
+        """
+        INSERT INTO contact_acquisition_events (
+            id, organization_id, entity_type, entity_id, acquisition_method,
+            acquisition_source, acquired_by_operator_id, acquired_at, created_at
+        ) VALUES ($1,$2,'lead',$3,'import','phase5-qa',$4,$5,$5)
+        """,
+        f"{PREFIX}acq-lead-1", ORG_ID, lead_id, rep, iso(now - timedelta(days=35)),
+    )
+    await conn.execute(
+        """
+        INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, changed_at, operator_id)
+        VALUES ($1,$2,'Prospect','Offer Submitted',$3,$4)
+        """,
+        f"{PREFIX}stage-lead-1", lead_id, iso(now - timedelta(days=10)), rep_username,
+    )
+    await conn.execute(
+        """
+        INSERT INTO relationship_ownership_history (
+            id, organization_id, entity_type, entity_id, action,
+            previous_owner_operator_id, new_owner_operator_id, changed_by_operator_id,
+            trigger_source, reason, created_at
+        ) VALUES ($1,$2,'lead',$3,'reassigned',$4,$5,$6,'manual_allocation','QA ownership rotation',$7)
+        """,
+        f"{PREFIX}ownership-lead-1", ORG_ID, lead_id, other, rep, ops["manager"],
+        iso(now - timedelta(days=20)),
+    )
+    call_lead = f"{PREFIX}call-lead-1"
+    await conn.execute(
+        """
+        INSERT INTO call_logs (
+            id, call_sid, lead_id, direction, duration, created_at, operator_id,
+            organization_id, business_outcome, business_outcome_source,
+            outcome_recorded_at, outcome_recorded_by_operator_id,
+            initiated_by_operator_id, outcome_state, provider_status
+        ) VALUES ($1,$2,$3,'outbound',240,$4,NULL,$5,'productive_conversation','employee',$4,$6,$7,'recorded','completed')
+        """,
+        call_lead, f"CA-{PREFIX}lead-1", lead_id, iso(now - timedelta(days=10)),
+        ORG_ID, rep, rep,
+    )
+    await conn.execute(
+        """
+        INSERT INTO call_outcome_submissions (
+            id, call_log_id, organization_id, idempotency_key, submission_type,
+            business_outcome, previous_outcome, actor_operator_id, created_at,
+            payload_json, result_json
+        ) VALUES ($1,$2,$3,$4,'submission','productive_conversation',NULL,$5,$6,'{}','{}')
+        """,
+        f"{PREFIX}sub-lead-1", call_lead, ORG_ID, f"{PREFIX}sub-key-1", rep,
+        iso(now - timedelta(days=10)),
+    )
+    await conn.execute(
+        """
+        INSERT INTO call_outcome_submissions (
+            id, call_log_id, organization_id, idempotency_key, submission_type,
+            business_outcome, previous_outcome, correction_reason,
+            actor_operator_id, created_at, payload_json, result_json
+        ) VALUES ($1,$2,$3,$4,'correction','productive_conversation','not_interested',
+                  'Outcome mis-tagged during QA review',$5,$6,'{}','{}')
+        """,
+        f"{PREFIX}corr-lead-1", call_lead, ORG_ID, f"{PREFIX}corr-key-1", other,
+        iso(now - timedelta(days=9)),
+    )
+    await conn.execute(
+        """
+        INSERT INTO contact_meaningful_interactions (
+            id, organization_id, entity_type, entity_id, source_type, source_id,
+            notes, logged_by_operator_id, occurred_at, created_at
+        ) VALUES ($1,$2,'lead',$3,'call',$4,'Seller ready to sign assignment',$5,$6,$6)
+        """,
+        f"{PREFIX}meaningful-lead-1", ORG_ID, lead_id, call_lead, rep,
+        iso(now - timedelta(days=10)),
+    )
+    conv_lead = f"{PREFIX}conv-lead-1"
+    await conn.execute(
+        """
+        INSERT INTO sms_conversations (
+            id, organization_id, entity_kind, entity_id, contact_phone, contact_name,
+            status, last_message_at, created_at, assigned_operator_id
+        ) VALUES ($1,$2,'prospect',$3,$4,'Phase5 QA Seller','open',$5,$5,$6)
+        """,
+        conv_lead, ORG_ID, lead_id, f"{PHONE_BASE}04", iso(now - timedelta(days=12)), rep,
+    )
+    for idx, (direction, body, status, delta, sender) in enumerate(
+        [
+            ("outbound", "Offer is ready for your signature.", "delivered", 11, rep),
+            ("inbound", "Great — send the contract over.", "delivered", 10, None),
+        ]
+    ):
+        await conn.execute(
+            """
+            INSERT INTO sms_messages (
+                id, conversation_id, direction, body, status, created_at,
+                organization_id, is_batch, sender_operator_id
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,0,$8)
+            """,
+            f"{PREFIX}sms-lead-{idx}", conv_lead, direction, body, status,
+            iso(now - timedelta(days=delta)), ORG_ID, sender,
+        )
+    await conn.execute(
+        """
+        INSERT INTO communication_notes (
+            id, organization_id, contact_type, contact_id, author_operator_id, body, created_at
+        ) VALUES ($1,$2,'lead',$3,$4,'Seller prefers closing after the 15th; verified title clear.',$5)
+        """,
+        f"{PREFIX}note-lead-1", ORG_ID, lead_id, rep, iso(now - timedelta(days=8)),
+    )
+    completed_ev = f"{PREFIX}event-lead-completed"
+    await conn.execute(
+        """
+        INSERT INTO events (
+            id, lead_id, event_time, status, created_at, updated_at, operator_id,
+            organization_id, assigned_operator_id, event_purpose, booked_by_operator_id,
+            booked_at, completed_by_operator_id, completed_at, conducted_by_operator_id,
+            assigned_by_operator_id
+        ) VALUES ($1,$2,$3,'Completed',$4,$4,$5,$6,$7,'appointment',$7,$4,$7,$3,$7,$7)
+        """,
+        completed_ev, lead_id, iso(now - timedelta(days=6)), iso(now - timedelta(days=8)),
+        rep_username, ORG_ID, rep,
+    )
+    pending_ev = f"{PREFIX}event-lead-pending"
+    await conn.execute(
+        """
+        INSERT INTO events (
+            id, lead_id, event_time, status, created_at, updated_at, operator_id,
+            organization_id, assigned_operator_id, event_purpose, booked_by_operator_id,
+            booked_at, assigned_by_operator_id
+        ) VALUES ($1,$2,$3,'Pending',$4,$4,$5,$6,$7,'follow_up',$7,$4,$7)
+        """,
+        pending_ev, lead_id, iso(now + timedelta(hours=6)), iso(now - timedelta(days=2)),
+        rep_username, ORG_ID, rep,
+    )
+    doc_id = f"{PREFIX}doc-lead-1"
+    await conn.execute(
+        """
+        INSERT INTO documents (
+            id, organization_id, lead_id, kind, template_key, title, status,
+            created_at, updated_at, created_by
+        ) VALUES ($1,$2,$3,'envelope','purchase_agreement','Phase5 QA Purchase Agreement','completed',$4,$4,$5)
+        """,
+        doc_id, ORG_ID, lead_id, iso(now - timedelta(days=7)), rep,
+    )
+    await conn.execute(
+        """
+        INSERT INTO document_events (id, document_id, event_type, actor, created_at)
+        VALUES ($1,$2,'sent',$3,$4)
+        """,
+        f"{PREFIX}docevent-lead-1", doc_id, rep, iso(now - timedelta(days=7)),
+    )
+    deal_id = f"{PREFIX}deal-lead-1"
+    await conn.execute(
+        """
+        INSERT INTO deals (
+            id, organization_id, lead_id, stage, created_by_operator_id,
+            updated_by_operator_id, acquisition_purchase_price_cents,
+            buyer_assignment_price_cents, assignment_buyer_id, created_at, updated_at
+        ) VALUES ($1,$2,$3,'assignment_pending',$4,$4,18500000,22500000,$5,$6,$6)
+        """,
+        deal_id, ORG_ID, lead_id, rep, buyer_id, iso(now - timedelta(days=6)),
+    )
+    await conn.execute(
+        """
+        INSERT INTO deal_buyer_engagements (
+            id, deal_id, lead_id, organization_id, buyer_id, status, created_at, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,'selected',$6,$6)
+        """,
+        f"{PREFIX}engagement-1", deal_id, lead_id, ORG_ID, buyer_id, iso(now - timedelta(days=5)),
+    )
+    await conn.execute(
+        """
+        INSERT INTO deal_events (
+            id, organization_id, deal_id, lead_id, event_type, from_stage, to_stage,
+            actor_operator_id, performed_by_operator_id, occurred_at, created_at
+        ) VALUES ($1,$2,$3,$4,'stage_changed','buyer_interest','assignment_pending',$5,$5,$6,$6)
+        """,
+        f"{PREFIX}dealevent-1", ORG_ID, deal_id, lead_id, rep, iso(now - timedelta(days=6)),
+    )
+    # SMS conversation commitment linked to a Calendar event (Phase 5B sync demo).
+    sms_cm_event = f"{PREFIX}event-sms-commit"
+    await conn.execute(
+        """
+        INSERT INTO events (
+            id, lead_id, event_time, status, created_at, updated_at, operator_id,
+            organization_id, assigned_operator_id, event_purpose, booked_by_operator_id,
+            booked_at, assigned_by_operator_id
+        ) VALUES ($1,$2,$3,'Pending',$4,$4,$5,$6,$7,'follow_up',$7,$4,$7)
+        """,
+        sms_cm_event, lead_id, iso(now + timedelta(days=2)), iso(now - timedelta(hours=5)),
+        rep_username, ORG_ID, rep,
+    )
+    await conn.execute(
+        """
+        INSERT INTO sms_conversation_commitments (
+            id, organization_id, conversation_id, event_id, commitment_type,
+            scheduled_for, status, created_at, updated_at, assigned_operator_id,
+            created_by_operator_id
+        ) VALUES ($1,$2,$3,$4,'follow_up',$5,'pending',$6,$6,$7,$7)
+        """,
+        f"{PREFIX}sms-commit-1", ORG_ID, conv_lead, sms_cm_event,
+        iso(now + timedelta(days=2)), iso(now - timedelta(hours=5)), rep,
+    )
+    print(f"Seeded Phase 5 QA data under prefix {PREFIX}")
+
+
+async def main() -> None:
+    dsn = load_test_env()
+    conn = await asyncpg.connect(dsn, statement_cache_size=0)
+    try:
+        await cleanup(conn)
+        ops = await resolve_operators(conn)
+        await seed(conn, ops)
+    finally:
+        await conn.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
