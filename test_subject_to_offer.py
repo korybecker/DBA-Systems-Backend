@@ -62,7 +62,7 @@ if "weasyprint" not in sys.modules:
 from auth.service import AuthService
 from documenso.router import router as documenso_router
 from documenso.schemas import PreviewOfferRequest
-from documenso.service import OfferService
+from documenso.service import OfferError, OfferService
 from documents.schemas import TEMPLATE_KEY_TO_DEAL_TYPE, VALID_TEMPLATE_KEYS
 from loi.generator import LOIGenerator
 
@@ -358,17 +358,27 @@ def test_property_address_override_on_agent_record():
     asyncio.run(_run())
 
 
-def test_property_address_override_on_lead_in_agent_flow():
+def test_property_address_conflict_on_explicit_lead_is_rejected():
     async def _run():
         db = MockDB()
         db.add_lead("lead-1", org_id="org-1", address="123 Main St, Nashville, TN 37201")
         service = OfferService(db, generator=FakeGenerator())
+        try:
+            await service.resolve_preview_context(
+                "lead-1", "agents", "seller@example.com",
+                organization_id="org-1",
+                property_address="999 Listing Ave, Nashville, TN 37205",
+            )
+            raise AssertionError("contradictory property identity must be rejected")
+        except OfferError as exc:
+            assert exc.status_code == 409
+        # Matching address remains accepted.
         _, lead_data, _ = await service.resolve_preview_context(
             "lead-1", "agents", "seller@example.com",
             organization_id="org-1",
-            property_address="999 Listing Ave, Nashville, TN 37205",
+            property_address="123 Main St, Nashville, TN 37201",
         )
-        assert lead_data["address"] == "999 Listing Ave, Nashville, TN 37205"
+        assert lead_data["address"] == "123 Main St, Nashville, TN 37201"
 
     asyncio.run(_run())
 

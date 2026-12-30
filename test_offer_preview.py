@@ -182,6 +182,11 @@ class MockDB:
             if "AND organization_id" in q and agent.get("organization_id") != params[1]:
                 return None
             return dict(agent)
+        if "SELECT kanban_stage FROM leads WHERE id = $1 AND deleted_at IS NULL FOR UPDATE" in q:
+            lead = self.leads.get(params[0])
+            if not lead or lead.get("deleted_at") is not None:
+                return None
+            return {"kanban_stage": lead.get("kanban_stage")}
         # existing-lead match by owner email/name (agents fallback)
         if "SELECT * FROM leads WHERE (owner_email = $1 OR owner_name = $2)" in q:
             email, name = params[0], params[1]
@@ -353,6 +358,15 @@ class OfferSendDB(MockDB):
             if lead:
                 lead["kanban_stage"] = "Offer Submitted"
                 lead["documenso_document_id"] = params[1]
+                lead["offer_sent_at"] = params[0]
+                lead["offer_submitted_at"] = params[0]
+                lead["updated_at"] = params[0]
+            return "UPDATE 1"
+        if q.startswith("UPDATE leads SET updated_at = $1, documenso_document_id"):
+            lead = self.leads.get(params[3])
+            if lead:
+                lead["documenso_document_id"] = params[1]
+                lead["offer_price"] = params[2]
                 lead["offer_sent_at"] = params[0]
                 lead["offer_submitted_at"] = params[0]
                 lead["updated_at"] = params[0]
@@ -1025,6 +1039,92 @@ def test_send_offer_stale_ownership_blocks_provider_dispatch():
             assert exc.status_code == 403
         assert documenso.calls == []
         assert db.leads["lead-1"]["kanban_stage"] == "Ingested"
+
+    asyncio.run(_run())
+
+
+def test_send_offer_permission_revoked_during_render_blocks_provider():
+    class RevokeGenerator(FakeGenerator):
+        def __init__(self, db):
+            super().__init__()
+            self.db = db
+
+        def generate_pdf_bytes(self, html_content: str) -> bytes:
+            self.db.operators["op-1"]["can_send_official_offers"] = 0
+            return PDF_BYTES
+
+    async def _run():
+        from documenso.service import OfferError
+        db = OfferSendDB()
+        db.add_operator("op-1", "alice", role="employee", org_id="org-1")
+        db.operators["op-1"]["can_send_official_offers"] = 1
+        db.add_lead("lead-1", org_id="org-1", address="100 Correct St")
+        db.leads["lead-1"]["opportunity_owner_operator_id"] = "op-1"
+        db.leads["lead-1"]["assigned_representative_id"] = "op-1"
+        documenso = RecordingDocumensoService()
+        service = OfferService(db, documenso_svc=documenso, generator=RevokeGenerator(db))
+        req = SendOfferRequest(
+            prospect_or_lead_id="lead-1",
+            dialer_source="prospects",
+            purchase_price=150000.0,
+            seller_name="John Smith",
+            seller_email="seller@example.com",
+        )
+        try:
+            await service.send_offer(req, organization_id="org-1", operator_id="op-1")
+            raise AssertionError("revoked permission must block dispatch")
+        except OfferError as exc:
+            assert exc.status_code == 403
+        assert documenso.calls == []
+        assert db.leads["lead-1"]["kanban_stage"] == "Ingested"
+
+    asyncio.run(_run())
+
+
+def test_send_offer_advanced_stage_never_regresses_and_address_change_blocks():
+    async def _run():
+        from documenso.service import OfferError
+        db = OfferSendDB()
+        db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+        db.add_lead("lead-1", org_id="org-1", address="100 Correct St")
+        db.leads["lead-1"]["kanban_stage"] = "Under Contract"
+        documenso = RecordingDocumensoService()
+        service = OfferService(db, documenso_svc=documenso, generator=FakeGenerator())
+        req = SendOfferRequest(
+            prospect_or_lead_id="lead-1",
+            dialer_source="prospects",
+            purchase_price=150000.0,
+            seller_name="John Smith",
+            seller_email="seller@example.com",
+        )
+        await service.send_offer(req, organization_id="org-1", operator_id="op-1")
+        assert len(documenso.calls) == 1
+        assert db.leads["lead-1"]["kanban_stage"] == "Under Contract"
+
+        # Concurrent lead-address change during render fails closed at dispatch.
+        db2 = OfferSendDB()
+        db2.add_operator("op-2", "alice", role="admin", org_id="org-1")
+        db2.add_lead("lead-2", org_id="org-1", address="100 Correct St")
+        doc2 = RecordingDocumensoService()
+
+        class AddressChangeGenerator(FakeGenerator):
+            def generate_pdf_bytes(self, html_content: str) -> bytes:
+                db2.leads["lead-2"]["address"] = "999 Different St"
+                return PDF_BYTES
+
+        service2 = OfferService(db2, documenso_svc=doc2, generator=AddressChangeGenerator())
+        req2 = SendOfferRequest(
+            prospect_or_lead_id="lead-2", dialer_source="prospects",
+            purchase_price=150000.0, seller_name="John Smith",
+            seller_email="seller@example.com",
+        )
+        try:
+            await service2.send_offer(req2, organization_id="org-1", operator_id="op-2")
+            raise AssertionError("address change must block dispatch")
+        except OfferError as exc:
+            assert exc.status_code == 409
+        assert doc2.calls == []
+        assert db2.leads["lead-2"]["kanban_stage"] == "Ingested"
 
     asyncio.run(_run())
 

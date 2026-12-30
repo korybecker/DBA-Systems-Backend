@@ -861,7 +861,7 @@ class InventoryService:
             lock_param = idx
             params.extend([target, now, to_allocate])
             opportunity_sync_sql = (
-                f", opportunity_owner_operator_id = CASE WHEN c.agent_id IS NULL "
+                f", opportunity_owner_operator_id = CASE WHEN c.agent_id IS NULL AND COALESCE(c.opportunity_reassignment_required, 0) = 0 "
                 f"THEN ${lock_param} ELSE c.opportunity_owner_operator_id END"
                 if domain == "lead" else ""
             )
@@ -1463,7 +1463,7 @@ class InventoryService:
                 limit_param = pidx + 2
                 params.extend([target, now, share])
                 opportunity_sync_sql = (
-                    f", opportunity_owner_operator_id = CASE WHEN c.agent_id IS NULL "
+                    f", opportunity_owner_operator_id = CASE WHEN c.agent_id IS NULL AND COALESCE(c.opportunity_reassignment_required, 0) = 0 "
                     f"THEN ${owner_param} ELSE c.opportunity_owner_operator_id END"
                     if domain == "lead" else ""
                 )

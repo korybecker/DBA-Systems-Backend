@@ -25,7 +25,7 @@ from core.storage import R2Storage, get_storage
 from documents.schemas import TEMPLATE_KEY_TO_DEAL_TYPE
 from core.lead_events import record_initial_stage
 from core.contributions import record_contribution
-from leads.constants import DRAFT_SENT_ADVANCEABLE_STAGES
+from leads.constants import DRAFT_SENT_ADVANCEABLE_STAGES, STAGE_ORDER
 from loi.generator import LOIGenerator
 from resend.service import ResendService
 from .schemas import DraftOfferRequest, PreviewOfferRequest, SendOfferRequest
@@ -472,6 +472,10 @@ class OfferService:
             )
         return dict(row)
 
+    @staticmethod
+    def _norm_address(value: Optional[str]) -> str:
+        return " ".join(str(value or "").strip().lower().split())
+
     async def _authorize_offer_dispatch(
         self,
         *,
@@ -481,19 +485,55 @@ class OfferService:
         lead_id: Optional[str] = None,
         lead: Optional[dict] = None,
         agent_id: Optional[str] = None,
+        dialer_source: Optional[str] = None,
+        require_lead: bool = False,
+        expected_address: Optional[str] = None,
+        executor=None,
     ) -> dict:
-        """Authorize draft/official offer dispatch against LIVE state.
-
-        - Admin: allowed within organization (training gate preserved).
-        - Manager: allowed within team/opportunity scope; unowned/manual
-          entries preserve existing manager capability.
-        - Employee: requires the explicit capability for the exact dispatch
-          action AND must be authorized for the opportunity (owner/context),
-          never merely because of a descriptive role preset.
-        """
+        """Authorize draft/official offer dispatch against LIVE state."""
+        db = executor or self.db
         op = await self._live_offer_operator(operator_ref, organization_id)
         role = op.get("role")
         actor_id = op["id"]
+
+        # Resolve current opportunity context from fresh row(s) — fail closed
+        # when a previously resolved linked opportunity is missing/deleted/org.
+        if lead_id and lead is None:
+            lead = await db.fetchrow(
+                "SELECT * FROM leads WHERE id = $1 AND deleted_at IS NULL"
+                + (" AND organization_id = $2" if organization_id else ""),
+                *([lead_id, organization_id] if organization_id else [lead_id]),
+            )
+            lead = dict(lead) if lead else None
+            if lead is None:
+                raise OfferError(
+                    status_code=403,
+                    detail="Linked opportunity is no longer available for offer dispatch.",
+                )
+        if require_lead and lead is None:
+            raise OfferError(
+                status_code=403,
+                detail="Linked opportunity is no longer available for offer dispatch.",
+            )
+        if lead is not None and organization_id and lead.get("organization_id") != organization_id:
+            raise OfferError(status_code=403, detail="Opportunity does not belong to this organization.")
+        if lead is not None and expected_address is not None and lead.get("address"):
+            if self._norm_address(lead.get("address")) != self._norm_address(expected_address):
+                raise OfferError(
+                    status_code=409,
+                    detail="The linked opportunity's property address changed during dispatch. Refresh and select the exact property.",
+                )
+
+        agent_owner = None
+        linked_agent_id = agent_id or (lead.get("agent_id") if lead else None)
+        if linked_agent_id:
+            agent_row = await db.fetchrow(
+                "SELECT owner_operator_id FROM agents WHERE id = $1 AND deleted_at IS NULL"
+                + (" AND organization_id = $2" if organization_id else ""),
+                *([linked_agent_id, organization_id] if organization_id else [linked_agent_id]),
+            )
+            agent_owner = agent_row.get("owner_operator_id") if agent_row else None
+
         if role == "admin":
             return op
 
@@ -508,26 +548,31 @@ class OfferService:
                     detail=f"Employee account lacks the explicit {label} permission. Ask an administrator to grant it.",
                 )
 
-        # Resolve current opportunity context from fresh row(s).
-        if lead_id and lead is None:
-            lead = await self.db.fetchrow(
-                "SELECT * FROM leads WHERE id = $1 AND deleted_at IS NULL"
-                + (" AND organization_id = $2" if organization_id else ""),
-                *([lead_id, organization_id] if organization_id else [lead_id]),
+        # Domain access enforcement (admin bypasses; managers/employees need
+        # the matching dialer domain capability for the resolved opportunity).
+        domain = (
+            "agent"
+            if (lead is not None and lead.get("agent_id")) or (lead is None and dialer_source == "agents")
+            else "lead"
+        )
+        required_domain_flag = "agent_dialer_access" if domain == "agent" else "prospect_dialer_access"
+        if not op.get(required_domain_flag):
+            raise OfferError(
+                status_code=403,
+                detail=(
+                    "You do not have the required domain access for this offer "
+                    f"({'agent' if domain == 'agent' else 'seller/prospect'} domain)."
+                ),
             )
-            lead = dict(lead) if lead else None
-        if lead is not None and organization_id and lead.get("organization_id") != organization_id:
-            raise OfferError(status_code=403, detail="Opportunity does not belong to this organization.")
 
-        agent_owner = None
-        linked_agent_id = agent_id or (lead.get("agent_id") if lead else None)
-        if linked_agent_id:
-            agent_row = await self.db.fetchrow(
-                "SELECT owner_operator_id FROM agents WHERE id = $1 AND deleted_at IS NULL"
-                + (" AND organization_id = $2" if organization_id else ""),
-                *([linked_agent_id, organization_id] if organization_id else [linked_agent_id]),
+        reassignment_required = bool(
+            lead is not None and int(lead.get("opportunity_reassignment_required") or 0) == 1
+        )
+        if reassignment_required and role == "employee":
+            raise OfferError(
+                status_code=403,
+                detail="This opportunity requires authorized management reassignment before offer dispatch.",
             )
-            agent_owner = agent_row.get("owner_operator_id") if agent_row else None
 
         primary_owner = None
         if lead is not None:
@@ -536,8 +581,19 @@ class OfferService:
                 primary_owner = lead.get("assigned_representative_id")
             if not primary_owner and lead.get("agent_id"):
                 primary_owner = agent_owner
+            if reassignment_required and not primary_owner:
+                primary_owner = lead.get("assigned_representative_id") or agent_owner
+        elif agent_owner:
+            # Agent-only resolution/new-property creation: the independent
+            # agent relationship owner is the authorization context.
+            primary_owner = agent_owner
 
         if role == "manager":
+            if reassignment_required and not primary_owner:
+                raise OfferError(
+                    status_code=403,
+                    detail="This opportunity requires administrator resolution of management reassignment.",
+                )
             if primary_owner:
                 scoped = await get_scoped_operator_ids(
                     {
@@ -545,7 +601,7 @@ class OfferService:
                         "operator_id": actor_id,
                         "organization_id": op.get("organization_id"),
                     },
-                    self.db,
+                    db,
                 )
                 if scoped is not None and primary_owner not in scoped:
                     raise OfferError(
@@ -571,6 +627,9 @@ class OfferService:
         action: str,
         lead_id: Optional[str],
         agent_id: Optional[str] = None,
+        dialer_source: Optional[str] = None,
+        expected_address: Optional[str] = None,
+        executor=None,
     ) -> None:
         await self._authorize_offer_dispatch(
             operator_ref=operator_ref,
@@ -578,6 +637,10 @@ class OfferService:
             action=action,
             lead_id=lead_id,
             agent_id=agent_id,
+            dialer_source=dialer_source,
+            require_lead=bool(lead_id),
+            expected_address=expected_address,
+            executor=executor,
         )
 
     async def _find_agent_property_lead(
@@ -666,6 +729,7 @@ class OfferService:
                     operator_ref=operator_ref,
                     organization_id=organization_id,
                     action=offer_action,
+                    dialer_source=dialer_source,
                 )
             return None, {"address": property_address or "Property Address"}, contract_type
 
@@ -680,6 +744,13 @@ class OfferService:
             if lead:
                 lead_id = str(lead['id'])
                 lead_data = dict(lead)
+                if property_address and lead_data.get("address") and (
+                    self._norm_address(lead_data["address"]) != self._norm_address(property_address)
+                ):
+                    raise OfferError(
+                        status_code=409,
+                        detail="The supplied property address contradicts the selected opportunity. Select the exact property/lead or correct the lead address explicitly.",
+                    )
                 if lead.get('agent_id'):
                     agent = await db.fetchrow(
                         "SELECT * FROM agents WHERE id = $1 AND deleted_at IS NULL"
@@ -693,6 +764,7 @@ class OfferService:
                         action=offer_action,
                         lead=lead_data,
                         agent_id=lead.get('agent_id'),
+                        dialer_source=dialer_source,
                     )
                 if seller_email and not lead.get('owner_email'):
                     await db.execute(
@@ -724,6 +796,7 @@ class OfferService:
                             action=offer_action,
                             lead=lead_data,
                             agent_id=agent['id'],
+                            dialer_source=dialer_source,
                         )
                     if seller_email and not lead_data.get('owner_email'):
                         await db.execute(
@@ -740,6 +813,7 @@ class OfferService:
                             action=offer_action,
                             lead=None,
                             agent_id=agent['id'],
+                            dialer_source=dialer_source,
                         )
                     new_lead_id = str(uuid.uuid4())
                     resolved_address = property_address or agent.get('office_address') or 'On-Market Listing'
@@ -765,6 +839,13 @@ class OfferService:
             if not lead:
                 raise OfferError(status_code=404, detail="Lead record not found")
             lead_data = dict(lead)
+            if property_address and lead_data.get("address") and (
+                self._norm_address(lead_data["address"]) != self._norm_address(property_address)
+            ):
+                raise OfferError(
+                    status_code=409,
+                    detail="The supplied property address contradicts the selected opportunity. Select the exact property/lead or correct the lead address explicitly.",
+                )
             if offer_action:
                 await self._authorize_offer_dispatch(
                     operator_ref=operator_ref,
@@ -772,6 +853,7 @@ class OfferService:
                     action=offer_action,
                     lead=lead_data,
                     agent_id=lead.get('agent_id'),
+                    dialer_source=dialer_source,
                 )
             if seller_email:
                 await db.execute("UPDATE leads SET owner_email = $1 WHERE id = $2", seller_email, entity_id)
@@ -780,9 +862,6 @@ class OfferService:
         if agent:
             lead_data.setdefault('agent_name', agent.get('full_name'))
             lead_data.setdefault('agent_email', _real_email_or_none(agent.get('email')))
-
-        if property_address:
-            lead_data['address'] = property_address
 
         return lead_id, lead_data, contract_type
 
@@ -832,6 +911,13 @@ class OfferService:
             if lead:
                 lead_id = str(lead['id'])
                 lead_data = dict(lead)
+                if property_address and lead_data.get("address") and (
+                    self._norm_address(lead_data["address"]) != self._norm_address(property_address)
+                ):
+                    raise OfferError(
+                        status_code=409,
+                        detail="The supplied property address contradicts the selected opportunity. Select the exact property/lead or correct the lead address explicitly.",
+                    )
                 if lead.get('agent_id'):
                     agent = await db.fetchrow(
                         "SELECT * FROM agents WHERE id = $1 AND deleted_at IS NULL"
@@ -877,6 +963,13 @@ class OfferService:
             if not lead:
                 raise OfferError(status_code=404, detail="Lead record not found")
             lead_data = dict(lead)
+            if property_address and lead_data.get("address") and (
+                self._norm_address(lead_data["address"]) != self._norm_address(property_address)
+            ):
+                raise OfferError(
+                    status_code=409,
+                    detail="The supplied property address contradicts the selected opportunity. Select the exact property/lead or correct the lead address explicitly.",
+                )
             # In-memory mirror of the send path's post-upsert context.
             if seller_email and not lead_data.get('owner_email'):
                 lead_data['owner_email'] = seller_email
@@ -886,11 +979,6 @@ class OfferService:
         if agent:
             lead_data.setdefault('agent_name', agent.get('full_name'))
             lead_data.setdefault('agent_email', _real_email_or_none(agent.get('email')))
-
-        # Subject property override (P3), mirroring resolve_lead_and_parties:
-        # an explicit property_address supersedes the record-derived address.
-        if property_address:
-            lead_data['address'] = property_address
 
         return lead_id, lead_data, contract_type
 
@@ -1351,6 +1439,16 @@ class OfferService:
         title = f"Draft — {lead_data.get('address') or lead_id or 'Manual Document'} (${req.purchase_price:,.0f})"
         idempotency_key = _dispatch_idempotency_key(lead_id, template_key, payload_json)
 
+        await self._authorize_dispatch_now(
+            operator_ref=operator_id or operator_username,
+            organization_id=organization_id,
+            action="draft",
+            lead_id=lead_id,
+            agent_id=lead_data.get("agent_id"),
+            dialer_source=req.dialer_source,
+            expected_address=lead_data.get("address") if lead_id else None,
+        )
+
         doc_id, existing_status, _existing_envelope = await self._reserve_document_dispatch(
             organization_id=organization_id,
             lead_id=lead_id,
@@ -1394,6 +1492,8 @@ class OfferService:
             action="draft",
             lead_id=lead_id,
             agent_id=lead_data.get("agent_id"),
+            dialer_source=req.dialer_source,
+            expected_address=lead_data.get("address") if lead_id else None,
         )
 
         # Dispatch the raw PDF as a Resend email attachment.
@@ -1444,8 +1544,18 @@ class OfferService:
         now_iso = now.isoformat()
         async with transaction(self.db) as conn:
             if lead_id:
+                await self._authorize_dispatch_now(
+                    operator_ref=operator_id or operator_username,
+                    organization_id=organization_id,
+                    action="draft",
+                    lead_id=lead_id,
+                    agent_id=lead_data.get("agent_id"),
+                    dialer_source=req.dialer_source,
+                    expected_address=lead_data.get("address"),
+                    executor=conn,
+                )
                 current = await conn.fetchrow(
-                    "SELECT kanban_stage FROM leads WHERE id = $1 AND deleted_at IS NULL",
+                    "SELECT kanban_stage FROM leads WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
                     lead_id,
                 )
                 if current is not None and current["kanban_stage"] in DRAFT_SENT_ADVANCEABLE_STAGES:
@@ -1593,6 +1703,8 @@ class OfferService:
             action="official",
             lead_id=lead_id,
             agent_id=lead_data.get("agent_id"),
+            dialer_source=req.dialer_source,
+            expected_address=lead_data.get("address") if lead_id else None,
         )
 
         doc_id, existing_status, existing_envelope = await self._reserve_document_dispatch(
@@ -1645,6 +1757,8 @@ class OfferService:
             action="official",
             lead_id=lead_id,
             agent_id=lead_data.get("agent_id"),
+            dialer_source=req.dialer_source,
+            expected_address=lead_data.get("address") if lead_id else None,
         )
 
         # Map the separated party variables explicitly — no overloaded recipient_*.
@@ -1670,27 +1784,62 @@ class OfferService:
         # lead/stage writes entirely.
         async with transaction(self.db) as conn:
             if lead_id:
-                current_stage = await conn.fetchval(
-                    "SELECT kanban_stage FROM leads WHERE id = $1", lead_id
+                # Final in-transaction revalidation + row lock: concurrent
+                # revocation/reassignment/address changes cannot advance the
+                # wrong lead or regress an advanced/terminal pipeline stage.
+                await self._authorize_dispatch_now(
+                    operator_ref=operator_id,
+                    organization_id=organization_id,
+                    action="official",
+                    lead_id=lead_id,
+                    agent_id=lead_data.get("agent_id"),
+                    dialer_source=req.dialer_source,
+                    expected_address=lead_data.get("address"),
+                    executor=conn,
+                )
+                lead_lock = await conn.fetchrow(
+                    "SELECT kanban_stage FROM leads WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+                    lead_id,
+                )
+                if lead_lock is None:
+                    raise OfferError(
+                        status_code=403,
+                        detail="Linked opportunity is no longer available for offer dispatch.",
+                    )
+                current_stage = lead_lock["kanban_stage"]
+                advance_to_offer = bool(
+                    current_stage in STAGE_ORDER
+                    and STAGE_ORDER.index(current_stage) <= STAGE_ORDER.index("Offer Submitted")
                 )
 
-                await conn.execute("""
-                    UPDATE leads
-                    SET kanban_stage = 'Offer Submitted',
-                        updated_at = $1,
-                        documenso_document_id = $2,
-                        offer_price = $3,
-                        offer_sent_at = $1,
-                        offer_submitted_at = COALESCE(offer_submitted_at, $1)
-                    WHERE id = $4
-                """, now_iso, document_id, int(round(req.purchase_price * 100)), lead_id)
-
-                # Funnel audit trail — only record actual transitions (operator-driven)
-                if current_stage and current_stage != "Offer Submitted":
+                if advance_to_offer:
                     await conn.execute("""
-                        INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
-                        VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
-                    """, str(uuid.uuid4()), lead_id, current_stage, operator_id, now_iso)
+                        UPDATE leads
+                        SET kanban_stage = 'Offer Submitted',
+                            updated_at = $1,
+                            documenso_document_id = $2,
+                            offer_price = $3,
+                            offer_sent_at = $1,
+                            offer_submitted_at = COALESCE(offer_submitted_at, $1)
+                        WHERE id = $4
+                    """, now_iso, document_id, int(round(req.purchase_price * 100)), lead_id)
+                    if current_stage != "Offer Submitted":
+                        await conn.execute("""
+                            INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                            VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
+                        """, str(uuid.uuid4()), lead_id, current_stage, operator_id, now_iso)
+                else:
+                    # Advanced/terminal stage (e.g. Under Contract, Sent to
+                    # Buyers) or non-canonical stage: never regress.
+                    await conn.execute("""
+                        UPDATE leads
+                        SET updated_at = $1,
+                            documenso_document_id = $2,
+                            offer_price = $3,
+                            offer_sent_at = $1,
+                            offer_submitted_at = COALESCE(offer_submitted_at, $1)
+                        WHERE id = $4
+                    """, now_iso, document_id, int(round(req.purchase_price * 100)), lead_id)
 
             await conn.execute(
                 "UPDATE documents SET status = $2, documenso_document_id = $3, updated_at = $4 WHERE id = $1",

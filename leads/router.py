@@ -501,12 +501,28 @@ async def list_leads(
             assigned_rep_filter = rep_value
 
     opportunity_owner_filter = None
+    needs_reassignment_scope_ids = None
     if isinstance(opportunity_owner, str) and opportunity_owner:
         owner_value = opportunity_owner.strip()
         if owner_value in ("mine", "me"):
             opportunity_owner_filter = current_user.get("operator_id")
         elif owner_value == "unassigned":
             opportunity_owner_filter = "__unassigned__"
+        elif owner_value in ("needs_reassignment", "reassignment_required"):
+            if current_user.get("role") not in ("admin", "manager"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=create_problem_detail(
+                        status_code=403,
+                        error_type="https://dba-system.example.com/errors/forbidden",
+                        title="Forbidden",
+                        detail="Only managers and administrators can filter opportunities requiring management reassignment.",
+                        instance=request.url.path,
+                    ),
+                )
+            opportunity_owner_filter = "__needs_reassignment__"
+            scoped_ids = await get_scoped_operator_ids(current_user, get_db(request))
+            needs_reassignment_scope_ids = scoped_ids
         else:
             scoped_ids = await get_scoped_operator_ids(current_user, get_db(request))
             if scoped_ids is not None and owner_value not in scoped_ids:
@@ -533,6 +549,7 @@ async def list_leads(
         assigned_representative_id=assigned_rep_filter,
         acquisition_method=acquisition_method if isinstance(acquisition_method, str) else None,
         opportunity_owner_operator_id=opportunity_owner_filter,
+        needs_reassignment_scope_ids=needs_reassignment_scope_ids,
     )
 
     # Calculate pages
@@ -582,13 +599,29 @@ async def _require_opportunity_progression_access(
         )
     if not lead:
         return
-    owner = lead.get("opportunity_owner_operator_id")
-    if not owner:
-        return
     role = current_user.get("role")
     if role == "admin":
         return
     scoped = await get_scoped_operator_ids(current_user, get_db(request))
+    if int(lead.get("opportunity_reassignment_required") or 0) == 1:
+        # Durable management-reassignment state: never ordinary unassigned.
+        # Employees (including the prior owner) are blocked; scoped managers
+        # may progress/manage the record until management resolves ownership.
+        if role != "manager" or scoped is None:
+            raise _opportunity_progression_forbidden(request, lead_id)
+        anchor = lead.get("assigned_representative_id")
+        if not anchor and lead.get("agent_id"):
+            agent_row = await get_db(request).fetchrow(
+                "SELECT owner_operator_id FROM agents WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+                lead["agent_id"], current_user.get("organization_id"),
+            )
+            anchor = agent_row["owner_operator_id"] if agent_row else None
+        if anchor and anchor in scoped:
+            return
+        raise _opportunity_progression_forbidden(request, lead_id)
+    owner = lead.get("opportunity_owner_operator_id")
+    if not owner:
+        return
     if scoped is None or owner in scoped:
         return
     raise _opportunity_progression_forbidden(request, lead_id)

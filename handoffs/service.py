@@ -27,6 +27,7 @@ from core.training import is_training_restricted
 from commitments.service import sync_sms_commitments_for_event
 from events.schemas import CreateEventRequest
 from events.service import EventService
+from inventory.eligibility import ENTITY_CONFIG, worked_sql
 from handoffs.schemas import (
     HandoffCreateRequest,
     OpportunityManagerAssignRequest,
@@ -305,32 +306,95 @@ class HandoffService:
         )
 
     async def _has_active_reservation_or_call(self, executor, lead: dict) -> bool:
-        """Phase 3 protection: do not self-claim a contact on an active call or reservation."""
+        """Phase 3 protection: canonical normalized phone-key reservations
+        (including cross-contact reservations) and active call sessions."""
         lead_id = lead["id"]
         org = lead["organization_id"]
+        phone_key = lead.get("owner_phone_key")
         row = await executor.fetchrow(
             """
             SELECT
               EXISTS (
                 SELECT 1 FROM active_call_sessions acs
-                WHERE acs.organization_id = $1 AND acs.status = 'active'
-                  AND acs.deleted_at IS NULL AND acs.lead_id = $2
+                WHERE acs.status = 'active' AND acs.deleted_at IS NULL
+                  AND acs.lead_id = $1
+                  AND (acs.organization_id IS NULL OR acs.organization_id = $2)
               ) AS active_call,
               EXISTS (
                 SELECT 1 FROM contact_reservations cr
-                WHERE cr.organization_id = $1
-                  AND cr.status = 'active'
-                  AND cr.released_at IS NULL
-                  AND cr.expires_at > $4
+                WHERE cr.status = 'active' AND cr.expires_at > $4
+                  AND (cr.organization_id IS NULL OR cr.organization_id = $2)
                   AND (
-                    (cr.entity_type = 'lead' AND cr.entity_id = $2)
-                    OR (cr.phone_key IS NOT NULL AND cr.phone_key = $3)
+                    (cr.entity_type = 'lead' AND cr.entity_id = $1)
+                    OR (
+                      $3::TEXT IS NOT NULL AND $3::TEXT <> ''
+                      AND cr.phone_key IS NOT NULL AND cr.phone_key <> ''
+                      AND cr.phone_key = $3
+                    )
                   )
               ) AS active_reservation
             """,
-            org, lead_id, lead.get("owner_phone"), _now_iso(),
+            lead_id, org, phone_key, _now_iso(),
         )
         return bool(row and (row.get("active_call") or row.get("active_reservation")))
+
+    async def _acquire_target_allocation_lock(self, executor, operator_id: Optional[str]) -> None:
+        """Serialize unworked seller ownership transfers with Phase 3
+        allocation for the target representative (same advisory key)."""
+        if not operator_id:
+            return
+        await executor.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1))", operator_id
+        )
+
+    async def _enforce_unworked_allocation_capacity(
+        self,
+        executor,
+        *,
+        lead: dict,
+        target_operator_id: Optional[str],
+        organization_id: str,
+    ) -> None:
+        """Apply existing Phase 3 allocation capacity to unworked seller
+        transfers. Agent-linked property opportunities are independent of the
+        cold seller allocation cap; worked opportunities do not consume it."""
+        if not target_operator_id or lead.get("agent_id"):
+            return
+        if self._is_cold_lead(lead) and not lead.get("assigned_representative_id"):
+            # Handled by the untouched-shared-inventory guards.
+            pass
+        is_worked = await executor.fetchval(
+            f"SELECT {worked_sql('lead', 'l')} FROM leads l WHERE l.id = $1",
+            lead["id"],
+        )
+        if is_worked:
+            return
+        org = organization_id or lead["organization_id"]
+        cap_row = await executor.fetchrow(
+            "SELECT default_allocation_cap FROM organizations WHERE id = $1", org
+        )
+        cap = int((cap_row or {}).get("default_allocation_cap") or 100)
+        active_unworked = 0
+        for entity in ("agent", "buyer", "lead"):
+            cfg = ENTITY_CONFIG[entity]
+            count = await executor.fetchval(
+                f"""
+                SELECT COUNT(*)
+                FROM work_allocations wa
+                JOIN {cfg['table']} c ON c.id = wa.entity_id
+                WHERE wa.entity_type = $1 AND wa.allocated_to_operator_id = $3
+                  AND wa.state = 'active' AND c.deleted_at IS NULL
+                  AND c.organization_id = $2
+                  AND (wa.organization_id = $2 OR wa.organization_id IS NULL)
+                  AND NOT {worked_sql(entity, 'c')}
+                """,
+                entity, org, target_operator_id,
+            )
+            active_unworked += int(count or 0)
+        if active_unworked >= cap:
+            raise HandoffConflict(
+                f"Allocation cap reached for the receiving representative ({active_unworked}/{cap} active unworked)."
+            )
 
     async def _progression_locked(self, executor, lead: dict) -> bool:
         if lead.get("contract_signed_at"):
@@ -904,6 +968,10 @@ class HandoffService:
                     raise HandoffForbidden(
                         "Only the current responsible representative (or their manager/admin) may initiate a handoff for this opportunity."
                     )
+                if int(lead.get("opportunity_reassignment_required") or 0) == 1:
+                    raise HandoffConflict(
+                        "This opportunity requires authorized management reassignment before a handoff can be initiated."
+                    )
                 recipient = await self._require_eligible_operator(conn, data.to_operator_id, org)
                 if recipient["id"] == actor_id:
                     raise HandoffValidation("You cannot hand off an opportunity to yourself.")
@@ -938,6 +1006,10 @@ class HandoffService:
                 ) = await self._previous_responsible_context(
                     conn, lead, actor_id, current_user.get("role")
                 )
+                if self._is_cold_lead(lead) and previous_responsible is None:
+                    raise HandoffForbidden(
+                        "Untouched shared inventory must be allocated through Shared Inventory rather than handed off."
+                    )
                 accountable_id = previous_responsible or actor_id
 
                 appointment_id = data.appointment_id
@@ -1126,12 +1198,19 @@ class HandoffService:
         actor_id = current_user.get("operator_id")
         notify: list[tuple[str, dict]] = []
         async with transaction(self.db) as conn:
+            # Lock order: target representative advisory lock before the lead
+            # row (same order as Phase 3 inventory allocation).
+            await self._acquire_target_allocation_lock(conn, actor_id)
             await self._require_actor_eligible(conn, current_user, org)
             lead, handoff = await self._load_for_transition(conn, handoff_id, org)
             if handoff["status"] != "pending":
                 raise HandoffConflict("Only a pending handoff can be accepted (it may already be resolved).")
             if handoff["to_operator_id"] != actor_id:
                 raise HandoffForbidden("Only the intended recipient may accept this handoff.")
+            if int(lead.get("opportunity_reassignment_required") or 0) == 1:
+                raise HandoffConflict(
+                    "This opportunity requires authorized management reassignment; a pending handoff cannot accept it."
+                )
             current_effective_owner = self._effective_opportunity_owner(lead)
             expected_owner = handoff.get("expected_opportunity_owner_operator_id")
             if expected_owner is None and handoff.get("previous_responsible_operator_id"):
@@ -1139,6 +1218,14 @@ class HandoffService:
             if expected_owner != current_effective_owner:
                 raise HandoffConflict(
                     "Opportunity responsibility changed after this handoff was created. Refresh and coordinate with a manager."
+                )
+            if (
+                self._is_cold_lead(lead)
+                and current_effective_owner is None
+                and handoff.get("previous_responsible_operator_id") is None
+            ):
+                raise HandoffConflict(
+                    "Untouched shared inventory cannot be assigned through handoff acceptance; use Shared Inventory allocation."
                 )
             if handoff.get("transfer_relationship") and handoff.get(
                 "expected_relationship_owner_operator_id"
@@ -1150,6 +1237,13 @@ class HandoffService:
                 raise HandoffConflict(
                     "This opportunity has reached contract/deal progression; an authorized manager must reassign responsibility."
                 )
+            if await self._has_active_reservation_or_call(conn, lead):
+                raise HandoffConflict(
+                    "This contact is on an active call or reservation; retry acceptance after it ends."
+                )
+            await self._enforce_unworked_allocation_capacity(
+                conn, lead=lead, target_operator_id=actor_id, organization_id=org
+            )
             now = _now_iso()
             await self._update_opportunity_owner(
                 conn,
@@ -1181,6 +1275,7 @@ class HandoffService:
                 )
                 relationship_transferred = True
             appointment_skipped = False
+            appointment_transferred = False
             appt = None
             if handoff.get("appointment_id"):
                 appt = await conn.fetchrow(
@@ -1192,6 +1287,7 @@ class HandoffService:
                     expected_assignee = handoff.get("expected_appointment_assignee_operator_id")
                     current_assignee = appt.get("assigned_operator_id")
                     if current_assignee in (expected_assignee, None) and current_assignee != actor_id:
+                        appointment_transferred = True
                         await conn.execute(
                             """
                             UPDATE events
@@ -1229,11 +1325,14 @@ class HandoffService:
                 """
                 UPDATE opportunity_handoffs
                    SET status = 'accepted', accepted_at = $1, closed_at = $1,
-                       management_reassignment_needed = 0, updated_at = $1
+                       management_reassignment_needed = 0,
+                       appointment_transferred_on_accept = $3,
+                       updated_at = $1
                  WHERE id = $2 AND status = 'pending'
                 """,
                 now,
                 handoff_id,
+                1 if appointment_transferred else 0,
             )
             if _status_rowcount(updated) <= 0:
                 raise HandoffConflict("This handoff was already resolved concurrently.")
@@ -1430,6 +1529,25 @@ class HandoffService:
         actor_id = current_user.get("operator_id")
         meta: dict[str, Any] = {}
         async with transaction(self.db) as conn:
+            pre = await conn.fetchrow(
+                """
+                SELECT previous_responsible_operator_id, previous_opportunity_owner_operator_id,
+                       from_operator_id, initiated_by_operator_id
+                FROM opportunity_handoffs WHERE id = $1 AND organization_id = $2
+                """,
+                handoff_id, org,
+            )
+            if pre:
+                pre_prev = (
+                    pre.get("previous_responsible_operator_id")
+                    or pre.get("previous_opportunity_owner_operator_id")
+                    or (
+                        pre.get("from_operator_id")
+                        if pre.get("initiated_by_operator_id") == pre.get("from_operator_id")
+                        else None
+                    )
+                )
+                await self._acquire_target_allocation_lock(conn, pre_prev)
             await self._require_actor_eligible(conn, current_user, org)
             lead, handoff = await self._load_for_transition(conn, handoff_id, org)
             if handoff["status"] != "accepted":
@@ -1443,6 +1561,10 @@ class HandoffService:
             if await self._progression_locked(conn, lead):
                 raise HandoffConflict(
                     "This opportunity has reached contract/deal progression; returning is disabled. Ask a manager to reassign responsibility."
+                )
+            if await self._has_active_reservation_or_call(conn, lead):
+                raise HandoffConflict(
+                    "This contact is on an active call or reservation; retry return after it ends."
                 )
             now = _now_iso()
             # Restore recorded original ownership context, NOT the action
@@ -1469,6 +1591,10 @@ class HandoffService:
             management_needed = restored_to is None
             relationship_restored = False
             relationship_management_needed = False
+            if restored_to:
+                await self._enforce_unworked_allocation_capacity(
+                    conn, lead=lead, target_operator_id=restored_to, organization_id=org
+                )
 
             await self._update_opportunity_owner(
                 conn,
@@ -1537,7 +1663,11 @@ class HandoffService:
             # eligible owner exists. Completed/terminal/unrelated appointments
             # are never touched.
             moved_appointments: list[str] = []
-            if restored_to and handoff.get("appointment_id"):
+            if (
+                restored_to
+                and handoff.get("appointment_id")
+                and int(handoff.get("appointment_transferred_on_accept") or 0) == 1
+            ):
                 moved_appointments = await self._transfer_pending_appointments(
                     conn,
                     lead_id=lead["id"],
@@ -1656,6 +1786,8 @@ class HandoffService:
         role = current_user.get("role")
         notification: dict[str, Any] = {}
         async with transaction(self.db) as conn:
+            # Lock order: target representative advisory lock before lead row.
+            await self._acquire_target_allocation_lock(conn, to_operator_id)
             lead, handoff = await self._load_for_transition(conn, handoff_id, org)
             if handoff["status"] not in ("pending", "accepted"):
                 raise HandoffConflict("Only pending or accepted handoffs can be reassigned.")
@@ -1747,8 +1879,9 @@ class HandoffService:
                         initiated_by_operator_id,
                         previous_opportunity_owner_operator_id,
                         previous_relationship_owner_operator_id,
-                        previous_responsible_operator_id
-                    ) VALUES ($1,$2,$3,'pending',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13,$14,$15,$16,$17,$18)
+                        previous_responsible_operator_id,
+                        retargeted_from_handoff_id
+                    ) VALUES ($1,$2,$3,'pending',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13,$14,$15,$16,$17,$18,$19)
                     """,
                     new_id,
                     org,
@@ -1768,6 +1901,7 @@ class HandoffService:
                     handoff.get("previous_opportunity_owner_operator_id"),
                     handoff.get("previous_relationship_owner_operator_id"),
                     handoff.get("previous_responsible_operator_id"),
+                    handoff_id,
                 )
                 await self._record_handoff_event(
                     conn,
@@ -1798,6 +1932,13 @@ class HandoffService:
                     raise HandoffConflict(
                         "Opportunity responsibility changed after acceptance; refresh and use the current responsible representative."
                     )
+                if await self._has_active_reservation_or_call(conn, lead):
+                    raise HandoffConflict(
+                        "This contact is on an active call or reservation; retry reassignment after it ends."
+                    )
+                await self._enforce_unworked_allocation_capacity(
+                    conn, lead=lead, target_operator_id=recipient["id"], organization_id=org
+                )
                 await self._update_opportunity_owner(
                     conn,
                     lead=lead,
@@ -1829,7 +1970,10 @@ class HandoffService:
                         sync_opportunity_owner=False,
                     )
                 moved: list[str] = []
-                if handoff.get("appointment_id"):
+                if (
+                    handoff.get("appointment_id")
+                    and int(handoff.get("appointment_transferred_on_accept") or 0) == 1
+                ):
                     moved = await self._transfer_pending_appointments(
                         conn,
                         lead_id=lead["id"],
@@ -1912,8 +2056,13 @@ class HandoffService:
         org = current_user.get("organization_id")
         actor_id = current_user.get("operator_id")
         async with transaction(self.db) as conn:
+            await self._acquire_target_allocation_lock(conn, actor_id)
             await self._require_actor_eligible(conn, current_user, org)
             lead = await self._fetch_lead(conn, lead_id, org, for_update=True)
+            if int(lead.get("opportunity_reassignment_required") or 0) == 1:
+                raise HandoffConflict(
+                    "This opportunity requires authorized management reassignment and cannot be self-assigned."
+                )
             effective_owner = self._effective_opportunity_owner(lead)
             if effective_owner not in (None, actor_id):
                 raise HandoffForbidden(
@@ -1940,6 +2089,10 @@ class HandoffService:
             if await self._has_active_reservation_or_call(conn, lead):
                 raise HandoffConflict(
                     "This contact is on an active call or reservation and cannot be self-assigned right now."
+                )
+            if lead.get("acquisition_method") != "manual_entry":
+                await self._enforce_unworked_allocation_capacity(
+                    conn, lead=lead, target_operator_id=actor_id, organization_id=org
                 )
             now = _now_iso()
             changed = False
@@ -1996,7 +2149,13 @@ class HandoffService:
             raise HandoffForbidden("Only a manager or administrator may directly assign opportunity responsibility.")
         notification: dict[str, Any] = {}
         async with transaction(self.db) as conn:
+            # Lock order: target representative advisory lock before lead row.
+            await self._acquire_target_allocation_lock(conn, data.to_operator_id)
             lead = await self._fetch_lead(conn, lead_id, org, for_update=True)
+            if await self._has_active_reservation_or_call(conn, lead):
+                raise HandoffConflict(
+                    "This contact is on an active call or reservation; retry reassignment after it ends."
+                )
             current_owner = self._effective_opportunity_owner(lead)
             managed_context = await self._managed_context_operator(conn, lead)
             if current_owner is None and managed_context is None and self._is_cold_lead(lead):
@@ -2017,6 +2176,9 @@ class HandoffService:
                     )
             if recipient["id"] == current_owner:
                 raise HandoffValidation("The selected operator is already responsible for this opportunity.")
+            await self._enforce_unworked_allocation_capacity(
+                conn, lead=lead, target_operator_id=recipient["id"], organization_id=org
+            )
             pending = await conn.fetchrow(
                 "SELECT id FROM opportunity_handoffs WHERE lead_id = $1 AND status = 'pending' FOR UPDATE",
                 lead_id,
@@ -2101,7 +2263,11 @@ class HandoffService:
             appointment_previous_owner = current_owner or (
                 latest.get("to_operator_id") if latest else None
             )
-            if latest and latest.get("appointment_id"):
+            if (
+                latest
+                and latest.get("appointment_id")
+                and int(latest.get("appointment_transferred_on_accept") or 0) == 1
+            ):
                 moved = await self._transfer_pending_appointments(
                     conn,
                     lead_id=lead["id"],

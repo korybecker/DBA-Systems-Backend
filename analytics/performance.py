@@ -1403,10 +1403,13 @@ class PerformanceAnalyticsService:
                 handoff_recv_scope = " AND to_operator_id = ANY($4::text[])"
             orig_rows = await self.db.fetch(
                 f"""
-                SELECT h.id, h.lead_id, {handoff_origin_expr} AS originator_id, h.created_at
+                SELECT h.id, h.lead_id, {handoff_origin_expr} AS originator_id, h.created_at,
+                       (SELECT ev.id FROM opportunity_handoff_events ev
+                         WHERE ev.handoff_id = h.id AND ev.event_type = 'created'
+                         ORDER BY (ev.created_at)::timestamptz ASC, ev.id ASC LIMIT 1) AS created_event_id
                 FROM opportunity_handoffs h
                 WHERE h.organization_id = $1
-                  AND h.previous_handoff_id IS NULL
+                  AND h.retargeted_from_handoff_id IS NULL
                   AND CAST(h.created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
                   AND CAST(h.created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
                   {handoff_orig_scope}
@@ -1422,12 +1425,16 @@ class PerformanceAnalyticsService:
                         "operator_id": actor, "occurred_at": row.get("created_at"),
                         "entity_type": "lead", "entity_id": row.get("lead_id"),
                         "label": "Opportunity handoff originated",
-                        "source_type": "opportunity_handoff", "source_id": row["id"],
+                        "source_type": "opportunity_handoff_event" if row.get("created_event_id") else "opportunity_handoff",
+                        "source_id": row.get("created_event_id") or row["id"],
                     })
             accepted_rows = await self.db.fetch(
                 f"""
                 SELECT h.id, h.lead_id, {handoff_origin_expr} AS originator_id,
-                       h.to_operator_id, h.created_at, h.accepted_at
+                       h.to_operator_id, h.created_at, h.accepted_at,
+                       (SELECT ev.id FROM opportunity_handoff_events ev
+                         WHERE ev.handoff_id = h.id AND ev.event_type = 'accepted'
+                         ORDER BY (ev.created_at)::timestamptz ASC, ev.id ASC LIMIT 1) AS accepted_event_id
                 FROM opportunity_handoffs h
                 WHERE h.organization_id = $1
                   AND h.accepted_at IS NOT NULL
@@ -1445,13 +1452,15 @@ class PerformanceAnalyticsService:
                 receiver = row.get("to_operator_id")
                 originator = row.get("originator_id")
                 when = row.get("accepted_at")
+                evt_source_id = row.get("accepted_event_id") or row["id"]
+                evt_source_type = "opportunity_handoff_event" if row.get("accepted_event_id") else "opportunity_handoff"
                 if receiver in people_set:
                     apply(receiver, when, "handoffs_accepted")
                     add_evidence("handoffs_accepted", {
                         "operator_id": receiver, "occurred_at": when,
                         "entity_type": "lead", "entity_id": row.get("lead_id"),
                         "label": "Opportunity handoff accepted",
-                        "source_type": "opportunity_handoff", "source_id": row["id"],
+                        "source_type": evt_source_type, "source_id": evt_source_id,
                     })
                 if originator in people_set:
                     apply(originator, when, "handoffs_accepted_outcome")
@@ -1459,7 +1468,7 @@ class PerformanceAnalyticsService:
                         "operator_id": originator, "occurred_at": when,
                         "entity_type": "lead", "entity_id": row.get("lead_id"),
                         "label": "Originated handoff accepted by recipient",
-                        "source_type": "opportunity_handoff", "source_id": row["id"],
+                        "source_type": evt_source_type, "source_id": evt_source_id,
                     })
             outcome_origin_expr = "COALESCE(h.previous_responsible_operator_id, h.from_operator_id)"
             outcome_rows = await self.db.fetch(

@@ -985,6 +985,7 @@ class LeadService:
         assigned_representative_id: Optional[str] = None,
         acquisition_method: Optional[str] = None,
         opportunity_owner_operator_id: Optional[str] = None,
+        needs_reassignment_scope_ids: Optional[list[str]] = None,
     ) -> tuple[list[dict], int]:
         per_page = min(max(1, per_page), 100)
         offset = (page - 1) * per_page
@@ -1085,6 +1086,16 @@ class LeadService:
 
         if opportunity_owner_operator_id == "__unassigned__":
             where_clauses.append("leads.opportunity_owner_operator_id IS NULL")
+            where_clauses.append("COALESCE(leads.opportunity_reassignment_required, 0) = 0")
+        elif opportunity_owner_operator_id == "__needs_reassignment__":
+            where_clauses.append("COALESCE(leads.opportunity_reassignment_required, 0) = 1")
+            if needs_reassignment_scope_ids is not None:
+                where_clauses.append(
+                    f"(leads.assigned_representative_id = ANY(${param_idx}::TEXT[]) "
+                    f"OR leads.agent_id IN (SELECT id FROM agents WHERE owner_operator_id = ANY(${param_idx}::TEXT[])))"
+                )
+                params.append(needs_reassignment_scope_ids)
+                param_idx += 1
         elif opportunity_owner_operator_id:
             where_clauses.append(
                 f"leads.opportunity_owner_operator_id = ${param_idx}"

@@ -54,7 +54,7 @@ _AUTO_ASSIGN_SQL = {
         UPDATE leads
         SET assigned_representative_id = $1,
             opportunity_owner_operator_id = CASE
-                WHEN agent_id IS NULL THEN $1 ELSE opportunity_owner_operator_id END,
+                WHEN agent_id IS NULL AND COALESCE(opportunity_reassignment_required, 0) = 0 THEN $1 ELSE opportunity_owner_operator_id END,
             updated_at = $2
         WHERE id = $3
           AND deleted_at IS NULL
@@ -80,7 +80,7 @@ _APPLY_OWNERSHIP_SQL = {
         UPDATE leads
         SET assigned_representative_id = $1,
             opportunity_owner_operator_id = CASE
-                WHEN agent_id IS NULL THEN $1 ELSE opportunity_owner_operator_id END,
+                WHEN agent_id IS NULL AND COALESCE(opportunity_reassignment_required, 0) = 0 THEN $1 ELSE opportunity_owner_operator_id END,
             updated_at = $2
         WHERE id = $3 AND deleted_at IS NULL
           AND ($4::TEXT IS NULL OR organization_id = $4)
@@ -556,7 +556,7 @@ async def apply_ownership_change(
     if entity_type == ENTITY_LEAD:
         lead_sync_context = await executor.fetchrow(
             """
-            SELECT agent_id, opportunity_owner_operator_id
+            SELECT agent_id, opportunity_owner_operator_id, opportunity_reassignment_required
             FROM leads WHERE id = $1 AND deleted_at IS NULL
             """,
             entity_id,
@@ -577,6 +577,7 @@ async def apply_ownership_change(
         and sync_opportunity_owner
         and lead_sync_context is not None
         and lead_sync_context.get("agent_id") is None
+        and int(lead_sync_context.get("opportunity_reassignment_required") or 0) == 0
         and previous_opportunity_owner != new_owner_operator_id
     ):
         # Direct-to-seller ownership is operationally aligned with opportunity
