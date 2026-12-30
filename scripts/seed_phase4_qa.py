@@ -79,6 +79,11 @@ def load_test_env() -> str:
         raise SystemExit("Refusing: only local isolated testdb is allowed.")
     os.environ["APP_ENV"] = "test"
     os.environ["DOTENV_FILE"] = ".env.test"
+    # Phase 4 QA data intentionally models the pre-5D deal lifecycle. Run this
+    # seed process on the documented Phase 5D-off compatibility path so legacy
+    # Phase 4 accounts/stages can be restored without fabricating 5D evidence
+    # or changing runtime authorization in the application.
+    os.environ["PHASE5D_ENABLED"] = "false"
     return dsn
 
 
@@ -143,7 +148,8 @@ async def cleanup(conn: asyncpg.Connection) -> None:
                 await conn.execute(f"DELETE FROM {table} WHERE {col} = ANY($1::TEXT[])", op_ids)
             except Exception:
                 pass
-        await conn.execute("DELETE FROM operators WHERE id = ANY($1::TEXT[])", op_ids)
+        # Preserve deterministic Phase 4 QA operator IDs because later QA
+        # phases reference them; upsert their seed state below instead.
 
 
 async def main() -> None:
@@ -183,6 +189,21 @@ async def main() -> None:
                     prospect_dialer_access, agent_dialer_access, buyer_dialer_access,
                     receives_inbound_calls, manager_id
                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,1,1,0,$11)
+                ON CONFLICT (id) DO UPDATE SET
+                    username = EXCLUDED.username,
+                    password_hash = EXCLUDED.password_hash,
+                    first_name = EXCLUDED.first_name,
+                    last_name = EXCLUDED.last_name,
+                    role = EXCLUDED.role,
+                    organization_id = EXCLUDED.organization_id,
+                    is_active = EXCLUDED.is_active,
+                    primary_department = EXCLUDED.primary_department,
+                    prospect_dialer_access = EXCLUDED.prospect_dialer_access,
+                    agent_dialer_access = EXCLUDED.agent_dialer_access,
+                    buyer_dialer_access = EXCLUDED.buyer_dialer_access,
+                    receives_inbound_calls = EXCLUDED.receives_inbound_calls,
+                    manager_id = EXCLUDED.manager_id,
+                    deleted_at = NULL
                 """,
                 op_id, username, password_hash, iso(now - timedelta(days=50)),
                 key.title(), "QA", role, ORG_ID, is_active, dept,

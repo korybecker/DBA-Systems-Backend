@@ -26,7 +26,7 @@ if (-not (Test-Path (Join-Path $FrontendDir "package.json"))) {
     throw "frontend/ repo not found at $FrontendDir — expected sibling of backend/"
 }
 if (-not (Test-Path (Join-Path $BackendDir ".env.test"))) {
-    throw "backend/.env.test missing — create it first (see the dev environment setup docs)"
+    throw "backend/.env.test missing — create it from .env.test.example (see docs/DEVELOPMENT_ENVIRONMENT.md)"
 }
 
 $logDir = Join-Path $env:TEMP "dba-dev"
@@ -66,6 +66,9 @@ Remove-Item -Force $beOut, $beErr -ErrorAction SilentlyContinue
 $env:DOTENV_FILE  = ".env.test"
 $env:APP_ENV = "test"
 $env:PYTHONUNBUFFERED = "1"
+if (-not $env:WEASYPRINT_DLL_DIRECTORIES -and (Test-Path "C:\msys64\ucrt64\bin")) {
+    $env:WEASYPRINT_DLL_DIRECTORIES = "C:\msys64\ucrt64\bin"
+}
 $pyExe = Join-Path $BackendDir "venv\Scripts\python.exe"
 Start-Process -FilePath $pyExe `
     -ArgumentList "-u", "-m", "uvicorn", "main:app", "--port", "8000" `

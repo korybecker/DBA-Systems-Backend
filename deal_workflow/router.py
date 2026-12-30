@@ -21,6 +21,7 @@ from deal_workflow.schemas import (
     AssignmentFailureRequest,
     AssignmentTemplateUpdateRequest,
     BuyerDispositionOutcomeRequest,
+    ClosingExceptionRequest,
     ClosingOutcomeRequest,
     CollaboratorAddRequest,
     ContractEvidenceRequest,
@@ -32,6 +33,8 @@ from deal_workflow.schemas import (
     ReleaseRequest,
     RenewMarketingRequest,
     StallRequest,
+    TaskCreateRequest,
+    TaskUpdateRequest,
 )
 from deal_workflow.assignment_service import AssignmentDispositionService
 from deal_workflow.service import (

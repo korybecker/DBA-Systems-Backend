@@ -90,13 +90,14 @@ async def seed_operators(db: asyncpg.Connection) -> None:
         operator_id = str(uuid.uuid4())
         password_hash = hash_password(_resolve_seed_password(username))
 
-        # Changed ? to $1, $2, etc., and removed the tuple wrap for args
         await db.execute(
             """
-            INSERT INTO operators (id, username, password_hash, created_at, deleted_at, role)
-            VALUES ($1, $2, $3, $4, NULL, $5)
+            INSERT INTO operators (
+                id, username, password_hash, created_at, deleted_at, role, organization_id
+            )
+            VALUES ($1, $2, $3, $4, NULL, $5, $6)
             """,
-            operator_id, username, password_hash, now, SEED_ROLES[username]
+            operator_id, username, password_hash, now, SEED_ROLES[username], DEFAULT_ORG_ID
         )
 
     # System campaign lists are seeded inline in connection.py; these are
