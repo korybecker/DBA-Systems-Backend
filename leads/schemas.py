@@ -249,6 +249,10 @@ class LeadResponse(BaseModel):
     # Seller-prospect assignment (Phase 1) — distinct from property owner info.
     assigned_representative_id: Optional[str] = None
     assigned_representative_name: Optional[str] = None
+    # Phase 5C: authoritative responsible acquisitions representative for the
+    # property opportunity. Logically distinct from relationship ownership.
+    opportunity_owner_operator_id: Optional[str] = None
+    opportunity_owner_name: Optional[str] = None
     # Durable original acquisition attribution (Phase 1)
     acquisition_method: Optional[str] = None
     acquisition_source: Optional[str] = None

@@ -394,6 +394,10 @@ async def update_event(
             or data.completion_evidence_type is not None
             or data.completion_evidence_id is not None
             or data.event_time is not None
+            or (
+                data.assigned_operator_id is not None
+                and data.assigned_operator_id != existing.get("assigned_operator_id")
+            )
             or (data.notes is not None and str(existing.get("status") or "") in ("Completed", "No Show", "Canceled"))
         )
     )

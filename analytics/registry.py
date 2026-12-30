@@ -183,6 +183,48 @@ METRICS: dict[str, dict[str, Any]] = {
         "basis": "recorded",
         "description": "Appointments marked Completed, classified by scheduled occurrence date for attendance analysis.",
     },
+    "handoffs_originated": {
+        "label": "Handoffs originated",
+        "category": CATEGORY_ACTIVITY,
+        "unit": "count",
+        "basis": "recorded",
+        "description": "Property opportunity handoffs initiated by the employee, classified by handoff creation date.",
+    },
+    "handoffs_accepted": {
+        "label": "Handoffs accepted",
+        "category": CATEGORY_ACTIVITY,
+        "unit": "count",
+        "basis": "recorded",
+        "description": "Incoming opportunity handoffs explicitly accepted by the employee, classified by acceptance date.",
+    },
+    "handoffs_accepted_outcome": {
+        "label": "Originated handoffs accepted",
+        "category": CATEGORY_RESULTS,
+        "unit": "count",
+        "basis": "recorded",
+        "description": "Handoffs originated by the employee that were accepted by the recipient, classified by acceptance date.",
+    },
+    "handoffs_declined": {
+        "label": "Handoffs declined",
+        "category": CATEGORY_RESULTS,
+        "unit": "count",
+        "basis": "recorded",
+        "description": "Handoffs originated by the employee that the recipient declined, classified by decline date.",
+    },
+    "handoffs_withdrawn": {
+        "label": "Handoffs withdrawn",
+        "category": CATEGORY_RESULTS,
+        "unit": "count",
+        "basis": "recorded",
+        "description": "Handoffs originated by the employee that were withdrawn before acceptance, classified by withdrawal date.",
+    },
+    "handoffs_returned": {
+        "label": "Handoffs returned",
+        "category": CATEGORY_RESULTS,
+        "unit": "count",
+        "basis": "recorded",
+        "description": "Accepted handoffs originated by the employee that were later returned, classified by return date.",
+    },
     "appointments_no_show": {
         "label": "Appointment no-shows",
         "category": CATEGORY_ACTIVITY,
@@ -718,6 +760,7 @@ ROLE_METRIC_KEYS: dict[str, dict[str, list[str]]] = {
         "activity": [
             "valid_attempts", "human_contacts", "meaningful_conversations",
             "appointments_booked", "appointments_rescheduled", "appointments_pending",
+            "handoffs_originated",
         ],
         "conversion": [
             "contact_rate", "meaningful_conversation_rate", "appointment_booking_rate",
@@ -726,6 +769,8 @@ ROLE_METRIC_KEYS: dict[str, dict[str, list[str]]] = {
         "results": [
             "appointments_booked", "appointments_completed", "appointments_no_show",
             "appointments_canceled", "assisted_contracts_signed",
+            "handoffs_originated", "handoffs_accepted_outcome",
+            "handoffs_declined", "handoffs_withdrawn", "handoffs_returned",
         ],
         "workload": [
             "active_assigned_contacts", "unworked_overdue_count",
@@ -736,7 +781,7 @@ ROLE_METRIC_KEYS: dict[str, dict[str, list[str]]] = {
         "activity": [
             "valid_attempts", "human_contacts", "meaningful_conversations",
             "appointments_conducted", "appointments_completed", "drafts_sent",
-            "offers_submitted", "contracts_signed",
+            "offers_submitted", "contracts_signed", "handoffs_accepted",
         ],
         "conversion": [
             "contact_rate", "meaningful_conversation_rate", "appointment_show_rate",
@@ -745,6 +790,7 @@ ROLE_METRIC_KEYS: dict[str, dict[str, list[str]]] = {
         "results": [
             "appointments_conducted", "drafts_sent", "offers_submitted",
             "contracts_signed", "acquisition_contract_value_cents",
+            "handoffs_accepted",
         ],
         "relationships": [
             "relationships_established_new", "relationships_progressed",
@@ -808,18 +854,18 @@ ROLE_METRIC_KEYS: dict[str, dict[str, list[str]]] = {
 # Extra assisted/downstream metric labels used in role result cards.
 ASSISTED_METRIC_METADATA: dict[str, dict[str, Any]] = {
     "assisted_contracts_signed": {
-        "label": "Assisted contracts from booked appointments",
+        "label": "Assisted contracts (appointments or accepted handoffs)",
         "category": CATEGORY_RESULTS,
         "unit": "count",
         "basis": "recorded",
-        "description": "Acquisition contracts executed in the period on leads where the employee booked an appointment. Assisted downstream context; full-cycle representatives receive primary milestone credit.",
+        "description": "Acquisition contracts executed in the period on leads where the employee booked a completed appointment or originated an accepted handoff before the milestone. Deduplicated per lead, employee and milestone; full-cycle representatives receive primary milestone credit.",
     },
     "assisted_assignments_secured": {
-        "label": "Assisted assignments from booked appointments",
+        "label": "Assisted assignments (appointments or accepted handoffs)",
         "category": CATEGORY_RESULTS,
         "unit": "count",
         "basis": "recorded",
-        "description": "Signed assignments on deals whose lead had an appointment booked by the employee; assisted downstream context.",
+        "description": "Signed assignments on deals whose lead had a prior completed appointment booked or accepted handoff originated by the employee; deduplicated per lead, employee and milestone.",
     },
 }
 

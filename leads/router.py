@@ -429,6 +429,10 @@ async def list_leads(
         None,
         description="Acquisition attribution filter (listing_scrape, directory_scrape, csv_import, ...).",
     ),
+    opportunity_owner: Optional[str] = Query(
+        None,
+        description="Opportunity responsibility filter: mine, unassigned, or an operator id in the caller's permitted scope.",
+    ),
     page: int = 1,
     per_page: int = 50,
 ):
@@ -496,6 +500,44 @@ async def list_leads(
                 )
             assigned_rep_filter = rep_value
 
+    opportunity_owner_filter = None
+    needs_reassignment_scope_ids = None
+    if isinstance(opportunity_owner, str) and opportunity_owner:
+        owner_value = opportunity_owner.strip()
+        if owner_value in ("mine", "me"):
+            opportunity_owner_filter = current_user.get("operator_id")
+        elif owner_value == "unassigned":
+            opportunity_owner_filter = "__unassigned__"
+        elif owner_value in ("needs_reassignment", "reassignment_required"):
+            if current_user.get("role") not in ("admin", "manager"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=create_problem_detail(
+                        status_code=403,
+                        error_type="https://dba-system.example.com/errors/forbidden",
+                        title="Forbidden",
+                        detail="Only managers and administrators can filter opportunities requiring management reassignment.",
+                        instance=request.url.path,
+                    ),
+                )
+            opportunity_owner_filter = "__needs_reassignment__"
+            scoped_ids = await get_scoped_operator_ids(current_user, get_db(request))
+            needs_reassignment_scope_ids = scoped_ids
+        else:
+            scoped_ids = await get_scoped_operator_ids(current_user, get_db(request))
+            if scoped_ids is not None and owner_value not in scoped_ids:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=create_problem_detail(
+                        status_code=403,
+                        error_type="https://dba-system.example.com/errors/forbidden",
+                        title="Forbidden",
+                        detail="You can only filter opportunities owned by representatives in your team.",
+                        instance=request.url.path,
+                    ),
+                )
+            opportunity_owner_filter = owner_value
+
     leads, total = await service.get_leads(
         stage=stage, list_id=list_id, agent_id=agent_id, search=search,
         lead_source=lead_source, market=market, pipeline_only=pipeline_only,
@@ -506,6 +548,8 @@ async def list_leads(
         assigned_operator_id=operator_id,
         assigned_representative_id=assigned_rep_filter,
         acquisition_method=acquisition_method if isinstance(acquisition_method, str) else None,
+        opportunity_owner_operator_id=opportunity_owner_filter,
+        needs_reassignment_scope_ids=needs_reassignment_scope_ids,
     )
 
     # Calculate pages
@@ -518,6 +562,69 @@ async def list_leads(
         per_page=per_page,
         pages=pages,
     )
+
+
+def _opportunity_progression_forbidden(request: Request, lead_id: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=create_problem_detail(
+            status_code=403,
+            error_type="https://dba-system.example.com/errors/forbidden",
+            title="Forbidden",
+            detail=(
+                "Only the responsible acquisitions representative, an authorized "
+                "manager in scope, or an administrator may progress this opportunity."
+            ),
+            instance=request.url.path,
+        ),
+    )
+
+
+async def _require_opportunity_progression_access(
+    request: Request,
+    service: LeadService,
+    lead_id: str,
+    current_user: dict,
+    lead: Optional[dict] = None,
+) -> None:
+    """Phase 5C: designated opportunity owner progresses manual pipeline moves.
+
+    Read/collaboration visibility stays organization/domain-wide. This guard
+    applies only when an explicit responsible employee is established; legacy
+    unassigned opportunities preserve existing collaboration behavior.
+    """
+    if lead is None:
+        lead = await service.get_lead_by_id(
+            lead_id, organization_id=current_user.get("organization_id")
+        )
+    if not lead:
+        return
+    role = current_user.get("role")
+    if role == "admin":
+        return
+    scoped = await get_scoped_operator_ids(current_user, get_db(request))
+    if int(lead.get("opportunity_reassignment_required") or 0) == 1:
+        # Durable management-reassignment state: never ordinary unassigned.
+        # Employees (including the prior owner) are blocked; scoped managers
+        # may progress/manage the record until management resolves ownership.
+        if role != "manager" or scoped is None:
+            raise _opportunity_progression_forbidden(request, lead_id)
+        anchor = lead.get("assigned_representative_id")
+        if not anchor and lead.get("agent_id"):
+            agent_row = await get_db(request).fetchrow(
+                "SELECT owner_operator_id FROM agents WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+                lead["agent_id"], current_user.get("organization_id"),
+            )
+            anchor = agent_row["owner_operator_id"] if agent_row else None
+        if anchor and anchor in scoped:
+            return
+        raise _opportunity_progression_forbidden(request, lead_id)
+    owner = lead.get("opportunity_owner_operator_id")
+    if not owner:
+        return
+    if scoped is None or owner in scoped:
+        return
+    raise _opportunity_progression_forbidden(request, lead_id)
 
 
 @router.get("/leads/export")
@@ -1065,6 +1172,21 @@ async def update_lead_stage(
     - Nullifies timestamps when moving backwards in the pipeline
     """
     service = LeadService(get_db(request))
+    # Validate vocabulary before any DB read so an invalid stage is a pure
+    # 400 request-shape rejection (existing contract).
+    if data.kanban_stage not in VALID_KANBAN_STAGES:
+        valid_stages = ", ".join(sorted(VALID_KANBAN_STAGES))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=create_problem_detail(
+                status_code=400,
+                error_type="https://dba-system.example.com/errors/invalid-stage",
+                title="Invalid Kanban Stage",
+                detail=f"Stage '{data.kanban_stage}' is not a valid Kanban stage. Valid stages are: {valid_stages}",
+                instance=f"/api/leads/{lead_id}/stage",
+            ),
+        )
+    await _require_opportunity_progression_access(request, service, lead_id, current_user)
 
     # Update the stage with one-way ratchet timestamp management. The service
     # validates the stage against STAGE_ORDER and raises ValueError for an
@@ -1175,6 +1297,9 @@ async def submit_lead(
                 instance=f"/api/leads/{lead_id}/submit",
             ),
         )
+    await _require_opportunity_progression_access(
+        request, service, lead_id, current_user, lead=lead
+    )
 
     # Check if already submitted
     if lead.get("kanban_stage") == "Offer Submitted" and lead.get("offer_submitted_at"):
@@ -1231,6 +1356,7 @@ async def record_verbal_offer(
     - Response 404 Not Found if the lead doesn't exist
     """
     service = LeadService(get_db(request))
+    await _require_opportunity_progression_access(request, service, lead_id, current_user)
 
     lead = await service.record_verbal_offer(
         lead_id,

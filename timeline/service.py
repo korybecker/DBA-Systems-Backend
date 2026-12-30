@@ -492,6 +492,7 @@ class ContactTimelineService:
         results.append(await self._fetch_relationship(ctx, ctype, contact["id"], categories, date_from_iso, date_to_iso, cursor_obj, limit))
         results.append(await self._fetch_ownership(ctx, ctype, contact["id"], categories, date_from_iso, date_to_iso, cursor_obj, limit))
         results.append(await self._fetch_property(ctx, ctype, contact, categories, date_from_iso, date_to_iso, cursor_obj, limit))
+        results.append(await self._fetch_handoffs(ctx, ctype, contact["id"], categories, date_from_iso, date_to_iso, cursor_obj, limit))
         results.append(await self._fetch_bulk(ctx, ctype, contact["id"], categories, date_from_iso, date_to_iso, cursor_obj, limit))
         results.append(
             await self._fetch_deals(
@@ -2601,6 +2602,112 @@ class ContactTimelineService:
             )
         return _merge_source_items(items, limit)
 
+    # ------------------------------------------------------------------ Phase 5C handoffs
+    async def _fetch_handoffs(
+        self,
+        ctx: dict[str, Any],
+        ctype: str,
+        contact_id: str,
+        categories: set[str],
+        date_from: Optional[str],
+        date_to: Optional[str],
+        cursor: Optional[dict[str, Any]],
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        if "property" not in categories and "relationship" not in categories:
+            return []
+        if ctype == "buyer":
+            return []
+        if ctype == "agent" and not ctx["prospect_access"]:
+            return []
+        pb = _Params([ctx["organization_id"], contact_id])
+        contact_filter = "(l.id = $2)" if ctype == "lead" else "(l.agent_id = $2)"
+        scope = _apply_scope_filters(
+            pb,
+            "ev.created_at",
+            "('handoff_event:' || ev.id)",
+            date_from=date_from,
+            date_to=date_to,
+            cursor=cursor,
+        )
+        lim_p = pb.add(limit + 1)
+        rows = await self.db.fetch(
+            f"""
+            SELECT ev.*, h.from_operator_id, h.to_operator_id, h.appointment_id,
+                   h.transfer_relationship, h.manager_assignment,
+                   l.address, l.city, l.state, l.kanban_stage, l.agent_id,
+                   COALESCE(NULLIF(TRIM(COALESCE(actor.first_name, '') || ' ' || COALESCE(actor.last_name, '')), ''), actor.username) AS actor_name,
+                   COALESCE(NULLIF(TRIM(COALESCE(fop.first_name, '') || ' ' || COALESCE(fop.last_name, '')), ''), fop.username) AS from_name,
+                   COALESCE(NULLIF(TRIM(COALESCE(top.first_name, '') || ' ' || COALESCE(top.last_name, '')), ''), top.username) AS to_name
+            FROM opportunity_handoff_events ev
+            JOIN opportunity_handoffs h ON h.id = ev.handoff_id
+            JOIN leads l ON l.id = h.lead_id
+            LEFT JOIN operators actor ON actor.id = ev.actor_operator_id
+            LEFT JOIN operators fop ON fop.id = h.from_operator_id
+            LEFT JOIN operators top ON top.id = h.to_operator_id
+            WHERE l.organization_id = $1 AND l.deleted_at IS NULL
+              AND {contact_filter}
+              {scope}
+            ORDER BY (ev.created_at)::timestamptz DESC, ev.id DESC
+            LIMIT {lim_p}
+            """,
+            *pb.values,
+        )
+        labels = {
+            "created": "Opportunity handoff initiated",
+            "accepted": "Opportunity handoff accepted",
+            "declined": "Opportunity handoff declined",
+            "withdrawn": "Opportunity handoff withdrawn",
+            "returned": "Opportunity handoff returned",
+            "reassigned": "Opportunity handoff reassigned",
+        }
+        items: list[dict[str, Any]] = []
+        for raw in rows:
+            row = dict(raw)
+            actor = _operator_ref(row.get("actor_operator_id"), row.get("actor_name"))
+            from_ref = _operator_ref(row.get("from_operator_id"), row.get("from_name"))
+            to_ref = _operator_ref(row.get("to_operator_id"), row.get("to_name"))
+            summary = labels.get(row.get("event_type"), "Opportunity handoff updated")
+            if row.get("reason"):
+                summary += f": {row['reason']}"
+            items.append(
+                _event_item(
+                    event_id=f"handoff_event:{row['id']}",
+                    event_type=f"handoff_{row.get('event_type') or 'updated'}",
+                    category="property",
+                    occurred_at=row.get("created_at"),
+                    summary=summary,
+                    source_entity="opportunity_handoff_event",
+                    source_record_id=row["id"],
+                    performed_by=actor,
+                    recorded_by=actor,
+                    status=row.get("to_status"),
+                    context={
+                        "property": {
+                            "lead_id": row.get("lead_id"),
+                            "address": row.get("address"),
+                            "city": row.get("city"),
+                            "state": row.get("state"),
+                        }
+                    },
+                    detail_href=f"/leads/{row.get('lead_id')}",
+                    metadata={
+                        "handoff_id": row.get("handoff_id"),
+                        "lead_id": row.get("lead_id"),
+                        "event_type": row.get("event_type"),
+                        "from_status": row.get("from_status"),
+                        "to_status": row.get("to_status"),
+                        "from_operator": from_ref,
+                        "to_operator": to_ref,
+                        "reason": row.get("reason"),
+                        "appointment_id": row.get("appointment_id"),
+                        "transfer_relationship": bool(row.get("transfer_relationship")),
+                        "manager_assignment": bool(row.get("manager_assignment")),
+                    },
+                )
+            )
+        return _merge_source_items(items, limit)
+
     # ------------------------------------------------------------------
     # Deals (authorized through canonical DealPermission batch context)
     # ------------------------------------------------------------------
@@ -2640,6 +2747,7 @@ class ContactTimelineService:
                    d.assignment_buyer_id,
                    l.address AS lead_address, l.city AS lead_city, l.state AS lead_state,
                    l.assigned_representative_id AS lead_owner_id,
+                   l.opportunity_owner_operator_id AS lead_opportunity_owner_id,
                    b.assigned_representative_id AS assignment_buyer_owner_id
             FROM deals d
             JOIN leads l ON l.id = d.lead_id AND l.organization_id = d.organization_id
@@ -2709,6 +2817,7 @@ class ContactTimelineService:
         for d in deals:
             context = {
                 "lead_owner_id": d.get("lead_owner_id"),
+                "lead_opportunity_owner_id": d.get("lead_opportunity_owner_id"),
                 "created_by_operator_id": d.get("created_by_operator_id"),
                 "updated_by_operator_id": d.get("updated_by_operator_id"),
                 "closing_coordinator_operator_id": d.get("closing_coordinator_operator_id"),

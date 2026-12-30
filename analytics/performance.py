@@ -144,6 +144,12 @@ COUNT_KEYS: tuple[str, ...] = (
     "days_contract_to_assignment_count",
     "days_contract_to_close_sum",
     "days_contract_to_close_count",
+    "handoffs_originated",
+    "handoffs_accepted",
+    "handoffs_accepted_outcome",
+    "handoffs_declined",
+    "handoffs_withdrawn",
+    "handoffs_returned",
     "assisted_contracts_signed",
     "assisted_assignments_secured",
     "relationships_established_new",
@@ -209,6 +215,7 @@ COMPACT_TEAM_PERSON_METRIC_KEYS: dict[str, tuple[str, ...]] = {
     "activity": (
         "valid_attempts", "human_contacts", "meaningful_conversations",
         "appointments_booked", "appointments_completed",
+        "handoffs_originated", "handoffs_accepted",
     ),
     "results": (
         "contracts_signed", "assignments_secured", "deals_closed",
@@ -1383,8 +1390,116 @@ class PerformanceAnalyticsService:
                             "basis": "unattributed",
                         })
 
+            # Phase 5C handoff activity and outcomes. Admission/outcome metrics
+            # are distinct from the receiver's accepted-handoff workload and
+            # are attributed by the actual lifecycle event timestamp.
+            handoff_origin_expr = "COALESCE(h.previous_responsible_operator_id, h.from_operator_id)"
+            handoff_scope: list[Any] = [organization_id, period.start, period.end]
+            handoff_orig_scope = ""
+            handoff_recv_scope = ""
+            if not whole_org:
+                handoff_scope.append(people_ids)
+                handoff_orig_scope = f" AND {handoff_origin_expr} = ANY($4::text[])"
+                handoff_recv_scope = " AND to_operator_id = ANY($4::text[])"
+            orig_rows = await self.db.fetch(
+                f"""
+                SELECT h.id, h.lead_id, {handoff_origin_expr} AS originator_id, h.created_at,
+                       (SELECT ev.id FROM opportunity_handoff_events ev
+                         WHERE ev.handoff_id = h.id AND ev.event_type = 'created'
+                         ORDER BY (ev.created_at)::timestamptz ASC, ev.id ASC LIMIT 1) AS created_event_id
+                FROM opportunity_handoffs h
+                WHERE h.organization_id = $1
+                  AND h.retargeted_from_handoff_id IS NULL
+                  AND CAST(h.created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(h.created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                  {handoff_orig_scope}
+                """,
+                *handoff_scope,
+            )
+            for raw in orig_rows:
+                row = dict(raw)
+                actor = row.get("originator_id")
+                if actor in people_set:
+                    apply(actor, row.get("created_at"), "handoffs_originated")
+                    add_evidence("handoffs_originated", {
+                        "operator_id": actor, "occurred_at": row.get("created_at"),
+                        "entity_type": "lead", "entity_id": row.get("lead_id"),
+                        "label": "Opportunity handoff originated",
+                        "source_type": "opportunity_handoff_event" if row.get("created_event_id") else "opportunity_handoff",
+                        "source_id": row.get("created_event_id") or row["id"],
+                    })
+            accepted_rows = await self.db.fetch(
+                f"""
+                SELECT h.id, h.lead_id, {handoff_origin_expr} AS originator_id,
+                       h.to_operator_id, h.created_at, h.accepted_at,
+                       (SELECT ev.id FROM opportunity_handoff_events ev
+                         WHERE ev.handoff_id = h.id AND ev.event_type = 'accepted'
+                         ORDER BY (ev.created_at)::timestamptz ASC, ev.id ASC LIMIT 1) AS accepted_event_id
+                FROM opportunity_handoffs h
+                WHERE h.organization_id = $1
+                  AND h.accepted_at IS NOT NULL
+                  AND CAST(h.accepted_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(h.accepted_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                  AND (
+                      h.to_operator_id = ANY($4::text[])
+                      OR {handoff_origin_expr} = ANY($4::text[])
+                  )
+                """,
+                organization_id, period.start, period.end, people_ids,
+            )
+            for raw in accepted_rows:
+                row = dict(raw)
+                receiver = row.get("to_operator_id")
+                originator = row.get("originator_id")
+                when = row.get("accepted_at")
+                evt_source_id = row.get("accepted_event_id") or row["id"]
+                evt_source_type = "opportunity_handoff_event" if row.get("accepted_event_id") else "opportunity_handoff"
+                if receiver in people_set:
+                    apply(receiver, when, "handoffs_accepted")
+                    add_evidence("handoffs_accepted", {
+                        "operator_id": receiver, "occurred_at": when,
+                        "entity_type": "lead", "entity_id": row.get("lead_id"),
+                        "label": "Opportunity handoff accepted",
+                        "source_type": evt_source_type, "source_id": evt_source_id,
+                    })
+                if originator in people_set:
+                    apply(originator, when, "handoffs_accepted_outcome")
+                    add_evidence("handoffs_accepted_outcome", {
+                        "operator_id": originator, "occurred_at": when,
+                        "entity_type": "lead", "entity_id": row.get("lead_id"),
+                        "label": "Originated handoff accepted by recipient",
+                        "source_type": evt_source_type, "source_id": evt_source_id,
+                    })
+            outcome_origin_expr = "COALESCE(h.previous_responsible_operator_id, h.from_operator_id)"
+            outcome_rows = await self.db.fetch(
+                f"""
+                SELECT h.id, h.lead_id, {outcome_origin_expr} AS originator_id, ev.event_type, ev.created_at
+                FROM opportunity_handoff_events ev
+                JOIN opportunity_handoffs h ON h.id = ev.handoff_id
+                WHERE h.organization_id = $1
+                  AND ev.event_type IN ('declined','withdrawn','returned')
+                  AND CAST(ev.created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(ev.created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                  {handoff_orig_scope}
+                """,
+                *handoff_scope,
+            )
+            for raw in outcome_rows:
+                row = dict(raw)
+                actor = row.get("originator_id")
+                metric = f"handoffs_{row['event_type']}"
+                if actor in people_set:
+                    apply(actor, row.get("created_at"), metric)
+                    add_evidence(metric, {
+                        "operator_id": actor, "occurred_at": row.get("created_at"),
+                        "entity_type": "lead", "entity_id": row.get("lead_id"),
+                        "label": f"Opportunity handoff {row['event_type']}",
+                        "source_type": "opportunity_handoff_event", "source_id": row["id"],
+                    })
+
             # Assisted downstream results require temporally valid completed
-            # appointments (booked and occurred on/before the downstream milestone).
+            # appointments (booked and occurred on/before the downstream milestone)
+            # OR an accepted handoff whose acceptance precedes the milestone.
             async def assisted_bookers(lead_cutoffs: dict[str, datetime]) -> dict[str, set[str]]:
                 if not lead_cutoffs:
                     return {}
@@ -1417,6 +1532,34 @@ class PerformanceAnalyticsService:
                     if ROLE_APPOINTMENT_SETTER not in actor_roles(booker, row.get("booked_at") or row.get("created_at")):
                         continue
                     result.setdefault(row["lead_id"], set()).add(booker)
+                handoff_rows = await self.db.fetch(
+                    """
+                    SELECT h.lead_id,
+                           COALESCE(h.previous_responsible_operator_id, h.from_operator_id) AS from_operator_id,
+                           h.created_at, h.accepted_at
+                    FROM opportunity_handoffs h
+                    WHERE h.organization_id = $1
+                      AND h.lead_id = ANY($2::text[])
+                      AND h.accepted_at IS NOT NULL
+                      AND COALESCE(h.previous_responsible_operator_id, h.from_operator_id) = ANY($3::text[])
+                    """,
+                    organization_id, list(lead_cutoffs.keys()), people_ids,
+                )
+                for raw in handoff_rows:
+                    row = dict(raw)
+                    originator = row.get("from_operator_id")
+                    cutoff = lead_cutoffs[row["lead_id"]]
+                    accepted_dt = _parse_dt(row.get("accepted_at"))
+                    created_dt = _parse_dt(row.get("created_at"))
+                    if not accepted_dt or not created_dt:
+                        continue
+                    if accepted_dt > cutoff or created_dt > cutoff:
+                        continue
+                    # Only accepted handoffs count; role-at-origination evidence
+                    # mirrors the setter-role rule used for appointment evidence.
+                    if ROLE_APPOINTMENT_SETTER not in actor_roles(originator, row.get("created_at")):
+                        continue
+                    result.setdefault(row["lead_id"], set()).add(originator)
                 return result
 
             if contract_events_period:
@@ -1432,7 +1575,7 @@ class PerformanceAnalyticsService:
                         add_evidence("assisted_contracts_signed", {
                             "operator_id": booker, "occurred_at": cutoffs[lead_id].isoformat(),
                             "entity_type": "lead", "entity_id": lead_id,
-                            "label": "Assisted contract from prior completed appointment",
+                            "label": "Assisted contract from prior appointment/handoff evidence",
                             "source_type": "event", "source_id": lead_id,
                         })
 
@@ -1959,7 +2102,7 @@ class PerformanceAnalyticsService:
                         add_evidence("assisted_assignments_secured", {
                             "operator_id": booker, "occurred_at": assigned_cutoffs[lead_id].isoformat(),
                             "entity_type": "lead", "entity_id": lead_id,
-                            "label": "Assisted assignment from prior completed appointment",
+                            "label": "Assisted assignment from prior appointment/handoff evidence",
                             "source_type": "event", "source_id": lead_id,
                         })
 
@@ -2636,6 +2779,7 @@ class PerformanceAnalyticsService:
                     "appointments_no_show", "appointments_canceled",
                     "appointments_pending", "appointments_rescheduled",
                     "drafts_sent", "offers_submitted", "contracts_signed",
+                    "handoffs_originated", "handoffs_accepted",
                 )
             }
         if "productivity" in wanted:
@@ -2697,6 +2841,9 @@ class PerformanceAnalyticsService:
                     "appointments_booked", "appointments_completed", "appointments_no_show",
                     "appointments_canceled", "assisted_contracts_signed",
                     "assisted_assignments_secured", "assignments_secured",
+                    "handoffs_originated", "handoffs_accepted",
+                    "handoffs_accepted_outcome", "handoffs_declined",
+                    "handoffs_withdrawn", "handoffs_returned",
                     "deals_closed", "closings_coordinated", "on_time_closings",
                     "late_closings", "unknown_target_closings",
                     "buyer_assignment_price_cents",

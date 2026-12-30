@@ -620,6 +620,70 @@ async def collect_operator_commitments_set(
                 },
             ))
 
+    # ── 7. Pending incoming opportunity handoffs (Phase 5C) ──────────────
+    # Actionable handoff request, distinct from a confirmed appointment
+    # commitment. Pending handoffs never transfer responsibility; the linked
+    # appointment stays a commitment of its current responsible employee
+    # (assigned_operator_id) until acceptance, so it is not double-counted.
+    if entity == "lead":
+        handoff_rows = await db.fetch(
+            """
+            SELECT h.id, h.lead_id, h.from_operator_id, h.to_operator_id,
+                   h.appointment_id, h.request_note, h.created_at,
+                   l.assigned_representative_id AS relationship_owner_id,
+                   l.address AS lead_address,
+                   e.event_time AS appointment_time, e.status AS appointment_status
+            FROM opportunity_handoffs h
+            JOIN leads l ON l.id = h.lead_id
+                        AND l.organization_id = h.organization_id
+                        AND l.deleted_at IS NULL
+            LEFT JOIN events e ON e.id = h.appointment_id AND e.deleted_at IS NULL
+            WHERE h.organization_id = $1
+              AND h.status = 'pending'
+              AND h.to_operator_id = ANY($2::TEXT[])
+            """,
+            org, ops,
+        )
+        for row in handoff_rows:
+            entries.append(_base_entry(
+                commitment_id=f"handoff:{row['id']}",
+                entity=entity,
+                contact_id=row["lead_id"],
+                canonical_type="handoff",
+                legacy_type="opportunity_handoff",
+                label="Incoming opportunity handoff",
+                responsible_operator_id=row.get("to_operator_id"),
+                deadline=now_dt,
+                created_at=row.get("created_at"),
+                source_entity="opportunity_handoff",
+                source_record_id=row["id"],
+                detail_href=f"/leads/{row['lead_id']}?handoff={row['id']}",
+                action_url=f"/leads/{row['lead_id']}?handoff={row['id']}",
+                status="pending",
+                immediate=True,
+                relationship_owner_id=row.get("relationship_owner_id"),
+                assigning_operator_id=row.get("from_operator_id"),
+                scheduled_for=row.get("appointment_time"),
+                evidence={
+                    "handoff_id": row["id"],
+                    "appointment_id": row.get("appointment_id"),
+                    "appointment_time": row.get("appointment_time"),
+                    "appointment_status": row.get("appointment_status"),
+                    "from_operator_id": row.get("from_operator_id"),
+                    "requires_acceptance": True,
+                },
+                metadata={
+                    "handoff_id": row["id"],
+                    "lead_id": row["lead_id"],
+                    "from_operator_id": row.get("from_operator_id"),
+                    "to_operator_id": row.get("to_operator_id"),
+                    "appointment_id": row.get("appointment_id"),
+                    "request_note": row.get("request_note"),
+                    "address": row.get("lead_address"),
+                    "distinct_from_appointment_commitment": True,
+                },
+            ))
+
     return entries
 
 
@@ -1256,6 +1320,47 @@ async def collect_contact_commitments(
                         },
                         "completion_semantics": "meaningful_interaction_or_schedule_change",
                     })
+
+    if ctype == "lead":
+        ho_params: list[Any] = [org, contact_id]
+        ho_vis = "TRUE"
+        if not context.get("is_admin"):
+            ho_params.append(context.get("team_ids"))
+            ho_vis = "(h.from_operator_id = ANY($3::TEXT[]) OR h.to_operator_id = ANY($3::TEXT[]))"
+        ho_rows = await db.fetch(
+            f"""
+            SELECT h.id, h.from_operator_id, h.to_operator_id, h.appointment_id,
+                   h.request_note, h.created_at
+            FROM opportunity_handoffs h
+            JOIN leads l ON l.id = h.lead_id AND l.organization_id = h.organization_id AND l.deleted_at IS NULL
+            WHERE h.organization_id = $1 AND h.lead_id = $2 AND h.status = 'pending'
+              AND {ho_vis}
+            """,
+            *ho_params,
+        )
+        for ho in ho_rows:
+            items.append({
+                "commitment_id": f"handoff:{ho['id']}",
+                "commitment_type": "opportunity_handoff",
+                "type": "handoff",
+                "status": "pending",
+                "scheduled_for": None,
+                "due_at": now_dt.isoformat(),
+                "summary": "Incoming opportunity handoff",
+                "source_entity": "opportunity_handoff",
+                "source_record_id": ho["id"],
+                "detail_href": f"/leads/{contact_id}?handoff={ho['id']}",
+                "contact": {"type": ctype, "id": contact_id},
+                "relationship_owner_id": owner_id,
+                "evidence": {
+                    "handoff_id": ho["id"],
+                    "from_operator_id": ho.get("from_operator_id"),
+                    "to_operator_id": ho.get("to_operator_id"),
+                    "appointment_id": ho.get("appointment_id"),
+                    "request_note": ho.get("request_note"),
+                    "requires_acceptance": True,
+                },
+            })
 
     items.sort(key=lambda it: (it.get("due_at") or it.get("scheduled_for") or "9999", it.get("commitment_id") or ""))
     return items[:25]

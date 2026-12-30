@@ -25,6 +25,7 @@ from typing import Any, Optional
 
 from asyncpg.exceptions import UniqueViolationError
 
+from core.allocation_lock import acquire_allocation_rep_lock
 from core.db import transaction
 from core.deps import (
     ROLE_ADMIN,
@@ -791,10 +792,7 @@ class InventoryService:
                 raise InventoryForbiddenError("Continuous allocation can only pull for yourself.")
             # Serialize all allocations for the same target rep so cap checks
             # and same-rep concurrent requests cannot over-allocate.
-            await conn.execute(
-                "SELECT pg_advisory_xact_lock(hashtext($1))",
-                f"alloc-rep:{org or ''}:{target}",
-            )
+            await acquire_allocation_rep_lock(conn, org, target)
             if effective_method == "manager" and target == actor_id and role not in (ROLE_ADMIN, ROLE_MANAGER):
                 raise InventoryForbiddenError("Manager or administrator access is required.")
 
@@ -860,6 +858,12 @@ class InventoryService:
             )
             lock_param = idx
             params.extend([target, now, to_allocate])
+            opportunity_sync_sql = (
+                f", opportunity_owner_operator_id = CASE WHEN c.agent_id IS NULL AND COALESCE(c.opportunity_reassignment_required, 0) = 0 "
+                f"THEN ${lock_param} ELSE c.opportunity_owner_operator_id END"
+                if domain == "lead" else ""
+            )
+            returning_extra = ", c.agent_id" if domain == "lead" else ""
             rows = await conn.fetch(
                 f"""
                 WITH candidates AS (
@@ -871,12 +875,12 @@ class InventoryService:
                     LIMIT ${lock_param + 2}
                 )
                 UPDATE {table} c
-                SET {owner_col} = ${lock_param}, updated_at = ${lock_param + 1}
+                SET {owner_col} = ${lock_param}, updated_at = ${lock_param + 1}{opportunity_sync_sql}
                 FROM candidates cand
                 WHERE c.id = cand.id
                   AND c.{owner_col} IS NULL
                   AND c.deleted_at IS NULL
-                RETURNING c.id, c.organization_id, c.original_campaign_list_id
+                RETURNING c.id, c.organization_id, c.original_campaign_list_id{returning_extra}
                 """,
                 *params,
             )
@@ -911,6 +915,18 @@ class InventoryService:
                     source_campaign_list_id=campaign_id,
                     work_allocation_id=alloc_id,
                 )
+                if domain == "lead" and not row.get("agent_id"):
+                    await conn.execute(
+                        """
+                        INSERT INTO lead_opportunity_responsibility_history (
+                            id, organization_id, lead_id, previous_operator_id,
+                            new_operator_id, changed_by_operator_id, change_source,
+                            reason, created_at
+                        ) VALUES ($1,$2,$3,NULL,$4,$5,'inventory_allocation',$6,$7)
+                        """,
+                        str(uuid.uuid4()), row["organization_id"] or org, row["id"],
+                        target, actor_id, "Allocated from shared inventory", now,
+                    )
                 allocated_ids.append(row["id"])
 
             allocated_count = len(allocated_ids)
@@ -1205,10 +1221,7 @@ class InventoryService:
                 if scoped is not None and old_owner not in scoped:
                     skipped.append({"entity_id": entity_id, "reason": "outside_scope"})
                     continue
-                await conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext($1))",
-                    f"alloc-rep:{org or ''}:{target}",
-                )
+                await acquire_allocation_rep_lock(conn, org, target)
                 org_cap, _, _ = await self._organization_cap(conn, org)
                 target_unworked = await self._count_active_unworked_for_operator(conn, org, target)
                 if target_unworked >= org_cap:
@@ -1355,10 +1368,7 @@ class InventoryService:
 
             # Deadlock-safe per-rep serialization, sorted by operator id.
             for target in ordered_targets:
-                await conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext($1))",
-                    f"alloc-rep:{org or ''}:{target}",
-                )
+                await acquire_allocation_rep_lock(conn, org, target)
             for target in ordered_targets:
                 await self._resolve_target_operator(conn, current_user, domain, target)
                 await self._validate_receiver_access(conn, target, org, domain)
@@ -1444,6 +1454,12 @@ class InventoryService:
                 now_param = pidx + 1
                 limit_param = pidx + 2
                 params.extend([target, now, share])
+                opportunity_sync_sql = (
+                    f", opportunity_owner_operator_id = CASE WHEN c.agent_id IS NULL AND COALESCE(c.opportunity_reassignment_required, 0) = 0 "
+                    f"THEN ${owner_param} ELSE c.opportunity_owner_operator_id END"
+                    if domain == "lead" else ""
+                )
+                returning_extra = ", c.agent_id" if domain == "lead" else ""
                 rows = await conn.fetch(
                     f"""
                     WITH candidates AS (
@@ -1455,12 +1471,12 @@ class InventoryService:
                         LIMIT ${limit_param}
                     )
                     UPDATE {table} c
-                    SET {owner_col} = ${owner_param}, updated_at = ${now_param}
+                    SET {owner_col} = ${owner_param}, updated_at = ${now_param}{opportunity_sync_sql}
                     FROM candidates cand
                     WHERE c.id = cand.id
                       AND c.{owner_col} IS NULL
                       AND c.deleted_at IS NULL
-                    RETURNING c.id, c.organization_id
+                    RETURNING c.id, c.organization_id{returning_extra}
                     """,
                     *params,
                 )
@@ -1494,6 +1510,18 @@ class InventoryService:
                         source_campaign_list_id=campaign_id,
                         work_allocation_id=alloc_id,
                     )
+                    if domain == "lead" and not row.get("agent_id"):
+                        await conn.execute(
+                            """
+                            INSERT INTO lead_opportunity_responsibility_history (
+                                id, organization_id, lead_id, previous_operator_id,
+                                new_operator_id, changed_by_operator_id, change_source,
+                                reason, created_at
+                            ) VALUES ($1,$2,$3,NULL,$4,$5,'inventory_allocation',$6,$7)
+                            """,
+                            str(uuid.uuid4()), row["organization_id"] or org, row["id"],
+                            target, actor_id, "Balanced allocation from shared inventory", now,
+                        )
                     allocated_by_target[target].append(row["id"])
 
             total_allocated = sum(len(v) for v in allocated_by_target.values())

@@ -107,6 +107,9 @@ class MockDB:
             "organization_id": org_id, "is_active": 1,
             "first_name": "Test", "last_name": "User", "email": f"{username}@example.com",
             "prospect_dialer_access": 1, "agent_dialer_access": 1, "deleted_at": None,
+            "buyer_dialer_access": 0, "can_send_draft_offers": 1, "can_send_official_offers": 1,
+            "training_required": 0, "training_qualified_at": None,
+            "training_requalification_required": 0,
         }
 
     def add_lead(self, lead_id, *, org_id="org-1", owner_name="John Smith",
@@ -145,6 +148,18 @@ class MockDB:
 
     async def fetchrow(self, query, *params):
         q = " ".join(query.split())
+        # Phase 5C correction: live offer dispatch operator lookup.
+        if "FROM operators WHERE (id = $1 OR LOWER(username) = LOWER($1))" in q:
+            ref = str(params[0] or "")
+            org = params[1] if len(params) > 1 else None
+            for op in self.operators.values():
+                if op.get("deleted_at") is not None:
+                    continue
+                if (str(op.get("id")) == ref) or (op.get("username") or "").lower() == ref.lower():
+                    if org is not None and op.get("organization_id") != org:
+                        continue
+                    return dict(op)
+            return None
         # core.deps.get_current_user operator load
         if "FROM operators WHERE LOWER(username)" in q:
             for op in self.operators.values():
@@ -167,6 +182,11 @@ class MockDB:
             if "AND organization_id" in q and agent.get("organization_id") != params[1]:
                 return None
             return dict(agent)
+        if "SELECT kanban_stage, address FROM leads WHERE id = $1 AND deleted_at IS NULL FOR UPDATE" in q:
+            lead = self.leads.get(params[0])
+            if not lead or lead.get("deleted_at") is not None:
+                return None
+            return {"kanban_stage": lead.get("kanban_stage"), "address": lead.get("address")}
         # existing-lead match by owner email/name (agents fallback)
         if "SELECT * FROM leads WHERE (owner_email = $1 OR owner_name = $2)" in q:
             email, name = params[0], params[1]
@@ -193,7 +213,30 @@ class MockDB:
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetch(self, query, *params):
-        raise AssertionError(f"Unexpected fetch: {' '.join(query.split())}")
+        q = " ".join(query.split())
+        # Phase 5C: explicit agent property resolution (no name/email guessing).
+        if "FROM leads WHERE agent_id = $1" in q:
+            agent_id = params[0]
+            org = params[1] if "organization_id = $2" in q else None
+            addr = None
+            if "LOWER(TRIM(address))" in q:
+                addr = params[2] if org is not None else params[1]
+            rows = []
+            for lead in self.leads.values():
+                if lead.get("deleted_at") is not None:
+                    continue
+                if lead.get("agent_id") != agent_id:
+                    continue
+                if org is not None and lead.get("organization_id") != org:
+                    continue
+                if addr is not None and (lead.get("address") or "").strip().lower() != addr.strip().lower():
+                    continue
+                rows.append(dict(lead))
+            rows.sort(key=lambda r: (r.get("created_at") or ""))
+            if "LIMIT 2" in q:
+                rows = rows[:2]
+            return rows
+        raise AssertionError(f"Unexpected fetch: {q}")
 
     async def fetchval(self, query, *params):
         raise AssertionError(f"Unexpected fetchval: {' '.join(query.split())}")
@@ -293,10 +336,16 @@ class OfferSendDB(MockDB):
                 doc["updated_at"] = params[3]
             return "UPDATE 1"
         if q.startswith("INSERT INTO document_events"):
-            self.document_events.append({
-                "id": params[0], "document_id": params[1], "event_type": params[2],
-                "actor": params[3], "created_at": params[4],
-            })
+            if "meta_json" in q:
+                self.document_events.append({
+                    "id": params[0], "document_id": params[1], "event_type": params[2],
+                    "actor": params[3], "meta_json": params[4], "created_at": params[5],
+                })
+            else:
+                self.document_events.append({
+                    "id": params[0], "document_id": params[1], "event_type": params[2],
+                    "actor": params[3], "created_at": params[4],
+                })
             return "INSERT 0 1"
         if q.startswith("INSERT INTO lead_stage_history"):
             self.lead_stage_history.append({
@@ -315,6 +364,15 @@ class OfferSendDB(MockDB):
             if lead:
                 lead["kanban_stage"] = "Offer Submitted"
                 lead["documenso_document_id"] = params[1]
+                lead["offer_sent_at"] = params[0]
+                lead["offer_submitted_at"] = params[0]
+                lead["updated_at"] = params[0]
+            return "UPDATE 1"
+        if q.startswith("UPDATE leads SET updated_at = $1, documenso_document_id"):
+            lead = self.leads.get(params[3])
+            if lead:
+                lead["documenso_document_id"] = params[1]
+                lead["offer_price"] = params[2]
                 lead["offer_sent_at"] = params[0]
                 lead["offer_submitted_at"] = params[0]
                 lead["updated_at"] = params[0]
@@ -946,6 +1004,136 @@ def test_real_generator_option_toggles_apply_to_creative_and_subject_to():
 # ─────────────────────────────────────────────────────────────────────────────
 # Send-path idempotency (R-5 / R-6): persist-before-send
 # ─────────────────────────────────────────────────────────────────────────────
+
+def test_send_offer_stale_ownership_blocks_provider_dispatch():
+    """Ownership change during render is rejected at the live dispatch point."""
+    from documenso.service import OfferError
+
+    class MutatingGenerator(FakeGenerator):
+        def __init__(self, db, lead_id):
+            super().__init__()
+            self.db = db
+            self.lead_id = lead_id
+
+        def generate_pdf_bytes(self, html_content: str) -> bytes:
+            # Simulate an ownership transfer racing the dispatch request.
+            self.db.leads[self.lead_id]["opportunity_owner_operator_id"] = "op-2"
+            return PDF_BYTES
+
+    async def _run():
+        db = OfferSendDB()
+        db.add_operator("op-1", "alice", role="employee", org_id="org-1")
+        db.add_operator("op-2", "bob", role="employee", org_id="org-1")
+        db.operators["op-1"]["can_send_official_offers"] = 1
+        db.add_lead("lead-1", org_id="org-1")
+        db.leads["lead-1"]["opportunity_owner_operator_id"] = "op-1"
+        db.leads["lead-1"]["assigned_representative_id"] = "op-1"
+        generator = MutatingGenerator(db, "lead-1")
+        documenso = RecordingDocumensoService()
+        service = OfferService(db, documenso_svc=documenso, generator=generator)
+        req = SendOfferRequest(
+            prospect_or_lead_id="lead-1",
+            dialer_source="prospects",
+            purchase_price=150000.0,
+            seller_name="John Smith",
+            seller_email="seller@example.com",
+        )
+        try:
+            await service.send_offer(req, organization_id="org-1", operator_id="op-1")
+            raise AssertionError("stale ownership must block provider dispatch")
+        except OfferError as exc:
+            assert exc.status_code == 403
+        assert documenso.calls == []
+        assert db.leads["lead-1"]["kanban_stage"] == "Ingested"
+
+    asyncio.run(_run())
+
+
+def test_send_offer_permission_revoked_during_render_blocks_provider():
+    class RevokeGenerator(FakeGenerator):
+        def __init__(self, db):
+            super().__init__()
+            self.db = db
+
+        def generate_pdf_bytes(self, html_content: str) -> bytes:
+            self.db.operators["op-1"]["can_send_official_offers"] = 0
+            return PDF_BYTES
+
+    async def _run():
+        from documenso.service import OfferError
+        db = OfferSendDB()
+        db.add_operator("op-1", "alice", role="employee", org_id="org-1")
+        db.operators["op-1"]["can_send_official_offers"] = 1
+        db.add_lead("lead-1", org_id="org-1", address="100 Correct St")
+        db.leads["lead-1"]["opportunity_owner_operator_id"] = "op-1"
+        db.leads["lead-1"]["assigned_representative_id"] = "op-1"
+        documenso = RecordingDocumensoService()
+        service = OfferService(db, documenso_svc=documenso, generator=RevokeGenerator(db))
+        req = SendOfferRequest(
+            prospect_or_lead_id="lead-1",
+            dialer_source="prospects",
+            purchase_price=150000.0,
+            seller_name="John Smith",
+            seller_email="seller@example.com",
+        )
+        try:
+            await service.send_offer(req, organization_id="org-1", operator_id="op-1")
+            raise AssertionError("revoked permission must block dispatch")
+        except OfferError as exc:
+            assert exc.status_code == 403
+        assert documenso.calls == []
+        assert db.leads["lead-1"]["kanban_stage"] == "Ingested"
+
+    asyncio.run(_run())
+
+
+def test_send_offer_advanced_stage_never_regresses_and_address_change_blocks():
+    async def _run():
+        from documenso.service import OfferError
+        db = OfferSendDB()
+        db.add_operator("op-1", "alice", role="admin", org_id="org-1")
+        db.add_lead("lead-1", org_id="org-1", address="100 Correct St")
+        db.leads["lead-1"]["kanban_stage"] = "Under Contract"
+        documenso = RecordingDocumensoService()
+        service = OfferService(db, documenso_svc=documenso, generator=FakeGenerator())
+        req = SendOfferRequest(
+            prospect_or_lead_id="lead-1",
+            dialer_source="prospects",
+            purchase_price=150000.0,
+            seller_name="John Smith",
+            seller_email="seller@example.com",
+        )
+        await service.send_offer(req, organization_id="org-1", operator_id="op-1")
+        assert len(documenso.calls) == 1
+        assert db.leads["lead-1"]["kanban_stage"] == "Under Contract"
+
+        # Concurrent lead-address change during render fails closed at dispatch.
+        db2 = OfferSendDB()
+        db2.add_operator("op-2", "alice", role="admin", org_id="org-1")
+        db2.add_lead("lead-2", org_id="org-1", address="100 Correct St")
+        doc2 = RecordingDocumensoService()
+
+        class AddressChangeGenerator(FakeGenerator):
+            def generate_pdf_bytes(self, html_content: str) -> bytes:
+                db2.leads["lead-2"]["address"] = "999 Different St"
+                return PDF_BYTES
+
+        service2 = OfferService(db2, documenso_svc=doc2, generator=AddressChangeGenerator())
+        req2 = SendOfferRequest(
+            prospect_or_lead_id="lead-2", dialer_source="prospects",
+            purchase_price=150000.0, seller_name="John Smith",
+            seller_email="seller@example.com",
+        )
+        try:
+            await service2.send_offer(req2, organization_id="org-1", operator_id="op-2")
+            raise AssertionError("address change must block dispatch")
+        except OfferError as exc:
+            assert exc.status_code == 409
+        assert doc2.calls == []
+        assert db2.leads["lead-2"]["kanban_stage"] == "Ingested"
+
+    asyncio.run(_run())
+
 
 def test_send_offer_repeated_dispatch_reuses_persisted_document():
     """A retry with identical inputs must not mint a second envelope."""
