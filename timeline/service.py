@@ -670,7 +670,7 @@ class ContactTimelineService:
             FROM call_rows e
             WHERE {visibility}
               {scope_clause}
-            ORDER BY e.created_at DESC, e.id DESC
+            ORDER BY (e.created_at)::timestamptz DESC, e.id DESC
             LIMIT {lim_p}
         """
         rows = [dict(r) for r in await self.db.fetch(sql, *pb.values)]
@@ -861,10 +861,41 @@ class ContactTimelineService:
         allowed = ctx["allowed_sms_kinds"]
         if allowed is not None and kind not in allowed:
             return {}
+        org = ctx["organization_id"]
+        target = (kind, contact_id)
+        known_kinds = ("agent", "buyer", "prospect")
+
+        def _parse_json_meta(raw: Any) -> dict[str, Any]:
+            if isinstance(raw, dict):
+                return raw
+            if not raw:
+                return {}
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {}
+            except (TypeError, ValueError):
+                return {}
+
+        def _norm_kind(value: Any) -> Optional[str]:
+            if value == "lead":
+                return "prospect"
+            return value if value in known_kinds else None
+
+        def _known_state(state: Any) -> Optional[tuple[str, str]]:
+            if not state or len(state) != 2:
+                return None
+            sk = _norm_kind(state[0])
+            sid = state[1]
+            if sk and sid:
+                return (sk, sid)
+            return None
+
+        # Load the initial conversations for this contact plus every merged
+        # source/target optical node recursively through identity metadata.
         conv_rows = await self.db.fetch(
-            f"""
-            SELECT c.id, c.entity_kind, c.entity_id, c.created_at, c.deleted_at,
-                   c.assigned_operator_id
+            """
+            SELECT c.id, c.organization_id, c.entity_kind, c.entity_id, c.created_at,
+                   c.deleted_at, c.assigned_operator_id
             FROM sms_conversations c
             WHERE c.organization_id = $1
               AND (
@@ -879,142 +910,334 @@ class ContactTimelineService:
                 )
               )
             """,
-            ctx["organization_id"],
-            kind,
-            contact_id,
+            org, kind, contact_id,
         )
-        convs = {r["id"]: dict(r) for r in conv_rows}
+        convs: dict[str, dict[str, Any]] = {r["id"]: dict(r) for r in conv_rows}
         if not convs:
             return {}
-        hist_rows = await self.db.fetch(
-            """
-            SELECT * FROM sms_conversation_identity_history
-            WHERE conversation_id = ANY($1::TEXT[])
-            ORDER BY conversation_id ASC, created_at ASC, id ASC
-            """,
-            list(convs.keys()),
-        )
         hist: dict[str, list[dict[str, Any]]] = {}
-        for h in hist_rows:
-            hist.setdefault(h["conversation_id"], []).append(dict(h))
+        hist_loaded: set[str] = set()
+        attempted_ids: set[str] = set(convs.keys())
+        for _ in range(25):
+            to_load = [cid for cid in convs if cid not in hist_loaded]
+            if to_load:
+                rows = await self.db.fetch(
+                    """
+                    SELECT * FROM sms_conversation_identity_history
+                    WHERE conversation_id = ANY($1::TEXT[])
+                    ORDER BY conversation_id ASC, (created_at)::timestamptz ASC, id ASC
+                    """,
+                    to_load,
+                )
+                for h in rows:
+                    hist.setdefault(h["conversation_id"], []).append(dict(h))
+                hist_loaded.update(to_load)
+            refs: set[str] = set()
+            for cid, events in hist.items():
+                for ev in events:
+                    meta = _parse_json_meta(ev.get("metadata") or ev.get("metadata_json"))
+                    for meta_key in ("merged_conversation_id", "target_conversation_id"):
+                        ref = meta.get(meta_key)
+                        if ref and ref not in convs and ref not in attempted_ids:
+                            refs.add(ref)
+            if not refs:
+                break
+            attempted_ids.update(refs)
+            extra = await self.db.fetch(
+                """
+                SELECT id, organization_id, entity_kind, entity_id, created_at,
+                       deleted_at, assigned_operator_id
+                FROM sms_conversations
+                WHERE organization_id = $1 AND id = ANY($2::TEXT[])
+                """,
+                org, list(refs),
+            )
+            if not extra:
+                break
+            for r in extra:
+                convs[r["id"]] = dict(r)
 
-        def _parse_json_meta(raw: Any) -> dict[str, Any]:
-            if isinstance(raw, dict):
-                return raw
-            if not raw:
-                return {}
-            try:
-                parsed = json.loads(raw)
-                return parsed if isinstance(parsed, dict) else {}
-            except (TypeError, ValueError):
-                return {}
+        def _parse_time(value: Any) -> Optional[datetime]:
+            return _parse_iso(value)
 
-        known_kinds = {"agent", "buyer", "prospect"}
-        target = (kind, contact_id)
-        result: dict[str, dict[str, Any]] = {}
-
-        def _states_before(events: list[dict[str, Any]], idx: int):
-            if not events:
-                return None
-            state = (events[0].get("previous_entity_kind"), events[0].get("previous_entity_id"))
-            for ev in events[:idx]:
-                state = (ev.get("new_entity_kind"), ev.get("new_entity_id"))
-            return state
-
+        # Per-conversation own identity state intervals (excluding the
+        # merged_into transfer transition, which terminates the source node).
+        nodes: dict[str, dict[str, Any]] = {}
         for cid, conv in convs.items():
-            if conv.get("deleted_at") is not None:
-                continue
             events = hist.get(cid, [])
-            intervals: list[tuple[Optional[str], Optional[str]]] = []
+            intervals: list[tuple[datetime, Optional[datetime], tuple[Any, Any]]] = []
+            created_dt = _parse_time(conv.get("created_at"))
+            transfer_dt: Optional[datetime] = None
             if events:
                 state = (events[0].get("previous_entity_kind"), events[0].get("previous_entity_id"))
-                open_start: Optional[str] = conv.get("created_at") if state == target else None
-                for ev in events:
-                    new_state = (ev.get("new_entity_kind"), ev.get("new_entity_id"))
-                    if state == target and open_start is not None:
-                        intervals.append((open_start, ev.get("created_at")))
-                    if new_state == target:
-                        open_start = ev.get("created_at")
-                    else:
-                        open_start = None
-                    state = new_state
-                if state == target and open_start is not None:
-                    intervals.append((open_start, None))
+                pos = created_dt or _parse_time(events[0].get("created_at"))
             else:
                 state = (conv.get("entity_kind"), conv.get("entity_id"))
-                if state == target:
-                    intervals.append((conv.get("created_at"), None))
+                pos = created_dt
+            for ev in events:
+                ev_time = _parse_time(ev.get("created_at"))
+                if ev.get("event_type") == "merged_into_conversation":
+                    if pos is not None and ev_time is not None:
+                        intervals.append((pos, ev_time, state))
+                        transfer_dt = ev_time
+                    state = None
+                    pos = None
+                    break
+                new_state = (ev.get("new_entity_kind"), ev.get("new_entity_id"))
+                if new_state != state:
+                    if pos is not None and ev_time is not None:
+                        intervals.append((pos, ev_time, state))
+                    state = new_state
+                    pos = ev_time or pos
+            if state is not None and pos is not None:
+                intervals.append((pos, None, state))
+            ever_known: set[tuple[str, str]] = set()
+            for _s, _e, st in intervals:
+                known = _known_state(st)
+                if known:
+                    ever_known.add(known)
+            nodes[cid] = {
+                "conv": conv,
+                "events": events,
+                "states": intervals,
+                "created": created_dt,
+                "deleted": _parse_time(conv.get("deleted_at")),
+                "ever_known": ever_known,
+                "transfer": transfer_dt,
+            }
 
-            # Confirmed-merge handling. Only a genuine confirmed merge whose
-            # source was unknown/same-contact (and whose target conversation
-            # never belonged to another known contact) may unlock the thread's
-            # pre-association history. A merge from another known contact is
-            # treated conservatively: prior history stays with the previous
-            # contact and any pre-merge messages are clipped from this contact.
-            if (conv.get("entity_kind"), conv.get("entity_id")) == target and events:
-                all_states = {(events[0].get("previous_entity_kind"), events[0].get("previous_entity_id"))}
-                for ev in events:
-                    all_states.add((ev.get("new_entity_kind"), ev.get("new_entity_id")))
-                target_had_other_known = any(
-                    st and st[0] in known_kinds and st[1] and st != target
-                    for st in all_states
-                )
-                merge_events = [
-                    (idx, ev) for idx, ev in enumerate(events)
-                    if ev.get("event_type") == "merged_conversation"
-                    and (ev.get("new_entity_kind"), ev.get("new_entity_id")) == target
-                ]
-                if merge_events:
-                    safe_merge = False
-                    unsafe_times: list[datetime] = []
-                    for _idx, ev in merge_events:
-                        meta = _parse_json_meta(ev.get("metadata") or ev.get("metadata_json"))
-                        src_id = meta.get("merged_conversation_id")
-                        confirmed = ev.get("reason") == "confirmed_merge" and bool(src_id)
-                        src_state_before = None
-                        if src_id and src_id in hist:
-                            src_events = hist[src_id]
-                            merge_idx = next(
-                                (i for i, e in enumerate(src_events)
-                                 if e.get("event_type") == "merged_into_conversation"),
-                                len(src_events) - 1,
-                            )
-                            src_state_before = _states_before(src_events, merge_idx) if src_events else None
-                        src_safe = confirmed and (
-                            src_state_before is None
-                            or src_state_before[0] in (None, "unknown")
-                            or src_state_before == target
-                        )
-                        if src_safe and not target_had_other_known:
-                            safe_merge = True
-                        else:
-                            t_ev = _parse_iso(ev.get("created_at"))
-                            if t_ev is not None:
-                                unsafe_times.append(t_ev)
-                    if unsafe_times:
-                        clip = max(unsafe_times)
-                        clipped: list[tuple[Optional[str], Optional[str]]] = []
-                        for s_start, s_end in intervals:
-                            sd = _parse_iso(s_start) if s_start else None
-                            ed = _parse_iso(s_end) if s_end else None
-                            if ed is not None and ed <= clip:
-                                continue
-                            if sd is None or sd < clip:
-                                s_start = clip.isoformat()
-                            clipped.append((s_start, s_end))
-                        intervals = clipped
-                    elif safe_merge and not target_had_other_known:
-                        intervals = [(None, None)]
+        # Build merge edges from both sides of the identity history. An edge
+        # is confirmed only when both target and source events agree on the
+        # merge, reason and identifiers; otherwise provenance stays ambiguous.
+        edges: dict[tuple[str, str], dict[str, Any]] = {}
+        unknown_merges: list[tuple[str, datetime]] = []
+        for cid, node in nodes.items():
+            for ev in node["events"]:
+                ev_time = _parse_time(ev.get("created_at"))
+                ev_type = ev.get("event_type")
+                meta = _parse_json_meta(ev.get("metadata") or ev.get("metadata_json"))
+                if ev_type == "merged_conversation":
+                    src_id = meta.get("merged_conversation_id")
+                    if not src_id or src_id not in convs:
+                        if ev_time:
+                            unknown_merges.append((cid, ev_time))
+                        continue
+                    src_events = hist.get(src_id, [])
+                    src_into = next(
+                        (e for e in src_events if e.get("event_type") == "merged_into_conversation"),
+                        None,
+                    )
+                    src_meta = _parse_json_meta(
+                        (src_into or {}).get("metadata") or (src_into or {}).get("metadata_json")
+                    )
+                    target_new = (ev.get("new_entity_kind"), ev.get("new_entity_id"))
+                    target_prev = (ev.get("previous_entity_kind"), ev.get("previous_entity_id"))
+                    confirmed = bool(
+                        ev.get("reason") == "confirmed_merge"
+                        and src_into
+                        and src_into.get("reason") == "confirmed_merge"
+                        and src_meta.get("merged_conversation_id", src_id) == src_id
+                        and (not src_meta.get("target_conversation_id") or src_meta.get("target_conversation_id") == cid)
+                        and (src_into.get("new_entity_kind"), src_into.get("new_entity_id")) in (target_new, target_prev)
+                        and ev_time is not None
+                    )
+                    target_contact = _known_state(target_prev) or _known_state(target_new)
+                    edges[(src_id, cid)] = {
+                        "child": src_id,
+                        "parent": cid,
+                        "merge_time": ev_time or _parse_time((src_into or {}).get("created_at")),
+                        "confirmed": confirmed,
+                        "target_contact": target_contact,
+                    }
+                elif ev_type == "merged_into_conversation":
+                    parent_id = meta.get("target_conversation_id")
+                    if parent_id and parent_id in convs and (cid, parent_id) not in edges:
+                        edges[(cid, parent_id)] = {
+                            "child": cid,
+                            "parent": parent_id,
+                            "merge_time": ev_time,
+                            "confirmed": False,
+                            "target_contact": None,
+                        }
 
-            if intervals:
-                result[cid] = {
-                    "intervals": intervals,
-                    "conversation_entity_kind": conv.get("entity_kind"),
-                    "conversation_entity_id": conv.get("entity_id"),
-                    "assigned_operator_id": conv.get("assigned_operator_id"),
-                    "created_at": conv.get("created_at"),
+        children: dict[str, list[dict[str, Any]]] = {}
+        for edge in edges.values():
+            if edge.get("merge_time") is None:
+                continue
+            children.setdefault(edge["parent"], []).append(edge)
+
+        def _state_at(node_id: str, t: datetime, active_end: Optional[datetime]) -> Any:
+            node = nodes.get(node_id)
+            if not node:
+                return None
+            created = node.get("created")
+            if created is not None and t < created:
+                return None
+            if active_end is not None and t >= active_end:
+                return None
+            if node.get("deleted") is not None and not node.get("events"):
+                if t >= node["deleted"]:
+                    return None
+            for st_start, st_end, st_state in node["states"]:
+                if t >= st_start and (st_end is None or t < st_end):
+                    return st_state
+            return None
+
+        result: dict[str, dict[str, Any]] = {}
+        for root_id, root_conv in convs.items():
+            if root_conv.get("deleted_at") is not None:
+                continue
+            # Build ancestry tree for this active conversation.
+            tree_nodes: list[dict[str, Any]] = [
+                {
+                    "id": root_id,
+                    "parent": None,
+                    "active_end": None,
+                    "edge": None,
+                    "path_confirmed": True,
+                    "is_root": True,
                 }
+            ]
+            seen_nodes = {root_id}
+            queue = [tree_nodes[0]]
+            while queue:
+                parent = queue.pop(0)
+                for edge in sorted(
+                    children.get(parent["id"], []),
+                    key=lambda e: e.get("merge_time") or datetime.min.replace(tzinfo=timezone.utc),
+                ):
+                    cid = edge["child"]
+                    if cid in seen_nodes:
+                        continue
+                    seen_nodes.add(cid)
+                    entry = {
+                        "id": cid,
+                        "parent": parent["id"],
+                        "active_end": edge.get("merge_time"),
+                        "edge": edge,
+                        "path_confirmed": bool(parent["path_confirmed"] and edge.get("confirmed")),
+                        "is_root": False,
+                    }
+                    tree_nodes.append(entry)
+                    queue.append(entry)
+
+            # Boundaries where provenance may change.
+            boundaries: set[datetime] = set()
+            min_start: Optional[datetime] = None
+            for tn in tree_nodes:
+                node = nodes.get(tn["id"])
+                if not node:
+                    continue
+                conv_created = node.get("created")
+                if conv_created:
+                    boundaries.add(conv_created)
+                    min_start = conv_created if min_start is None else min(min_start, conv_created)
+                for st_start, st_end, _st in node["states"]:
+                    boundaries.add(st_start)
+                    if st_end:
+                        boundaries.add(st_end)
+                    if min_start is None or st_start < min_start:
+                        min_start = st_start
+                if tn.get("active_end"):
+                    boundaries.add(tn["active_end"])
+            for parent_id, merge_time in unknown_merges:
+                # Applies only when the merge target is part of this tree.
+                if any(tn["id"] == parent_id for tn in tree_nodes):
+                    boundaries.add(merge_time)
+                    if min_start is None or merge_time < min_start:
+                        min_start = merge_time
+            if not boundaries or min_start is None:
+                continue
+            sorted_bounds = sorted(boundaries)
+            if sorted_bounds[0] > min_start:
+                sorted_bounds.insert(0, min_start)
+
+            safe_edges = [
+                tn for tn in tree_nodes
+                if not tn["is_root"] and tn.get("edge") and tn.get("path_confirmed")
+            ]
+
+            raw_intervals: list[tuple[datetime, Optional[datetime]]] = []
+            for idx, seg_start in enumerate(sorted_bounds):
+                seg_end = sorted_bounds[idx + 1] if idx + 1 < len(sorted_bounds) else None
+                if seg_end is not None and seg_end <= seg_start:
+                    continue
+                possible_known: set[tuple[str, str]] = set()
+                ambiguous = False
+                for tn in tree_nodes:
+                    node = nodes.get(tn["id"])
+                    if not node:
+                        continue
+                    st = _state_at(tn["id"], seg_start, tn.get("active_end"))
+                    if st is None:
+                        continue
+                    known = _known_state(st)
+                    if known:
+                        possible_known.add(known)
+                    else:
+                        # Unknown state from an always-unknown confirmed merge
+                        # source is attributed to the target contact at that
+                        # merge; every other unknown source is ambiguous.
+                        if (
+                            not tn["is_root"]
+                            and tn["path_confirmed"]
+                            and not node["ever_known"]
+                            and tn.get("edge")
+                            and tn["edge"].get("target_contact")
+                        ):
+                            possible_known.add(tn["edge"]["target_contact"])
+                        else:
+                            ambiguous = True
+                for parent_id, merge_time in unknown_merges:
+                    if any(tn["id"] == parent_id for tn in tree_nodes) and seg_start < merge_time:
+                        ambiguous = True
+                if ambiguous or possible_known != {target}:
+                    continue
+                if raw_intervals and raw_intervals[-1][1] == seg_start:
+                    raw_intervals[-1] = (raw_intervals[-1][0], seg_end)
+                else:
+                    raw_intervals.append((seg_start, seg_end))
+
+            if not raw_intervals:
+                continue
+            intervals: list[tuple[Optional[str], Optional[str]]] = [
+                (
+                    start_dt.isoformat() if start_dt else None,
+                    end_dt.isoformat() if end_dt else None,
+                )
+                for start_dt, end_dt in raw_intervals
+            ]
+            result[root_id] = {
+                "intervals": intervals,
+                "current_entity_kind": root_conv.get("entity_kind"),
+                "current_entity_id": root_conv.get("entity_id"),
+                "deleted_at": root_conv.get("deleted_at"),
+                "assigned_operator_id": root_conv.get("assigned_operator_id"),
+                "created_at": root_conv.get("created_at"),
+            }
         return result
+
+    def _conversation_link_authorized(
+        self,
+        ctx: dict[str, Any],
+        ctype: str,
+        contact_id: str,
+        conv_info: Optional[dict[str, Any]],
+    ) -> bool:
+        """A history detail link is only shown when the conversation's current
+        identity is still this contact (not an unrelated current conversation)."""
+        if not conv_info:
+            return False
+        if conv_info.get("deleted_at") is not None:
+            return False
+        allowed = ctx.get("allowed_sms_kinds")
+        kind = SMS_KINDS[ctype]
+        current_kind = conv_info.get("current_entity_kind")
+        if current_kind != kind or conv_info.get("current_entity_id") != contact_id:
+            return False
+        if allowed is not None and kind not in allowed:
+            return False
+        return True
 
     def _interval_conditions(
         self,
@@ -1029,10 +1252,10 @@ class ContactTimelineService:
                 piece = f"(conversation_id = {cid_p}"
                 if start is not None:
                     sp = pb.add(start)
-                    piece += f" AND {occurred_expr} >= {sp}"
+                    piece += f" AND ({occurred_expr})::timestamptz >= ({sp}::text)::timestamptz"
                 if end is not None:
                     ep = pb.add(end)
-                    piece += f" AND {occurred_expr} < {ep}"
+                    piece += f" AND ({occurred_expr})::timestamptz < ({ep}::text)::timestamptz"
                 piece += ")"
                 parts.append(piece)
         return "(" + " OR ".join(parts) + ")" if parts else "FALSE"
@@ -1078,7 +1301,7 @@ class ContactTimelineService:
                   AND m.is_batch = 0
                   AND {interval_clause}
                   {scope_clause}
-                ORDER BY m.created_at DESC, m.id DESC
+                ORDER BY (m.created_at)::timestamptz DESC, m.id DESC
                 LIMIT {lim_p}
                 """,
                 *pb.values,
@@ -1122,6 +1345,8 @@ class ContactTimelineService:
                         )
                     status = row.get("status")
                     status_text = _outcome_label(status)
+                    conv_info = conv_map.get(row["conversation_id"])
+                    msg_link = self._conversation_link_authorized(ctx, ctype, contact_id, conv_info)
                     items.append(
                         _event_item(
                             event_id=f"sms_message:{row['id']}",
@@ -1134,7 +1359,7 @@ class ContactTimelineService:
                             performed_by=sender if direction == "outbound" else None,
                             recorded_by=sender if direction == "outbound" else None,
                             status=status_text,
-                            detail_href=f"/messages?conversation={row['conversation_id']}",
+                            detail_href=f"/messages?conversation={row['conversation_id']}" if msg_link else None,
                             related_events=related,
                             metadata={
                                 "direction": direction,
@@ -1173,8 +1398,13 @@ class ContactTimelineService:
                 (h.previous_entity_kind = $2 AND h.previous_entity_id = $3)
                 OR (h.new_entity_kind = $2 AND h.new_entity_id = $3)
               )
+              AND NOT (
+                h.event_type = 'merged_into_conversation'
+                AND h.new_entity_kind = $2 AND h.new_entity_id = $3
+                AND NOT (h.previous_entity_kind = $2 AND h.previous_entity_id = $3)
+              )
               {scope2}
-            ORDER BY h.created_at DESC, h.id DESC
+            ORDER BY (h.created_at)::timestamptz DESC, h.id DESC
             LIMIT {lim2}
             """,
             *pb2.values,
@@ -1208,14 +1438,16 @@ class ContactTimelineService:
             else:
                 summary = "Conversation identity updated"
                 event_type = "sms_conversation_identity_changed"
-            if ev_type == "merged_into_conversation" and is_new and not was_previous:
-                continue  # target conversation's merged_conversation audit covers this event
             actor = _operator_ref(h.get("actor_operator_id"), h.get("actor_name"))
             current_kind = h.get("current_entity_kind")
             current_deleted = h.get("current_deleted_at")
-            link_authorized = (
-                current_deleted is None
-                and (allowed is None or current_kind in allowed)
+            link_authorized = self._conversation_link_authorized(
+                ctx, ctype, contact_id,
+                {
+                    "current_entity_kind": current_kind,
+                    "current_entity_id": h.get("current_entity_id"),
+                    "deleted_at": current_deleted,
+                },
             )
             metadata: dict[str, Any] = {
                 "event_type": ev_type,
@@ -1343,7 +1575,7 @@ class ContactTimelineService:
                 )
               )
               {scope}
-            ORDER BY n.created_at DESC, n.id DESC
+            ORDER BY (n.created_at)::timestamptz DESC, n.id DESC
             LIMIT {lim_p}
             """,
             *pb.values,
@@ -1363,7 +1595,13 @@ class ContactTimelineService:
                     source_record_id=row["id"],
                     performed_by=author,
                     recorded_by=author,
-                    detail_href=self._note_detail_href(ctype, contact_id, row),
+                    detail_href=self._note_detail_href(
+                        ctype, contact_id, row,
+                        self._conversation_link_authorized(
+                            ctx, ctype, contact_id,
+                            conv_map.get(row["conversation_id"]) if row.get("conversation_id") else None,
+                        ),
+                    ),
                     metadata={
                         "body": row.get("body"),
                         "call_log_id": row.get("call_log_id"),
@@ -1374,9 +1612,14 @@ class ContactTimelineService:
             )
         return items[: limit + 1]
 
-    def _note_detail_href(self, ctype: str, contact_id: str, row: dict[str, Any]) -> str:
+    def _note_detail_href(
+        self, ctype: str, contact_id: str, row: dict[str, Any],
+        conversation_link_ok: bool = False,
+    ) -> str:
         if row.get("conversation_id"):
-            return f"/messages?conversation={row['conversation_id']}"
+            if conversation_link_ok:
+                return f"/messages?conversation={row['conversation_id']}"
+            return self._contact_href(ctype, contact_id)
         if row.get("call_log_id"):
             return f"/calls?call={row['call_log_id']}"
         return self._contact_href(ctype, contact_id)
@@ -1415,7 +1658,7 @@ class ContactTimelineService:
             WHERE mi.organization_id = $1 AND mi.entity_type = $2 AND mi.entity_id = $3
               AND mi.source_type IN ('manual_conversation', 'sms_episode')
               {scope}
-            ORDER BY COALESCE(mi.occurred_at, mi.created_at) DESC, mi.id DESC
+            ORDER BY (COALESCE(mi.occurred_at, mi.created_at))::timestamptz DESC, mi.id DESC
             LIMIT {lim_p}
             """,
             *pb.values,
@@ -1533,7 +1776,7 @@ class ContactTimelineService:
               AND {visibility}
               {exclude_clause}
               {scope}
-            ORDER BY ({anchor}) DESC, e.id DESC
+            ORDER BY ({anchor})::timestamptz DESC, e.id DESC
             LIMIT {lim_p}
             """,
             *pb.values,
@@ -1920,7 +2163,7 @@ class ContactTimelineService:
             WHERE h.entity_type = $2 AND h.entity_id = $3
               AND (h.organization_id = $1 OR h.organization_id IS NULL)
               {scope}
-            ORDER BY h.created_at DESC, h.id DESC
+            ORDER BY (h.created_at)::timestamptz DESC, h.id DESC
             LIMIT {lim_p}
             """,
             *pb.values,
@@ -1970,7 +2213,7 @@ class ContactTimelineService:
                 LEFT JOIN operators op ON op.id = h.actor_operator_id
                 WHERE h.organization_id = $1 AND h.buyer_id = $2
                   {scope2}
-                ORDER BY h.created_at DESC, h.id DESC
+                ORDER BY (h.created_at)::timestamptz DESC, h.id DESC
                 LIMIT {lim2}
                 """,
                 *pb2.values,
@@ -2038,7 +2281,7 @@ class ContactTimelineService:
             WHERE h.entity_type = $2 AND h.entity_id = $3
               AND (h.organization_id = $1 OR h.organization_id IS NULL)
               {scope}
-            ORDER BY h.created_at DESC, h.id DESC
+            ORDER BY (h.created_at)::timestamptz DESC, h.id DESC
             LIMIT {lim_p}
             """,
             *pb.values,
@@ -2098,7 +2341,7 @@ class ContactTimelineService:
             WHERE a.entity_type = $2 AND a.entity_id = $3
               AND (a.organization_id = $1 OR a.organization_id IS NULL)
               {scope2}
-            ORDER BY COALESCE(a.acquired_at, a.created_at) DESC, a.id DESC
+            ORDER BY (COALESCE(a.acquired_at, a.created_at))::timestamptz DESC, a.id DESC
             LIMIT {lim2}
             """,
             *pb2.values,
@@ -2186,7 +2429,7 @@ class ContactTimelineService:
         )
         lim_m = pb.add(limit + 1)
         milestone_rows = await self.db.fetch(
-            f"SELECT * FROM ({union_sql}) m WHERE 1=1 {scope_m} ORDER BY m.occurred_at DESC, m.event_id DESC LIMIT {lim_m}",
+            f"SELECT * FROM ({union_sql}) m WHERE 1=1 {scope_m} ORDER BY (m.occurred_at)::timestamptz DESC, m.event_id DESC LIMIT {lim_m}",
             *pb.values,
         )
         labels = {
@@ -2249,7 +2492,7 @@ class ContactTimelineService:
                 OR (h.to_stage = 'Under Contract' AND l.contract_signed_at IS NOT NULL)
               )
               {scope2}
-            ORDER BY h.changed_at DESC, h.id DESC
+            ORDER BY (h.changed_at)::timestamptz DESC, h.id DESC
             LIMIT {lim2}
             """,
             *pb2.values,
@@ -2320,7 +2563,7 @@ class ContactTimelineService:
               AND NOT (ev.event_type = 'draft_sent' AND l.draft_sent_at IS NOT NULL)
               AND NOT (ev.event_type = 'signed' AND l.contract_signed_at IS NOT NULL)
               {scope3}
-            ORDER BY ev.created_at DESC, ev.id DESC
+            ORDER BY (ev.created_at)::timestamptz DESC, ev.id DESC
             LIMIT {lim3}
             """,
             *pb3.values,
@@ -2488,6 +2731,11 @@ class ContactTimelineService:
             pb2, "COALESCE(de.occurred_at, de.created_at)", "('deal_event:' || de.id)",
             date_from=date_from, date_to=date_to, cursor=cursor,
         )
+        buyer_detail_deal_ids = [
+            did for did, info in authorized.items()
+            if info["perms"].can_view_buyer_details
+        ]
+        buyer_p = pb2.add(buyer_detail_deal_ids)
         lim_p = pb2.add(limit + 1)
         event_rows = await self.db.fetch(
             f"""
@@ -2498,8 +2746,9 @@ class ContactTimelineService:
             LEFT JOIN operators actor ON actor.id = de.actor_operator_id
             LEFT JOIN operators perf ON perf.id = de.performed_by_operator_id
             WHERE de.organization_id = $1 AND de.deal_id = ANY($2::TEXT[])
+              AND (de.event_type <> 'email_reply_recorded' OR de.deal_id = ANY({buyer_p}::TEXT[]))
               {scope_clause}
-            ORDER BY COALESCE(de.occurred_at, de.created_at) DESC, de.id DESC
+            ORDER BY (COALESCE(de.occurred_at, de.created_at))::timestamptz DESC, de.id DESC
             LIMIT {lim_p}
             """,
             *pb2.values,
@@ -2515,8 +2764,6 @@ class ContactTimelineService:
             can_financial = bool(perms.can_view_disposition_financials)
             can_buyer = bool(perms.can_view_buyer_details)
             ev_type = ev.get("event_type") or "updated"
-            if ev_type == "email_reply_recorded" and not can_buyer:
-                continue
             if ev_type in ("buyer_engagement_created", "buyer_engagement_updated") and not can_buyer:
                 summary = "Deal buyer activity recorded"
             elif ev_type == "stage_changed":
@@ -2630,7 +2877,7 @@ class ContactTimelineService:
                 LEFT JOIN operators op ON op.id = b.created_by_operator_id
                 WHERE r.organization_id = $1 AND r.entity_kind = $2 AND r.entity_id = $3
                   {scope}
-                ORDER BY COALESCE(m.created_at, CASE WHEN r.status = 'sent' THEN r.updated_at ELSE r.created_at END) DESC, r.id DESC
+                ORDER BY (COALESCE(m.created_at, CASE WHEN r.status = 'sent' THEN r.updated_at ELSE r.created_at END))::timestamptz DESC, r.id DESC
                 LIMIT {lim_p}
                 """,
                 *pb.values,
@@ -2698,7 +2945,7 @@ class ContactTimelineService:
                 LEFT JOIN leads l ON l.id = bq.lead_id AND l.organization_id = $1 AND l.deleted_at IS NULL
                 WHERE bq.organization_id = $1 AND br.buyer_id = $2
                   {scope2}
-                ORDER BY COALESCE(br.sent_at, bq.completed_at, bq.created_at) DESC, br.id DESC
+                ORDER BY (COALESCE(br.sent_at, bq.completed_at, bq.created_at))::timestamptz DESC, br.id DESC
                 LIMIT {lim2}
                 """,
                 *pb2.values,
@@ -2769,7 +3016,7 @@ class ContactTimelineService:
                 WHERE ms.organization_id = $1 AND ms.is_test = 0 AND ms.audience = $2
                   AND {contact_col} = $3
                   {scope3}
-                ORDER BY COALESCE(ms.sent_at, ms.created_at) DESC, ms.id DESC
+                ORDER BY (COALESCE(ms.sent_at, ms.created_at))::timestamptz DESC, ms.id DESC
                 LIMIT {lim3}
                 """,
                 *pb3.values,
