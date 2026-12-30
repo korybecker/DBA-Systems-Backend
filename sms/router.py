@@ -1329,6 +1329,15 @@ async def list_contact_sms_messages(
     if not org:
         return SmsContactMessagesResponse(items=[])
     from core.phone import phone_key as _phone_key
+    if contact_type and contact_type not in ("lead", "prospect", "agent", "buyer"):
+        raise HTTPException(
+            status_code=422,
+            detail=create_problem_detail(
+                422, "https://dba-system.example.com/errors/validation",
+                "Validation Error", "contact_type must be lead/prospect, agent, or buyer.",
+                request.url.path,
+            ),
+        )
     norm_kind = "prospect" if contact_type == "lead" else contact_type
     if norm_kind:
         allowed = _allowed_conversation_kinds(current_user)

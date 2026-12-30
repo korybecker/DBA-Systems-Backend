@@ -268,27 +268,29 @@ def _state_at(node: dict[str, Any], t: datetime, active_end: Optional[datetime])
     return None
 
 
-async def authorized_intervals_for_conversations(
-    db,
-    *,
-    organization_id: str,
+def _authorize_intervals_from_graph(
+    convs: dict[str, dict[str, Any]],
+    nodes: dict[str, dict[str, Any]],
+    children: dict[str, list[dict[str, Any]]],
+    unknown_merges: list[tuple[str, datetime]],
     conversations: dict[str, str],
     allowed_kinds: Optional[list[str]],
+    target_contact: Optional[tuple[str, str]] = None,
 ) -> dict[str, list[tuple[Optional[datetime], Optional[datetime]]]]:
-    """Return authorized content intervals per active conversation ID.
+    """Compute authorized intervals from a loaded identity/merge graph.
 
-    `conversations` maps conversation_id -> current entity_kind. An interval
-    list containing (None, None) means the full thread is authorized. Empty
-    list means no content is authorized. Ambiguous provenance fails closed.
+    Domain authorization checks the historical provenance kind against
+    `allowed_kinds`. Exact-contact authorization additionally requires the
+    attributable historical state to be that contact (legitimate confirmed
+    unknown associations still resolve to their target contact). Ambiguous
+    provenance always fails closed.
     """
-    if not conversations:
-        return {}
-    if allowed_kinds is None:
-        return {cid: [(None, None)] for cid in conversations}
-    allowed = set(allowed_kinds)
-    convs, nodes, children, unknown_merges = await _load_graph(
-        db, organization_id, list(conversations.keys()),
-    )
+    allowed = set(allowed_kinds) if allowed_kinds is not None else None
+    target: Optional[tuple[str, str]] = None
+    if target_contact is not None:
+        target_kind = _norm_kind(target_contact[0])
+        if target_kind and target_contact[1]:
+            target = (target_kind, str(target_contact[1]))
     result: dict[str, list[tuple[Optional[datetime], Optional[datetime]]]] = {}
     for root_id, current_kind in conversations.items():
         root_conv = convs.get(root_id)
@@ -383,12 +385,16 @@ async def authorized_intervals_for_conversations(
                     ambiguous = True
             if ambiguous or len(possible) != 1:
                 continue
-            prov_kind, _prov_id = next(iter(possible))
-            if prov_kind == "unknown":
-                authorized = "unknown" in allowed
-            else:
-                authorized = prov_kind in allowed
-            if not authorized:
+            prov_kind, prov_id = next(iter(possible))
+            if target is not None:
+                if prov_kind == "unknown" or (prov_kind, str(prov_id)) != target:
+                    continue
+                if allowed is not None and prov_kind not in allowed:
+                    continue
+            elif prov_kind == "unknown":
+                if allowed is not None and "unknown" not in allowed:
+                    continue
+            elif allowed is not None and prov_kind not in allowed:
                 continue
             if raw_intervals and raw_intervals[-1][1] == seg_start:
                 raw_intervals[-1] = (raw_intervals[-1][0], seg_end)
@@ -403,6 +409,92 @@ async def authorized_intervals_for_conversations(
         else:
             result[root_id] = raw_intervals
     return result
+
+
+async def authorized_intervals_for_conversations(
+    db,
+    *,
+    organization_id: str,
+    conversations: dict[str, str],
+    allowed_kinds: Optional[list[str]],
+    target_contact: Optional[tuple[str, str]] = None,
+) -> dict[str, list[tuple[Optional[datetime], Optional[datetime]]]]:
+    """Return authorized content intervals per active conversation ID.
+
+    `conversations` maps conversation_id -> current entity_kind. An interval
+    list containing (None, None) means the full thread is authorized. Empty
+    list means no content is authorized. Ambiguous provenance fails closed.
+    When `target_contact` is supplied, only history safely attributable to that
+    exact contact (and allowed domain) is authorized.
+    """
+    if not conversations:
+        return {}
+    if allowed_kinds is None and target_contact is None:
+        return {cid: [(None, None)] for cid in conversations}
+    convs, nodes, children, unknown_merges = await _load_graph(
+        db, organization_id, list(conversations.keys()),
+    )
+    return _authorize_intervals_from_graph(
+        convs, nodes, children, unknown_merges, conversations,
+        allowed_kinds, target_contact=target_contact,
+    )
+
+
+async def authorized_contact_intervals(
+    db,
+    *,
+    organization_id: str,
+    contact_kind: str,
+    contact_id: str,
+    allowed_kinds: Optional[list[str]],
+) -> dict[str, list[tuple[Optional[datetime], Optional[datetime]]]]:
+    """Authorized intervals for active conversations linked to one contact.
+
+    Finds conversations whose current identity or identity history references
+    the contact, expands their merge graph through the shared provenance
+    loader, and returns exact-contact intervals per active target conversation.
+    """
+    kind = _norm_kind(contact_kind)
+    if not kind or not contact_id:
+        return {}
+    if allowed_kinds is not None and kind not in set(allowed_kinds):
+        return {}
+    rows = await db.fetch(
+        """
+        SELECT DISTINCT c.id
+        FROM sms_conversations c
+        WHERE c.organization_id = $1
+          AND (
+            (c.entity_kind = $2 AND c.entity_id = $3)
+            OR EXISTS (
+                SELECT 1 FROM sms_conversation_identity_history h
+                WHERE h.conversation_id = c.id AND h.organization_id = $1
+                  AND (
+                    (h.previous_entity_kind = $2 AND h.previous_entity_id = $3)
+                    OR (h.new_entity_kind = $2 AND h.new_entity_id = $3)
+                  )
+            )
+          )
+        """,
+        organization_id, kind, str(contact_id),
+    )
+    initial_ids = [str(r["id"]) for r in rows or [] if r.get("id")]
+    if not initial_ids:
+        return {}
+    convs, nodes, children, unknown_merges = await _load_graph(
+        db, organization_id, initial_ids,
+    )
+    roots = {
+        cid: conv.get("entity_kind")
+        for cid, conv in convs.items()
+        if conv.get("deleted_at") is None
+    }
+    if not roots:
+        return {}
+    return _authorize_intervals_from_graph(
+        convs, nodes, children, unknown_merges, roots, allowed_kinds,
+        target_contact=(kind, str(contact_id)),
+    )
 
 
 async def _fetch_authorized_messages(

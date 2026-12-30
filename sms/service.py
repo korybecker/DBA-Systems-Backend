@@ -2133,11 +2133,18 @@ class SmsService:
         The original failed message and its sender remain untouched; the retry
         is attributed to the retrying employee and linked via retry_of_message_id.
         """
-        from sms.response import MessageResponseConflict, MessageResponseInvalid
+        from sms.access import allowed_kinds_for_user
+        from sms.response import (
+            MessageResponseConflict,
+            MessageResponseInvalid,
+            MessageResponseNotFound,
+        )
 
         row = await self.db.fetchrow(
             """
-            SELECT m.*, c.organization_id, c.entity_kind, c.entity_id
+            SELECT m.id, m.conversation_id, m.direction, m.status, m.num_media,
+                   m.to_phone, m.created_at, m.organization_id,
+                   c.entity_kind, c.entity_id
             FROM sms_messages m
             JOIN sms_conversations c ON c.id = m.conversation_id
             WHERE m.id = $1 AND m.conversation_id = $2
@@ -2146,26 +2153,46 @@ class SmsService:
             message_id, conversation_id,
         )
         if not row:
-            from sms.response import MessageResponseNotFound
-
             raise MessageResponseNotFound("Message not found in this conversation.")
         msg = dict(row)
         if msg.get("organization_id") != actor.get("organization_id"):
-            from sms.response import MessageResponseNotFound
-
             raise MessageResponseNotFound("Message not found in this conversation.")
+        allowed_kinds = allowed_kinds_for_user(actor)
+        if allowed_kinds is not None:
+            if msg.get("entity_kind") not in allowed_kinds:
+                raise MessageResponseNotFound("Message not found in this conversation.")
+            target_contact = (
+                (msg.get("entity_kind"), str(msg.get("entity_id")))
+                if msg.get("entity_kind") in ("agent", "buyer", "prospect") and msg.get("entity_id")
+                else None
+            )
+            intervals_map = await authorized_intervals_for_conversations(
+                self.db,
+                organization_id=actor.get("organization_id"),
+                conversations={conversation_id: msg.get("entity_kind")},
+                allowed_kinds=allowed_kinds,
+                target_contact=target_contact,
+            )
+            intervals = intervals_map.get(conversation_id, [])
+            if not timestamp_authorized(msg.get("created_at"), intervals):
+                raise MessageResponseNotFound("Message not found in this conversation.")
         if msg.get("direction") != "outbound" or msg.get("status") not in ("failed", "undelivered"):
             raise MessageResponseConflict(
                 "Only failed or undelivered outbound messages can be retried."
             )
-        if not (msg.get("body") or "").strip() and int(msg.get("num_media") or 0) > 0:
+        body_row = await self.db.fetchrow(
+            "SELECT body FROM sms_messages WHERE id = $1 AND conversation_id = $2",
+            message_id, conversation_id,
+        )
+        body = (body_row.get("body") if body_row else "") or ""
+        if not body.strip() and int(msg.get("num_media") or 0) > 0:
             raise MessageResponseInvalid(
                 "This failed message contained media only. Re-attach the image and send a new message."
             )
         from sms.schemas import SmsConversationSendRequest
 
         req = SmsConversationSendRequest(
-            body=msg.get("body") or "",
+            body=body,
             client_request_id=data.client_request_id,
             contact_phone=data.contact_phone or msg.get("to_phone"),
             retry_of_message_id=message_id,
