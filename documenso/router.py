@@ -72,13 +72,17 @@ def _raise_offer_error(e: OfferError, instance: str) -> None:
     problem-detail extractors consume this shape.
     """
     slug = {
+        403: "forbidden",
         404: "not-found",
+        409: "conflict",
         422: "validation",
         500: "internal",
         502: "provider-failed",
     }.get(e.status_code, "internal")
     title = {
+        403: "Forbidden",
         404: "Resource Not Found",
+        409: "Conflict",
         422: "Input Validation Failed",
         500: "Internal Server Error",
         502: "Upstream Provider Failed",
@@ -149,7 +153,6 @@ async def draft_offer(
     Protected: dispatches real email from the company domain (P0-1).
     """
     service = OfferService(get_db(request))
-    _assert_can_execute_contract(current_user, request.url.path)
     _assert_can_customize(req, current_user, request.url.path)
     try:
         return await service.send_draft_offer(
@@ -177,7 +180,6 @@ async def send_offer(
     Protected: dispatches legally-binding e-signature envelopes (P0-1).
     """
     service = OfferService(get_db(request))
-    _assert_can_execute_contract(current_user, request.url.path)
     _assert_can_customize(req, current_user, request.url.path)
     try:
         return await service.send_offer(

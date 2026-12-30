@@ -682,6 +682,7 @@ async def seed(conn: asyncpg.Connection, ops: dict[str, str]) -> None:
         created = iso(now - timedelta(hours=created_delta_hours))
         accepted = iso(now - timedelta(hours=accepted_delta_hours)) if accepted_delta_hours is not None else None
         closed = accepted if status in ("accepted", "returned", "reassigned") else iso(now - timedelta(hours=1))
+        initiated_by = manager if (manager_assignment or suffix == "reassigned") else from_id
         await conn.execute(
             """
             INSERT INTO opportunity_handoffs (
@@ -689,13 +690,15 @@ async def seed(conn: asyncpg.Connection, ops: dict[str, str]) -> None:
                 appointment_id, transfer_relationship, expected_opportunity_owner_operator_id,
                 expected_relationship_owner_operator_id, request_note, response_reason,
                 manager_assignment, created_by_operator_id, created_at, updated_at,
-                accepted_at, closed_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$5,$14,$15,$16,$17)
+                accepted_at, closed_at,
+                initiated_by_operator_id, previous_opportunity_owner_operator_id,
+                previous_relationship_owner_operator_id, previous_responsible_operator_id
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$5,$14,$15,$16,$17,$18,$5,$5,$5)
             """,
             hid, ORG_ID, lead, status, from_id, to_id, appointment_id,
             1 if transfer_relationship else 0, from_id, from_id,
             request_note, response_reason, 1 if manager_assignment else 0,
-            created, closed, accepted, closed,
+            created, closed, accepted, closed, initiated_by,
         )
         return hid
 

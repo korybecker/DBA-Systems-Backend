@@ -158,7 +158,28 @@ class MockDB:
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetch(self, query, *params):
-        raise AssertionError(f"Unexpected fetch: {' '.join(query.split())}")
+        q = " ".join(query.split())
+        if "FROM leads WHERE agent_id = $1" in q:
+            agent_id = params[0]
+            org = params[1] if "organization_id = $2" in q else None
+            addr = None
+            if "LOWER(TRIM(address))" in q:
+                addr = params[2] if org is not None else params[1]
+            rows = []
+            for lead in self.leads.values():
+                if lead.get("deleted_at") is not None:
+                    continue
+                if lead.get("agent_id") != agent_id:
+                    continue
+                if org is not None and lead.get("organization_id") != org:
+                    continue
+                if addr is not None and (lead.get("address") or "").strip().lower() != addr.strip().lower():
+                    continue
+                rows.append(dict(lead))
+            if "LIMIT 2" in q:
+                rows = rows[:2]
+            return rows
+        raise AssertionError(f"Unexpected fetch: {q}")
 
     async def fetchval(self, query, *params):
         raise AssertionError(f"Unexpected fetchval: {' '.join(query.split())}")

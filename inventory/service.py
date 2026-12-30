@@ -860,6 +860,12 @@ class InventoryService:
             )
             lock_param = idx
             params.extend([target, now, to_allocate])
+            opportunity_sync_sql = (
+                f", opportunity_owner_operator_id = CASE WHEN c.agent_id IS NULL "
+                f"THEN ${lock_param} ELSE c.opportunity_owner_operator_id END"
+                if domain == "lead" else ""
+            )
+            returning_extra = ", c.agent_id" if domain == "lead" else ""
             rows = await conn.fetch(
                 f"""
                 WITH candidates AS (
@@ -871,12 +877,12 @@ class InventoryService:
                     LIMIT ${lock_param + 2}
                 )
                 UPDATE {table} c
-                SET {owner_col} = ${lock_param}, updated_at = ${lock_param + 1}
+                SET {owner_col} = ${lock_param}, updated_at = ${lock_param + 1}{opportunity_sync_sql}
                 FROM candidates cand
                 WHERE c.id = cand.id
                   AND c.{owner_col} IS NULL
                   AND c.deleted_at IS NULL
-                RETURNING c.id, c.organization_id, c.original_campaign_list_id
+                RETURNING c.id, c.organization_id, c.original_campaign_list_id{returning_extra}
                 """,
                 *params,
             )
@@ -911,6 +917,18 @@ class InventoryService:
                     source_campaign_list_id=campaign_id,
                     work_allocation_id=alloc_id,
                 )
+                if domain == "lead" and not row.get("agent_id"):
+                    await conn.execute(
+                        """
+                        INSERT INTO lead_opportunity_responsibility_history (
+                            id, organization_id, lead_id, previous_operator_id,
+                            new_operator_id, changed_by_operator_id, change_source,
+                            reason, created_at
+                        ) VALUES ($1,$2,$3,NULL,$4,$5,'inventory_allocation',$6,$7)
+                        """,
+                        str(uuid.uuid4()), row["organization_id"] or org, row["id"],
+                        target, actor_id, "Allocated from shared inventory", now,
+                    )
                 allocated_ids.append(row["id"])
 
             allocated_count = len(allocated_ids)
@@ -1444,6 +1462,12 @@ class InventoryService:
                 now_param = pidx + 1
                 limit_param = pidx + 2
                 params.extend([target, now, share])
+                opportunity_sync_sql = (
+                    f", opportunity_owner_operator_id = CASE WHEN c.agent_id IS NULL "
+                    f"THEN ${owner_param} ELSE c.opportunity_owner_operator_id END"
+                    if domain == "lead" else ""
+                )
+                returning_extra = ", c.agent_id" if domain == "lead" else ""
                 rows = await conn.fetch(
                     f"""
                     WITH candidates AS (
@@ -1455,12 +1479,12 @@ class InventoryService:
                         LIMIT ${limit_param}
                     )
                     UPDATE {table} c
-                    SET {owner_col} = ${owner_param}, updated_at = ${now_param}
+                    SET {owner_col} = ${owner_param}, updated_at = ${now_param}{opportunity_sync_sql}
                     FROM candidates cand
                     WHERE c.id = cand.id
                       AND c.{owner_col} IS NULL
                       AND c.deleted_at IS NULL
-                    RETURNING c.id, c.organization_id
+                    RETURNING c.id, c.organization_id{returning_extra}
                     """,
                     *params,
                 )
@@ -1494,6 +1518,18 @@ class InventoryService:
                         source_campaign_list_id=campaign_id,
                         work_allocation_id=alloc_id,
                     )
+                    if domain == "lead" and not row.get("agent_id"):
+                        await conn.execute(
+                            """
+                            INSERT INTO lead_opportunity_responsibility_history (
+                                id, organization_id, lead_id, previous_operator_id,
+                                new_operator_id, changed_by_operator_id, change_source,
+                                reason, created_at
+                            ) VALUES ($1,$2,$3,NULL,$4,$5,'inventory_allocation',$6,$7)
+                            """,
+                            str(uuid.uuid4()), row["organization_id"] or org, row["id"],
+                            target, actor_id, "Balanced allocation from shared inventory", now,
+                        )
                     allocated_by_target[target].append(row["id"])
 
             total_allocated = sum(len(v) for v in allocated_by_target.values())

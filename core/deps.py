@@ -133,6 +133,7 @@ async def get_current_user(request: Request) -> dict:
                first_name, last_name, email,
                prospect_dialer_access, agent_dialer_access,
                buyer_dialer_access, receives_inbound_calls,
+               can_send_draft_offers, can_send_official_offers,
                training_required, training_qualified_at,
                training_requalification_required
         FROM operators
@@ -183,6 +184,11 @@ async def get_current_user(request: Request) -> dict:
         "agent_dialer_access": bool(operator["agent_dialer_access"]),
         "buyer_dialer_access": bool(operator.get("buyer_dialer_access", 0)),
         "receives_inbound_calls": bool(operator.get("receives_inbound_calls", 0)),
+        # Phase 5C correction: explicit, independently grantable offer dispatch
+        # capabilities. Only employees rely on these; admin/manager effective
+        # capability is role/scope based with live revalidation at dispatch.
+        "can_send_draft_offers": bool(operator.get("can_send_draft_offers", 0)),
+        "can_send_official_offers": bool(operator.get("can_send_official_offers", 0)),
         # DBA Academy onboarding state (migration 090). Existing accounts
         # default to training_required=0 so their access is unchanged.
         "training_required": training_required,

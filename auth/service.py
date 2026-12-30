@@ -185,6 +185,7 @@ class AuthService:
                 TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name,
                 o.prospect_dialer_access, o.agent_dialer_access,
                 o.buyer_dialer_access, o.receives_inbound_calls,
+                o.can_send_draft_offers, o.can_send_official_offers,
                 org.name AS organization_name, org.is_approved AS organization_is_approved,
                 COALESCE(org.is_demo, 0) AS organization_is_demo
             FROM operators o

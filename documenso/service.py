@@ -17,6 +17,8 @@ from fastapi import BackgroundTasks
 from jinja2 import TemplateSyntaxError
 
 from core.db import transaction
+from core.deps import get_scoped_operator_ids
+from core.training import is_training_restricted
 from core.email import is_synthetic_placeholder_email, normalize_email_value
 from core.models import DEFAULT_ORG_ID
 from core.storage import R2Storage, get_storage
@@ -433,6 +435,193 @@ class OfferService:
         # Gatekeeper storage half: R2 client owned here, injected for tests.
         self.storage = storage or get_storage()
 
+    # ── Phase 5C correction: live offer dispatch authorization ────────────
+    async def _live_offer_operator(
+        self, operator_ref: Optional[str], organization_id: Optional[str]
+    ) -> dict:
+        if not operator_ref:
+            raise OfferError(status_code=403, detail="Authentication required to dispatch offers.")
+        row = await self.db.fetchrow(
+            """
+            SELECT id, username, role, organization_id, is_active, deleted_at,
+                   prospect_dialer_access, agent_dialer_access, buyer_dialer_access,
+                   can_send_draft_offers, can_send_official_offers,
+                   training_required, training_qualified_at,
+                   training_requalification_required
+            FROM operators
+            WHERE (id = $1 OR LOWER(username) = LOWER($1))
+              AND deleted_at IS NULL
+              AND ($2::TEXT IS NULL OR organization_id = $2)
+            LIMIT 1
+            """,
+            operator_ref, organization_id,
+        )
+        if not row or not row.get("is_active"):
+            raise OfferError(status_code=403, detail="Active operator account not found for offer dispatch.")
+        if organization_id and row.get("organization_id") != organization_id:
+            raise OfferError(status_code=403, detail="Operator does not belong to this organization.")
+        if is_training_restricted(
+            row.get("role"),
+            bool(row.get("training_required", 0)),
+            row.get("training_qualified_at"),
+            bool(row.get("training_requalification_required", 0)),
+        ):
+            raise OfferError(
+                status_code=403,
+                detail="Complete required training before dispatching offers.",
+            )
+        return dict(row)
+
+    async def _authorize_offer_dispatch(
+        self,
+        *,
+        operator_ref: Optional[str],
+        organization_id: Optional[str],
+        action: str,
+        lead_id: Optional[str] = None,
+        lead: Optional[dict] = None,
+        agent_id: Optional[str] = None,
+    ) -> dict:
+        """Authorize draft/official offer dispatch against LIVE state.
+
+        - Admin: allowed within organization (training gate preserved).
+        - Manager: allowed within team/opportunity scope; unowned/manual
+          entries preserve existing manager capability.
+        - Employee: requires the explicit capability for the exact dispatch
+          action AND must be authorized for the opportunity (owner/context),
+          never merely because of a descriptive role preset.
+        """
+        op = await self._live_offer_operator(operator_ref, organization_id)
+        role = op.get("role")
+        actor_id = op["id"]
+        if role == "admin":
+            return op
+
+        if role == "employee":
+            required_flag = (
+                "can_send_draft_offers" if action == "draft" else "can_send_official_offers"
+            )
+            if not op.get(required_flag):
+                label = "draft offer dispatch" if action == "draft" else "official offer dispatch"
+                raise OfferError(
+                    status_code=403,
+                    detail=f"Employee account lacks the explicit {label} permission. Ask an administrator to grant it.",
+                )
+
+        # Resolve current opportunity context from fresh row(s).
+        if lead_id and lead is None:
+            lead = await self.db.fetchrow(
+                "SELECT * FROM leads WHERE id = $1 AND deleted_at IS NULL"
+                + (" AND organization_id = $2" if organization_id else ""),
+                *([lead_id, organization_id] if organization_id else [lead_id]),
+            )
+            lead = dict(lead) if lead else None
+        if lead is not None and organization_id and lead.get("organization_id") != organization_id:
+            raise OfferError(status_code=403, detail="Opportunity does not belong to this organization.")
+
+        agent_owner = None
+        linked_agent_id = agent_id or (lead.get("agent_id") if lead else None)
+        if linked_agent_id:
+            agent_row = await self.db.fetchrow(
+                "SELECT owner_operator_id FROM agents WHERE id = $1 AND deleted_at IS NULL"
+                + (" AND organization_id = $2" if organization_id else ""),
+                *([linked_agent_id, organization_id] if organization_id else [linked_agent_id]),
+            )
+            agent_owner = agent_row.get("owner_operator_id") if agent_row else None
+
+        primary_owner = None
+        if lead is not None:
+            primary_owner = lead.get("opportunity_owner_operator_id")
+            if not primary_owner and not lead.get("agent_id"):
+                primary_owner = lead.get("assigned_representative_id")
+            if not primary_owner and lead.get("agent_id"):
+                primary_owner = agent_owner
+
+        if role == "manager":
+            if primary_owner:
+                scoped = await get_scoped_operator_ids(
+                    {
+                        "role": "manager",
+                        "operator_id": actor_id,
+                        "organization_id": op.get("organization_id"),
+                    },
+                    self.db,
+                )
+                if scoped is not None and primary_owner not in scoped:
+                    raise OfferError(
+                        status_code=403,
+                        detail="This opportunity is outside your authorized management scope.",
+                    )
+            return op
+
+        # Employee with the required dispatch capability: still scoped to the
+        # authorized opportunity (or a legitimate unowned/manual entry).
+        if primary_owner and primary_owner != actor_id:
+            raise OfferError(
+                status_code=403,
+                detail="You are not the responsible representative for this opportunity.",
+            )
+        return op
+
+    async def _authorize_dispatch_now(
+        self,
+        *,
+        operator_ref: Optional[str],
+        organization_id: Optional[str],
+        action: str,
+        lead_id: Optional[str],
+        agent_id: Optional[str] = None,
+    ) -> None:
+        await self._authorize_offer_dispatch(
+            operator_ref=operator_ref,
+            organization_id=organization_id,
+            action=action,
+            lead_id=lead_id,
+            agent_id=agent_id,
+        )
+
+    async def _find_agent_property_lead(
+        self,
+        *,
+        agent: dict,
+        organization_id: Optional[str],
+        property_address: Optional[str],
+    ) -> tuple[Optional[dict], str]:
+        """Resolve a specific agent property without name/email guessing.
+
+        Returns (lead_or_None, reason). Multiple matches are always an explicit
+        409 ambiguity rather than an arbitrary pick.
+        """
+        org_sql = " AND organization_id = $2" if organization_id else ""
+        base_params = [agent["id"], organization_id] if organization_id else [agent["id"]]
+        if property_address:
+            addr_sql = org_sql + " AND LOWER(TRIM(address)) = LOWER(TRIM($3))" if organization_id else " AND LOWER(TRIM(address)) = LOWER(TRIM($2))"
+            addr_params = base_params + [property_address]
+            rows = await self.db.fetch(
+                f"SELECT * FROM leads WHERE agent_id = $1{addr_sql} AND deleted_at IS NULL ORDER BY created_at ASC",
+                *addr_params,
+            )
+            if len(rows) > 1:
+                raise OfferError(
+                    status_code=409,
+                    detail="Multiple opportunities match this agent and property address. Select the explicit lead/opportunity record.",
+                )
+            if rows:
+                return dict(rows[0]), "matched"
+            return None, "no_match"
+        rows = await self.db.fetch(
+            f"SELECT * FROM leads WHERE agent_id = $1{org_sql} AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 2",
+            *base_params,
+        )
+        if len(rows) > 1:
+            raise OfferError(
+                status_code=409,
+                detail="This agent has multiple properties. Select the explicit property/opportunity before dispatching.",
+            )
+        if rows:
+            return dict(rows[0]), "matched"
+        return None, "no_match"
+
     async def resolve_lead_and_parties(
         self,
         prospect_or_lead_id: Optional[str],
@@ -440,6 +629,8 @@ class OfferService:
         seller_email: Optional[str],
         organization_id: Optional[str] = None,
         property_address: Optional[str] = None,
+        operator_ref: Optional[str] = None,
+        offer_action: Optional[str] = None,
     ) -> Tuple[Optional[str], dict, str]:
         """
         Shared lead-resolution block for both offer paths (P2: fork at the edge,
@@ -467,90 +658,129 @@ class OfferService:
         now_iso = datetime.now(timezone.utc).isoformat()
         agent = None
 
-        # Manual-entry mode: no entity selected — no DB read/write at all. The
-        # address comes straight from the operator; seller/agent identity is
-        # supplied as render kwargs (manual input outranks the empty lead row).
+        # Manual-entry mode: no record selected. Authorization still applies
+        # to the dispatch action (draft/official) before any provider work.
         if not entity_id:
+            if offer_action:
+                await self._authorize_offer_dispatch(
+                    operator_ref=operator_ref,
+                    organization_id=organization_id,
+                    action=offer_action,
+                )
             return None, {"address": property_address or "Property Address"}, contract_type
 
-        # P1-5 tenant-scope fragments (parameterized; empty when unscoped)
         lead_scope = " AND organization_id = $2" if organization_id else ""
         lead_params = [entity_id, organization_id] if organization_id else [entity_id]
 
-        # 1. AGENTS DIALER FLOW
         if dialer_source == "agents":
-            # Check if entity_id is already a lead (passed via selectedPropertyId from the UI)
-            lead = await db.fetchrow(f"SELECT * FROM leads WHERE id = $1{lead_scope}", *lead_params)
+            lead = await db.fetchrow(
+                f"SELECT * FROM leads WHERE id = $1{lead_scope} AND deleted_at IS NULL",
+                *lead_params,
+            )
             if lead:
                 lead_id = str(lead['id'])
                 lead_data = dict(lead)
-                agent = await db.fetchrow("SELECT * FROM agents WHERE id = $1", lead['agent_id'])
+                if lead.get('agent_id'):
+                    agent = await db.fetchrow(
+                        "SELECT * FROM agents WHERE id = $1 AND deleted_at IS NULL"
+                        + (" AND organization_id = $2" if organization_id else ""),
+                        *([lead['agent_id'], organization_id] if organization_id else [lead['agent_id']]),
+                    )
+                if offer_action:
+                    await self._authorize_offer_dispatch(
+                        operator_ref=operator_ref,
+                        organization_id=organization_id,
+                        action=offer_action,
+                        lead=lead_data,
+                        agent_id=lead.get('agent_id'),
+                    )
                 if seller_email and not lead.get('owner_email'):
-                    await db.execute("UPDATE leads SET owner_email = $1 WHERE id = $2", seller_email, lead_id)
+                    await db.execute(
+                        "UPDATE leads SET owner_email = $1 WHERE id = $2",
+                        seller_email, lead_id,
+                    )
                     lead_data['owner_email'] = seller_email
             else:
-                # Fallback if entity_id was an agent ID directly
-                agent_scope = " AND organization_id = $2" if organization_id else ""
-                agent_params = [entity_id, organization_id] if organization_id else [entity_id]
-                agent = await db.fetchrow(f"SELECT * FROM agents WHERE id = $1{agent_scope}", *agent_params)
+                agent = await db.fetchrow(
+                    "SELECT * FROM agents WHERE id = $1 AND deleted_at IS NULL"
+                    + (" AND organization_id = $2" if organization_id else ""),
+                    *lead_params,
+                )
                 if not agent:
                     raise OfferError(status_code=404, detail="Agent or lead record not found")
 
-                if organization_id:
-                    existing_lead = await db.fetchrow(
-                        "SELECT * FROM leads WHERE (owner_email = $1 OR owner_name = $2) AND organization_id = $3",
-                        seller_email, agent['full_name'], organization_id
-                    )
-                else:
-                    existing_lead = await db.fetchrow(
-                        "SELECT * FROM leads WHERE owner_email = $1 OR owner_name = $2",
-                        seller_email, agent['full_name']
-                    )
+                existing_lead, _match_reason = await self._find_agent_property_lead(
+                    agent=dict(agent),
+                    organization_id=organization_id,
+                    property_address=property_address,
+                )
                 if existing_lead:
                     lead_id = str(existing_lead['id'])
                     lead_data = dict(existing_lead)
+                    if offer_action:
+                        await self._authorize_offer_dispatch(
+                            operator_ref=operator_ref,
+                            organization_id=organization_id,
+                            action=offer_action,
+                            lead=lead_data,
+                            agent_id=agent['id'],
+                        )
+                    if seller_email and not lead_data.get('owner_email'):
+                        await db.execute(
+                            "UPDATE leads SET owner_email = $1 WHERE id = $2",
+                            seller_email, lead_id,
+                        )
+                        lead_data['owner_email'] = seller_email
                 else:
+                    # Authorization must precede creation of a replacement lead.
+                    if offer_action:
+                        await self._authorize_offer_dispatch(
+                            operator_ref=operator_ref,
+                            organization_id=organization_id,
+                            action=offer_action,
+                            lead=None,
+                            agent_id=agent['id'],
+                        )
                     new_lead_id = str(uuid.uuid4())
-                    # New leads enter at 'Ingested'; send_offer moves them
-                    # straight to 'Offer Submitted' once the envelope is
-                    # dispatched ('Offer Generated' was removed, migration 010).
-                    inserted_lead = await db.fetchrow("""
+                    resolved_address = property_address or agent.get('office_address') or 'On-Market Listing'
+                    await db.fetchrow(
+                        """
                         INSERT INTO leads (id, owner_name, owner_phone, owner_email, address, lead_source, kanban_stage, agent_id, created_at, updated_at, organization_id)
                         VALUES ($1, $2, $3, $4, $5, 'Agent Listing', 'Ingested', $6, $7, $7, $8)
                         RETURNING id
-                    """, new_lead_id, agent['full_name'], agent['phone'], seller_email, agent.get('office_address') or 'On-Market Listing', entity_id, now_iso, organization_id)
-
-                    lead_id = str(inserted_lead['id'])
-                    # On-market creation: seed the listing lane entry so the
-                    # Stage-to-Stage chart has a base for this lead (migration 060).
+                        """,
+                        new_lead_id, agent['full_name'], agent['phone'], seller_email,
+                        resolved_address, entity_id, now_iso, organization_id,
+                    )
+                    lead_id = new_lead_id
                     await record_initial_stage(db, lead_id, "Agent Listing", now_iso)
                     lead_data = dict(agent)
-                    lead_data['address'] = agent.get('office_address') or 'On-Market Listing'
+                    lead_data['address'] = resolved_address
                     lead_data['owner_name'] = agent['full_name']
-
-        # 2. PROSPECTS DIALER FLOW (DTS)
         else:
-            lead = await db.fetchrow(f"SELECT * FROM leads WHERE id = $1{lead_scope}", *lead_params)
+            lead = await db.fetchrow(
+                f"SELECT * FROM leads WHERE id = $1{lead_scope} AND deleted_at IS NULL",
+                *lead_params,
+            )
             if not lead:
                 raise OfferError(status_code=404, detail="Lead record not found")
-
-            # Ensure seller_email is stored on the lead
+            lead_data = dict(lead)
+            if offer_action:
+                await self._authorize_offer_dispatch(
+                    operator_ref=operator_ref,
+                    organization_id=organization_id,
+                    action=offer_action,
+                    lead=lead_data,
+                    agent_id=lead.get('agent_id'),
+                )
             if seller_email:
                 await db.execute("UPDATE leads SET owner_email = $1 WHERE id = $2", seller_email, entity_id)
-                lead = await db.fetchrow(f"SELECT * FROM leads WHERE id = $1{lead_scope}", *lead_params)
+                lead_data['owner_email'] = seller_email
 
-            lead_data = dict(lead)
-
-        # Agent-record fallbacks for the template context (manual input outranks
-        # these at the generator layer, P3).
         if agent:
             lead_data.setdefault('agent_name', agent.get('full_name'))
             lead_data.setdefault('agent_email', _real_email_or_none(agent.get('email')))
 
-        # Subject property override (P3): an explicit property_address — e.g. a
-        # listing the operator picked from the selected agent's listings —
-        # supersedes the address derived from the lead/agent record on every
-        # path. Manual-entry mode already returned above.
         if property_address:
             lead_data['address'] = property_address
 
@@ -595,49 +825,55 @@ class OfferService:
 
         # 1. AGENTS DIALER FLOW (read-only: no email upsert, no lead creation)
         if dialer_source == "agents":
-            lead = await db.fetchrow(f"SELECT * FROM leads WHERE id = $1{lead_scope}", *lead_params)
+            lead = await db.fetchrow(
+                f"SELECT * FROM leads WHERE id = $1{lead_scope} AND deleted_at IS NULL",
+                *lead_params,
+            )
             if lead:
                 lead_id = str(lead['id'])
                 lead_data = dict(lead)
-                agent = await db.fetchrow("SELECT * FROM agents WHERE id = $1", lead['agent_id'])
+                if lead.get('agent_id'):
+                    agent = await db.fetchrow(
+                        "SELECT * FROM agents WHERE id = $1 AND deleted_at IS NULL"
+                        + (" AND organization_id = $2" if organization_id else ""),
+                        *([lead['agent_id'], organization_id] if organization_id else [lead['agent_id']]),
+                    )
                 # In-memory mirror of the send path's post-upsert context —
                 # nothing is persisted (P3: manual input still wins at render).
                 if seller_email and not lead_data.get('owner_email'):
                     lead_data['owner_email'] = seller_email
             else:
-                # Fallback if entity_id was an agent ID directly — render from
-                # the agent record alone; no 'Ingested' lead is created.
-                agent_scope = " AND organization_id = $2" if organization_id else ""
-                agent_params = [entity_id, organization_id] if organization_id else [entity_id]
-                agent = await db.fetchrow(f"SELECT * FROM agents WHERE id = $1{agent_scope}", *agent_params)
+                agent = await db.fetchrow(
+                    "SELECT * FROM agents WHERE id = $1 AND deleted_at IS NULL"
+                    + (" AND organization_id = $2" if organization_id else ""),
+                    *lead_params,
+                )
                 if not agent:
                     raise OfferError(status_code=404, detail="Agent or lead record not found")
 
-                if organization_id:
-                    existing_lead = await db.fetchrow(
-                        "SELECT * FROM leads WHERE (owner_email = $1 OR owner_name = $2) AND organization_id = $3",
-                        seller_email, agent['full_name'], organization_id
-                    )
-                else:
-                    existing_lead = await db.fetchrow(
-                        "SELECT * FROM leads WHERE owner_email = $1 OR owner_name = $2",
-                        seller_email, agent['full_name']
-                    )
+                existing_lead, _match_reason = await self._find_agent_property_lead(
+                    agent=dict(agent),
+                    organization_id=organization_id,
+                    property_address=property_address,
+                )
                 if existing_lead:
                     lead_id = str(existing_lead['id'])
                     lead_data = dict(existing_lead)
+                    if seller_email and not lead_data.get('owner_email'):
+                        lead_data['owner_email'] = seller_email
                 else:
-                    # Mirror the would-be lead's render context without INSERT:
-                    # address falls back to the office address and the seller
-                    # name to the agent's full name, exactly as the send path
-                    # would have seeded the new lead.
                     lead_data = dict(agent)
-                    lead_data['address'] = agent.get('office_address') or 'On-Market Listing'
+                    lead_data['address'] = (
+                        property_address or agent.get('office_address') or 'On-Market Listing'
+                    )
                     lead_data['owner_name'] = agent['full_name']
 
         # 2. PROSPECTS DIALER FLOW (DTS) — read-only
         else:
-            lead = await db.fetchrow(f"SELECT * FROM leads WHERE id = $1{lead_scope}", *lead_params)
+            lead = await db.fetchrow(
+                f"SELECT * FROM leads WHERE id = $1{lead_scope} AND deleted_at IS NULL",
+                *lead_params,
+            )
             if not lead:
                 raise OfferError(status_code=404, detail="Lead record not found")
             lead_data = dict(lead)
@@ -1029,6 +1265,8 @@ class OfferService:
             req.prospect_or_lead_id, req.dialer_source, req.seller_email,
             organization_id=organization_id,
             property_address=req.property_address,
+            operator_ref=operator_id or operator_username,
+            offer_action="draft",
         )
 
         # Recipient precedence: explicit agent → explicit seller → the record's
@@ -1146,6 +1384,16 @@ class OfferService:
             closing_days=closing_days,
             due_diligence_days=due_diligence_days,
             custom_html=req.custom_html,
+        )
+
+        # Final live authorization check at the point of provider dispatch —
+        # ownership/permission may have changed during render/reservation.
+        await self._authorize_dispatch_now(
+            operator_ref=operator_id or operator_username,
+            organization_id=organization_id,
+            action="draft",
+            lead_id=lead_id,
+            agent_id=lead_data.get("agent_id"),
         )
 
         # Dispatch the raw PDF as a Resend email attachment.
@@ -1286,6 +1534,8 @@ class OfferService:
             req.prospect_or_lead_id, req.dialer_source, req.seller_email,
             organization_id=organization_id,
             property_address=req.property_address,
+            operator_ref=operator_id,
+            offer_action="official",
         )
 
         # Official render: tokens present; the r3 acknowledgement block renders iff
@@ -1335,6 +1585,16 @@ class OfferService:
         })
         idempotency_key = _dispatch_idempotency_key(lead_id, template_key, payload_json)
 
+        # Revalidate live authorization before reserving a dispatch record or
+        # mutating any linked lead/document state.
+        await self._authorize_dispatch_now(
+            operator_ref=operator_id,
+            organization_id=organization_id,
+            action="official",
+            lead_id=lead_id,
+            agent_id=lead_data.get("agent_id"),
+        )
+
         doc_id, existing_status, existing_envelope = await self._reserve_document_dispatch(
             organization_id=organization_id,
             lead_id=lead_id,
@@ -1376,6 +1636,15 @@ class OfferService:
         # PyMuPDF text extraction is CPU-bound — run it in a worker thread.
         placeholder_positions = await asyncio.to_thread(
             self.generator.extract_placeholder_positions, pdf_bytes
+        )
+
+        # Revalidate live authorization immediately before provider dispatch.
+        await self._authorize_dispatch_now(
+            operator_ref=operator_id,
+            organization_id=organization_id,
+            action="official",
+            lead_id=lead_id,
+            agent_id=lead_data.get("agent_id"),
         )
 
         # Map the separated party variables explicitly — no overloaded recipient_*.

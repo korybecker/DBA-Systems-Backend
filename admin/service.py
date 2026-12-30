@@ -287,6 +287,8 @@ AUDITED_EMPLOYEE_FIELDS: tuple[str, ...] = (
     "prospect_dialer_access",
     "agent_dialer_access",
     "buyer_dialer_access",
+    "can_send_draft_offers",
+    "can_send_official_offers",
     "manager_id",
     "receives_inbound_calls",
 )
@@ -496,6 +498,7 @@ class AdminService:
                    o.organization_id,
                    o.is_active, o.prospect_dialer_access, o.agent_dialer_access,
                    o.buyer_dialer_access, o.receives_inbound_calls,
+                   o.can_send_draft_offers, o.can_send_official_offers,
                    o.created_at, o.manager_id,
                    o.training_required, o.training_qualified_at,
                    o.training_requalification_required,
@@ -560,6 +563,8 @@ class AdminService:
                     "agent_dialer_access": bool(emp.get("agent_dialer_access", 1)),
                     "buyer_dialer_access": bool(emp.get("buyer_dialer_access", 0)),
                     "receives_inbound_calls": bool(emp.get("receives_inbound_calls", 1)),
+                    "can_send_draft_offers": bool(emp.get("can_send_draft_offers", 0)),
+                    "can_send_official_offers": bool(emp.get("can_send_official_offers", 0)),
                     "manager_id": emp.get("manager_id"),
                     "manager_name": emp.get("manager_name") or None,
                     "claimed_lists": claims_by_user.get(emp["id"], []),
@@ -586,6 +591,8 @@ class AdminService:
         agent_dialer_access: bool,
         manager_id: Optional[str] = None,
         buyer_dialer_access: bool = False,
+        can_send_draft_offers: bool = False,
+        can_send_official_offers: bool = False,
         created_by_operator_id: Optional[str] = None,
         created_by_username: Optional[str] = None,
         program_ids: Optional[list[str]] = None,
@@ -648,13 +655,14 @@ class AdminService:
                         id, username, password_hash, created_at, deleted_at,
                         email, first_name, last_name, role, organization_id,
                         is_active, prospect_dialer_access, agent_dialer_access,
-                        manager_id, buyer_dialer_access, training_required,
-                        primary_department
+                        manager_id, buyer_dialer_access,
+                        can_send_draft_offers, can_send_official_offers,
+                        training_required, primary_department
                     )
                     VALUES ($1, $2, $3, $4, NULL,
                             $5, $6, $7, $8, $9,
-                            1, $10, $11, $12, $13,
-                            CASE WHEN $8 = 'admin' THEN 0 ELSE 1 END, $14)
+                            1, $10, $11, $12, $13, $14, $15,
+                            CASE WHEN $8 = 'admin' THEN 0 ELSE 1 END, $16)
                     """,
                     operator_id, email, password_hash, now,
                     email, first_name.strip(), last_name.strip(), role, organization_id,
@@ -662,6 +670,8 @@ class AdminService:
                     1 if agent_dialer_access else 0,
                     manager_id,
                     1 if buyer_dialer_access else 0,
+                    1 if can_send_draft_offers else 0,
+                    1 if can_send_official_offers else 0,
                     resolved_primary,
                 )
                 await _save_affiliations(
@@ -702,6 +712,8 @@ class AdminService:
                         "prospect_dialer_access": bool(prospect_dialer_access),
                         "agent_dialer_access": bool(agent_dialer_access),
                         "buyer_dialer_access": bool(buyer_dialer_access),
+                        "can_send_draft_offers": bool(can_send_draft_offers),
+                        "can_send_official_offers": bool(can_send_official_offers),
                         "manager_id": manager_id,
                         "receives_inbound_calls": True,
                         "training_required": role != "admin",
@@ -756,6 +768,8 @@ class AdminService:
             "agent_dialer_access": agent_dialer_access,
             "buyer_dialer_access": bool(buyer_dialer_access),
             "receives_inbound_calls": True,
+            "can_send_draft_offers": bool(can_send_draft_offers),
+            "can_send_official_offers": bool(can_send_official_offers),
             "manager_id": manager_id,
             "manager_name": manager_name,
             "claimed_lists": [],
@@ -855,6 +869,8 @@ class AdminService:
         prospect_dialer_access: Optional[bool] = None,
         agent_dialer_access: Optional[bool] = None,
         buyer_dialer_access: Optional[bool] = None,
+        can_send_draft_offers: Optional[bool] = None,
+        can_send_official_offers: Optional[bool] = None,
         receives_inbound_calls: Optional[bool] = None,
         manager_id: Optional[str] = None,
         manager_id_set: bool = False,
@@ -915,6 +931,7 @@ class AdminService:
                            o.is_active, o.prospect_dialer_access,
                            o.agent_dialer_access, o.buyer_dialer_access,
                            o.receives_inbound_calls,
+                           o.can_send_draft_offers, o.can_send_official_offers,
                            o.created_at, o.manager_id,
                            o.primary_department,
                            TRIM(COALESCE(m.first_name, '') || ' ' || COALESCE(m.last_name, '')) AS manager_name
@@ -981,6 +998,14 @@ class AdminService:
                     emp.get("receives_inbound_calls", 1) if receives_inbound_calls is None
                     else (1 if receives_inbound_calls else 0)
                 )
+                new_draft_offers = (
+                    int(emp.get("can_send_draft_offers", 0)) if can_send_draft_offers is None
+                    else (1 if can_send_draft_offers else 0)
+                )
+                new_official_offers = (
+                    int(emp.get("can_send_official_offers", 0)) if can_send_official_offers is None
+                    else (1 if can_send_official_offers else 0)
+                )
 
                 # Manager reassignment: validate the target (existence, org,
                 # role, active, no self-management) and reject any chain that
@@ -1035,12 +1060,14 @@ class AdminService:
                         prospect_dialer_access = $3, agent_dialer_access = $4,
                         buyer_dialer_access = $5,
                         receives_inbound_calls = $6, manager_id = $7,
-                        primary_department = $9
+                        primary_department = $9,
+                        can_send_draft_offers = $10,
+                        can_send_official_offers = $11
                     WHERE id = $8
                     """,
                     new_is_active, new_role, new_prospect, new_agent, new_buyer,
-                    new_receives_calls, new_manager_id, employee_id,
-                    resolved_primary,
+                    new_receives_calls, new_manager_id, employee_id, resolved_primary,
+                    new_draft_offers, new_official_offers,
                 )
                 if affiliations_provided:
                     now_iso = datetime.now(timezone.utc).isoformat()
@@ -1081,6 +1108,8 @@ class AdminService:
                     "prospect_dialer_access": bool(emp.get("prospect_dialer_access", 0)),
                     "agent_dialer_access": bool(emp.get("agent_dialer_access", 0)),
                     "buyer_dialer_access": bool(emp.get("buyer_dialer_access", 0)),
+                    "can_send_draft_offers": bool(emp.get("can_send_draft_offers", 0)),
+                    "can_send_official_offers": bool(emp.get("can_send_official_offers", 0)),
                     "manager_id": emp.get("manager_id"),
                     "receives_inbound_calls": bool(emp.get("receives_inbound_calls", 1)),
                 }
@@ -1090,6 +1119,8 @@ class AdminService:
                     "prospect_dialer_access": bool(new_prospect),
                     "agent_dialer_access": bool(new_agent),
                     "buyer_dialer_access": bool(new_buyer),
+                    "can_send_draft_offers": bool(new_draft_offers),
+                    "can_send_official_offers": bool(new_official_offers),
                     "manager_id": new_manager_id,
                     "receives_inbound_calls": bool(new_receives_calls),
                 }
@@ -1288,6 +1319,8 @@ class AdminService:
             "agent_dialer_access": bool(new_agent),
             "buyer_dialer_access": bool(new_buyer),
             "receives_inbound_calls": bool(new_receives_calls),
+            "can_send_draft_offers": bool(new_draft_offers),
+            "can_send_official_offers": bool(new_official_offers),
             "manager_id": new_manager_id,
             "manager_name": new_manager_name,
             "claimed_lists": [

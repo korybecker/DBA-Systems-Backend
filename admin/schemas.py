@@ -82,6 +82,14 @@ class EmployeeCreateRequest(BaseModel):
             "operator with the manager or admin role in the same organization."
         ),
     )
+    can_send_draft_offers: bool = Field(
+        default=False,
+        description="Explicit employee capability to dispatch draft offer emails (external send).",
+    )
+    can_send_official_offers: bool = Field(
+        default=False,
+        description="Explicit employee capability to dispatch official Documenso offer envelopes.",
+    )
     program_ids: list[str] = Field(
         default_factory=list,
         description=(
@@ -146,6 +154,14 @@ class EmployeeUpdateRequest(BaseModel):
     # explicit null = clear the assignment (see model_dump(exclude_unset=True)
     # in the router).
     manager_id: Optional[str] = None
+    can_send_draft_offers: Optional[bool] = Field(
+        default=None,
+        description="Explicit employee capability to dispatch draft offer emails.",
+    )
+    can_send_official_offers: Optional[bool] = Field(
+        default=None,
+        description="Explicit employee capability to dispatch official offer envelopes.",
+    )
     program_ids: Optional[list[str]] = Field(
         default=None,
         description=(
@@ -226,6 +242,8 @@ class EmployeeResponse(BaseModel):
                     "as 'online' for offline call forwarding. Opt an app/ops "
                     "admin out so their presence never blocks the forward.",
     )
+    can_send_draft_offers: bool = False
+    can_send_official_offers: bool = False
     manager_id: Optional[str] = None
     manager_name: Optional[str] = None
     claimed_lists: list[ClaimedListInfo] = []

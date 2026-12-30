@@ -451,15 +451,24 @@ def available_sql(entity: str, alias: str = "c") -> str:
     ]
     if entity == "buyer":
         parts.append(buyer_cold_eligible_sql(alias))
+    elif entity == "lead":
+        # Phase 5C: opportunity responsibility and durable management
+        # reassignment state also protect contacts from shared-inventory release.
+        parts.append(f"COALESCE({alias}.opportunity_owner_operator_id, '') = ''")
+        parts.append(f"COALESCE({alias}.opportunity_reassignment_required, 0) = 0")
     return "(" + " AND ".join(parts) + ")"
 
 
 def review_sql(entity: str, alias: str = "c") -> str:
     """Needs Review: unowned Cold contacts with historical/completed evidence."""
+    lead_guard = (
+        f" AND COALESCE({alias}.opportunity_reassignment_required, 0) = 0"
+        if entity == "lead" else ""
+    )
     return f"""(
         {alias}.deleted_at IS NULL
         AND {alias}.{ENTITY_CONFIG[entity]['owner_col']} IS NULL
-        AND {cold_condition(entity, alias)}
+        AND {cold_condition(entity, alias)}{lead_guard}
         AND (
             {completed_outreach_sql(entity, alias)}
             OR {historical_legacy_evidence_sql(entity, alias)}

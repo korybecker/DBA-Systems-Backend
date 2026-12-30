@@ -1393,27 +1393,29 @@ class PerformanceAnalyticsService:
             # Phase 5C handoff activity and outcomes. Admission/outcome metrics
             # are distinct from the receiver's accepted-handoff workload and
             # are attributed by the actual lifecycle event timestamp.
+            handoff_origin_expr = "COALESCE(h.previous_responsible_operator_id, h.from_operator_id)"
             handoff_scope: list[Any] = [organization_id, period.start, period.end]
             handoff_orig_scope = ""
             handoff_recv_scope = ""
             if not whole_org:
                 handoff_scope.append(people_ids)
-                handoff_orig_scope = " AND from_operator_id = ANY($4::text[])"
+                handoff_orig_scope = f" AND {handoff_origin_expr} = ANY($4::text[])"
                 handoff_recv_scope = " AND to_operator_id = ANY($4::text[])"
             orig_rows = await self.db.fetch(
                 f"""
-                SELECT id, lead_id, from_operator_id, created_at
-                FROM opportunity_handoffs
-                WHERE organization_id = $1
-                  AND CAST(created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-                  AND CAST(created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                SELECT h.id, h.lead_id, {handoff_origin_expr} AS originator_id, h.created_at
+                FROM opportunity_handoffs h
+                WHERE h.organization_id = $1
+                  AND h.previous_handoff_id IS NULL
+                  AND CAST(h.created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(h.created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
                   {handoff_orig_scope}
                 """,
                 *handoff_scope,
             )
             for raw in orig_rows:
                 row = dict(raw)
-                actor = row.get("from_operator_id")
+                actor = row.get("originator_id")
                 if actor in people_set:
                     apply(actor, row.get("created_at"), "handoffs_originated")
                     add_evidence("handoffs_originated", {
@@ -1424,20 +1426,24 @@ class PerformanceAnalyticsService:
                     })
             accepted_rows = await self.db.fetch(
                 f"""
-                SELECT id, lead_id, from_operator_id, to_operator_id, created_at, accepted_at
-                FROM opportunity_handoffs
-                WHERE organization_id = $1
-                  AND accepted_at IS NOT NULL
-                  AND CAST(accepted_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
-                  AND CAST(accepted_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-                  AND (to_operator_id = ANY($4::text[]) OR from_operator_id = ANY($4::text[]))
+                SELECT h.id, h.lead_id, {handoff_origin_expr} AS originator_id,
+                       h.to_operator_id, h.created_at, h.accepted_at
+                FROM opportunity_handoffs h
+                WHERE h.organization_id = $1
+                  AND h.accepted_at IS NOT NULL
+                  AND CAST(h.accepted_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
+                  AND CAST(h.accepted_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
+                  AND (
+                      h.to_operator_id = ANY($4::text[])
+                      OR {handoff_origin_expr} = ANY($4::text[])
+                  )
                 """,
                 organization_id, period.start, period.end, people_ids,
             )
             for raw in accepted_rows:
                 row = dict(raw)
                 receiver = row.get("to_operator_id")
-                originator = row.get("from_operator_id")
+                originator = row.get("originator_id")
                 when = row.get("accepted_at")
                 if receiver in people_set:
                     apply(receiver, when, "handoffs_accepted")
@@ -1455,22 +1461,23 @@ class PerformanceAnalyticsService:
                         "label": "Originated handoff accepted by recipient",
                         "source_type": "opportunity_handoff", "source_id": row["id"],
                     })
+            outcome_origin_expr = "COALESCE(h.previous_responsible_operator_id, h.from_operator_id)"
             outcome_rows = await self.db.fetch(
                 f"""
-                SELECT h.id, h.lead_id, h.from_operator_id, ev.event_type, ev.created_at
+                SELECT h.id, h.lead_id, {outcome_origin_expr} AS originator_id, ev.event_type, ev.created_at
                 FROM opportunity_handoff_events ev
                 JOIN opportunity_handoffs h ON h.id = ev.handoff_id
                 WHERE h.organization_id = $1
                   AND ev.event_type IN ('declined','withdrawn','returned')
                   AND CAST(ev.created_at AS TIMESTAMPTZ) >= CAST($2::text AS TIMESTAMPTZ)
                   AND CAST(ev.created_at AS TIMESTAMPTZ) < CAST($3::text AS TIMESTAMPTZ)
-                  {handoff_orig_scope.replace('from_operator_id', 'h.from_operator_id')}
+                  {handoff_orig_scope}
                 """,
                 *handoff_scope,
             )
             for raw in outcome_rows:
                 row = dict(raw)
-                actor = row.get("from_operator_id")
+                actor = row.get("originator_id")
                 metric = f"handoffs_{row['event_type']}"
                 if actor in people_set:
                     apply(actor, row.get("created_at"), metric)
@@ -1518,12 +1525,14 @@ class PerformanceAnalyticsService:
                     result.setdefault(row["lead_id"], set()).add(booker)
                 handoff_rows = await self.db.fetch(
                     """
-                    SELECT h.lead_id, h.from_operator_id, h.created_at, h.accepted_at
+                    SELECT h.lead_id,
+                           COALESCE(h.previous_responsible_operator_id, h.from_operator_id) AS from_operator_id,
+                           h.created_at, h.accepted_at
                     FROM opportunity_handoffs h
                     WHERE h.organization_id = $1
                       AND h.lead_id = ANY($2::text[])
                       AND h.accepted_at IS NOT NULL
-                      AND h.from_operator_id = ANY($3::text[])
+                      AND COALESCE(h.previous_responsible_operator_id, h.from_operator_id) = ANY($3::text[])
                     """,
                     organization_id, list(lead_cutoffs.keys()), people_ids,
                 )

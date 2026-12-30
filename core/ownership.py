@@ -52,7 +52,10 @@ _AUTO_ASSIGN_SQL = {
     """,
     ENTITY_LEAD: """
         UPDATE leads
-        SET assigned_representative_id = $1, updated_at = $2
+        SET assigned_representative_id = $1,
+            opportunity_owner_operator_id = CASE
+                WHEN agent_id IS NULL THEN $1 ELSE opportunity_owner_operator_id END,
+            updated_at = $2
         WHERE id = $3
           AND deleted_at IS NULL
           AND assigned_representative_id IS NULL
@@ -75,7 +78,10 @@ _APPLY_OWNERSHIP_SQL = {
     """,
     ENTITY_LEAD: """
         UPDATE leads
-        SET assigned_representative_id = $1, updated_at = $2
+        SET assigned_representative_id = $1,
+            opportunity_owner_operator_id = CASE
+                WHEN agent_id IS NULL THEN $1 ELSE opportunity_owner_operator_id END,
+            updated_at = $2
         WHERE id = $3 AND deleted_at IS NULL
           AND ($4::TEXT IS NULL OR organization_id = $4)
     """,
@@ -481,6 +487,7 @@ async def apply_ownership_change(
     operation_id: Optional[str] = None,
     now: Optional[str] = None,
     authorized_override: bool = False,
+    sync_opportunity_owner: bool = True,
 ) -> dict:
     """
     Validate and persist a manual ownership change, returning a result dict.
@@ -534,7 +541,28 @@ async def apply_ownership_change(
     sql = _APPLY_OWNERSHIP_SQL.get(entity_type)
     if not sql:
         raise ValueError(f"Unsupported ownership entity type: {entity_type}")
+    if entity_type == ENTITY_LEAD and not sync_opportunity_owner:
+        # Explicit workflows (handoffs) manage opportunity responsibility
+        # independently from seller relationship ownership.
+        sql = """
+            UPDATE leads
+            SET assigned_representative_id = $1, updated_at = $2
+            WHERE id = $3 AND deleted_at IS NULL
+              AND ($4::TEXT IS NULL OR organization_id = $4)
+        """
     timestamp = now or datetime.now(timezone.utc).isoformat()
+    previous_opportunity_owner = None
+    lead_sync_context = None
+    if entity_type == ENTITY_LEAD:
+        lead_sync_context = await executor.fetchrow(
+            """
+            SELECT agent_id, opportunity_owner_operator_id
+            FROM leads WHERE id = $1 AND deleted_at IS NULL
+            """,
+            entity_id,
+        )
+        if lead_sync_context is not None:
+            previous_opportunity_owner = lead_sync_context.get("opportunity_owner_operator_id")
     result = await executor.execute(
         sql,
         new_owner_operator_id,
@@ -544,6 +572,33 @@ async def apply_ownership_change(
     )
     if _status_rowcount(result) <= 0:
         raise LookupError(entity_id)
+    if (
+        entity_type == ENTITY_LEAD
+        and sync_opportunity_owner
+        and lead_sync_context is not None
+        and lead_sync_context.get("agent_id") is None
+        and previous_opportunity_owner != new_owner_operator_id
+    ):
+        # Direct-to-seller ownership is operationally aligned with opportunity
+        # responsibility. Agent-linked leads keep opportunity ownership
+        # independent of the agent relationship owner.
+        await executor.execute(
+            """
+            INSERT INTO lead_opportunity_responsibility_history (
+                id, organization_id, lead_id, previous_operator_id,
+                new_operator_id, changed_by_operator_id, change_source,
+                reason, created_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,'ownership_sync',$7,$8)
+            """,
+            str(uuid.uuid4()),
+            organization_id,
+            entity_id,
+            previous_opportunity_owner,
+            new_owner_operator_id,
+            actor_operator_id,
+            cleaned_reason,
+            timestamp,
+        )
 
     if current_owner_operator_id is None and new_owner_operator_id is not None:
         action = "assigned"

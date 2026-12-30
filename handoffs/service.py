@@ -54,6 +54,7 @@ HANDOFF_SELECT = f"""
            l.owner_name AS lead_owner_name,
            l.owner_phone AS lead_owner_phone,
            l.opportunity_owner_operator_id,
+           l.opportunity_reassignment_required AS lead_opportunity_reassignment_required,
            l.assigned_representative_id AS relationship_owner_operator_id,
            l.contract_signed_at,
            l.deleted_at AS lead_deleted_at,
@@ -62,6 +63,7 @@ HANDOFF_SELECT = f"""
            {OPERATOR_NAME_SQL.format(a='oop')} AS opportunity_owner_name,
            {OPERATOR_NAME_SQL.format(a='rop')} AS relationship_owner_name,
            {OPERATOR_NAME_SQL.format(a='aop')} AS appointment_assignee_name,
+           {OPERATOR_NAME_SQL.format(a='iop')} AS initiated_by_operator_name,
            e.event_time AS appointment_time,
            e.status AS appointment_status,
            e.assigned_operator_id AS appointment_assigned_operator_id,
@@ -76,6 +78,7 @@ HANDOFF_SELECT = f"""
       LEFT JOIN operators rop ON rop.id = l.assigned_representative_id
       LEFT JOIN events e ON e.id = h.appointment_id
       LEFT JOIN operators aop ON aop.id = e.assigned_operator_id
+      LEFT JOIN operators iop ON iop.id = h.initiated_by_operator_id
 """
 
 
@@ -242,6 +245,93 @@ class HandoffService:
         )
         return row["owner_operator_id"] if row else None
 
+    @staticmethod
+    def _effective_opportunity_owner(lead: dict) -> Optional[str]:
+        """Authoritative current opportunity owner.
+
+        Direct-to-seller ownership is operationally aligned: legacy/partially
+        migrated rows without an explicit opportunity owner fall back to the
+        assigned representative. Agent-linked leads NEVER infer opportunity
+        ownership from the agent relationship owner.
+        """
+        owner = lead.get("opportunity_owner_operator_id")
+        if owner:
+            return owner
+        if int(lead.get("opportunity_reassignment_required") or 0) == 1:
+            # Durable management-reassignment state: relationship ownership
+            # may remain as a non-shared anchor, but does not restore
+            # opportunity responsibility automatically.
+            return None
+        if not lead.get("agent_id") and lead.get("assigned_representative_id"):
+            return lead.get("assigned_representative_id")
+        return None
+
+    async def _managed_context_operator(self, executor, lead: dict) -> Optional[str]:
+        """Employee whose responsibility establishes manager authority."""
+        owner = self._effective_opportunity_owner(lead)
+        if owner:
+            return owner
+        if lead.get("assigned_representative_id"):
+            return lead.get("assigned_representative_id")
+        if lead.get("agent_id"):
+            return await self._agent_owner_id(executor, lead.get("agent_id"), lead["organization_id"])
+        return None
+
+    async def _previous_responsible_context(
+        self, executor, lead: dict, actor_id: str, actor_role: str
+    ) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+        """Return (previous_opportunity_owner, previous_relationship_owner,
+        previous_responsible, handoff_from_operator) from recorded lead state."""
+        prev_opp = self._effective_opportunity_owner(lead)
+        prev_rel = lead.get("assigned_representative_id")
+        agent_owner = None
+        if lead.get("agent_id"):
+            agent_owner = await self._agent_owner_id(executor, lead.get("agent_id"), lead["organization_id"])
+        prev_responsible = prev_opp or prev_rel or agent_owner
+        if not prev_responsible and actor_role in ("employee", "manager"):
+            # Only an employee/manager with an established context can be
+            # treated as responsible; administrators acting on a completely
+            # unowned shared record are administrative initiators only.
+            if lead.get("opportunity_owner_operator_id") is None:
+                prev_responsible = None
+        from_operator = prev_responsible or actor_id
+        return prev_opp, prev_rel, prev_responsible, from_operator
+
+    @staticmethod
+    def _is_cold_lead(lead: dict) -> bool:
+        return (
+            str(lead.get("kanban_stage") or "Prospect") == "Prospect"
+            and int(lead.get("buyer_intent") or 0) == 0
+        )
+
+    async def _has_active_reservation_or_call(self, executor, lead: dict) -> bool:
+        """Phase 3 protection: do not self-claim a contact on an active call or reservation."""
+        lead_id = lead["id"]
+        org = lead["organization_id"]
+        row = await executor.fetchrow(
+            """
+            SELECT
+              EXISTS (
+                SELECT 1 FROM active_call_sessions acs
+                WHERE acs.organization_id = $1 AND acs.status = 'active'
+                  AND acs.deleted_at IS NULL AND acs.lead_id = $2
+              ) AS active_call,
+              EXISTS (
+                SELECT 1 FROM contact_reservations cr
+                WHERE cr.organization_id = $1
+                  AND cr.status = 'active'
+                  AND cr.released_at IS NULL
+                  AND cr.expires_at > $4
+                  AND (
+                    (cr.entity_type = 'lead' AND cr.entity_id = $2)
+                    OR (cr.phone_key IS NOT NULL AND cr.phone_key = $3)
+                  )
+              ) AS active_reservation
+            """,
+            org, lead_id, lead.get("owner_phone"), _now_iso(),
+        )
+        return bool(row and (row.get("active_call") or row.get("active_reservation")))
+
     async def _progression_locked(self, executor, lead: dict) -> bool:
         if lead.get("contract_signed_at"):
             return True
@@ -258,22 +348,26 @@ class HandoffService:
         actor_id = current_user.get("operator_id")
         if role == "admin":
             return True
-        owner = lead.get("opportunity_owner_operator_id")
+        owner = self._effective_opportunity_owner(lead)
         if owner:
             if owner == actor_id:
                 return True
             if role == "manager" and await self._can_manage_operator(current_user, owner, executor):
                 return True
             return False
-        # No opportunity owner yet: established lead/agent accountability may
-        # initiate the first handoff; otherwise self-assign first.
+        # Agent-linked lead with no opportunity owner yet: authority follows
+        # the independent agent relationship owner, never inferred ownership.
+        agent_owner = await self._agent_owner_id(executor, lead.get("agent_id"), lead["organization_id"])
+        if agent_owner:
+            if agent_owner == actor_id:
+                return True
+            if role == "manager" and await self._can_manage_operator(current_user, agent_owner, executor):
+                return True
+            return False
         if lead.get("assigned_representative_id") == actor_id:
             return True
-        agent_owner = await self._agent_owner_id(executor, lead.get("agent_id"), lead["organization_id"])
-        if agent_owner and agent_owner == actor_id:
-            return True
-        if role == "manager":
-            return True
+        # Truly unowned/shared records are not transferable by arbitrary
+        # managers/employees; preserve shared-inventory allocation controls.
         return False
 
     async def _record_responsibility_history(
@@ -361,13 +455,26 @@ class HandoffService:
         handoff_id: Optional[str],
         now: str,
     ) -> Optional[str]:
-        previous = lead.get("opportunity_owner_operator_id")
+        previous = self._effective_opportunity_owner(lead)
         result = await executor.execute(
             """
             UPDATE leads
-               SET opportunity_owner_operator_id = $1, updated_at = $2
+               SET opportunity_owner_operator_id = $1::TEXT,
+                   opportunity_reassignment_required = CASE
+                       WHEN $1::TEXT IS NOT NULL THEN 0
+                       ELSE opportunity_reassignment_required END,
+                   updated_at = $2
              WHERE id = $3 AND organization_id = $4
-               AND opportunity_owner_operator_id IS NOT DISTINCT FROM $5
+               AND (
+                     CASE
+                       WHEN opportunity_reassignment_required = 1
+                       THEN opportunity_owner_operator_id
+                       ELSE COALESCE(
+                         NULLIF(opportunity_owner_operator_id, ''),
+                         CASE WHEN agent_id IS NULL THEN NULLIF(assigned_representative_id, '') ELSE NULL END
+                       )
+                     END
+                   ) IS NOT DISTINCT FROM $5::TEXT
             """,
             new_operator_id,
             now,
@@ -457,25 +564,22 @@ class HandoffService:
             )
             for event_id in ids
         ]
-        try:
-            await executor.executemany(
-                """
-                INSERT INTO event_assignment_history (
-                    id, event_id, previous_assignee_operator_id,
-                    new_assignee_operator_id, assigned_by_operator_id, assigned_at
-                ) VALUES ($1,$2,$3,$4,$5,$6)
-                """,
-                history_rows,
-            )
-        except Exception:
-            pass
+        await executor.executemany(
+            """
+            INSERT INTO event_assignment_history (
+                id, event_id, previous_assignee_operator_id,
+                new_assignee_operator_id, assigned_by_operator_id, assigned_at
+            ) VALUES ($1,$2,$3,$4,$5,$6)
+            """,
+            history_rows,
+        )
+        # Commitment synchronization is part of the same transaction: a sync
+        # failure must roll back the ownership transfer rather than leave
+        # partially transferred work.
         for event_id in ids:
-            try:
-                await sync_sms_commitments_for_event(
-                    executor, event_id=event_id, assigned_operator_id=new_operator_id
-                )
-            except Exception:
-                pass
+            await sync_sms_commitments_for_event(
+                executor, event_id=event_id, assigned_operator_id=new_operator_id
+            )
         return moved
 
     async def _emit(
@@ -562,9 +666,22 @@ class HandoffService:
         item["appointment_assignee"] = _operator_ref(
             item.get("appointment_assigned_operator_id"), item.get("appointment_assignee_name")
         )
+        item["initiated_by"] = _operator_ref(
+            item.get("initiated_by_operator_id"), item.get("initiated_by_operator_name")
+        )
+        item["previous_responsible"] = _operator_ref(
+            item.get("previous_responsible_operator_id"),
+            item.get("from_operator_name")
+            if item.get("previous_responsible_operator_id") == item.get("from_operator_id")
+            else None,
+        )
         item["is_agent_originated"] = bool(item.get("lead_agent_id"))
         item["transfer_relationship"] = bool(item.get("transfer_relationship"))
         item["manager_assignment"] = bool(item.get("manager_assignment"))
+        item["needs_management_reassignment"] = bool(
+            item.get("management_reassignment_needed")
+            or item.get("lead_opportunity_reassignment_required")
+        )
         return item
 
     async def _fetch_handoff_row(self, executor, handoff_id: str, organization_id: str, *, for_update: bool = False) -> Optional[dict]:
@@ -790,7 +907,8 @@ class HandoffService:
                 recipient = await self._require_eligible_operator(conn, data.to_operator_id, org)
                 if recipient["id"] == actor_id:
                     raise HandoffValidation("You cannot hand off an opportunity to yourself.")
-                if lead.get("opportunity_owner_operator_id") == recipient["id"]:
+                effective_owner = self._effective_opportunity_owner(lead)
+                if effective_owner == recipient["id"]:
                     raise HandoffValidation("The selected recipient is already responsible for this opportunity.")
                 if await self._progression_locked(conn, lead):
                     raise HandoffConflict(
@@ -812,6 +930,16 @@ class HandoffService:
                 elif transfer_relationship is None:
                     transfer_relationship = True
 
+                (
+                    previous_opportunity_owner,
+                    previous_relationship_owner,
+                    previous_responsible,
+                    from_operator_id,
+                ) = await self._previous_responsible_context(
+                    conn, lead, actor_id, current_user.get("role")
+                )
+                accountable_id = previous_responsible or actor_id
+
                 appointment_id = data.appointment_id
                 expected_appt_assignee = None
                 if data.appointment_event_time:
@@ -830,15 +958,15 @@ class HandoffService:
                             event_time=data.appointment_event_time,
                             notes=data.appointment_notes.strip(),
                             event_purpose="appointment",
-                            assigned_operator_id=actor_id,
+                            assigned_operator_id=accountable_id,
                         ),
                         operator_id=current_user.get("username") or current_user.get("sub"),
                         organization_id=org,
-                        assigned_operator_id=actor_id,
+                        assigned_operator_id=accountable_id,
                         actor_operator_id=actor_id,
                     )
                     appointment_id = event["id"]
-                    expected_appt_assignee = actor_id
+                    expected_appt_assignee = accountable_id
                 elif appointment_id:
                     appt = await conn.fetchrow(
                         "SELECT * FROM events WHERE id = $1 AND organization_id = $2 FOR UPDATE",
@@ -854,7 +982,7 @@ class HandoffService:
                     if str(appt.get("event_purpose") or "follow_up") != "appointment":
                         raise HandoffValidation("Only appointment events can be linked to a handoff.")
                     assignee = appt.get("assigned_operator_id")
-                    if assignee not in (None, actor_id, recipient["id"]):
+                    if assignee not in (None, accountable_id, recipient["id"]):
                         raise HandoffValidation(
                             "The linked appointment is assigned to another employee; preserve it by reassigning explicitly or excluding it from this handoff."
                         )
@@ -882,19 +1010,23 @@ class HandoffService:
                             expected_opportunity_owner_operator_id,
                             expected_relationship_owner_operator_id,
                             expected_appointment_assignee_operator_id,
-                            request_note, created_by_operator_id,
-                            created_at, updated_at, previous_handoff_id,
-                            idempotency_key, request_hash
-                        ) VALUES ($1,$2,$3,'pending',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13,$14,$15,$16)
+                            request_note, created_by_operator_id, created_at,
+                            updated_at, previous_handoff_id,
+                            idempotency_key, request_hash,
+                            initiated_by_operator_id,
+                            previous_opportunity_owner_operator_id,
+                            previous_relationship_owner_operator_id,
+                            previous_responsible_operator_id
+                        ) VALUES ($1,$2,$3,'pending',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13,$14,$15,$16,$17,$18,$19,$20)
                         """,
                         handoff_id,
                         org,
                         lead["id"],
-                        actor_id,
+                        from_operator_id,
                         recipient["id"],
                         appointment_id,
                         1 if transfer_relationship else 0,
-                        lead.get("opportunity_owner_operator_id"),
+                        effective_owner,
                         lead.get("assigned_representative_id"),
                         expected_appt_assignee,
                         data.request_note,
@@ -903,6 +1035,10 @@ class HandoffService:
                         previous_handoff["id"] if previous_handoff else None,
                         idempotency_key,
                         req_hash if idempotency_key else None,
+                        actor_id,
+                        previous_opportunity_owner,
+                        previous_relationship_owner,
+                        previous_responsible,
                     )
                 except Exception as exc:
                     if "uq_opportunity_handoffs_one_pending" in str(exc) or "unique" in str(exc).lower():
@@ -917,7 +1053,7 @@ class HandoffService:
                     from_status=None,
                     to_status="pending",
                     actor_operator_id=actor_id,
-                    from_operator_id=actor_id,
+                    from_operator_id=from_operator_id,
                     to_operator_id=recipient["id"],
                     reason=data.request_note,
                     now=now,
@@ -925,6 +1061,8 @@ class HandoffService:
                         "appointment_id": appointment_id,
                         "transfer_relationship": bool(transfer_relationship),
                         "lead_id": lead["id"],
+                        "initiated_by_operator_id": actor_id,
+                        "previous_responsible_operator_id": previous_responsible,
                     },
                 )
                 row = await self._fetch_handoff_row(conn, handoff_id, org)
@@ -994,7 +1132,11 @@ class HandoffService:
                 raise HandoffConflict("Only a pending handoff can be accepted (it may already be resolved).")
             if handoff["to_operator_id"] != actor_id:
                 raise HandoffForbidden("Only the intended recipient may accept this handoff.")
-            if handoff.get("expected_opportunity_owner_operator_id") != lead.get("opportunity_owner_operator_id"):
+            current_effective_owner = self._effective_opportunity_owner(lead)
+            expected_owner = handoff.get("expected_opportunity_owner_operator_id")
+            if expected_owner is None and handoff.get("previous_responsible_operator_id"):
+                expected_owner = handoff.get("previous_opportunity_owner_operator_id")
+            if expected_owner != current_effective_owner:
                 raise HandoffConflict(
                     "Opportunity responsibility changed after this handoff was created. Refresh and coordinate with a manager."
                 )
@@ -1035,6 +1177,7 @@ class HandoffService:
                     operation_id=handoff_id,
                     now=now,
                     authorized_override=True,
+                    sync_opportunity_owner=False,
                 )
                 relationship_transferred = True
             appointment_skipped = False
@@ -1061,29 +1204,23 @@ class HandoffService:
                             now,
                             appt["id"],
                         )
-                        try:
-                            await conn.execute(
-                                """
-                                INSERT INTO event_assignment_history (
-                                    id, event_id, previous_assignee_operator_id,
-                                    new_assignee_operator_id, assigned_by_operator_id, assigned_at
-                                ) VALUES ($1,$2,$3,$4,$5,$6)
-                                """,
-                                str(uuid.uuid4()),
-                                appt["id"],
-                                current_assignee,
-                                actor_id,
-                                actor_id,
-                                now,
-                            )
-                        except Exception:
-                            pass
-                        try:
-                            await sync_sms_commitments_for_event(
-                                conn, event_id=appt["id"], assigned_operator_id=actor_id
-                            )
-                        except Exception:
-                            pass
+                        await conn.execute(
+                            """
+                            INSERT INTO event_assignment_history (
+                                id, event_id, previous_assignee_operator_id,
+                                new_assignee_operator_id, assigned_by_operator_id, assigned_at
+                            ) VALUES ($1,$2,$3,$4,$5,$6)
+                            """,
+                            str(uuid.uuid4()),
+                            appt["id"],
+                            current_assignee,
+                            actor_id,
+                            actor_id,
+                            now,
+                        )
+                        await sync_sms_commitments_for_event(
+                            conn, event_id=appt["id"], assigned_operator_id=actor_id
+                        )
                     elif current_assignee != actor_id:
                         appointment_skipped = True
                 else:
@@ -1092,7 +1229,7 @@ class HandoffService:
                 """
                 UPDATE opportunity_handoffs
                    SET status = 'accepted', accepted_at = $1, closed_at = $1,
-                       updated_at = $1
+                       management_reassignment_needed = 0, updated_at = $1
                  WHERE id = $2 AND status = 'pending'
                 """,
                 now,
@@ -1220,12 +1357,17 @@ class HandoffService:
             lead, handoff = await self._load_for_transition(conn, handoff_id, org)
             if handoff["status"] != "pending":
                 raise HandoffConflict("Only a pending handoff can be withdrawn.")
-            allowed = handoff["from_operator_id"] == actor_id
+            initiator_id = handoff.get("initiated_by_operator_id") or handoff.get("from_operator_id")
+            is_sender_action = actor_id in (handoff["from_operator_id"], initiator_id)
+            allowed = is_sender_action
             if not allowed and role in ("admin", "manager"):
-                allowed = await self._can_manage_operator(current_user, handoff["from_operator_id"], conn)
+                allowed = bool(
+                    await self._can_manage_operator(current_user, handoff["from_operator_id"], conn)
+                    or await self._can_manage_operator(current_user, initiator_id, conn)
+                )
             if not allowed:
-                raise HandoffForbidden("Only the sender (or an authorized manager) may withdraw this handoff.")
-            if handoff["from_operator_id"] != actor_id:
+                raise HandoffForbidden("Only the sender/initiator (or an authorized manager) may withdraw this handoff.")
+            if not is_sender_action:
                 await self._require_actor_eligible(conn, current_user, org)
             now = _now_iso()
             updated = await conn.execute(
@@ -1237,7 +1379,7 @@ class HandoffService:
                  WHERE id = $4 AND status = 'pending'
                 """,
                 reason,
-                handoff["from_operator_id"] != actor_id,
+                not is_sender_action,
                 now,
                 handoff_id,
             )
@@ -1255,7 +1397,7 @@ class HandoffService:
                 to_operator_id=handoff["to_operator_id"],
                 reason=reason,
                 now=now,
-                metadata={"by_manager": handoff["from_operator_id"] != actor_id},
+                metadata={"by_manager": not is_sender_action},
             )
             row = await self._fetch_handoff_row(conn, handoff_id, org)
             item = self._enrich_handoff(row)
@@ -1294,7 +1436,7 @@ class HandoffService:
                 raise HandoffConflict("Only an accepted handoff can be returned.")
             if handoff["to_operator_id"] != actor_id:
                 raise HandoffForbidden("Only the receiving representative may return an accepted handoff.")
-            if lead.get("opportunity_owner_operator_id") != actor_id:
+            if self._effective_opportunity_owner(lead) != actor_id:
                 raise HandoffConflict(
                     "You are no longer the responsible representative for this opportunity."
                 )
@@ -1303,10 +1445,31 @@ class HandoffService:
                     "This opportunity has reached contract/deal progression; returning is disabled. Ask a manager to reassign responsibility."
                 )
             now = _now_iso()
-            previous_id = handoff["from_operator_id"]
+            # Restore recorded original ownership context, NOT the action
+            # initiator (a manager may have initiated the handoff on behalf of
+            # Representative A).
+            previous_id = handoff.get("previous_responsible_operator_id")
+            if previous_id is None:
+                previous_id = handoff.get("previous_opportunity_owner_operator_id")
+            if (
+                previous_id is None
+                and handoff.get("initiated_by_operator_id")
+                and handoff.get("initiated_by_operator_id") == handoff.get("from_operator_id")
+            ):
+                previous_id = handoff.get("from_operator_id")
             previous_op = await self._fetch_operator(conn, previous_id, org)
             previous_eligible = _is_eligible_operator(previous_op, org) if previous_op else False
             restored_to = previous_id if previous_eligible else None
+
+            previous_relationship_id = handoff.get("previous_relationship_owner_operator_id")
+            prev_rel_op = await self._fetch_operator(conn, previous_relationship_id, org) if previous_relationship_id else None
+            previous_relationship_eligible = (
+                _is_eligible_operator(prev_rel_op, org) if prev_rel_op else False
+            )
+            management_needed = restored_to is None
+            relationship_restored = False
+            relationship_management_needed = False
+
             await self._update_opportunity_owner(
                 conn,
                 lead=lead,
@@ -1317,45 +1480,85 @@ class HandoffService:
                 handoff_id=handoff_id,
                 now=now,
             )
-            relationship_restored = False
-            if (
-                handoff.get("transfer_relationship")
-                and lead.get("assigned_representative_id") == actor_id
-            ):
-                await apply_ownership_change(
-                    conn,
-                    entity_type="lead",
-                    entity_id=lead["id"],
-                    organization_id=org,
-                    current_owner_operator_id=actor_id,
-                    new_owner_operator_id=restored_to,
-                    actor_operator_id=actor_id,
-                    actor_role=current_user.get("role"),
-                    trigger_source="handoff_returned",
-                    reason=reason,
-                    operation_id=handoff_id,
-                    now=now,
-                    authorized_override=True,
+
+            if handoff.get("transfer_relationship") and lead.get("assigned_representative_id") == actor_id:
+                if previous_relationship_id and previous_relationship_eligible:
+                    await apply_ownership_change(
+                        conn,
+                        entity_type="lead",
+                        entity_id=lead["id"],
+                        organization_id=org,
+                        current_owner_operator_id=actor_id,
+                        new_owner_operator_id=previous_relationship_id,
+                        actor_operator_id=actor_id,
+                        actor_role=current_user.get("role"),
+                        trigger_source="handoff_returned",
+                        reason=reason,
+                        operation_id=handoff_id,
+                        now=now,
+                        authorized_override=True,
+                        sync_opportunity_owner=False,
+                    )
+                    relationship_restored = True
+                elif previous_relationship_id is None or not previous_relationship_eligible:
+                    # Do not clear relationship ownership and release the
+                    # worked contact into shared inventory; surface management
+                    # reassignment while leaving a non-null relationship anchor.
+                    relationship_management_needed = True
+                    management_needed = True
+
+            if management_needed:
+                await conn.execute(
+                    """
+                    UPDATE leads
+                       SET opportunity_reassignment_required = 1,
+                           updated_at = $1
+                     WHERE id = $2 AND organization_id = $3
+                    """,
+                    now,
+                    lead["id"],
+                    org,
                 )
-                relationship_restored = True
-            moved_appointments = await self._transfer_pending_appointments(
-                conn,
-                lead_id=lead["id"],
-                organization_id=org,
-                previous_operator_id=actor_id,
-                new_operator_id=restored_to,
-                actor_operator_id=actor_id,
-                reason=reason,
-                now=now,
-            )
+            else:
+                await conn.execute(
+                    """
+                    UPDATE leads
+                       SET opportunity_reassignment_required = 0,
+                           updated_at = $1
+                     WHERE id = $2 AND organization_id = $3
+                    """,
+                    now,
+                    lead["id"],
+                    org,
+                )
+
+            # Preserve independently assigned commitments: only the appointment
+            # linked to THIS handoff follows responsibility when a previous
+            # eligible owner exists. Completed/terminal/unrelated appointments
+            # are never touched.
+            moved_appointments: list[str] = []
+            if restored_to and handoff.get("appointment_id"):
+                moved_appointments = await self._transfer_pending_appointments(
+                    conn,
+                    lead_id=lead["id"],
+                    organization_id=org,
+                    previous_operator_id=actor_id,
+                    new_operator_id=restored_to,
+                    actor_operator_id=actor_id,
+                    reason=reason,
+                    now=now,
+                    appointment_ids=[handoff["appointment_id"]],
+                )
             updated = await conn.execute(
                 """
                 UPDATE opportunity_handoffs
                    SET status = 'returned', response_reason = $1,
-                       closed_at = $2, updated_at = $2
-                 WHERE id = $3 AND status = 'accepted'
+                       management_reassignment_needed = $2,
+                       closed_at = $3, updated_at = $3
+                 WHERE id = $4 AND status = 'accepted'
                 """,
                 reason,
+                1 if management_needed else 0,
                 now,
                 handoff_id,
             )
@@ -1375,15 +1578,18 @@ class HandoffService:
                 now=now,
                 metadata={
                     "restored_to_operator_id": restored_to,
+                    "previous_responsible_operator_id": previous_id,
                     "previous_operator_eligible": previous_eligible,
                     "relationship_restored": relationship_restored,
+                    "relationship_restored_to_operator_id": previous_relationship_id if relationship_restored else None,
+                    "relationship_management_needed": relationship_management_needed,
                     "moved_appointment_ids": moved_appointments,
-                    "needs_management_reassignment": restored_to is None,
+                    "needs_management_reassignment": management_needed,
                 },
             )
             row = await self._fetch_handoff_row(conn, handoff_id, org)
             item = self._enrich_handoff(row)
-            manager_ids = [] if restored_to else await self._manager_recipient_ids(conn, org)
+            manager_ids = await self._manager_recipient_ids(conn, org) if management_needed else []
             meta = {
                 "org": org,
                 "handoff_id": handoff_id,
@@ -1393,8 +1599,27 @@ class HandoffService:
                 "manager_ids": manager_ids,
                 "actor_id": actor_id,
                 "reason": reason,
+                "management_needed": management_needed,
             }
-        if meta["restored_to"]:
+        if meta["management_needed"]:
+            recipients = list(meta["manager_ids"])
+            if meta["restored_to"] and meta["restored_to"] not in recipients:
+                recipients.append(meta["restored_to"])
+            await self._emit(
+                "handoff.returned",
+                organization_id=meta["org"],
+                title="Opportunity needs management reassignment",
+                body=(
+                    f"A returned opportunity ({meta['address'] or meta['lead_id']}) needs management "
+                    f"reassignment because the original owner/relationship context is unavailable or "
+                    f"ineligible: {meta['reason']}"
+                ),
+                entity_id=meta["handoff_id"],
+                link=f"/leads/{meta['lead_id']}",
+                recipient_operator_ids=recipients,
+                exclude_operator_ids=[meta["actor_id"]],
+            )
+        elif meta["restored_to"]:
             await self._emit(
                 "handoff.returned",
                 organization_id=meta["org"],
@@ -1414,7 +1639,7 @@ class HandoffService:
                 organization_id=meta["org"],
                 title="Opportunity needs management reassignment",
                 body=(
-                    f"A returned opportunity ({meta['address'] or meta['lead_id']}) has no eligible previous owner and needs management reassignment: {meta['reason']}"
+                    f"A returned opportunity ({meta['address'] or meta['lead_id']}) needs management reassignment: {meta['reason']}"
                 ),
                 entity_id=meta["handoff_id"],
                 link=f"/leads/{meta['lead_id']}",
@@ -1435,12 +1660,16 @@ class HandoffService:
             if handoff["status"] not in ("pending", "accepted"):
                 raise HandoffConflict("Only pending or accepted handoffs can be reassigned.")
             status = handoff["status"]
+            initiator_id = handoff.get("initiated_by_operator_id") or handoff.get("from_operator_id")
             if status == "pending":
-                allowed = handoff["from_operator_id"] == actor_id
+                allowed = actor_id in (handoff["from_operator_id"], initiator_id)
                 if not allowed and role in ("admin", "manager"):
-                    allowed = await self._can_manage_operator(current_user, handoff["from_operator_id"], conn)
+                    allowed = bool(
+                        await self._can_manage_operator(current_user, handoff["from_operator_id"], conn)
+                        or await self._can_manage_operator(current_user, initiator_id, conn)
+                    )
                 if not allowed:
-                    raise HandoffForbidden("Only the sender or an authorized manager may reassign a pending handoff.")
+                    raise HandoffForbidden("Only the sender/initiator or an authorized manager may reassign a pending handoff.")
             else:
                 if role not in ("admin", "manager"):
                     raise HandoffForbidden("Only a manager or administrator may reassign an accepted handoff.")
@@ -1457,6 +1686,23 @@ class HandoffService:
                     )
             now = _now_iso()
             if status == "pending":
+                # Never refresh expected ownership snapshots: a pending
+                # reassignment must preserve the original stale-state guard.
+                if handoff.get("expected_opportunity_owner_operator_id") is not None and (
+                    self._effective_opportunity_owner(lead)
+                    != handoff.get("expected_opportunity_owner_operator_id")
+                ):
+                    raise HandoffConflict(
+                        "Opportunity responsibility changed since this handoff was created; resolve the stale handoff instead of reassigning it."
+                    )
+                if handoff.get("transfer_relationship") and (
+                    lead.get("assigned_representative_id")
+                    != handoff.get("expected_relationship_owner_operator_id")
+                ):
+                    raise HandoffConflict(
+                        "Seller relationship ownership changed since this handoff was created; resolve the stale handoff instead of reassigning it."
+                    )
+                reassigned_by_manager = actor_id not in (handoff["from_operator_id"], initiator_id)
                 updated = await conn.execute(
                     """
                     UPDATE opportunity_handoffs
@@ -1466,7 +1712,7 @@ class HandoffService:
                      WHERE id = $4 AND status = 'pending'
                     """,
                     reason,
-                    handoff["from_operator_id"] != actor_id,
+                    reassigned_by_manager,
                     now,
                     handoff_id,
                 )
@@ -1497,8 +1743,12 @@ class HandoffService:
                         expected_relationship_owner_operator_id,
                         expected_appointment_assignee_operator_id,
                         request_note, created_by_operator_id,
-                        created_at, updated_at, previous_handoff_id
-                    ) VALUES ($1,$2,$3,'pending',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13,$14)
+                        created_at, updated_at, previous_handoff_id,
+                        initiated_by_operator_id,
+                        previous_opportunity_owner_operator_id,
+                        previous_relationship_owner_operator_id,
+                        previous_responsible_operator_id
+                    ) VALUES ($1,$2,$3,'pending',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13,$14,$15,$16,$17,$18)
                     """,
                     new_id,
                     org,
@@ -1507,13 +1757,17 @@ class HandoffService:
                     recipient["id"],
                     handoff.get("appointment_id"),
                     handoff.get("transfer_relationship"),
-                    lead.get("opportunity_owner_operator_id"),
-                    lead.get("assigned_representative_id"),
+                    handoff.get("expected_opportunity_owner_operator_id"),
+                    handoff.get("expected_relationship_owner_operator_id"),
                     handoff.get("expected_appointment_assignee_operator_id"),
                     handoff.get("request_note"),
                     actor_id,
                     now,
                     handoff_id,
+                    actor_id,
+                    handoff.get("previous_opportunity_owner_operator_id"),
+                    handoff.get("previous_relationship_owner_operator_id"),
+                    handoff.get("previous_responsible_operator_id"),
                 )
                 await self._record_handoff_event(
                     conn,
@@ -1540,7 +1794,7 @@ class HandoffService:
                     "address": lead.get("address"),
                 }
             else:
-                if lead.get("opportunity_owner_operator_id") != handoff["to_operator_id"]:
+                if self._effective_opportunity_owner(lead) != handoff["to_operator_id"]:
                     raise HandoffConflict(
                         "Opportunity responsibility changed after acceptance; refresh and use the current responsible representative."
                     )
@@ -1572,22 +1826,35 @@ class HandoffService:
                         operation_id=handoff_id,
                         now=now,
                         authorized_override=True,
+                        sync_opportunity_owner=False,
                     )
-                moved = await self._transfer_pending_appointments(
-                    conn,
-                    lead_id=lead["id"],
-                    organization_id=org,
-                    previous_operator_id=handoff["to_operator_id"],
-                    new_operator_id=recipient["id"],
-                    actor_operator_id=actor_id,
-                    reason=reason,
-                    now=now,
+                moved: list[str] = []
+                if handoff.get("appointment_id"):
+                    moved = await self._transfer_pending_appointments(
+                        conn,
+                        lead_id=lead["id"],
+                        organization_id=org,
+                        previous_operator_id=handoff["to_operator_id"],
+                        new_operator_id=recipient["id"],
+                        actor_operator_id=actor_id,
+                        reason=reason,
+                        now=now,
+                        appointment_ids=[handoff["appointment_id"]],
+                    )
+                await conn.execute(
+                    """
+                    UPDATE leads
+                    SET opportunity_reassignment_required = 0, updated_at = $1
+                    WHERE id = $2 AND organization_id = $3
+                    """,
+                    now, lead["id"], org,
                 )
                 updated = await conn.execute(
                     """
                     UPDATE opportunity_handoffs
                        SET status = 'reassigned', response_reason = $1,
-                           manager_assignment = 1, closed_at = $2, updated_at = $2
+                           manager_assignment = 1, management_reassignment_needed = 0,
+                           closed_at = $2, updated_at = $2
                      WHERE id = $3 AND status = 'accepted'
                     """,
                     reason,
@@ -1647,7 +1914,8 @@ class HandoffService:
         async with transaction(self.db) as conn:
             await self._require_actor_eligible(conn, current_user, org)
             lead = await self._fetch_lead(conn, lead_id, org, for_update=True)
-            if lead.get("opportunity_owner_operator_id") not in (None, actor_id):
+            effective_owner = self._effective_opportunity_owner(lead)
+            if effective_owner not in (None, actor_id):
                 raise HandoffForbidden(
                     "This opportunity already has a responsible representative. Request or accept a handoff instead."
                 )
@@ -1659,6 +1927,20 @@ class HandoffService:
                 if pending["to_operator_id"] == actor_id:
                     raise HandoffConflict("You have a pending incoming handoff for this opportunity; accept it instead.")
                 raise HandoffConflict("This opportunity has a pending handoff; resolve it before self-assigning.")
+            if effective_owner is None and self._is_cold_lead(lead):
+                raise HandoffForbidden(
+                    "Unowned cold/shared inventory must be allocated through Shared Inventory rather than self-assigned."
+                )
+            if lead.get("agent_id"):
+                agent_owner = await self._agent_owner_id(conn, lead.get("agent_id"), org)
+                if agent_owner and agent_owner != actor_id:
+                    raise HandoffForbidden(
+                        "This property belongs to an agent relationship owned by another representative; request a handoff instead."
+                    )
+            if await self._has_active_reservation_or_call(conn, lead):
+                raise HandoffConflict(
+                    "This contact is on an active call or reservation and cannot be self-assigned right now."
+                )
             now = _now_iso()
             changed = False
             if lead.get("opportunity_owner_operator_id") != actor_id:
@@ -1692,6 +1974,7 @@ class HandoffService:
                     reason=note,
                     now=now,
                     authorized_override=True,
+                    sync_opportunity_owner=False,
                 )
             row = await self._fetch_lead(conn, lead_id, org)
             result = {
@@ -1714,9 +1997,17 @@ class HandoffService:
         notification: dict[str, Any] = {}
         async with transaction(self.db) as conn:
             lead = await self._fetch_lead(conn, lead_id, org, for_update=True)
-            current_owner = lead.get("opportunity_owner_operator_id")
-            if role == "manager" and current_owner and not await self._can_manage_operator(current_user, current_owner, conn):
-                raise HandoffForbidden("This opportunity is outside your authorized team scope.")
+            current_owner = self._effective_opportunity_owner(lead)
+            managed_context = await self._managed_context_operator(conn, lead)
+            if current_owner is None and managed_context is None and self._is_cold_lead(lead):
+                raise HandoffValidation(
+                    "Unowned cold/shared inventory must be assigned through Shared Inventory allocation, not direct opportunity assignment."
+                )
+            if role == "manager":
+                if not managed_context or not await self._can_manage_operator(
+                    current_user, managed_context, conn
+                ):
+                    raise HandoffForbidden("This opportunity is outside your authorized team scope.")
             recipient = await self._require_eligible_operator(conn, data.to_operator_id, org)
             if role == "manager":
                 scoped = await self._team_scope(current_user, conn) or [actor_id]
@@ -1738,6 +2029,34 @@ class HandoffService:
                 raise HandoffValidation(
                     "Agent relationship ownership is not transferred through an opportunity assignment."
                 )
+            latest = await conn.fetchrow(
+                """
+                SELECT * FROM opportunity_handoffs
+                WHERE lead_id = $1 AND organization_id = $2
+                  AND status IN ('accepted','returned')
+                  AND (
+                    (status = 'accepted' AND to_operator_id = $3::TEXT)
+                    OR (status = 'returned' AND management_reassignment_needed = 1)
+                  )
+                ORDER BY COALESCE(accepted_at, created_at)::timestamptz DESC, id DESC
+                LIMIT 1
+                FOR UPDATE
+                """,
+                lead["id"],
+                org,
+                current_owner,
+            ) if current_owner else await conn.fetchrow(
+                """
+                SELECT * FROM opportunity_handoffs
+                WHERE lead_id = $1 AND organization_id = $2
+                  AND status = 'returned' AND management_reassignment_needed = 1
+                ORDER BY (created_at)::timestamptz DESC, id DESC
+                LIMIT 1
+                FOR UPDATE
+                """,
+                lead["id"],
+                org,
+            )
             now = _now_iso()
             await self._update_opportunity_owner(
                 conn,
@@ -1746,7 +2065,7 @@ class HandoffService:
                 actor_operator_id=actor_id,
                 change_source="manager_reassignment",
                 reason=data.reason,
-                handoff_id=None,
+                handoff_id=latest["id"] if latest else None,
                 now=now,
             )
             relationship_transferred = False
@@ -1764,52 +2083,70 @@ class HandoffService:
                     reason=data.reason,
                     now=now,
                     authorized_override=True,
+                    sync_opportunity_owner=False,
                 )
                 relationship_transferred = True
-            moved = await self._transfer_pending_appointments(
-                conn,
-                lead_id=lead["id"],
-                organization_id=org,
-                previous_operator_id=current_owner,
-                new_operator_id=recipient["id"],
-                actor_operator_id=actor_id,
-                reason=data.reason,
-                now=now,
-            )
-            # If the latest accepted handoff produced this responsibility,
-            # record the managerial reassignment on that handoff history.
-            latest = await conn.fetchrow(
+            await conn.execute(
                 """
-                SELECT * FROM opportunity_handoffs
-                WHERE lead_id = $1 AND organization_id = $2 AND status = 'accepted'
-                  AND to_operator_id = $3
-                ORDER BY (accepted_at)::timestamptz DESC, id DESC
-                LIMIT 1
-                FOR UPDATE
+                UPDATE leads
+                SET opportunity_reassignment_required = 0, updated_at = $1
+                WHERE id = $2 AND organization_id = $3
                 """,
-                lead["id"],
-                org,
-                current_owner,
-            ) if current_owner else None
-            if latest:
-                await conn.execute(
-                    """
-                    UPDATE opportunity_handoffs
-                       SET status = 'reassigned', response_reason = $1,
-                           manager_assignment = 1, closed_at = $2, updated_at = $2
-                     WHERE id = $3
-                    """,
-                    data.reason,
-                    now,
-                    latest["id"],
+                now, lead["id"], org,
+            )
+            # Preserve independently assigned commitments; only the appointment
+            # linked to the latest accepted/returned handoff follows the
+            # explicit managerial responsibility reassignment.
+            moved: list[str] = []
+            appointment_previous_owner = current_owner or (
+                latest.get("to_operator_id") if latest else None
+            )
+            if latest and latest.get("appointment_id"):
+                moved = await self._transfer_pending_appointments(
+                    conn,
+                    lead_id=lead["id"],
+                    organization_id=org,
+                    previous_operator_id=appointment_previous_owner,
+                    new_operator_id=recipient["id"],
+                    actor_operator_id=actor_id,
+                    reason=data.reason,
+                    now=now,
+                    appointment_ids=[latest["appointment_id"]],
                 )
+            if latest:
+                if latest["status"] == "accepted":
+                    await conn.execute(
+                        """
+                        UPDATE opportunity_handoffs
+                           SET status = 'reassigned', response_reason = $1,
+                               manager_assignment = 1, management_reassignment_needed = 0,
+                               closed_at = $2, updated_at = $2
+                         WHERE id = $3
+                        """,
+                        data.reason,
+                        now,
+                        latest["id"],
+                    )
+                else:
+                    await conn.execute(
+                        """
+                        UPDATE opportunity_handoffs
+                           SET response_reason = COALESCE(response_reason, $1),
+                               manager_assignment = 1, management_reassignment_needed = 0,
+                               updated_at = $2
+                         WHERE id = $3
+                        """,
+                        data.reason,
+                        now,
+                        latest["id"],
+                    )
                 await self._record_handoff_event(
                     conn,
                     organization_id=org,
                     handoff=dict(latest),
                     event_type="reassigned",
-                    from_status="accepted",
-                    to_status="reassigned",
+                    from_status=latest["status"],
+                    to_status=latest["status"] if latest["status"] == "returned" else "reassigned",
                     actor_operator_id=actor_id,
                     from_operator_id=current_owner,
                     to_operator_id=recipient["id"],
