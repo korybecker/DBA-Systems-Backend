@@ -518,7 +518,8 @@ def test_management_assignment_inactive_resolution_scope_and_eligibility():
     _run(run())
 
 
-def test_multi_responsibility_collaborators_and_capability_denials():
+def test_multi_responsibility_collaborators_and_capability_denials(monkeypatch):
+    monkeypatch.setenv("PHASE5D_ENABLED", "true")
     async def run():
         conn = await _connect()
         fx = await Fixture(conn).setup()
