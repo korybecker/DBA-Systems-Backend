@@ -18,7 +18,9 @@ import json
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from analytics.settings import DEFAULT_TIMEZONE, get_analytics_settings
 from calls.service import CALLBACK_ACTIVE_SQL, recording_access_decision
 from core.deps import (
     ROLE_ADMIN,
@@ -30,6 +32,7 @@ from core.deps import (
     has_prospect_access,
 )
 from core.feature_flags import phase4_enabled
+from deals.permissions import permissions_for_scope, resolve_deal_scope
 from sms.access import allowed_kinds_for_user
 
 
@@ -122,7 +125,16 @@ def _parse_iso(value: Any) -> Optional[datetime]:
         return None
 
 
-def _date_bound(value: Optional[str], *, end: bool = False) -> Optional[str]:
+def _zoneinfo(tz_name: Optional[str]) -> tuple[str, ZoneInfo]:
+    name = (tz_name or DEFAULT_TIMEZONE or "America/New_York").strip() or DEFAULT_TIMEZONE
+    try:
+        return name, ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, KeyError):
+        fallback = DEFAULT_TIMEZONE
+        return fallback, ZoneInfo(fallback)
+
+
+def _date_bound(value: Optional[str], *, end: bool = False, tz_name: Optional[str] = None) -> Optional[str]:
     if not value:
         return None
     try:
@@ -131,7 +143,29 @@ def _date_bound(value: Optional[str], *, end: bool = False) -> Optional[str]:
         raise TimelineValidationError("Dates must be YYYY-MM-DD.") from exc
     if end:
         parsed = parsed + timedelta(days=1)
-    return datetime(parsed.year, parsed.month, parsed.day, tzinfo=timezone.utc).isoformat()
+    _, tz = _zoneinfo(tz_name)
+    local = datetime(parsed.year, parsed.month, parsed.day, tzinfo=tz)
+    return local.astimezone(timezone.utc).isoformat()
+
+
+def _merge_source_items(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Dedupe/sort bounded source results and keep only the top limit+1."""
+    seen: set[str] = set()
+    unique: list[dict[str, Any]] = []
+    for item in items:
+        if not item or not item.get("event_id") or not item.get("occurred_at"):
+            continue
+        if item["event_id"] in seen:
+            continue
+        seen.add(item["event_id"])
+        unique.append(item)
+
+    def sort_key(it: dict[str, Any]):
+        dt = _parse_iso(it.get("occurred_at")) or datetime.min.replace(tzinfo=timezone.utc)
+        return (dt, str(it.get("event_id") or ""))
+
+    unique.sort(key=sort_key, reverse=True)
+    return unique[: limit + 1]
 
 
 def _display_name(row: dict[str, Any], *, prefix: str = "") -> Optional[str]:
@@ -424,10 +458,13 @@ class ContactTimelineService:
         if limit < 1 or limit > 100:
             raise TimelineValidationError("limit must be between 1 and 100.")
         categories = self._parse_categories(category)
-        date_from_iso = _date_bound(date_from)
-        date_to_iso = _date_bound(date_to, end=True)
+        analytics_settings = await get_analytics_settings(self.db, ctx["organization_id"])
+        tz_name = analytics_settings.get("timezone") or DEFAULT_TIMEZONE
+        tz_name, _ = _zoneinfo(tz_name)
+        date_from_iso = _date_bound(date_from, tz_name=tz_name)
+        date_to_iso = _date_bound(date_to, end=True, tz_name=tz_name)
         fingerprint = hashlib.sha256(
-            f"{ctype}:{contact['id']}:{','.join(sorted(categories))}:{date_from_iso}:{date_to_iso}".encode()
+            f"{ctype}:{contact['id']}:{','.join(sorted(categories))}:{date_from_iso}:{date_to_iso}:{tz_name}".encode()
         ).hexdigest()[:16]
         cursor_obj = _decode_cursor(cursor, fingerprint)
 
@@ -440,8 +477,6 @@ class ContactTimelineService:
             callback_event_ids = [
                 c["scheduled_event_id"] for c in callbacks if c.get("scheduled_event_id")
             ]
-
-        deal_bundle = await self._deal_bundle(ctx, ctype, contact, current_user)
 
         results = []
         results.append(await self._fetch_calls(ctx, ctype, contact["id"], categories, date_from_iso, date_to_iso, cursor_obj, limit))
@@ -458,15 +493,19 @@ class ContactTimelineService:
         results.append(await self._fetch_ownership(ctx, ctype, contact["id"], categories, date_from_iso, date_to_iso, cursor_obj, limit))
         results.append(await self._fetch_property(ctx, ctype, contact, categories, date_from_iso, date_to_iso, cursor_obj, limit))
         results.append(await self._fetch_bulk(ctx, ctype, contact["id"], categories, date_from_iso, date_to_iso, cursor_obj, limit))
+        results.append(
+            await self._fetch_deals(
+                ctx, ctype, contact, current_user, categories,
+                date_from_iso, date_to_iso, cursor_obj, limit,
+            )
+        )
         items: list[dict[str, Any]] = []
         for chunk in results:
             items.extend(chunk or [])
         if callbacks:
             items.extend(
-                self._callback_items(ctx, callbacks, date_from_iso, date_to_iso, cursor_obj)
+                self._callback_items(ctx, callbacks, date_from_iso, date_to_iso, cursor_obj, limit)
             )
-        if deal_bundle:
-            items.extend(deal_bundle)
 
         # Stable unique ids and deterministic ordering.
         seen: set[str] = set()
@@ -497,6 +536,7 @@ class ContactTimelineService:
             "next_cursor": next_cursor,
             "has_more": has_more,
             "upcoming_commitments": upcoming,
+            "timezone": tz_name,
             "generated_at": _now_iso(),
         }
 
@@ -823,9 +863,10 @@ class ContactTimelineService:
             return {}
         conv_rows = await self.db.fetch(
             f"""
-            SELECT c.id, c.entity_kind, c.entity_id, c.created_at, c.assigned_operator_id
+            SELECT c.id, c.entity_kind, c.entity_id, c.created_at, c.deleted_at,
+                   c.assigned_operator_id
             FROM sms_conversations c
-            WHERE c.organization_id = $1 AND c.deleted_at IS NULL
+            WHERE c.organization_id = $1
               AND (
                 (c.entity_kind = $2 AND c.entity_id = $3)
                 OR EXISTS (
@@ -857,45 +898,114 @@ class ContactTimelineService:
         for h in hist_rows:
             hist.setdefault(h["conversation_id"], []).append(dict(h))
 
-        result: dict[str, dict[str, Any]] = {}
+        def _parse_json_meta(raw: Any) -> dict[str, Any]:
+            if isinstance(raw, dict):
+                return raw
+            if not raw:
+                return {}
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {}
+            except (TypeError, ValueError):
+                return {}
+
+        known_kinds = {"agent", "buyer", "prospect"}
         target = (kind, contact_id)
+        result: dict[str, dict[str, Any]] = {}
+
+        def _states_before(events: list[dict[str, Any]], idx: int):
+            if not events:
+                return None
+            state = (events[0].get("previous_entity_kind"), events[0].get("previous_entity_id"))
+            for ev in events[:idx]:
+                state = (ev.get("new_entity_kind"), ev.get("new_entity_id"))
+            return state
+
         for cid, conv in convs.items():
+            if conv.get("deleted_at") is not None:
+                continue
             events = hist.get(cid, [])
-            merged_full = any(
-                ev.get("event_type") == "merged_conversation"
-                and (ev.get("new_entity_kind"), ev.get("new_entity_id")) == target
-                for ev in events
-            )
             intervals: list[tuple[Optional[str], Optional[str]]] = []
             if events:
                 state = (events[0].get("previous_entity_kind"), events[0].get("previous_entity_id"))
-                state_start: Optional[str] = conv.get("created_at")
-                open_start: Optional[str] = state_start if state == target else None
+                open_start: Optional[str] = conv.get("created_at") if state == target else None
                 for ev in events:
-                    if ev.get("new_entity_kind") == "unknown" and ev.get("new_entity_id") is None and state == target:
-                        pass
                     new_state = (ev.get("new_entity_kind"), ev.get("new_entity_id"))
-                    # Close the previous state's interval at the event time.
-                    if open_start is not None and state == target:
+                    if state == target and open_start is not None:
                         intervals.append((open_start, ev.get("created_at")))
-                    # Open the new state only when it targets this contact.
                     if new_state == target:
                         open_start = ev.get("created_at")
-                        # A change from another known contact starts at the event;
-                        # a confirmed merge is handled below as full-thread.
                     else:
                         open_start = None
                     state = new_state
-                if open_start is not None and state == target:
+                if state == target and open_start is not None:
                     intervals.append((open_start, None))
             else:
                 state = (conv.get("entity_kind"), conv.get("entity_id"))
                 if state == target:
                     intervals.append((conv.get("created_at"), None))
-            if merged_full and (conv.get("entity_kind"), conv.get("entity_id")) == target:
-                # Confirmed historical merge: target conversation explicitly
-                # owns all messages after merge (including older moved rows).
-                intervals = [(None, None)]
+
+            # Confirmed-merge handling. Only a genuine confirmed merge whose
+            # source was unknown/same-contact (and whose target conversation
+            # never belonged to another known contact) may unlock the thread's
+            # pre-association history. A merge from another known contact is
+            # treated conservatively: prior history stays with the previous
+            # contact and any pre-merge messages are clipped from this contact.
+            if (conv.get("entity_kind"), conv.get("entity_id")) == target and events:
+                all_states = {(events[0].get("previous_entity_kind"), events[0].get("previous_entity_id"))}
+                for ev in events:
+                    all_states.add((ev.get("new_entity_kind"), ev.get("new_entity_id")))
+                target_had_other_known = any(
+                    st and st[0] in known_kinds and st[1] and st != target
+                    for st in all_states
+                )
+                merge_events = [
+                    (idx, ev) for idx, ev in enumerate(events)
+                    if ev.get("event_type") == "merged_conversation"
+                    and (ev.get("new_entity_kind"), ev.get("new_entity_id")) == target
+                ]
+                if merge_events:
+                    safe_merge = False
+                    unsafe_times: list[datetime] = []
+                    for _idx, ev in merge_events:
+                        meta = _parse_json_meta(ev.get("metadata") or ev.get("metadata_json"))
+                        src_id = meta.get("merged_conversation_id")
+                        confirmed = ev.get("reason") == "confirmed_merge" and bool(src_id)
+                        src_state_before = None
+                        if src_id and src_id in hist:
+                            src_events = hist[src_id]
+                            merge_idx = next(
+                                (i for i, e in enumerate(src_events)
+                                 if e.get("event_type") == "merged_into_conversation"),
+                                len(src_events) - 1,
+                            )
+                            src_state_before = _states_before(src_events, merge_idx) if src_events else None
+                        src_safe = confirmed and (
+                            src_state_before is None
+                            or src_state_before[0] in (None, "unknown")
+                            or src_state_before == target
+                        )
+                        if src_safe and not target_had_other_known:
+                            safe_merge = True
+                        else:
+                            t_ev = _parse_iso(ev.get("created_at"))
+                            if t_ev is not None:
+                                unsafe_times.append(t_ev)
+                    if unsafe_times:
+                        clip = max(unsafe_times)
+                        clipped: list[tuple[Optional[str], Optional[str]]] = []
+                        for s_start, s_end in intervals:
+                            sd = _parse_iso(s_start) if s_start else None
+                            ed = _parse_iso(s_end) if s_end else None
+                            if ed is not None and ed <= clip:
+                                continue
+                            if sd is None or sd < clip:
+                                s_start = clip.isoformat()
+                            clipped.append((s_start, s_end))
+                        intervals = clipped
+                    elif safe_merge and not target_had_other_known:
+                        intervals = [(None, None)]
+
             if intervals:
                 result[cid] = {
                     "intervals": intervals,
@@ -940,155 +1050,179 @@ class ContactTimelineService:
     ) -> list[dict[str, Any]]:
         if "sms" not in categories or not ctx["sms_enabled"]:
             return []
+        allowed = ctx["allowed_sms_kinds"]
+        sms_kind = SMS_KINDS[ctype]
+        if allowed is not None and sms_kind not in allowed:
+            return []
         conv_map = await self._sms_contact_intervals(ctx, ctype, contact_id)
-        if not conv_map:
-            return []
-        pb = _Params([ctx["organization_id"]])
-        interval_clause = self._interval_conditions(pb, conv_map, "m.created_at")
-        scope_clause = _apply_scope_filters(
-            pb, "m.created_at", "('sms_message:' || m.id)", date_from=date_from, date_to=date_to, cursor=cursor
-        )
-        lim_p = pb.add(limit + 1)
-        rows = await self.db.fetch(
-            f"""
-            SELECT m.id, m.conversation_id, m.direction, m.body, m.status,
-                   m.provider_status, m.error_code, m.status_updated_at,
-                   m.operator_id AS legacy_operator_id, m.sender_operator_id,
-                   m.origin, m.classification, m.is_batch, m.created_at,
-                   m.num_media, m.reply_to_message_id,
-                   COALESCE(NULLIF(TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')), ''), op.username) AS sender_name
-            FROM sms_messages m
-            LEFT JOIN operators op ON op.id = m.sender_operator_id
-            WHERE m.organization_id = $1
-              AND m.is_batch = 0
-              AND {interval_clause}
-              {scope_clause}
-            ORDER BY m.created_at DESC, m.id DESC
-            LIMIT {lim_p}
-            """,
-            *pb.values,
-        )
-        sms_rows = [dict(r) for r in rows]
-        if not sms_rows:
-            return []
-        msg_ids = [r["id"] for r in sms_rows]
-        meaningful_rows = await self.db.fetch(
-            """
-            SELECT mi.id, mi.source_id, mi.notes, mi.logged_by_operator_id, mi.occurred_at, mi.created_at,
-                   COALESCE(NULLIF(TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')), ''), op.username) AS actor_name
-            FROM contact_meaningful_interactions mi
-            LEFT JOIN operators op ON op.id = mi.logged_by_operator_id
-            WHERE mi.organization_id = $1 AND mi.entity_type = $2 AND mi.entity_id = $3
-              AND mi.source_type = 'sms' AND mi.source_id = ANY($4::TEXT[])
-            """,
-            ctx["organization_id"], ctype, contact_id, msg_ids,
-        )
-        meaningful_by_msg: dict[str, list[dict[str, Any]]] = {}
-        for m in meaningful_rows:
-            meaningful_by_msg.setdefault(m["source_id"], []).append(dict(m))
         items: list[dict[str, Any]] = []
-        for row in sms_rows:
-            direction = row.get("direction") or "outbound"
-            sender = _operator_ref(row.get("sender_operator_id"), row.get("sender_name"))
-            if direction == "inbound":
-                sender = None
-            related = []
-            for m in meaningful_by_msg.get(row["id"], []):
-                actor = _operator_ref(m.get("logged_by_operator_id"), m.get("actor_name"))
-                related.append(
-                    {
-                        "event_id": f"meaningful:{m['id']}",
-                        "event_type": "meaningful_conversation_confirmed",
-                        "occurred_at": m.get("occurred_at") or m.get("created_at"),
-                        "recorded_at": m.get("created_at"),
-                        "performed_by": actor,
-                        "recorded_by": actor,
-                        "summary": "Meaningful conversation confirmed",
-                        "metadata": {"notes": m.get("notes")},
-                    }
+
+        if conv_map:
+            pb = _Params([ctx["organization_id"]])
+            interval_clause = self._interval_conditions(pb, conv_map, "m.created_at")
+            scope_clause = _apply_scope_filters(
+                pb, "m.created_at", "('sms_message:' || m.id)", date_from=date_from, date_to=date_to, cursor=cursor
+            )
+            lim_p = pb.add(limit + 1)
+            rows = await self.db.fetch(
+                f"""
+                SELECT m.id, m.conversation_id, m.direction, m.body, m.status,
+                       m.provider_status, m.error_code, m.status_updated_at,
+                       m.operator_id AS legacy_operator_id, m.sender_operator_id,
+                       m.origin, m.classification, m.is_batch, m.created_at,
+                       m.num_media, m.reply_to_message_id,
+                       COALESCE(NULLIF(TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')), ''), op.username) AS sender_name
+                FROM sms_messages m
+                LEFT JOIN operators op ON op.id = m.sender_operator_id
+                WHERE m.organization_id = $1
+                  AND m.is_batch = 0
+                  AND {interval_clause}
+                  {scope_clause}
+                ORDER BY m.created_at DESC, m.id DESC
+                LIMIT {lim_p}
+                """,
+                *pb.values,
+            )
+            sms_rows = [dict(r) for r in rows]
+            if sms_rows:
+                msg_ids = [r["id"] for r in sms_rows]
+                meaningful_rows = await self.db.fetch(
+                    """
+                    SELECT mi.id, mi.source_id, mi.notes, mi.logged_by_operator_id, mi.occurred_at, mi.created_at,
+                           COALESCE(NULLIF(TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')), ''), op.username) AS actor_name
+                    FROM contact_meaningful_interactions mi
+                    LEFT JOIN operators op ON op.id = mi.logged_by_operator_id
+                    WHERE mi.organization_id = $1 AND mi.entity_type = $2 AND mi.entity_id = $3
+                      AND mi.source_type = 'sms' AND mi.source_id = ANY($4::TEXT[])
+                    """,
+                    ctx["organization_id"], ctype, contact_id, msg_ids,
                 )
-            status = row.get("status")
-            status_text = _outcome_label(status)
+                meaningful_by_msg: dict[str, list[dict[str, Any]]] = {}
+                for m in meaningful_rows:
+                    meaningful_by_msg.setdefault(m["source_id"], []).append(dict(m))
+                for row in sms_rows:
+                    direction = row.get("direction") or "outbound"
+                    sender = _operator_ref(row.get("sender_operator_id"), row.get("sender_name"))
+                    if direction == "inbound":
+                        sender = None
+                    related = []
+                    for m in meaningful_by_msg.get(row["id"], []):
+                        actor = _operator_ref(m.get("logged_by_operator_id"), m.get("actor_name"))
+                        related.append(
+                            {
+                                "event_id": f"meaningful:{m['id']}",
+                                "event_type": "meaningful_conversation_confirmed",
+                                "occurred_at": m.get("occurred_at") or m.get("created_at"),
+                                "recorded_at": m.get("created_at"),
+                                "performed_by": actor,
+                                "recorded_by": actor,
+                                "summary": "Meaningful conversation confirmed",
+                                "metadata": {"notes": m.get("notes")},
+                            }
+                        )
+                    status = row.get("status")
+                    status_text = _outcome_label(status)
+                    items.append(
+                        _event_item(
+                            event_id=f"sms_message:{row['id']}",
+                            event_type="sms_inbound" if direction == "inbound" else "sms_outbound",
+                            category="sms",
+                            occurred_at=row.get("created_at"),
+                            summary=f"{'Inbound' if direction == 'inbound' else 'Outbound'} SMS — {status_text}",
+                            source_entity="sms_message",
+                            source_record_id=row["id"],
+                            performed_by=sender if direction == "outbound" else None,
+                            recorded_by=sender if direction == "outbound" else None,
+                            status=status_text,
+                            detail_href=f"/messages?conversation={row['conversation_id']}",
+                            related_events=related,
+                            metadata={
+                                "direction": direction,
+                                "body": row.get("body"),
+                                "status": status,
+                                "provider_status": row.get("provider_status"),
+                                "error_code": row.get("error_code"),
+                                "status_updated_at": row.get("status_updated_at"),
+                                "origin": row.get("origin"),
+                                "classification": row.get("classification"),
+                                "num_media": row.get("num_media"),
+                                "reply_to_message_id": row.get("reply_to_message_id"),
+                                "operator_id": row.get("sender_operator_id") or row.get("legacy_operator_id"),
+                            },
+                        )
+                    )
+
+        # Identity audit events are independent of whether messages exist in
+        # the range and are bounded/filtered in SQL.
+        pb2 = _Params([ctx["organization_id"], sms_kind, contact_id])
+        scope2 = _apply_scope_filters(
+            pb2, "h.created_at", "('sms_identity:' || h.id)",
+            date_from=date_from, date_to=date_to, cursor=cursor,
+        )
+        lim2 = pb2.add(limit + 1)
+        history = await self.db.fetch(
+            f"""
+            SELECT h.*, c.entity_kind AS current_entity_kind, c.entity_id AS current_entity_id,
+                   c.deleted_at AS current_deleted_at,
+                   COALESCE(NULLIF(TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')), ''), op.username) AS actor_name
+            FROM sms_conversation_identity_history h
+            JOIN sms_conversations c ON c.id = h.conversation_id AND c.organization_id = $1
+            LEFT JOIN operators op ON op.id = h.actor_operator_id
+            WHERE h.organization_id = $1
+              AND (
+                (h.previous_entity_kind = $2 AND h.previous_entity_id = $3)
+                OR (h.new_entity_kind = $2 AND h.new_entity_id = $3)
+              )
+              {scope2}
+            ORDER BY h.created_at DESC, h.id DESC
+            LIMIT {lim2}
+            """,
+            *pb2.values,
+        )
+        for h in history:
+            occurred = h.get("created_at")
+            if not occurred:
+                continue
+            ev_type = h.get("event_type") or "identity_changed"
+            was_previous = (
+                h.get("previous_entity_kind") == sms_kind
+                and h.get("previous_entity_id") == contact_id
+            )
+            is_new = (
+                h.get("new_entity_kind") == sms_kind
+                and h.get("new_entity_id") == contact_id
+            )
+            if ev_type in ("created_contact", "promoted_unknown", "associated") and is_new:
+                summary = "Conversation associated with this contact"
+                event_type = "sms_conversation_associated"
+            elif ev_type in ("associated", "detached") and was_previous and not is_new:
+                summary = "Conversation unlinked from this contact"
+                event_type = "sms_conversation_unlinked"
+            elif ev_type in ("merged_conversation", "merged_into_conversation"):
+                if was_previous and not is_new:
+                    summary = "Conversation merged into another contact"
+                    event_type = "sms_conversation_unlinked"
+                else:
+                    summary = "Conversation merged (confirmed identity change)"
+                    event_type = "sms_conversation_merged"
+            else:
+                summary = "Conversation identity updated"
+                event_type = "sms_conversation_identity_changed"
+            actor = _operator_ref(h.get("actor_operator_id"), h.get("actor_name"))
+            current_kind = h.get("current_entity_kind")
+            current_deleted = h.get("current_deleted_at")
+            link_authorized = (
+                current_deleted is None
+                and (allowed is None or current_kind in allowed)
+            )
+            metadata: dict[str, Any] = {
+                "event_type": ev_type,
+                "provenance": "audit",
+            }
+            if ctx["is_admin"] and h.get("reason"):
+                metadata["reason"] = h.get("reason")
             items.append(
                 _event_item(
-                    event_id=f"sms_message:{row['id']}",
-                    event_type="sms_inbound" if direction == "inbound" else "sms_outbound",
-                    category="sms",
-                    occurred_at=row.get("created_at"),
-                    summary=f"{'Inbound' if direction == 'inbound' else 'Outbound'} SMS — {status_text}",
-                    source_entity="sms_message",
-                    source_record_id=row["id"],
-                    performed_by=sender if direction == "outbound" else None,
-                    recorded_by=sender if direction == "outbound" else None,
-                    status=status_text,
-                    detail_href=f"/messages?conversation={row['conversation_id']}",
-                    related_events=related,
-                    metadata={
-                        "direction": direction,
-                        "body": row.get("body"),
-                        "status": status,
-                        "provider_status": row.get("provider_status"),
-                        "error_code": row.get("error_code"),
-                        "status_updated_at": row.get("status_updated_at"),
-                        "origin": row.get("origin"),
-                        "classification": row.get("classification"),
-                        "num_media": row.get("num_media"),
-                        "reply_to_message_id": row.get("reply_to_message_id"),
-                        "operator_id": row.get("sender_operator_id") or row.get("legacy_operator_id"),
-                    },
-                )
-            )
-        # Identity audit events (no other contact's identity is revealed).
-        if "sms" in categories:
-            history = await self.db.fetch(
-                """
-                SELECT h.*, COALESCE(NULLIF(TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')), ''), op.username) AS actor_name
-                FROM sms_conversation_identity_history h
-                LEFT JOIN operators op ON op.id = h.actor_operator_id
-                WHERE h.organization_id = $1
-                  AND h.conversation_id = ANY($2::TEXT[])
-                  AND (
-                    (h.previous_entity_kind = $3 AND h.previous_entity_id = $4)
-                    OR (h.new_entity_kind = $3 AND h.new_entity_id = $4)
-                  )
-                """,
-                ctx["organization_id"], list(conv_map.keys()), SMS_KINDS[ctype], contact_id,
-            )
-            for h in history:
-                occurred = h.get("created_at")
-                if not occurred:
-                    continue
-                if date_from and (_parse_iso(occurred) or datetime.min.replace(tzinfo=timezone.utc)) < (_parse_iso(date_from) or datetime.min.replace(tzinfo=timezone.utc)):
-                    continue
-                if date_to and (_parse_iso(occurred) or datetime.max.replace(tzinfo=timezone.utc)) >= (_parse_iso(date_to) or datetime.max.replace(tzinfo=timezone.utc)):
-                    continue
-                ev_type = h.get("event_type") or "identity_changed"
-                was_previous = (
-                    h.get("previous_entity_kind") == SMS_KINDS[ctype]
-                    and h.get("previous_entity_id") == contact_id
-                )
-                is_new = (
-                    h.get("new_entity_kind") == SMS_KINDS[ctype]
-                    and h.get("new_entity_id") == contact_id
-                )
-                if ev_type in ("created_contact", "promoted_unknown", "associated") and is_new:
-                    summary = "Conversation associated with this contact"
-                    event_type = "sms_conversation_associated"
-                elif ev_type in ("associated", "detached") and was_previous and not is_new:
-                    summary = "Conversation unlinked from this contact"
-                    event_type = "sms_conversation_unlinked"
-                elif ev_type in ("merged_conversation", "merged_into_conversation"):
-                    if was_previous and not is_new:
-                        summary = "Conversation merged into another contact"
-                        event_type = "sms_conversation_unlinked"
-                    else:
-                        summary = "Conversation merged (confirmed identity change)"
-                        event_type = "sms_conversation_merged"
-                else:
-                    summary = "Conversation identity updated"
-                    event_type = "sms_conversation_identity_changed"
-                actor = _operator_ref(h.get("actor_operator_id"), h.get("actor_name"))
-                item = _event_item(
                     event_id=f"sms_identity:{h['id']}",
                     event_type=event_type,
                     category="sms",
@@ -1098,21 +1232,11 @@ class ContactTimelineService:
                     source_record_id=h["id"],
                     performed_by=actor,
                     recorded_by=actor,
-                    detail_href=f"/messages?conversation={h['conversation_id']}",
-                    metadata={
-                        "event_type": ev_type,
-                        "reason": h.get("reason"),
-                        "provenance": "audit",
-                    },
+                    detail_href=f"/messages?conversation={h['conversation_id']}" if link_authorized else None,
+                    metadata=metadata,
                 )
-                # Apply cursor to identity audit rows appended in Python.
-                if cursor:
-                    item_dt = _parse_iso(occurred) or datetime.min.replace(tzinfo=timezone.utc)
-                    cursor_dt = _parse_iso(cursor["o"]) or datetime.min.replace(tzinfo=timezone.utc)
-                    if item_dt > cursor_dt or (item_dt == cursor_dt and item["event_id"] >= cursor["i"]):
-                        continue
-                items.append(item)
-        return items[: limit + 1]
+            )
+        return _merge_source_items(items, limit)
 
     # ------------------------------------------------------------------
     # Notes and meaningful interactions
@@ -1168,6 +1292,14 @@ class ContactTimelineService:
                     OR cl.answered_by_operator_id = ANY({team_p}::TEXT[])
                 ))
             )"""
+        obligation_visibility = "TRUE"
+        if not ctx["is_admin"]:
+            cb_team_p = pb.add(ctx["team_ids"])
+            obligation_visibility = (
+                f"(o.assigned_operator_id IS NULL "
+                f"OR o.assigned_operator_id = ANY({cb_team_p}::TEXT[]) "
+                f"OR o.relationship_owner_id = ANY({cb_team_p}::TEXT[]))"
+            )
         lim_p = pb.add(limit + 1)
         rows = await self.db.fetch(
             f"""
@@ -1178,7 +1310,8 @@ class ContactTimelineService:
             LEFT JOIN operators op ON op.id = n.author_operator_id
             WHERE n.organization_id = $1
               AND (
-                (n.contact_type = $2 AND n.contact_id = $3)
+                (n.conversation_id IS NULL AND n.call_log_id IS NULL AND n.obligation_id IS NULL
+                 AND n.contact_type = $2 AND n.contact_id = $3)
                 OR (n.conversation_id IS NOT NULL AND {conv_clause})
                 OR (
                     n.call_log_id IS NOT NULL AND EXISTS (
@@ -1197,10 +1330,13 @@ class ContactTimelineService:
                     )
                 )
                 OR (
-                    n.obligation_id IS NOT NULL AND EXISTS (
+                    n.obligation_id IS NOT NULL AND n.conversation_id IS NULL AND n.call_log_id IS NULL
+                    AND EXISTS (
                         SELECT 1 FROM communication_obligations o
                         WHERE o.id = n.obligation_id AND o.organization_id = $1
                           AND o.contact_type = $2 AND o.contact_id = $3
+                          AND o.kind = 'callback'
+                          AND {obligation_visibility}
                     )
                 )
               )
@@ -1213,22 +1349,6 @@ class ContactTimelineService:
         items: list[dict[str, Any]] = []
         for r in rows:
             row = dict(r)
-            if row.get("conversation_id") and row.get("contact_id") != contact_id:
-                # Conservative interval check for conversation notes.
-                intervals = conv_map.get(row["conversation_id"], {}).get("intervals") if row.get("conversation_id") else None
-                if not intervals:
-                    continue
-                created = _parse_iso(row.get("created_at"))
-                allowed = False
-                for start, end in intervals:
-                    if start is None and end is None:
-                        allowed = True
-                    elif (start is None or (created and created >= (_parse_iso(start) or created))) and (
-                        end is None or (created and created < (_parse_iso(end) or created))
-                    ):
-                        allowed = True
-                if not allowed:
-                    continue
             author = _operator_ref(row.get("author_operator_id"), row.get("author_name"))
             items.append(
                 _event_item(
@@ -1637,6 +1757,7 @@ class ContactTimelineService:
         date_from: Optional[str],
         date_to: Optional[str],
         cursor: Optional[dict[str, Any]],
+        limit: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         # Lifecycle events are grouped per obligation; merged rows are hidden
         # from top level (their audit lives on the target obligation).
@@ -1764,7 +1885,7 @@ class ContactTimelineService:
                     },
                 )
             )
-        return items
+        return _merge_source_items(items, limit) if limit is not None else items
 
     # ------------------------------------------------------------------
     # Relationship, qualification, ownership, acquisition
@@ -1880,7 +2001,7 @@ class ContactTimelineService:
                         },
                     )
                 )
-        return items[: limit + 1]
+        return _merge_source_items(items, limit)
 
     async def _fetch_ownership(
         self,
@@ -2007,7 +2128,7 @@ class ContactTimelineService:
                     },
                 )
             )
-        return items[: limit + 1]
+        return _merge_source_items(items, limit)
 
     def _safe_json(self, value: Any) -> Any:
         if not value:
@@ -2233,146 +2354,229 @@ class ContactTimelineService:
                     provenance="legacy" if unlabeled_actor else "recorded",
                 )
             )
-        return items[: limit * 3 + 3]
+        return _merge_source_items(items, limit)
 
     # ------------------------------------------------------------------
-    # Deals (authorized through canonical DealService permissions)
+    # Deals (authorized through canonical DealPermission batch context)
     # ------------------------------------------------------------------
-    async def _deal_bundle(
+    async def _fetch_deals(
         self,
         ctx: dict[str, Any],
         ctype: str,
         contact: dict[str, Any],
         current_user: dict[str, Any],
+        categories: set[str],
+        date_from: Optional[str],
+        date_to: Optional[str],
+        cursor: Optional[dict[str, Any]],
+        limit: int,
     ) -> list[dict[str, Any]]:
-        if not phase4_enabled() or ctx["is_training"]:
+        if "deal" not in categories or not phase4_enabled() or ctx["is_training"]:
             return []
         if not (ctx["prospect_access"] or ctx["buyer_access"]):
             return []
-        if ctx["is_admin"]:
-            pass
-        lead_ids: list[str] = []
-        if ctype == "lead":
-            lead_ids = [contact["id"]]
-        elif ctype == "buyer":
-            rows = await self.db.fetch(
-                """
-                SELECT DISTINCT d.lead_id
-                FROM deals d
-                WHERE d.organization_id = $1
-                  AND (
-                    d.assignment_buyer_id = $2
-                    OR EXISTS (
-                        SELECT 1 FROM deal_buyer_engagements e
-                        WHERE e.deal_id = d.id AND e.buyer_id = $2
-                    )
-                  )
-                LIMIT 100
-                """,
-                ctx["organization_id"], contact["id"],
-            )
-            lead_ids = [r["lead_id"] for r in rows]
-        elif ctype == "agent":
-            if not ctx["prospect_access"]:
-                return []
-            rows = await self.db.fetch(
-                """
-                SELECT DISTINCT d.lead_id
-                FROM deals d
-                JOIN leads l ON l.id = d.lead_id
-                WHERE d.organization_id = $1 AND l.organization_id = $1
-                  AND l.agent_id = $2 AND l.deleted_at IS NULL
-                LIMIT 100
-                """,
-                ctx["organization_id"], contact["id"],
-            )
-            lead_ids = [r["lead_id"] for r in rows]
-        if not lead_ids:
+        if ctype == "agent" and not ctx["prospect_access"]:
             return []
-        from deals.permissions import DealForbiddenError
-        from deals.service import DealNotFoundError, DealService  # local import avoids cycles
+        org = ctx["organization_id"]
+        pb = _Params([org, contact["id"]])
+        if ctype == "lead":
+            deal_cond = "d.lead_id = $2"
+        elif ctype == "buyer":
+            deal_cond = (
+                "(d.assignment_buyer_id = $2 OR EXISTS ("
+                "SELECT 1 FROM deal_buyer_engagements e WHERE e.deal_id = d.id AND e.buyer_id = $2))"
+            )
+        else:
+            deal_cond = "l.agent_id = $2 AND l.deleted_at IS NULL"
+        deal_rows = await self.db.fetch(
+            f"""
+            SELECT d.id AS deal_id, d.lead_id, d.stage, d.created_by_operator_id,
+                   d.updated_by_operator_id, d.closing_coordinator_operator_id,
+                   d.assignment_buyer_id,
+                   l.address AS lead_address, l.city AS lead_city, l.state AS lead_state,
+                   l.assigned_representative_id AS lead_owner_id,
+                   b.assigned_representative_id AS assignment_buyer_owner_id
+            FROM deals d
+            JOIN leads l ON l.id = d.lead_id AND l.organization_id = d.organization_id
+            LEFT JOIN buyers b ON b.id = d.assignment_buyer_id AND b.organization_id = d.organization_id
+            WHERE d.organization_id = $1 AND {deal_cond}
+            """,
+            *pb.values,
+        )
+        deals = [dict(r) for r in deal_rows]
+        if not deals:
+            return []
+        deal_ids = [d["deal_id"] for d in deals]
+        lead_ids = list({d["lead_id"] for d in deals})
+        # Set-based involvement context matching deals/service._deal_context.
+        contrib_rows = await self.db.fetch(
+            """
+            SELECT DISTINCT operator_id, lead_id, entity_type, entity_id
+            FROM relationship_contributions
+            WHERE organization_id = $1
+              AND (lead_id = ANY($2::TEXT[]) OR (entity_type = 'deal' AND entity_id = ANY($3::TEXT[])))
+            """,
+            org, lead_ids, deal_ids,
+        )
+        contributors_by_lead: dict[str, set[str]] = {}
+        contributors_by_deal: dict[str, set[str]] = {}
+        for r in contrib_rows:
+            op_id = r.get("operator_id")
+            if not op_id:
+                continue
+            if r.get("lead_id") in lead_ids:
+                contributors_by_lead.setdefault(r["lead_id"], set()).add(op_id)
+            if r.get("entity_type") == "deal" and r.get("entity_id") in deal_ids:
+                contributors_by_deal.setdefault(r["entity_id"], set()).add(op_id)
+        eng_rows = await self.db.fetch(
+            """
+            SELECT DISTINCT deal_id, created_by_operator_id AS op
+            FROM deal_buyer_engagements
+            WHERE deal_id = ANY($1::TEXT[]) AND created_by_operator_id IS NOT NULL
+            UNION
+            SELECT DISTINCT deal_id, updated_by_operator_id AS op
+            FROM deal_buyer_engagements
+            WHERE deal_id = ANY($1::TEXT[]) AND updated_by_operator_id IS NOT NULL
+            """,
+            deal_ids,
+        )
+        engagement_by_deal: dict[str, set[str]] = {}
+        for r in eng_rows:
+            if r.get("op"):
+                engagement_by_deal.setdefault(r["deal_id"], set()).add(r["op"])
+        perf_rows = await self.db.fetch(
+            """
+            SELECT DISTINCT deal_id, COALESCE(performed_by_operator_id, actor_operator_id) AS op
+            FROM deal_events
+            WHERE deal_id = ANY($1::TEXT[])
+              AND event_type IN ('assignment_signed', 'closed')
+              AND COALESCE(performed_by_operator_id, actor_operator_id) IS NOT NULL
+            """,
+            deal_ids,
+        )
+        performer_by_deal: dict[str, set[str]] = {}
+        for r in perf_rows:
+            if r.get("op"):
+                performer_by_deal.setdefault(r["deal_id"], set()).add(r["op"])
 
-        deal_service = DealService(self.db)
-        items: list[dict[str, Any]] = []
-        for lead_id in lead_ids:
-            try:
-                bundle = await deal_service.get_deal_by_lead(
-                    ctx["organization_id"], lead_id, current_user=current_user
-                )
-            except (DealForbiddenError, DealNotFoundError):
-                continue
-            perms = bundle.get("permissions") or {}
-            deal = bundle.get("deal") or {}
-            deal_id = deal.get("deal_id")
-            if not deal_id or not perms.get("can_read"):
-                continue
-            lead = bundle.get("lead") or {}
-            prop = {
-                "lead_id": lead_id,
-                "address": lead.get("address") or deal.get("lead_address"),
-                "city": lead.get("city") or deal.get("lead_city"),
-                "state": lead.get("state") or deal.get("lead_state"),
+        scope = await resolve_deal_scope(self.db, current_user)
+        authorized: dict[str, dict[str, Any]] = {}
+        for d in deals:
+            context = {
+                "lead_owner_id": d.get("lead_owner_id"),
+                "created_by_operator_id": d.get("created_by_operator_id"),
+                "updated_by_operator_id": d.get("updated_by_operator_id"),
+                "closing_coordinator_operator_id": d.get("closing_coordinator_operator_id"),
+                "assignment_buyer_owner_id": d.get("assignment_buyer_owner_id"),
+                "contributor_ids": sorted(
+                    contributors_by_lead.get(d["lead_id"], set())
+                    | contributors_by_deal.get(d["deal_id"], set())
+                ),
+                "engagement_creator_ids": sorted(engagement_by_deal.get(d["deal_id"], set())),
+                "assignment_performer_ids": sorted(performer_by_deal.get(d["deal_id"], set())),
             }
-            can_financial = bool(perms.get("can_view_disposition_financials") or perms.get("can_view_acquisition_price"))
-            can_buyer = bool(perms.get("can_view_buyer_details"))
-            op_ids: set[str] = set()
-            for ev in bundle.get("events") or []:
-                for key in ("actor_operator_id", "performed_by_operator_id"):
-                    if ev.get(key):
-                        op_ids.add(ev[key])
-            names = await self._operator_names(op_ids)
-            for raw in bundle.get("events") or []:
-                ev = dict(raw)
-                ev_type = ev.get("event_type") or "updated"
-                if ev_type == "email_reply_recorded" and not can_buyer:
-                    continue
-                if ev_type in ("buyer_engagement_created", "buyer_engagement_updated") and not can_buyer:
-                    summary = "Deal buyer activity recorded"
-                elif ev_type == "stage_changed":
-                    summary = f"Deal stage: {_outcome_label(ev.get('from_stage'))} to {_outcome_label(ev.get('to_stage'))}"
-                else:
-                    summary = DEAL_EVENT_LABELS.get(ev_type, "Deal updated")
-                if ev_type == "correction" and not can_financial:
-                    summary = "Deal record corrected"
-                perf_id = ev.get("performed_by_operator_id") or ev.get("actor_operator_id")
-                rec_id = ev.get("actor_operator_id")
-                performer = _operator_ref(perf_id, names.get(perf_id)) if perf_id else None
-                recorder = _operator_ref(rec_id, names.get(rec_id)) if rec_id else None
-                context = {"property": prop, "deal": {"deal_id": deal_id, "stage": deal.get("stage")}}
-                metadata: dict[str, Any] = {
-                    "deal_id": deal_id,
-                    "lead_id": lead_id,
-                    "event_type": ev_type,
-                    "from_stage": ev.get("from_stage"),
-                    "to_stage": ev.get("to_stage"),
-                    "actor_operator_id": ev.get("actor_operator_id"),
-                    "performed_by_operator_id": ev.get("performed_by_operator_id"),
-                }
-                if can_buyer and ev.get("buyer_id"):
-                    metadata["buyer_id"] = ev.get("buyer_id")
-                if can_financial and ev.get("notes"):
+            perms = permissions_for_scope(scope, context)
+            if perms.can_read:
+                authorized[d["deal_id"]] = {"deal": d, "perms": perms}
+        if not authorized:
+            return []
+
+        pb2 = _Params([org, list(authorized.keys())])
+        scope_clause = _apply_scope_filters(
+            pb2, "COALESCE(de.occurred_at, de.created_at)", "('deal_event:' || de.id)",
+            date_from=date_from, date_to=date_to, cursor=cursor,
+        )
+        lim_p = pb2.add(limit + 1)
+        event_rows = await self.db.fetch(
+            f"""
+            SELECT de.*,
+                   COALESCE(NULLIF(TRIM(COALESCE(actor.first_name, '') || ' ' || COALESCE(actor.last_name, '')), ''), actor.username) AS actor_name,
+                   COALESCE(NULLIF(TRIM(COALESCE(perf.first_name, '') || ' ' || COALESCE(perf.last_name, '')), ''), perf.username) AS performed_name
+            FROM deal_events de
+            LEFT JOIN operators actor ON actor.id = de.actor_operator_id
+            LEFT JOIN operators perf ON perf.id = de.performed_by_operator_id
+            WHERE de.organization_id = $1 AND de.deal_id = ANY($2::TEXT[])
+              {scope_clause}
+            ORDER BY COALESCE(de.occurred_at, de.created_at) DESC, de.id DESC
+            LIMIT {lim_p}
+            """,
+            *pb2.values,
+        )
+        items: list[dict[str, Any]] = []
+        for raw in event_rows:
+            ev = dict(raw)
+            info = authorized.get(ev.get("deal_id"))
+            if not info:
+                continue
+            deal = info["deal"]
+            perms = info["perms"]
+            can_financial = bool(perms.can_view_disposition_financials)
+            can_buyer = bool(perms.can_view_buyer_details)
+            ev_type = ev.get("event_type") or "updated"
+            if ev_type == "email_reply_recorded" and not can_buyer:
+                continue
+            if ev_type in ("buyer_engagement_created", "buyer_engagement_updated") and not can_buyer:
+                summary = "Deal buyer activity recorded"
+            elif ev_type == "stage_changed":
+                summary = (
+                    f"Deal stage: {_outcome_label(ev.get('from_stage'))} "
+                    f"to {_outcome_label(ev.get('to_stage'))}"
+                )
+            else:
+                summary = DEAL_EVENT_LABELS.get(ev_type, "Deal updated")
+            if ev_type == "correction":
+                summary = "Deal record corrected"
+            perf_id = ev.get("performed_by_operator_id") or ev.get("actor_operator_id")
+            actor_id = ev.get("actor_operator_id")
+            performer = _operator_ref(
+                perf_id,
+                ev.get("performed_name") if ev.get("performed_by_operator_id") else ev.get("actor_name"),
+            ) if perf_id else None
+            recorder = _operator_ref(actor_id, ev.get("actor_name")) if actor_id else None
+            context = {
+                "property": {
+                    "lead_id": deal.get("lead_id"),
+                    "address": deal.get("lead_address"),
+                    "city": deal.get("lead_city"),
+                    "state": deal.get("lead_state"),
+                },
+                "deal": {"deal_id": deal.get("deal_id"), "stage": deal.get("stage")},
+            }
+            metadata: dict[str, Any] = {
+                "deal_id": deal.get("deal_id"),
+                "lead_id": deal.get("lead_id"),
+                "event_type": ev_type,
+                "from_stage": ev.get("from_stage"),
+                "to_stage": ev.get("to_stage"),
+                "actor_operator_id": actor_id,
+                "performed_by_operator_id": ev.get("performed_by_operator_id"),
+            }
+            if can_buyer and ev.get("buyer_id"):
+                metadata["buyer_id"] = ev.get("buyer_id")
+            if can_financial:
+                if ev.get("notes"):
                     metadata["notes"] = ev.get("notes")
                 if ev.get("correction_reason"):
                     metadata["correction_reason"] = ev.get("correction_reason")
-                items.append(
-                    _event_item(
-                        event_id=f"deal_event:{ev['id']}",
-                        event_type=f"deal_{ev_type}",
-                        category="deal",
-                        occurred_at=ev.get("occurred_at") or ev.get("created_at"),
-                        recorded_at=ev.get("created_at"),
-                        summary=summary,
-                        status=deal.get("stage"),
-                        source_entity="deal_event",
-                        source_record_id=ev["id"],
-                        performed_by=performer,
-                        recorded_by=recorder,
-                        context=context,
-                        detail_href=f"/deals?lead={lead_id}",
-                        metadata=metadata,
-                    )
+            items.append(
+                _event_item(
+                    event_id=f"deal_event:{ev['id']}",
+                    event_type=f"deal_{ev_type}",
+                    category="deal",
+                    occurred_at=ev.get("occurred_at") or ev.get("created_at"),
+                    recorded_at=ev.get("created_at"),
+                    summary=summary,
+                    status=deal.get("stage"),
+                    source_entity="deal_event",
+                    source_record_id=ev["id"],
+                    performed_by=performer,
+                    recorded_by=recorder,
+                    context=context,
+                    detail_href=f"/deals?lead={deal.get('lead_id')}",
+                    metadata=metadata,
                 )
-        return items
+            )
+        return items[: limit + 1]
 
     # ------------------------------------------------------------------
     # Bulk communication recipient summaries
@@ -2391,78 +2595,90 @@ class ContactTimelineService:
         if "bulk" not in categories:
             return []
         items: list[dict[str, Any]] = []
-        # Bulk SMS recipient rows (entity_kind uses prospect for leads).
-        pb = _Params([ctx["organization_id"], SMS_KINDS[ctype], contact_id])
-        scope = _apply_scope_filters(
-            pb, "COALESCE(m.created_at, CASE WHEN r.status = 'sent' THEN r.updated_at ELSE r.created_at END)",
-            "('bulk_sms:' || r.id)", date_from=date_from, date_to=date_to, cursor=cursor,
-        )
-        lim_p = pb.add(limit + 1)
-        sms_rows = await self.db.fetch(
-            f"""
-            SELECT r.id, r.batch_id, r.status AS recipient_status, r.skip_reason,
-                   r.created_at, r.updated_at,
-                   b.template_key, b.body_preview, b.status AS batch_status,
-                   b.created_by_operator_id,
-                   COALESCE(NULLIF(TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')), ''), op.username) AS sender_name,
-                   m.id AS message_id, m.status AS message_status, m.provider_status,
-                   m.error_code, m.created_at AS message_created_at
-            FROM sms_batch_recipients r
-            JOIN sms_batches b ON b.id = r.batch_id
-            LEFT JOIN sms_messages m ON m.id = r.message_id
-            LEFT JOIN operators op ON op.id = b.created_by_operator_id
-            WHERE r.organization_id = $1 AND r.entity_kind = $2 AND r.entity_id = $3
-              {scope}
-            ORDER BY COALESCE(m.created_at, CASE WHEN r.status = 'sent' THEN r.updated_at ELSE r.created_at END) DESC, r.id DESC
-            LIMIT {lim_p}
-            """,
-            *pb.values,
-        )
-        for raw in sms_rows:
-            row = dict(raw)
-            status = row.get("message_status") or row.get("recipient_status") or "unknown"
-            if row.get("recipient_status") == "skipped" and row.get("skip_reason"):
-                if any(tok in str(row["skip_reason"]).lower() for tok in ("suppress", "dnc", "do_not_contact", "opt")):
-                    status = "suppressed"
-                else:
-                    status = "skipped"
-            occurred = row.get("message_created_at") or (
-                row.get("updated_at") if row.get("recipient_status") == "sent" else row.get("created_at")
-            )
-            sender = _operator_ref(row.get("created_by_operator_id"), row.get("sender_name"))
-            items.append(
-                _event_item(
-                    event_id=f"bulk_sms:{row['id']}",
-                    event_type="bulk_sms",
-                    category="bulk",
-                    occurred_at=occurred,
-                    summary=f"Bulk SMS ({row.get('template_key') or 'campaign'}) — {_outcome_label(status)}",
-                    status=_outcome_label(status),
-                    source_entity="sms_batch_recipient",
-                    source_record_id=row["id"],
-                    performed_by=sender,
-                    recorded_by=sender,
-                    detail_href="/marketing",
-                    metadata={
-                        "batch_id": row.get("batch_id"),
-                        "template_key": row.get("template_key"),
-                        "body_preview": row.get("body_preview"),
-                        "recipient_status": row.get("recipient_status"),
-                        "message_status": row.get("message_status"),
-                        "provider_status": row.get("provider_status"),
-                        "error_code": row.get("error_code"),
-                        "skip_reason": row.get("skip_reason"),
-                        "sender_operator_id": row.get("created_by_operator_id"),
-                        "bulk": True,
-                    },
-                    provenance="bulk",
-                )
-            )
+        allowed_kinds = ctx["allowed_sms_kinds"]
 
-        # Buyer property blast recipient rows.
-        if ctype == "buyer":
+        # Bulk SMS summaries require the same SMS permission scope as ordinary
+        # individual SMS history (domain flag, allowed kind, non-training).
+        sms_authorized = bool(
+            ctx["is_admin"]
+            or (
+                ctx["sms_enabled"]
+                and (allowed_kinds is None or SMS_KINDS[ctype] in (allowed_kinds or []))
+            )
+        )
+        if sms_authorized:
+            pb = _Params([ctx["organization_id"], SMS_KINDS[ctype], contact_id])
+            scope = _apply_scope_filters(
+                pb, "COALESCE(m.created_at, CASE WHEN r.status = 'sent' THEN r.updated_at ELSE r.created_at END)",
+                "('bulk_sms:' || r.id)", date_from=date_from, date_to=date_to, cursor=cursor,
+            )
+            lim_p = pb.add(limit + 1)
+            sms_rows = await self.db.fetch(
+                f"""
+                SELECT r.id, r.batch_id, r.status AS recipient_status, r.skip_reason,
+                       r.created_at, r.updated_at,
+                       b.template_key, b.body_preview, b.status AS batch_status,
+                       b.created_by_operator_id,
+                       COALESCE(NULLIF(TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')), ''), op.username) AS sender_name,
+                       m.id AS message_id, m.status AS message_status, m.provider_status,
+                       m.error_code, m.created_at AS message_created_at
+                FROM sms_batch_recipients r
+                JOIN sms_batches b ON b.id = r.batch_id AND b.organization_id = r.organization_id
+                LEFT JOIN sms_messages m ON m.id = r.message_id AND m.organization_id = r.organization_id
+                LEFT JOIN operators op ON op.id = b.created_by_operator_id
+                WHERE r.organization_id = $1 AND r.entity_kind = $2 AND r.entity_id = $3
+                  {scope}
+                ORDER BY COALESCE(m.created_at, CASE WHEN r.status = 'sent' THEN r.updated_at ELSE r.created_at END) DESC, r.id DESC
+                LIMIT {lim_p}
+                """,
+                *pb.values,
+            )
+            for raw in sms_rows:
+                row = dict(raw)
+                status = row.get("message_status") or row.get("recipient_status") or "unknown"
+                if row.get("recipient_status") == "skipped" and row.get("skip_reason"):
+                    if any(tok in str(row["skip_reason"]).lower() for tok in ("suppress", "dnc", "do_not_contact", "opt")):
+                        status = "suppressed"
+                    else:
+                        status = "skipped"
+                occurred = row.get("message_created_at") or (
+                    row.get("updated_at") if row.get("recipient_status") == "sent" else row.get("created_at")
+                )
+                sender = _operator_ref(row.get("created_by_operator_id"), row.get("sender_name"))
+                items.append(
+                    _event_item(
+                        event_id=f"bulk_sms:{row['id']}",
+                        event_type="bulk_sms",
+                        category="bulk",
+                        occurred_at=occurred,
+                        summary=f"Bulk SMS ({row.get('template_key') or 'campaign'}) — {_outcome_label(status)}",
+                        status=_outcome_label(status),
+                        source_entity="sms_batch_recipient",
+                        source_record_id=row["id"],
+                        performed_by=sender,
+                        recorded_by=sender,
+                        detail_href="/marketing",
+                        metadata={
+                            "batch_id": row.get("batch_id"),
+                            "template_key": row.get("template_key"),
+                            "body_preview": row.get("body_preview"),
+                            "recipient_status": row.get("recipient_status"),
+                            "message_status": row.get("message_status"),
+                            "provider_status": row.get("provider_status"),
+                            "error_code": row.get("error_code"),
+                            "skip_reason": row.get("skip_reason"),
+                            "sender_operator_id": row.get("created_by_operator_id"),
+                            "bulk": True,
+                        },
+                        provenance="bulk",
+                    )
+                )
+
+        # Buyer blast history and marketing campaign sends are ADMIN-only in
+        # their canonical source modules; do not broaden access in the timeline.
+        if ctx["is_admin"] and ctype == "buyer":
             pb2 = _Params([ctx["organization_id"], contact_id])
-            can_property = ctx["prospect_access"]
+            can_property = bool(ctx["prospect_access"])
             scope2 = _apply_scope_filters(
                 pb2, "COALESCE(br.sent_at, bq.completed_at, bq.created_at)",
                 "('bulk_blast:' || br.id)", date_from=date_from, date_to=date_to, cursor=cursor,
@@ -2473,11 +2689,11 @@ class ContactTimelineService:
                 SELECT br.id, br.blast_id, br.buyer_id, br.status, br.error,
                        br.sent_at, br.suppressed_at, br.suppressed_reason,
                        bq.lead_id, bq.status AS blast_status, bq.created_at AS blast_created_at,
-                       bq.completed_at, bq.distribution_id, bq.approved_by, bq.approved_at,
+                       bq.completed_at,
                        l.address AS lead_address, l.city AS lead_city, l.state AS lead_state
                 FROM blast_recipients br
-                JOIN blast_queue bq ON bq.id = br.blast_id
-                LEFT JOIN leads l ON l.id = bq.lead_id
+                JOIN blast_queue bq ON bq.id = br.blast_id AND bq.organization_id = $1
+                LEFT JOIN leads l ON l.id = bq.lead_id AND l.organization_id = $1 AND l.deleted_at IS NULL
                 WHERE bq.organization_id = $1 AND br.buyer_id = $2
                   {scope2}
                 ORDER BY COALESCE(br.sent_at, bq.completed_at, bq.created_at) DESC, br.id DESC
@@ -2493,7 +2709,7 @@ class ContactTimelineService:
                 occurred = row.get("sent_at") or row.get("completed_at") or row.get("blast_created_at")
                 context: dict[str, Any] = {}
                 summary_status = _outcome_label(status)
-                if can_property and row.get("lead_id"):
+                if can_property and row.get("lead_id") and row.get("lead_address"):
                     prop = {
                         "lead_id": row.get("lead_id"),
                         "address": row.get("lead_address"),
@@ -2501,7 +2717,7 @@ class ContactTimelineService:
                         "state": row.get("lead_state"),
                     }
                     context["property"] = prop
-                    summary = f"Property marketing email ({row.get('lead_address') or 'property'}) — {summary_status}"
+                    summary = f"Property marketing email ({row.get('lead_address')}) — {summary_status}"
                 else:
                     summary = f"Property marketing email — {summary_status}"
                 items.append(
@@ -2523,21 +2739,17 @@ class ContactTimelineService:
                             "suppressed_at": row.get("suppressed_at"),
                             "suppressed_reason": row.get("suppressed_reason"),
                             "error": row.get("error"),
-                            "distribution_id": row.get("distribution_id"),
-                            "approved_by": row.get("approved_by"),
                             "bulk": True,
-                            "property_authorized": can_property,
                         },
                         provenance="bulk",
                     )
                 )
 
-        # Marketing campaign recipient emails.
         audience = "buyer" if ctype == "buyer" else "agent" if ctype == "agent" else None
-        if audience:
+        if ctx["is_admin"] and audience:
             pb3 = _Params([ctx["organization_id"], audience, contact_id])
             contact_col = "ms.buyer_id" if audience == "buyer" else "ms.agent_id"
-            public_lead_filter = ctx["prospect_access"]
+            public_lead_filter = bool(ctx["prospect_access"])
             scope3 = _apply_scope_filters(
                 pb3, "COALESCE(ms.sent_at, ms.created_at)", "('marketing_send:' || ms.id)",
                 date_from=date_from, date_to=date_to, cursor=cursor,
@@ -2548,11 +2760,10 @@ class ContactTimelineService:
                 SELECT ms.id, ms.entry_id, ms.audience, ms.status, ms.error,
                        ms.created_at, ms.sent_at, ms.is_test, ms.suppressed_at, ms.suppressed_reason,
                        me.kind AS entry_kind, me.title AS entry_title, me.lead_id,
-                       l.address AS lead_address, l.city AS lead_city, l.state AS lead_state,
-                       me.created_by AS entry_created_by
+                       l.address AS lead_address, l.city AS lead_city, l.state AS lead_state
                 FROM marketing_sends ms
-                JOIN marketing_entries me ON me.id = ms.entry_id
-                LEFT JOIN leads l ON l.id = me.lead_id
+                JOIN marketing_entries me ON me.id = ms.entry_id AND me.organization_id = ms.organization_id
+                LEFT JOIN leads l ON l.id = me.lead_id AND l.organization_id = $1 AND l.deleted_at IS NULL
                 WHERE ms.organization_id = $1 AND ms.is_test = 0 AND ms.audience = $2
                   AND {contact_col} = $3
                   {scope3}
@@ -2568,7 +2779,7 @@ class ContactTimelineService:
                     status = "suppressed"
                 occurred = row.get("sent_at") or row.get("created_at")
                 context: dict[str, Any] = {}
-                if public_lead_filter and row.get("lead_id"):
+                if public_lead_filter and row.get("lead_id") and row.get("lead_address"):
                     context["property"] = {
                         "lead_id": row.get("lead_id"),
                         "address": row.get("lead_address"),
@@ -2576,8 +2787,7 @@ class ContactTimelineService:
                         "state": row.get("lead_state"),
                     }
                     label = row.get("entry_title") or "Campaign email"
-                    if row.get("lead_address"):
-                        label += f" — {row['lead_address']}"
+                    label += f" — {row['lead_address']}"
                 else:
                     label = f"{'Buyer' if audience == 'buyer' else 'Agent'} campaign email"
                 items.append(
@@ -2602,12 +2812,11 @@ class ContactTimelineService:
                             "suppressed_reason": row.get("suppressed_reason"),
                             "error": row.get("error"),
                             "bulk": True,
-                            "property_authorized": bool(public_lead_filter),
                         },
                         provenance="bulk",
                     )
                 )
-        return items[: limit * 2 + 2]
+        return _merge_source_items(items, limit)
 
     # ------------------------------------------------------------------
     # Upcoming commitments (Phase 5A baseline; Phase 5B replaces with the
