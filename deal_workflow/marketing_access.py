@@ -70,10 +70,17 @@ async def _deal_for_lead(
 
 
 async def _deal_involvement_ids(db: Any, deal: dict[str, Any], lead: Optional[dict[str, Any]]) -> set[str]:
+    """Return authoritative CURRENT deal-scoped actors for marketing oversight.
+
+    Uses current departmental ownership (disposition/TC responsibilities),
+    active collaborators, and current lead/deal role assignments. Historical
+    contribution/engagement/update activity is intentionally excluded so a
+    manager's oversight follows current responsibilities and reporting lines.
+    """
     ids: set[str] = set()
     for key in (
-        "lead_owner_id", "lead_opportunity_owner_id", "created_by_operator_id",
-        "updated_by_operator_id", "closing_coordinator_operator_id",
+        "lead_owner_id", "lead_opportunity_owner_id",
+        "closing_coordinator_operator_id",
     ):
         val = deal.get(key)
         if val:
@@ -87,19 +94,27 @@ async def _deal_involvement_ids(db: Any, deal: dict[str, Any], lead: Optional[di
             if val:
                 ids.add(str(val))
     if deal.get("id"):
-        engine_actors = await db.fetch(
+        resp_rows = await db.fetch(
             """
-            SELECT created_by_operator_id AS op FROM deal_buyer_engagements
-            WHERE deal_id = $1 AND created_by_operator_id IS NOT NULL
-            UNION
-            SELECT updated_by_operator_id AS op FROM deal_buyer_engagements
-            WHERE deal_id = $1 AND updated_by_operator_id IS NOT NULL
+            SELECT operator_id FROM deal_responsibilities
+            WHERE deal_id = $1 AND operator_id IS NOT NULL
             """,
             deal["id"],
         )
-        for row in engine_actors:
-            if row["op"]:
-                ids.add(str(row["op"]))
+        for row in resp_rows:
+            if row["operator_id"]:
+                ids.add(str(row["operator_id"]))
+        collab_rows = await db.fetch(
+            """
+            SELECT operator_id FROM deal_collaborators
+            WHERE deal_id = $1 AND removed_at IS NULL
+              AND operator_id IS NOT NULL
+            """,
+            deal["id"],
+        )
+        for row in collab_rows:
+            if row["operator_id"]:
+                ids.add(str(row["operator_id"]))
     return ids
 
 
@@ -173,6 +188,8 @@ async def resolve_marketing_access(
     actor_id = operator["id"]
     actor_org = operator.get("organization_id")
     if lead_org and actor_org != lead_org:
+        raise MarketingAccessError("Lead not found.", status_code=404)
+    if organization_id and actor_org != organization_id:
         raise MarketingAccessError("Lead not found.", status_code=404)
     if is_training_restricted(
         role=operator.get("role"),
@@ -253,16 +270,13 @@ async def resolve_marketing_access(
     disposition_participant = is_owner or is_collaborator or is_manager_in_scope
     can_prepare_cap = bool(operator.get("can_prepare_buyer_marketing", 0))
     can_approve_cap = bool(operator.get("can_approve_buyer_marketing", 0))
-    deal_involved = bool(actor_id in involved) if involved else False
 
     result.update({
         "is_disposition_owner": is_owner,
         "is_disposition_collaborator": is_collaborator,
         "is_manager_in_scope": is_manager_in_scope,
         "can_prepare": bool(disposition_participant and can_prepare_cap),
-        "can_approve": bool(
-            can_approve_cap and (disposition_participant or is_owner or is_collaborator or deal_involved)
-        ),
+        "can_approve": bool(can_approve_cap and disposition_participant),
         "can_view": bool(disposition_participant),
     })
     return result
@@ -292,7 +306,7 @@ async def require_marketing_action(
         if action == "approve":
             raise MarketingAccessError(
                 "Approving buyer marketing requires explicit approval capability "
-                "and deal involvement.",
+                "and current deal-scoped marketing authorization.",
                 status_code=403,
             )
         if action == "prepare":

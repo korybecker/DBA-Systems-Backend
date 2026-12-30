@@ -359,7 +359,7 @@ async def _process(blast_id: str, database_url: Optional[str] = None, conn=None)
                 )
                 approver = await conn.fetchrow(
                     """
-                    SELECT role, organization_id, is_active,
+                    SELECT id, role, organization_id, is_active,
                            can_approve_buyer_marketing,
                            training_required, training_qualified_at,
                            training_requalification_required
@@ -370,19 +370,30 @@ async def _process(blast_id: str, database_url: Optional[str] = None, conn=None)
                 if approver is None or not approver.get("is_active"):
                     invalid_reason = "The approving operator is no longer active."
                 elif approver.get("role") != "admin":
-                    if approver.get("organization_id") != blast_org:
-                        invalid_reason = "The approving operator is outside the organization."
-                    elif is_training_restricted(
-                        role=approver.get("role"),
-                        training_required=bool(approver.get("training_required", 0)),
-                        training_qualified_at=approver.get("training_qualified_at"),
-                        training_requalification_required=bool(
-                            approver.get("training_requalification_required", 0)
-                        ),
-                    ):
-                        invalid_reason = "The approving operator is training restricted."
-                    elif not approver.get("can_approve_buyer_marketing"):
-                        invalid_reason = "Buyer marketing approval permission was revoked."
+                    # Canonical deal-scoped revalidation immediately before
+                    # provider work: org, active, training, live capability,
+                    # current dispositions ownership/collaboration/manager scope.
+                    from deal_workflow.marketing_access import (
+                        MarketingAccessError,
+                        resolve_marketing_access,
+                    )
+                    approver_user = {
+                        "role": approver.get("role"),
+                        "operator_id": approver.get("id"),
+                        "organization_id": approver.get("organization_id"),
+                    }
+                    try:
+                        access = await resolve_marketing_access(
+                            conn,
+                            lead_id=blast["lead_id"],
+                            organization_id=blast_org,
+                            current_user=approver_user,
+                        )
+                    except MarketingAccessError as exc:
+                        invalid_reason = str(exc)
+                    else:
+                        if not access.get("can_approve"):
+                            invalid_reason = "Buyer marketing approval authority for this deal was revoked."
             if invalid_reason:
                 await conn.execute(
                     """

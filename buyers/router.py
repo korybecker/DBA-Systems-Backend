@@ -866,15 +866,38 @@ async def list_blasts(
     from core.feature_flags import phase5d_enabled
     role = current_user.get("role")
     if role != "admin":
-        allowed = (
-            phase5d_enabled()
-            and role in ("manager", "employee")
-            and (
-                bool(current_user.get("can_prepare_buyer_marketing"))
-                or bool(current_user.get("can_approve_buyer_marketing"))
+        allowed = False
+        if phase5d_enabled() and role in ("manager", "employee"):
+            # Live operator revalidation: cached session capabilities/training
+            # must not retain legacy marketing history access.
+            from core.training import is_training_restricted
+            live = await get_db(request).fetchrow(
+                """
+                SELECT role, organization_id, is_active,
+                       can_prepare_buyer_marketing, can_approve_buyer_marketing,
+                       training_required, training_qualified_at,
+                       training_requalification_required
+                FROM operators WHERE id = $1
+                """,
+                current_user.get("operator_id"),
             )
-            and not bool(current_user.get("training_restricted"))
-        )
+            if live and live.get("is_active"):
+                same_org = bool(
+                    live.get("organization_id") == current_user.get("organization_id")
+                )
+                has_cap = bool(
+                    live.get("can_prepare_buyer_marketing")
+                    or live.get("can_approve_buyer_marketing")
+                )
+                restricted = is_training_restricted(
+                    role=live.get("role"),
+                    training_required=bool(live.get("training_required", 0)),
+                    training_qualified_at=live.get("training_qualified_at"),
+                    training_requalification_required=bool(
+                        live.get("training_requalification_required", 0)
+                    ),
+                )
+                allowed = bool(same_org and has_cap and not restricted)
         if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

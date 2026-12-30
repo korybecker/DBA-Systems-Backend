@@ -310,6 +310,7 @@ def redact_deal_public(deal: dict[str, Any], perms: DealPermission) -> dict[str,
     """Apply field-level financial/buyer redaction to a public deal dict."""
     out = dict(deal)
     out["permissions"] = perms.as_dict()
+    out["permissions"]["phase5d"] = phase5d_enabled()
     if not perms.can_view_disposition_financials:
         for key in (
             "buyer_assignment_price_cents", "buyer_assignment_price",

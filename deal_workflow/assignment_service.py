@@ -29,6 +29,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+import asyncpg
+
 from core.contributions import record_contribution
 from core.db import transaction
 from core.email import is_synthetic_placeholder_email
@@ -707,6 +709,45 @@ class AssignmentDispositionService:
             title=title,
         )
 
+    async def _revalidate_live_dispatch(
+        self,
+        *,
+        deal_id: str,
+        current_user: dict,
+        payload_hash: str,
+        buyer_id: str,
+        actor_id: str,
+        organization_id: str,
+        requested_buyer_id: Optional[str],
+    ) -> None:
+        async with transaction(self.db) as conn:
+            actor2 = await self.wf._require_actor(conn, current_user)
+            if actor2["id"] != actor_id or actor2.get("organization_id") != organization_id:
+                raise DealWorkflowForbidden("Live operator identity changed before dispatch.")
+            deal2 = await self.wf._fetch_deal(
+                conn, actor2["organization_id"], deal_id, for_update=True
+            )
+            perms2, context2 = await self.wf._load_permissions(conn, actor2, current_user, deal2)
+            if not perms2.can_dispatch_assignment:
+                raise DealWorkflowForbidden(
+                    "Assignment agreement dispatch authorization was revoked before provider dispatch."
+                )
+            resolved2 = await self._resolve_dispatch_context(
+                conn, deal2, requested_buyer_id=requested_buyer_id
+            )
+            if resolved2["blockers"]:
+                detail = "; ".join(b["message"] for b in resolved2["blockers"])
+                raise DealWorkflowConflict(
+                    f"Assignment agreement dispatch revalidation failed: {detail}"
+                )
+            if resolved2["payload_hash"] != payload_hash:
+                raise DealWorkflowConflict(
+                    "Deal terms, selected buyer, template, or marketing cycle changed before dispatch; "
+                    "review the agreement again before sending."
+                )
+            if resolved2["buyer_id"] != buyer_id:
+                raise DealWorkflowConflict("The authoritative selected buyer changed before dispatch.")
+
     async def dispatch_assignment(
         self,
         deal_id: str,
@@ -814,27 +855,34 @@ class AssignmentDispositionService:
                 }, sort_keys=True),
                 recipient_json, f"assignment-agreement:{agreement_id}", now,
             )
-            await conn.execute(
-                """
-                INSERT INTO deal_assignment_agreements (
-                    id, organization_id, deal_id, lead_id, buyer_id, source_type,
-                    status, document_id, template_version, payload_json,
-                    created_by_operator_id, created_at, updated_at, idempotency_key,
-                    marketing_cycle_id, buyer_engagement_id, provider_payload_hash
-                ) VALUES ($1,$2,$3,$4,$5,'generated','dispatching',$6,$7,$8,$9,$10,$10,$11,$12,$13,$14)
-                """,
-                agreement_id, deal["organization_id"], deal["id"], deal["lead_id"],
-                buyer_id, doc_id, template.get("version"),
-                json.dumps({
-                    "payload": payload,
-                    "payload_hash": payload_hash,
-                    "rendered_html": rendered,
-                    "term_snapshot": resolved["terms"],
-                }, sort_keys=True),
-                actor["id"], now, idem_key, resolved["cycle_id"],
-                resolved["engagement"].get("id") if resolved["engagement"] else None,
-                payload_hash,
-            )
+            try:
+                await conn.execute(
+                    """
+                    INSERT INTO deal_assignment_agreements (
+                        id, organization_id, deal_id, lead_id, buyer_id, source_type,
+                        status, document_id, template_version, payload_json,
+                        created_by_operator_id, created_at, updated_at, idempotency_key,
+                        marketing_cycle_id, buyer_engagement_id, provider_payload_hash
+                    ) VALUES ($1,$2,$3,$4,$5,'generated','dispatching',$6,$7,$8,$9,$10,$10,$11,$12,$13,$14)
+                    """,
+                    agreement_id, deal["organization_id"], deal["id"], deal["lead_id"],
+                    buyer_id, doc_id, template.get("version"),
+                    json.dumps({
+                        "payload": payload,
+                        "payload_hash": payload_hash,
+                        "rendered_html": rendered,
+                        "term_snapshot": resolved["terms"],
+                    }, sort_keys=True),
+                    actor["id"], now, idem_key, resolved["cycle_id"],
+                    resolved["engagement"].get("id") if resolved["engagement"] else None,
+                    payload_hash,
+                )
+            except asyncpg.UniqueViolationError as exc:
+                if getattr(exc, "constraint_name", "") == "uq_deal_assignment_agreements_idempotency":
+                    # Rollback removes the reserved document row; never leak
+                    # the competing agreement's buyer/provider information.
+                    raise self._idempotency_conflict() from exc
+                raise
             await conn.execute(
                 """
                 INSERT INTO document_events (id, document_id, event_type, actor, meta_json, created_at)
@@ -848,36 +896,18 @@ class AssignmentDispositionService:
                 "SELECT * FROM deal_assignment_agreements WHERE id = $1", agreement_id
             ))
 
-        # Phase B — revalidate live authorization and exact identity immediately
-        # before the external provider request.
+        # Phase B — revalidate live authorization and exact identity before
+        # generating provider material.
         try:
-            async with transaction(self.db) as conn:
-                actor2 = await self.wf._require_actor(conn, current_user)
-                if actor2["id"] != actor["id"] or actor2.get("organization_id") != deal["organization_id"]:
-                    raise DealWorkflowForbidden("Live operator identity changed before dispatch.")
-                deal2 = await self.wf._fetch_deal(
-                    conn, actor2["organization_id"], deal_id, for_update=True
-                )
-                perms2, context2 = await self.wf._load_permissions(conn, actor2, current_user, deal2)
-                if not perms2.can_dispatch_assignment:
-                    raise DealWorkflowForbidden(
-                        "Assignment agreement dispatch authorization was revoked before provider dispatch."
-                    )
-                resolved2 = await self._resolve_dispatch_context(
-                    conn, deal2, requested_buyer_id=data.buyer_id
-                )
-                if resolved2["blockers"]:
-                    detail = "; ".join(b["message"] for b in resolved2["blockers"])
-                    raise DealWorkflowConflict(
-                        f"Assignment agreement dispatch revalidation failed: {detail}"
-                    )
-                if resolved2["payload_hash"] != payload_hash:
-                    raise DealWorkflowConflict(
-                        "Deal terms, selected buyer, template, or marketing cycle changed before dispatch; "
-                        "review the agreement again before sending."
-                    )
-                if resolved2["buyer_id"] != buyer_id:
-                    raise DealWorkflowConflict("The authoritative selected buyer changed before dispatch.")
+            await self._revalidate_live_dispatch(
+                deal_id=deal_id,
+                current_user=current_user,
+                payload_hash=payload_hash,
+                buyer_id=buyer_id,
+                actor_id=actor["id"],
+                organization_id=deal["organization_id"],
+                requested_buyer_id=data.buyer_id,
+            )
         except DealWorkflowError as exc:
             await self._record_dispatch_failure(
                 agreement_id=agreement_id, doc_id=doc_id, deal=reserved_agreement,
@@ -886,9 +916,38 @@ class AssignmentDispositionService:
             )
             raise
 
-        # Phase C — external provider request (never inside a DB transaction).
+        # Phase C — render PDF, then repeat authoritative live revalidation
+        # immediately before the external provider request.
         try:
             pdf_bytes, placeholder_positions = await self._build_assignment_pdf(rendered)
+        except Exception as exc:
+            await self._record_dispatch_failure(
+                agreement_id=agreement_id, doc_id=doc_id, deal=reserved_agreement,
+                actor_id=actor["id"], error=str(exc), uncertain=False,
+                now_iso=_now_iso(),
+            )
+            raise AssignmentDispatchError(
+                "The assignment agreement could not be rendered with required signature fields; "
+                "review the approved template before retrying."
+            ) from exc
+        try:
+            await self._revalidate_live_dispatch(
+                deal_id=deal_id,
+                current_user=current_user,
+                payload_hash=payload_hash,
+                buyer_id=buyer_id,
+                actor_id=actor["id"],
+                organization_id=deal["organization_id"],
+                requested_buyer_id=data.buyer_id,
+            )
+        except DealWorkflowError as exc:
+            await self._record_dispatch_failure(
+                agreement_id=agreement_id, doc_id=doc_id, deal=reserved_agreement,
+                actor_id=actor["id"], error=exc.detail, uncertain=False,
+                now_iso=_now_iso(),
+            )
+            raise
+        try:
             provider_res = await self._send_via_provider(
                 deal=deal,
                 buyer=buyer,
