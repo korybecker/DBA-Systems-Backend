@@ -311,6 +311,7 @@ def test_phase5d_commitments_notifications_timeline_calendar_analytics(monkeypat
                 "UPDATE deal_responsibilities SET operator_id=$1 WHERE deal_id=$2 AND department='dispositions'",
                 p["other"], deal_id,
             )
+            await _set_caps(conn, p["other"], can_manage_dispositions=1)
             await conn.execute(
                 """
                 INSERT INTO deal_responsibility_history (

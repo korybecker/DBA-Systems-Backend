@@ -27,6 +27,7 @@ from core.deps import (
     has_buyer_access,
     has_prospect_access,
 )
+from core.feature_flags import phase5d_enabled
 from core.relationships import compute_maintenance_state
 from inventory.eligibility import ENTITY_CONFIG, normalize_domain
 from sms.response import SmsResponseService
@@ -688,7 +689,7 @@ async def collect_operator_commitments_set(
     # Canonical open commitments for authorized recipients. Stable commitment
     # ids (deal_handoff:*, deal_task:*, assignment_agreement:*) prevent
     # duplicate counters across My Work, Dashboard, Calendar, and Analytics.
-    if entity == "lead" and org and ops:
+    if phase5d_enabled() and entity == "lead" and org and ops:
         # 8a. Directed pending departmental handoffs.
         directed_rows = await db.fetch(
             """
@@ -742,6 +743,7 @@ async def collect_operator_commitments_set(
                     "request_note": row.get("request_note"),
                     "address": row.get("lead_address"),
                     "distinct_from_opportunity_handoff": True,
+                    "queue_offer": False,
                 },
             ))
 
@@ -814,6 +816,7 @@ async def collect_operator_commitments_set(
                     "request_note": row.get("request_note"),
                     "address": row.get("lead_address"),
                     "distinct_from_opportunity_handoff": True,
+                    "queue_offer": True,
                 },
             ))
 

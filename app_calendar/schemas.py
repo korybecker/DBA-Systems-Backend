@@ -146,6 +146,7 @@ class CalendarCommitmentItem(BaseModel):
     action_url: Optional[str] = None
     detail_href: Optional[str] = None
     source_id: Optional[str] = None
+    is_shared_opportunity: bool = False
     metadata: dict = Field(default_factory=dict)
 
 
@@ -166,3 +167,7 @@ class CalendarResponse(BaseModel):
         description="Canonical open commitments (deal handoffs, transaction tasks, assignment execution) due in the month",
     )
     commitments_count: int = Field(default=0, ge=0)
+    commitments_error: Optional[str] = Field(
+        default=None,
+        description="Explicit error when the canonical commitment projection could not be retrieved (never silently treated as zero)",
+    )

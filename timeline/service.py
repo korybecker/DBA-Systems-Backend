@@ -3072,6 +3072,9 @@ class ContactTimelineService:
                     metadata["reason"] = te.get("reason")
                 if meta.get("completion_evidence"):
                     metadata["completion_evidence"] = meta.get("completion_evidence")
+            task_evidence: dict[str, Any] = {"task_id": te.get("task_id")}
+            if perms.can_view_disposition_financials and meta.get("completion_evidence"):
+                task_evidence["completion_evidence"] = meta.get("completion_evidence")
             items.append(_event_item(
                 event_id=f"deal_task_event:{te['id']}",
                 event_type=f"deal_task_{ev_type}",
@@ -3086,7 +3089,7 @@ class ContactTimelineService:
                 context=context,
                 detail_href=f"/leads/{deal.get('lead_id')}?deal={deal.get('deal_id')}&task={te.get('task_id')}",
                 metadata=metadata,
-                evidence={"task_id": te.get("task_id"), "completion_evidence": meta.get("completion_evidence")},
+                evidence=task_evidence,
             ))
 
         # Canonical departmental handoff lifecycle events (Phase 5D.1/5D.2).
