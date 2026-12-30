@@ -59,6 +59,13 @@ from communications.identity import (
     CommunicationOrganizationService,
     PhoneIdentityService,
 )
+from sms.provenance import (
+    add_interval_sql_clause,
+    apply_authorization_to_conversation_rows,
+    authorized_intervals_for_conversations,
+    intervals_are_unrestricted,
+    timestamp_authorized,
+)
 from sms.workflow import (
     classify_inbound_message,
     normalize_twilio_opt_out_type,
@@ -3709,8 +3716,16 @@ class SmsService:
             """,
             *params,
         )
+        row_dicts = [dict(row) for row in rows]
+        if allowed_kinds is not None and organization_id:
+            row_dicts = await apply_authorization_to_conversation_rows(
+                self.db, row_dicts,
+                organization_id=organization_id,
+                allowed_kinds=allowed_kinds,
+                operator_id=operator_id,
+            )
         items = []
-        for row in rows:
+        for row in row_dicts:
             item = dict(row)
             item["unread_count"] = item.get("unread_count") or 0
             item["entity_id"] = item.get("entity_id")
@@ -3922,17 +3937,47 @@ class SmsService:
             )
         if not row:
             return None
+        intervals = [(None, None)]
         if allowed_kinds is not None:
             row_dict = dict(row)
             if row_dict.get("entity_kind") not in allowed_kinds:
                 return None
+            if organization_id:
+                intervals_map = await authorized_intervals_for_conversations(
+                    self.db,
+                    organization_id=organization_id,
+                    conversations={conversation_id: row_dict.get("entity_kind")},
+                    allowed_kinds=allowed_kinds,
+                )
+                intervals = intervals_map.get(conversation_id, [])
+                if not intervals:
+                    return [], 0
+
+        if intervals_are_unrestricted(intervals):
+            count_clause = ""
+            count_params: list = [conversation_id]
+            msg_clause = ""
+            msg_params: list = [conversation_id]
+            msg_limit_placeholder = "$2"
+            msg_offset_placeholder = "$3"
+            fetch_params = [conversation_id, per_page, offset]
+        else:
+            count_params = [conversation_id]
+            count_clause = add_interval_sql_clause(intervals, "created_at", count_params)
+            msg_params = [conversation_id]
+            iv_clause = add_interval_sql_clause(intervals, "created_at", msg_params)
+            msg_clause = f" AND {iv_clause}"
+            msg_limit_placeholder = f"${len(msg_params) + 1}"
+            msg_offset_placeholder = f"${len(msg_params) + 2}"
+            fetch_params = [*msg_params, per_page, offset]
 
         total = await self.db.fetchval(
-            "SELECT COUNT(*) FROM sms_messages WHERE conversation_id = $1",
-            conversation_id,
+            f"SELECT COUNT(*) FROM sms_messages WHERE conversation_id = $1"
+            + (f" AND {count_clause}" if count_clause else ""),
+            *count_params,
         )
         rows = await self.db.fetch(
-            """
+            f"""
             SELECT id, conversation_id, direction, body, status, created_at,
                    num_media, operator_id, sender_operator_id, from_phone,
                    to_phone, company_number, origin, classification,
@@ -3947,11 +3992,11 @@ class SmsService:
                        LIMIT 1
                    ) AS operator_name
             FROM sms_messages
-            WHERE conversation_id = $1
+            WHERE conversation_id = $1{msg_clause}
             ORDER BY created_at DESC
-            LIMIT $2 OFFSET $3
+            LIMIT {msg_limit_placeholder} OFFSET {msg_offset_placeholder}
             """,
-            conversation_id, per_page, offset,
+            *fetch_params,
         )
         # Newest-first pagination, then reverse to oldest-first on the wire.
         items = []
@@ -3994,7 +4039,8 @@ class SmsService:
                 it["num_media"] = len(it["media"])
 
     async def get_sms_media(
-        self, media_id: str, organization_id: Optional[str]
+        self, media_id: str, organization_id: Optional[str],
+        allowed_kinds: Optional[list[str]] = None,
     ) -> Optional[tuple[str, Optional[str], bytes]]:
         """
         Fetch one stored attachment's bytes for the authenticated serve route.
@@ -4021,6 +4067,30 @@ class SmsService:
                 row["message_id"],
             )
             if conv_org and conv_org != organization_id:
+                return None
+        if allowed_kinds is not None and organization_id:
+            info = await self.db.fetchrow(
+                """
+                SELECT m.created_at, m.conversation_id, c.entity_kind
+                FROM sms_messages m
+                JOIN sms_conversations c ON c.id = m.conversation_id
+                WHERE m.id = $1
+                """,
+                row["message_id"],
+            )
+            if not info:
+                return None
+            info_d = dict(info)
+            if info_d.get("entity_kind") not in allowed_kinds:
+                return None
+            intervals_map = await authorized_intervals_for_conversations(
+                self.db,
+                organization_id=organization_id,
+                conversations={info_d["conversation_id"]: info_d.get("entity_kind")},
+                allowed_kinds=allowed_kinds,
+            )
+            intervals = intervals_map.get(info_d["conversation_id"], [])
+            if not timestamp_authorized(info_d.get("created_at"), intervals):
                 return None
         try:
             data = await get_storage().get_object(row["r2_key"])
@@ -4101,6 +4171,56 @@ class SmsService:
         by_kind: dict[str, int] = {k: 0 for k in ("agent", "prospect", "buyer", "unknown")}
         for r in rows:
             by_kind[r["entity_kind"]] = int(r["cnt"] or 0)
+        if allowed_kinds is not None and organization_id:
+            try:
+                hist_rows = await self.db.fetch(
+                    "SELECT DISTINCT conversation_id FROM sms_conversation_identity_history WHERE organization_id = $1",
+                    organization_id,
+                )
+                affected_ids = [r["conversation_id"] for r in hist_rows if r.get("conversation_id")]
+                if affected_ids:
+                    conv_rows = await self.db.fetch(
+                        """
+                        SELECT id, entity_kind FROM sms_conversations
+                        WHERE organization_id = $1 AND id = ANY($2::TEXT[])
+                          AND deleted_at IS NULL AND entity_kind = ANY($3::TEXT[])
+                        """,
+                        organization_id, affected_ids, list(allowed_kinds),
+                    )
+                    conv_kinds = {r["id"]: r["entity_kind"] for r in conv_rows}
+                    if conv_kinds:
+                        intervals_map = await authorized_intervals_for_conversations(
+                            self.db, organization_id=organization_id,
+                            conversations=conv_kinds, allowed_kinds=allowed_kinds,
+                        )
+                        restricted = {
+                            cid: iv for cid, iv in intervals_map.items()
+                            if not intervals_are_unrestricted(iv)
+                        }
+                        if restricted:
+                            unread_rows = await self.db.fetch(
+                                """
+                                SELECT m.conversation_id, c.entity_kind, m.created_at
+                                FROM sms_messages m
+                                JOIN sms_conversations c ON c.id = m.conversation_id
+                                LEFT JOIN sms_conversation_reads r
+                                  ON r.conversation_id = m.conversation_id AND r.operator_id = $1
+                                WHERE m.direction = 'inbound'
+                                  AND m.conversation_id = ANY($2::TEXT[])
+                                  AND c.deleted_at IS NULL
+                                  AND (r.last_read_message_at IS NULL OR m.created_at > r.last_read_message_at)
+                                """,
+                                operator_id, list(restricted.keys()),
+                            )
+                            for ur in unread_rows:
+                                cid = ur["conversation_id"]
+                                if not timestamp_authorized(ur.get("created_at"), restricted[cid]):
+                                    kind = ur["entity_kind"]
+                                    by_kind[kind] = max(0, by_kind.get(kind, 0) - 1)
+            except Exception:
+                # Never fail the nav badge on metadata lookup; conservative
+                # fallback keeps the base count rather than broadening access.
+                pass
         return {"total": sum(by_kind.values()), "by_kind": by_kind}
 
     # ══════════════════════════════════════════════════════════════════════
