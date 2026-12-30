@@ -94,6 +94,7 @@ from buyers.service import (
 )
 from core.deps import (
     ROLE_ADMIN,
+    get_current_user,
     get_db,
     get_scoped_operator_ids,
     require_admin,
@@ -120,6 +121,52 @@ from agents.schemas import (
 )
 
 router = APIRouter(prefix="/api/buyers", tags=["buyers"])
+
+
+async def _require_marketing_action(
+    request: Request, lead_id: Optional[str], current_user: dict, action: str
+):
+    """Authorize Phase 5D deal-scoped buyer-marketing actions (admin fallback)."""
+    from deal_workflow.marketing_access import (
+        MarketingAccessError,
+        require_marketing_action,
+    )
+
+    if not lead_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail="Blast has no associated lead.",
+                instance=request.url.path,
+            ),
+        )
+    try:
+        return await require_marketing_action(
+            get_db(request),
+            lead_id=lead_id,
+            organization_id=current_user.get("organization_id"),
+            current_user=current_user,
+            action=action,
+        )
+    except MarketingAccessError as exc:
+        code = exc.status_code
+        raise HTTPException(
+            status_code=code,
+            detail=create_problem_detail(
+                status_code=code,
+                error_type=(
+                    "https://dba-system.example.com/errors/not-found"
+                    if code == 404
+                    else "https://dba-system.example.com/errors/forbidden"
+                ),
+                title="Resource Not Found" if code == 404 else "Forbidden",
+                detail=str(exc),
+                instance=request.url.path,
+            ),
+        )
 
 
 async def _resolve_buyer_owner_filter(
@@ -450,6 +497,48 @@ async def create_buyer_from_lead(
     return BuyerResponse(**buyer)
 
 
+@router.get(
+    "/marketing/{lead_id}/overview",
+    response_model=dict,
+    summary="Deal-scoped buyer marketing overview",
+    description=(
+        "Phase 5D.3: returns the buyer-facing distribution, latest blast, "
+        "preview/readiness blockers, and the caller's marketing permissions "
+        "for a lead the caller is authorized to work."
+    ),
+)
+async def get_marketing_overview(
+    request: Request,
+    lead_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    access = await _require_marketing_action(request, lead_id, current_user, "view")
+    service = BuyerService(get_db(request))
+    overview = await service.get_marketing_overview(
+        lead_id, organization_id=current_user.get("organization_id")
+    )
+    if overview is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=create_problem_detail(
+                status_code=404,
+                error_type="https://dba-system.example.com/errors/not-found",
+                title="Resource Not Found",
+                detail=f"Lead with id '{lead_id}' does not exist.",
+                instance=request.url.path,
+            ),
+        )
+    overview["permissions"] = {
+        "can_prepare": bool(access.get("can_prepare")),
+        "can_approve": bool(access.get("can_approve")),
+        "can_view": bool(access.get("can_view")),
+        "is_disposition_owner": bool(access.get("is_disposition_owner")),
+        "is_disposition_collaborator": bool(access.get("is_disposition_collaborator")),
+        "is_manager_in_scope": bool(access.get("is_manager_in_scope")),
+    }
+    return overview
+
+
 @router.post(
     "/blasts/{lead_id}",
     response_model=BlastResponse,
@@ -467,20 +556,24 @@ async def trigger_blast(
     request: Request,
     lead_id: str,
     data: BlastTriggerRequest,
-    current_user: dict = Depends(require_admin),
+    current_user: dict = Depends(get_current_user),
     _live: dict = Depends(require_not_demo),
 ):
     """
     POST /api/buyers/blasts/{lead_id}
 
-    Admin-only manual blast queue (approval gate). Returns 202 Accepted with
-    the blast row; nothing is sent until an admin approves it.
+    Queues a manual buyer blast for approval. Phase 5D authorizes authorized
+    disposition participants with marketing preparation capability (admins
+    bypass); when Phase 5D is disabled, legacy admin-only behavior is retained.
+    Returns 202 Accepted; nothing is sent until approval.
     """
+    await _require_marketing_action(request, lead_id, current_user, "prepare")
     service = BuyerService(get_db(request))
     blast = await service.enqueue_blast(
         lead_id,
         organization_id=current_user.get("organization_id"),
         force=data.force,
+        actor_id=current_user.get("operator_id") or current_user.get("sub"),
     )
     if blast is None:
         raise HTTPException(
@@ -504,14 +597,17 @@ async def trigger_blast(
 async def get_buyer_distribution(
     request: Request,
     lead_id: str,
-    current_user: dict = Depends(require_admin),
+    current_user: dict = Depends(get_current_user),
 ):
     """
     GET /api/buyers/distributions/{lead_id}
 
-    Admin-only buyer-facing terms/distribution for a lead (or null when none
-    has been saved yet). Never falls back to acquisition terms.
+    Buyer-facing terms/distribution for a lead (or null when none has been
+    saved yet). Phase 5D: deal-scoped disposition participants and scoped
+    managers may read; legacy behavior is admin-only. Never falls back to
+    acquisition terms.
     """
+    await _require_marketing_action(request, lead_id, current_user, "view")
     service = BuyerService(get_db(request))
     distribution = await service.get_distribution_for_lead(
         lead_id, organization_id=current_user.get("organization_id")
@@ -537,13 +633,17 @@ async def update_buyer_distribution(
     request: Request,
     lead_id: str,
     data: BuyerDistributionUpdateRequest,
-    current_user: dict = Depends(require_admin),
+    current_user: dict = Depends(get_current_user),
 ):
     """
     PUT /api/buyers/distributions/{lead_id}
 
-    Admin-only save of buyer-facing terms. Returns the hydrated distribution.
+    Save buyer-facing terms. Phase 5D: requires marketing preparation
+    authority (disposition owner/collaborator or scoped manager with
+    can_prepare_buyer_marketing; admins bypass). Returns the hydrated
+    distribution.
     """
+    await _require_marketing_action(request, lead_id, current_user, "prepare")
     service = BuyerService(get_db(request))
     fields = data.model_dump(exclude_unset=True)
     try:
@@ -593,15 +693,19 @@ async def update_buyer_distribution(
 async def preview_blast(
     request: Request,
     blast_id: str,
-    current_user: dict = Depends(require_admin),
+    current_user: dict = Depends(get_current_user),
 ):
     """
     GET /api/buyers/blasts/{blast_id}/preview
 
-    Admin-only approval preview. The frontend shows this exact content before
-    an admin can confirm the send.
+    Approval preview. The frontend shows this exact content before an
+    authorized approver can confirm the send.
     """
     service = BuyerService(get_db(request))
+    lead_id = await service.get_blast_lead_id(
+        blast_id, organization_id=current_user.get("organization_id")
+    )
+    await _require_marketing_action(request, lead_id, current_user, "view")
     preview = await service.preview_blast(
         blast_id, organization_id=current_user.get("organization_id")
     )
@@ -637,16 +741,22 @@ async def approve_blast(
     blast_id: str,
     background_tasks: BackgroundTasks,
     data: Optional[BlastApproveRequest] = None,
-    current_user: dict = Depends(require_admin),
+    current_user: dict = Depends(get_current_user),
     _live: dict = Depends(require_not_demo),
 ):
     """
     POST /api/buyers/blasts/{blast_id}/approve
 
-    Admin-only approval: the human checkpoint between a signed contract and the
-    buyer emails. Zero-recipient blasts stay queued but cannot be approved.
+    Explicit approval: the human checkpoint before buyer emails. Phase 5D
+    requires the independently grantable approval capability and deal
+    involvement (admins bypass; self-approval allowed when explicitly
+    granted). Zero-recipient blasts stay queued but cannot be approved.
     """
     service = BuyerService(get_db(request))
+    lead_id = await service.get_blast_lead_id(
+        blast_id, organization_id=current_user.get("organization_id")
+    )
+    await _require_marketing_action(request, lead_id, current_user, "approve")
     try:
         blast = await service.approve_blast(
             blast_id,
@@ -692,14 +802,19 @@ async def approve_blast(
 async def cancel_blast(
     request: Request,
     blast_id: str,
-    current_user: dict = Depends(require_admin),
+    current_user: dict = Depends(get_current_user),
 ):
     """
     POST /api/buyers/blasts/{blast_id}/cancel
 
-    Admin-only dismissal of a queued blast. Returns the cancelled blast row.
+    Dismissal of a queued blast. Phase 5D: marketing preparation authority;
+    legacy admin-only otherwise. Returns the cancelled blast row.
     """
     service = BuyerService(get_db(request))
+    lead_id = await service.get_blast_lead_id(
+        blast_id, organization_id=current_user.get("organization_id")
+    )
+    await _require_marketing_action(request, lead_id, current_user, "prepare")
     try:
         blast = await service.cancel_blast(
             blast_id,
@@ -739,14 +854,38 @@ async def list_blasts(
     request: Request,
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=100),
-    current_user: dict = Depends(require_admin),
+    current_user: dict = Depends(get_current_user),
 ):
     """
     GET /api/buyers/blasts
 
-    Admin-only paginated blast history (newest first) with the lead address
-    joined, plus per-blast status and recipient/sent counts.
+    Paginated blast history (newest first) with the lead address joined,
+    plus per-blast status and recipient/sent counts. Admins and licensed
+    marketing operators may view; legacy flag-off remains admin-only.
     """
+    from core.feature_flags import phase5d_enabled
+    role = current_user.get("role")
+    if role != "admin":
+        allowed = (
+            phase5d_enabled()
+            and role in ("manager", "employee")
+            and (
+                bool(current_user.get("can_prepare_buyer_marketing"))
+                or bool(current_user.get("can_approve_buyer_marketing"))
+            )
+            and not bool(current_user.get("training_restricted"))
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=create_problem_detail(
+                    status_code=403,
+                    error_type="https://dba-system.example.com/errors/forbidden",
+                    title="Forbidden",
+                    detail="Viewing buyer blast history requires marketing authorization.",
+                    instance=request.url.path,
+                ),
+            )
     service = BuyerService(get_db(request))
     blasts, total = await service.list_blasts(
         page=page,

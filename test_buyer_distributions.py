@@ -757,22 +757,26 @@ def test_joint_property_distribution_shared_combined_price_not_duplicated():
 
 def test_employee_cannot_access_distribution_preview_or_approval_routes():
     from buyers.router import router
-    from core.deps import ROLE_ADMIN
 
-    def _has_admin_dependency(route) -> bool:
+    def _has_auth_dependency(route) -> bool:
         deps = getattr(route, "dependant", None)
         if deps is None:
             return False
         return any(
-            getattr(dep.call, "__name__", "") == "require_admin"
+            getattr(dep.call, "__name__", "") == "get_current_user"
             for dep in deps.dependencies
         )
 
+    # Phase 5D.3: routes authenticate via get_current_user and enforce
+    # deal-scoped marketing authorization server-side (legacy admin-only when
+    # PHASE5D_ENABLED is off).
     protected = {
+        ("POST", "/api/buyers/blasts/{lead_id}"),
         ("GET", "/api/buyers/distributions/{lead_id}"),
         ("PUT", "/api/buyers/distributions/{lead_id}"),
         ("GET", "/api/buyers/blasts/{blast_id}/preview"),
         ("POST", "/api/buyers/blasts/{blast_id}/approve"),
+        ("POST", "/api/buyers/blasts/{blast_id}/cancel"),
     }
     seen = set()
     for route in router.routes:
@@ -781,21 +785,8 @@ def test_employee_cannot_access_distribution_preview_or_approval_routes():
         for method in methods:
             if (method, path) in protected:
                 seen.add((method, path))
-                assert _has_admin_dependency(route), f"{method} {path} must require admin"
+                assert _has_auth_dependency(route), f"{method} {path} must authenticate"
     assert seen == protected
-
-    async def run():
-        request = SimpleNamespace(url=SimpleNamespace(path="/api/buyers/blasts/x/approve"))
-        employee = {"role": "employee", "organization_id": "org-1", "sub": "emp"}
-        with pytest.raises(HTTPException) as exc:
-            await require_admin(request, current_user=employee)
-        assert exc.value.status_code == 403
-        assert exc.value.detail["type"] == "https://dba-system.example.com/errors/forbidden"
-        # Admin passes.
-        admin = await require_admin(request, current_user={"role": ROLE_ADMIN})
-        assert admin["role"] == ROLE_ADMIN
-
-    _run(run())
 
 
 def test_distribution_and_preview_router_shapes_and_stale_approval_409():

@@ -167,6 +167,7 @@ def marketing_readiness_blockers(
     has_disposition_responsibility: bool,
     has_buyer_price: bool = True,
     has_recipients: bool = True,
+    has_valid_documents: bool = True,
 ) -> list[dict[str, str]]:
     blockers: list[dict[str, str]] = []
     if not deal:
@@ -175,6 +176,11 @@ def marketing_readiness_blockers(
             "message": MARKETING_READY_BLOCKERS["not_released"],
         })
         return blockers
+    if not (deal.get("id") and deal.get("lead_id") and deal.get("organization_id")):
+        blockers.append({
+            "code": "missing_deal_identity",
+            "message": "Canonical deal and property identity is incomplete.",
+        })
     if not deal.get("ready_for_dispositions_at"):
         blockers.append({
             "code": "not_released",
@@ -205,6 +211,11 @@ def marketing_readiness_blockers(
             "code": "missing_recipients",
             "message": MARKETING_READY_BLOCKERS["missing_recipients"],
         })
+    if not has_valid_documents:
+        blockers.append({
+            "code": "invalid_approved_document",
+            "message": "An approved buyer-facing document is missing or no longer available.",
+        })
     return blockers
 
 
@@ -215,6 +226,8 @@ async def evaluate_marketing_readiness(
     *,
     include_buyer_price: bool = True,
     include_recipients: bool = True,
+    distribution: Optional[dict[str, Any]] = None,
+    recipient_count: Optional[int] = None,
 ) -> dict[str, Any]:
     """Server-side baseline buyer-marketing readiness gate for a lead's deal."""
     row = await db.fetchrow(
@@ -240,34 +253,79 @@ async def evaluate_marketing_readiness(
     deal = dict(row)
     responsibilities = await db.fetchrow(
         """
-        SELECT 1 FROM deal_responsibilities
-        WHERE deal_id = $1 AND department = 'dispositions' AND operator_id IS NOT NULL
+        SELECT r.operator_id
+        FROM deal_responsibilities r
+        JOIN operators op ON op.id = r.operator_id
+        WHERE r.deal_id = $1 AND r.department = 'dispositions'
+          AND r.operator_id IS NOT NULL
+          AND op.is_active = 1
+          AND ($2::TEXT IS NULL OR op.organization_id = $2)
         LIMIT 1
         """,
         deal["deal_id"],
+        deal.get("organization_id"),
     )
     has_resp = responsibilities is not None
-    has_buyer_price = True
-    if include_buyer_price:
-        price_row = await db.fetchrow(
+    disposition_owner_id = responsibilities["operator_id"] if responsibilities else None
+    collab_rows = await db.fetch(
+        """
+        SELECT operator_id FROM deal_collaborators
+        WHERE deal_id = $1 AND role = 'dispositions' AND removed_at IS NULL
+        """,
+        deal["deal_id"],
+    )
+    collaborator_ids = sorted(str(r["operator_id"]) for r in collab_rows if r.get("operator_id"))
+
+    dist = distribution
+    if dist is None:
+        dist_row = await db.fetchrow(
             """
-            SELECT bd.buyer_asking_price_cents
-            FROM buyer_distributions bd
+            SELECT bd.* FROM buyer_distributions bd
             JOIN buyer_distribution_leads bdl ON bdl.distribution_id = bd.id
             WHERE bdl.lead_id = $1 AND bd.deleted_at IS NULL
             ORDER BY bd.updated_at DESC LIMIT 1
             """,
             lead_id,
         )
+        dist = dict(dist_row) if dist_row is not None else None
+
+    has_buyer_price = True
+    if include_buyer_price:
         has_buyer_price = bool(
-            price_row and price_row["buyer_asking_price_cents"] is not None
-            and int(price_row["buyer_asking_price_cents"]) > 0
+            dist and dist.get("buyer_asking_price_cents") is not None
+            and int(dist["buyer_asking_price_cents"]) > 0
         )
+
+    has_valid_documents = True
+    doc_ids: list[str] = []
+    if dist and dist.get("id"):
+        doc_rows = await db.fetch(
+            """
+            SELECT bdd.document_id, d.id AS live_document_id
+            FROM buyer_distribution_documents bdd
+            LEFT JOIN documents d
+              ON d.id = bdd.document_id AND d.deleted_at IS NULL
+            WHERE bdd.distribution_id = $1 AND bdd.deleted_at IS NULL
+            """,
+            dist["id"],
+        )
+        for row in doc_rows:
+            did = row.get("document_id")
+            if did:
+                doc_ids.append(str(did))
+            if did and not row.get("live_document_id"):
+                has_valid_documents = False
+
+    has_recipients_final = include_recipients
+    if include_recipients and recipient_count is not None:
+        has_recipients_final = recipient_count > 0
+
     blockers = marketing_readiness_blockers(
         deal,
         has_disposition_responsibility=has_resp,
         has_buyer_price=has_buyer_price,
-        has_recipients=include_recipients,
+        has_recipients=has_recipients_final,
+        has_valid_documents=has_valid_documents,
     )
     return {
         "ready": not blockers,
@@ -275,4 +333,45 @@ async def evaluate_marketing_readiness(
         "released": bool(deal.get("ready_for_dispositions_at")),
         "regulatory_notice": None,
         "blockers": blockers,
+        "distribution_id": dist.get("id") if dist else None,
+        "distribution_version": (
+            int(dist.get("version") or 1) if dist else None
+        ),
+        "approved_document_ids": sorted(doc_ids),
+        "disposition_owner_id": disposition_owner_id,
+        "collaborator_ids": collaborator_ids,
+        "contract_executed": contract_executed(deal),
+        "acquisition_price_cents": effective_acquisition_price_cents(deal),
+        "transaction_type": deal.get("transaction_type"),
+        "ready_for_dispositions_at": deal.get("ready_for_dispositions_at"),
+        "contract_evidence_recorded": contract_evidence(deal)["recorded"],
     }
+
+
+def approval_context_hash(readiness: dict[str, Any], recipient_emails: list[str]) -> str:
+    """Deterministic fingerprint of material approval-time state.
+
+    Any change to deal identity/release/evidence/terms, disposition
+    responsibility, distribution version/documents, or recipients changes the
+    hash so stale approvals cannot dispatch.
+    """
+    import hashlib
+    import json
+
+    payload = {
+        "deal_id": readiness.get("deal_id"),
+        "released": bool(readiness.get("released")),
+        "ready_for_dispositions_at": readiness.get("ready_for_dispositions_at"),
+        "contract_evidence_recorded": bool(readiness.get("contract_evidence_recorded")),
+        "contract_executed": bool(readiness.get("contract_executed")),
+        "acquisition_price_cents": readiness.get("acquisition_price_cents"),
+        "transaction_type": readiness.get("transaction_type"),
+        "distribution_id": readiness.get("distribution_id"),
+        "distribution_version": readiness.get("distribution_version"),
+        "approved_document_ids": sorted(readiness.get("approved_document_ids") or []),
+        "disposition_owner_id": readiness.get("disposition_owner_id"),
+        "collaborator_ids": sorted(readiness.get("collaborator_ids") or []),
+        "recipient_emails": sorted(e.strip().lower() for e in recipient_emails if e),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

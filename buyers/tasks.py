@@ -257,7 +257,8 @@ async def _process(blast_id: str, database_url: Optional[str] = None, conn=None)
         blast = await conn.fetchrow(
             """
             SELECT id, lead_id, organization_id, subject, html_body,
-                   snapshot_json, attachments_json, buyer_asking_price_cents
+                   snapshot_json, attachments_json, buyer_asking_price_cents,
+                   approved_by, approved_at
             FROM blast_queue WHERE id = $1
             """,
             blast_id,
@@ -315,6 +316,92 @@ async def _process(blast_id: str, database_url: Optional[str] = None, conn=None)
             blast_id,
         )
         blast_org = blast.get("organization_id") if isinstance(blast, dict) else blast["organization_id"]
+
+        # ── Phase 5D.3 dispatch integrity revalidation ─────────────────────
+        # Revalidate readiness, approval context, and live approval authority
+        # immediately before any external dispatch. Material changes since
+        # approval block dispatch and return the blast for explicit review.
+        from core.feature_flags import phase5d_enabled
+        if phase5d_enabled():
+            from core.training import is_training_restricted
+            from deal_workflow.readiness import (
+                approval_context_hash,
+                evaluate_marketing_readiness,
+            )
+            readiness = await evaluate_marketing_readiness(
+                conn,
+                blast_org,
+                blast["lead_id"],
+                recipient_count=len(recipients),
+            )
+            recipient_emails = [
+                r.get("email") for r in recipients if r.get("email")
+            ]
+            stored_ctx = snapshot.get("approval_context")
+            invalid_reason: Optional[str] = None
+            if not readiness.get("ready"):
+                invalid_reason = "; ".join(
+                    b.get("message") or b.get("code")
+                    for b in readiness.get("blockers", [])
+                ) or "Phase 5D buyer-marketing readiness is no longer satisfied."
+            elif not isinstance(stored_ctx, dict) or not stored_ctx.get("hash"):
+                invalid_reason = "Approval predates current Phase 5D validation; review before sending."
+            else:
+                current_hash = approval_context_hash(readiness, recipient_emails)
+                if current_hash != stored_ctx.get("hash"):
+                    invalid_reason = (
+                        "Material deal, pricing, document, recipient, or authorization "
+                        "changes invalidated the approved marketing snapshot."
+                    )
+            if invalid_reason is None:
+                approver_id = stored_ctx.get("approved_by") or (
+                    blast.get("approved_by") if isinstance(blast, dict) else blast["approved_by"]
+                )
+                approver = await conn.fetchrow(
+                    """
+                    SELECT role, organization_id, is_active,
+                           can_approve_buyer_marketing,
+                           training_required, training_qualified_at,
+                           training_requalification_required
+                    FROM operators WHERE id = $1
+                    """,
+                    approver_id,
+                ) if approver_id else None
+                if approver is None or not approver.get("is_active"):
+                    invalid_reason = "The approving operator is no longer active."
+                elif approver.get("role") != "admin":
+                    if approver.get("organization_id") != blast_org:
+                        invalid_reason = "The approving operator is outside the organization."
+                    elif is_training_restricted(
+                        role=approver.get("role"),
+                        training_required=bool(approver.get("training_required", 0)),
+                        training_qualified_at=approver.get("training_qualified_at"),
+                        training_requalification_required=bool(
+                            approver.get("training_requalification_required", 0)
+                        ),
+                    ):
+                        invalid_reason = "The approving operator is training restricted."
+                    elif not approver.get("can_approve_buyer_marketing"):
+                        invalid_reason = "Buyer marketing approval permission was revoked."
+            if invalid_reason:
+                await conn.execute(
+                    """
+                    UPDATE blast_queue
+                    SET status = 'awaiting_approval', subject = NULL, html_body = NULL,
+                        snapshot_json = NULL, attachments_json = NULL,
+                        buyer_asking_price_cents = NULL, preview_hash = NULL,
+                        approved_by = NULL, approved_at = NULL, started_at = NULL,
+                        error = $2
+                    WHERE id = $1
+                    """,
+                    blast_id,
+                    f"Approval invalidated before dispatch — {invalid_reason}",
+                )
+                logger.warning(
+                    "Buyer blast %s: blocked stale dispatch — %s",
+                    blast_id, invalid_reason,
+                )
+                return
 
         # ── Fetch ONLY explicitly approved buyer-facing attachments ────────
         # The approved content must dispatch exactly: if any approved

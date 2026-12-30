@@ -4534,6 +4534,65 @@ class BuyerService:
         addresses = [addr_by_id.get(lid) for lid in ordered_ids]
         return [addr for addr in addresses if addr]
 
+    async def _phase5d_preview_context(
+        self,
+        row: dict,
+        organization_id: Optional[str],
+        distribution: Optional[dict],
+        *,
+        snapshot: Optional[dict] = None,
+    ) -> dict:
+        """Readiness and stale-approval information for Phase 5D previews."""
+        from core.feature_flags import phase5d_enabled
+        if not phase5d_enabled():
+            return {
+                "marketing_readiness": None,
+                "marketing_blockers": [],
+                "approval_invalidated": False,
+                "approval_invalidated_reason": None,
+            }
+        from deal_workflow.readiness import (
+            approval_context_hash,
+            evaluate_marketing_readiness,
+        )
+        recipient_count = int(row.get("recipient_count") or 0)
+        readiness = await evaluate_marketing_readiness(
+            self.db,
+            organization_id or row.get("organization_id"),
+            row["lead_id"],
+            distribution=distribution,
+            recipient_count=recipient_count,
+        )
+        blockers = list(readiness.get("blockers") or [])
+        invalidated = False
+        reason = None
+        if snapshot is not None and row.get("status") in ("pending", "in_progress"):
+            stored = snapshot.get("approval_context") if isinstance(snapshot, dict) else None
+            if not isinstance(stored, dict) or not stored.get("hash"):
+                invalidated = True
+                reason = "Approval predates current Phase 5D validation; review before dispatch."
+            else:
+                recipients = await self.db.fetch(
+                    "SELECT email FROM blast_recipients WHERE blast_id = $1",
+                    row["id"],
+                )
+                current_hash = approval_context_hash(
+                    readiness, [r["email"] for r in recipients if r.get("email")]
+                )
+                if not readiness.get("ready") or current_hash != stored.get("hash"):
+                    invalidated = True
+                    reason = (
+                        blockers[0].get("message")
+                        if blockers
+                        else "Material deal, distribution, recipient, or authorization changes invalidated this approval."
+                    )
+        return {
+            "marketing_readiness": readiness,
+            "marketing_blockers": blockers,
+            "approval_invalidated": invalidated,
+            "approval_invalidated_reason": reason,
+        }
+
     async def _build_blast_preview_context(
         self, row: dict, organization_id: Optional[str] = None
     ) -> tuple[dict, Optional[dict]]:
@@ -4578,6 +4637,11 @@ class BuyerService:
                 "distribution": None,
                 "available_documents": [],
             }
+            preview.update(
+                await self._phase5d_preview_context(
+                    row, organization_id, None, snapshot=snapshot
+                )
+            )
             return preview, None
 
         org = organization_id or row.get("organization_id")
@@ -4633,7 +4697,62 @@ class BuyerService:
             "distribution": distribution,
             "available_documents": available or [],
         }
+        preview.update(
+            await self._phase5d_preview_context(row, organization_id, distribution)
+        )
+        if preview.get("marketing_readiness") is not None and not preview["marketing_readiness"].get("ready"):
+            preview["can_approve"] = False
         return preview, snapshot
+
+    async def get_blast_lead_id(
+        self, blast_id: str, organization_id: Optional[str] = None
+    ) -> Optional[str]:
+        """Return the lead id for a blast in scope (for deal-scoped auth)."""
+        row = await self._load_blast_row(blast_id, organization_id)
+        return row.get("lead_id") if row else None
+
+    async def get_marketing_overview(
+        self, lead_id: str, organization_id: Optional[str] = None
+    ) -> Optional[dict]:
+        """Deal-scoped marketing overview: distribution, latest blast, preview."""
+        lead = await self.db.fetchrow(
+            "SELECT id, organization_id FROM leads WHERE id = $1 AND deleted_at IS NULL",
+            lead_id,
+        )
+        if lead is None:
+            return None
+        if organization_id and lead["organization_id"] not in (None, organization_id):
+            return None
+        distribution = await self.get_distribution_for_lead(
+            lead_id, organization_id=organization_id
+        )
+        blast_row = await self.db.fetchrow(
+            """
+            SELECT id, lead_id, organization_id, status, recipient_count,
+                   sent_count, failed_count, suppressed_count, error,
+                   created_at, started_at, completed_at, approved_by,
+                   approved_at, distribution_id
+            FROM blast_queue
+            WHERE lead_id = $1
+              AND ($2::TEXT IS NULL OR organization_id = $2)
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            lead_id,
+            organization_id,
+        )
+        latest = dict(blast_row) if blast_row is not None else None
+        preview = None
+        if latest is not None:
+            preview = await self.preview_blast(
+                latest["id"], organization_id=organization_id
+            )
+        return {
+            "lead_id": lead_id,
+            "distribution": distribution,
+            "blast": latest,
+            "preview": preview,
+        }
 
     async def preview_blast(
         self, blast_id: str, organization_id: Optional[str] = None
@@ -4654,6 +4773,7 @@ class BuyerService:
         lead_id: str,
         organization_id: Optional[str] = None,
         force: bool = False,
+        actor_id: Optional[str] = None,
     ) -> Optional[dict]:
         """
         Queue a buyer blast for admin approval. Nothing is emailed here.
@@ -4859,24 +4979,6 @@ class BuyerService:
                 "approving it."
             )
 
-        from core.feature_flags import phase5d_enabled
-        if phase5d_enabled():
-            from deal_workflow.readiness import evaluate_marketing_readiness
-            readiness = await evaluate_marketing_readiness(
-                self.db,
-                organization_id or row.get("organization_id"),
-                row["lead_id"],
-            )
-            if not readiness["ready"]:
-                detail = "; ".join(
-                    blocker.get("message") or blocker.get("code")
-                    for blocker in readiness.get("blockers", [])
-                )
-                raise BuyerBlastStateError(
-                    "Cannot approve blast — Phase 5D buyer-marketing readiness "
-                    f"requirements are not met: {detail}"
-                )
-
         preview, snapshot = await self._build_blast_preview_context(row, organization_id)
         missing = preview.get("missing_required_fields") or []
         if missing:
@@ -4899,6 +5001,43 @@ class BuyerService:
                 "Buyer-facing terms changed since this preview was generated — "
                 "review the updated preview before approving."
             )
+
+        from core.feature_flags import phase5d_enabled
+        if phase5d_enabled():
+            from deal_workflow.readiness import (
+                approval_context_hash,
+                evaluate_marketing_readiness,
+            )
+            readiness = await evaluate_marketing_readiness(
+                self.db,
+                organization_id or row.get("organization_id"),
+                row["lead_id"],
+                recipient_count=int(row.get("recipient_count") or 0),
+            )
+            if not readiness["ready"]:
+                detail = "; ".join(
+                    blocker.get("message") or blocker.get("code")
+                    for blocker in readiness.get("blockers", [])
+                )
+                raise BuyerBlastStateError(
+                    "Cannot approve blast — Phase 5D buyer-marketing readiness "
+                    f"requirements are not met: {detail}"
+                )
+            recipient_rows = await self.db.fetch(
+                "SELECT email FROM blast_recipients WHERE blast_id = $1",
+                blast_id,
+            )
+            snapshot["approval_context"] = {
+                "hash": approval_context_hash(
+                    readiness,
+                    [r["email"] for r in recipient_rows if r.get("email")],
+                ),
+                "deal_id": readiness.get("deal_id"),
+                "distribution_id": readiness.get("distribution_id"),
+                "distribution_version": readiness.get("distribution_version"),
+                "disposition_owner_id": readiness.get("disposition_owner_id"),
+                "approved_by": actor_id,
+            }
 
         snapshot_json = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), default=str)
         attachments_json = json.dumps(
