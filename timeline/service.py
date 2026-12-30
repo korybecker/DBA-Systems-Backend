@@ -2155,7 +2155,7 @@ class ContactTimelineService:
         cursor: Optional[dict[str, Any]],
         limit: int,
     ) -> list[dict[str, Any]]:
-        if "property" not in categories and "deal" not in categories:
+        if "property" not in categories:
             return []
         if ctype == "buyer":
             return []
