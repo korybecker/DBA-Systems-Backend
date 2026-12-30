@@ -126,6 +126,7 @@ def _base_entry(
     assigning_operator_id: Optional[str] = None,
     scheduled_for: Optional[str] = None,
     business_hours: bool = False,
+    timezone_name: str = "UTC",
     evidence: Optional[dict[str, Any]] = None,
     metadata: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
@@ -142,31 +143,37 @@ def _base_entry(
         "assigning_operator_id": assigning_operator_id,
         "relationship_owner_id": relationship_owner_id,
         "created_at": created_at,
-        "scheduled_for": scheduled_for if scheduled_for is not None else (
-            deadline.isoformat() if deadline else None
-        ),
+        "scheduled_for": scheduled_for,
         "deadline": deadline.isoformat() if deadline else None,
         "source_entity": source_entity,
         "source_record_id": source_record_id,
         "detail_href": detail_href,
         "action_url": action_url,
         "business_hours": business_hours,
-        "timezone": "UTC",
+        "timezone": timezone_name,
         "evidence": evidence or {},
         "metadata": metadata or {},
     }
 
 
-async def collect_operator_commitments(
+async def collect_operator_commitments_set(
     db,
     *,
     entity: str,
     organization_id: Optional[str],
-    operator_id: str,
+    operator_ids: list[str],
     now: Optional[datetime] = None,
     include_beyond_horizon: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return canonical open commitments assigned to one operator in a domain."""
+    """Set-based canonical open commitments for one or more operators in a domain.
+
+    All queries are constant-count regardless of the number of operators; this
+    is the single source for individual My Work/API reads and Phase 4 Analytics
+    bulk workload calculations.
+    """
+    ops = [op for op in dict.fromkeys(operator_ids or []) if op]
+    if not ops:
+        return []
     entity = normalize_domain(entity)
     cfg = ENTITY_CONFIG[entity]
     table = cfg["table"]
@@ -197,9 +204,9 @@ async def collect_operator_commitments(
           AND o.state IN ('needs_callback', 'scheduled')
           AND o.merged_into_obligation_id IS NULL
           AND c.organization_id = $1
-          AND COALESCE(o.assigned_operator_id, e.assigned_operator_id, c.{owner_col}) = $2
+          AND COALESCE(o.assigned_operator_id, e.assigned_operator_id, c.{owner_col}) = ANY($2::TEXT[])
         """,
-        org, operator_id,
+        org, ops,
     )
     for row in callback_rows:
         if row["state"] == "needs_callback":
@@ -234,7 +241,10 @@ async def collect_operator_commitments(
             immediate=immediate,
             relationship_owner_id=row.get("relationship_owner_id"),
             assigning_operator_id=row.get("scheduled_by_operator_id") or row.get("created_by_operator_id"),
-            scheduled_for=row.get("scheduled_for") or row.get("scheduled_event_time"),
+            scheduled_for=(
+                (row.get("scheduled_for") or row.get("scheduled_event_time"))
+                if row["state"] == "scheduled" else None
+            ),
             evidence={
                 "scheduled_event_id": row.get("scheduled_event_id"),
                 "scheduled_event_status": row.get("scheduled_event_status"),
@@ -268,9 +278,9 @@ async def collect_operator_commitments(
           AND conv.entity_kind = $3
           AND o.organization_id = $1
           AND c.id IS NOT NULL
-          AND COALESCE(conv.assigned_operator_id, c.{owner_col}) = $2
+          AND COALESCE(conv.assigned_operator_id, c.{owner_col}) = ANY($2::TEXT[])
         """,
-        org, operator_id, sms_kind,
+        org, ops, sms_kind,
     )
     for row in response_rows:
         settings = await _settings_for(db, row["organization_id"], settings_cache)
@@ -278,6 +288,14 @@ async def collect_operator_commitments(
         deadline = _parse_dt(deadline_iso)
         if not deadline:
             continue
+        sla_meta = {
+            "timezone": settings.get("timezone") or "America/New_York",
+            "business_days": settings.get("business_days"),
+            "business_start_minutes": settings.get("business_start_minutes"),
+            "business_end_minutes": settings.get("business_end_minutes"),
+            "response_threshold_minutes": settings.get("response_threshold_minutes"),
+            "overdue_monitoring_enabled": settings.get("overdue_monitoring_enabled"),
+        }
         entries.append(_base_entry(
             commitment_id=f"sms_response:{row['id']}",
             entity=entity,
@@ -294,14 +312,22 @@ async def collect_operator_commitments(
             action_url=f"/messages?conversation={row['conversation_id']}",
             status="needs_response",
             relationship_owner_id=row.get("relationship_owner_id"),
+            scheduled_for=None,
+            business_hours=True,
+            timezone_name=sla_meta["timezone"],
             evidence={
                 "conversation_id": row.get("conversation_id"),
                 "cycle_start": row.get("cycle_start"),
                 "business_hours_sla": True,
+                "response_deadline": deadline.isoformat(),
+                "response_settings": sla_meta,
             },
             metadata={
                 "conversation_assignee_id": row.get("conversation_assignee"),
                 "organization_id": row.get("organization_id"),
+                "business_hours_sla": True,
+                "response_deadline": deadline.isoformat(),
+                "response_settings": sla_meta,
             },
         ))
 
@@ -329,9 +355,9 @@ async def collect_operator_commitments(
           ))
           AND cm.organization_id = $1
           AND c.id IS NOT NULL
-          AND COALESCE(cm.assigned_operator_id, conv.assigned_operator_id, c.{owner_col}) = $2
+          AND COALESCE(cm.assigned_operator_id, conv.assigned_operator_id, c.{owner_col}) = ANY($2::TEXT[])
         """,
-        org, operator_id,
+        org, ops,
     )
     for row in commitment_rows:
         if _kind_to_entity(row["entity_kind"]) != entity:
@@ -389,14 +415,14 @@ async def collect_operator_commitments(
         ) linked_cm ON TRUE
         WHERE e.deleted_at IS NULL
           AND LOWER(COALESCE(e.status, '')) = 'pending'
-          AND COALESCE(e.assigned_operator_id, c.{owner_col}) = $2
+          AND COALESCE(e.assigned_operator_id, c.{owner_col}) = ANY($2::TEXT[])
           AND NOT EXISTS (
               SELECT 1 FROM communication_obligations o
               WHERE o.kind = 'callback'
                 AND o.scheduled_event_id = e.id
           )
         """,
-        org, operator_id,
+        org, ops,
     )
     for row in event_rows:
         deadline = _parse_dt(row.get("event_time"))
@@ -450,9 +476,9 @@ async def collect_operator_commitments(
           AND ws.parked_at IS NOT NULL
           AND COALESCE(ws.parked_follow_up_at, '') <> ''
           AND (ws.organization_id = $1 OR ws.organization_id IS NULL)
-          AND c.{owner_col} = $3
+          AND c.{owner_col} = ANY($3::TEXT[])
         """,
-        org, entity, operator_id,
+        org, entity, ops,
     )
     for row in parked_rows:
         deadline = _parse_dt(row.get("parked_follow_up_at"))
@@ -494,13 +520,13 @@ async def collect_operator_commitments(
               ON ws.entity_type = $2 AND ws.entity_id = c.id
               AND (ws.organization_id = $1 OR ws.organization_id IS NULL)
             WHERE c.organization_id = $1 AND c.deleted_at IS NULL
-              AND c.{owner_col} = $3
+              AND c.{owner_col} = ANY($3::TEXT[])
               AND (
                 COALESCE(c.next_check_in_at, '') <> ''
                 OR LOWER(COALESCE(c.{status_col}, '')) IN ('nurture', 'active', 'dormant')
               )
             """,
-            org, entity, operator_id,
+            org, entity, ops,
         )
         pending_by_contact: dict[str, list[str]] = {}
         checkin_ids = [r["id"] for r in checkin_rows]
@@ -509,15 +535,18 @@ async def collect_operator_commitments(
                 f"""
                 SELECT ev.{event_col} AS entity_id, ev.event_time
                 FROM events ev
+                JOIN {table} c ON c.id = ev.{event_col}
+                              AND c.organization_id = $3
+                              AND c.deleted_at IS NULL
                 WHERE ev.{event_col} = ANY($1::TEXT[])
                   AND ev.organization_id = $3
                   AND ev.deleted_at IS NULL
                   AND LOWER(COALESCE(ev.status, '')) = 'pending'
                   AND LOWER(COALESCE(ev.event_purpose, 'follow_up')) IN ('appointment', 'follow_up', 'callback')
                   AND ev.event_time::timestamptz >= ($2::text)::timestamptz
-                  AND (ev.assigned_operator_id = $4 OR ev.assigned_operator_id IS NULL)
+                  AND (ev.assigned_operator_id IS NULL OR ev.assigned_operator_id = c.{owner_col})
                 """,
-                checkin_ids, now_dt.isoformat(), org, operator_id,
+                checkin_ids, now_dt.isoformat(), org,
             )
             for p in pending_rows:
                 if p.get("event_time"):
@@ -575,7 +604,7 @@ async def collect_operator_commitments(
                 action_url=_contact_href(entity, row["id"]),
                 status="overdue" if due < now_dt else "scheduled",
                 relationship_owner_id=row.get("relationship_owner_id"),
-                scheduled_for=state.get("maintenance_due_at"),
+                scheduled_for=None,
                 evidence={
                     "maintenance_overdue": bool(state.get("maintenance_overdue")),
                     "maintenance_interval_days": state.get("maintenance_interval_days"),
@@ -592,6 +621,173 @@ async def collect_operator_commitments(
             ))
 
     return entries
+
+
+async def collect_operator_commitments(
+    db,
+    *,
+    entity: str,
+    organization_id: Optional[str],
+    operator_id: str,
+    now: Optional[datetime] = None,
+    include_beyond_horizon: bool = False,
+) -> list[dict[str, Any]]:
+    """Return canonical open commitments assigned to one operator in a domain."""
+    entries = await collect_operator_commitments_set(
+        db, entity=entity, organization_id=organization_id, operator_ids=[operator_id],
+        now=now, include_beyond_horizon=include_beyond_horizon,
+    )
+    return [e for e in entries if e.get("assigned_operator_id") == operator_id]
+
+
+async def collect_commitments_bulk(
+    db,
+    *,
+    entity: str,
+    organization_id: Optional[str],
+    operator_ids: list[str],
+    now: Optional[datetime] = None,
+) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    """Set-based canonical commitments grouped per operator for Phase 4 Analytics.
+
+    Uses exactly the same projection and suppression rules as My Work/Dashboard/
+    contact timelines; grouped output retains the commitment-row vs unique-
+    contact distinction consumed by analytics (one nearest row per contact per
+    bucket; callers build unique entity id sets separately).
+    """
+    ops = [op for op in dict.fromkeys(operator_ids or []) if op]
+    if not ops:
+        return {}
+    now_dt = (now or _now()).astimezone(timezone.utc)
+    entries = await collect_operator_commitments_set(
+        db, entity=entity, organization_id=organization_id, operator_ids=ops,
+        now=now_dt, include_beyond_horizon=False,
+    )
+    by_op: dict[str, list[dict[str, Any]]] = {op: [] for op in ops}
+    for entry in entries:
+        owner = entry.get("assigned_operator_id")
+        if owner in by_op:
+            by_op[owner].append(entry)
+    return {
+        op: group_operator_commitments(by_op[op], now=now_dt)
+        for op in ops
+    }
+
+
+async def collect_relationship_checkins_status_bulk(
+    db,
+    *,
+    organization_id: Optional[str],
+    operator_ids: list[str],
+    now: Optional[datetime] = None,
+) -> list[dict[str, Any]]:
+    """Canonical maintenance-checkin status per established relationship owner.
+
+    Returns one entry per eligible (non-parked) maintained agent/buyer with
+    canonical due date, overdue flag and whether a qualifying upcoming
+    commitment currently covers the check-in (suppressed duplicate reminder).
+    Used by Analytics relationship adherence/overdue maintenance metrics so
+    they share the exact canonical rules without per-employee queries.
+    """
+    ops = [op for op in dict.fromkeys(operator_ids or []) if op]
+    if not ops:
+        return []
+    now_dt = (now or _now()).astimezone(timezone.utc)
+    org = organization_id
+    results: list[dict[str, Any]] = []
+    for entity, table, status_col, owner_col in (
+        ("agent", "agents", "connection_status", "owner_operator_id"),
+        ("buyer", "buyers", "relationship_status", "assigned_representative_id"),
+    ):
+        event_col = "agent_id" if entity == "agent" else "buyer_id"
+        rows = await db.fetch(
+            f"""
+            SELECT c.id, c.{owner_col} AS relationship_owner_id,
+                   c.{status_col} AS relationship_status,
+                   c.last_meaningful_interaction_at,
+                   c.relationship_established_at,
+                   c.next_check_in_at, c.created_at,
+                   ws.parked_at
+            FROM {table} c
+            LEFT JOIN contact_work_state ws
+              ON ws.entity_type = $2 AND ws.entity_id = c.id
+              AND (ws.organization_id = $1 OR ws.organization_id IS NULL)
+            WHERE c.organization_id = $1 AND c.deleted_at IS NULL
+              AND c.{owner_col} = ANY($3::TEXT[])
+              AND (
+                COALESCE(c.next_check_in_at, '') <> ''
+                OR LOWER(COALESCE(c.{status_col}, '')) IN ('nurture', 'active', 'dormant')
+              )
+            """,
+            org, entity, ops,
+        )
+        ids = [r["id"] for r in rows]
+        pending_by_contact: dict[str, list[str]] = {}
+        if ids:
+            pending_rows = await db.fetch(
+                f"""
+                SELECT ev.{event_col} AS entity_id, ev.event_time
+                FROM events ev
+                JOIN {table} c ON c.id = ev.{event_col}
+                              AND c.organization_id = $2
+                              AND c.deleted_at IS NULL
+                WHERE ev.{event_col} = ANY($1::TEXT[])
+                  AND ev.organization_id = $2
+                  AND ev.deleted_at IS NULL
+                  AND LOWER(COALESCE(ev.status, '')) = 'pending'
+                  AND LOWER(COALESCE(ev.event_purpose, 'follow_up')) IN ('appointment', 'follow_up', 'callback')
+                  AND ev.event_time::timestamptz >= ($3::text)::timestamptz
+                  AND (ev.assigned_operator_id IS NULL OR ev.assigned_operator_id = c.{owner_col})
+                """,
+                ids, org, now_dt.isoformat(),
+            )
+            for p in pending_rows:
+                if p.get("event_time"):
+                    pending_by_contact.setdefault(p["entity_id"], []).append(p["event_time"])
+        for row in rows:
+            if row.get("parked_at"):
+                continue
+            preliminary = compute_maintenance_state(
+                status=row.get("relationship_status"),
+                last_meaningful_interaction_at=row.get("last_meaningful_interaction_at"),
+                relationship_established_at=row.get("relationship_established_at"),
+                next_check_in_at=row.get("next_check_in_at"),
+                pending_commitment_times=[],
+                now=now_dt,
+            )
+            window_days = int(preliminary.get("maintenance_interval_days") or 30)
+            window_end = now_dt + timedelta(days=window_days)
+            qualifying = []
+            for raw_time in pending_by_contact.get(row["id"], []):
+                parsed = _parse_dt(raw_time)
+                if parsed and now_dt <= parsed <= window_end:
+                    qualifying.append(raw_time)
+            state = compute_maintenance_state(
+                status=row.get("relationship_status"),
+                last_meaningful_interaction_at=row.get("last_meaningful_interaction_at"),
+                relationship_established_at=row.get("relationship_established_at"),
+                next_check_in_at=row.get("next_check_in_at"),
+                pending_commitment_times=qualifying,
+                now=now_dt,
+            )
+            due = _parse_dt(state.get("maintenance_due_at"))
+            if not due:
+                continue
+            suppressed = bool(state.get("next_commitment_at"))
+            overdue = (not suppressed) and due < now_dt
+            on_track = (not suppressed) and due >= now_dt
+            results.append({
+                "entity_type": entity,
+                "entity_id": row["id"],
+                "owner_id": row.get("relationship_owner_id"),
+                "due_at": due.isoformat(),
+                "overdue": overdue,
+                "on_track": on_track or suppressed,
+                "suppressed": suppressed,
+                "interval_days": preliminary.get("maintenance_interval_days"),
+                "explicit_override": bool(row.get("next_check_in_at")),
+            })
+    return results
 
 
 def group_operator_commitments(
@@ -728,7 +924,10 @@ async def collect_contact_commitments(
             "type": "callback",
             "status": row["state"],
             "immediate": row["state"] == "needs_callback",
-            "scheduled_for": row.get("scheduled_for") or row.get("scheduled_event_time"),
+            "scheduled_for": (
+                (row.get("scheduled_for") or row.get("scheduled_event_time"))
+                if row["state"] == "scheduled" else None
+            ),
             "due_at": deadline.isoformat(),
             "summary": label,
             "assigned_operator": {
@@ -844,6 +1043,14 @@ async def collect_contact_commitments(
                 deadline = _parse_dt(deadline_iso)
                 if not deadline:
                     continue
+                sla_meta = {
+                    "timezone": settings.get("timezone") or "America/New_York",
+                    "business_days": settings.get("business_days"),
+                    "business_start_minutes": settings.get("business_start_minutes"),
+                    "business_end_minutes": settings.get("business_end_minutes"),
+                    "response_threshold_minutes": settings.get("response_threshold_minutes"),
+                    "overdue_monitoring_enabled": settings.get("overdue_monitoring_enabled"),
+                }
                 items.append({
                     "commitment_id": f"sms_response:{row['id']}",
                     "commitment_type": "sms_response",
@@ -851,6 +1058,8 @@ async def collect_contact_commitments(
                     "status": "needs_response",
                     "scheduled_for": None,
                     "due_at": deadline.isoformat(),
+                    "deadline": deadline.isoformat(),
+                    "timezone": sla_meta["timezone"],
                     "summary": "SMS response due",
                     "assigned_operator": {
                         "operator_id": row.get("responsible"),
@@ -862,6 +1071,18 @@ async def collect_contact_commitments(
                     "contact": {"type": ctype, "id": contact_id},
                     "business_hours_sla": True,
                     "relationship_owner_id": owner_id,
+                    "evidence": {
+                        "conversation_id": row.get("conversation_id"),
+                        "cycle_start": row.get("cycle_start"),
+                        "business_hours_sla": True,
+                        "response_deadline": deadline.isoformat(),
+                        "response_settings": sla_meta,
+                    },
+                    "metadata": {
+                        "business_hours_sla": True,
+                        "response_deadline": deadline.isoformat(),
+                        "response_settings": sla_meta,
+                    },
                 })
             # Legacy/unlinked SMS conversation commitments (linked events are
             # represented authoritatively in the event section above).
@@ -1006,7 +1227,7 @@ async def collect_contact_commitments(
                         "commitment_type": "relationship_check_in",
                         "type": "relationship_check_in",
                         "status": "overdue" if due < now_dt else "scheduled",
-                        "scheduled_for": state.get("maintenance_due_at"),
+                        "scheduled_for": None,
                         "due_at": due.isoformat(),
                         "summary": "Relationship check-in due",
                         "assigned_operator": {"operator_id": owner_id, "name": owner_name or "Relationship owner"} if owner_id else None,

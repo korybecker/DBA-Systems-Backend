@@ -2112,11 +2112,39 @@ class PerformanceAnalyticsService:
                             "source_type": "relationship_status_history", "source_id": row["id"],
                         })
 
-            # Current relationship maintenance is operational owner context.
+            # Current relationship maintenance is canonical Phase 5 operational
+            # owner context: overdue/on-track counts derive from the same
+            # check-in eligibility/suppression rules as My Work and timelines.
+            from commitments.service import collect_relationship_checkins_status_bulk
+
+            maintenance_rows = await collect_relationship_checkins_status_bulk(
+                self.db,
+                organization_id=organization_id,
+                operator_ids=people_ids,
+                now=now,
+            ) if people_ids else []
+            for row in maintenance_rows:
+                owner = row.get("owner_id")
+                if owner not in people_set:
+                    continue
+                if row.get("overdue"):
+                    apply(owner, now.isoformat(), "overdue_relationship_maintenance")
+                    apply(owner, now.isoformat(), "relationships_on_track_or_overdue")
+                    add_evidence("overdue_relationship_maintenance", {
+                        "operator_id": owner,
+                        "occurred_at": row.get("due_at"),
+                        "entity_type": row.get("entity_type"),
+                        "entity_id": row.get("entity_id"),
+                        "label": "Relationship check-in overdue",
+                        "source_type": "relationship_checkin",
+                        "source_id": row.get("entity_id"),
+                    })
+                elif row.get("on_track"):
+                    apply(owner, now.isoformat(), "relationships_on_track")
+                    apply(owner, now.isoformat(), "relationships_on_track_or_overdue")
             rel_owner_rows = await self.db.fetch(
                 """
                 SELECT 'agent' AS entity_type, a.id, a.owner_operator_id AS owner_id,
-                       a.connection_status AS status, a.next_check_in_at,
                        a.last_meaningful_interaction_at
                 FROM agents a
                 WHERE a.organization_id = $1 AND a.deleted_at IS NULL
@@ -2124,7 +2152,6 @@ class PerformanceAnalyticsService:
                   AND a.connection_status IN ('Nurture','Active')
                 UNION ALL
                 SELECT 'buyer' AS entity_type, b.id, b.assigned_representative_id AS owner_id,
-                       b.relationship_status AS status, b.next_check_in_at,
                        b.last_meaningful_interaction_at
                 FROM buyers b
                 WHERE b.organization_id = $1 AND b.deleted_at IS NULL
@@ -2139,14 +2166,6 @@ class PerformanceAnalyticsService:
                 owner = row.get("owner_id")
                 if owner not in people_set:
                     continue
-                due = _parse_dt(row.get("next_check_in_at"))
-                if due is not None:
-                    if due < now:
-                        apply(owner, now.isoformat(), "overdue_relationship_maintenance")
-                        apply(owner, now.isoformat(), "relationships_on_track_or_overdue")
-                    else:
-                        apply(owner, now.isoformat(), "relationships_on_track")
-                        apply(owner, now.isoformat(), "relationships_on_track_or_overdue")
                 last_mi = _parse_dt(row.get("last_meaningful_interaction_at"))
                 if last_mi and last_mi >= recent_cutoff:
                     apply(owner, now.isoformat(), "relationships_recent_meaningful")
@@ -2432,6 +2451,10 @@ class PerformanceAnalyticsService:
                         ctype = str(item.get("commitment_type") or "")
                         if ctype == "parked_follow_up":
                             workload_counts[oid]["parked_due_count"] += 1
+                            continue
+                        if ctype == "relationship_check_in":
+                            # Counted once in canonical overdue_relationship_maintenance
+                            # above; contact remains in overdue_ids for workload avoidance.
                             continue
                         workload_counts[oid]["overdue_commitments_total"] += 1
                         if ctype == "text_response":
