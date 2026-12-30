@@ -155,6 +155,67 @@ def _valid_email(value: Any) -> bool:
     return bool(re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", str(value or "").strip()))
 
 
+async def _emit_assignment_notification(
+    conn,
+    *,
+    event_type: str,
+    deal: dict,
+    agreement: dict,
+    actor_operator_id: Optional[str],
+    performed_by_operator_id: Optional[str] = None,
+) -> None:
+    try:
+        from notifications.service import NotificationService
+
+        if event_type == "assignment_agreement.executed":
+            title = "Assignment execution verified"
+            body = "Verified execution evidence was recorded for the assignment agreement."
+        else:
+            title = "Assignment agreement dispatched"
+            body = "The assignment agreement was dispatched for signature. Dispatch is not execution."
+        rows = await conn.fetch(
+            """
+            SELECT operator_id FROM deal_responsibilities
+            WHERE deal_id = $1 AND department = 'dispositions' AND operator_id IS NOT NULL
+            UNION
+            SELECT operator_id FROM deal_responsibilities
+            WHERE deal_id = $1 AND department = 'transaction_coordination' AND operator_id IS NOT NULL
+            """,
+            deal["id"],
+        )
+        recipients = [r["operator_id"] for r in rows if r.get("operator_id")]
+        for extra in (
+            agreement.get("created_by_operator_id"),
+            agreement.get("dispatched_by_operator_id"),
+        ):
+            if extra:
+                recipients.append(extra)
+        exclude = [actor_operator_id] if actor_operator_id else []
+        if event_type == "assignment_agreement.executed" and performed_by_operator_id:
+            exclude.append(performed_by_operator_id)
+        recipients = [r for r in dict.fromkeys(recipients) if r and r not in exclude]
+        if not recipients:
+            return
+        await NotificationService(conn).emit(
+            event_type=event_type,
+            organization_id=deal.get("organization_id"),
+            title=title,
+            body=body,
+            entity_type="deal_assignment_agreement",
+            entity_id=agreement.get("id"),
+            link=f"/leads/{deal.get('lead_id')}?deal={deal.get('id')}",
+            recipient_operator_ids=recipients,
+            exclude_operator_ids=exclude,
+            dedupe_suffix=f"assignment_agreement:{agreement.get('id')}:{event_type.split('.')[-1]}",
+        )
+    except Exception:
+        import logging
+        logging.getLogger("deal_workflow").exception(
+            "Phase 5D assignment notification failed for %s (%s)",
+            agreement.get("id"), event_type,
+        )
+
+
 class AssignmentDispositionService:
     def __init__(self, db: Any):
         self.db = db
@@ -1071,6 +1132,13 @@ class AssignmentDispositionService:
             agreement_row = dict(await conn.fetchrow(
                 "SELECT * FROM deal_assignment_agreements WHERE id = $1", agreement_id
             ))
+            await _emit_assignment_notification(
+                conn,
+                event_type="assignment_agreement.dispatched",
+                deal=deal,
+                agreement=agreement_row,
+                actor_operator_id=actor["id"],
+            )
             refreshed_deal = await self.wf._fetch_deal(
                 conn, deal["organization_id"], deal_id
             )
@@ -1402,6 +1470,14 @@ class AssignmentDispositionService:
                 attribution_basis="recorded",
                 metadata=evidence_meta,
             )
+        await _emit_assignment_notification(
+            conn,
+            event_type="assignment_agreement.executed",
+            deal=deal,
+            agreement=agreement,
+            actor_operator_id=performed_by_id,
+            performed_by_operator_id=performed_by_id,
+        )
         return True
 
     async def _validate_execution_request(

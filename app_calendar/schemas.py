@@ -133,11 +133,27 @@ class CalendarDayItem(BaseModel):
         return v
 
 
+class CalendarCommitmentItem(BaseModel):
+    """Canonical open commitment projected onto the calendar (Phase 5D.6)."""
+
+    canonical_id: str
+    canonical_type: str
+    label: str
+    due_at: str
+    overdue: bool = False
+    contact_id: str
+    assigned_operator_id: Optional[str] = None
+    action_url: Optional[str] = None
+    detail_href: Optional[str] = None
+    source_id: Optional[str] = None
+    metadata: dict = Field(default_factory=dict)
+
+
 class CalendarResponse(BaseModel):
     """Top-level response for GET /api/calendar."""
 
     year: int = Field(..., description="Calendar year", ge=1)
-    month: int = Field(..., description="Calendar month 1–12", ge=1, le=12)
+    month: int = Field(..., description="Calendar month 1â€“12", ge=1, le=12)
     days: dict[str, list[CalendarDayItem]] = Field(
         ..., description="Events grouped by date string (YYYY-MM-DD)"
     )
@@ -145,3 +161,8 @@ class CalendarResponse(BaseModel):
     day_counts: dict[str, int] = Field(
         ..., description="Per-date count map for lightweight badge rendering"
     )
+    commitments: list[CalendarCommitmentItem] = Field(
+        default_factory=list,
+        description="Canonical open commitments (deal handoffs, transaction tasks, assignment execution) due in the month",
+    )
+    commitments_count: int = Field(default=0, ge=0)

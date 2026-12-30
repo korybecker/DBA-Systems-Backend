@@ -70,34 +70,22 @@ async def _deal_for_lead(
 
 
 async def _deal_involvement_ids(db: Any, deal: dict[str, Any], lead: Optional[dict[str, Any]]) -> set[str]:
-    """Return authoritative CURRENT deal-scoped actors for marketing oversight.
+    """Authoritative CURRENT dispositions responsibility/collaboration actors.
 
-    Uses current departmental ownership (disposition/TC responsibilities),
-    active collaborators, and current lead/deal role assignments. Historical
-    contribution/engagement/update activity is intentionally excluded so a
-    manager's oversight follows current responsibilities and reporting lines.
+    Marketing authority is deal-scoped to the current Dispositions owner and
+    active Dispositions collaborators (plus a manager whose direct-report/team
+    scope contains them). Historical creators/updaters, contributors, former
+    engagement/agreement participants, removed collaborators and unrelated
+    departmental (acquisition/TC) responsibilities do not grant marketing
+    access or blast-history visibility.
     """
     ids: set[str] = set()
-    for key in (
-        "lead_owner_id", "lead_opportunity_owner_id",
-        "closing_coordinator_operator_id",
-    ):
-        val = deal.get(key)
-        if val:
-            ids.add(str(val))
-    if lead:
-        for key in (
-            "assigned_representative_id", "opportunity_owner_operator_id",
-            "acquired_by_operator_id",
-        ):
-            val = lead.get(key)
-            if val:
-                ids.add(str(val))
     if deal.get("id"):
         resp_rows = await db.fetch(
             """
             SELECT operator_id FROM deal_responsibilities
-            WHERE deal_id = $1 AND operator_id IS NOT NULL
+            WHERE deal_id = $1 AND department = 'dispositions'
+              AND operator_id IS NOT NULL
             """,
             deal["id"],
         )
@@ -108,7 +96,7 @@ async def _deal_involvement_ids(db: Any, deal: dict[str, Any], lead: Optional[di
             """
             SELECT operator_id FROM deal_collaborators
             WHERE deal_id = $1 AND removed_at IS NULL
-              AND operator_id IS NOT NULL
+              AND role = 'dispositions' AND operator_id IS NOT NULL
             """,
             deal["id"],
         )

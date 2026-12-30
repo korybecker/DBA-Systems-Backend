@@ -155,6 +155,118 @@ def _display_name(op: dict) -> str:
     return full or op.get("username") or "Unknown"
 
 
+async def _emit_deal_handoff_notification(
+    executor,
+    *,
+    handoff: dict,
+    event_type: str,
+    to_status: Optional[str],
+    actor_operator_id: Optional[str],
+    from_operator_id: Optional[str],
+    to_operator_id: Optional[str],
+    reason: Optional[str],
+    metadata: Optional[dict],
+    now: str,
+) -> None:
+    """Best-effort Phase 5D deal handoff notification projection."""
+    try:
+        from notifications.service import NotificationService
+
+        notification_event = None
+        title = None
+        body = None
+        recipients: list[str] = []
+        exclude = [actor_operator_id] if actor_operator_id else []
+        if event_type == "created" and metadata and metadata.get("reassigned_from_handoff_id"):
+            notification_event = "deal_handoff.reassigned"
+            title = "Departmental responsibility reassigned to you"
+            body = f"A departmental responsibility handoff on this deal was reassigned to you{f': {reason}' if reason else ''}."
+            recipients = [to_operator_id] if to_operator_id else []
+        elif event_type == "created" and handoff.get("queue_offer"):
+            notification_event = "deal_handoff.queue_offer"
+            title = "Departmental handoff available in shared queue"
+            body = f"A {handoff.get('department')} responsibility handoff is available to claim."
+            cap_expr = (
+                "op.can_manage_dispositions = 1"
+                if handoff.get("department") == "dispositions"
+                else "op.can_coordinate_transactions = 1"
+                if handoff.get("department") == "transaction_coordination"
+                else "1 = 0"
+            )
+            rows = await executor.fetch(
+                f"""
+                SELECT op.id FROM operators op
+                WHERE op.organization_id = $1 AND op.deleted_at IS NULL
+                  AND op.is_active = 1
+                  AND (op.role = 'admin' OR op.training_required = 0
+                       OR (op.training_qualified_at IS NOT NULL
+                           AND COALESCE(op.training_requalification_required, 0) = 0))
+                  AND (op.role = 'admin' OR {cap_expr})
+                """,
+                handoff.get("organization_id"),
+            )
+            recipients = [r["id"] for r in rows]
+        elif event_type == "created":
+            notification_event = "deal_handoff.offered"
+            title = "Incoming departmental responsibility handoff"
+            body = f"A {handoff.get('department')} responsibility handoff on this deal is awaiting your acceptance."
+            recipients = [to_operator_id] if to_operator_id else []
+        elif event_type in ("accepted", "manager_assigned"):
+            notification_event = "deal_handoff.reassigned" if event_type == "manager_assigned" else "deal_handoff.accepted"
+            title = (
+                "Departmental responsibility assigned to you"
+                if event_type == "manager_assigned"
+                else "Departmental handoff accepted"
+            )
+            body = (
+                f"Departmental responsibility on this deal was assigned to you{f': {reason}' if reason else ''}."
+                if event_type == "manager_assigned"
+                else "The receiving representative accepted the departmental responsibility handoff."
+            )
+            recipients = (
+                [to_operator_id]
+                if event_type == "manager_assigned"
+                else [x for x in [from_operator_id, handoff.get("initiated_by_operator_id")] if x]
+            )
+        elif event_type == "declined":
+            notification_event = "deal_handoff.declined"
+            title = "Departmental handoff declined"
+            body = f"A departmental responsibility handoff was declined{f': {reason}' if reason else ''}."
+            recipients = [x for x in [from_operator_id, handoff.get("initiated_by_operator_id")] if x]
+        elif event_type == "withdrawn":
+            notification_event = "deal_handoff.withdrawn"
+            title = "Departmental handoff withdrawn"
+            body = f"A pending departmental responsibility handoff was withdrawn{f': {reason}' if reason else ''}."
+            recipients = [x for x in [to_operator_id] if x]
+        elif event_type == "returned":
+            notification_event = "deal_handoff.returned"
+            title = "Departmental handoff returned to shared queue"
+            body = f"An accepted departmental responsibility was returned to the shared queue{f': {reason}' if reason else ''}."
+            recipients = [x for x in [from_operator_id, handoff.get("initiated_by_operator_id")] if x]
+        if not notification_event:
+            return
+        recipients = [r for r in recipients if r and r not in exclude]
+        if not recipients:
+            return
+        await NotificationService(executor).emit(
+            event_type=notification_event,
+            organization_id=handoff.get("organization_id"),
+            title=title or "Departmental handoff update",
+            body=body or "Departmental handoff status changed.",
+            entity_type="deal_handoff",
+            entity_id=handoff.get("id"),
+            link=f"/leads/{handoff.get('lead_id')}?dealHandoff={handoff.get('id')}",
+            recipient_operator_ids=recipients,
+            exclude_operator_ids=exclude,
+            dedupe_suffix=f"handoff:{handoff.get('id')}:{event_type}:{to_status or ''}",
+        )
+    except Exception:
+        logger.exception(
+            "Phase 5D deal handoff notification failed for %s (%s)",
+            handoff.get("id"), event_type,
+        )
+
+
 class DealWorkflowService:
     def __init__(self, db: Any):
         self.db = db
@@ -431,6 +543,18 @@ class DealWorkflowService:
             reason,
             json.dumps(metadata) if metadata else None,
             now,
+        )
+        await _emit_deal_handoff_notification(
+            executor,
+            handoff=handoff,
+            event_type=event_type,
+            to_status=to_status,
+            actor_operator_id=actor_operator_id,
+            from_operator_id=from_operator_id,
+            to_operator_id=to_operator_id,
+            reason=reason,
+            metadata=metadata,
+            now=now,
         )
 
     async def _set_responsibility(

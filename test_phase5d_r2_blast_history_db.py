@@ -137,6 +137,24 @@ def test_blast_history_deal_scoped_visibility_manager_collab_and_transfer(monkey
 
             holder = {"user": await _live_user(conn, owner)}
             app = await _buyers_app(conn, holder)
+            # Historical involvement for owner/collab (contributions + updater)
+            # must not preserve marketing blast visibility after responsibility
+            # transfer/removal when general capability remains.
+            for suffix, op_id in (("owner", owner), ("collab", collab)):
+                await conn.execute(
+                    """
+                    INSERT INTO relationship_contributions (
+                        id, organization_id, entity_type, entity_id, lead_id,
+                        operator_id, contribution_type, source_type, source_id,
+                        occurred_at, attribution_basis, metadata_json, created_at
+                    ) VALUES ($1,$2,'deal',$3,$4,$5,'acquisition_history','test',$6,$7,'recorded','{}',$7)
+                    """,
+                    str(uuid.uuid4()), fx.org_id, deal1, lead1, op_id,
+                    f"hist-{suffix}-{fx.tag}", _iso(),
+                )
+            await conn.execute(
+                "UPDATE deals SET updated_by_operator_id=$1 WHERE id=$2", collab, deal1
+            )
 
             # Owner sees only deal1/deal3 blasts; unrelated deal2 excluded
             # before counting/pagination.

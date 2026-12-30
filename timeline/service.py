@@ -72,6 +72,27 @@ DEAL_EVENT_LABELS = {
     "closing_coordinator_assigned": "Closing coordinator assigned",
     "email_reply_recorded": "Buyer email reply recorded",
     "correction": "Deal record corrected",
+    "responsibility_change": "Departmental responsibility changed",
+    "released_to_dispositions": "Released to Dispositions",
+    "marketing_ready": "Buyer marketing prepared",
+    "stalled": "Disposition stalled",
+    "stall_cleared": "Disposition stall cleared",
+    "marketing_renewed": "Renewed disposition marketing started",
+    "assignment_document_previewed": "Assignment agreement previewed",
+    "assignment_document_dispatched": "Assignment agreement dispatched",
+    "assignment_document_dispatch_failed": "Assignment agreement dispatch failed",
+    "assignment_document_dispatch_uncertain": "Assignment agreement dispatch uncertain",
+    "assignment_document_recorded": "External assignment agreement recorded",
+    "assignment_execution_recorded": "Assignment execution evidence recorded",
+    "assignment_execution_ignored": "Stale assignment execution ignored",
+    "assignment_failed": "Buyer assignment failed",
+    "closing_failed": "Closing failed",
+    "closing_delayed": "Closing delayed",
+    "buyer_rejected": "Buyer rejected",
+    "buyer_withdrawn": "Buyer withdrawn",
+    "disposition_follow_up_updated": "Disposition follow-up updated",
+    "closing_exception_recorded": "Closing responsibility exception recorded",
+    "reopened": "Deal reopened",
 }
 OWNERSHIP_LABELS = {
     "assigned": "assigned",
@@ -2812,6 +2833,45 @@ class ContactTimelineService:
             if r.get("op"):
                 performer_by_deal.setdefault(r["deal_id"], set()).add(r["op"])
 
+        resp_rows = await self.db.fetch(
+            """
+            SELECT deal_id, department, operator_id
+            FROM deal_responsibilities
+            WHERE deal_id = ANY($1::TEXT[]) AND operator_id IS NOT NULL
+            """,
+            deal_ids,
+        )
+        disposition_owner_by_deal: dict[str, str] = {}
+        tc_owner_by_deal: dict[str, str] = {}
+        for r in resp_rows:
+            if r["department"] == "dispositions":
+                disposition_owner_by_deal[r["deal_id"]] = r["operator_id"]
+            elif r["department"] == "transaction_coordination":
+                tc_owner_by_deal[r["deal_id"]] = r["operator_id"]
+        collab_rows = await self.db.fetch(
+            """
+            SELECT deal_id, operator_id
+            FROM deal_collaborators
+            WHERE deal_id = ANY($1::TEXT[]) AND removed_at IS NULL
+              AND operator_id IS NOT NULL
+            """,
+            deal_ids,
+        )
+        collaborators_by_deal: dict[str, set[str]] = {}
+        for r in collab_rows:
+            collaborators_by_deal.setdefault(r["deal_id"], set()).add(r["operator_id"])
+        task_resp_rows = await self.db.fetch(
+            """
+            SELECT deal_id, responsible_operator_id
+            FROM deal_tasks
+            WHERE deal_id = ANY($1::TEXT[]) AND responsible_operator_id IS NOT NULL
+            """,
+            deal_ids,
+        )
+        task_resp_by_deal: dict[str, set[str]] = {}
+        for r in task_resp_rows:
+            task_resp_by_deal.setdefault(r["deal_id"], set()).add(r["responsible_operator_id"])
+
         scope = await resolve_deal_scope(self.db, current_user)
         authorized: dict[str, dict[str, Any]] = {}
         for d in deals:
@@ -2822,6 +2882,10 @@ class ContactTimelineService:
                 "updated_by_operator_id": d.get("updated_by_operator_id"),
                 "closing_coordinator_operator_id": d.get("closing_coordinator_operator_id"),
                 "assignment_buyer_owner_id": d.get("assignment_buyer_owner_id"),
+                "disposition_owner_id": disposition_owner_by_deal.get(d["deal_id"]),
+                "tc_owner_id": tc_owner_by_deal.get(d["deal_id"]),
+                "collaborator_ids": sorted(collaborators_by_deal.get(d["deal_id"], set())),
+                "task_responsible_ids": sorted(task_resp_by_deal.get(d["deal_id"], set())),
                 "contributor_ids": sorted(
                     contributors_by_lead.get(d["lead_id"], set())
                     | contributors_by_deal.get(d["deal_id"], set())
@@ -2855,6 +2919,7 @@ class ContactTimelineService:
             LEFT JOIN operators actor ON actor.id = de.actor_operator_id
             LEFT JOIN operators perf ON perf.id = de.performed_by_operator_id
             WHERE de.organization_id = $1 AND de.deal_id = ANY($2::TEXT[])
+              AND de.event_type NOT LIKE 'task_%'
               AND (de.event_type <> 'email_reply_recorded' OR de.deal_id = ANY({buyer_p}::TEXT[]))
               {scope_clause}
             ORDER BY (COALESCE(de.occurred_at, de.created_at))::timestamptz DESC, de.id DESC
@@ -2934,7 +2999,173 @@ class ContactTimelineService:
                     metadata=metadata,
                 )
             )
-        return items[: limit + 1]
+
+        # Canonical structured transaction task events (Phase 5D.5).
+        pb_t = _Params([org, list(authorized.keys())])
+        task_scope = _apply_scope_filters(
+            pb_t, "te.created_at", "('deal_task_event:' || te.id)",
+            date_from=date_from, date_to=date_to, cursor=cursor,
+        )
+        lim_t = pb_t.add(limit + 1)
+        task_event_rows = await self.db.fetch(
+            f"""
+            SELECT te.*, t.title AS task_title, t.task_type AS task_type,
+                   t.responsible_department AS responsible_department,
+                   COALESCE(NULLIF(TRIM(COALESCE(actor.first_name, '') || ' ' || COALESCE(actor.last_name, '')), ''), actor.username) AS actor_name,
+                   COALESCE(NULLIF(TRIM(COALESCE(perf.first_name, '') || ' ' || COALESCE(perf.last_name, '')), ''), perf.username) AS performer_name
+            FROM deal_task_events te
+            JOIN deal_tasks t ON t.id = te.task_id
+            LEFT JOIN operators actor ON actor.id = te.actor_operator_id
+            LEFT JOIN operators perf ON perf.id = NULLIF((te.metadata_json::jsonb ->> 'performed_by_operator_id'), '')
+            WHERE te.organization_id = $1 AND te.deal_id = ANY($2::TEXT[])
+              {task_scope}
+            ORDER BY te.created_at::timestamptz DESC, te.id DESC
+            LIMIT {lim_t}
+            """,
+            *pb_t.values,
+        )
+        for raw in task_event_rows:
+            te = dict(raw)
+            info = authorized.get(te.get("deal_id"))
+            if not info:
+                continue
+            deal = info["deal"]
+            perms = info["perms"]
+            try:
+                meta = json.loads(te.get("metadata_json") or "{}")
+            except Exception:
+                meta = {}
+            performer_id = meta.get("performed_by_operator_id")
+            actor_id = te.get("actor_operator_id")
+            performer = _operator_ref(
+                performer_id,
+                te.get("performer_name") if performer_id else te.get("actor_name"),
+            ) if performer_id else None
+            recorder = _operator_ref(actor_id, te.get("actor_name")) if actor_id else None
+            title = te.get("task_title") or "Transaction task"
+            ev_type = te.get("event_type") or "updated"
+            summary = f"Task {ev_type}: {title}"
+            if te.get("from_status") and te.get("to_status") and te["from_status"] != te["to_status"]:
+                summary = f"Task {title}: {te['from_status']} to {te['to_status']}"
+            context = {
+                "property": {
+                    "lead_id": deal.get("lead_id"),
+                    "address": deal.get("lead_address"),
+                    "city": deal.get("lead_city"),
+                    "state": deal.get("lead_state"),
+                },
+                "deal": {"deal_id": deal.get("deal_id"), "stage": deal.get("stage")},
+            }
+            metadata: dict[str, Any] = {
+                "deal_id": deal.get("deal_id"),
+                "task_id": te.get("task_id"),
+                "task_type": te.get("task_type"),
+                "responsible_department": te.get("responsible_department"),
+                "event_type": ev_type,
+                "from_status": te.get("from_status"),
+                "to_status": te.get("to_status"),
+                "actor_operator_id": actor_id,
+                "performed_by_operator_id": performer_id,
+            }
+            if perms.can_view_disposition_financials:
+                if te.get("reason"):
+                    metadata["reason"] = te.get("reason")
+                if meta.get("completion_evidence"):
+                    metadata["completion_evidence"] = meta.get("completion_evidence")
+            items.append(_event_item(
+                event_id=f"deal_task_event:{te['id']}",
+                event_type=f"deal_task_{ev_type}",
+                category="deal",
+                occurred_at=te.get("created_at"),
+                summary=summary,
+                status=deal.get("stage"),
+                source_entity="deal_task_event",
+                source_record_id=te["id"],
+                performed_by=performer,
+                recorded_by=recorder,
+                context=context,
+                detail_href=f"/leads/{deal.get('lead_id')}?deal={deal.get('deal_id')}&task={te.get('task_id')}",
+                metadata=metadata,
+                evidence={"task_id": te.get("task_id"), "completion_evidence": meta.get("completion_evidence")},
+            ))
+
+        # Canonical departmental handoff lifecycle events (Phase 5D.1/5D.2).
+        pb_h = _Params([org, list(authorized.keys())])
+        handoff_scope = _apply_scope_filters(
+            pb_h, "he.created_at", "('deal_handoff_event:' || he.id)",
+            date_from=date_from, date_to=date_to, cursor=cursor,
+        )
+        lim_h = pb_h.add(limit + 1)
+        handoff_event_rows = await self.db.fetch(
+            f"""
+            SELECT he.*,
+                   COALESCE(NULLIF(TRIM(COALESCE(actor.first_name, '') || ' ' || COALESCE(actor.last_name, '')), ''), actor.username) AS actor_name,
+                   COALESCE(NULLIF(TRIM(COALESCE(fop.first_name, '') || ' ' || COALESCE(fop.last_name, '')), ''), fop.username) AS from_name,
+                   COALESCE(NULLIF(TRIM(COALESCE(top.first_name, '') || ' ' || COALESCE(top.last_name, '')), ''), top.username) AS to_name
+            FROM deal_handoff_events he
+            LEFT JOIN operators actor ON actor.id = he.actor_operator_id
+            LEFT JOIN operators fop ON fop.id = he.from_operator_id
+            LEFT JOIN operators top ON top.id = he.to_operator_id
+            WHERE he.organization_id = $1 AND he.deal_id = ANY($2::TEXT[])
+              {handoff_scope}
+            ORDER BY he.created_at::timestamptz DESC, he.id DESC
+            LIMIT {lim_h}
+            """,
+            *pb_h.values,
+        )
+        for raw in handoff_event_rows:
+            he = dict(raw)
+            info = authorized.get(he.get("deal_id"))
+            if not info:
+                continue
+            deal = info["deal"]
+            ev_type = he.get("event_type") or "updated"
+            context = {
+                "property": {
+                    "lead_id": deal.get("lead_id"),
+                    "address": deal.get("lead_address"),
+                    "city": deal.get("lead_city"),
+                    "state": deal.get("lead_state"),
+                },
+                "deal": {"deal_id": deal.get("deal_id"), "stage": deal.get("stage")},
+            }
+            items.append(_event_item(
+                event_id=f"deal_handoff_event:{he['id']}",
+                event_type=f"deal_handoff_{ev_type}",
+                category="deal",
+                occurred_at=he.get("created_at"),
+                summary=f"Departmental handoff {ev_type}",
+                status=deal.get("stage"),
+                source_entity="deal_handoff_event",
+                source_record_id=he["id"],
+                performed_by=_operator_ref(he.get("actor_operator_id"), he.get("actor_name")) if he.get("actor_operator_id") else None,
+                recorded_by=_operator_ref(he.get("actor_operator_id"), he.get("actor_name")) if he.get("actor_operator_id") else None,
+                context=context,
+                detail_href=f"/leads/{deal.get('lead_id')}?dealHandoff={he.get('handoff_id')}",
+                metadata={
+                    "deal_id": deal.get("deal_id"),
+                    "handoff_id": he.get("handoff_id"),
+                    "event_type": ev_type,
+                    "from_status": he.get("from_status"),
+                    "to_status": he.get("to_status"),
+                    "from_operator": _operator_ref(he.get("from_operator_id"), he.get("from_name")) if he.get("from_operator_id") else None,
+                    "to_operator": _operator_ref(he.get("to_operator_id"), he.get("to_name")) if he.get("to_operator_id") else None,
+                    "reason": he.get("reason"),
+                },
+            ))
+
+        seen_ids: set[str] = set()
+        merged: list[dict[str, Any]] = []
+        for item in sorted(
+            items,
+            key=lambda it: (str(it.get("occurred_at") or ""), str(it.get("event_id") or "")),
+            reverse=True,
+        ):
+            if item.get("event_id") in seen_ids:
+                continue
+            seen_ids.add(item["event_id"])
+            merged.append(item)
+        return merged[: limit + 1]
 
     # ------------------------------------------------------------------
     # Bulk communication recipient summaries

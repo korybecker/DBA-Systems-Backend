@@ -30,6 +30,7 @@ import uuid
 from core.contributions import record_contribution
 from core.db import transaction
 from core.feature_flags import phase5d_enabled
+from deals.closing import closing_prerequisites, closing_responsibility_state
 from core.money import cents_to_dollars
 from deals.constants import (
     DEAL_STAGE_LABELS,
@@ -64,88 +65,6 @@ TERMINAL_STAGES = {"closed", "fell_through"}
 ASSIGNMENT_TYPES = {"assignment"}
 
 
-async def closing_responsibility_state(conn, deal: dict) -> dict[str, Any]:
-    """Authoritative Phase 5D closing responsibility accounting.
-
-    Accounted for when:
-    - an audited authorized closing-responsibility exception is recorded; or
-    - the current Transaction Coordination responsibility belongs to an active
-      eligible operator and is either explicitly accepted (handoff/queue) or
-      authorized by management assignment.
-    Legacy closing-coordinator values preserved by migration 117 are history,
-    not employee acceptance, and still require an audited exception/assignment.
-    """
-    exception = {
-        "recorded": bool(
-            deal.get("closing_responsibility_exception_at")
-            and str(deal.get("closing_responsibility_exception_reason") or "").strip()
-        ),
-        "reason": deal.get("closing_responsibility_exception_reason"),
-        "by_operator_id": deal.get("closing_responsibility_exception_by_operator_id"),
-        "at": deal.get("closing_responsibility_exception_at"),
-    }
-    row = await conn.fetchrow(
-        """
-        SELECT r.operator_id, r.assignment_source, r.accepted_at, r.assigned_at,
-               op.is_active AS operator_active, op.deleted_at AS operator_deleted_at,
-               op.organization_id AS operator_organization_id,
-               op.training_required, op.training_qualified_at,
-               op.training_requalification_required,
-               op.role AS operator_role,
-               COALESCE(NULLIF(TRIM(COALESCE(op.first_name, '') || ' ' || COALESCE(op.last_name, '')), ''), op.username) AS operator_name
-        FROM deal_responsibilities r
-        LEFT JOIN operators op ON op.id = r.operator_id
-        WHERE r.deal_id = $1 AND r.department = 'transaction_coordination'
-        """,
-        deal["id"],
-    )
-    responsibility = dict(row) if row else None
-    operator_active = False
-    if responsibility and responsibility.get("operator_id"):
-        from core.training import is_training_restricted
-        operator_active = bool(
-            responsibility.get("operator_active")
-            and responsibility.get("operator_deleted_at") is None
-            and responsibility.get("operator_organization_id") == deal.get("organization_id")
-            and not is_training_restricted(
-                responsibility.get("operator_role"),
-                bool(responsibility.get("training_required", 0)),
-                responsibility.get("training_qualified_at"),
-                bool(responsibility.get("training_requalification_required", 0)),
-            )
-        )
-    source = responsibility.get("assignment_source") if responsibility else None
-    accepted = bool(responsibility and responsibility.get("accepted_at"))
-    authorized_assignment = source in ("manager_assignment",)
-    responsibility_accounted = bool(
-        responsibility
-        and responsibility.get("operator_id")
-        and operator_active
-        and (accepted or authorized_assignment)
-    )
-    accounted = bool(exception["recorded"] or responsibility_accounted)
-    if exception["recorded"]:
-        basis = "audited_exception"
-    elif responsibility_accounted:
-        basis = "accepted_handoff" if accepted else "authorized_assignment"
-    else:
-        basis = None
-    return {
-        "accounted": accounted,
-        "basis": basis,
-        "exception": exception,
-        "responsibility": {
-            "present": responsibility is not None,
-            "operator_id": responsibility.get("operator_id") if responsibility else None,
-            "operator_name": responsibility.get("operator_name") if responsibility else None,
-            "operator_active": operator_active,
-            "assignment_source": source,
-            "accepted_at": responsibility.get("accepted_at") if responsibility else None,
-            "accepted": accepted,
-            "authorized_assignment": authorized_assignment,
-            "legacy_closing_coordinator": source == "legacy_closing_coordinator",
-        },
-    }
 NON_ASSIGNMENT_TYPES = {"double_close", "sub_to", "creative_financing", "other"}
 
 # Forward order for normal active transitions. Assignment stages are only
@@ -1312,12 +1231,9 @@ class DealService:
                                 "Verified assignment execution evidence is required before closing progression."
                             )
                         if new_stage == "closed":
-                            closing_state = await closing_responsibility_state(conn, existing)
-                            if not closing_state["accounted"]:
-                                raise DealValidationError(
-                                    "Closing responsibility must be accepted/authorized for Transaction Coordination "
-                                    "or an audited authorized exception must be recorded before closing completion."
-                                )
+                            prerequisites = await closing_prerequisites(conn, existing)
+                            if prerequisites["blockers"]:
+                                raise DealValidationError(prerequisites["blockers"][0]["message"])
                     if new_stage == "fell_through":
                         if not (perms.can_close or perms.can_correct):
                             raise DealForbiddenError(
@@ -1801,6 +1717,14 @@ class DealService:
                 # on closing date vs target date; early/on-time both timely).
                 if event_type == "closed" or (not stage_changed and new_stage == "closed" and event_type in ("financial_updated", "correction") and existing and old_stage == "closed" and "closed_at" in db_fields and _parse_dt(db_fields.get("closed_at")) != existing_closed_dt):
                     coordinator = coordinator_id
+                    closing_responsibility_basis = None
+                    if not coordinator and phase5d_enabled() and existing:
+                        closing_state = await closing_responsibility_state(conn, existing)
+                        if closing_state["accounted"] and closing_state["basis"] in (
+                            "accepted_handoff", "authorized_assignment"
+                        ):
+                            coordinator = closing_state["responsibility"].get("operator_id")
+                            closing_responsibility_basis = closing_state["basis"]
                     if coordinator:
                         target = target_date or (existing or {}).get("closing_target_date")
                         close_date = (closed_dt or now_dt).date().isoformat()
@@ -1828,6 +1752,11 @@ class DealService:
                                 "timely": timely,
                                 "buyer_id": buyer_id,
                                 "recorded_by_operator_id": actor_id,
+                                "responsibility_basis": (
+                                    closing_responsibility_basis
+                                    if closing_responsibility_basis is not None
+                                    else ("legacy_closing_coordinator" if coordinator_id else "explicit_coordinator")
+                                ),
                             },
                         )
                 # Selected buyer consistency: mark chosen engagement selected and

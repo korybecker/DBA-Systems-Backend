@@ -126,4 +126,79 @@ async def get_calendar(
     except CalendarAssigneeUnavailableError as exc:
         raise not_found(str(exc), request.url.path)
 
+    # Phase 5D.6: canonical open commitments (deal handoffs, transaction tasks,
+    # assignment execution) due in the requested month for authorized scope.
+    try:
+        from zoneinfo import ZoneInfo
+        from analytics.settings import get_analytics_settings
+        from commitments.service import collect_operator_commitments_set
+
+        settings = await get_analytics_settings(db, current_user.get("organization_id"))
+        tz_name = (settings or {}).get("timezone") or "America/New_York"
+        local_tz = ZoneInfo(tz_name)
+        month_start = datetime(resolved_year, resolved_month, 1, tzinfo=local_tz)
+        if resolved_month == 12:
+            next_month = datetime(resolved_year + 1, 1, 1, tzinfo=local_tz)
+        else:
+            next_month = datetime(resolved_year, resolved_month + 1, 1, tzinfo=local_tz)
+        start_utc = month_start.astimezone(timezone.utc)
+        end_utc = next_month.astimezone(timezone.utc)
+        if assignee_id:
+            commitment_ops = [assignee_id]
+        elif scope == "all":
+            if scoped_ids is None:
+                rows = await db.fetch(
+                    """
+                    SELECT id FROM operators
+                    WHERE organization_id = $1 AND deleted_at IS NULL AND is_active = 1
+                    """,
+                    current_user.get("organization_id"),
+                )
+                commitment_ops = [r["id"] for r in rows]
+            else:
+                commitment_ops = list(scoped_ids)
+        else:
+            commitment_ops = [current_user.get("operator_id")]
+        entries = await collect_operator_commitments_set(
+            db,
+            entity="lead",
+            organization_id=current_user.get("organization_id"),
+            operator_ids=[oid for oid in commitment_ops if oid],
+            include_beyond_horizon=True,
+        )
+        commitment_items = []
+        for c in entries:
+            deadline_raw = c.get("deadline")
+            if not deadline_raw:
+                continue
+            try:
+                deadline_dt = datetime.fromisoformat(str(deadline_raw).replace("Z", "+00:00"))
+                if deadline_dt.tzinfo is None:
+                    deadline_dt = deadline_dt.replace(tzinfo=timezone.utc)
+                deadline_dt = deadline_dt.astimezone(timezone.utc)
+            except ValueError:
+                continue
+            if not (start_utc <= deadline_dt < end_utc):
+                continue
+            commitment_items.append({
+                "canonical_id": c.get("commitment_id"),
+                "canonical_type": c.get("type"),
+                "label": c.get("label"),
+                "due_at": deadline_dt.isoformat(),
+                "overdue": bool(deadline_dt < now and not c.get("immediate")),
+                "contact_id": c.get("contact_id"),
+                "assigned_operator_id": c.get("assigned_operator_id"),
+                "action_url": c.get("action_url"),
+                "detail_href": c.get("detail_href"),
+                "source_id": c.get("source_record_id"),
+                "metadata": c.get("metadata") or {},
+            })
+        commitment_items.sort(key=lambda item: (item["due_at"], item["canonical_id"] or ""))
+        data["commitments"] = commitment_items
+        data["commitments_count"] = len(commitment_items)
+    except Exception:
+        # Calendar events remain available even if the commitment projection fails.
+        data.setdefault("commitments", [])
+        data.setdefault("commitments_count", 0)
+
     return CalendarResponse(**data)

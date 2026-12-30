@@ -50,6 +50,7 @@ from deal_workflow.service import (
     DealWorkflowService,
     DealWorkflowValidation,
 )
+from deals.closing import closing_prerequisites
 from deals.service import (
     _deal_context,
     _insert_deal_event,
@@ -96,6 +97,94 @@ def _status_rowcount(result: Any) -> int:
         return int(str(result).split()[-1])
     except Exception:
         return 0
+
+
+async def _effective_task_operator(conn, task: dict) -> Optional[str]:
+    if task.get("responsible_operator_id"):
+        return task.get("responsible_operator_id")
+    row = await conn.fetchrow(
+        """
+        SELECT COALESCE(
+                 t.responsible_operator_id,
+                 CASE t.responsible_department
+                   WHEN 'acquisitions' THEN COALESCE(l.opportunity_owner_operator_id, l.assigned_representative_id)
+                   ELSE dr.operator_id
+                 END
+               ) AS operator_id
+        FROM deal_tasks t
+        JOIN deals d ON d.id = t.deal_id AND d.organization_id = t.organization_id
+        JOIN leads l ON l.id = t.lead_id AND l.organization_id = t.organization_id
+        LEFT JOIN deal_responsibilities dr
+          ON dr.deal_id = t.deal_id AND dr.department = t.responsible_department
+        WHERE t.id = $1
+        """,
+        task.get("id"),
+    )
+    return row.get("operator_id") if row else None
+
+
+async def _emit_task_notification(
+    conn,
+    *,
+    task: dict,
+    event_type: str,
+    event_id: str,
+    actor_operator_id: Optional[str],
+    previous_effective_operator_id: Optional[str] = None,
+) -> None:
+    try:
+        from notifications.service import NotificationService
+
+        current_effective = await _effective_task_operator(conn, task)
+        exclude = [actor_operator_id] if actor_operator_id else []
+        if event_type in ("created", "assigned"):
+            notification_event = "transaction_task.assigned"
+            title = "Transaction task assigned to you"
+            body = f"Task '{task.get('title')}' is assigned to you."
+            recipients = [current_effective] if current_effective else []
+        elif event_type == "completed":
+            notification_event = "transaction_task.completed"
+            title = "Transaction task completed"
+            body = f"Task '{task.get('title')}' was completed with recorded evidence."
+            recipients = [
+                x for x in [
+                    task.get("created_by_operator_id"),
+                    task.get("responsible_operator_id"),
+                    previous_effective_operator_id,
+                ] if x
+            ]
+        else:
+            notification_event = "transaction_task.updated"
+            title = "Transaction task updated"
+            body = f"Task '{task.get('title')}' was updated ({event_type})."
+            recipients = [
+                x for x in [
+                    task.get("created_by_operator_id"),
+                    task.get("responsible_operator_id"),
+                    current_effective,
+                    previous_effective_operator_id,
+                ] if x
+            ]
+        recipients = [r for r in recipients if r and r not in exclude]
+        if not recipients:
+            return
+        await NotificationService(conn).emit(
+            event_type=notification_event,
+            organization_id=task.get("organization_id"),
+            title=title,
+            body=body,
+            entity_type="deal_task",
+            entity_id=task.get("id"),
+            link=f"/leads/{task.get('lead_id')}?deal={task.get('deal_id')}&task={task.get('id')}",
+            recipient_operator_ids=recipients,
+            exclude_operator_ids=exclude,
+            dedupe_suffix=f"task:{task.get('id')}:{event_id}",
+        )
+    except Exception:
+        import logging
+        logging.getLogger("deal_workflow").exception(
+            "Phase 5D task notification failed for %s (%s)", task.get("id"), event_type
+        )
 
 
 class TransactionTaskService:
@@ -303,7 +392,8 @@ class TransactionTaskService:
         self, conn: Any, *, task: dict, event_type: str, actor_id: Optional[str],
         from_status: Optional[str], to_status: Optional[str], reason: Optional[str],
         metadata: Optional[dict], now: str,
-    ) -> None:
+    ) -> str:
+        event_id = str(uuid.uuid4())
         await conn.execute(
             """
             INSERT INTO deal_task_events (
@@ -312,10 +402,11 @@ class TransactionTaskService:
                 metadata_json, created_at
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
             """,
-            str(uuid.uuid4()), task["organization_id"], task["id"], task["deal_id"],
+            event_id, task["organization_id"], task["id"], task["deal_id"],
             event_type, actor_id, from_status, to_status, reason,
             json.dumps(metadata or {}, sort_keys=True, default=str), now,
         )
+        return event_id
 
     async def _list_tasks_rows(self, conn: Any, organization_id: str, deal_id: str) -> list[dict]:
         rows = await conn.fetch(
@@ -462,7 +553,7 @@ class TransactionTaskService:
                 dept, responsible_operator_id, due_at, actor["id"], now,
             )
             task = await self._fetch_task(conn, deal["organization_id"], deal_id, task_id)
-            await self._insert_task_event(
+            created_event_id = await self._insert_task_event(
                 conn, task=task, event_type="created", actor_id=actor["id"],
                 from_status=None, to_status="pending", reason=None,
                 metadata={
@@ -472,6 +563,10 @@ class TransactionTaskService:
                     "due_at": due_at,
                 },
                 now=now,
+            )
+            await _emit_task_notification(
+                conn, task=task, event_type="created", event_id=created_event_id,
+                actor_operator_id=actor["id"],
             )
             await _insert_deal_event(
                 conn,
@@ -779,7 +874,8 @@ class TransactionTaskService:
                 raise DealWorkflowConflict("This task was updated concurrently; refresh and retry.")
 
             refreshed = await self._fetch_task(conn, deal["organization_id"], deal_id, task_id)
-            await self._insert_task_event(
+            previous_effective_operator_id = await _effective_task_operator(conn, task)
+            update_event_id = await self._insert_task_event(
                 conn, task=refreshed, event_type=event_type, actor_id=actor["id"],
                 from_status=old_status, to_status=new_status,
                 reason=reason,
@@ -793,6 +889,11 @@ class TransactionTaskService:
                     ),
                 },
                 now=refreshed["updated_at"],
+            )
+            await _emit_task_notification(
+                conn, task=refreshed, event_type=event_type, event_id=update_event_id,
+                actor_operator_id=actor["id"],
+                previous_effective_operator_id=previous_effective_operator_id,
             )
             deal_event_type = {
                 "completed": "task_completed",
@@ -901,53 +1002,16 @@ class TransactionTaskService:
         self, conn: Any, deal: dict, actor: dict, current_user: dict, perms: Any, context: dict
     ) -> dict:
         authority = await self._operator_authority(conn, actor, current_user, deal, context)
-        closing_state = await closing_responsibility_state(conn, deal)
+        prerequisites = await closing_prerequisites(conn, deal)
+        closing_state = prerequisites["closing_responsibility"]
         tz_name = await self._timezone_name(conn, deal["organization_id"])
         now_dt = datetime.now(timezone.utc)
         task_rows = await self._list_tasks_rows(conn, deal["organization_id"], deal["id"])
         tasks = [self._task_public(r, now_dt=now_dt, tz_name=tz_name, authority=authority, actor_id=actor['id']) for r in task_rows]
-        blockers: list[dict[str, Any]] = []
+        blockers: list[dict[str, Any]] = list(prerequisites["blockers"])
         warnings: list[dict[str, Any]] = []
         stage = deal.get("stage")
-        already_closed = stage == "closed"
-
-        if stage == "fell_through":
-            blockers.append({
-                "code": "deal_fell_through",
-                "message": "The underlying acquisition contract fell through; the deal cannot be closed without authorized reopening.",
-            })
-        elif not already_closed:
-            evidence = contract_evidence(deal)
-            if not contract_executed(deal) or not evidence.get("recorded"):
-                blockers.append({
-                    "code": "missing_contract_evidence",
-                    "message": "Executed acquisition contract evidence is required before closing completion.",
-                })
-            if not closing_state["accounted"]:
-                blockers.append({
-                    "code": "missing_closing_responsibility",
-                    "message": "Closing responsibility must be accepted/authorized for Transaction Coordination or an audited authorized exception recorded.",
-                    "responsibility": closing_state["responsibility"],
-                })
-            if deal.get("transaction_type") == "assignment":
-                if deal.get("assignment_failed_at"):
-                    blockers.append({
-                        "code": "assignment_failed",
-                        "message": "The current assignment is marked failed; authorized renewed marketing/replacement execution is required before closing.",
-                    })
-                if not (
-                    deal.get("assignment_execution_evidence_recorded_at")
-                    and deal.get("assignment_execution_evidence_agreement_id")
-                ):
-                    blockers.append({
-                        "code": "missing_assignment_execution_evidence",
-                        "message": "Verified assignment execution evidence is required before closing an assignment transaction.",
-                    })
-                if not deal.get("assignment_buyer_id"):
-                    blockers.append({
-                        "code": "missing_selected_buyer",
-                        "message": "The authoritative selected buyer is required for assignment closing.",
-                    })
+        already_closed = bool(prerequisites["already_closed"])
 
         # Warnings: coordination tasks never fabricate blockers or close the deal.
         open_tasks = [t for t in tasks if t["status"] in TASK_OPEN_STATUSES]

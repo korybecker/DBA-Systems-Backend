@@ -47,6 +47,25 @@ from test_phase5d_r2_legacy_deals_db import _live_user
 from test_phase5d_responsibilities_db import _add_operator, _make_deal, _rows, _set_caps
 
 
+async def _insert_executed_agreement(conn, fx: Fixture, deal_id: str, lead_id: str,
+                                     buyer_id: str, agreement_id: str):
+    now = _iso()
+    await conn.execute(
+        """
+        INSERT INTO deal_assignment_agreements (
+            id, organization_id, deal_id, lead_id, buyer_id, source_type,
+            status, executed_at, execution_evidence, created_by_operator_id,
+            created_at, updated_at, idempotency_key, execution_source,
+            execution_recorded_at, execution_applied, execution_applied_at,
+            provider_payload_hash
+        ) VALUES ($1,$2,$3,$4,$5,'external','executed',$6,'signed.pdf',$7,$6,$6,$8,
+                  'external_recorded',$6,1,$6,'hash')
+        """,
+        agreement_id, fx.org_id, deal_id, lead_id, buyer_id, now,
+        fx.operator_ids["admin"], f"tc-test-{agreement_id}",
+    )
+
+
 def _run(coro):
     return asyncio.run(coro)
 
@@ -557,6 +576,9 @@ def test_closing_responsibility_readiness_non_assignment_and_task_no_false_close
                 """,
                 deal_a, buyer_a, ev_iso, f"agr-close-{fx.tag}",
             )
+            await _insert_executed_agreement(
+                conn, fx, deal_a, lead_a, buyer_a, f"agr-close-{fx.tag}"
+            )
             readiness = await svc.get_closing_readiness(deal_a, admin_user)
             blocker_codes = {b["code"] for b in readiness["blockers"]}
             assert "missing_closing_responsibility" in blocker_codes
@@ -619,6 +641,9 @@ def test_closing_responsibility_readiness_non_assignment_and_task_no_false_close
                 )
 
             # Accepted/authorized TC responsibility satisfies closing accounting.
+            # Accepted/authorized TC responsibility satisfies closing accounting,
+            # but revoking live can_coordinate_transactions capability revokes
+            # closing-responsibility accounting (historical attribution remains).
             await _assign_resp(
                 conn, fx, deal_a, lead_a, "transaction_coordination", p["tc"],
                 source="accepted_handoff", accepted_at=_iso(),
@@ -628,6 +653,19 @@ def test_closing_responsibility_readiness_non_assignment_and_task_no_false_close
             assert readiness["closing_responsibility"]["basis"] == "accepted_handoff"
             assert "missing_closing_responsibility" not in {b["code"] for b in readiness["blockers"]}
             assert readiness["ready_to_close"] is True  # warnings do not block
+
+            await _set_caps(conn, p["tc"], can_coordinate_transactions=0)
+            readiness_revoked = await svc.get_closing_readiness(deal_a, admin_user)
+            assert readiness_revoked["closing_responsibility"]["accounted"] is False
+            assert readiness_revoked["closing_responsibility"]["responsibility"]["operator_coordination_capable"] is False
+            assert "missing_closing_responsibility" in {b["code"] for b in readiness_revoked["blockers"]}
+            assert readiness_revoked["closing_responsibility"]["responsibility"]["accepted"] is True
+            with pytest.raises(DealValidationError):
+                await deal_svc.upsert_deal(
+                    fx.org_id, lead_a, DealUpdateRequest(stage="closed"), p["admin"],
+                    current_user=admin_user,
+                )
+            await _set_caps(conn, p["tc"], can_coordinate_transactions=1)
 
             completed = await svc.update_task(
                 deal_a, overdue["task"]["id"],
@@ -669,6 +707,9 @@ def test_closing_responsibility_readiness_non_assignment_and_task_no_false_close
                  WHERE id=$1
                 """,
                 deal_b, buyer_b, _iso(), f"agr-closeB-{fx.tag}",
+            )
+            await _insert_executed_agreement(
+                conn, fx, deal_b, lead_b, buyer_b, f"agr-closeB-{fx.tag}"
             )
             await _assign_resp(
                 conn, fx, deal_b, lead_b, "transaction_coordination", p["acq"],
@@ -745,6 +786,154 @@ def test_closing_responsibility_readiness_non_assignment_and_task_no_false_close
             creative_row = dict(await conn.fetchrow("SELECT * FROM deals WHERE id=$1", creative_id))
             assert creative_row["buyer_assignment_price_cents"] is None
             assert creative_row["expected_assignment_fee_cents"] is None
+        finally:
+            await _cleanup(conn, fx)
+            await conn.close()
+
+    _run(run())
+
+
+def test_closing_readiness_and_closure_share_authoritative_prerequisites(monkeypatch):
+    monkeypatch.setenv("PHASE4_ENABLED", "true")
+    monkeypatch.setenv("PHASE5D_ENABLED", "true")
+
+    async def run():
+        conn = await _connect()
+        await _ensure_118_constraint(conn)
+        fx = await Fixture(conn).setup()
+        try:
+            p = await _prepare_people(conn, fx)
+            admin_user = await _live_user(conn, p["admin"])
+            svc = TransactionTaskService(conn)
+            deal_svc = DealService(conn)
+
+            # Non-assignment creative deal: missing verified contract evidence is
+            # a blocker in readiness AND rejected by actual closing.
+            creative_id, creative_lead = await _make_deal(
+                conn, fx, "closePrereq", lead_owner=p["acq"], opportunity_owner=p["acq"],
+                stage="buyer_interest", released=True,
+            )
+            await conn.execute(
+                """
+                UPDATE deals
+                   SET transaction_type='double_close',
+                       buyer_assignment_price_cents=NULL,
+                       expected_assignment_fee_cents=NULL,
+                       contract_execution_evidence_type=NULL,
+                       contract_execution_evidence_document_id=NULL,
+                       contract_execution_evidence_reference=NULL,
+                       external_contract_executed_at=NULL
+                 WHERE id=$1
+                """,
+                creative_id,
+            )
+            await _assign_resp(
+                conn, fx, creative_id, creative_lead, "transaction_coordination", p["tc"],
+                source="manager_assignment", accepted_at=None,
+            )
+            readiness = await svc.get_closing_readiness(creative_id, admin_user)
+            assert "missing_contract_evidence" in {b["code"] for b in readiness["blockers"]}
+            assert readiness["ready_to_close"] is False
+            with pytest.raises(DealValidationError):
+                await deal_svc.upsert_deal(
+                    fx.org_id, creative_lead, DealUpdateRequest(stage="closed"), p["admin"],
+                    current_user=admin_user,
+                )
+            assert (await conn.fetchval("SELECT stage FROM deals WHERE id=$1", creative_id)) != "closed"
+            # Restoring verified contract evidence unblocks both projection and close.
+            has_col = bool(await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='deals' AND column_name='external_contract_executed_at')"
+            ))
+            assert has_col
+            await conn.execute(
+                """
+                UPDATE deals
+                   SET contract_execution_evidence_type='external',
+                       external_contract_executed_at=$2,
+                       contract_execution_evidence_reference='executed-contract.pdf'
+                 WHERE id=$1
+                """,
+                creative_id, _iso(),
+            )
+            readiness_ok = await svc.get_closing_readiness(creative_id, admin_user)
+            assert readiness_ok["blockers"] == []
+            assert readiness_ok["ready_to_close"] is True
+            await deal_svc.upsert_deal(
+                fx.org_id, creative_lead, DealUpdateRequest(stage="closed"), p["admin"],
+                current_user=admin_user,
+            )
+            assert (await conn.fetchval("SELECT stage FROM deals WHERE id=$1", creative_id)) == "closed"
+
+            # Assignment structure: failed assignment, missing current execution
+            # evidence, and selected-buyer mismatch all block both readiness and close.
+            deal_id, lead_id = await _make_deal(
+                conn, fx, "closePrereqA", lead_owner=p["acq"], opportunity_owner=p["acq"],
+                stage="assignment_signed", released=True,
+            )
+            buyer_id = await _add_engagement(conn, fx, "closePrereqA", deal_id, lead_id, p["acq"])
+            other_buyer = await _add_engagement(conn, fx, "closePrereqA2", deal_id, lead_id, p["acq"])
+            agr_id = f"agr-prereq-{fx.tag}"
+            await _insert_executed_agreement(conn, fx, deal_id, lead_id, buyer_id, agr_id)
+            await conn.execute(
+                """
+                UPDATE deals
+                   SET assignment_buyer_id=$2,
+                       assignment_signed_at=$3,
+                       assignment_execution_evidence_type='external',
+                       assignment_execution_evidence_reference='signed.pdf',
+                       assignment_execution_evidence_recorded_at=$3,
+                       assignment_execution_evidence_agreement_id=$4,
+                       assignment_execution_evidence_buyer_id=$2,
+                       assignment_failed_at=$3,
+                       assignment_failure_reason='Buyer failed'
+                 WHERE id=$1
+                """,
+                deal_id, buyer_id, _iso(), agr_id,
+            )
+            await _assign_resp(
+                conn, fx, deal_id, lead_id, "transaction_coordination", p["tc"],
+                source="manager_assignment", accepted_at=None,
+            )
+            ready_failed = await svc.get_closing_readiness(deal_id, admin_user)
+            assert "assignment_failed" in {b["code"] for b in ready_failed["blockers"]}
+            with pytest.raises(DealValidationError):
+                await deal_svc.upsert_deal(
+                    fx.org_id, lead_id, DealUpdateRequest(stage="closed"), p["admin"],
+                    current_user=admin_user,
+                )
+            await conn.execute("UPDATE deals SET assignment_failed_at=NULL, assignment_failure_reason=NULL WHERE id=$1", deal_id)
+
+            # Missing current execution evidence.
+            await conn.execute(
+                "UPDATE deals SET assignment_execution_evidence_recorded_at=NULL WHERE id=$1", deal_id
+            )
+            ready_missing = await svc.get_closing_readiness(deal_id, admin_user)
+            assert "missing_assignment_execution_evidence" in {b["code"] for b in ready_missing["blockers"]}
+            with pytest.raises(DealValidationError):
+                await deal_svc.upsert_deal(
+                    fx.org_id, lead_id, DealUpdateRequest(stage="closed"), p["admin"],
+                    current_user=admin_user,
+                )
+            await conn.execute(
+                "UPDATE deals SET assignment_execution_evidence_recorded_at=$2 WHERE id=$1",
+                deal_id, _iso(),
+            )
+
+            # Selected buyer mismatch against executed agreement/evidence.
+            await conn.execute(
+                "UPDATE deals SET assignment_buyer_id=$2 WHERE id=$1", deal_id, other_buyer
+            )
+            ready_mismatch = await svc.get_closing_readiness(deal_id, admin_user)
+            assert "assignment_evidence_buyer_mismatch" in {b["code"] for b in ready_mismatch["blockers"]}
+            with pytest.raises(DealValidationError):
+                await deal_svc.upsert_deal(
+                    fx.org_id, lead_id, DealUpdateRequest(stage="closed"), p["admin"],
+                    current_user=admin_user,
+                )
+            await conn.execute("UPDATE deals SET assignment_buyer_id=$2 WHERE id=$1", deal_id, buyer_id)
+            ready_final = await svc.get_closing_readiness(deal_id, admin_user)
+            assert ready_final["blockers"] == []
+            assert ready_final["ready_to_close"] is True
         finally:
             await _cleanup(conn, fx)
             await conn.close()

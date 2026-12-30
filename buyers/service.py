@@ -5259,47 +5259,30 @@ class BuyerService:
             param_idx += 1
         if scope_operator_ids is not None:
             ids_param = f"${param_idx}::TEXT[]"
+            # Canonical current marketing authorization visibility: only current
+            # Dispositions responsibility owners and active Dispositions
+            # collaborators (manager scope intersects via scoped operator ids).
+            # Historical creators/updaters/contributors/engagement/agreement
+            # participation, removed collaborators, and unrelated departmental
+            # responsibilities are intentionally excluded.
             where_clauses.append(
                 f"""EXISTS (
                     SELECT 1 FROM deals d
-                    JOIN leads dl ON dl.id = d.lead_id AND dl.deleted_at IS NULL
-                    LEFT JOIN buyers db ON db.id = d.assignment_buyer_id
                     WHERE d.lead_id = bq.lead_id
                       AND d.organization_id = bq.organization_id
                       AND (
-                        dl.assigned_representative_id = ANY({ids_param})
-                        OR dl.opportunity_owner_operator_id = ANY({ids_param})
-                        OR d.created_by_operator_id = ANY({ids_param})
-                        OR d.updated_by_operator_id = ANY({ids_param})
-                        OR d.closing_coordinator_operator_id = ANY({ids_param})
-                        OR db.assigned_representative_id = ANY({ids_param})
-                        OR EXISTS (
+                        EXISTS (
                             SELECT 1 FROM deal_responsibilities r
-                            WHERE r.deal_id = d.id AND r.operator_id = ANY({ids_param})
+                            WHERE r.deal_id = d.id
+                              AND r.department = 'dispositions'
+                              AND r.operator_id = ANY({ids_param})
                         )
                         OR EXISTS (
                             SELECT 1 FROM deal_collaborators c
-                            WHERE c.deal_id = d.id AND c.removed_at IS NULL
+                            WHERE c.deal_id = d.id
+                              AND c.removed_at IS NULL
+                              AND c.role = 'dispositions'
                               AND c.operator_id = ANY({ids_param})
-                        )
-                        OR EXISTS (
-                            SELECT 1 FROM relationship_contributions rc
-                            WHERE rc.organization_id = d.organization_id
-                              AND rc.entity_type = 'deal' AND rc.entity_id = d.id
-                              AND rc.operator_id = ANY({ids_param})
-                        )
-                        OR EXISTS (
-                            SELECT 1 FROM deal_buyer_engagements e
-                            WHERE e.deal_id = d.id
-                              AND (e.created_by_operator_id = ANY({ids_param})
-                                   OR e.updated_by_operator_id = ANY({ids_param}))
-                        )
-                        OR EXISTS (
-                            SELECT 1 FROM deal_assignment_agreements a
-                            WHERE a.deal_id = d.id
-                              AND (a.created_by_operator_id = ANY({ids_param})
-                                   OR a.dispatched_by_operator_id = ANY({ids_param})
-                                   OR a.executed_recorded_by_operator_id = ANY({ids_param}))
                         )
                       )
                 )"""

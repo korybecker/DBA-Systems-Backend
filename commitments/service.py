@@ -684,6 +684,295 @@ async def collect_operator_commitments_set(
                 },
             ))
 
+    # ── 8. Phase 5D deal handoffs, transaction tasks, and assignment agreements ──
+    # Canonical open commitments for authorized recipients. Stable commitment
+    # ids (deal_handoff:*, deal_task:*, assignment_agreement:*) prevent
+    # duplicate counters across My Work, Dashboard, Calendar, and Analytics.
+    if entity == "lead" and org and ops:
+        # 8a. Directed pending departmental handoffs.
+        directed_rows = await db.fetch(
+            """
+            SELECT h.id, h.deal_id, h.lead_id, h.department, h.queue_offer,
+                   h.from_operator_id, h.to_operator_id, h.initiated_by_operator_id,
+                   h.request_note, h.created_at,
+                   l.assigned_representative_id AS relationship_owner_id,
+                   l.address AS lead_address
+            FROM deal_handoffs h
+            JOIN leads l ON l.id = h.lead_id AND l.organization_id = h.organization_id
+                        AND l.deleted_at IS NULL
+            WHERE h.organization_id = $1 AND h.status = 'pending'
+              AND h.queue_offer = 0 AND h.to_operator_id = ANY($2::TEXT[])
+            """,
+            org, ops,
+        )
+        for row in directed_rows:
+            dept_label = (
+                "Transaction Coordination" if row["department"] == "transaction_coordination"
+                else "Dispositions"
+            )
+            entries.append(_base_entry(
+                commitment_id=f"deal_handoff:{row['id']}",
+                entity=entity,
+                contact_id=row["lead_id"],
+                canonical_type="deal_handoff",
+                legacy_type="deal_handoff",
+                label=f"Incoming {dept_label} responsibility handoff",
+                responsible_operator_id=row.get("to_operator_id"),
+                deadline=now_dt,
+                created_at=row.get("created_at"),
+                source_entity="deal_handoff",
+                source_record_id=row["id"],
+                detail_href=f"/leads/{row['lead_id']}?dealHandoff={row['id']}",
+                action_url=f"/leads/{row['lead_id']}?dealHandoff={row['id']}",
+                status="pending",
+                immediate=True,
+                relationship_owner_id=row.get("relationship_owner_id"),
+                assigning_operator_id=row.get("initiated_by_operator_id") or row.get("from_operator_id"),
+                evidence={
+                    "handoff_id": row["id"],
+                    "deal_id": row["deal_id"],
+                    "department": row["department"],
+                    "queue_offer": False,
+                    "requires_acceptance": True,
+                },
+                metadata={
+                    "handoff_id": row["id"],
+                    "deal_id": row["deal_id"],
+                    "department": row["department"],
+                    "request_note": row.get("request_note"),
+                    "address": row.get("lead_address"),
+                    "distinct_from_opportunity_handoff": True,
+                },
+            ))
+
+        # 8b. Shared queue handoff offers for eligible live operators.
+        queue_rows = await db.fetch(
+            """
+            SELECT h.id, h.deal_id, h.lead_id, h.department, h.from_operator_id,
+                   h.initiated_by_operator_id, h.request_note, h.created_at,
+                   l.assigned_representative_id AS relationship_owner_id,
+                   l.address AS lead_address,
+                   op.id AS recipient_operator_id
+            FROM deal_handoffs h
+            JOIN leads l ON l.id = h.lead_id AND l.organization_id = h.organization_id
+                        AND l.deleted_at IS NULL
+            CROSS JOIN UNNEST($2::TEXT[]) AS recipient(op_id)
+            JOIN operators op ON op.id = recipient.op_id
+                             AND op.organization_id = h.organization_id
+                             AND op.deleted_at IS NULL AND op.is_active = 1
+            WHERE h.organization_id = $1 AND h.status = 'pending'
+              AND h.queue_offer = 1 AND h.to_operator_id IS NULL
+              AND (
+                op.role = 'admin'
+                OR op.training_required = 0
+                OR (op.training_qualified_at IS NOT NULL
+                    AND COALESCE(op.training_requalification_required, 0) = 0)
+              )
+              AND (
+                (h.department = 'dispositions'
+                 AND (op.role = 'admin' OR op.can_manage_dispositions = 1))
+                OR (h.department = 'transaction_coordination'
+                    AND (op.role = 'admin' OR op.can_coordinate_transactions = 1))
+              )
+            """,
+            org, ops,
+        )
+        for row in queue_rows:
+            dept_label = (
+                "Transaction Coordination" if row["department"] == "transaction_coordination"
+                else "Dispositions"
+            )
+            entries.append(_base_entry(
+                commitment_id=f"deal_handoff:{row['id']}",
+                entity=entity,
+                contact_id=row["lead_id"],
+                canonical_type="deal_handoff",
+                legacy_type="deal_handoff_queue_offer",
+                label=f"Available {dept_label} handoff in shared queue",
+                responsible_operator_id=row.get("recipient_operator_id"),
+                deadline=now_dt,
+                created_at=row.get("created_at"),
+                source_entity="deal_handoff",
+                source_record_id=row["id"],
+                detail_href=f"/leads/{row['lead_id']}?dealHandoff={row['id']}",
+                action_url=f"/leads/{row['lead_id']}?dealHandoff={row['id']}",
+                status="pending",
+                immediate=True,
+                relationship_owner_id=row.get("relationship_owner_id"),
+                assigning_operator_id=row.get("initiated_by_operator_id") or row.get("from_operator_id"),
+                evidence={
+                    "handoff_id": row["id"],
+                    "deal_id": row["deal_id"],
+                    "department": row["department"],
+                    "queue_offer": True,
+                    "requires_claim": True,
+                },
+                metadata={
+                    "handoff_id": row["id"],
+                    "deal_id": row["deal_id"],
+                    "department": row["department"],
+                    "request_note": row.get("request_note"),
+                    "address": row.get("lead_address"),
+                    "distinct_from_opportunity_handoff": True,
+                },
+            ))
+
+        # 8c. Pending structured transaction tasks assigned to an operator or
+        # their accountable department queue (single canonical task id, no N+1).
+        task_rows = await db.fetch(
+            """
+            SELECT t.id, t.deal_id, t.lead_id, t.task_type, t.title,
+                   t.responsible_department, t.responsible_operator_id,
+                   t.due_at, t.created_at, t.created_by_operator_id,
+                   l.assigned_representative_id AS relationship_owner_id,
+                   l.address AS lead_address,
+                   COALESCE(
+                     t.responsible_operator_id,
+                     CASE t.responsible_department
+                       WHEN 'acquisitions' THEN COALESCE(l.opportunity_owner_operator_id, l.assigned_representative_id)
+                       ELSE dr.operator_id
+                     END
+                   ) AS effective_responsible
+            FROM deal_tasks t
+            JOIN deals d ON d.id = t.deal_id AND d.organization_id = t.organization_id
+            JOIN leads l ON l.id = t.lead_id AND l.organization_id = t.organization_id
+                        AND l.deleted_at IS NULL
+            LEFT JOIN deal_responsibilities dr
+              ON dr.deal_id = t.deal_id AND dr.department = t.responsible_department
+            WHERE t.organization_id = $1 AND t.status = 'pending'
+              AND COALESCE(
+                    t.responsible_operator_id,
+                    CASE t.responsible_department
+                      WHEN 'acquisitions' THEN COALESCE(l.opportunity_owner_operator_id, l.assigned_representative_id)
+                      ELSE dr.operator_id
+                    END
+                  ) = ANY($2::TEXT[])
+            """,
+            org, ops,
+        )
+        for row in task_rows:
+            due_dt = _parse_dt(row.get("due_at"))
+            if not due_dt:
+                deadline = now_dt
+                immediate = True
+            else:
+                deadline = due_dt
+                immediate = False
+                if not include_beyond_horizon and deadline > horizon_dt:
+                    continue
+            entries.append(_base_entry(
+                commitment_id=f"deal_task:{row['id']}",
+                entity=entity,
+                contact_id=row["lead_id"],
+                canonical_type="transaction_task",
+                legacy_type=f"transaction_task_{row['task_type']}",
+                label=f"Task: {row['title']}",
+                responsible_operator_id=row.get("effective_responsible"),
+                deadline=deadline,
+                created_at=row.get("created_at"),
+                source_entity="deal_task",
+                source_record_id=row["id"],
+                detail_href=f"/leads/{row['lead_id']}?deal={row['deal_id']}&task={row['id']}",
+                action_url=f"/leads/{row['lead_id']}?deal={row['deal_id']}&task={row['id']}",
+                status="overdue" if (not immediate and deadline < now_dt) else "pending",
+                immediate=immediate,
+                relationship_owner_id=row.get("relationship_owner_id"),
+                assigning_operator_id=row.get("created_by_operator_id"),
+                evidence={
+                    "task_id": row["id"],
+                    "deal_id": row["deal_id"],
+                    "task_type": row["task_type"],
+                    "responsible_department": row.get("responsible_department"),
+                    "responsible_operator_id": row.get("responsible_operator_id"),
+                    "effective_responsible_operator_id": row.get("effective_responsible"),
+                    "due_at": row.get("due_at"),
+                    "completion_requires_evidence": True,
+                    "does_not_establish_closing_or_receipt": True,
+                },
+                metadata={
+                    "task_id": row["id"],
+                    "deal_id": row["deal_id"],
+                    "task_type": row["task_type"],
+                    "responsible_department": row.get("responsible_department"),
+                    "address": row.get("lead_address"),
+                },
+            ))
+
+        # 8d. Dispatched/dispatch-uncertain assignment agreements awaiting
+        # verified execution in the current marketing cycle/selected buyer.
+        agreement_rows = await db.fetch(
+            """
+            SELECT a.id, a.deal_id, a.lead_id, a.buyer_id, a.status,
+                   a.dispatched_at, a.created_at, a.created_by_operator_id,
+                   d.active_marketing_cycle_id, d.assignment_buyer_id,
+                   l.assigned_representative_id AS relationship_owner_id,
+                   l.address AS lead_address,
+                   COALESCE(dr.operator_id, tcr.operator_id) AS effective_responsible
+            FROM deal_assignment_agreements a
+            JOIN deals d ON d.id = a.deal_id AND d.organization_id = a.organization_id
+            JOIN leads l ON l.id = a.lead_id AND l.organization_id = a.organization_id
+                        AND l.deleted_at IS NULL
+            LEFT JOIN deal_responsibilities dr
+              ON dr.deal_id = d.id AND dr.department = 'dispositions'
+            LEFT JOIN deal_responsibilities tcr
+              ON tcr.deal_id = d.id AND tcr.department = 'transaction_coordination'
+            WHERE a.organization_id = $1
+              AND a.status IN ('dispatched', 'dispatch_uncertain')
+              AND COALESCE(a.execution_ignored_reason, '') = ''
+              AND a.buyer_id = d.assignment_buyer_id
+              AND d.stage NOT IN ('closed', 'fell_through')
+              AND (
+                (d.active_marketing_cycle_id IS NULL AND a.marketing_cycle_id IS NULL)
+                OR a.marketing_cycle_id = d.active_marketing_cycle_id
+              )
+              AND COALESCE(dr.operator_id, tcr.operator_id) = ANY($2::TEXT[])
+              AND NOT EXISTS (
+                SELECT 1 FROM deal_assignment_agreements ea
+                WHERE ea.deal_id = d.id AND ea.buyer_id = d.assignment_buyer_id
+                  AND ea.status = 'executed' AND ea.execution_applied = 1
+                  AND (
+                    (d.active_marketing_cycle_id IS NULL AND ea.marketing_cycle_id IS NULL)
+                    OR ea.marketing_cycle_id = d.active_marketing_cycle_id
+                  )
+              )
+            """,
+            org, ops,
+        )
+        for row in agreement_rows:
+            entries.append(_base_entry(
+                commitment_id=f"assignment_agreement:{row['id']}",
+                entity=entity,
+                contact_id=row["lead_id"],
+                canonical_type="assignment_execution",
+                legacy_type="assignment_agreement",
+                label="Assignment agreement awaiting verified execution",
+                responsible_operator_id=row.get("effective_responsible"),
+                deadline=now_dt,
+                created_at=row.get("dispatched_at") or row.get("created_at"),
+                source_entity="deal_assignment_agreement",
+                source_record_id=row["id"],
+                detail_href=f"/leads/{row['lead_id']}?deal={row['deal_id']}",
+                action_url=f"/leads/{row['lead_id']}?deal={row['deal_id']}",
+                status="dispatch_uncertain" if row["status"] == "dispatch_uncertain" else "pending",
+                immediate=True,
+                relationship_owner_id=row.get("relationship_owner_id"),
+                assigning_operator_id=row.get("created_by_operator_id"),
+                evidence={
+                    "agreement_id": row["id"],
+                    "deal_id": row["deal_id"],
+                    "buyer_id": row.get("buyer_id"),
+                    "agreement_status": row["status"],
+                    "verified_execution_required": True,
+                    "dispatch_is_not_execution": True,
+                },
+                metadata={
+                    "agreement_id": row["id"],
+                    "deal_id": row["deal_id"],
+                    "buyer_id": row.get("buyer_id"),
+                    "address": row.get("lead_address"),
+                },
+            ))
+
     return entries
 
 
