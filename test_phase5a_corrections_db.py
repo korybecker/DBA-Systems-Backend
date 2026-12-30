@@ -305,6 +305,7 @@ def test_timeline_sms_identity_without_messages_and_merge_safety(monkeypatch):
             assert f"sms_message:{m_a}" not in ids_b, (
                 "previous known contact's historical message leaked through confirmed merge"
             )
+            assert sum(1 for it in res_b["items"] if it["event_type"] == "sms_conversation_merged") == 1
             # Safe correction from an unknown source remains visible.
             buyer_c = await fx.add_buyer("mergeC", phone="6155557104", owner=rep_a)
             target2 = await fx.add_conversation("mergeTarget2", contact_type="buyer", contact_id=buyer_c, phone="6155557104")
