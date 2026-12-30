@@ -520,8 +520,15 @@ def test_timeline_notes_obligations_deal_redaction_and_timezone(monkeypatch):
             )
             # Make prospect-only the lead owner so deal can_read is granted.
             await conn.execute("UPDATE leads SET assigned_representative_id=$1 WHERE id=$2", prospect_only["operator_id"], lead_id)
+            await conn.execute(
+                "UPDATE leads SET offer_submitted_at=$1, verbal_offer_given_at=$1 WHERE id=$2",
+                _iso_dt(datetime.now(UTC) - timedelta(days=5)), lead_id,
+            )
             svc = ContactTimelineService(conn)
             res = await svc.get_timeline("lead", lead_id, prospect_only, category="deal", limit=20)
+            assert all(it["category"] == "deal" for it in res["items"]), (
+                "category=deal must not return property milestone events"
+            )
             event_items = [it for it in res["items"] if it["event_id"] == f"deal_event:{event_id}"]
             assert len(event_items) == 1
             payload = __import__("json").dumps(event_items[0])
