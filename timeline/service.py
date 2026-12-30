@@ -1208,6 +1208,8 @@ class ContactTimelineService:
             else:
                 summary = "Conversation identity updated"
                 event_type = "sms_conversation_identity_changed"
+            if ev_type == "merged_into_conversation" and is_new and not was_previous:
+                continue  # target conversation's merged_conversation audit covers this event
             actor = _operator_ref(h.get("actor_operator_id"), h.get("actor_name"))
             current_kind = h.get("current_entity_kind")
             current_deleted = h.get("current_deleted_at")
