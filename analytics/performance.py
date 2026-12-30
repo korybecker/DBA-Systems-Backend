@@ -2842,14 +2842,14 @@ class PerformanceAnalyticsService:
                     })
             hist_wl_rows = await self.db.fetch(
                 """
-                SELECT h.id AS history_id, h.deal_id, h.new_operator_id AS operator_id,
+                SELECT DISTINCT ON (h.new_operator_id, h.deal_id)
+                       h.id AS history_id, h.deal_id, h.new_operator_id AS operator_id,
                        h.created_at, h.action
                 FROM deal_responsibility_history h
                 JOIN deals d ON d.id = h.deal_id AND d.organization_id = h.organization_id
                 JOIN leads l ON l.id = d.lead_id AND l.organization_id = h.organization_id
                             AND l.deleted_at IS NULL
                 JOIN operators op ON op.id = h.new_operator_id
-                                  AND op.deleted_at IS NULL AND op.is_active = 1
                                   AND op.organization_id = h.organization_id
                 WHERE h.organization_id = $1 AND h.department = 'dispositions'
                   AND h.new_operator_id = ANY($2::TEXT[])
@@ -2858,12 +2858,19 @@ class PerformanceAnalyticsService:
                     WHERE r.deal_id = h.deal_id AND r.department = 'dispositions'
                       AND r.operator_id = h.new_operator_id
                   )
+                ORDER BY h.new_operator_id, h.deal_id,
+                         CAST(h.created_at AS TIMESTAMPTZ) DESC, h.id DESC
                 """,
                 organization_id, people_ids,
             )
             for row in hist_wl_rows:
                 owner = row.get("operator_id")
                 if owner in workload_counts:
+                    # Metric unit is DISTINCT historical deals per operator;
+                    # repeated transfer rows for the same employee/deal do not
+                    # inflate the count. Inactive/departed employee history is
+                    # preserved (no is_active filter); drilldown evidence is one
+                    # row per supported deal with the latest history source id.
                     workload_counts[owner]["historical_disposition_responsibilities"] += 1
                     add_evidence("historical_disposition_responsibilities", {
                         "operator_id": owner, "occurred_at": row.get("created_at") or phase5d_now,

@@ -368,7 +368,12 @@ def test_calendar_shared_queue_dedup_and_error_surfacing(monkeypatch):
                 payload = res.json()
                 assert payload["commitments"] == []
                 assert payload["commitments_count"] == 0
-                assert "commitment projection unavailable" in (payload["commitments_error"] or "")
+                # Raw internal exception details are never disclosed to employees;
+                # a safe actionable message is returned instead.
+                assert payload["commitments_error"] == (
+                    "Transaction commitments are temporarily unavailable. Please try again."
+                )
+                assert "commitment projection unavailable" not in payload["commitments_error"]
         finally:
             await _cleanup(conn, fx)
             await conn.close()
@@ -529,3 +534,222 @@ def test_analytics_accountability_eligibility_and_real_evidence(monkeypatch):
 
     _run(run())
 
+
+
+def test_calendar_commitment_domain_authorization_self_assignee_team_org(monkeypatch):
+    monkeypatch.setenv("PHASE4_ENABLED", "true")
+    monkeypatch.setenv("PHASE5D_ENABLED", "true")
+
+    async def run():
+        conn = await _connect()
+        await _ensure_118_constraint(conn)
+        fx = await Fixture(conn).setup()
+        try:
+            p = await _prepare_people(conn, fx)
+            admin_user = await _live_user(conn, p["admin"])
+            # Remove prospect domain access from TC owner, manager and dispo
+            # while preserving capabilities and deal responsibilities.
+            await conn.execute(
+                "UPDATE operators SET prospect_dialer_access=0, agent_dialer_access=0 WHERE id=ANY($1::TEXT[])",
+                [p["tc"], p["mgr"], p["dispo"]],
+            )
+            await _set_org_timezone(conn, fx.org_id, "UTC")
+            deal_id, lead_id = await _make_deal(
+                conn, fx, "calauth", lead_owner=p["acq"], opportunity_owner=p["acq"],
+                stage="buyer_interest", released=True,
+            )
+            await _assign_resp(conn, fx, deal_id, lead_id, "dispositions", p["dispo"])
+            await _assign_resp(conn, fx, deal_id, lead_id, "transaction_coordination", p["tc"])
+            now = datetime.now(timezone.utc)
+            # Ordinary prospect-calendar event assigned to restricted TC owner.
+            event_id = f"calauth-event-{fx.tag}"
+            await conn.execute(
+                """
+                INSERT INTO events (
+                    id, lead_id, event_time, status, created_at, updated_at, operator_id,
+                    organization_id, assigned_operator_id, event_purpose,
+                    booked_by_operator_id, booked_at, assigned_by_operator_id
+                ) VALUES ($1,$2,$3,'Pending',$4,$4,$5,$6,$7,'follow_up',$8,$4,$8)
+                """,
+                event_id, lead_id, (now + timedelta(hours=2)).isoformat(),
+                now.isoformat(), p["tc"], fx.org_id, p["tc"], p["acq"],
+            )
+            task_id = f"calauth-task-{fx.tag}"
+            await conn.execute(
+                """
+                INSERT INTO deal_tasks (
+                    id, organization_id, deal_id, lead_id, task_type, title,
+                    responsible_department, responsible_operator_id, due_at,
+                    status, created_by_operator_id, updated_by_operator_id,
+                    created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,'earnest_money','Deal-specific task',
+                          'transaction_coordination',$5,$6,'pending',$7,$7,$8,$8)
+                """,
+                task_id, fx.org_id, deal_id, lead_id, p["tc"],
+                (now + timedelta(hours=2)).isoformat(), p["admin"], now.isoformat(),
+            )
+            # Department-queue task for the no-prospect Dispositions owner.
+            dispo_task_id = f"calauth-dispotask-{fx.tag}"
+            await conn.execute(
+                """
+                INSERT INTO deal_tasks (
+                    id, organization_id, deal_id, lead_id, task_type, title,
+                    responsible_department, responsible_operator_id, due_at,
+                    status, created_by_operator_id, updated_by_operator_id,
+                    created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,'buyer_follow_up','Disposition queue task',
+                          'dispositions',NULL,$5,'pending',$6,$6,$7,$7)
+                """,
+                dispo_task_id, fx.org_id, deal_id, lead_id,
+                (now + timedelta(hours=2)).isoformat(), p["admin"], now.isoformat(),
+            )
+
+            tc_user = await _live_user(conn, p["tc"])
+            mgr_user = await _live_user(conn, p["mgr"])
+            dispo_user = await _live_user(conn, p["dispo"])
+            assert tc_user["prospect_dialer_access"] is False
+            assert mgr_user["prospect_dialer_access"] is False
+            assert dispo_user["prospect_dialer_access"] is False
+
+            # Raw canonical commitments for TC include both ordinary prospect
+            # event commitment and deal-specific task.
+            all_tc_entries = await collect_operator_commitments(
+                conn, entity="lead", organization_id=fx.org_id, operator_id=p["tc"],
+            )
+            ordinary_ids = {
+                c["commitment_id"] for c in all_tc_entries
+                if c["type"] not in {"deal_handoff", "transaction_task", "assignment_execution"}
+            }
+            assert ordinary_ids, all_tc_entries
+            assert any(c["commitment_id"] == f"deal_task:{task_id}" for c in all_tc_entries)
+
+            async def commitments_for(user: dict, **params):
+                app = await _calendar_app(conn, {"user": user})
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    res = await client.get(
+                        "/api/calendar",
+                        params={"year": now.year, "month": now.month, **params},
+                    )
+                    assert res.status_code == 200, res.text
+                    data = res.json()
+                    assert data["commitments_error"] is None
+                    return data["commitments"]
+
+            # Self view (TC, no prospect access): deal task visible, ordinary
+            # prospect commitment suppressed.
+            tc_items = await commitments_for(tc_user)
+            tc_ids = {c["canonical_id"] for c in tc_items}
+            assert f"deal_task:{task_id}" in tc_ids
+            assert not (tc_ids & ordinary_ids)
+            assert all(c["canonical_type"] in {"deal_handoff", "transaction_task", "assignment_execution"} for c in tc_items)
+
+            # Dispositions owner (no prospect access) sees their deal queue task.
+            dispo_items = await commitments_for(dispo_user)
+            assert any(c["canonical_id"] == f"deal_task:{dispo_task_id}" for c in dispo_items)
+            assert all(c["canonical_type"] in {"deal_handoff", "transaction_task", "assignment_execution"} for c in dispo_items)
+
+            # Assignee view (manager selecting direct report) matches self restriction.
+            mgr_assignee_items = await commitments_for(mgr_user, assignee_id=p["tc"])
+            mgr_assignee_ids = {c["canonical_id"] for c in mgr_assignee_items}
+            assert f"deal_task:{task_id}" in mgr_assignee_ids
+            assert not (mgr_assignee_ids & ordinary_ids)
+
+            # Team view (manager scope=all, no prospect access): deal-specific
+            # obligations preserved, ordinary prospect commitments hidden.
+            mgr_team_items = await commitments_for(mgr_user, scope="all")
+            mgr_team_ids = {c["canonical_id"] for c in mgr_team_items}
+            assert f"deal_task:{task_id}" in mgr_team_ids
+            assert not (mgr_team_ids & ordinary_ids)
+            assert all(c["canonical_type"] in {"deal_handoff", "transaction_task", "assignment_execution"} for c in mgr_team_items)
+
+            # Organization view (admin, bypasses domain restrictions): ordinary
+            # prospect commitments remain visible alongside deal-specific ones.
+            admin_items = await commitments_for(admin_user, scope="all")
+            admin_ids = {c["canonical_id"] for c in admin_items}
+            assert f"deal_task:{task_id}" in admin_ids
+            assert admin_ids & ordinary_ids
+        finally:
+            await _cleanup(conn, fx)
+            await conn.close()
+
+    _run(run())
+
+
+def test_historical_disposition_metric_distinct_deals_and_inactive_attribution(monkeypatch):
+    monkeypatch.setenv("PHASE4_ENABLED", "true")
+    monkeypatch.setenv("PHASE5D_ENABLED", "true")
+
+    async def run():
+        conn = await _connect()
+        await _ensure_118_constraint(conn)
+        fx = await Fixture(conn).setup()
+        try:
+            p = await _prepare_people(conn, fx)
+            admin_user = await _live_user(conn, p["admin"])
+            departed = await _add_operator(conn, fx, "cal-hist-departed", manager_id=p["mgr"])
+            await _set_caps(conn, departed, can_manage_dispositions=1)
+            await conn.execute("UPDATE operators SET is_active=0 WHERE id=$1", departed)
+            deal_id, lead_id = await _make_deal(
+                conn, fx, "histdistinct", lead_owner=p["acq"], opportunity_owner=p["acq"],
+                stage="buyer_interest", released=True,
+            )
+            await _assign_resp(conn, fx, deal_id, lead_id, "dispositions", p["other"])
+            # Multiple historical transfer rows for the same employee/deal must
+            # count as one deal for dispo, and inactive/departed employee history
+            # remains attributable for departed.
+            for idx, (op_id, created_at) in enumerate((
+                (p["dispo"], (datetime.now(timezone.utc) - timedelta(days=4)).isoformat()),
+                (p["dispo"], (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()),
+                (departed, (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()),
+            )):
+                await conn.execute(
+                    """
+                    INSERT INTO deal_responsibility_history (
+                        id, organization_id, deal_id, lead_id, department, action,
+                        previous_operator_id, new_operator_id, assignment_source,
+                        changed_by_operator_id, reason, metadata_json, created_at
+                    ) VALUES ($1,$2,$3,$4,'dispositions','reassigned',$5,$6,
+                              'manager_assignment',$7,'repeat history','{}',$8)
+                    """,
+                    f"hist-row-{idx}-{fx.tag}", fx.org_id, deal_id, lead_id,
+                    p["other"], op_id, p["admin"], created_at,
+                )
+
+            perf = await PerformanceAnalyticsService(conn).get_performance(
+                organization_id=fx.org_id,
+                visible_operator_ids=[p["mgr"], p["dispo"], departed, p["other"]],
+                is_admin=False, is_manager=True,
+                **_period_args(),
+            )
+            rows = {r["operator_id"]: r for r in perf["people"]}
+            assert rows[p["dispo"]]["raw_counts"]["historical_disposition_responsibilities"] == 1
+            assert rows[departed]["raw_counts"]["historical_disposition_responsibilities"] == 1
+            assert rows[p["dispo"]]["is_active"] is True
+            assert rows[departed]["is_active"] is False
+
+            analytics_service = PerformanceAnalyticsService(conn)
+            dispo_drill = await analytics_service.drilldown(
+                organization_id=fx.org_id,
+                visible_operator_ids=[p["mgr"], p["dispo"], departed, p["other"]],
+                selected_operator_id=None,
+                metric="historical_disposition_responsibilities",
+                **_period_args(),
+            )
+            dispo_items = [
+                item for item in dispo_drill["items"]
+                if item["operator_id"] == p["dispo"] and item["entity_id"] == deal_id
+            ]
+            assert len(dispo_items) == 1
+            assert dispo_items[0]["source_id"] == f"hist-row-1-{fx.tag}"
+            departed_items = [
+                item for item in dispo_drill["items"]
+                if item["operator_id"] == departed and item["entity_id"] == deal_id
+            ]
+            assert len(departed_items) == 1
+        finally:
+            await _cleanup(conn, fx)
+            await conn.close()
+
+    _run(run())

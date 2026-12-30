@@ -171,8 +171,22 @@ async def get_calendar(
                 operator_ids=[oid for oid in commitment_ops if oid],
                 include_beyond_horizon=True,
             )
+            viewer_has_prospect_access = has_prospect_access(current_user)
+            deal_specific_types = {
+                "deal_handoff", "transaction_task", "assignment_execution",
+            }
             by_canonical: dict[str, dict] = {}
             for c in entries:
+                # Match ordinary Calendar event domain restrictions: callers
+                # without prospect access must not see ordinary prospect
+                # commitments, while authorized deal-specific Phase 5D
+                # obligations (handoffs/tasks/assignment execution) remain
+                # visible to the responsible Dispositions/TC participants.
+                if (
+                    not viewer_has_prospect_access
+                    and c.get("type") not in deal_specific_types
+                ):
+                    continue
                 deadline_raw = c.get("deadline")
                 if not deadline_raw:
                     continue
@@ -221,12 +235,15 @@ async def get_calendar(
             )
             data["commitments"] = commitment_items
             data["commitments_count"] = len(commitment_items)
-    except Exception as exc:
-        # Never silently present a retrieval failure as zero commitments.
+    except Exception:
+        # Never silently present a retrieval failure as zero commitments, and
+        # never return raw internal exception details to employees.
         import logging
         logging.getLogger("app_calendar").exception("Calendar commitment projection failed")
         data["commitments"] = []
         data["commitments_count"] = 0
-        data["commitments_error"] = str(exc) or "Failed to load canonical commitments."
+        data["commitments_error"] = (
+            "Transaction commitments are temporarily unavailable. Please try again."
+        )
 
     return CalendarResponse(**data)
