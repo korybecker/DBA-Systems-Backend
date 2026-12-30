@@ -405,3 +405,304 @@ def test_repeat_handoff_analytics_retarget_vs_new_attempt_and_events():
             await conn.close()
 
     _run(run())
+
+def test_concurrent_inventory_allocation_and_handoff_share_canonical_lock_cap():
+    from core.allocation_lock import acquire_allocation_rep_lock
+    from inventory.eligibility import worked_sql
+
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            rep_a = fx.operator_ids["rep-a"]
+            rep_b = fx.operator_ids["rep-b"]
+            svc = HandoffService(conn)
+            await conn.execute("UPDATE organizations SET default_allocation_cap=1 WHERE id=$1", fx.org_id)
+            # Receiving rep has exactly one remaining unworked allocation slot.
+            handoff_lead = await _make_lead(conn, fx, "raceh", assigned=rep_a,
+                                            opportunity_owner=rep_a, stage="Ingested")
+            create_res = await svc.create_handoff(
+                HandoffCreateRequest(lead_id=handoff_lead, to_operator_id=rep_b),
+                fx.user("rep-a"),
+            )
+            hid = create_res["handoff"]["id"]
+            cold = await _make_lead(conn, fx, "racec", stage="Prospect")
+
+            conn_inv = await _connect()
+            conn_h = await _connect()
+            try:
+                async def inventory_allocate():
+                    async with conn_inv.transaction():
+                        await acquire_allocation_rep_lock(conn_inv, fx.org_id, rep_b)
+                        count = await conn_inv.fetchval(
+                            """
+                            SELECT COUNT(*) FROM work_allocations wa
+                            JOIN leads c ON c.id = wa.entity_id
+                            WHERE wa.entity_type='lead' AND wa.allocated_to_operator_id=$2
+                              AND wa.state='active' AND c.deleted_at IS NULL
+                              AND c.organization_id=$1
+                              AND NOT """ + worked_sql("lead", "c"),
+                            fx.org_id, rep_b,
+                        )
+                        assert count == 0
+                        await asyncio.sleep(0.35)  # hold lock so handoff contends
+                        await conn_inv.execute(
+                            "UPDATE leads SET assigned_representative_id=$1, opportunity_owner_operator_id=$1 WHERE id=$2",
+                            rep_b, cold,
+                        )
+                        await conn_inv.execute(
+                            """
+                            INSERT INTO work_allocations (
+                                id, organization_id, entity_type, entity_id, campaign_list_id,
+                                allocated_to_operator_id, allocated_by_operator_id, method, state, allocated_at
+                            ) VALUES ($1,$2,'lead',$3,NULL,$4,$5,'manager','active',$6)
+                            """,
+                            str(uuid.uuid4()), fx.org_id, cold, rep_b,
+                            fx.operator_ids["mgr"], _iso(datetime.now(UTC)),
+                        )
+                    return "allocated"
+
+                async def handoff_accept():
+                    await asyncio.sleep(0.08)
+                    try:
+                        await HandoffService(conn_h).accept_handoff(hid, fx.user("rep-b"))
+                        return "accepted"
+                    except HandoffConflict:
+                        return "cap_blocked"
+
+                inv_result, handoff_result = await asyncio.gather(inventory_allocate(), handoff_accept())
+                assert inv_result == "allocated"
+                assert handoff_result == "cap_blocked"
+                # Cap never exceeded across independent connections.
+                active_unworked = await conn.fetchval(
+                    """
+                    SELECT COUNT(*) FROM work_allocations wa
+                    JOIN leads c ON c.id = wa.entity_id
+                    WHERE wa.entity_type='lead' AND wa.allocated_to_operator_id=$2
+                      AND wa.state='active' AND c.deleted_at IS NULL
+                      AND c.organization_id=$1
+                      AND NOT """ + worked_sql("lead", "c"),
+                    fx.org_id, rep_b,
+                )
+                assert active_unworked == 1
+                hrow = await conn.fetchrow("SELECT status FROM opportunity_handoffs WHERE id=$1", hid)
+                assert hrow["status"] == "pending"
+                lead_row = await conn.fetchrow("SELECT * FROM leads WHERE id=$1", handoff_lead)
+                assert lead_row["opportunity_owner_operator_id"] == rep_a
+            finally:
+                await conn_inv.close()
+                await conn_h.close()
+        finally:
+            await conn.execute("UPDATE organizations SET default_allocation_cap=100 WHERE id=$1", fx.org_id)
+            await _cleanup(conn, fx)
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_postgres_dispatch_reconciliation_under_authorization_changes_and_concurrency():
+    from documenso.schemas import DraftOfferRequest, SendOfferRequest
+    from documenso.service import OfferError, OfferService
+
+    class FakeGen:
+        def generate_cash_loi(self, **kwargs):
+            return "<html><body>contract</body></html>"
+
+        def generate_pdf_bytes(self, html):
+            return b"%PDF-1.4 mocked"
+
+        def validate_template_source(self, source):
+            return None
+
+        def extract_placeholder_positions(self, pdf):
+            return []
+
+    class FakeDocumenso:
+        def __init__(self, on_send=None, delay=0.0):
+            self.calls = []
+            self.on_send = on_send
+            self.delay = delay
+
+        async def send_contract_for_signature(self, **kwargs):
+            self.calls.append(kwargs)
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            if self.on_send:
+                await self.on_send()
+            return {"document_id": f"env-{len(self.calls)}", "status": "pending", "mock": True}
+
+    class FakeResend:
+        def __init__(self, on_send=None, delay=0.0):
+            self.calls = []
+            self.on_send = on_send
+            self.delay = delay
+
+        async def send_draft_pdf(self, **kwargs):
+            self.calls.append(kwargs)
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            if self.on_send:
+                await self.on_send()
+            return {"id": f"msg-{len(self.calls)}", "status": "SENT", "mock": True}
+
+    async def cleanup_docs(conn, org):
+        await conn.execute(
+            "DELETE FROM document_events WHERE document_id IN (SELECT id FROM documents WHERE organization_id=$1)",
+            org,
+        )
+        await conn.execute("DELETE FROM documents WHERE organization_id=$1", org)
+
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        mut_conn = await _connect()
+        try:
+            rep_a = fx.operator_ids["rep-a"]
+            rep_b = fx.operator_ids["rep-b"]
+            admin = fx.operator_ids["admin"]
+            await conn.execute(
+                "UPDATE operators SET can_send_draft_offers=1, can_send_official_offers=1, prospect_dialer_access=1 WHERE id=$1",
+                rep_a,
+            )
+
+            # 1. Authorization change BEFORE provider dispatch: zero sends, no lead mutation.
+            lead_pre = await _make_lead(conn, fx, "pre", assigned=rep_a,
+                                        opportunity_owner=rep_a, stage="Ingested")
+            await conn.execute("UPDATE leads SET address='100 Correct St', owner_name='John Smith', owner_email='seller@example.com' WHERE id=$1", lead_pre)
+
+            class PreChangeService(OfferService):
+                async def _render_offer_pdf(self, **kwargs):
+                    await mut_conn.execute("UPDATE operators SET can_send_official_offers=0 WHERE id=$1", rep_a)
+                    return b"%PDF-1.4"
+
+            dm_pre = FakeDocumenso()
+            svc_pre = PreChangeService(conn, documenso_svc=dm_pre, generator=FakeGen())
+            req_pre = SendOfferRequest(
+                prospect_or_lead_id=lead_pre, dialer_source="prospects",
+                purchase_price=150000.0, seller_name="John Smith", seller_email="seller@example.com",
+            )
+            with pytest.raises(OfferError) as pre_exc:
+                await svc_pre.send_offer(req_pre, organization_id=fx.org_id, operator_id=rep_a)
+            assert pre_exc.value.status_code == 403
+            assert len(dm_pre.calls) == 0
+            assert await conn.fetchval("SELECT kanban_stage FROM leads WHERE id=$1", lead_pre) == "Ingested"
+            doc_pre = await conn.fetchrow("SELECT status FROM documents WHERE lead_id=$1 ORDER BY created_at DESC LIMIT 1", lead_pre)
+            assert doc_pre["status"] == "dispatch_failed"
+            await conn.execute("UPDATE operators SET can_send_official_offers=1 WHERE id=$1", rep_a)
+
+            # 2. Official dispatch succeeds while permission/ownership change during provider.
+            lead_off = await _make_lead(conn, fx, "off", assigned=rep_a,
+                                        opportunity_owner=rep_a, stage="Ingested")
+            await conn.execute("UPDATE leads SET address='200 Official St', owner_name='John Smith', owner_email='seller@example.com' WHERE id=$1", lead_off)
+            async def mutate_during_official():
+                await mut_conn.execute("UPDATE operators SET can_send_official_offers=0 WHERE id=$1", rep_a)
+                await mut_conn.execute("UPDATE leads SET opportunity_owner_operator_id=$1, assigned_representative_id=$1 WHERE id=$2", rep_b, lead_off)
+            dm = FakeDocumenso(on_send=mutate_during_official)
+            svc = OfferService(conn, documenso_svc=dm, generator=FakeGen())
+            req_off = SendOfferRequest(
+                prospect_or_lead_id=lead_off, dialer_source="prospects",
+                purchase_price=150000.0, seller_name="John Smith", seller_email="seller@example.com",
+            )
+            res = await svc.send_offer(req_off, organization_id=fx.org_id, operator_id=rep_a)
+            assert res["status"] == "success" and len(dm.calls) == 1
+            assert res.get("lead_progressed") is False
+            doc_off = await conn.fetchrow("SELECT * FROM documents WHERE lead_id=$1 ORDER BY created_at DESC LIMIT 1", lead_off)
+            assert doc_off["status"] == "sent"
+            assert doc_off["documenso_document_id"] == "env-1"
+            ev_off = await conn.fetchrow(
+                "SELECT * FROM document_events WHERE document_id=$1 AND event_type='sent'", doc_off["id"]
+            )
+            assert ev_off["actor"] == rep_a and "env-1" in (ev_off.get("meta_json") or "")
+            assert await conn.fetchval("SELECT kanban_stage FROM leads WHERE id=$1", lead_off) == "Ingested"
+            assert await conn.fetchval("SELECT opportunity_owner_operator_id FROM leads WHERE id=$1", lead_off) == rep_b
+            # Retry after successful dispatch: no additional provider sends (authorization now blocks).
+            with pytest.raises(OfferError):
+                await OfferService(conn, documenso_svc=dm, generator=FakeGen()).send_offer(
+                    req_off, organization_id=fx.org_id, operator_id=rep_a
+                )
+            assert len(dm.calls) == 1
+
+            # 3. Draft dispatch succeeds while permission changes during provider.
+            await conn.execute("UPDATE operators SET can_send_draft_offers=1 WHERE id=$1", rep_a)
+            lead_dr = await _make_lead(conn, fx, "dr", assigned=rep_a,
+                                       opportunity_owner=rep_a, stage="Ingested")
+            await conn.execute("UPDATE leads SET address='300 Draft St', owner_name='John Smith', owner_email='seller@example.com' WHERE id=$1", lead_dr)
+            async def mutate_during_draft():
+                await mut_conn.execute("UPDATE operators SET can_send_draft_offers=0 WHERE id=$1", rep_a)
+            rs = FakeResend(on_send=mutate_during_draft)
+            svc_dr = OfferService(conn, generator=FakeGen())
+            svc_dr.resend_svc = rs
+            req_dr = DraftOfferRequest(
+                prospect_or_lead_id=lead_dr, dialer_source="prospects",
+                purchase_price=150000.0, seller_name="John Smith", seller_email="seller@example.com",
+            )
+            res_dr = await svc_dr.send_draft_offer(
+                req_dr, organization_id=fx.org_id, operator_id=rep_a,
+                operator_username=f"rep-a-{fx.tag}",
+            )
+            assert res_dr["status"] == "success" and len(rs.calls) == 1
+            assert res_dr.get("lead_progressed") is False
+            doc_dr = await conn.fetchrow("SELECT * FROM documents WHERE lead_id=$1 ORDER BY created_at DESC LIMIT 1", lead_dr)
+            assert doc_dr["status"] == "draft_sent"
+            ev_dr = await conn.fetchrow(
+                "SELECT * FROM document_events WHERE document_id=$1 AND event_type='draft_sent'", doc_dr["id"]
+            )
+            assert ev_dr["actor"] == rep_a and "msg-1" in (ev_dr.get("meta_json") or "")
+            assert await conn.fetchval("SELECT kanban_stage FROM leads WHERE id=$1", lead_dr) == "Ingested"
+            with pytest.raises(OfferError):
+                await OfferService(conn, generator=FakeGen()).send_draft_offer(
+                    req_dr, organization_id=fx.org_id, operator_id=rep_a,
+                    operator_username=f"rep-a-{fx.tag}",
+                )
+            assert len(rs.calls) == 1
+
+            # 4. Normal successful dispatch + retry: zero additional sends.
+            lead_retry = await _make_lead(conn, fx, "retry", assigned=admin,
+                                          opportunity_owner=admin, stage="Ingested")
+            await conn.execute("UPDATE leads SET address='400 Retry St', owner_name='John Smith', owner_email='seller@example.com' WHERE id=$1", lead_retry)
+            dm_retry = FakeDocumenso()
+            svc_retry = OfferService(conn, documenso_svc=dm_retry, generator=FakeGen())
+            req_retry = SendOfferRequest(
+                prospect_or_lead_id=lead_retry, dialer_source="prospects",
+                purchase_price=150000.0, seller_name="John Smith", seller_email="seller@example.com",
+            )
+            first = await svc_retry.send_offer(req_retry, organization_id=fx.org_id, operator_id=admin)
+            second = await svc_retry.send_offer(req_retry, organization_id=fx.org_id, operator_id=admin)
+            assert first["status"] == "success" and second["status"] == "success"
+            assert len(dm_retry.calls) == 1
+
+            # 5. Concurrent identical dispatch requests: exactly one external send.
+            lead_conc = await _make_lead(conn, fx, "conc", assigned=admin,
+                                         opportunity_owner=admin, stage="Ingested")
+            await conn.execute("UPDATE leads SET address='500 Concurrent St', owner_name='John Smith', owner_email='seller@example.com' WHERE id=$1", lead_conc)
+            conn2 = await _connect()
+            try:
+                shared_dm = FakeDocumenso(delay=0.35)
+                svc_a = OfferService(conn, documenso_svc=shared_dm, generator=FakeGen())
+                svc_b = OfferService(conn2, documenso_svc=shared_dm, generator=FakeGen())
+                req_c = SendOfferRequest(
+                    prospect_or_lead_id=lead_conc, dialer_source="prospects",
+                    purchase_price=150000.0, seller_name="John Smith", seller_email="seller@example.com",
+                )
+                results = await asyncio.gather(
+                    svc_a.send_offer(req_c, organization_id=fx.org_id, operator_id=admin),
+                    svc_b.send_offer(req_c, organization_id=fx.org_id, operator_id=admin),
+                    return_exceptions=True,
+                )
+                successes = [r for r in results if isinstance(r, dict)]
+                conflicts = [r for r in results if isinstance(r, OfferError) and r.status_code == 409]
+                assert len(successes) == 1 and len(conflicts) == 1
+                assert len(shared_dm.calls) == 1
+                doc_c = await conn.fetchrow("SELECT * FROM documents WHERE lead_id=$1 ORDER BY created_at DESC LIMIT 1", lead_conc)
+                assert doc_c["status"] == "sent"
+            finally:
+                await conn2.close()
+        finally:
+            await cleanup_docs(conn, fx.org_id)
+            await mut_conn.close()
+            await _cleanup(conn, fx)
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())

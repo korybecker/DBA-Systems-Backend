@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 # contract type.
 VALID_DOCUMENT_KINDS = frozenset({"draft", "envelope"})
 VALID_DOCUMENT_STATUSES = frozenset({
+    "queued", "dispatching", "dispatch_failed", "dispatch_uncertain",
     "draft_sent", "sent", "viewed", "completed", "declined", "expired", "voided",
 })
 VALID_TEMPLATE_KEYS = frozenset({
@@ -36,7 +37,8 @@ VALID_TEMPLATE_KEYS = frozenset({
     "cash_purchase_agreement",
 })
 VALID_DOCUMENT_EVENT_TYPES = frozenset({
-    "created", "draft_sent", "sent", "viewed",
+    "created", "dispatch_started", "dispatch_failed", "dispatch_uncertain",
+    "dispatch_reconciled", "draft_sent", "sent", "viewed",
     "signed", "completed", "declined", "expired", "voided", "webhook",
 })
 

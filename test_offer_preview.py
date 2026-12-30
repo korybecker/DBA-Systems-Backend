@@ -182,11 +182,11 @@ class MockDB:
             if "AND organization_id" in q and agent.get("organization_id") != params[1]:
                 return None
             return dict(agent)
-        if "SELECT kanban_stage FROM leads WHERE id = $1 AND deleted_at IS NULL FOR UPDATE" in q:
+        if "SELECT kanban_stage, address FROM leads WHERE id = $1 AND deleted_at IS NULL FOR UPDATE" in q:
             lead = self.leads.get(params[0])
             if not lead or lead.get("deleted_at") is not None:
                 return None
-            return {"kanban_stage": lead.get("kanban_stage")}
+            return {"kanban_stage": lead.get("kanban_stage"), "address": lead.get("address")}
         # existing-lead match by owner email/name (agents fallback)
         if "SELECT * FROM leads WHERE (owner_email = $1 OR owner_name = $2)" in q:
             email, name = params[0], params[1]
@@ -336,10 +336,16 @@ class OfferSendDB(MockDB):
                 doc["updated_at"] = params[3]
             return "UPDATE 1"
         if q.startswith("INSERT INTO document_events"):
-            self.document_events.append({
-                "id": params[0], "document_id": params[1], "event_type": params[2],
-                "actor": params[3], "created_at": params[4],
-            })
+            if "meta_json" in q:
+                self.document_events.append({
+                    "id": params[0], "document_id": params[1], "event_type": params[2],
+                    "actor": params[3], "meta_json": params[4], "created_at": params[5],
+                })
+            else:
+                self.document_events.append({
+                    "id": params[0], "document_id": params[1], "event_type": params[2],
+                    "actor": params[3], "created_at": params[4],
+                })
             return "INSERT 0 1"
         if q.startswith("INSERT INTO lead_stage_history"):
             self.lead_stage_history.append({

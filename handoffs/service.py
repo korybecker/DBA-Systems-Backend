@@ -16,6 +16,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from core.allocation_lock import acquire_allocation_rep_lock
 from core.db import transaction
 from core.departments import PRESET_FULL_CYCLE_ACQUISITIONS_REP, PRESETS
 from core.deps import get_scoped_operator_ids
@@ -338,14 +339,12 @@ class HandoffService:
         )
         return bool(row and (row.get("active_call") or row.get("active_reservation")))
 
-    async def _acquire_target_allocation_lock(self, executor, operator_id: Optional[str]) -> None:
-        """Serialize unworked seller ownership transfers with Phase 3
-        allocation for the target representative (same advisory key)."""
-        if not operator_id:
-            return
-        await executor.execute(
-            "SELECT pg_advisory_xact_lock(hashtext($1))", operator_id
-        )
+    async def _acquire_target_allocation_lock(
+        self, executor, operator_id: Optional[str], organization_id: Optional[str]
+    ) -> None:
+        """Serialize ownership transfers with the canonical Phase 3
+        per-representative allocation advisory lock."""
+        await acquire_allocation_rep_lock(executor, organization_id, operator_id)
 
     async def _enforce_unworked_allocation_capacity(
         self,
@@ -1200,7 +1199,7 @@ class HandoffService:
         async with transaction(self.db) as conn:
             # Lock order: target representative advisory lock before the lead
             # row (same order as Phase 3 inventory allocation).
-            await self._acquire_target_allocation_lock(conn, actor_id)
+            await self._acquire_target_allocation_lock(conn, actor_id, org)
             await self._require_actor_eligible(conn, current_user, org)
             lead, handoff = await self._load_for_transition(conn, handoff_id, org)
             if handoff["status"] != "pending":
@@ -1547,7 +1546,7 @@ class HandoffService:
                         else None
                     )
                 )
-                await self._acquire_target_allocation_lock(conn, pre_prev)
+                await self._acquire_target_allocation_lock(conn, pre_prev, org)
             await self._require_actor_eligible(conn, current_user, org)
             lead, handoff = await self._load_for_transition(conn, handoff_id, org)
             if handoff["status"] != "accepted":
@@ -1787,7 +1786,7 @@ class HandoffService:
         notification: dict[str, Any] = {}
         async with transaction(self.db) as conn:
             # Lock order: target representative advisory lock before lead row.
-            await self._acquire_target_allocation_lock(conn, to_operator_id)
+            await self._acquire_target_allocation_lock(conn, to_operator_id, org)
             lead, handoff = await self._load_for_transition(conn, handoff_id, org)
             if handoff["status"] not in ("pending", "accepted"):
                 raise HandoffConflict("Only pending or accepted handoffs can be reassigned.")
@@ -2056,7 +2055,7 @@ class HandoffService:
         org = current_user.get("organization_id")
         actor_id = current_user.get("operator_id")
         async with transaction(self.db) as conn:
-            await self._acquire_target_allocation_lock(conn, actor_id)
+            await self._acquire_target_allocation_lock(conn, actor_id, org)
             await self._require_actor_eligible(conn, current_user, org)
             lead = await self._fetch_lead(conn, lead_id, org, for_update=True)
             if int(lead.get("opportunity_reassignment_required") or 0) == 1:
@@ -2150,7 +2149,7 @@ class HandoffService:
         notification: dict[str, Any] = {}
         async with transaction(self.db) as conn:
             # Lock order: target representative advisory lock before lead row.
-            await self._acquire_target_allocation_lock(conn, data.to_operator_id)
+            await self._acquire_target_allocation_lock(conn, data.to_operator_id, org)
             lead = await self._fetch_lead(conn, lead_id, org, for_update=True)
             if await self._has_active_reservation_or_call(conn, lead):
                 raise HandoffConflict(

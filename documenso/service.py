@@ -1307,7 +1307,7 @@ class OfferService:
                     id, organization_id, lead_id, kind, template_key, title, status,
                     created_by, payload_json, recipient_json, idempotency_key,
                     created_at, updated_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,'queued',$7,$8,$9,$10,$11,$11)
+                ) VALUES ($1,$2,$3,$4,$5,$6,'dispatching',$7,$8,$9,$10,$11,$11)
                 ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
                 RETURNING id
                 """,
@@ -1315,11 +1315,30 @@ class OfferService:
                 created_by, payload_json, recipient_json, idempotency_key, now_iso,
             )
             if inserted is not None:
+                # Fresh row is atomically claimed in 'dispatching' state before
+                # any provider I/O; concurrent identical requests cannot also
+                # claim it and will short-circuit/conflict instead of sending.
                 return str(inserted["id"]), None, None
             existing = await conn.fetchrow(
                 "SELECT id, status, documenso_document_id FROM documents WHERE idempotency_key = $1",
                 idempotency_key,
             )
+            if existing is not None and existing.get("status") == "queued":
+                # Legacy ambiguous queued row: never blindly re-dispatch.
+                await conn.execute(
+                    "UPDATE documents SET status = 'dispatch_uncertain', updated_at = $2 WHERE id = $1 AND status = 'queued'",
+                    existing["id"], now_iso,
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO document_events (id, document_id, event_type, actor, meta_json, created_at)
+                    VALUES ($1,$2,'dispatch_uncertain',$3,$4,$5) ON CONFLICT (id) DO NOTHING
+                    """,
+                    str(uuid.uuid4()), existing["id"], created_by,
+                    _json.dumps({"reason": "legacy_queued_reservation_reused"}),
+                    now_iso,
+                )
+                return str(existing["id"]), "dispatch_uncertain", existing.get("documenso_document_id")
         if existing is None:
             return new_id, None, None
         return (
@@ -1327,6 +1346,224 @@ class OfferService:
             existing.get("status"),
             existing.get("documenso_document_id"),
         )
+
+    async def _record_dispatch_success(
+        self,
+        *,
+        doc_id: str,
+        final_status: str,
+        event_type: str,
+        provider_document_id: Optional[str],
+        actor: Optional[str],
+        provider_metadata: dict,
+        now_iso: str,
+    ) -> None:
+        """Persist a confirmed provider result regardless of subsequent
+        employee authorization/ownership changes (dispatch-result
+        reconciliation is independent from lead progression)."""
+        async with transaction(self.db) as conn:
+            await conn.execute(
+                """
+                UPDATE documents
+                SET status = $2,
+                    documenso_document_id = COALESCE($3, documenso_document_id),
+                    updated_at = $4
+                WHERE id = $1 AND status = 'dispatching'
+                """,
+                doc_id, final_status, provider_document_id, now_iso,
+            )
+            await conn.execute(
+                """
+                INSERT INTO document_events (id, document_id, event_type, actor, meta_json, created_at)
+                VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING
+                """,
+                str(uuid.uuid4()), doc_id, event_type, actor,
+                _json.dumps(provider_metadata, sort_keys=True, default=str), now_iso,
+            )
+
+    async def _record_dispatch_failure(
+        self,
+        *,
+        doc_id: str,
+        actor: Optional[str],
+        error_detail: str,
+        uncertain: bool = False,
+        now_iso: Optional[str] = None,
+    ) -> None:
+        status = "dispatch_uncertain" if uncertain else "dispatch_failed"
+        ts = now_iso or datetime.now(timezone.utc).isoformat()
+        try:
+            async with transaction(self.db) as conn:
+                await conn.execute(
+                    "UPDATE documents SET status = $2, updated_at = $3 WHERE id = $1 AND status = 'dispatching'",
+                    doc_id, status, ts,
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO document_events (id, document_id, event_type, actor, meta_json, created_at)
+                    VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING
+                    """,
+                    str(uuid.uuid4()), doc_id, status, actor,
+                    _json.dumps({"error": str(error_detail)[:1000]}), ts,
+                )
+        except Exception:
+            logger.exception("Failed to persist dispatch failure state for document %s", doc_id)
+
+    async def _progress_lead_after_dispatch(
+        self,
+        *,
+        lead_id: Optional[str],
+        lead_data: dict,
+        organization_id: Optional[str],
+        operator_id: Optional[str],
+        operator_username: Optional[str],
+        action: str,
+        dialer_source: Optional[str],
+        doc_id: str,
+        provider_document_id: Optional[str],
+        purchase_price: float,
+        now_iso: str,
+    ) -> bool:
+        """Authorization-dependent pipeline progression, separate from durable
+        dispatch reconciliation. If authorization/identity changed after the
+        provider accepted the dispatch, record the reconciliation skip and do
+        not mutate the lead."""
+        if not lead_id:
+            return False
+        try:
+            async with transaction(self.db) as conn:
+                lead_lock = await conn.fetchrow(
+                    "SELECT kanban_stage, address FROM leads WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+                    lead_id,
+                )
+                if lead_lock is None:
+                    await conn.execute(
+                        """
+                        INSERT INTO document_events (id, document_id, event_type, actor, meta_json, created_at)
+                        VALUES ($1,$2,'dispatch_reconciled','system:dispatch_reconciliation',$3,$4)
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        str(uuid.uuid4()), doc_id,
+                        _json.dumps({"lead_progressed": False, "reason": "lead_unavailable"}),
+                        now_iso,
+                    )
+                    return False
+                try:
+                    await self._authorize_dispatch_now(
+                        operator_ref=operator_id or operator_username,
+                        organization_id=organization_id,
+                        action=action,
+                        lead_id=lead_id,
+                        agent_id=lead_data.get("agent_id"),
+                        dialer_source=dialer_source,
+                        expected_address=lead_data.get("address"),
+                        executor=conn,
+                    )
+                except OfferError as exc:
+                    await conn.execute(
+                        """
+                        INSERT INTO document_events (id, document_id, event_type, actor, meta_json, created_at)
+                        VALUES ($1,$2,'dispatch_reconciled','system:dispatch_reconciliation',$3,$4)
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        str(uuid.uuid4()), doc_id,
+                        _json.dumps({
+                            "lead_progressed": False,
+                            "reason": "authorization_or_identity_changed_after_provider",
+                            "detail": exc.detail,
+                            "status_code": exc.status_code,
+                        }),
+                        now_iso,
+                    )
+                    return False
+
+                current_stage = lead_lock["kanban_stage"]
+                if action == "draft":
+                    if current_stage in DRAFT_SENT_ADVANCEABLE_STAGES:
+                        await conn.execute(
+                            """
+                            UPDATE leads
+                            SET kanban_stage = 'Draft Sent', draft_sent_at = $1, updated_at = $1
+                            WHERE id = $2 AND deleted_at IS NULL
+                            """,
+                            now_iso, lead_id,
+                        )
+                        await conn.execute(
+                            """
+                            INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                            VALUES ($1, $2, $3, 'Draft Sent', $4, $5)
+                            """,
+                            str(uuid.uuid4()), lead_id, current_stage,
+                            operator_username or operator_id, now_iso,
+                        )
+                        if operator_id:
+                            await record_contribution(
+                                conn,
+                                organization_id=organization_id,
+                                entity_type="lead",
+                                entity_id=lead_id,
+                                lead_id=lead_id,
+                                operator_id=operator_id,
+                                contribution_type="draft_sent",
+                                source_type="document",
+                                source_id=doc_id,
+                                occurred_at=now_iso,
+                                attribution_basis="recorded",
+                                metadata={"source": "draft_offer"},
+                            )
+                    else:
+                        await conn.execute(
+                            """
+                            UPDATE leads SET draft_sent_at = $1, updated_at = $1
+                            WHERE id = $2 AND deleted_at IS NULL
+                            """,
+                            now_iso, lead_id,
+                        )
+                    return True
+
+                # Official envelope: forward-only stage progression.
+                advance_to_offer = bool(
+                    current_stage in STAGE_ORDER
+                    and STAGE_ORDER.index(current_stage) <= STAGE_ORDER.index("Offer Submitted")
+                )
+                if advance_to_offer:
+                    await conn.execute(
+                        """
+                        UPDATE leads
+                        SET kanban_stage = 'Offer Submitted',
+                            updated_at = $1,
+                            documenso_document_id = $2,
+                            offer_price = $3,
+                            offer_sent_at = $1,
+                            offer_submitted_at = COALESCE(offer_submitted_at, $1)
+                        WHERE id = $4 AND deleted_at IS NULL
+                        """,
+                        now_iso, provider_document_id, int(round(purchase_price * 100)), lead_id,
+                    )
+                    if current_stage != "Offer Submitted":
+                        await conn.execute(
+                            """
+                            INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
+                            VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
+                            """,
+                            str(uuid.uuid4()), lead_id, current_stage, operator_id, now_iso,
+                        )
+                else:
+                    await conn.execute(
+                        """
+                        UPDATE leads
+                        SET updated_at = $1,
+                            documenso_document_id = $2,
+                            offer_price = $3,
+                            offer_sent_at = $1,
+                            offer_submitted_at = COALESCE(offer_submitted_at, $1)
+                        WHERE id = $4 AND deleted_at IS NULL
+                        """,
+                        now_iso, provider_document_id, int(round(purchase_price * 100)), lead_id,
+                    )
+                return True
+        except OfferError:
+            return False
 
     async def send_draft_offer(
         self,
@@ -1460,7 +1697,7 @@ class OfferService:
             recipient_json=recipient_json,
             idempotency_key=idempotency_key,
         )
-        if existing_status not in (None, "queued"):
+        if existing_status in ("draft_sent", "sent", "viewed", "completed", "declined", "expired", "voided"):
             # This exact draft was already emailed: reuse the stored dispatch,
             # never send a duplicate.
             return {
@@ -1470,6 +1707,14 @@ class OfferService:
                 "mock": False,
                 "contract_type": contract_type,
             }
+        if existing_status is not None:
+            raise OfferError(
+                status_code=409,
+                detail=(
+                    "A dispatch for these exact draft inputs is already in progress "
+                    "or its outcome is uncertain. Reconcile the existing document before retrying."
+                ),
+            )
 
         pdf_bytes = await self._render_offer_pdf(
             lead_id=lead_id,
@@ -1531,94 +1776,57 @@ class OfferService:
                 pdf_bytes=pdf_bytes,
                 filename=filename,
             )
-        except RuntimeError as e:
+        except Exception as e:
+            await self._record_dispatch_failure(
+                doc_id=doc_id,
+                actor=operator_id or operator_username,
+                error_detail=str(e),
+                now_iso=now.isoformat(),
+            )
             # 502-style surface: the upstream email provider failed. No Documenso
             # side effects exist on this path by construction.
             raise OfferError(status_code=502, detail=str(e))
 
-        # Persist the draft audit marker (lead ratchet) and flip the reserved
-        # document row to draft_sent with its timeline event, all together. The
-        # ratchet only happens after a successful send (never on failure).
-        # The stage/history write mirrors LeadService.mark_draft_sent so the
-        # Marketing path and the lead-detail path cannot drift.
+        # Factual dispatch reconciliation is independent from authorization:
+        # once the provider accepted the email, persist that success regardless
+        # of subsequent permission/ownership changes so retries cannot duplicate.
         now_iso = now.isoformat()
-        async with transaction(self.db) as conn:
-            if lead_id:
-                await self._authorize_dispatch_now(
-                    operator_ref=operator_id or operator_username,
-                    organization_id=organization_id,
-                    action="draft",
-                    lead_id=lead_id,
-                    agent_id=lead_data.get("agent_id"),
-                    dialer_source=req.dialer_source,
-                    expected_address=lead_data.get("address"),
-                    executor=conn,
-                )
-                current = await conn.fetchrow(
-                    "SELECT kanban_stage FROM leads WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
-                    lead_id,
-                )
-                if current is not None and current["kanban_stage"] in DRAFT_SENT_ADVANCEABLE_STAGES:
-                    await conn.execute(
-                        """
-                        UPDATE leads
-                        SET kanban_stage = 'Draft Sent',
-                            draft_sent_at = $1,
-                            updated_at = $1
-                        WHERE id = $2
-                        """,
-                        now_iso, lead_id,
-                    )
-                    await conn.execute(
-                        """
-                        INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
-                        VALUES ($1, $2, $3, 'Draft Sent', $4, $5)
-                        """,
-                        str(uuid.uuid4()), lead_id, current["kanban_stage"],
-                        operator_username or operator_id, now_iso,
-                    )
-                    # Phase 4C: preserve evidence-backed employee draft
-                    # contribution even though legacy stage history stores a
-                    # username. Never attribute to current lead ownership.
-                    if operator_id:
-                        await record_contribution(
-                            conn,
-                            organization_id=organization_id,
-                            entity_type="lead",
-                            entity_id=lead_id,
-                            lead_id=lead_id,
-                            operator_id=operator_id,
-                            contribution_type="draft_sent",
-                            source_type="document",
-                            source_id=doc_id,
-                            occurred_at=now_iso,
-                            attribution_basis="recorded",
-                            metadata={"source": "draft_offer"},
-                        )
-                else:
-                    # Already at Draft Sent or further: refresh the marker only,
-                    # so a re-send never regresses the pipeline.
-                    await conn.execute(
-                        """
-                        UPDATE leads
-                        SET draft_sent_at = $1, updated_at = $1
-                        WHERE id = $2
-                        """,
-                        now_iso, lead_id,
-                    )
-            await conn.execute(
-                "UPDATE documents SET status = $2, updated_at = $3 WHERE id = $1",
-                doc_id, "draft_sent", now_iso,
-            )
-            await conn.execute(
-                "INSERT INTO document_events (id, document_id, event_type, actor, created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO NOTHING",
-                str(uuid.uuid4()), doc_id, "draft_sent", None, now_iso,
-            )
+        provider_message_id = email_res.get("id") or email_res.get("message_id")
+        await self._record_dispatch_success(
+            doc_id=doc_id,
+            final_status="draft_sent",
+            event_type="draft_sent",
+            provider_document_id=None,
+            actor=operator_id or operator_username,
+            provider_metadata={
+                "provider": "resend",
+                "message_id": provider_message_id,
+                "provider_status": email_res.get("status"),
+                "mock": bool(email_res.get("mock")),
+                "recipient": recipient_email,
+            },
+            now_iso=now_iso,
+        )
+        lead_progressed = await self._progress_lead_after_dispatch(
+            lead_id=lead_id,
+            lead_data=lead_data,
+            organization_id=organization_id,
+            operator_id=operator_id,
+            operator_username=operator_username,
+            action="draft",
+            dialer_source=req.dialer_source,
+            doc_id=doc_id,
+            provider_document_id=None,
+            purchase_price=req.purchase_price,
+            now_iso=now_iso,
+        )
 
         return {
             "status": "success",
             "lead_id": lead_id,
             "draft_sent_to": recipient_email,
+            "message_id": provider_message_id,
+            "lead_progressed": lead_progressed,
             # True when the server has no Resend API key configured — the "send"
             # was log-only and no real email left the building. The UI must say so.
             "mock": bool(email_res.get("mock")),
@@ -1697,15 +1905,24 @@ class OfferService:
 
         # Revalidate live authorization before reserving a dispatch record or
         # mutating any linked lead/document state.
-        await self._authorize_dispatch_now(
-            operator_ref=operator_id,
-            organization_id=organization_id,
-            action="official",
-            lead_id=lead_id,
-            agent_id=lead_data.get("agent_id"),
-            dialer_source=req.dialer_source,
-            expected_address=lead_data.get("address") if lead_id else None,
-        )
+        try:
+            await self._authorize_dispatch_now(
+                operator_ref=operator_id or operator_username,
+                organization_id=organization_id,
+                action="draft",
+                lead_id=lead_id,
+                agent_id=lead_data.get("agent_id"),
+                dialer_source=req.dialer_source,
+                expected_address=lead_data.get("address") if lead_id else None,
+            )
+        except OfferError as exc:
+            await self._record_dispatch_failure(
+                doc_id=doc_id,
+                actor=operator_id or operator_username,
+                error_detail=exc.detail,
+                now_iso=now.isoformat(),
+            )
+            raise
 
         doc_id, existing_status, existing_envelope = await self._reserve_document_dispatch(
             organization_id=organization_id,
@@ -1718,7 +1935,7 @@ class OfferService:
             recipient_json=recipient_json,
             idempotency_key=idempotency_key,
         )
-        if existing_status not in (None, "queued"):
+        if existing_status in ("sent", "draft_sent", "viewed", "completed", "declined", "expired", "voided"):
             # This exact offer was already dispatched: reuse the stored envelope,
             # never create a second one.
             return {
@@ -1728,6 +1945,14 @@ class OfferService:
                 "mock": False,
                 "contract_type": contract_type,
             }
+        if existing_status is not None:
+            raise OfferError(
+                status_code=409,
+                detail=(
+                    "A dispatch for these exact offer inputs is already in progress "
+                    "or its outcome is uncertain. Reconcile the existing document before retrying."
+                ),
+            )
 
         pdf_bytes = await self._render_offer_pdf(
             lead_id=lead_id,
@@ -1751,109 +1976,89 @@ class OfferService:
         )
 
         # Revalidate live authorization immediately before provider dispatch.
-        await self._authorize_dispatch_now(
-            operator_ref=operator_id,
-            organization_id=organization_id,
-            action="official",
-            lead_id=lead_id,
-            agent_id=lead_data.get("agent_id"),
-            dialer_source=req.dialer_source,
-            expected_address=lead_data.get("address") if lead_id else None,
-        )
+        try:
+            await self._authorize_dispatch_now(
+                operator_ref=operator_id,
+                organization_id=organization_id,
+                action="official",
+                lead_id=lead_id,
+                agent_id=lead_data.get("agent_id"),
+                dialer_source=req.dialer_source,
+                expected_address=lead_data.get("address") if lead_id else None,
+            )
+        except OfferError as exc:
+            await self._record_dispatch_failure(
+                doc_id=doc_id,
+                actor=operator_id,
+                error_detail=exc.detail,
+                now_iso=now_iso,
+            )
+            raise
 
         # Map the separated party variables explicitly — no overloaded recipient_*.
         # Agent data reaches Documenso only when the flag is set.
-        documenso_res = await self.documenso_svc.send_contract_for_signature(
-            pdf_bytes=pdf_bytes,
-            lead_id=lead_id or "",
-            seller_name=req.seller_name,
-            seller_email=req.seller_email,
-            agent_name=req.agent_name if effective_agent_signature else None,
-            agent_email=req.agent_email if effective_agent_signature else None,
-            require_agent_signature=effective_agent_signature,
-            placeholder_positions=placeholder_positions
-        )
+        try:
+            documenso_res = await self.documenso_svc.send_contract_for_signature(
+                pdf_bytes=pdf_bytes,
+                lead_id=lead_id or "",
+                seller_name=req.seller_name,
+                seller_email=req.seller_email,
+                agent_name=req.agent_name if effective_agent_signature else None,
+                agent_email=req.agent_email if effective_agent_signature else None,
+                require_agent_signature=effective_agent_signature,
+                placeholder_positions=placeholder_positions
+            )
+        except Exception as e:
+            await self._record_dispatch_failure(
+                doc_id=doc_id,
+                actor=operator_id,
+                error_detail=str(e),
+                now_iso=now_iso,
+            )
+            raise OfferError(status_code=502, detail=str(e))
+
         document_id = documenso_res["document_id"]
 
-        # Commit lead state, funnel audit, and the reserved document row's
-        # dispatch metadata together. The offer cannot be generated without
-        # being submitted, so the lead skips the removed 'Offer Generated' stage
-        # and lands directly on 'Offer Submitted'. offer_submitted_at is a
-        # COALESCE ratchet: a re-sent envelope never moves the original
-        # submission timestamp. Manual-entry docs (lead_id None) skip the
-        # lead/stage writes entirely.
-        async with transaction(self.db) as conn:
-            if lead_id:
-                # Final in-transaction revalidation + row lock: concurrent
-                # revocation/reassignment/address changes cannot advance the
-                # wrong lead or regress an advanced/terminal pipeline stage.
-                await self._authorize_dispatch_now(
-                    operator_ref=operator_id,
-                    organization_id=organization_id,
-                    action="official",
-                    lead_id=lead_id,
-                    agent_id=lead_data.get("agent_id"),
-                    dialer_source=req.dialer_source,
-                    expected_address=lead_data.get("address"),
-                    executor=conn,
-                )
-                lead_lock = await conn.fetchrow(
-                    "SELECT kanban_stage FROM leads WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
-                    lead_id,
-                )
-                if lead_lock is None:
-                    raise OfferError(
-                        status_code=403,
-                        detail="Linked opportunity is no longer available for offer dispatch.",
-                    )
-                current_stage = lead_lock["kanban_stage"]
-                advance_to_offer = bool(
-                    current_stage in STAGE_ORDER
-                    and STAGE_ORDER.index(current_stage) <= STAGE_ORDER.index("Offer Submitted")
-                )
-
-                if advance_to_offer:
-                    await conn.execute("""
-                        UPDATE leads
-                        SET kanban_stage = 'Offer Submitted',
-                            updated_at = $1,
-                            documenso_document_id = $2,
-                            offer_price = $3,
-                            offer_sent_at = $1,
-                            offer_submitted_at = COALESCE(offer_submitted_at, $1)
-                        WHERE id = $4
-                    """, now_iso, document_id, int(round(req.purchase_price * 100)), lead_id)
-                    if current_stage != "Offer Submitted":
-                        await conn.execute("""
-                            INSERT INTO lead_stage_history (id, lead_id, from_stage, to_stage, operator_id, changed_at)
-                            VALUES ($1, $2, $3, 'Offer Submitted', $4, $5)
-                        """, str(uuid.uuid4()), lead_id, current_stage, operator_id, now_iso)
-                else:
-                    # Advanced/terminal stage (e.g. Under Contract, Sent to
-                    # Buyers) or non-canonical stage: never regress.
-                    await conn.execute("""
-                        UPDATE leads
-                        SET updated_at = $1,
-                            documenso_document_id = $2,
-                            offer_price = $3,
-                            offer_sent_at = $1,
-                            offer_submitted_at = COALESCE(offer_submitted_at, $1)
-                        WHERE id = $4
-                    """, now_iso, document_id, int(round(req.purchase_price * 100)), lead_id)
-
-            await conn.execute(
-                "UPDATE documents SET status = $2, documenso_document_id = $3, updated_at = $4 WHERE id = $1",
-                doc_id, "sent", document_id, now_iso,
-            )
-            await conn.execute(
-                "INSERT INTO document_events (id, document_id, event_type, actor, created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO NOTHING",
-                str(uuid.uuid4()), doc_id, "sent", operator_id, now_iso,
-            )
+        # Factual dispatch reconciliation: once Documenso accepted the envelope,
+        # persist that result and provider metadata regardless of subsequent
+        # permission/ownership/training/address changes so retries short-circuit
+        # and cannot duplicate the signature envelope.
+        await self._record_dispatch_success(
+            doc_id=doc_id,
+            final_status="sent",
+            event_type="sent",
+            provider_document_id=document_id,
+            actor=operator_id,
+            provider_metadata={
+                "provider": "documenso",
+                "provider_document_id": document_id,
+                "provider_status": documenso_res.get("status"),
+                "mock": bool(documenso_res.get("mock")),
+            },
+            now_iso=now_iso,
+        )
+        # Authorization-dependent lead progression is separate. Changes during
+        # provider processing skip progression rather than rolling back the
+        # recorded dispatch or advancing the wrong opportunity.
+        lead_progressed = await self._progress_lead_after_dispatch(
+            lead_id=lead_id,
+            lead_data=lead_data,
+            organization_id=organization_id,
+            operator_id=operator_id,
+            operator_username=None,
+            action="official",
+            dialer_source=req.dialer_source,
+            doc_id=doc_id,
+            provider_document_id=document_id,
+            purchase_price=req.purchase_price,
+            now_iso=now_iso,
+        )
 
         return {
             "status": "success",
             "lead_id": lead_id,
             "document_id": document_id,
+            "lead_progressed": lead_progressed,
             # True when the server has no real Documenso API key — the envelope was
             # log-only and no real signature request email was dispatched.
             "mock": bool(documenso_res.get("mock")),
