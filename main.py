@@ -417,6 +417,8 @@ from commitments.router import router as commitments_router
 app.include_router(commitments_router)
 from handoffs.router import router as handoffs_router
 app.include_router(handoffs_router)
+from deal_workflow.router import router as deal_workflow_router
+app.include_router(deal_workflow_router)
 
 @app.get("/")
 async def root():

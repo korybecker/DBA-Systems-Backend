@@ -303,6 +303,16 @@ async def get_me(
         "receives_inbound_calls": bool(profile.get("receives_inbound_calls", 0)),
         "can_send_draft_offers": bool(profile.get("can_send_draft_offers", 0)),
         "can_send_official_offers": bool(profile.get("can_send_official_offers", 0)),
+        "can_manage_dispositions": bool(profile.get("can_manage_dispositions", 0)),
+        "can_prepare_buyer_marketing": bool(profile.get("can_prepare_buyer_marketing", 0)),
+        "can_approve_buyer_marketing": bool(profile.get("can_approve_buyer_marketing", 0)),
+        "can_dispatch_assignment_agreements": bool(profile.get("can_dispatch_assignment_agreements", 0)),
+        "can_execute_assignment": bool(profile.get("can_execute_assignment", 0)),
+        "can_coordinate_transactions": bool(profile.get("can_coordinate_transactions", 0)),
+        "can_close_transactions": bool(profile.get("can_close_transactions", 0)),
+        "can_view_deal_financials": bool(profile.get("can_view_deal_financials", 0)),
+        "can_manage_deal_financials": bool(profile.get("can_manage_deal_financials", 0)),
+        "can_manage_deal_corrections": bool(profile.get("can_manage_deal_corrections", 0)),
         # Read-only demo organization flag (drives frontend demo-mode UI and
         # mirrors core.deps.require_not_demo on the backend).
         "is_demo": bool(profile.get("organization_is_demo", 0)),

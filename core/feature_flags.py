@@ -44,6 +44,15 @@ def phase4_enabled() -> bool:
     return _env_bool("PHASE4_ENABLED", False)
 
 
+def phase5d_enabled() -> bool:
+    """Phase 5D interdepartmental handoffs, dispositions and coordination.
+
+    Off by default so deploying code and migration 117 preserves Phase 5C
+    deal/marketing workflow behavior until explicitly enabled.
+    """
+    return _env_bool("PHASE5D_ENABLED", False)
+
+
 def phase3_flags() -> dict:
     return {
         "inventory_allocation": inventory_allocation_enabled(),
@@ -53,4 +62,4 @@ def phase3_flags() -> dict:
 
 
 def phase4_flags() -> dict:
-    return {"phase4": phase4_enabled()}
+    return {"phase4": phase4_enabled(), "phase5d": phase5d_enabled()}

@@ -215,6 +215,27 @@ def _deal_public(row: dict[str, Any], receipts: list[dict[str, Any]], perms: Dea
         "updated_by_operator_id": row.get("updated_by_operator_id"),
         "created_at": row.get("deal_created_at") or row.get("created_at"),
         "updated_at": row.get("deal_updated_at") or row.get("updated_at"),
+        # Phase 5D workflow state fields (additive; available when present).
+        "ready_for_dispositions_at": row.get("ready_for_dispositions_at"),
+        "ready_for_dispositions_by_operator_id": row.get("ready_for_dispositions_by_operator_id"),
+        "ready_for_dispositions_note": row.get("ready_for_dispositions_note"),
+        "ready_for_marketing_at": row.get("ready_for_marketing_at"),
+        "contract_execution_evidence_type": row.get("contract_execution_evidence_type"),
+        "contract_execution_evidence_document_id": row.get("contract_execution_evidence_document_id"),
+        "contract_execution_evidence_reference": row.get("contract_execution_evidence_reference"),
+        "external_contract_executed_at": row.get("external_contract_executed_at"),
+        "stalled_at": row.get("stalled_at"),
+        "stalled_reason": row.get("stalled_reason"),
+        "stalled_follow_up_at": row.get("stalled_follow_up_at"),
+        "marketing_renewal_count": int(row.get("marketing_renewal_count") or 0),
+        "closing_responsibility_exception_reason": row.get("closing_responsibility_exception_reason"),
+        "closing_responsibility_exception_by_operator_id": row.get("closing_responsibility_exception_by_operator_id"),
+        "closing_responsibility_exception_at": row.get("closing_responsibility_exception_at"),
+        "assignment_execution_evidence_type": row.get("assignment_execution_evidence_type"),
+        "assignment_execution_evidence_document_id": row.get("assignment_execution_evidence_document_id"),
+        "assignment_execution_evidence_reference": row.get("assignment_execution_evidence_reference"),
+        "assignment_execution_evidence_recorded_by_operator_id": row.get("assignment_execution_evidence_recorded_by_operator_id"),
+        "assignment_execution_evidence_recorded_at": row.get("assignment_execution_evidence_recorded_at"),
     }
     out.update(_deal_financials(row, receipts))
     return redact_deal_public(out, perms)
@@ -313,6 +334,9 @@ async def _deal_context(conn: Any, organization_id: str, lead_id: str, existing:
         "contributor_ids": [],
         "engagement_creator_ids": [],
         "assignment_performer_ids": [],
+        "disposition_owner_id": None,
+        "tc_owner_id": None,
+        "collaborator_ids": [],
     }
     if existing:
         context.update({
@@ -324,6 +348,27 @@ async def _deal_context(conn: Any, organization_id: str, lead_id: str, existing:
             "assignment_buyer_owner_id": existing.get("assignment_buyer_owner_id"),
         })
         deal_id = existing.get("id")
+        resp_rows = await conn.fetch(
+            """
+            SELECT department, operator_id
+            FROM deal_responsibilities
+            WHERE deal_id = $1 AND operator_id IS NOT NULL
+            """,
+            deal_id,
+        )
+        for rr in resp_rows:
+            if rr["department"] == "dispositions":
+                context["disposition_owner_id"] = rr["operator_id"]
+            elif rr["department"] == "transaction_coordination":
+                context["tc_owner_id"] = rr["operator_id"]
+        collab_rows = await conn.fetch(
+            """
+            SELECT operator_id FROM deal_collaborators
+            WHERE deal_id = $1 AND removed_at IS NULL
+            """,
+            deal_id,
+        )
+        context["collaborator_ids"] = [r["operator_id"] for r in collab_rows]
         contrib_rows = await conn.fetch(
             """
             SELECT DISTINCT operator_id FROM relationship_contributions
@@ -489,7 +534,16 @@ class DealService:
     ) -> dict[str, Any]:
         scope = await resolve_deal_scope(self.db, current_user)
         if not scope.get("internal") and not scope["is_admin"]:
-            if not (scope["has_prospect"] or scope["has_buyer"]):
+            phase5d_cap = any(
+                scope.get(k) for k in (
+                    "can_manage_dispositions", "can_coordinate_transactions",
+                    "can_approve_buyer_marketing", "can_prepare_buyer_marketing",
+                    "can_close_transactions", "can_view_deal_financials",
+                    "can_manage_deal_financials", "can_execute_assignment",
+                    "can_dispatch_assignment_agreements",
+                )
+            )
+            if not (scope["has_prospect"] or scope["has_buyer"] or phase5d_cap):
                 raise DealForbiddenError("Deal access requires prospect or buyer domain access.")
         per_page = max(1, min(100, int(per_page or 25)))
         page = max(1, int(page or 1))
@@ -527,6 +581,12 @@ class DealService:
                     OR EXISTS (SELECT 1 FROM buyers b2
                                WHERE b2.id = d.assignment_buyer_id
                                  AND b2.assigned_representative_id = ANY(${idx}::TEXT[]))
+                    OR EXISTS (SELECT 1 FROM deal_responsibilities dr
+                               WHERE dr.deal_id = d.id
+                                 AND dr.operator_id = ANY(${idx}::TEXT[]))
+                    OR EXISTS (SELECT 1 FROM deal_collaborators dc
+                               WHERE dc.deal_id = d.id AND dc.removed_at IS NULL
+                                 AND dc.operator_id = ANY(${idx}::TEXT[]))
                 )
             """
         base_where = """
@@ -577,6 +637,12 @@ class DealService:
                          FROM deal_events de WHERE de.deal_id = d.id
                            AND de.event_type IN ('assignment_signed','closed')
                            AND COALESCE(de.performed_by_operator_id, de.actor_operator_id) IS NOT NULL) AS assignment_performer_ids,
+                   (SELECT operator_id FROM deal_responsibilities dr
+                     WHERE dr.deal_id = d.id AND dr.department = 'dispositions' LIMIT 1) AS disposition_owner_id,
+                   (SELECT operator_id FROM deal_responsibilities dr
+                     WHERE dr.deal_id = d.id AND dr.department = 'transaction_coordination' LIMIT 1) AS tc_owner_id,
+                   COALESCE((SELECT ARRAY_AGG(dc.operator_id) FROM deal_collaborators dc
+                     WHERE dc.deal_id = d.id AND dc.removed_at IS NULL), ARRAY[]::TEXT[]) AS collaborator_ids,
                    COALESCE((SELECT SUM(r.amount_cents) FROM deal_receipts r WHERE r.deal_id = d.id AND r.status = 'active'), 0) AS receipts_sum_cents,
                    (SELECT COUNT(*) FROM deal_receipts r WHERE r.deal_id = d.id AND r.status = 'active') AS receipts_count,
                    (SELECT MAX(r.received_at) FROM deal_receipts r WHERE r.deal_id = d.id AND r.status = 'active') AS latest_receipt_at,
@@ -622,6 +688,9 @@ class DealService:
                 "contributor_ids": r.get("contributor_ids") or [],
                 "engagement_creator_ids": r.get("engagement_creator_ids") or [],
                 "assignment_performer_ids": r.get("assignment_performer_ids") or [],
+                "disposition_owner_id": r.get("disposition_owner_id"),
+                "tc_owner_id": r.get("tc_owner_id"),
+                "collaborator_ids": r.get("collaborator_ids") or [],
             }
             perms = permissions_for_scope(scope, context)
             # Avoid exposing rows with a forged scope mismatch.

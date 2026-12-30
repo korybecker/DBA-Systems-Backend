@@ -236,6 +236,56 @@ async def _assert_head_schema(dsn: str) -> None:
         assert integrity_cols == {
             "retargeted_from_handoff_id", "appointment_transferred_on_accept"
         }, integrity_cols
+        # Migration 117 — Phase 5D departmental responsibility and handoffs.
+        phase5d_tables = {
+            row["table_name"]
+            for row in await conn.fetch(
+                """
+                SELECT table_name FROM information_schema.tables
+                WHERE table_schema = 'public'
+                  AND table_name IN (
+                    'deal_responsibilities', 'deal_handoffs', 'deal_handoff_events',
+                    'deal_responsibility_history', 'deal_collaborators'
+                  )
+                """
+            )
+        }
+        assert phase5d_tables == {
+            "deal_responsibilities", "deal_handoffs", "deal_handoff_events",
+            "deal_responsibility_history", "deal_collaborators",
+        }, phase5d_tables
+        phase5d_idx = {
+            row["indexname"]
+            for row in await conn.fetch(
+                """
+                SELECT indexname FROM pg_indexes
+                WHERE tablename = 'deal_handoffs'
+                  AND indexname IN (
+                    'uq_deal_handoffs_one_pending', 'uq_deal_handoffs_idempotency'
+                  )
+                """
+            )
+        }
+        assert phase5d_idx == {
+            "uq_deal_handoffs_one_pending", "uq_deal_handoffs_idempotency",
+        }, phase5d_idx
+        phase5d_caps = {
+            row["column_name"]
+            for row in await conn.fetch(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_name = 'operators'
+                  AND column_name IN (
+                    'can_manage_dispositions', 'can_prepare_buyer_marketing',
+                    'can_approve_buyer_marketing', 'can_dispatch_assignment_agreements',
+                    'can_execute_assignment', 'can_coordinate_transactions',
+                    'can_close_transactions', 'can_view_deal_financials',
+                    'can_manage_deal_financials', 'can_manage_deal_corrections'
+                  )
+                """
+            )
+        }
+        assert len(phase5d_caps) == 10, phase5d_caps
     finally:
         await conn.close()
 
@@ -298,7 +348,7 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
 
         await init_database(max_migration_version=110)
         applied_110 = await _applied_versions(upgrade_dsn)
-        if 111 in applied_110 or 112 in applied_110 or 113 in applied_110 or 114 in applied_110 or 115 in applied_110 or 116 in applied_110:
+        if any(v in applied_110 for v in (111, 112, 113, 114, 115, 116, 117)):
             raise SystemExit("Upgrade bootstrap applied post-110 migrations too early.")
         conn = await _connect(upgrade_dsn)
         try:
@@ -313,9 +363,9 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
 
         await init_database()  # upgrade 110 -> current head
         applied_head = await _verify_head(upgrade_dsn, expected, "upgrade database")
-        if applied_head - applied_110 != {111, 112, 113, 114, 115, 116}:
+        if applied_head - applied_110 != {111, 112, 113, 114, 115, 116, 117}:
             raise SystemExit(
-                f"Upgrade delta expected {{111, 112, 113, 114, 115, 116}}, got {sorted(applied_head - applied_110)}"
+                f"Upgrade delta expected {{111, 112, 113, 114, 115, 116, 117}}, got {sorted(applied_head - applied_110)}"
             )
     finally:
         if previous_dsn is None:
@@ -332,8 +382,8 @@ async def main() -> None:
     target_dsn = _require_ci_safety()
     expected = _expected_migration_versions()
     expected_head = max(expected)
-    if expected_head != 116:
-        raise SystemExit(f"Expected migration head 116, discovered {expected_head}.")
+    if expected_head != 117:
+        raise SystemExit(f"Expected migration head 117, discovered {expected_head}.")
     await _fresh_bootstrap(target_dsn, expected)
     await _upgrade_bootstrap(target_dsn, expected)
     print(f"CI test database bootstrap verified: migrations={len(expected)} head={expected_head}")
