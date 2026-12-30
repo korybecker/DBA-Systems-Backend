@@ -100,7 +100,7 @@ async def _applied_versions(dsn: str) -> set[int]:
         await conn.close()
 
 
-async def _assert_migration_112_schema(dsn: str) -> None:
+async def _assert_head_schema(dsn: str) -> None:
     conn = await _connect(dsn)
     try:
         columns = {
@@ -129,6 +129,54 @@ async def _assert_migration_112_schema(dsn: str) -> None:
         assert indexes == {
             "uq_deal_receipts_idempotency", "uq_deal_events_idempotency"
         }, indexes
+        # Migration 113 — Phase 5C opportunity responsibility and handoffs.
+        lead_columns = {
+            row["column_name"]
+            for row in await conn.fetch(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_name = 'leads'
+                  AND column_name = 'opportunity_owner_operator_id'
+                """
+            )
+        }
+        assert lead_columns == {"opportunity_owner_operator_id"}, lead_columns
+        handoff_tables = {
+            row["table_name"]
+            for row in await conn.fetch(
+                """
+                SELECT table_name FROM information_schema.tables
+                WHERE table_schema = 'public'
+                  AND table_name IN (
+                    'opportunity_handoffs',
+                    'opportunity_handoff_events',
+                    'lead_opportunity_responsibility_history'
+                  )
+                """
+            )
+        }
+        assert handoff_tables == {
+            "opportunity_handoffs",
+            "opportunity_handoff_events",
+            "lead_opportunity_responsibility_history",
+        }, handoff_tables
+        handoff_indexes = {
+            row["indexname"]
+            for row in await conn.fetch(
+                """
+                SELECT indexname FROM pg_indexes
+                WHERE tablename = 'opportunity_handoffs'
+                  AND indexname IN (
+                    'uq_opportunity_handoffs_one_pending',
+                    'uq_opportunity_handoffs_idempotency'
+                  )
+                """
+            )
+        }
+        assert handoff_indexes == {
+            "uq_opportunity_handoffs_one_pending",
+            "uq_opportunity_handoffs_idempotency",
+        }, handoff_indexes
     finally:
         await conn.close()
 
@@ -141,7 +189,7 @@ async def _verify_head(dsn: str, expected: set[int], label: str) -> set[int]:
     head = max(expected)
     if max(applied) != head:
         raise SystemExit(f"{label}: applied head {max(applied)} != expected {head}")
-    await _assert_migration_112_schema(dsn)
+    await _assert_head_schema(dsn)
     print(f"{label}: migrations applied={len(applied)} head={head}")
     return applied
 
@@ -191,7 +239,7 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
 
         await init_database(max_migration_version=110)
         applied_110 = await _applied_versions(upgrade_dsn)
-        if 111 in applied_110 or 112 in applied_110:
+        if 111 in applied_110 or 112 in applied_110 or 113 in applied_110:
             raise SystemExit("Upgrade bootstrap applied post-110 migrations too early.")
         conn = await _connect(upgrade_dsn)
         try:
@@ -206,9 +254,9 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
 
         await init_database()  # upgrade 110 -> current head
         applied_head = await _verify_head(upgrade_dsn, expected, "upgrade database")
-        if applied_head - applied_110 != {111, 112}:
+        if applied_head - applied_110 != {111, 112, 113}:
             raise SystemExit(
-                f"Upgrade delta expected {{111, 112}}, got {sorted(applied_head - applied_110)}"
+                f"Upgrade delta expected {{111, 112, 113}}, got {sorted(applied_head - applied_110)}"
             )
     finally:
         if previous_dsn is None:
@@ -225,8 +273,8 @@ async def main() -> None:
     target_dsn = _require_ci_safety()
     expected = _expected_migration_versions()
     expected_head = max(expected)
-    if expected_head != 112:
-        raise SystemExit(f"Expected migration head 112, discovered {expected_head}.")
+    if expected_head != 113:
+        raise SystemExit(f"Expected migration head 113, discovered {expected_head}.")
     await _fresh_bootstrap(target_dsn, expected)
     await _upgrade_bootstrap(target_dsn, expected)
     print(f"CI test database bootstrap verified: migrations={len(expected)} head={expected_head}")

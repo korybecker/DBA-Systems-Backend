@@ -1139,6 +1139,20 @@ async def update_lead_stage(
     - Nullifies timestamps when moving backwards in the pipeline
     """
     service = LeadService(get_db(request))
+    # Validate vocabulary before any DB read so an invalid stage is a pure
+    # 400 request-shape rejection (existing contract).
+    if data.kanban_stage not in VALID_KANBAN_STAGES:
+        valid_stages = ", ".join(sorted(VALID_KANBAN_STAGES))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=create_problem_detail(
+                status_code=400,
+                error_type="https://dba-system.example.com/errors/invalid-stage",
+                title="Invalid Kanban Stage",
+                detail=f"Stage '{data.kanban_stage}' is not a valid Kanban stage. Valid stages are: {valid_stages}",
+                instance=f"/api/leads/{lead_id}/stage",
+            ),
+        )
     await _require_opportunity_progression_access(request, service, lead_id, current_user)
 
     # Update the stage with one-way ratchet timestamp management. The service
