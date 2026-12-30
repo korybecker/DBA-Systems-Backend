@@ -464,7 +464,9 @@ async def get_sms_media(
     """
     service = SmsService(get_db(request))
     result = await service.get_sms_media(
-        media_id, organization_id=current_user.get("organization_id")
+        media_id,
+        organization_id=current_user.get("organization_id"),
+        allowed_kinds=_scope_kinds_param(current_user),
     )
     if result is None:
         raise not_found(detail="Attachment not found.", instance=request.url.path)

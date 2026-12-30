@@ -246,6 +246,14 @@ class MockDB:
 
     async def fetchrow(self, query, *params):
         q = _norm(query)
+        if q.startswith("SELECT m.created_at, m.conversation_id, c.entity_kind FROM sms_messages m JOIN sms_conversations c ON c.id = m.conversation_id WHERE m.id = $1"):
+            msg = next((m for m in self.messages if m["id"] == str(params[0])), None)
+            if msg is None:
+                return None
+            conv = self.conversations.get(msg["conversation_id"])
+            if not conv:
+                return None
+            return {"created_at": msg.get("created_at"), "conversation_id": conv["id"], "entity_kind": conv.get("entity_kind")}
         # ── Phase 2E organization / discovery helpers ────────────────────
         if q.startswith("SELECT n.organization_id FROM organization_communication_numbers n"):
             return None
@@ -745,6 +753,58 @@ class MockDB:
 
     async def fetch(self, query, *params):
         q = _norm(query)
+        # ── SMS provenance graph queries (read-only identity history) ─────
+        if q.startswith("SELECT id, organization_id, entity_kind, entity_id, created_at, deleted_at, assigned_operator_id FROM sms_conversations WHERE organization_id = $1 AND id = ANY($2::TEXT[])"):
+            org, ids = params[0], set(params[1] or [])
+            return [
+                dict(c) for c in self.conversations.values()
+                if c.get("organization_id") == org and c.get("id") in ids
+            ]
+        if q.startswith("SELECT * FROM sms_conversation_identity_history WHERE conversation_id = ANY($1::TEXT[]) ORDER BY conversation_id ASC"):
+            ids = set(params[0] or [])
+            rows = [
+                dict(h) for h in self.sms_conversation_identity_history
+                if h.get("conversation_id") in ids
+            ]
+            rows.sort(key=lambda h: (h.get("conversation_id") or "", h.get("created_at") or "", h.get("id") or ""))
+            return rows
+        if q.startswith("SELECT DISTINCT conversation_id FROM sms_conversation_identity_history WHERE organization_id = $1"):
+            org = params[0]
+            seen = []
+            for h in self.sms_conversation_identity_history:
+                if h.get("organization_id") == org and h.get("conversation_id") not in seen:
+                    seen.append(h.get("conversation_id"))
+            return [{"conversation_id": cid} for cid in seen if cid]
+        if q.startswith("SELECT id, entity_kind FROM sms_conversations WHERE organization_id = $1 AND id = ANY($2::TEXT[]) AND deleted_at IS NULL AND entity_kind = ANY($3::TEXT[])"):
+            org, ids, kinds = params[0], set(params[1] or []), set(params[2] or [])
+            return [
+                {"id": c["id"], "entity_kind": c.get("entity_kind")}
+                for c in self.conversations.values()
+                if c.get("organization_id") == org and c.get("id") in ids
+                and not c.get("deleted_at") and c.get("entity_kind") in kinds
+            ]
+        if q.startswith("SELECT conversation_id, last_read_message_at FROM sms_conversation_reads WHERE operator_id = $1 AND conversation_id = ANY($2::TEXT[])"):
+            op_id, ids = params[0], set(params[1] or [])
+            return [
+                {"conversation_id": cid, "last_read_message_at": cursor}
+                for (cid, oid), cursor in self.reads.items()
+                if oid == op_id and cid in ids
+            ]
+        if q.startswith("SELECT conversation_id, id, direction, body, num_media, created_at, origin, is_batch, classification, from_phone, to_phone FROM sms_messages WHERE"):
+            # Interval-restricted authorized activity query.
+            conv_ids = set()
+            for m in self.messages:
+                if m.get("conversation_id") in conv_ids:
+                    continue
+            # Determine conversation ids from SQL predicate params is complex; return all
+            # messages grouped so the Python authorization intervals filter effectively.
+            org_clause = "organization_id = $" in q
+            msg_rows = []
+            for m in self.messages:
+                row = dict(m)
+                msg_rows.append(row)
+            msg_rows.sort(key=lambda x: (x.get("conversation_id") or "", x.get("created_at") or ""), reverse=False)
+            return msg_rows
         # ── Phase 2E organization + canonical phone identity ──────────────
         if q.startswith("SELECT id FROM organizations WHERE COALESCE(is_demo, 0) = 0"):
             return [
