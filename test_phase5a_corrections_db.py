@@ -310,6 +310,7 @@ def test_timeline_sms_identity_without_messages_and_merge_safety(monkeypatch):
             buyer_c = await fx.add_buyer("mergeC", phone="6155557104", owner=rep_a)
             target2 = await fx.add_conversation("mergeTarget2", contact_type="buyer", contact_id=buyer_c, phone="6155557104")
             source2 = await fx.add_conversation("mergeSource2", contact_type="unknown", contact_id=None, phone="6155557104")
+            await conn.execute("UPDATE sms_conversations SET created_at=$1 WHERE id=ANY($2::TEXT[])", old, [target2, source2])
             unknown_msg = f"{prefix}-msg-unknown"
             await conn.execute(
                 "INSERT INTO sms_messages (id, conversation_id, direction, body, status, created_at, organization_id, is_batch) VALUES ($1,$2,'inbound','Unknown historical message','delivered',$3,$4,0)",
