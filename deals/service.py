@@ -226,7 +226,8 @@ async def _fetch_lead(conn: Any, organization_id: str, lead_id: str, *, for_upda
         """
         SELECT id, organization_id, address, owner_name, city, state,
                kanban_stage, offer_price, contract_signed_at,
-               assigned_representative_id, acquired_by_operator_id,
+               assigned_representative_id, opportunity_owner_operator_id,
+               acquired_by_operator_id,
                created_at, deleted_at
         FROM leads
         WHERE id = $1 AND organization_id = $2
@@ -247,6 +248,7 @@ async def _fetch_deal_row(conn: Any, organization_id: str, lead_id: str, *, for_
                l.contract_signed_at AS contract_signed_at,
                l.offer_price AS lead_offer_price_cents,
                l.assigned_representative_id AS lead_owner_id,
+               l.opportunity_owner_operator_id AS lead_opportunity_owner_id,
                b.full_name AS assignment_buyer_name,
                b.assigned_representative_id AS assignment_buyer_owner_id,
                TRIM(COALESCE(oc.first_name, '') || ' ' || COALESCE(oc.last_name, '')) AS closing_coordinator_name,
@@ -303,6 +305,7 @@ def _receipt_public(r: dict[str, Any]) -> dict[str, Any]:
 async def _deal_context(conn: Any, organization_id: str, lead_id: str, existing: Optional[dict[str, Any]]) -> dict[str, Any]:
     context: dict[str, Any] = {
         "lead_owner_id": None,
+        "lead_opportunity_owner_id": None,
         "created_by_operator_id": None,
         "updated_by_operator_id": None,
         "closing_coordinator_operator_id": None,
@@ -314,6 +317,7 @@ async def _deal_context(conn: Any, organization_id: str, lead_id: str, existing:
     if existing:
         context.update({
             "lead_owner_id": existing.get("lead_owner_id"),
+            "lead_opportunity_owner_id": existing.get("lead_opportunity_owner_id"),
             "created_by_operator_id": existing.get("created_by_operator_id"),
             "updated_by_operator_id": existing.get("updated_by_operator_id"),
             "closing_coordinator_operator_id": existing.get("closing_coordinator_operator_id"),
@@ -348,11 +352,12 @@ async def _deal_context(conn: Any, organization_id: str, lead_id: str, existing:
         context["assignment_performer_ids"] = [r["op"] for r in perf_rows]
     else:
         lead = await conn.fetchrow(
-            "SELECT assigned_representative_id AS lead_owner_id FROM leads WHERE id = $1 AND organization_id = $2",
+            "SELECT assigned_representative_id AS lead_owner_id, opportunity_owner_operator_id AS lead_opportunity_owner_id FROM leads WHERE id = $1 AND organization_id = $2",
             lead_id, organization_id,
         )
         if lead:
             context["lead_owner_id"] = lead.get("lead_owner_id")
+            context["lead_opportunity_owner_id"] = lead.get("lead_opportunity_owner_id")
     return context
 
 
@@ -508,6 +513,7 @@ class DealService:
             scope_clause = f"""
                 AND (
                     l.assigned_representative_id = ANY(${idx}::TEXT[])
+                    OR l.opportunity_owner_operator_id = ANY(${idx}::TEXT[])
                     OR d.created_by_operator_id = ANY(${idx}::TEXT[])
                     OR d.updated_by_operator_id = ANY(${idx}::TEXT[])
                     OR d.closing_coordinator_operator_id = ANY(${idx}::TEXT[])
@@ -549,6 +555,7 @@ class DealService:
                    l.state AS lead_state, l.kanban_stage AS lead_kanban_stage,
                    l.contract_signed_at, l.offer_price AS lead_offer_price_cents,
                    l.assigned_representative_id AS lead_owner_id,
+                   l.opportunity_owner_operator_id AS lead_opportunity_owner_id,
                    d.id AS deal_id, d.id, d.stage, d.transaction_type,
                    d.assignment_buyer_id, d.assignment_buyer_id AS deal_id_placeholder,
                    b.full_name AS assignment_buyer_name,
@@ -607,6 +614,7 @@ class DealService:
             receipts = receipts_by_deal.get(deal_id, []) if deal_id else []
             context = {
                 "lead_owner_id": r.get("lead_owner_id"),
+                "lead_opportunity_owner_id": r.get("lead_opportunity_owner_id"),
                 "created_by_operator_id": r.get("created_by_operator_id"),
                 "updated_by_operator_id": r.get("updated_by_operator_id"),
                 "closing_coordinator_operator_id": r.get("closing_coordinator_operator_id"),
@@ -643,7 +651,8 @@ class DealService:
             """
             SELECT id, organization_id, address, owner_name, city, state,
                    kanban_stage, offer_price, contract_signed_at,
-                   assigned_representative_id, acquired_by_operator_id, created_at
+                   assigned_representative_id, opportunity_owner_operator_id,
+                   acquired_by_operator_id, created_at
             FROM leads WHERE id = $1 AND organization_id = $2
             """,
             lead_id, organization_id,
@@ -655,6 +664,7 @@ class DealService:
         context = await _deal_context(self.db, organization_id, lead_id, deal_row)
         if not deal_row:
             context["lead_owner_id"] = lead_dict.get("assigned_representative_id")
+            context["lead_opportunity_owner_id"] = lead_dict.get("opportunity_owner_operator_id")
         perms = permissions_for_scope(scope, context)
         if not perms.can_read:
             raise DealForbiddenError("You do not have access to this deal.")
@@ -1198,13 +1208,14 @@ class DealService:
                     # assign any org employee.
                     if not perms.is_manager and performer_id not in (
                         set(context.get("contributor_ids") or [])
-                        | {context.get("closing_coordinator_operator_id"), context.get("lead_owner_id")}
+                        | {context.get("closing_coordinator_operator_id"), context.get("lead_owner_id"), context.get("lead_opportunity_owner_id")}
                     ):
                         raise DealValidationError("You may only record actual contributions for involved employees.")
             else:
                 if perms.is_admin or perms.is_manager:
                     involved_set = set(context.get("contributor_ids") or []) | {
                         context.get("lead_owner_id"),
+                        context.get("lead_opportunity_owner_id"),
                         existing.get("closing_coordinator_operator_id") if existing else None,
                         coordinator_id,
                     }
@@ -1569,12 +1580,13 @@ class DealService:
         context = await _deal_context(conn, organization_id, lead_id, existing)
         if not existing:
             lead = await conn.fetchrow(
-                "SELECT assigned_representative_id FROM leads WHERE id=$1 AND organization_id=$2",
+                "SELECT assigned_representative_id, opportunity_owner_operator_id FROM leads WHERE id=$1 AND organization_id=$2",
                 lead_id, organization_id,
             )
             if not lead:
                 raise DealNotFoundError("Lead not found.")
             context["lead_owner_id"] = lead.get("assigned_representative_id")
+            context["lead_opportunity_owner_id"] = lead.get("opportunity_owner_operator_id")
         perms = permissions_for_scope(scope, context)
         return context, existing, perms
 

@@ -229,6 +229,42 @@ NOTIFICATION_CATALOG: dict[str, dict[str, str]] = {
         "label": "Shared text queue activity",
         "description": "An unassigned conversation in your domain received activity.",
     },
+    # Phase 5C acquisition handoffs.
+    "handoff.created": {
+        "tier": TIER_MANDATORY,
+        "label": "Incoming opportunity handoff",
+        "description": "A property opportunity was handed off to you and is awaiting acceptance.",
+    },
+    "handoff.accepted": {
+        "tier": TIER_OPTIONAL,
+        "label": "Handoff accepted",
+        "description": "The receiving representative accepted your opportunity handoff.",
+    },
+    "handoff.declined": {
+        "tier": TIER_MANDATORY,
+        "label": "Handoff declined",
+        "description": "The receiving representative declined your opportunity handoff.",
+    },
+    "handoff.withdrawn": {
+        "tier": TIER_OPTIONAL,
+        "label": "Handoff withdrawn",
+        "description": "A pending opportunity handoff was withdrawn.",
+    },
+    "handoff.returned": {
+        "tier": TIER_MANDATORY,
+        "label": "Handoff returned / needs reassignment",
+        "description": "An accepted opportunity handoff was returned or needs management reassignment.",
+    },
+    "handoff.reassigned": {
+        "tier": TIER_MANDATORY,
+        "label": "Handoff reassigned",
+        "description": "An opportunity handoff was reassigned to you.",
+    },
+    "handoff.assigned": {
+        "tier": TIER_MANDATORY,
+        "label": "Opportunity responsibility assigned",
+        "description": "A manager assigned you responsibility for a property opportunity.",
+    },
 }
 
 MANDATORY_NOTIFICATION_TYPES: list[str] = [

@@ -95,7 +95,7 @@ async def resolve_deal_scope(db: Any, current_user: Optional[dict]) -> dict[str,
 def deal_involvement(context: dict[str, Any]) -> set[str]:
     ids: set[str] = set()
     for key in (
-        "lead_owner_id", "created_by_operator_id", "updated_by_operator_id",
+        "lead_owner_id", "lead_opportunity_owner_id", "created_by_operator_id", "updated_by_operator_id",
         "closing_coordinator_operator_id", "assignment_buyer_owner_id",
         "recorded_by_operator_id",
     ):

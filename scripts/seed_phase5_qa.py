@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -92,8 +93,12 @@ async def cleanup(conn: asyncpg.Connection) -> None:
         ("marketing_entries", "id LIKE $1", (like,)),
         ("event_reschedule_history", "id LIKE $1 OR event_id LIKE $1", (like,)),
         ("event_assignment_history", "id LIKE $1 OR event_id LIKE $1", (like,)),
+        ("opportunity_handoff_events", "id LIKE $1 OR handoff_id LIKE $1 OR lead_id LIKE $1", (like,)),
+        ("opportunity_handoffs", "id LIKE $1 OR lead_id LIKE $1", (like,)),
+        ("lead_opportunity_responsibility_history", "id LIKE $1 OR lead_id LIKE $1", (like,)),
         ("events", "id LIKE $1 OR lead_id LIKE $1 OR agent_id LIKE $1 OR buyer_id LIKE $1", (like,)),
         ("lead_stage_history", "id LIKE $1 OR lead_id LIKE $1", (like,)),
+        ("work_allocations", "id LIKE $1 OR entity_id LIKE $1", (like,)),
         ("buyer_qualification_history", "id LIKE $1 OR buyer_id LIKE $1", (like,)),
         ("relationship_status_history", "id LIKE $1 OR entity_id LIKE $1", (like,)),
         ("relationship_ownership_history", "id LIKE $1 OR entity_id LIKE $1", (like,)),
@@ -102,6 +107,7 @@ async def cleanup(conn: asyncpg.Connection) -> None:
         ("leads", "id LIKE $1", (like,)),
         ("agents", "id LIKE $1", (like,)),
         ("buyers", "id LIKE $1", (like,)),
+        ("operator_presence", "operator_id LIKE $1", (like,)),
         ("operators", "id LIKE $1 OR username LIKE $2", (like, "phase5.qa.%")),
     ]
     for table, where, params in statements:
@@ -643,6 +649,212 @@ async def seed(conn: asyncpg.Connection, ops: dict[str, str]) -> None:
         f"{PREFIX}sms-commit-1", ORG_ID, conv_lead, sms_cm_event,
         iso(now + timedelta(days=2)), iso(now - timedelta(hours=5)), rep,
     )
+
+    # ── Phase 5C: Acquisition handoff QA scenarios ─────────────────────────
+    # Covers pending (with appointment), accepted, declined, returned,
+    # reassigned, appointment-less and self-originated opportunities.
+    manager = ops["manager"]
+
+    async def _qa_lead(suffix: str, *, address: str, stage: str, agent_id=None,
+                       assigned=None, opp_owner=None, owner_phone: str = f"{PHONE_BASE}60"):
+        lid = f"{PREFIX}lead-handoff-{suffix}"
+        await conn.execute(
+            """
+            INSERT INTO leads (
+                id, source_url, address, owner_name, owner_phone, kanban_stage,
+                created_at, updated_at, organization_id, buyer_intent,
+                do_not_contact, agent_id, assigned_representative_id,
+                opportunity_owner_operator_id, city, state, lead_source,
+                acquisition_source, acquisition_method, acquired_by_operator_id
+            ) VALUES ($1,'https://example.test/handoff',$2,$3,$4,$5,$6,$6,$7,0,0,$8,$9,$10,'Nashville','TN','Phase5 QA','csv_import','bulk_import',$11)
+            """,
+            lid, address, f"QA Handoff Owner {suffix}", owner_phone, stage,
+            iso(now - timedelta(days=1)), ORG_ID, agent_id,
+            assigned, opp_owner, rep,
+        )
+        return lid
+
+    async def _qa_handoff(suffix: str, lead: str, *, status: str, from_id: str,
+                          to_id: str, appointment_id=None, transfer_relationship=False,
+                          request_note=None, response_reason=None, created_delta_hours=4,
+                          accepted_delta_hours=None, manager_assignment=False):
+        hid = f"{PREFIX}handoff-{suffix}"
+        created = iso(now - timedelta(hours=created_delta_hours))
+        accepted = iso(now - timedelta(hours=accepted_delta_hours)) if accepted_delta_hours is not None else None
+        closed = accepted if status in ("accepted", "returned", "reassigned") else iso(now - timedelta(hours=1))
+        await conn.execute(
+            """
+            INSERT INTO opportunity_handoffs (
+                id, organization_id, lead_id, status, from_operator_id, to_operator_id,
+                appointment_id, transfer_relationship, expected_opportunity_owner_operator_id,
+                expected_relationship_owner_operator_id, request_note, response_reason,
+                manager_assignment, created_by_operator_id, created_at, updated_at,
+                accepted_at, closed_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$5,$14,$15,$16,$17)
+            """,
+            hid, ORG_ID, lead, status, from_id, to_id, appointment_id,
+            1 if transfer_relationship else 0, from_id, from_id,
+            request_note, response_reason, 1 if manager_assignment else 0,
+            created, closed, accepted, closed,
+        )
+        return hid
+
+    async def _qa_history(hid: str, lead: str, event_type: str, from_status, to_status,
+                          actor_id: str, from_id: str, to_id: str, created: str,
+                          reason=None):
+        await conn.execute(
+            """
+            INSERT INTO opportunity_handoff_events (
+                id, organization_id, handoff_id, lead_id, event_type, from_status,
+                to_status, actor_operator_id, from_operator_id, to_operator_id,
+                reason, created_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+            """,
+            f"{PREFIX}handoff-event-{hid.split('handoff-', 1)[-1]}-{event_type}-{uuid.uuid4().hex[:4]}",
+            ORG_ID, hid, lead, event_type, from_status, to_status, actor_id,
+            from_id, to_id, reason, created,
+        )
+
+    # Pending with a real appointment (appointment remains with sender until accepted).
+    lead_pending = await _qa_lead(
+        "pending", address="701 Handoff Pending Way", stage="Agent Listing",
+        agent_id=agent_a, assigned=None, opp_owner=rep,
+    )
+    appt_pending = f"{PREFIX}event-handoff-pending-appt"
+    await conn.execute(
+        """
+        INSERT INTO events (
+            id, lead_id, event_time, status, created_at, updated_at, operator_id,
+            organization_id, assigned_operator_id, event_purpose,
+            booked_by_operator_id, booked_at, assigned_by_operator_id
+        ) VALUES ($1,$2,$3,'Pending',$4,$4,$5,$6,$7,'appointment',$7,$4,$7)
+        """,
+        appt_pending, lead_pending, iso(now + timedelta(days=1)), iso(now - timedelta(hours=4)),
+        rep_username, ORG_ID, rep,
+    )
+    h_pending = await _qa_handoff(
+        "pending", lead_pending, status="pending", from_id=rep, to_id=other,
+        appointment_id=appt_pending, request_note="Agent-listed distressed property; seller appointment booked.",
+    )
+    await _qa_history(h_pending, lead_pending, "created", None, "pending", rep, rep, other,
+                      iso(now - timedelta(hours=4)), "Agent-listed distressed property; seller appointment booked.")
+
+    # Appointment-less pending for the same team (direct-to-seller).
+    lead_pending_no_appt = await _qa_lead(
+        "pending-no-appt", address="704 Handoff No Appointment Ln", stage="Ingested",
+        assigned=rep, opp_owner=rep,
+    )
+    h_pending_no_appt = await _qa_handoff(
+        "pending-no-appt", lead_pending_no_appt, status="pending", from_id=rep, to_id=other,
+        transfer_relationship=True, request_note="Qualified seller, needs underwriting follow-up.",
+    )
+    await _qa_history(h_pending_no_appt, lead_pending_no_appt, "created", None, "pending",
+                      rep, rep, other, iso(now - timedelta(hours=4)),
+                      "Qualified seller, needs underwriting follow-up.")
+
+    # Accepted handoff (seller relationship transferred).
+    lead_accepted = await _qa_lead(
+        "accepted", address="702 Handoff Accepted Rd", stage="Offer Submitted",
+        assigned=other, opp_owner=other,
+    )
+    await conn.execute(
+        "UPDATE leads SET assigned_representative_id=$1, opportunity_owner_operator_id=$1 WHERE id=$2",
+        other, lead_accepted,
+    )
+    h_accepted = await _qa_handoff(
+        "accepted", lead_accepted, status="accepted", from_id=rep, to_id=other,
+        transfer_relationship=True, request_note="Seller ready for offer.",
+        response_reason=None, created_delta_hours=8, accepted_delta_hours=7,
+    )
+    await _qa_history(h_accepted, lead_accepted, "created", None, "pending", rep, rep, other,
+                      iso(now - timedelta(hours=8)), "Seller ready for offer.")
+    await _qa_history(h_accepted, lead_accepted, "accepted", "pending", "accepted", other, rep, other,
+                      iso(now - timedelta(hours=7)))
+    await conn.execute(
+        """
+        INSERT INTO lead_opportunity_responsibility_history (
+            id, organization_id, lead_id, previous_operator_id, new_operator_id,
+            changed_by_operator_id, change_source, reason, handoff_id, created_at
+        ) VALUES ($1,$2,$3,$4,$5,$5,'handoff_accepted','Accepted handoff',$6,$7)
+        """,
+        f"{PREFIX}opp-history-accepted", ORG_ID, lead_accepted, rep, other,
+        h_accepted, iso(now - timedelta(hours=7)),
+    )
+
+    # Declined handoff (responsibility stays with sender).
+    lead_declined = await _qa_lead(
+        "declined", address="703 Handoff Declined Ct", stage="Ingested",
+        assigned=rep, opp_owner=rep,
+    )
+    h_declined = await _qa_handoff(
+        "declined", lead_declined, status="declined", from_id=rep, to_id=other,
+        transfer_relationship=True, request_note="Possible deal, low equity.",
+        response_reason="Outside my underwriting criteria", created_delta_hours=10,
+    )
+    await _qa_history(h_declined, lead_declined, "created", None, "pending", rep, rep, other,
+                      iso(now - timedelta(hours=10)), "Possible deal, low equity.")
+    await _qa_history(h_declined, lead_declined, "declined", "pending", "declined", other, rep, other,
+                      iso(now - timedelta(hours=9)), "Outside my underwriting criteria")
+
+    # Returned after acceptance (seller responsibility restored; stage progress preserved).
+    lead_returned = await _qa_lead(
+        "returned", address="705 Handoff Returned Ave", stage="Offer Submitted",
+        assigned=rep, opp_owner=rep,
+    )
+    await conn.execute(
+        "UPDATE leads SET offer_submitted_at=$1, offer_price=16000000 WHERE id=$2",
+        iso(now - timedelta(hours=2)), lead_returned,
+    )
+    h_returned = await _qa_handoff(
+        "returned", lead_returned, status="returned", from_id=rep, to_id=other,
+        transfer_relationship=True, request_note="Seller motivated; offer being negotiated.",
+        response_reason="Returning to original setter for relationship continuity",
+        created_delta_hours=12, accepted_delta_hours=11,
+    )
+    await _qa_history(h_returned, lead_returned, "created", None, "pending", rep, rep, other,
+                      iso(now - timedelta(hours=12)), "Seller motivated; offer being negotiated.")
+    await _qa_history(h_returned, lead_returned, "accepted", "pending", "accepted", other, rep, other,
+                      iso(now - timedelta(hours=11)))
+    await _qa_history(h_returned, lead_returned, "returned", "accepted", "returned", other, other, rep,
+                      iso(now - timedelta(hours=3)), "Returning to original setter for relationship continuity")
+
+    # Manager-reassigned accepted handoff.
+    lead_reassigned = await _qa_lead(
+        "reassigned", address="706 Handoff Reassigned Pl", stage="Under Contract",
+        assigned=manager, opp_owner=manager,
+    )
+    await conn.execute(
+        "UPDATE leads SET contract_signed_at=$1, offer_price=17500000 WHERE id=$2",
+        iso(now - timedelta(hours=1)), lead_reassigned,
+    )
+    h_reassigned = await _qa_handoff(
+        "reassigned", lead_reassigned, status="reassigned", from_id=rep, to_id=manager,
+        transfer_relationship=True, request_note="Handed to full-cycle for closing.",
+        response_reason="Manager reassigned after rep capacity change",
+        created_delta_hours=16, accepted_delta_hours=15, manager_assignment=True,
+    )
+    await _qa_history(h_reassigned, lead_reassigned, "created", None, "pending", rep, rep, manager,
+                      iso(now - timedelta(hours=16)), "Handed to full-cycle for closing.")
+    await _qa_history(h_reassigned, lead_reassigned, "reassigned", "pending", "reassigned", manager,
+                      rep, manager, iso(now - timedelta(hours=14)),
+                      "Manager reassigned after rep capacity change")
+
+    # Self-originated full-cycle opportunity: no handoff or appointment required.
+    await _qa_lead(
+        "self-originated", address="707 Self Originated St", stage="Ingested",
+        assigned=other, opp_owner=other,
+    )
+    await conn.execute(
+        """
+        INSERT INTO lead_opportunity_responsibility_history (
+            id, organization_id, lead_id, previous_operator_id, new_operator_id,
+            changed_by_operator_id, change_source, reason, created_at
+        ) VALUES ($1,$2,$3,NULL,$4,$4,'self_assignment','Self-originated during outbound follow-up',$5)
+        """,
+        f"{PREFIX}opp-history-self", ORG_ID, f"{PREFIX}lead-handoff-self-originated",
+        other, iso(now - timedelta(hours=5)),
+    )
+
     print(f"Seeded Phase 5 QA data under prefix {PREFIX}")
 
 

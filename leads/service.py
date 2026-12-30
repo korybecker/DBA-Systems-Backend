@@ -812,6 +812,7 @@ class LeadService:
                     for op_id in (
                         lead.get("assigned_representative_id"),
                         lead.get("acquired_by_operator_id"),
+                        lead.get("opportunity_owner_operator_id"),
                     )
                     if op_id
                 ],
@@ -821,6 +822,9 @@ class LeadService:
                 lead.get("assigned_representative_id")
             )
             lead["acquired_by_name"] = name_map.get(lead.get("acquired_by_operator_id"))
+            lead["opportunity_owner_name"] = name_map.get(
+                lead.get("opportunity_owner_operator_id")
+            )
         except Exception:
             pass
         return lead
@@ -980,6 +984,7 @@ class LeadService:
         sort_dir: Optional[str] = None,
         assigned_representative_id: Optional[str] = None,
         acquisition_method: Optional[str] = None,
+        opportunity_owner_operator_id: Optional[str] = None,
     ) -> tuple[list[dict], int]:
         per_page = min(max(1, per_page), 100)
         offset = (page - 1) * per_page
@@ -1078,6 +1083,15 @@ class LeadService:
             params.append(assigned_representative_id)
             param_idx += 1
 
+        if opportunity_owner_operator_id == "__unassigned__":
+            where_clauses.append("leads.opportunity_owner_operator_id IS NULL")
+        elif opportunity_owner_operator_id:
+            where_clauses.append(
+                f"leads.opportunity_owner_operator_id = ${param_idx}"
+            )
+            params.append(opportunity_owner_operator_id)
+            param_idx += 1
+
         if agent_id:
             where_clauses.append(f"leads.agent_id = ${param_idx}")
             params.append(agent_id)
@@ -1155,12 +1169,16 @@ class LeadService:
                    COALESCE(cs.answered_count, 0) AS answered_count,
                    TRIM(COALESCE(rep_op.first_name, '') || ' ' || COALESCE(rep_op.last_name, ''))
                        AS assigned_representative_name,
+                   TRIM(COALESCE(opp_op.first_name, '') || ' ' || COALESCE(opp_op.last_name, ''))
+                       AS opportunity_owner_name,
                    TRIM(COALESCE(acq_op.first_name, '') || ' ' || COALESCE(acq_op.last_name, ''))
                        AS acquired_by_name
             FROM leads
             LEFT JOIN call_stats cs ON cs.lead_id = leads.id
             LEFT JOIN operators rep_op
               ON rep_op.id = leads.assigned_representative_id AND rep_op.deleted_at IS NULL
+            LEFT JOIN operators opp_op
+              ON opp_op.id = leads.opportunity_owner_operator_id AND opp_op.deleted_at IS NULL
             LEFT JOIN operators acq_op
               ON acq_op.id = leads.acquired_by_operator_id AND acq_op.deleted_at IS NULL
             WHERE {where_sql}

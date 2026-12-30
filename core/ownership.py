@@ -480,6 +480,7 @@ async def apply_ownership_change(
     reason: Optional[str] = None,
     operation_id: Optional[str] = None,
     now: Optional[str] = None,
+    authorized_override: bool = False,
 ) -> dict:
     """
     Validate and persist a manual ownership change, returning a result dict.
@@ -491,14 +492,20 @@ async def apply_ownership_change(
     Transfers between employees and removals of an existing owner require a
     free-text reason (Phase 1 rule); initial assignment/self-assignment of an
     unassigned relationship does not.
+
+    ``authorized_override`` is reserved for internal workflows (Phase 5C
+    handoff acceptance) that enforce their own explicit authorization and
+    lifecycle invariants before calling this helper. It skips only the manual
+    ownership permission matrix; target validation and audit history remain.
     """
-    assert_can_change_ownership(
-        actor_role=actor_role,
-        actor_operator_id=actor_operator_id,
-        current_owner_operator_id=current_owner_operator_id,
-        new_owner_operator_id=new_owner_operator_id,
-        scoped_operator_ids=scoped_operator_ids,
-    )
+    if not authorized_override:
+        assert_can_change_ownership(
+            actor_role=actor_role,
+            actor_operator_id=actor_operator_id,
+            current_owner_operator_id=current_owner_operator_id,
+            new_owner_operator_id=new_owner_operator_id,
+            scoped_operator_ids=scoped_operator_ids,
+        )
     if new_owner_operator_id is not None:
         await validate_owner_operator(executor, new_owner_operator_id, organization_id)
 

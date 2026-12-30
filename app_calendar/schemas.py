@@ -95,6 +95,18 @@ class CalendarDayItem(BaseModel):
     callback_scheduled_for: Optional[str] = Field(
         None, description="Linked callback obligation scheduled time when authorized"
     )
+    pending_handoff_id: Optional[str] = Field(
+        None, description="Phase 5C pending handoff linked to this appointment"
+    )
+    pending_handoff_to_operator_id: Optional[str] = Field(
+        None, description="Proposed recipient of a pending handoff appointment"
+    )
+    pending_handoff_from_operator_id: Optional[str] = Field(
+        None, description="Sender of a pending handoff appointment"
+    )
+    incoming_pending_handoff: bool = Field(
+        False, description="True when the viewer is the proposed incoming handoff recipient"
+    )
     booked_by_operator_id: Optional[str] = Field(None, description="Operator UUID who booked the event")
     booked_by_operator_name: Optional[str] = Field(None, description="Display name of booking operator")
     booked_at: Optional[str] = Field(None, description="Booking timestamp")

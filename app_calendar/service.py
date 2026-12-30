@@ -116,7 +116,10 @@ class CalendarService:
                 p_user = _param(viewer_username or "")
                 assignee_clauses.append(
                     f"(e.assigned_operator_id IS NULL OR e.assigned_operator_id = {p_id} "
-                    f"OR e.operator_id = {p_user})"
+                    f"OR e.operator_id = {p_user} "
+                    f"OR EXISTS (SELECT 1 FROM opportunity_handoffs ohv "
+                    f"WHERE ohv.appointment_id = e.id AND ohv.status = 'pending' "
+                    f"AND ohv.to_operator_id = {p_id}))"
                 )
             else:
                 p_assignee = _param(assignee_id)
@@ -127,7 +130,10 @@ class CalendarService:
             if scoped_operator_ids is not None:
                 p_team = _param(list(scoped_operator_ids))
                 assignee_clauses.append(
-                    f"(e.assigned_operator_id IS NULL OR e.assigned_operator_id = ANY({p_team}::TEXT[]))"
+                    f"(e.assigned_operator_id IS NULL OR e.assigned_operator_id = ANY({p_team}::TEXT[]) "
+                    f"OR EXISTS (SELECT 1 FROM opportunity_handoffs ohv "
+                    f"WHERE ohv.appointment_id = e.id AND ohv.status = 'pending' "
+                    f"AND ohv.to_operator_id = ANY({p_team}::TEXT[])))"
                 )
             # admins (scoped_operator_ids None) see every org appointment
         elif viewer_operator_id:
@@ -135,7 +141,10 @@ class CalendarService:
             p_user = _param(viewer_username or "")
             assignee_clauses.append(
                 f"(e.assigned_operator_id IS NULL OR e.assigned_operator_id = {p_id} "
-                f"OR e.operator_id = {p_user})"
+                f"OR e.operator_id = {p_user} "
+                f"OR EXISTS (SELECT 1 FROM opportunity_handoffs ohv "
+                f"WHERE ohv.appointment_id = e.id AND ohv.status = 'pending' "
+                f"AND ohv.to_operator_id = {p_id}))"
             )
         assignee_clause = (" AND " + " AND ".join(assignee_clauses)) if assignee_clauses else ""
 
@@ -194,6 +203,15 @@ class CalendarService:
                 cb.id AS callback_obligation_id,
                 cb.state AS callback_obligation_state,
                 cb.scheduled_for AS callback_scheduled_for,
+                (SELECT oh.id FROM opportunity_handoffs oh
+                  WHERE oh.appointment_id = e.id AND oh.status = 'pending'
+                  ORDER BY (oh.created_at)::timestamptz DESC, oh.id DESC LIMIT 1) AS pending_handoff_id,
+                (SELECT oh.to_operator_id FROM opportunity_handoffs oh
+                  WHERE oh.appointment_id = e.id AND oh.status = 'pending'
+                  ORDER BY (oh.created_at)::timestamptz DESC, oh.id DESC LIMIT 1) AS pending_handoff_to_operator_id,
+                (SELECT oh.from_operator_id FROM opportunity_handoffs oh
+                  WHERE oh.appointment_id = e.id AND oh.status = 'pending'
+                  ORDER BY (oh.created_at)::timestamptz DESC, oh.id DESC LIMIT 1) AS pending_handoff_from_operator_id,
                 e.recurrence_id, e.recurrence_start, e.recurrence_weekdays,
                 e.recurrence_times, e.recurrence_until, e.recurrence_canceled_at
             FROM events e
@@ -255,6 +273,14 @@ class CalendarService:
                 "callback_obligation_id": row.get("callback_obligation_id"),
                 "callback_obligation_state": row.get("callback_obligation_state"),
                 "callback_scheduled_for": row.get("callback_scheduled_for"),
+                "pending_handoff_id": row.get("pending_handoff_id"),
+                "pending_handoff_to_operator_id": row.get("pending_handoff_to_operator_id"),
+                "pending_handoff_from_operator_id": row.get("pending_handoff_from_operator_id"),
+                "incoming_pending_handoff": bool(
+                    row.get("pending_handoff_id")
+                    and viewer_operator_id
+                    and row.get("pending_handoff_to_operator_id") == viewer_operator_id
+                ),
                 "booked_by_operator_id": row.get("booked_by_operator_id"),
                 "booked_by_operator_name": row.get("booked_by_operator_name"),
                 "booked_at": row.get("booked_at"),
