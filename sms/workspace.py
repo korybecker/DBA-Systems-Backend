@@ -15,6 +15,12 @@ from typing import Any, Optional
 
 from core.deps import ROLE_ADMIN, ROLE_MANAGER, get_scoped_operator_ids
 from sms.access import allowed_kinds_for_user, can_respond, get_conversation_record
+from sms.provenance import (
+    apply_authorization_to_conversation_rows,
+    authorized_intervals_for_conversations,
+    intervals_are_unrestricted,
+    timestamp_authorized,
+)
 from sms.service import _effective_inbox_owner_sql, _relationship_owner_sql
 from sms.workflow import (
     response_deadline_for,
@@ -209,7 +215,16 @@ class SmsWorkspaceService:
         # numbering above — build cleanly as $1 org, $2 now, $3 cutoff, $4 conv?, $5 operator.
         params = [org, overdue_cutoff, conversation_id, actor.get("operator_id")]
         rows = await self.db.fetch(q, *params)
-        return [dict(r) for r in rows or []]
+        row_dicts = [dict(r) for r in rows or []]
+        allowed = allowed_kinds_for_user(actor)
+        if row_dicts and allowed is not None and org:
+            row_dicts = await apply_authorization_to_conversation_rows(
+                self.db, row_dicts,
+                organization_id=org,
+                allowed_kinds=allowed,
+                operator_id=actor.get("operator_id"),
+            )
+        return row_dicts
 
     async def list_workspace(
         self,
@@ -619,6 +634,21 @@ class SmsWorkspaceService:
             notes = await CommunicationNoteService(self.db).list_for_conversation(conversation_id, org)
         except Exception:
             notes = []
+        if notes and allowed is not None:
+            try:
+                intervals_map = await authorized_intervals_for_conversations(
+                    self.db, organization_id=org,
+                    conversations={conversation_id: kind},
+                    allowed_kinds=allowed,
+                )
+                intervals = intervals_map.get(conversation_id, [(None, None)])
+                if not intervals_are_unrestricted(intervals):
+                    notes = [
+                        n for n in notes
+                        if timestamp_authorized(n.get("created_at"), intervals)
+                    ]
+            except Exception:
+                notes = []
 
         recent_calls = []
         try:

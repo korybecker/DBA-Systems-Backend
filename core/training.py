@@ -26,6 +26,7 @@ TRAINING_CONTEXT_ALLOWED_PREFIXES: tuple[str, ...] = (
     "/api/agents",
     "/api/leads",
     "/api/buyers",
+    "/api/contacts",
     "/api/lists",
     "/api/events",
     "/api/markets",

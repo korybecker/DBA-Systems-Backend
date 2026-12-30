@@ -464,7 +464,9 @@ async def get_sms_media(
     """
     service = SmsService(get_db(request))
     result = await service.get_sms_media(
-        media_id, organization_id=current_user.get("organization_id")
+        media_id,
+        organization_id=current_user.get("organization_id"),
+        allowed_kinds=_scope_kinds_param(current_user),
     )
     if result is None:
         raise not_found(detail="Attachment not found.", instance=request.url.path)
@@ -1327,6 +1329,15 @@ async def list_contact_sms_messages(
     if not org:
         return SmsContactMessagesResponse(items=[])
     from core.phone import phone_key as _phone_key
+    if contact_type and contact_type not in ("lead", "prospect", "agent", "buyer"):
+        raise HTTPException(
+            status_code=422,
+            detail=create_problem_detail(
+                422, "https://dba-system.example.com/errors/validation",
+                "Validation Error", "contact_type must be lead/prospect, agent, or buyer.",
+                request.url.path,
+            ),
+        )
     norm_kind = "prospect" if contact_type == "lead" else contact_type
     if norm_kind:
         allowed = _allowed_conversation_kinds(current_user)
