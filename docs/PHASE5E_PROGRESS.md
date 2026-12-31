@@ -2124,6 +2124,93 @@ Verification for this follow-up:
     removed/restored; QA data, `.env.test`, local testdb and mocked
     integrations preserved.
 
+### Phase 5E.8 final focused integrity corrections (completion gate)
+
+**Bounded scope**: only the three completion-gate findings below were addressed;
+no Phase 5F work, backend source change, or migration was introduced.
+
+1. **Deal form reconciliation (frontend)**
+   - Finding: `DealsPresenter` reset the form only when `detail?.lead.id`
+     changed, so untouched fields kept stale values after authoritative
+     same-record updates and could overwrite newer server values; partial
+     authorization revocation also left restricted drafts in state.
+   - Disposition: added localized authoritative reconciliation in
+     `DealsPresenter.tsx` mirroring each field's rendered authorization and
+     restricted predicates. Clean/unedited fields adopt authoritative values;
+     authorized dirty drafts are preserved; newly restricted financial/buyer
+     values and associated receipt/engagement/reply drafts are cleared even on
+     HTTP 200 redacted refreshes; selection/session/lead changes still reset all
+     state. `useDealDetail.saveDeal` now returns the persisted
+     `DealDetailResponse` so submitted fields reconcile successfully with the
+     persisted response while retaining receipt idempotency and busy-state
+     protections. Added `DealsPresenter.reconcile.test.tsx` (external financial
+     update followed by notes-only save, persisted-response reconciliation,
+     200 partial revocation/redaction, selection change).
+2. **Calendar authorization and request lifecycle (frontend)**
+   - Finding: an open team/company calendar did not normalize an unauthorized
+     `scope=all` selection on live demotion or reporting-scope changes, and
+     background/manual requests lacked uniform stale/session guards.
+   - Disposition: `useCalendar.ts` now derives authorized views from live
+     role/options, falls back to `mine` for unauthorized/unknown parameters,
+     clears restricted data/open detail on session-scope change or 401/403, and
+     routes initial, bounded workspace-revalidation, and manual loads through
+     one sequence/context-guarded loader. Reporting-scope changes revalidate
+     through the existing workspace context lifecycle and
+     `useOrgOperators` refresh signal. `CalendarContainer.tsx` strips
+     unauthorized `scope` URL parameters, preserves authorized manager/admin
+     `scope=all`, and closes restricted completion detail when data is cleared.
+     Added `useCalendar.lifecycle.test.tsx` (demotion, reporting-scope
+     revalidation, unauthorized deep link, overlapping/stale responses,
+     session isolation, authorization-failure cleanup).
+3. **Readiness checklist drafts (frontend)**
+   - Finding: the checklist draft initializer rebuilt the draft map from
+     `wf.readiness?.checklist` on every identity change, discarding authorized
+     unsaved edits on same-record refreshes.
+   - Disposition: `DealWorkflowPanel.tsx` now tracks an authoritative baseline
+     per record context and reconciles sparse dirty drafts: clean items adopt
+     updates, authorized dirty drafts survive same-record refreshes, successful
+     saves clear the submitted draft only if unchanged, and permission/record
+     changes clear drafts. Extended `DealWorkflowPanel.test.tsx` with targeted
+     Phase 5E.8 cases (same-record dirty preservation/clean adoption, successful
+     mutation reconciliation, permission revocation, record-context change).
+
+**Changed files**: frontend `DealsPresenter.tsx`, `useDealDetail.ts`,
+`useCalendar.ts`, `CalendarContainer.tsx`, `useOrgOperators.ts`,
+`DealWorkflowPanel.tsx`, `DealsPresenter.reconcile.test.tsx` (new),
+`useCalendar.lifecycle.test.tsx` (new), `DealWorkflowPanel.test.tsx`; backend
+progress document only.
+
+**Verification (final code)**:
+- Targeted Vitest: new/updated suites plus directly affected deal/workspace
+  suites passed locally; final focused run 5 files/36 tests passed
+  (`DealsPresenter.reconcile`, `DealsPresenter.corrections`,
+  `useCalendar.lifecycle`, `useCalendar.assignee`, `DealWorkflowPanel`).
+- TypeScript: `npx tsc --noEmit --pretty false` passed.
+- Build: `npx vite build` passed (existing chunk/browserslist notices only).
+- Semgrep focused scan on the 6 changed source files (`p/owasp-top-ten`,
+  `p/typescript`, metrics off): 0 findings, 0 errors;
+  `outputs/phase5e8/semgrep-corrections.json`.
+- Headed Playwright reusable focused session
+  (`outputs/phase5e8/verify-corrections.cjs`, results
+  `outputs/phase5e8/results-corrections.json`): **26/26 checks passed** across
+  the three corrected workflows - deal clean-field adoption + dirty draft
+  preservation + notes-only save preserving newer financial server value +
+  200 partial revocation redaction; checklist dirty draft preservation + clean
+  authoritative adoption + successful save reconciliation + permission
+  revocation clearing; manager authorized calendar `scope=all`, live role
+  demotion removing team filter/URL scope with no further unauthorized
+  `scope=all` requests, and employee unauthorized deep-link fallback.
+- Environment: local testdb migration head 119 confirmed; `.env.test`, QA
+  datasets, mocked integrations, and QA fixtures restored after browser checks;
+  dev backend (with rollout flags supplied via process environment, `.env.test`
+  unchanged) and frontend left running for manual testing.
+
+**Remaining limitations**: same-record background refresh preserves authorized
+drafts by design while selection/session/authorization changes intentionally
+discard them; browser verification used the local mocked/log-only integrations
+and synthetic QA fixtures only. No backend code or migration changes were
+required.
+
 ### Final commits / CI
 
 - Backend `feat/phase5e-departmental-workspaces` (PR #118): this progress
