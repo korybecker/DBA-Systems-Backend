@@ -4,17 +4,18 @@ Canonical specification: `docs/PHASE5E_DEPARTMENTAL_WORKSPACES.md`.
 
 ## Branch state
 
-- Backend branch: `feat/phase5e-departmental-workspaces` (from Phase 5D head).
+- Backend branch: `feat/phase5e-departmental-workspaces` (from Phase 5D head);
+  draft PR #118 is open against `feat/phase5d-transaction-coordination`.
 - Frontend branch: `feat/phase5e-departmental-workspaces` (from Phase 5D head;
-  no frontend changes in 5E.1).
-- No pull requests opened, merged, or deployed for Phase 5E yet.
+  no frontend changes in 5E.1 or 5E.2).
+- No pull request has been merged or deployed for Phase 5E yet.
 
 ## Checkpoint status
 
 | Checkpoint | Status | Notes |
 |---|---|---|
 | 5E.1 | Implemented; awaiting review | Flag, catalog, resolver, context endpoint, unit + PostgreSQL permission-matrix tests |
-| 5E.2 | Not started | Backend deal/task access and personal-scope filtering |
+| 5E.2 | Implemented; awaiting review | Canonical deal/task access, live capability resolution, redaction, scope/responsibility filtering, cross-deal task API |
 | 5E.3 | Not started | Frontend shell, navigation, Home |
 | 5E.4 | Not started | Shared modules and universal My Work |
 | 5E.5 | Not started | Acquisitions workspace |
@@ -128,3 +129,141 @@ No migrations. No frontend files changed.
   (`feat(workspaces): add Phase 5E workspace contract`).
 - Progress record: this file is updated in the follow-up documentation commit on
   top of the implementation commit.
+
+## 5E.2 - Backend deal access, redaction, and task workspace projection
+
+### Delivered
+
+- Added canonical acquisition and effective task ownership SQL helpers in
+  `deals/ownership.py`:
+  - acquisition owner falls back from opportunity owner to agent owner to
+    assigned representative;
+  - task owner prefers an explicit responsible operator, then department
+    responsibility/acquisition ownership.
+- Added Phase 5E live scope and capability resolution in `deals/permissions.py`.
+  For authenticated users with `PHASE5E_ENABLED`, capabilities, role, active
+  status, and organization are loaded from the operator row on each request so
+  capability revocation takes effect immediately. When Phase 5E is disabled the
+  existing caller-supplied user context is retained for compatibility.
+- Aligned deal authorization with canonical deal permissions:
+  - capability-only and task-responsible participants can reach deal endpoints
+    when they have a legitimate deal/task relationship;
+  - deal-discoverability requires deal-domain access or an effective owned task;
+  - existing manager team scope and admin company scope are preserved.
+- Added `GET /api/deals` query support:
+  - `scope=mine|team|company`, with team restricted to managers and company to
+    administrators;
+  - `responsibility=acquisitions|dispositions|transaction_coordination`;
+  - scope and responsibility filters are applied before counts and pagination;
+  - default scope remains company for admins, team for managers, and personal
+    for other users where applicable.
+- Expanded financial, buyer-detail, and nested metadata redaction across deal
+  detail/list, timeline events, contributions, buyer engagements, assignment
+  agreements, agreement history, and selected-buyer payloads.
+  - Acquisition price visibility follows canonical acquisition permissions
+    (including accepted agent-only access).
+  - Disposition financial visibility still requires the canonical financial or
+    disposition/TC authority; buyer directory access alone does not grant it.
+  - Buyer identity/contact fields are hidden unless `can_view_buyer_details` is
+    true.
+- Extended deal context and discovery to include effective acquisition owners,
+  effective task owners, deal-scoped contributions, and task responsibility.
+- Added cross-deal transaction task projection:
+  - `GET /api/deal-workflow/tasks` is an authenticated, Phase 5E-gated route;
+  - supports `scope=mine|team|company`, status filters, department filtering,
+    pagination, and counts computed before pagination;
+  - returns effective responsible operator, deal/lead context, and canonical
+    `/leads/{lead_id}?deal={deal_id}&task={task_id}` deep links;
+  - overdue, due-today, and upcoming counts use the organization timezone.
+- Updated workspace module visibility so `acquisitions.release` follows
+  acquisition deal participation for agent-only and prospect users, consistent
+  with the approved module contract.
+- Added PostgreSQL-backed Phase 5E.2 regression tests covering agent-only
+  acquisition access/release/redaction, TC/task-only projection and completion
+  boundaries, financial-viewer/correction-manager/buyer-only redaction,
+  manager/admin scope parity, pagination, constant query counts, live
+  revocation, and Phase 5E-disabled compatibility.
+- Updated Phase 5E workspace unit and PostgreSQL tests for the aligned release
+  module visibility and agent-only expectations.
+
+### Changed files
+
+- `core/phase5e.py` (new)
+- `deals/ownership.py` (new)
+- `deals/permissions.py`
+- `deals/service.py`
+- `deals/router.py`
+- `deal_workflow/service.py`
+- `deal_workflow/assignment_service.py`
+- `deal_workflow/task_service.py`
+- `deal_workflow/router.py`
+- `workspaces/resolver.py`
+- `test_phase5e_deal_access_db.py` (new)
+- `test_phase5e_workspaces.py`
+- `test_phase5e_workspaces_db.py`
+- `docs/PHASE5E_PROGRESS.md`
+
+No migrations. No frontend files changed.
+
+### Verification
+
+All test runs used the local PostgreSQL 18 `testdb` with `.env.test` loaded
+unless a flag override is noted.
+
+- Combined Phase 5E.2 and key 5D regression run
+  (`test_phase5e_deal_access_db.py`, `test_phase5e_workspaces.py`,
+  `test_phase5e_workspaces_db.py`, `test_phase5d_release_db.py`,
+  `test_phase5d_transaction_tasks_db.py`,
+  `test_phase5d_r2_legacy_deals_db.py`): **26 passed**.
+- Remaining Phase 5D workflow suite (responsibilities, marketing/auth,
+  assignments R1/R2/PDF, cross-system, final integrity, legacy deals,
+  blast history): **37 passed**.
+- Phase 5D workflow suite re-run with `PHASE5E_ENABLED=true`: **42 passed**.
+- Phase 4 legacy deal/auth/analytics regression suite with
+  `PHASE5D_ENABLED=false` and `PHASE5E_ENABLED=false`: **17 passed**.
+- Syntax compilation of all changed Python modules and tests passed.
+- Focused Semgrep scan (`p/owasp-top-ten` + `p/python`, 156 rules across the
+  changed production files and new tests): **0 findings**.
+- GitHub Actions CI at implementation commit
+  `9e9f9b711446f3eab800095e10740f82d75b2635`: **success** (unit-tests and
+  PostgreSQL integration test jobs):
+  https://github.com/korybecker/DBA-Systems-Backend/actions/runs/52884728399
+
+### Decisions and findings recorded
+
+- Live operator loading is intentionally gated to `PHASE5E_ENABLED` so Phase
+  5E-disabled environments retain the prior user-context behavior exactly.
+- `GET /api/deals` now returns `scope` and `responsibility` metadata with the
+  result page. Authorization and responsibility filters run in SQL before the
+  count and pagination queries.
+- Task-only and capability-only deal participants receive only the deal rows
+  tied to their responsibility or explicit capability; they do not receive
+  directory access.
+- Canonical financial redaction is preserved: buyer-domain access grants buyer
+  detail and acquisition-price visibility where canonical rules allow, but does
+  not by itself grant disposition financial visibility. A 5D timeline redaction
+  regression caught an over-broad buyer clause during verification; the final
+  rule reuses the canonical financial/ownership formula.
+- Cross-deal task queries keep a constant query count for both small and large
+  result sets (verified by the query-count regression test), avoiding per-task
+  N+1 lookups.
+- Task due-today/upcoming tests calculate due timestamps at organization-local
+  noon offsets so results are deterministic across UTC/local date boundaries.
+
+### Remaining work and limitations for later checkpoints
+
+- Frontend Phase 5E work has not started; 5E.3 owns the frontend shell,
+  navigation, and operational Home.
+- Notification and task deep links now target the canonical deal context, but
+  frontend authorized-context resolution for `/leads/:id?deal=...&task=...` is
+  delivered in 5E.6/5E.7; directory routes remain gated.
+- Full workspace module composition and universal My Work remain in 5E.4.
+- No saved workspace preference or schema change was introduced.
+
+### Checkpoint commit
+
+- Implementation commit: `9e9f9b711446f3eab800095e10740f82d75b2635`
+  (`feat(phase5e): align deal access and task workspace backend`).
+- Progress record: this file is updated in the follow-up documentation commit on
+  top of the implementation commit.
+- Next checkpoint: 5E.3 (frontend shell, navigation, Home) after review.
