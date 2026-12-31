@@ -1676,3 +1676,259 @@ Verification for this follow-up:
 - Existing known drift (e.g. duplicated client 401/problem helpers) was not
   widened; no repository-wide refactor was attempted.
 - Stopping after 5E.6 for independent review; 5E.7+ not started.
+
+## Phase 5E.7 — Transaction Coordination workspace and bounded 5E.6 integrity corrections
+
+### Starting point and environment verification (2026-12-31 laptop)
+
+- Fast-forwarded both repositories on `feat/phase5e-departmental-workspaces`
+  to the approved remote PR heads:
+  - Backend PR #118: `4326f55a6321b1d4195fd9247636b9962e97d4e2`.
+  - Frontend PR #119: `88bda8aa7cbf4b967edc309b3d0538905f500181`.
+- Verified the local Windows environment without assuming desktop paths or
+  modifying `.env.test`:
+  - Python virtual environment present; application requirements aligned to
+    `requirements.txt` pins (installed missing/mismatched app pins only).
+  - Frontend `node_modules` present and dependency tree valid.
+  - PostgreSQL 18 test container `dba_postgres_test` healthy; migration head
+    confirmed at **119** via `_migrations`; no schema change or migration was
+    added or needed.
+  - Feature flags verified in the running test configuration; development
+    backend restarted with the current code and `PHASE5E_ENABLED=true` for
+    browser verification, then restored. Existing frontend dev server, QA
+    datasets, mocked integrations and laptop `.env.test` were preserved.
+  - Semgrep 1.190.0 available (`.kilo-tools`); headed Playwright available via
+    the cached `playwright` package with installed Microsoft Edge.
+- No material unresolved business decision required clarification; the
+  approved specification was implementable as written.
+
+### Findings and dispositions
+
+1. **Live deal responsibility revalidation (5E.6 correction).**
+   - Finding: deal list/detail hooks only revalidated on
+     `workspaceContextScopeKey` changes. Individual departmental responsibility
+     transfers, collaborator removal, task reassignment, manager reporting-line
+     changes and revocation while a deal remained open did not change that key
+     or available capability modules, so already-mounted deal lists, authorized
+     deal context and nested release/task/marketing/assignment panels could
+     remain stale.
+   - Disposition: added the bounded `useWorkspaceRevalidationTick` mechanism
+     (`frontend/src/hooks/useWorkspaceRevalidation.ts`) driven by the existing
+     authoritative workspace-context success signal (`lastSucceededAt`, the
+     same bounded signal used by Universal My Work), with scope-transition
+     baseline suppression to avoid duplicate boot fetches. Wired it into
+     `useDealDetail`, `useDeals`, `useDealWorkflow`,
+     `useDealTransactionTasks`, `useDealMarketing`,
+     `useDealAssignmentDisposition`, `LeadDealWorkflowPanel` and
+     `DealWorkflowPanel` focus resolution. Each mounted surface refetches once
+     per successful context revalidation; stale list/detail/action responses
+     are sequence-guarded; 401/403/404 responses clear restricted detail,
+     workflows, tasks, marketing and assignment data. No request storms or
+     duplicate per-surface fetches were observed (asserted in hook tests and
+     browser network checks).
+   - Tests: `useDealLiveRevalidation.test.tsx`,
+     `useDealWorkflowHooks.isolation.test.tsx`, backend closing/access
+     regressions, and live headed browser checks for responsibility transfer,
+     collaborator removal, task reassignment, manager reporting-line change and
+     revocation while open.
+
+2. **Deal mutation lifecycle isolation (5E.6 correction).**
+   - Finding: `useDealDetail` guarded mutation replies by a mutation sequence
+     and scope only. `loadDetail` (selection change, reopen, refresh) and
+     `clearDetail` did not invalidate pending mutation ownership, so delayed
+     errors/success text/saving state could leak across A → B or A → B → A,
+     and a stale successful returned detail could overwrite a fresher/reopened
+     selection; clear also left loading ownership intact. Shared deal workflow
+     hooks had the same stale action/refresh exposure.
+   - Disposition: added a selection/refresh epoch plus sequence/scope guards in
+     `useDealDetail`; every load, clear, reopen, scope/logout-login and
+     permission change now invalidates mutation UI ownership (loading, error,
+     success, returned detail). Server mutation requests are never aborted,
+     cancelled or discarded; a delayed successful response that is stale never
+     writes its payload or notice but triggers authoritative reconciliation
+     (reload current deal detail when the same deal/scope is mounted, and list
+     `onChanged`), while stale failures are ignored. Applied the same
+     deal/lead/scope/epoch guards, transient-UI clearing, revoked-data clearing
+     and durable-success reconciliation to `useDealWorkflow`,
+     `useDealTransactionTasks`, `useDealMarketing` and
+     `useDealAssignmentDisposition`.
+   - Tests: `useDealMutationIsolation.test.tsx` (A → B delayed failure,
+     A → B → A delayed success, clear/reopen success and failure, concurrent
+     refresh, logout/login, permission/scope change) and
+     `useDealWorkflowHooks.isolation.test.tsx` (shared hooks delayed success
+     and failure after selection switch, live revalidation during action).
+
+3. **Independent closing capability defect found during 5E.7 verification.**
+   - Finding: a closing-only operator holding a raw transaction-coordination
+     responsibility (no `can_coordinate_transactions`) could still create a
+     transaction-coordination handoff because handoff creation accepted
+     `holds_department` without the department operational capability.
+   - Disposition: `deal_workflow/service.py` now requires
+     `holds_department and can_operate` for that branch. Management/admin and
+     authorized department paths are unchanged. Regression asserts closing-only
+     cannot create coordination handoffs or complete coordination tasks,
+     receives field/receipt/buyer redaction, can read closing readiness, and
+     that mismatched task deep links return 404 without crossing deals.
+   - Tests: `test_closing_only_capability_workspace_contract` and
+     `test_closing_only_capability_deal_readiness_and_task_restrictions`.
+
+### Phase 5E.7 implementation details
+
+- **Transaction Coordination workspace hub**
+  - Added `lib/transactionCoordination.ts`,
+    `TransactionCoordinationWorkspaceContainer.tsx` and
+    `TransactionCoordinationWorkspacePresenter.tsx`, routed by
+    `WorkspaceHubRoute.tsx`.
+  - Exposes only server-authorized canonical modules: Coordination handoffs,
+    Transaction tasks, Coordination deals, Closing readiness, plus the
+    authorized personal deal-handoff queue; remaps links to the
+    `transaction_coordination` department and canonical `/work` and `/deals`
+    URLs.
+  - Keeps personal operational scope separate from manager/company oversight
+    (`team_oversight`/company workspace modules are rendered in a distinct
+    oversight section only when authorized). Task-only participants see only
+    Transaction tasks; closing-only sees only Coordination deals and Closing
+    readiness; capability-only coordinators need no prospect/agent/buyer
+    directory access.
+  - The hub composes canonical links only; no record-management tables are
+    duplicated and the hub issues no module data requests.
+- **Canonical deep links and link gating**
+  - `commitmentTargetHref` accepts an explicit deal-context permission from
+    the authorized workspace context, allowing authorized task/handoff deep
+    links (`/leads/:id?deal=...&task=...`, `/leads/:id?dealHandoff=...`) and
+    `/deals` links for capability/task-only users without directory access,
+    while still withholding plain lead/prospect links. Wired through
+    Universal My Work commitments, personal task module Open links and
+    Operational Home commitments.
+  - On the prospect-capable Lead Detail route, `LeadDetail` parses deal/task/
+    handoff query parameters and `LeadDealWorkflowPanel` validates the resolved
+    canonical deal. Matching targets pass focus through to the existing
+    release/task panels; mismatched deal, missing/deleted deal, revoked access
+    or stale targets render explicit unavailable/mismatch states and never
+    render unrelated deal detail or misleading workflow actions.
+  - `DealWorkflowPanel` resolves a focused handoff not present in the recent
+    workflow page via the authorized handoff-detail endpoint and verifies
+    `deal_id` matches the current deal, showing unavailable on mismatch or
+    revoked/deleted records. Task focus continues to resolve only through the
+    current deal's authorized task list.
+- **Preserved invariants**
+  - Reused existing Phase 4/5D/5E APIs, permissions, commitments, readiness,
+    task lifecycle, audited closing exceptions and redaction; no competing
+    models or schemas.
+  - Task completion never closes a deal or creates a receipt (verified in
+    backend tests and headed browser verification).
+  - Phase 5E-disabled compatibility and isolated training behavior preserved;
+    hidden/unauthorized workspace modules mount no requests; hub/list/detail
+    layouts remain responsive (mobile hub checked at 390×844 with no overflow).
+  - No migration introduced; schema unchanged.
+
+### Test, scan and browser evidence
+
+- **Backend**
+  - New/updated tests passed: closing-only workspace contract
+    (`test_phase5e_workspaces_db.py`), closing-only deal/readiness/task/handoff
+    restrictions plus mismatched task 404 (`test_phase5e_deal_access_db.py`).
+  - Local Phase 4/5A–5E regression suite with PostgreSQL integration gate:
+    `144 passed` in 17m14s; gate reported `collected=133`,
+    `executed_passed=133`, `executed_failed=0`, `skipped=0`,
+    `forbidden_db_skips=0`, migration head 119.
+  - CI mandatory PostgreSQL gate passed (see CI evidence).
+- **Frontend**
+  - `node_modules/.bin/tsc --noEmit --pretty false`: passed (exit 0).
+  - Targeted new/changed tests passed: 6 new files plus affected Phase 5D/5E
+    suites (25 new regression tests across live revalidation, mutation
+    isolation, shared hook isolation, TC workspace presenter/helpers, prospect
+    lead deep-link wrapper and commitment link gating).
+  - Full `vitest run` on this laptop: passed `125` files / `781` tests.
+    (A preliminary run under concurrent backend-suite load hit the unrelated
+    existing `PowerDialerContainer.test.tsx` buyer follow-up timing assertion;
+    that test passed immediately in isolation, and the subsequent clean full
+    run passed all 781 tests. CI `Unit tests` also passed at the final
+    implementation head.)
+  - Production build: `npm run build` passed (Vite 5.4.21, 373 modules,
+    built in 25.81s; only pre-existing chunk-size/browserslist notices).
+- **Semgrep**
+  - Focused scan on all 29 changed/new files (including tests) with
+    `p/owasp-top-ten`, `p/python`, `p/typescript`: **0 findings** (230 rules
+    run, exit 0).
+- **Headed Playwright browser verification (Microsoft Edge, not headless)**
+  - `75` checks passed, `0` failures; `33` screenshots and machine-readable
+    results recorded in `outputs/phase5e7/results.json` (screenshots
+    `01`–`33` in `outputs/phase5e7/`).
+  - Scenarios verified with live backend/PostgreSQL and mocked integrations:
+    - Coordinator-only (`phase5.qa.tcowner`): canonical hub modules/quick
+      links, no unauthorized module requests, My Work task link, task and
+      handoff deep-link focus, mismatched/missing/deleted/unauthorized deep
+      links, commitments link, Calendar link, notification link.
+    - Coordinator mobile 390×844: hub usable with no horizontal overflow.
+    - Task-only temporary operator: only Transaction tasks module, no
+      deals/handoffs/closing/oversight links, My Work and commitments/Calendar
+      links, assigned-task deep link focus, financial/buyer/evidence/receipt
+      redaction, UI task completion left deal unclosed with no receipt, live
+      task reassignment cleared mounted access, unauthorized deal showed no
+      unrelated info.
+    - Closing-only temporary operator: only deals + closing readiness, no
+      handoffs/tasks/oversight, redaction, read-only coordination tasks with no
+      completion/handoff/management controls, live departmental responsibility
+      transfer cleared deal/closing/restricted panels.
+    - Multi-responsibility temporary operator with prospect access: all TC
+      modules, prospect Lead Detail destination plus task focus, mismatch
+      warning, live collaborator removal cleared nested task panel while lead
+      detail remained authorized.
+    - Manager (`phase5.qa.dmgr`): personal TC scope separated from managerial
+      oversight; live manager reporting-line addition/removal revalidated a
+      mounted team-scoped deal list and removed the out-of-team deal.
+    - Admin (`admin`): all canonical modules plus company oversight.
+    - Training-restricted (`phase5.qa.training`): landed in training flow,
+      TC workspace hub not rendered and no deal/TC module requests issued.
+    - Phase 5E disabled (`PHASE5E_ENABLED=false`, `.env.test` unchanged):
+      capability-only workspace hub/My Work routes redirected with no hidden
+      module requests; legacy prospect `/deals` and Lead Detail remained
+      available. Backend restored to `PHASE5E_ENABLED=true`.
+  - Temporary verification operators, cloned deal/lead, task, handoff,
+    notification, collaborator and responsibility fixtures were removed after
+    testing; QA dataset (`phase5-qa-deal-5d-1`, QA tasks/receipts, QA accounts)
+    and local testdb preserved.
+
+### Commits
+
+- Backend `feat/phase5e-departmental-workspaces` (PR #118):
+  - `7feaf440a906b71c5ef63e2b8aecdd8e8ec443b5` — Phase 5E.7 capability
+    guard correction (`deal_workflow/service.py`) and closing-only
+    workspace/deal/task/handoff PostgreSQL regressions.
+- Frontend `feat/phase5e-departmental-workspaces` (PR #119):
+  - `fb8414ad712da61b93c3ded621f1c38c7fa31550` — bounded 5E.6 live
+    revalidation and mutation lifecycle isolation corrections, Phase 5E.7
+    Transaction Coordination workspace hub, deep-link/link gating updates and
+    targeted tests.
+- This progress-record documentation commit follows on the backend branch and
+  is verified before completion.
+
+### CI evidence
+
+- Backend implementation head
+  `7feaf440a906b71c5ef63e2b8aecdd8e8ec443b5`: workflow run `53022245417`
+  (https://github.com/korybecker/DBA-Systems-Backend/actions/runs/53022245417)
+  — `unit-tests` passed (2m36s); mandatory PostgreSQL `test` passed (4m26s)
+  with fresh bootstrap + 110→head upgrade and complete PostgreSQL suite.
+- Frontend implementation head
+  `fb8414ad712da61b93c3ded621f1c38c7fa31550`: workflow run `53022249286`
+  (https://github.com/korybecker/DBA-Systems-Frontend/actions/runs/53022249286)
+  — `ci` passed (1m35s: typecheck, unit tests, build).
+
+### Material remaining limitations / deferred boundaries
+
+- The Transaction Coordination hub composes canonical authorized links and
+  module cards; full lists, queues and actions remain on the canonical Deals,
+  My Work handoffs/tasks, Calendar and Commitments surfaces rather than being
+  duplicated into the hub.
+- Closing-only visibility to specific deals still depends on server-authorized
+  involvement (canonical/recorded transaction-coordination responsibility or
+  legacy closing-coordinator assignment); the workspace exposes the closing
+  readiness module but never widens deal authorization.
+- A preliminary local full-suite run under heavy concurrent load hit one
+  unrelated existing PowerDialer timing flake; it passed in isolation and the
+  clean full local run plus CI passed the complete frontend suite.
+- No schema migration, deployment, production access, real external
+  communication, Phase 5E.8 or Phase 5F work was performed.
+- Stopping after 5E.7 for independent review.
