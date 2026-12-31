@@ -1555,7 +1555,7 @@ class DealWorkflowService:
             allowed = (
                 is_admin
                 or (in_manager_scope and actor.get("role") == "manager")
-                or holds_department
+                or (holds_department and can_operate)
                 or (can_operate and actor["id"] in involved)
                 or (department == "dispositions" and can_operate and actor["id"] in collaborators)
             )

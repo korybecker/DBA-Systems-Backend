@@ -2358,3 +2358,175 @@ def test_task_and_assignment_evidence_redaction_for_restricted_participants(monk
             await fx.cleanup()
 
     asyncio.run(run())
+
+
+def test_closing_only_capability_deal_readiness_and_task_restrictions(monkeypatch):
+    """Phase 5E.7: independent closing capability works without coordination
+    capability, remains field-redacted, and cannot operate coordination tasks;
+    mismatched task deep links do not cross deals."""
+    _set_flags(monkeypatch)
+
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            admin = fx.operator_ids["admin"]
+            rep_a = fx.operator_ids["rep-a"]
+            rep_b = fx.operator_ids["rep-b"]
+            closing_id = await _add_operator(conn, fx, "tc-closing-only")
+            await _set_access(conn, closing_id, can_close_transactions=1)
+            tc_id = await _add_operator(conn, fx, "tc-coord-only")
+            await _set_access(conn, tc_id, can_coordinate_transactions=1)
+            deal_id, lead_id = await _make_deal(
+                conn,
+                fx,
+                "closing-only",
+                lead_owner=rep_a,
+                opp_owner=rep_a,
+                created_by=admin,
+                released=True,
+                tc_owner=None,
+            )
+            await _assign_responsibility(
+                conn,
+                fx,
+                deal_id=deal_id,
+                lead_id=lead_id,
+                department="transaction_coordination",
+                operator_id=closing_id,
+                assigned_by=admin,
+            )
+            task_id = await _insert_task(
+                conn,
+                fx,
+                deal_id=deal_id,
+                lead_id=lead_id,
+                title="Coordinate closing package",
+                department="transaction_coordination",
+                responsible_operator_id=tc_id,
+                task_type="closing_completion",
+                due_at=_iso(datetime.now(timezone.utc) + timedelta(days=1)),
+            )
+            other_deal_id, other_lead_id = await _make_deal(
+                conn,
+                fx,
+                "closing-only-other",
+                lead_owner=rep_b,
+                opp_owner=rep_b,
+                created_by=admin,
+                released=True,
+                tc_owner=closing_id,
+            )
+            other_task_id = await _insert_task(
+                conn,
+                fx,
+                deal_id=other_deal_id,
+                lead_id=other_lead_id,
+                title="Other deal closing task",
+                department="transaction_coordination",
+                responsible_operator_id=rep_b,
+            )
+            await _insert_receipt(
+                conn, fx, deal_id, lead_id, recorded_by=admin
+            )
+
+            closing_user = await _live_user(conn, closing_id)
+            context = await _api(conn, closing_user, "GET", "/api/workspaces/context")
+            assert context.status_code == 200, context.text
+            body = context.json()
+            workspaces = {w["key"]: w for w in body["workspaces"]}
+            assert set(workspaces) == {"transaction_coordination"}
+            assert [m["key"] for m in workspaces["transaction_coordination"]["modules"]] == [
+                "transaction_coordination.deals",
+                "transaction_coordination.closing_readiness",
+            ]
+            assert [m["key"] for m in body["personal_modules"]] == ["personal.calendar"]
+
+            closing_deals = await _api(
+                conn,
+                closing_user,
+                "GET",
+                "/api/deals?scope=mine&responsibility=transaction_coordination",
+            )
+            assert closing_deals.status_code == 200, closing_deals.text
+            assert {item["deal_id"] for item in closing_deals.json()["items"]} == {
+                deal_id,
+                other_deal_id,
+            }
+
+            closing_detail = await _api(
+                conn, closing_user, "GET", f"/api/deals/by-lead/{lead_id}"
+            )
+            assert closing_detail.status_code == 200, closing_detail.text
+            detail = closing_detail.json()
+            perms = detail["permissions"]
+            assert perms["can_read"] is True
+            assert perms["can_close"] is True
+            assert perms["can_close_transactions"] is True
+            assert perms["can_coordinate_transactions"] is False
+            assert perms["can_manage_responsibilities"] is False
+            assert perms["can_view_disposition_financials"] is False
+            assert perms["can_view_buyer_details"] is False
+            assert detail["receipts"] == []
+            assert detail["deal"]["buyer_assignment_price_cents"] is None
+            assert detail["deal"]["expected_assignment_fee_cents"] is None
+
+            readiness = await _api(
+                conn,
+                closing_user,
+                "GET",
+                f"/api/deal-workflow/deals/{deal_id}/closing-readiness",
+            )
+            assert readiness.status_code == 200, readiness.text
+            ready_body = readiness.json()
+            assert ready_body["permissions"]["can_close"] is True
+            assert ready_body["permissions"]["can_manage_tasks"] is False
+            assert ready_body["permissions"]["can_record_exception"] is False
+            assert ready_body["tasks"][0]["id"] == task_id
+
+            denied_complete = await _api(
+                conn,
+                closing_user,
+                "PATCH",
+                f"/api/deal-workflow/deals/{deal_id}/tasks/{task_id}",
+                json={
+                    "status": "completed",
+                    "completion_evidence": "closing-only must not complete coordination task",
+                },
+            )
+            assert denied_complete.status_code == 403
+
+            mismatched_task = await _api(
+                conn,
+                closing_user,
+                "GET",
+                f"/api/deal-workflow/deals/{deal_id}/tasks/{other_task_id}",
+            )
+            assert mismatched_task.status_code == 404
+
+            denied_handoff = await _api(
+                conn,
+                closing_user,
+                "POST",
+                f"/api/deal-workflow/deals/{deal_id}/handoffs",
+                json={
+                    "department": "transaction_coordination",
+                    "to_operator_id": None,
+                    "queue_offer": True,
+                    "request_note": "closing-only must not create coordination handoff",
+                },
+            )
+            assert denied_handoff.status_code == 403
+
+            task_before = await conn.fetchrow(
+                "SELECT status FROM deal_tasks WHERE id = $1", task_id
+            )
+            assert task_before["status"] == "pending"
+            deal_before = await conn.fetchrow(
+                "SELECT stage, closed_at FROM deals WHERE id = $1", deal_id
+            )
+            assert deal_before["closed_at"] is None
+        finally:
+            await fx.cleanup()
+
+    asyncio.run(run())

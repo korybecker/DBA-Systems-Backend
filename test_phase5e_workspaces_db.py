@@ -513,6 +513,45 @@ def test_capability_only_disposition_and_coordination_contexts_and_flag_dependen
     asyncio.run(run())
 
 
+def test_closing_only_capability_workspace_contract(monkeypatch):
+    _set_flags(monkeypatch)
+
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            closing = await _add_operator(conn, fx, "tc-closing-only")
+            await _set_access(conn, closing, can_close_transactions=1)
+            await _set_affiliations(
+                conn,
+                closing,
+                primary_department="transaction_coordination",
+                departments=("transaction_coordination",),
+                responsibilities=("closing_coordination",),
+            )
+            context = await _get_context(conn, await _live_user(conn, closing))
+            assert _workspace_modules(context) == {
+                "transaction_coordination": [
+                    "transaction_coordination.deals",
+                    "transaction_coordination.closing_readiness",
+                ]
+            }
+            assert _personal_modules(context) == ["personal.calendar"]
+            assert context["primary_workspace_key"] == "transaction_coordination"
+            assert (
+                "transaction_coordination.handoffs"
+                not in _workspace_modules(context)["transaction_coordination"]
+            )
+            assert (
+                "transaction_coordination.tasks"
+                not in _workspace_modules(context)["transaction_coordination"]
+            )
+        finally:
+            await fx.cleanup()
+
+    asyncio.run(run())
+
+
 def test_manager_admin_scope_and_cross_organization_affiliation_filter(monkeypatch):
     _set_flags(monkeypatch)
 
