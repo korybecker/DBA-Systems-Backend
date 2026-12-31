@@ -2178,7 +2178,10 @@ no Phase 5F work, backend source change, or migration was introduced.
 `useCalendar.ts`, `CalendarContainer.tsx`, `useOrgOperators.ts`,
 `DealWorkflowPanel.tsx`, `DealsPresenter.reconcile.test.tsx` (new),
 `useCalendar.lifecycle.test.tsx` (new), `DealWorkflowPanel.test.tsx`; backend
-progress document only.
+progress document plus a targeted test-only month-boundary fix in
+`test_phase5d_final_integrity_db.py` (calendar commitment authorization test
+now queries the month of `due_at` so runs near a month boundary do not exclude
+the newly seeded event/task; no backend product code change).
 
 **Verification (final code)**:
 - Targeted Vitest: new/updated suites plus directly affected deal/workspace
