@@ -1406,3 +1406,273 @@ Verification for this follow-up:
   5E.4.
 - No merge, deploy, production access, or real external communications
   occurred; stopping after 5E.5 for independent review.
+
+---
+
+## Phase 5E.6 — Authorized Deal Context and Dispositions Workspace (plus bounded 5E.5 integrity corrections)
+
+### Findings corrected
+
+1. **Canonical acquisition directory filtering (5E.5 review finding).**
+   - The Acquisition Direct-to-Seller workspace link previously used
+     `/leads?view=list&opportunity_owner=mine`, which only matched explicit
+     `leads.opportunity_owner_operator_id` and bypassed the canonical effective
+     acquisition owner resolver.
+   - Direct-to-Seller directory and offers/contracts links now use
+     `/leads?view=list&personal_seller=true`. The canonical `personal_seller`
+     projection filters `COALESCE(buyer_intent,0)=0`, `agent_id IS NULL`, and
+     `acquisition_owner_sql(...) = caller` before counts/pagination; it retains
+     explicit opportunity ownership, Direct-to-Seller assigned-representative
+     fallback only when no agent relationship exists, and suppresses fallback
+     when durable management reassignment is required. Agent-associated
+     opportunities and buyer-intent rows are excluded from the seller track.
+   - The global Leads directory and its `opportunity_owner=mine` filter keep
+     their original explicit-ownership semantics; only the workspace link opts
+     into the canonical seller projection. Leads UI shows an explicit
+     Direct-to-Seller filter badge with Clear, and changing the global
+     opportunity-owner filter clears the seller projection.
+   - Direct-to-Agent remains the canonical `/agents?owner=mine` relationship
+     owner directory.
+
+2. **Feature-gated Deals route authorization (5.5 review finding).**
+   - `/deals` previously admitted `canAccessAgents` unconditionally after the
+     5E.5 widening. A dedicated `DealsRoute` guard now:
+     - waits for canonical workspace context and renders explicit loading and
+       recoverable error states;
+     - when Phase 5E is disabled/unavailable, restores legacy
+       `canAccessProspects || canAccessBuyers` admission (agent-only denied);
+     - when Phase 5E is enabled, admits legacy prospect/buyer access plus
+       authoritative server-resolved deal modules (`acquisitions.release`,
+       disposition deals/financials/handoffs/marketing/assignment agreements,
+       TC handoffs/tasks/deals/closing readiness, team deal handoffs/corrections,
+       and personal deal handoffs) without widening `/leads`, `/agents`, or
+       `/buyers` directory gates.
+   - Denied users are redirected before `Deals`/browse components mount, so no
+     `/api/deals` requests are issued.
+
+3. **Deal-page request and URL lifecycle (5.5 review finding).**
+   - Extracted shared `useDealDetail` plus list guards with AbortController,
+     request-sequence and live `workspaceContextScopeKey` guards covering deal
+     list, deal detail, buyer options and operators. Stale filter responses,
+     previous selected-deal responses and prior-session responses are ignored.
+   - Rapid filter/scope changes reset page before fetching and never issue a
+     stale page request; live scope changes cancel in-flight detail/mutation
+     requests, clear stale restricted detail, and revalidate against live
+     permissions. Buyer options are cleared immediately when buyer directory
+     access is revoked and re-fetched only if still authorized.
+   - `useUrlFilters` now synchronizes with wouter's canonical location store
+     (pushState/replaceState/popstate), preserving unrelated query parameters
+     and supporting same-route query navigation, direct loads and back/forward.
+   - Deal scope options mirror backend authorization exactly: employees
+     `mine`; managers `mine` + `team`; administrators `mine` + `company`
+     (admin `scope=team` remains rejected by backend). Removing the `lead`
+     query param clears the selected detail; same-deal focus identity is
+     retained through refresh/back/forward.
+
+4. **Canonical marketing permission alignment.**
+   - `DealPermission` now computes `can_view_marketing`,
+     `can_prepare_marketing` and `can_approve_marketing` using the same
+     disposition-participant / manager-in-scope model as
+     `deal_workflow/marketing_access.py`, keeping marketing view authority
+     independent from approve, buyer-directory, financial, assignment and
+     correction authority.
+
+### Implemented (Phase 5E.6)
+
+- **Authorized deal context** (`/leads/:id` deal-only routing):
+  - `LeadRoute` keeps ordinary `LeadDetail` immediately available for
+    authorized prospect users. Deal-only users with authoritative deal modules
+    are routed to `AuthorizedDealContextContainer`, which loads only
+    `/api/deals/by-lead/:lead_id` via the reusable `useAuthorizedDealContext`
+    / `useDealDetail` boundary. It never requests `/api/leads/:id` or
+    `/api/deals/buyers` unless separately authorized.
+  - Explicit, distinguishable loading, forbidden (403), not-found/unavailable
+    (404), disabled (deal/Phase 5D workflow not enabled), retryable error and
+    linked-deal mismatch states are rendered.
+  - Reuses canonical `DealsPresenter` and existing fields/workflow components
+    in context mode (no list chrome, no back button, refresh detail). Only
+    authorized sections/actions render; read-only lifecycle for
+    capability-only readers without write/correction authority; explicit
+    Restricted values/badges for acquisition price, disposition financials and
+    buyer data; receipts ledger restricted/card when unauthorized; buyer
+    engagement/email replies replaced by explicit restricted notice; marketing
+    panel mounted only when `can_view_marketing` (no hidden 403 request).
+  - Linked `deal`, `task`, `dealHandoff` and `handoff` query identity is
+    preserved across navigation, reload, browser back/forward and same-route
+    query updates. Task panel highlights the linked task and shows explicit
+    unavailable state; workflow panel shows linked handoff identity/unavailable
+    state; mismatched deal id shows explicit warning instead of another deal.
+  - Marketing, assignment lifecycle and task panels continue to use existing
+    canonical endpoints/permissions; assignment execution/dispatch, marketing
+    prepare/approve, correction and financial authority are independent.
+  - Preserves live revocation: window-focus auth/context revalidation changes
+    scope, clears/revalidates detail and buyer options, and updates redaction
+    in place while the deal remains open. Training isolation and
+    feature-disabled compatibility are preserved.
+
+- **Dispositions workspace** (`/workspaces/dispositions`):
+  - New `DispositionsWorkspaceContainer` / `DispositionsWorkspacePresenter`
+    composes only server-authorized module descriptors and personal modules.
+  - Personal operational scope links canonical surfaces: disposition deals
+    (`/deals?scope=mine&responsibility=dispositions`), deal financials
+    (`/deals?scope=mine`), disposition handoffs
+    (`/work?view=deal_handoffs&department=dispositions`), authorized buyer
+    directory (`/buyers`), buyer work queue (`/work?domain=buyer`), buyer
+    marketing and assignment agreement preparation inside authorized deals.
+  - Manager/company oversight is rendered separately only when the server
+    grants the team oversight workspace modules (workload, attention, deal
+    handoffs, deal corrections, etc.); unauthorized modules are absent from
+    props and never rendered. No data-module API requests are made by the hub.
+  - Future 5E.7 can reuse the `useAuthorizedDealContext` / `DealContext`
+    boundaries without adding parallel ownership/agreement/financial systems.
+
+- No database migrations were added; migration head remains 119. Existing
+  canonical workflow services/endpoints are reused unchanged except the
+  additive marketing permission fields.
+
+### Verification
+
+- Backend local targeted PostgreSQL selection: **63 passed**
+  (`test_phase5e_workspaces.py`, `test_phase5e_workspaces_db.py`,
+  `test_phase5e_my_work_commitments_db.py`, `test_phase5e_deal_access_db.py`,
+  `test_phase5e_home_seller_leads_db.py`,
+  `test_phase5e_review_correction_db.py`, `test_phase5e_task_integrity_db.py`,
+  `test_phase5d_marketing_db.py`, `test_phase5d_r2_marketing_auth_db.py`,
+  `test_phase5d_release_db.py`, `test_phase5d_responsibilities_db.py`,
+  `test_phase5d_cross_system_db.py`, `test_phase5d_final_integrity_db.py`,
+  `test_phase5b_commitments_db.py`, `test_phase5b_integrity_pass_db.py`).
+  Added regressions: canonical seller projection excludes agent-associated
+  explicit-owner rows while global directory stays unchanged; financial,
+  correction-manager (view marketing true but prepare/approve false), buyer
+  and task redaction boundaries assert marketing permission flags.
+- Frontend: `npx tsc --noEmit --pretty false` passed; `npm run test:run`
+  **120 files / 756 tests passed** (new tests: route guards for both flag
+  states, same-route URL filter sync, canonical seller links, deal lifecycle
+  stale response/session/scope/buyer revocation, scope option visibility,
+  authorized deal-context states and restricted/read-only presentation,
+  linked task/handoff focus, Dispositions workspace presenter); `npm run
+  build` passed.
+- Focused Semgrep CLI (`p/owasp-top-ten`) on 25 changed/new production files:
+  0 findings, 0 parse errors (Semgrep MCP remaining Windows cp1252 decode
+  limitation; replaced raw JSX ampersands with expression strings in the
+  touched presenter).
+- Playwright MCP (headed local browser, mocked integrations, temporary
+  `phase5e6.qa.*` accounts/data created and removed afterward):
+  - Seller-only: acquisitions seller link pointed to
+    `/leads?view=list&personal_seller=true`; API returned only explicit +
+    DTS fallback QA leads (excluded reassigned, agent-associated, buyer-intent);
+    global `/leads?opportunity_owner=mine` returned explicit + agent + buyer
+    rows, confirming global semantics unchanged.
+  - Dual-domain: both acquisition tracks; seller projection returned only
+    dual seller lead (excluded agent-associated); global owner filter returned
+    both; `/agents?owner=mine` returned the dual-owned agent. Seller-only direct
+    `/agents` access remains denied by domain gates.
+  - Agent-only: acquisitions showed only agent track; `/deals` admitted when
+    5E enabled with `/api/deals` and no buyer/leads requests.
+  - Buyer-only: Dispositions hub showed deals + buyer relationships + buyer
+    work queue; `/deals` loaded with `/api/deals/buyers` 200 and no leads;
+    uninvolved deal detail returned 403.
+  - Dispositions owner (`phase5.qa.dispowner`, no prospect/buyer directory
+    access): hub showed deals/handoffs/marketing/assignment/financials modules
+    and no buyer directory; handoffs link loaded
+    `/work?view=deal_handoffs&department=dispositions` with
+    `/api/deal-workflow/handoffs?...department=dispositions` 200; deal deep
+    link `/leads/phase5-qa-lead-deal5d?deal=phase5-qa-deal-5d-1&task=phase5-qa-task-closing-pending&dealHandoff=phase5-qa-deal-handoff-accepted`
+    rendered Deal context with linked task/handoff identity, marketing/assignment
+    panels, no `/api/leads/:id` and no `/api/deals/buyers`; webhook/mocked
+    marketing/assignment integration only read/authorization checked, no real
+    dispatch performed. Same-route `history.pushState` changed linked task
+    focus, browser Back restored prior focus/handoff, reload preserved identity.
+  - Financial-only: `can_view_disposition_financials=true`,
+    `can_view_buyer_details=false`, `can_view_marketing=false`,
+    `can_correct=false`; hub only Deal financials module; read-only lifecycle,
+    receipts visible read-only without add action, buyer section restricted,
+    no marketing panel/request; task focus rendered; no lead/buyer requests.
+  - Correction-only manager: `can_correct=true`, financial/buyer/marketing
+    false; team oversight modules included deal corrections/handoffs;
+    deal deep link rendered correction controls/save, buyer/receipts restricted,
+    no marketing request, no lead/buyer requests; forbidden direct link for an
+    unrelated deal returned 403 and rendered explicit forbidden state.
+  - Marketing prepare vs approve: prepare-only showed
+    `can_prepare_marketing=true`, `can_approve_marketing=false`, marketing
+    overview 200, prepare controls present and zero approve buttons;
+    approve-only showed the inverse with no prepare controls. Both had buyer
+    details false and buyer directory 403.
+  - Assignment authority distinction: owner had
+    `can_dispatch_assignment=true`, `can_execute_assignment=true`; marketing
+    roles had both false; TC owner had assignment read access without buyer
+    directory (403) and executed-deal permissions shown read-only; no dispatch
+    was performed.
+  - Manager (`phase5.qa.dmgr`): Dispositions hub separated Personal operational
+    scope from Managerial oversight links; `/deals` scope options were
+    `mine,team`; API `scope=team` 200 and `scope=company` 403.
+  - Administrator: hub separated personal modules from Company oversight;
+    `/deals` scope options `mine,company` (no team option); API
+    `scope=team` 403 and `scope=company` 200. CSRF/authorization checked via
+    actual response bodies.
+  - Restricted account: direct `/deals`, `/leads/:id?deal=...`, `/leads`,
+    `/workspaces/dispositions` all redirected to `/dashboard` with zero
+    `/api/deals` or `/api/leads` requests.
+  - Training-isolated account: login and direct `/deals`, deal deep link,
+    dispositions workspace remained on `/training` with zero deal/lead/context
+    requests.
+  - Rapid filters/URL/history: `/deals?scope=company&unrelated=keep` with a
+    delayed stage request then immediate stage change produced only final
+    closed-stage state, URL `...&stage=closed`, retained `unrelated=keep`,
+    browser Back restored `stage=buyer_interest`; scope/responsibility filters
+    remained synchronized.
+  - Live revocation while deal open: revoked
+    `can_view_deal_financials` for the financial-only account; window focus
+    triggered `/api/auth/me` 200 and revalidated
+    `/api/deals/by-lead/...` 200 with `can_view_disposition_financials=false`;
+    receipts switched from ledger to explicit restricted card, lifecycle
+    stayed read-only, linked task identity preserved; restored afterward.
+  - Phase 5E-disabled (`PHASE5E_ENABLED=false`): context returned
+    `enabled:false`; agent-only `/deals` redirected to Dashboard with zero
+    `/api/deals` requests; financial-only `/deals` and `/leads/:id` redirected
+    with zero deal/lead requests; legacy seller prospect `/deals` loaded (200)
+    and `/leads?view=list&personal_seller=true` still returned canonical
+    explicit + fallback rows. Backend restored to `PHASE5E_ENABLED=true`.
+  - Temporary QA accounts/data removed; QA datasets (`phase5-qa-deal-5d-1`,
+    `phase5.qa.dispowner`, etc.), `.env.test`, local testdb, mocked
+    integrations and running dev services preserved.
+
+### Commits
+
+- Backend `feat/phase5e-departmental-workspaces` (PR #118):
+  - `edf76bfd609df8c4b204f9bb7ac839cd98b5cb3b` — canonical seller directory
+    filtering, marketing permission alignment and backend regressions.
+- Frontend `feat/phase5e-departmental-workspaces` (PR #119):
+  - `88bda8aa7cbf4b967edc309b3d0538905f500181` — bounded 5E.5 corrections and
+    Phase 5E.6 authorized deal context, Dispositions workspace, lifecycle/route
+    guards and tests.
+- Progress-record documentation commit follows on the backend branch and is
+  verified before completion.
+
+### CI evidence
+
+- Backend implementation head
+  `edf76bfd609df8c4b204f9bb7ac839cd98b5cb3b`: workflow run `52987097162`
+  (https://github.com/korybecker/DBA-Systems-Backend/actions/runs/52987097162)
+  — `unit-tests` passed (2m1s); mandatory PostgreSQL `test` passed (3m57s)
+  with fresh bootstrap + 110→head upgrade and complete PostgreSQL suite.
+- Frontend implementation head
+  `88bda8aa7cbf4b967edc309b3d0538905f500181`: workflow run `52987090426`
+  (https://github.com/korybecker/DBA-Systems-Frontend/actions/runs/52987090426)
+  — `ci` passed (1m21s: typecheck, unit tests, build).
+
+### Material remaining limitations / deferred boundaries
+
+- Transaction Coordination workspace hub, closing/commitment workspace
+  composition and any broader TC deal workspace remain 5E.7 scope; only the
+  reusable authorized deal-context boundary was prepared.
+- Dispositions hub composes canonical authorized links and server module
+  descriptors; full tables/queues remain on their canonical pages (Deals,
+  Buyers, My Work handoff inbox) rather than being duplicated in the hub.
+- Deal-context marketing/assignment/task actions reuse existing canonical
+  endpoints; browser verification exercised authorization, read-only/restricted
+  states and mocked integrations only. No real dispatch, external
+  communication, deployment or production access occurred.
+- Existing known drift (e.g. duplicated client 401/problem helpers) was not
+  widened; no repository-wide refactor was attempted.
+- Stopping after 5E.6 for independent review; 5E.7+ not started.
