@@ -5,11 +5,16 @@ Canonical specification: `docs/PHASE5E_DEPARTMENTAL_WORKSPACES.md`.
 ## Branch state
 
 - Backend branch: `feat/phase5e-departmental-workspaces` (from Phase 5D head);
-  draft PR #118 is open against `feat/phase5d-transaction-coordination`.
+  draft PR #118 is open against `feat/phase5d-transaction-coordination`:
+  https://github.com/korybecker/DBA-Systems-Backend/pull/118
+  (Phase 5E.2 contract head `4ddf3ce42954fb366508dc821bbf3bb9d6b8afe3`;
+  Phase 5E.3 progress record commit `2b83d6fc7e4967a36c467de05e25c50dfe53ae6a`).
 - Frontend branch: `feat/phase5e-departmental-workspaces` (from Phase 5D head
   `0f603fc7f7f998e86e0d8fc7c899b2f8c6ec6cf7`); draft PR #119 is open against
-  `feat/phase5d-transaction-coordination`. 5E.3 implementation commit:
-  `d8b96ba8e912fdccc5d2321aad92bcdf770b7080`.
+  `feat/phase5d-transaction-coordination`:
+  https://github.com/korybecker/DBA-Systems-Frontend/pull/119
+  (5E.3 implementation commit
+  `d8b96ba8e912fdccc5d2321aad92bcdf770b7080`).
 - No pull request has been merged or deployed for Phase 5E yet.
 
 ## Checkpoint status
