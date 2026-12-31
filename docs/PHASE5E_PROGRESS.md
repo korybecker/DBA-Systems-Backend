@@ -267,3 +267,218 @@ unless a flag override is noted.
 - Progress record: this file is updated in the follow-up documentation commit on
   top of the implementation commit.
 - Next checkpoint: 5E.3 (frontend shell, navigation, Home) after review.
+
+## Phase 5E.2 focused integrity correction pass (updated 2026-12-31)
+
+### Desktop synchronization and environment
+
+- Synchronized desktop workspace to backend branch
+  `feat/phase5e-departmental-workspaces`, starting from
+  `492909c985d25b8e8ed843e479a55a5df365e1df` (implementation `9e9f9b7`).
+- Frontend repository remains on `feat/phase5d-transaction-coordination` at
+  `0f603fc7f7f998e86e0d8fc7c899b2f8c6ec6cf7`; no Phase 5E frontend
+  implementation changes were started and Phase 5D ancestry is preserved.
+- Read `docs/PHASE5E_DEPARTMENTAL_WORKSPACES.md` and
+  `docs/PHASE5E_PROGRESS.md` plus the desktop `.kilo` handoff notes.
+- Verified local PostgreSQL Docker `dba_postgres_test` on `127.0.0.1:5432`,
+  database `testdb`, migration head **119**, existing `backend/venv` and
+  `frontend/node_modules` dependencies, `.env.test` preserved untouched, and
+  all paid integrations remaining mocked/disabled.
+- Started and left healthy persistent desktop servers:
+  - backend `http://127.0.0.1:8000` (handle
+    `bgp_2ca1cf77000132FQJhSEsEo7DB`, process `7068`) with explicit
+    `APP_ENV=test`, `DOTENV_FILE=.env.test`, `PHASE4_ENABLED=true`,
+    `PHASE5D_ENABLED=true`, `PHASE5E_ENABLED=true`, SMS/Phase 3 flags and
+    startup migrations/seeds completed;
+  - frontend `http://127.0.0.1:5173` (handle
+    `bgp_2ca1d19e0001llgjR32dda0gPN`, process `32812`).
+  - Both health checks returned HTTP 200; QA datasets were not modified.
+
+### Finding-by-finding disposition
+
+1. **Acquisition ownership semantics - corrected.**
+   - `deals/ownership.py::acquisition_owner_sql()` now mirrors
+     `handoffs/service.py::_effective_opportunity_owner()` exactly: explicit
+     opportunity owner wins, `opportunity_reassignment_required=1` suppresses
+     fallback, and only direct-to-seller opportunities (`agent_id IS NULL`)
+     fall back to the assigned representative. Agent relationship owners are
+     never promoted to opportunity ownership.
+   - `deal_workflow/task_service.py` acquisition opportunity authority now uses
+     the canonical effective owner only.
+   - `_can_manage_release()`, release readiness and contract-evidence
+     authorization now require current deal read/write authorization and use
+     the canonical owner (Phase 5E) or legacy opportunity owner (Phase 5E
+     disabled), preserve scoped-manager authority, and reject revoked domains,
+     relationship-only owners, former owners after transfer, and
+     management-reassignment relationship fallback. `_require_management_authority`
+     also requires current deal read authorization.
+   - Corrected the agent-only test that previously relied on relationship-owner
+     fallback; tests now create/transfer opportunity ownership through
+     `HandoffService.manager_assign_opportunity`. Added realistic canonical
+     creation, transfer, management-reassignment, revocation, release/evidence,
+     and relationship-owner regressions.
+
+2. **Feature-disabled compatibility - corrected.**
+   - Canonical department-derived task involvement is only used when both
+     Phase 5D and Phase 5E are enabled; with Phase 5E disabled deal context and
+     list SQL use explicit task assignment only, and manager deal scope no
+     longer widens to task responsibility.
+   - List/detail gates now match Phase 5D record semantics for
+     prospect/buyer/domain-capability users, relationship-only ownership,
+     explicit task responsibility, and scoped management.
+   - Added regressions covering Phase 5E disabled, Phase 5D disabled with
+     Phase 5E enabled, prospect/buyer access, relationship-only ownership,
+     task-only/inherited task responsibility, and scoped manager release.
+
+3. **Task list authorization/pagination mismatch - corrected.**
+   - `DealService.list_deals()` applies the complete per-deal authorization
+     predicate (including effective task responsibility when the actor has no
+     constant deal-domain access) inside the shared SQL `WHERE` before count and
+     pagination.
+   - Added multi-page regression with task responsibility on Deal A and
+     historical non-task contribution involvement on Deal B; total/pages match
+     visible task deals only and deal detail/list parity holds. Constant query
+     count test still passes for both deal list and cross-deal task list
+     (`<= 8` queries and unchanged small-vs-large counts).
+
+4. **Financial, task-evidence, buyer-detail and assignment-evidence redaction - corrected.**
+   - `DealService.get_deal_by_lead()` and `_engagement_public()` redact offer
+     amounts when disposition financial visibility is denied, buyer fields/notes
+     without buyer visibility, and task/assignment event notes/evidence/metadata
+     without the applicable task-evidence authority.
+   - Cross-deal and per-deal task projections (`_task_public`, `_event_public`,
+     `list_tasks`) redact completion evidence/notes, waiver reasons, event
+     reasons and nested metadata keys (`completion_evidence`, `completion_notes`,
+     `waiver_reason`, `execution_evidence`, `execution_notes`) unless the viewer
+     has disposition financial visibility or authorized correction authority.
+     This preserves the Phase 5D timeline task-evidence policy while keeping
+     correction-manager operational notes/reasons available.
+   - Assignment overview/agreements redact execution evidence, execution notes,
+     provider error/response (per buyer/financial visibility), history notes and
+     assignment-execution evidence document/reference fields; deal public
+     assignment evidence reference/document id are also redacted.
+   - Added response-body regressions for task-only, buyer-only, financial-only
+     and correction-manager participants.
+
+5. **Canonical task responsibility and DST date boundaries - corrected.**
+   - `deals/ownership.py::effective_task_owner_sql()` now distinguishes explicit
+     assignment (survives capability revocation), live department
+     responsibility (active operator, organization, capability and training
+     validity; revocations remove responsibility), canonical acquisition
+     opportunity ownership, and historical attribution. Shared expression is used
+     by commitments collector, task list/discovery, task mutation authority,
+     notifications/event projections, timeline deal context, workspace task
+     discovery, and analytics workload acquisition ownership.
+   - Task list results exclude soft-deleted opportunities across cross-deal
+     tasks, deal context, commitments, timeline, analytics and workspace
+     discovery; established task responsibility remains reachable through
+     authorized deal-context endpoints.
+   - `deal_workflow/task_service.py::_task_day_bounds()` reuses canonical
+     `commitments.service._local_day_bounds()` for organization-local due-today
+     boundaries. Added spring-forward/fall-back DST regressions (23h/25h days).
+
+6. **Workspace contract for financial-only, correction-only and task-only participants - established.**
+   - **Financial-only** (`can_view_deal_financials` or
+     `can_manage_deal_financials` without buyer domain, Phase 5D):
+     `dispositions.deal_financials` in existing Dispositions workspace, href
+     `/deals?scope=mine`; personal Calendar only; no buyer/operational
+     capabilities or new workspace/department.
+   - **Authorized correction-only manager** (`can_manage_deal_corrections`):
+     `team_oversight.deal_corrections` in existing Team Oversight workspace,
+     href `/deals?scope=team`; preserves role-based team modules without adding
+     operational disposition/acquisition capabilities; employees with only the
+     correction flag gain nothing.
+   - **Task-only participant** (effective pending task on non-deleted
+     opportunity): existing `transaction_coordination.tasks` module in
+     Transaction Coordination workspace plus personal Tasks; no other
+     workspace/directory or invented department. Workspace service resolves this
+     from canonical task responsibility.
+   - Preserved **outgoing acquisition departmental handoffs**:
+     `acquisitions.release` remains visible to authorized acquisition deal
+     participants (including agent-only users) without granting disposition
+     workspace access.
+   - Preserved **capability-only commitments requirement** for 5E.4: capability-
+     only deal participants must receive their deal/task/handoff commitments
+     through authorized deal context without being granted contact-domain
+     access; `personal.commitments` remains unchanged for now and is recorded as
+     5E.4 composition work.
+
+### Frontend composition work recorded for later checkpoints (not implemented)
+
+- **5E.3:** render workspace/module navigation from `/api/workspaces/context`,
+  including capability-only modules (`dispositions.deal_financials`,
+  `team_oversight.deal_corrections`, `transaction_coordination.tasks`) and
+  preserve role-gated routes; operational Home.
+- **5E.4:** compose My Work modules for task-only and capability-only
+  participants from authorized deal/task/handoff sources and calendar
+  commitments; do not rely on contact-domain-only commitments endpoints or hide
+  modules that are the user's only legitimate work surface.
+- **5E.5:** acquisition workspace outgoing departmental handoff/release surface
+  for canonical opportunity owners and agent-only participants; preserve
+  acquisition release module visibility without disposition access.
+- **5E.6:** authorized deal context for financial-only
+  (`/deals?scope=mine`) and correction-only team deals
+  (`/deals?scope=team`), honoring existing response redaction and correction
+  controls.
+- **5E.7:** task deep links `/leads/:id?deal=...&task=...` for task-only and
+  authorized participants; canonical deal-context resolution.
+- **5E.8:** final navigation/my-work composition cleanup and cross-role
+  verification.
+
+### Verification (targeted only; full backend suite not run locally)
+
+- Final Phase 5E selection (`test_phase5e_deal_access_db.py`,
+  `test_phase5e_task_integrity_db.py`, `test_phase5e_workspaces.py`,
+  `test_phase5e_workspaces_db.py`): **25 passed**.
+- Phase 5D coordination selection (`test_phase5d_release_db.py`,
+  `test_phase5d_transaction_tasks_db.py`,
+  `test_phase5d_responsibilities_db.py`, `test_phase5d_cross_system_db.py`,
+  `test_phase5d_final_integrity_db.py`, assignment suites): **61 passed**.
+- Phase 5B/5C ownership/commitment selection: **20 passed**.
+- Phase 4 analytics/deal attribution/integrity selection: **18 passed**.
+- Phase 5A timeline/corrections selection: **13 passed**.
+- Python compilation of all changed modules passed.
+- Focused Semgrep scan (`p/owasp-top-ten` + `p/python`) across changed
+  production files/regressions: **0 findings** (MCP runner charmap issue worked
+  around with UTF-8 CLI; only non-finding taint fixpoint timeout warnings).
+- Query-count scalability verified by existing regression: deal list and
+  cross-deal task list stay <=8 queries and unchanged from small to large data.
+- Dev servers and testdb verified healthy after implementation.
+
+### Changed files
+
+- `analytics/performance.py`
+- `commitments/service.py`
+- `deal_workflow/assignment_service.py`
+- `deal_workflow/service.py`
+- `deal_workflow/task_service.py`
+- `deals/ownership.py`
+- `deals/permissions.py`
+- `deals/service.py`
+- `timeline/service.py`
+- `workspaces/catalog.py`
+- `workspaces/resolver.py`
+- `workspaces/service.py`
+- `test_phase5e_deal_access_db.py`
+- `test_phase5e_task_integrity_db.py` (new)
+- `test_phase5e_workspaces.py`
+- `test_phase5e_workspaces_db.py`
+- `docs/PHASE5E_PROGRESS.md`
+
+No migrations. No frontend files changed. No production access, real external
+communications, merges, deployments, Phase 5E.3 or Phase 5F work.
+
+### Branch state and limitations
+
+- Implementation commit:
+  `0db47333d29a6101f1bebe7309aed42f5d00cf23` on
+  `feat/phase5e-departmental-workspaces`; pushed to existing backend draft
+  PR #118 (progress record commit follows on the same branch).
+- Limitation: explicit task assignment remains visible to the assignee after
+  capability revocation (Phase 5D behavior); department-derived responsibility
+  requires live capability/training. `personal.commitments` remains
+  contact-domain scoped pending 5E.4 composition for capability-only users.
+- Limitation: legacy job/contract evidence fields on deal events from
+  non-task/non-assignment acquisition events remain governed by existing
+  financial/buyer redaction; no broader redaction of operational acquisition
+  notices was introduced.
