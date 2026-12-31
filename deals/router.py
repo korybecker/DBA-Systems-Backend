@@ -20,6 +20,7 @@ from core.deps import (
     has_prospect_access,
 )
 from core.errors import ERROR_BASE, problem
+from core.feature_flags import phase5e_enabled
 from core.phase4 import require_phase4
 from deals.permissions import DealForbiddenError
 from deals.schemas import (
@@ -62,6 +63,8 @@ def _require_org_and_domain(request: Request, current_user: dict, *, buyer_only:
                                "Buyer directory access requires buyer domain access.", request.url.path),
             )
         return org
+    if phase5e_enabled():
+        return org
     if not (has_prospect_access(current_user) or has_buyer_access(current_user)):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -99,13 +102,21 @@ async def list_deals(
     page: int = Query(1, ge=1),
     per_page: int = Query(25, ge=1, le=100),
     stage: Optional[str] = Query(None),
+    scope: Optional[str] = Query(None),
+    responsibility: Optional[str] = Query(None),
     current_user: dict = Depends(get_current_user),
 ):
     org = _require_org_and_domain(request, current_user)
     service = DealService(get_db(request))
     try:
         return await service.list_deals(
-            org, page=page, per_page=per_page, stage=stage, current_user=current_user,
+            org,
+            page=page,
+            per_page=per_page,
+            stage=stage,
+            scope_mode=scope,
+            responsibility=responsibility,
+            current_user=current_user,
         )
     except (DealValidationError, DealForbiddenError, DealNotFoundError) as exc:
         raise _http_error(exc, request.url.path)

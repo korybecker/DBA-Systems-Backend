@@ -986,6 +986,7 @@ class LeadService:
         acquisition_method: Optional[str] = None,
         opportunity_owner_operator_id: Optional[str] = None,
         needs_reassignment_scope_ids: Optional[list[str]] = None,
+        personal_seller_operator_id: Optional[str] = None,
     ) -> tuple[list[dict], int]:
         per_page = min(max(1, per_page), 100)
         offset = (page - 1) * per_page
@@ -1040,6 +1041,27 @@ class LeadService:
         if buyer_intent is not None:
             where_clauses.append(f"leads.buyer_intent = ${param_idx}")
             params.append(1 if buyer_intent else 0)
+            param_idx += 1
+
+        # Phase 5E.3/5E.6 personal seller activity (Operational Home and the
+        # Direct-to-Seller workspace track): seller-intent (never buyer-intent)
+        # direct-to-seller leads with no agent association where the caller is
+        # the canonical effective acquisition owner. acquisition_owner_sql
+        # mirrors the handoff/deal resolver exactly: explicit opportunity
+        # ownership wins, durable management reassignment suppresses fallback,
+        # and only direct-to-seller opportunities without an agent relationship
+        # fall back to the assigned representative. Agent-associated
+        # opportunities belong to the Direct-to-Agent track, so they are
+        # excluded here. Filtering happens before count and pagination; the
+        # global Leads directory is unchanged unless it explicitly opts in.
+        if personal_seller_operator_id:
+            from deals.ownership import acquisition_owner_sql
+            where_clauses.append("COALESCE(leads.buyer_intent, 0) = 0")
+            where_clauses.append("leads.agent_id IS NULL")
+            where_clauses.append(
+                f"{acquisition_owner_sql('leads', 'a')} = ${param_idx}"
+            )
+            params.append(personal_seller_operator_id)
             param_idx += 1
 
         if list_id:

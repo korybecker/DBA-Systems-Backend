@@ -59,6 +59,7 @@ from deal_workflow.service import (
     DealWorkflowService,
     DealWorkflowValidation,
 )
+from deals.permissions import redact_deal_metadata
 from deals.service import _deal_context, _insert_deal_event
 
 ASSIGNMENT_TEMPLATE_KEY = "assignment_agreement"
@@ -858,7 +859,7 @@ class AssignmentDispositionService:
                     raise self._idempotency_conflict()
                 if existing_dict["status"] in ("dispatched", "executed"):
                     return {
-                        "agreement": await self._agreement_public(conn, existing_dict, deal),
+                        "agreement": await self._agreement_public(conn, existing_dict, deal, perms=perms),
                         "already_dispatched": True,
                         "mock": bool(
                             json.loads(existing_dict.get("provider_response_json") or "{}").get("mock")
@@ -1142,12 +1143,16 @@ class AssignmentDispositionService:
             refreshed_deal = await self.wf._fetch_deal(
                 conn, deal["organization_id"], deal_id
             )
+            evidence_visible = bool(
+                perms.can_view_buyer_details
+                and perms.can_view_disposition_financials
+            )
             return {
-                "agreement": await self._agreement_public(conn, agreement_row, refreshed_deal),
+                "agreement": await self._agreement_public(conn, agreement_row, refreshed_deal, perms=perms),
                 "already_dispatched": False,
                 "mock": bool(provider_res.get("mock")),
-                "document_id": doc_id,
-                "provider_document_id": provider_document_id,
+                "document_id": doc_id if evidence_visible else None,
+                "provider_document_id": provider_document_id if evidence_visible else None,
             }
 
     async def _record_dispatch_failure(
@@ -1597,7 +1602,7 @@ class AssignmentDispositionService:
             if existing:
                 refreshed = await self.wf._fetch_deal(conn, deal["organization_id"], deal_id)
                 return {
-                    "agreement": await self._agreement_public(conn, dict(existing), refreshed),
+                    "agreement": await self._agreement_public(conn, dict(existing), refreshed, perms=perms),
                     "already_recorded": True,
                     "deal_stage": refreshed.get("stage"),
                 }
@@ -1671,7 +1676,7 @@ class AssignmentDispositionService:
                 "SELECT * FROM deal_assignment_agreements WHERE id = $1", agreement_id
             ))
             return {
-                "agreement": await self._agreement_public(conn, updated_agreement, refreshed),
+                "agreement": await self._agreement_public(conn, updated_agreement, refreshed, perms=perms),
                 "already_recorded": False,
                 "deal_stage": refreshed.get("stage"),
             }
@@ -1719,7 +1724,7 @@ class AssignmentDispositionService:
             if agreement.get("execution_applied"):
                 refreshed = await self.wf._fetch_deal(conn, deal["organization_id"], deal_id)
                 return {
-                    "agreement": await self._agreement_public(conn, agreement, refreshed),
+                    "agreement": await self._agreement_public(conn, agreement, refreshed, perms=perms),
                     "already_recorded": True,
                     "deal_stage": refreshed.get("stage"),
                 }
@@ -1777,7 +1782,7 @@ class AssignmentDispositionService:
                 "SELECT * FROM deal_assignment_agreements WHERE id = $1", agreement_id
             ))
             return {
-                "agreement": await self._agreement_public(conn, final_row, refreshed),
+                "agreement": await self._agreement_public(conn, final_row, refreshed, perms=perms),
                 "already_recorded": False,
                 "deal_stage": refreshed.get("stage"),
             }
@@ -2450,9 +2455,47 @@ class AssignmentDispositionService:
             return await self._overview_payload(conn, refreshed, actor, current_user, perms)
 
 
+    _PRIVATE_ASSIGNMENT_KEYS = {
+        "reference",
+        "evidence_reference",
+        "evidence_note",
+        "execution_evidence",
+        "execution_notes",
+        "external_reference",
+        "document_id",
+        "provider_document_id",
+        "provider_status",
+        "provider_error",
+        "provider_response",
+        "from_email",
+        "buyer_email",
+        "buyer_phone",
+        "subject",
+    }
+
+    def _strip_private_assignment_fields(self, value: Any) -> Any:
+        if isinstance(value, dict):
+            cleaned = {}
+            for key, nested in value.items():
+                key_text = str(key).lower()
+                if any(
+                    token in key_text
+                    for token in self._PRIVATE_ASSIGNMENT_KEYS
+                ):
+                    continue
+                cleaned[key] = self._strip_private_assignment_fields(nested)
+            return cleaned
+        if isinstance(value, list):
+            return [
+                self._strip_private_assignment_fields(entry)
+                for entry in value
+            ]
+        return value
+
+
     # -- Overview / read surface ------------------------------------------
     async def _agreement_public(
-        self, conn: Any, agreement: dict, deal: dict
+        self, conn: Any, agreement: dict, deal: dict, *, perms: Any = None
     ) -> dict:
         buyer = None
         if agreement.get("buyer_id"):
@@ -2480,28 +2523,59 @@ class AssignmentDispositionService:
                 provider_response = json.loads(agreement["provider_response_json"])
             except Exception:
                 provider_response = None
+        buyer_visible = perms is None or bool(perms.can_view_buyer_details)
+        financial_visible = perms is None or bool(
+            perms.can_view_disposition_financials
+        )
+        evidence_visible = buyer_visible and financial_visible
+        if provider_response is not None and perms is not None:
+            provider_response = redact_deal_metadata(provider_response, perms)
+        if not buyer_visible:
+            provider_response = None
+        elif not financial_visible and provider_response is not None:
+            provider_response = self._strip_private_assignment_fields(
+                provider_response
+            )
         return {
             "id": agreement.get("id"),
             "deal_id": agreement.get("deal_id"),
             "lead_id": agreement.get("lead_id"),
-            "buyer_id": agreement.get("buyer_id"),
-            "buyer_name": buyer.get("full_name") if buyer else None,
-            "buyer_email": buyer.get("email") if buyer else None,
+            "buyer_id": agreement.get("buyer_id") if buyer_visible else None,
+            "buyer_name": buyer.get("full_name") if buyer and buyer_visible else None,
+            "buyer_email": buyer.get("email") if buyer and buyer_visible else None,
             "source_type": agreement.get("source_type"),
             "status": agreement.get("status"),
-            "document_id": agreement.get("document_id"),
-            "provider_document_id": agreement.get("provider_document_id"),
-            "provider_status": agreement.get("provider_status"),
-            "provider_error": agreement.get("provider_error"),
+            "document_id": (
+                agreement.get("document_id") if evidence_visible else None
+            ),
+            "provider_document_id": (
+                agreement.get("provider_document_id") if buyer_visible else None
+            ),
+            "provider_status": (
+                agreement.get("provider_status") if buyer_visible else None
+            ),
+            "provider_error": (
+                agreement.get("provider_error") if buyer_visible else None
+            ),
             "provider_response": provider_response,
             "template_version": agreement.get("template_version"),
             "marketing_cycle_id": agreement.get("marketing_cycle_id"),
-            "buyer_engagement_id": agreement.get("buyer_engagement_id"),
-            "external_reference": agreement.get("external_reference"),
+            "buyer_engagement_id": (
+                agreement.get("buyer_engagement_id") if buyer_visible else None
+            ),
+            "external_reference": (
+                agreement.get("external_reference") if financial_visible else None
+            ),
             "executed_at": agreement.get("executed_at"),
-            "execution_evidence": agreement.get("execution_evidence"),
+            "execution_evidence": (
+                agreement.get("execution_evidence") if financial_visible else None
+            ),
             "execution_source": agreement.get("execution_source"),
-            "execution_notes": agreement.get("execution_notes"),
+            "execution_notes": (
+                agreement.get("execution_notes")
+                if evidence_visible
+                else None
+            ),
             "execution_recorded_at": agreement.get("execution_recorded_at"),
             "execution_applied": bool(agreement.get("execution_applied")),
             "execution_applied_at": agreement.get("execution_applied_at"),
@@ -2538,7 +2612,8 @@ class AssignmentDispositionService:
             deal["id"], deal["organization_id"],
         )
         agreements = [
-            await self._agreement_public(conn, dict(r), deal) for r in agreement_rows
+            await self._agreement_public(conn, dict(r), deal, perms=perms)
+            for r in agreement_rows
         ]
         engagement_rows = await conn.fetch(
             """
@@ -2555,7 +2630,7 @@ class AssignmentDispositionService:
             item = dict(er)
             engagements_payload.append({
                 "id": item.get("id"),
-                "buyer_id": item.get("buyer_id"),
+                "buyer_id": item.get("buyer_id") if perms.can_view_buyer_details else None,
                 "buyer_name": item.get("buyer_name") if perms.can_view_buyer_details else None,
                 "buyer_email": item.get("buyer_email") if perms.can_view_buyer_details else None,
                 "status": item.get("status"),
@@ -2596,13 +2671,26 @@ class AssignmentDispositionService:
             """,
             deal["id"],
         )
+        evidence_visible = bool(
+            perms.can_view_buyer_details and perms.can_view_disposition_financials
+        )
         history = []
         for r in history_rows:
             item = dict(r)
+            if not perms.can_view_buyer_details:
+                item["buyer_id"] = None
+            if not evidence_visible and "notes" in item:
+                item["notes"] = None
             try:
-                item["metadata"] = json.loads(item.pop("metadata_json") or "{}")
+                item["metadata"] = redact_deal_metadata(
+                    json.loads(item.pop("metadata_json") or "{}"), perms
+                )
             except Exception:
                 item["metadata"] = {}
+            if not evidence_visible:
+                item["metadata"] = self._strip_private_assignment_fields(
+                    item["metadata"]
+                )
             history.append(item)
 
         overview_context = await _deal_context(
@@ -2630,7 +2718,7 @@ class AssignmentDispositionService:
                 "next_follow_up_at": engagement.get("next_follow_up_at") if engagement else None,
             }
         elif resolved["buyer_id"]:
-            selected_buyer_payload = {"id": resolved["buyer_id"], "restricted": True}
+            selected_buyer_payload = {"restricted": True}
         return {
             "deal_id": deal["id"],
             "lead_id": deal["lead_id"],
@@ -2667,8 +2755,14 @@ class AssignmentDispositionService:
             "assignment_signed_at": deal.get("assignment_signed_at"),
             "assignment_execution_evidence": {
                 "type": deal.get("assignment_execution_evidence_type"),
-                "document_id": deal.get("assignment_execution_evidence_document_id"),
-                "reference": deal.get("assignment_execution_evidence_reference"),
+                "document_id": (
+                    deal.get("assignment_execution_evidence_document_id")
+                    if perms.can_view_disposition_financials else None
+                ),
+                "reference": (
+                    deal.get("assignment_execution_evidence_reference")
+                    if perms.can_view_disposition_financials else None
+                ),
                 "recorded_by_operator_id": deal.get("assignment_execution_evidence_recorded_by_operator_id"),
                 "recorded_at": deal.get("assignment_execution_evidence_recorded_at"),
             },

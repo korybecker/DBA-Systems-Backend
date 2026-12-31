@@ -13,6 +13,7 @@ produce phantom or stale deadlines. No writes occur here.
 
 from __future__ import annotations
 
+import logging
 import math
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
@@ -27,14 +28,41 @@ from core.deps import (
     has_buyer_access,
     has_prospect_access,
 )
-from core.feature_flags import phase5d_enabled
+from core.feature_flags import phase5d_enabled, phase5e_enabled
 from core.relationships import compute_maintenance_state
+from deals.ownership import acquisition_owner_sql, effective_task_owner_sql, live_department_owner_sql
+from deals.permissions import permissions_for_scope, resolve_deal_scope
 from inventory.eligibility import ENTITY_CONFIG, normalize_domain
 from sms.response import SmsResponseService
 from sms.workflow import response_deadline_for
 
 FOLLOW_UP_HORIZON_DAYS = 7
 DOMAINS = ("agent", "buyer", "lead")
+# Deal-specific commitments are collected from the lead entity's canonical
+# Phase 5D projection but are authorized by departmental responsibility or
+# explicit task ownership, not by lead-directory access.
+DEAL_COMMITMENT_TYPES = frozenset({
+    "deal_handoff",
+    "transaction_task",
+    "assignment_execution",
+})
+_BUYER_DETAIL_KEYS = frozenset({
+    "buyer_id", "buyer_name", "buyer_email", "buyer_phone",
+})
+logger = logging.getLogger(__name__)
+
+
+def _strip_buyer_details(value: Any) -> Any:
+    """Recursively remove buyer detail keys from commitment evidence/metadata."""
+    if isinstance(value, dict):
+        return {
+            key: _strip_buyer_details(item)
+            for key, item in value.items()
+            if str(key).lower() not in _BUYER_DETAIL_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_buyer_details(item) for item in value]
+    return value
 
 
 def _now() -> datetime:
@@ -822,34 +850,21 @@ async def collect_operator_commitments_set(
 
         # 8c. Pending structured transaction tasks assigned to an operator or
         # their accountable department queue (single canonical task id, no N+1).
+        task_owner = effective_task_owner_sql("t", "l", "a", "dr", "dr2")
         task_rows = await db.fetch(
-            """
+            f"""
             SELECT t.id, t.deal_id, t.lead_id, t.task_type, t.title,
                    t.responsible_department, t.responsible_operator_id,
                    t.due_at, t.created_at, t.created_by_operator_id,
                    l.assigned_representative_id AS relationship_owner_id,
                    l.address AS lead_address,
-                   COALESCE(
-                     t.responsible_operator_id,
-                     CASE t.responsible_department
-                       WHEN 'acquisitions' THEN COALESCE(l.opportunity_owner_operator_id, l.assigned_representative_id)
-                       ELSE dr.operator_id
-                     END
-                   ) AS effective_responsible
+                   ({task_owner}) AS effective_responsible
             FROM deal_tasks t
             JOIN deals d ON d.id = t.deal_id AND d.organization_id = t.organization_id
             JOIN leads l ON l.id = t.lead_id AND l.organization_id = t.organization_id
                         AND l.deleted_at IS NULL
-            LEFT JOIN deal_responsibilities dr
-              ON dr.deal_id = t.deal_id AND dr.department = t.responsible_department
             WHERE t.organization_id = $1 AND t.status = 'pending'
-              AND COALESCE(
-                    t.responsible_operator_id,
-                    CASE t.responsible_department
-                      WHEN 'acquisitions' THEN COALESCE(l.opportunity_owner_operator_id, l.assigned_representative_id)
-                      ELSE dr.operator_id
-                    END
-                  ) = ANY($2::TEXT[])
+              AND ({task_owner}) = ANY($2::TEXT[])
             """,
             org, ops,
         )
@@ -903,22 +918,29 @@ async def collect_operator_commitments_set(
 
         # 8d. Dispatched/dispatch-uncertain assignment agreements awaiting
         # verified execution in the current marketing cycle/selected buyer.
+        # Responsibility follows live departmental eligibility: the current
+        # disposition owner while eligible, otherwise an eligible TC owner.
+        # Revoked/inactive/gated owners are not handed new work and historical
+        # responsibility records are never rewritten.
+        disposition_owner_sql = live_department_owner_sql(
+            "a", "dispositions", "can_manage_dispositions"
+        )
+        tc_owner_sql = live_department_owner_sql(
+            "a", "transaction_coordination", "can_coordinate_transactions"
+        )
+        effective_assignment_owner_sql = f"COALESCE({disposition_owner_sql}, {tc_owner_sql})"
         agreement_rows = await db.fetch(
-            """
+            f"""
             SELECT a.id, a.deal_id, a.lead_id, a.buyer_id, a.status,
                    a.dispatched_at, a.created_at, a.created_by_operator_id,
                    d.active_marketing_cycle_id, d.assignment_buyer_id,
                    l.assigned_representative_id AS relationship_owner_id,
                    l.address AS lead_address,
-                   COALESCE(dr.operator_id, tcr.operator_id) AS effective_responsible
+                   {effective_assignment_owner_sql} AS effective_responsible
             FROM deal_assignment_agreements a
             JOIN deals d ON d.id = a.deal_id AND d.organization_id = a.organization_id
             JOIN leads l ON l.id = a.lead_id AND l.organization_id = a.organization_id
                         AND l.deleted_at IS NULL
-            LEFT JOIN deal_responsibilities dr
-              ON dr.deal_id = d.id AND dr.department = 'dispositions'
-            LEFT JOIN deal_responsibilities tcr
-              ON tcr.deal_id = d.id AND tcr.department = 'transaction_coordination'
             WHERE a.organization_id = $1
               AND a.status IN ('dispatched', 'dispatch_uncertain')
               AND COALESCE(a.execution_ignored_reason, '') = ''
@@ -928,7 +950,7 @@ async def collect_operator_commitments_set(
                 (d.active_marketing_cycle_id IS NULL AND a.marketing_cycle_id IS NULL)
                 OR a.marketing_cycle_id = d.active_marketing_cycle_id
               )
-              AND COALESCE(dr.operator_id, tcr.operator_id) = ANY($2::TEXT[])
+              AND {effective_assignment_owner_sql} = ANY($2::TEXT[])
               AND NOT EXISTS (
                 SELECT 1 FROM deal_assignment_agreements ea
                 WHERE ea.deal_id = d.id AND ea.buyer_id = d.assignment_buyer_id
@@ -1751,6 +1773,266 @@ class CommitmentService:
         })
         return item
 
+    async def _gather_sources(
+        self,
+        *,
+        allowed: list[str],
+        entities: list[str],
+        include_deal_only: bool,
+        org: Optional[str],
+        target: str,
+        now_dt: datetime,
+    ) -> tuple[list[tuple[str, list[dict[str, Any]]]], list[dict[str, str]]]:
+        """Collect canonical sources with per-source partial-failure reporting."""
+        sources: list[tuple[str, list[dict[str, Any]]]] = []
+        errors: list[dict[str, str]] = []
+        for entity in entities:
+            try:
+                raw = await collect_operator_commitments(
+                    self.db, entity=entity, organization_id=org,
+                    operator_id=target, now=now_dt, include_beyond_horizon=True,
+                )
+            except Exception:
+                logger.exception("Failed to collect %s commitments", entity)
+                errors.append({
+                    "source": entity,
+                    "message": f"The {entity} commitments could not be loaded.",
+                })
+                continue
+            sources.append((entity, raw))
+        if include_deal_only:
+            try:
+                raw = await collect_operator_commitments(
+                    self.db, entity="lead", organization_id=org,
+                    operator_id=target, now=now_dt, include_beyond_horizon=True,
+                )
+                deal_raw = [
+                    c for c in raw
+                    if str(c.get("type") or "") in DEAL_COMMITMENT_TYPES
+                ]
+                sources.append(("deal", deal_raw))
+            except Exception:
+                logger.exception("Failed to collect deal commitments")
+                errors.append({
+                    "source": "deal",
+                    "message": "Authorized departmental deal commitments could not be loaded.",
+                })
+        return sources, errors
+
+    async def _viewer_buyer_visible_deal_ids(
+        self,
+        current_user: dict[str, Any],
+        deal_ids: set[str],
+    ) -> set[str]:
+        """Deal IDs where the viewer may see buyer details under canonical deal permissions.
+
+        Uses one batched context load instead of per-deal queries. Live
+        capability reload comes from resolve_deal_scope when Phase 5E is on.
+        """
+        if not deal_ids:
+            return set()
+        scope = await resolve_deal_scope(self.db, current_user)
+        if scope.get("is_admin") or scope.get("has_buyer"):
+            return set(deal_ids)
+        actor_id = scope.get("actor_id")
+        org = current_user.get("organization_id")
+        if not actor_id or not org:
+            return set()
+        ids = list(deal_ids)
+        acquisition_owner = acquisition_owner_sql("l", "a")
+        deal_rows = await self.db.fetch(
+            f"""
+            SELECT d.id, d.lead_id, d.created_by_operator_id,
+                   d.updated_by_operator_id, d.closing_coordinator_operator_id,
+                   l.assigned_representative_id AS lead_owner_id,
+                   l.opportunity_owner_operator_id AS lead_opportunity_owner_id,
+                   {acquisition_owner} AS effective_acquisition_owner_id,
+                   b.assigned_representative_id AS assignment_buyer_owner_id
+            FROM deals d
+            JOIN leads l ON l.id = d.lead_id AND l.organization_id = d.organization_id
+            LEFT JOIN agents a ON a.id = l.agent_id AND a.deleted_at IS NULL
+            LEFT JOIN buyers b ON b.id = d.assignment_buyer_id
+                              AND b.organization_id = d.organization_id
+            WHERE d.organization_id = $1 AND d.id = ANY($2::TEXT[])
+            """,
+            org, ids,
+        )
+        contexts: dict[str, dict[str, Any]] = {}
+        lead_to_deals: dict[str, list[str]] = {}
+        for row in deal_rows:
+            deal_id = str(row["id"])
+            lead_id = str(row["lead_id"])
+            lead_to_deals.setdefault(lead_id, []).append(deal_id)
+            contexts[deal_id] = {
+                "lead_owner_id": row.get("lead_owner_id"),
+                "lead_opportunity_owner_id": row.get("lead_opportunity_owner_id"),
+                "effective_acquisition_owner_id": row.get("effective_acquisition_owner_id"),
+                "created_by_operator_id": row.get("created_by_operator_id"),
+                "updated_by_operator_id": row.get("updated_by_operator_id"),
+                "closing_coordinator_operator_id": row.get("closing_coordinator_operator_id"),
+                "assignment_buyer_owner_id": row.get("assignment_buyer_owner_id"),
+                "disposition_owner_id": None,
+                "tc_owner_id": None,
+                "collaborator_ids": [],
+                "contributor_ids": [],
+                "engagement_creator_ids": [],
+                "assignment_performer_ids": [],
+                "task_responsible_ids": [],
+            }
+        if not contexts:
+            return set()
+        resp_rows = await self.db.fetch(
+            "SELECT deal_id, department, operator_id FROM deal_responsibilities "
+            "WHERE deal_id = ANY($1::TEXT[]) AND operator_id IS NOT NULL",
+            ids,
+        )
+        for row in resp_rows:
+            ctx = contexts.get(str(row["deal_id"]))
+            if not ctx:
+                continue
+            if row["department"] == "dispositions":
+                ctx["disposition_owner_id"] = row["operator_id"]
+            elif row["department"] == "transaction_coordination":
+                ctx["tc_owner_id"] = row["operator_id"]
+        collab_rows = await self.db.fetch(
+            "SELECT deal_id, operator_id FROM deal_collaborators "
+            "WHERE deal_id = ANY($1::TEXT[]) AND removed_at IS NULL",
+            ids,
+        )
+        for row in collab_rows:
+            ctx = contexts.get(str(row["deal_id"]))
+            if ctx:
+                ctx["collaborator_ids"].append(row["operator_id"])
+        contrib_rows = await self.db.fetch(
+            """
+            SELECT entity_type, entity_id, lead_id
+            FROM relationship_contributions
+            WHERE organization_id = $1 AND operator_id = $2
+              AND (entity_id = ANY($3::TEXT[]) OR lead_id = ANY($4::TEXT[]))
+            """,
+            org, actor_id, ids, list(lead_to_deals.keys()),
+        )
+        for row in contrib_rows:
+            matched: set[str] = set()
+            if row["entity_type"] == "deal" and str(row["entity_id"]) in contexts:
+                matched.add(str(row["entity_id"]))
+            if row.get("lead_id"):
+                matched.update(lead_to_deals.get(str(row["lead_id"]), []))
+            for deal_id in matched:
+                contexts[deal_id]["contributor_ids"].append(actor_id)
+        engagement_rows = await self.db.fetch(
+            """
+            SELECT DISTINCT deal_id
+            FROM deal_buyer_engagements
+            WHERE deal_id = ANY($1::TEXT[])
+              AND (created_by_operator_id = $2 OR updated_by_operator_id = $2)
+            """,
+            ids, actor_id,
+        )
+        for row in engagement_rows:
+            ctx = contexts.get(str(row["deal_id"]))
+            if ctx:
+                ctx["engagement_creator_ids"].append(actor_id)
+        performer_rows = await self.db.fetch(
+            """
+            SELECT DISTINCT deal_id
+            FROM deal_events
+            WHERE deal_id = ANY($1::TEXT[])
+              AND event_type IN ('assignment_signed', 'closed')
+              AND COALESCE(performed_by_operator_id, actor_operator_id) = $2
+            """,
+            ids, actor_id,
+        )
+        for row in performer_rows:
+            ctx = contexts.get(str(row["deal_id"]))
+            if ctx:
+                ctx["assignment_performer_ids"].append(actor_id)
+        if phase5d_enabled():
+            task_owner = effective_task_owner_sql("t", "l", "a", "ddr", "tdr")
+            task_rows = await self.db.fetch(
+                f"""
+                SELECT DISTINCT t.deal_id
+                FROM deal_tasks t
+                JOIN deals d ON d.id = t.deal_id AND d.organization_id = t.organization_id
+                JOIN leads l ON l.id = t.lead_id AND l.organization_id = t.organization_id
+                            AND l.deleted_at IS NULL
+                WHERE t.organization_id = $1 AND t.deal_id = ANY($2::TEXT[])
+                  AND ({task_owner}) = $3
+                """,
+                org, ids, actor_id,
+            )
+            for row in task_rows:
+                ctx = contexts.get(str(row["deal_id"]))
+                if ctx:
+                    ctx["task_responsible_ids"].append(actor_id)
+        visible: set[str] = set()
+        for deal_id, context in contexts.items():
+            perms = permissions_for_scope(scope, context)
+            if perms.can_view_buyer_details:
+                visible.add(deal_id)
+        return visible
+
+    async def _hydrate_page_items(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        allowed: list[str],
+        org: Optional[str],
+        current_user: dict[str, Any],
+    ) -> None:
+        # Hydrate contact identity only for domains the caller is authorized to
+        # browse. Capability-only deal participants never receive lead
+        # contact names/phones through the commitment projection.
+        names_by_domain: dict[str, dict[str, dict[str, Any]]] = {}
+        for entity in {it["contact_type"] for it in items}:
+            if entity not in allowed:
+                names_by_domain[entity] = {}
+                continue
+            ids = {it["contact_id"] for it in items if it["contact_type"] == entity}
+            names_by_domain[entity] = await self._contact_names(entity, ids)
+        operator_ids: set[str] = set()
+        for it in items:
+            for key in ("assigned_operator_id", "assigning_operator_id"):
+                if it.get(key):
+                    operator_ids.add(it[key])
+        operator_names: dict[str, str] = {}
+        if operator_ids:
+            op_rows = await self.db.fetch(
+                """
+                SELECT id,
+                       COALESCE(NULLIF(TRIM(COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')), ''), username) AS name
+                FROM operators
+                WHERE id = ANY($1::TEXT[]) AND organization_id = $2
+                """,
+                list(operator_ids), org,
+            )
+            operator_names = {r["id"]: r["name"] for r in op_rows}
+        deal_ids: set[str] = set()
+        for it in items:
+            for container in ("evidence", "metadata"):
+                value = it.get(container)
+                if isinstance(value, dict) and value.get("deal_id"):
+                    deal_ids.add(str(value["deal_id"]))
+        buyer_visible = await self._viewer_buyer_visible_deal_ids(
+            current_user, deal_ids,
+        )
+        for it in items:
+            info = names_by_domain.get(it["contact_type"], {}).get(it["contact_id"], {})
+            it["contact_name"] = info.get("name")
+            it["contact_phone"] = info.get("phone")
+            it["owner_operator_id"] = it.get("relationship_owner_id")
+            it["assigned_operator_name"] = operator_names.get(it.get("assigned_operator_id"))
+            it["assigning_operator_name"] = operator_names.get(it.get("assigning_operator_id"))
+            item_deal_ids = {
+                str(container.get("deal_id"))
+                for container in (it.get("evidence"), it.get("metadata"))
+                if isinstance(container, dict) and container.get("deal_id")
+            }
+            if item_deal_ids and not item_deal_ids.issubset(buyer_visible):
+                for container in ("evidence", "metadata"):
+                    if isinstance(it.get(container), (dict, list)):
+                        it[container] = _strip_buyer_details(it[container])
+
     async def list_commitments(
         self,
         current_user: dict[str, Any],
@@ -1788,13 +2070,31 @@ class CommitmentService:
             raise CommitmentValidationError("Unsupported commitment status filter.")
         tz_name = await _organization_timezone(self.db, org)
         _start_today, end_today = _local_day_bounds(now_dt, tz_name)
+        include_deal_only = (
+            phase5e_enabled()
+            and domain is None
+            and contact_type is None
+            and "lead" not in allowed
+        )
+        if domain is None and contact_type is None and "lead" in allowed:
+            # The full lead source already carries authorized deal commitments.
+            include_deal_only = False
+        sources, errors = await self._gather_sources(
+            allowed=allowed,
+            entities=entities,
+            include_deal_only=include_deal_only,
+            org=org,
+            target=target,
+            now_dt=now_dt,
+        )
+        seen: set[str] = set()
         items: list[dict[str, Any]] = []
-        for entity in entities:
-            raw = await collect_operator_commitments(
-                self.db, entity=entity, organization_id=org,
-                operator_id=target, now=now_dt, include_beyond_horizon=True,
-            )
+        for _bucket, raw in sources:
             for c in raw:
+                commitment_id = str(c.get("commitment_id") or "")
+                if commitment_id in seen:
+                    continue
+                seen.add(commitment_id)
                 if contact_type and c["contact_type"] != normalize_domain(contact_type):
                     continue
                 if contact_id and c["contact_id"] != contact_id:
@@ -1826,42 +2126,19 @@ class CommitmentService:
         pages = max(1, math.ceil(total / per_page)) if total else 0
         start = (page - 1) * per_page
         page_items = items[start:start + per_page]
-        # Hydrate contact identity for the page only (authorization already
-        # held at source collection; contact name is within allowed domains).
-        names_by_domain: dict[str, dict[str, dict[str, Any]]] = {}
-        for entity in {it["contact_type"] for it in page_items}:
-            ids = {it["contact_id"] for it in page_items if it["contact_type"] == entity}
-            names_by_domain[entity] = await self._contact_names(entity, ids)
-        operator_ids: set[str] = set()
-        for it in page_items:
-            for key in ("assigned_operator_id", "assigning_operator_id"):
-                if it.get(key):
-                    operator_ids.add(it[key])
-        operator_names: dict[str, str] = {}
-        if operator_ids:
-            op_rows = await self.db.fetch(
-                """
-                SELECT id,
-                       COALESCE(NULLIF(TRIM(COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')), ''), username) AS name
-                FROM operators
-                WHERE id = ANY($1::TEXT[]) AND organization_id = $2
-                """,
-                list(operator_ids), org,
-            )
-            operator_names = {r["id"]: r["name"] for r in op_rows}
-        for it in page_items:
-            info = names_by_domain.get(it["contact_type"], {}).get(it["contact_id"], {})
-            it["contact_name"] = info.get("name")
-            it["contact_phone"] = info.get("phone")
-            it["owner_operator_id"] = it.get("relationship_owner_id")
-            it["assigned_operator_name"] = operator_names.get(it.get("assigned_operator_id"))
-            it["assigning_operator_name"] = operator_names.get(it.get("assigning_operator_id"))
+        await self._hydrate_page_items(
+            page_items, allowed=allowed, org=org, current_user=current_user,
+        )
         return {
             "items": page_items,
             "total": total,
             "page": page,
             "per_page": per_page,
             "pages": pages,
+            "timezone": tz_name,
+            "domains": allowed,
+            "includes_deal_commitments": include_deal_only or "lead" in allowed,
+            "errors": errors,
         }
 
     async def summary(
@@ -1876,35 +2153,56 @@ class CommitmentService:
         now_dt = _now()
         tz_name = await _organization_timezone(self.db, org)
         start_today, end_today = _local_day_bounds(now_dt, tz_name)
+        include_deal_only = phase5e_enabled() and "lead" not in allowed
+        sources, errors = await self._gather_sources(
+            allowed=allowed,
+            entities=allowed,
+            include_deal_only=include_deal_only,
+            org=org,
+            target=target,
+            now_dt=now_dt,
+        )
         seen: set[str] = set()
         due_today = 0
         overdue = 0
         total_open = 0
         by_domain: dict[str, dict[str, int]] = {}
-        for entity in allowed:
-            raw = await collect_operator_commitments(
-                self.db, entity=entity, organization_id=org,
-                operator_id=target, now=now_dt, include_beyond_horizon=True,
-            )
+        preview_candidates: list[dict[str, Any]] = []
+        for bucket, raw in sources:
             d_due = 0
             d_over = 0
             for c in raw:
-                if c["commitment_id"] in seen:
+                commitment_id = str(c.get("commitment_id") or "")
+                if commitment_id in seen:
                     continue
-                seen.add(c["commitment_id"])
-                deadline = _parse_dt(c.get("deadline"))
-                immediate = bool(c.get("immediate"))
+                seen.add(commitment_id)
                 total_open += 1
-                if immediate:
+                item = self._serialize_item(c, now_dt, end_today)
+                if item["due_today"]:
                     due_today += 1
                     d_due += 1
-                elif deadline and deadline < now_dt:
+                    preview_candidates.append(item)
+                elif item["overdue"]:
                     overdue += 1
                     d_over += 1
-                elif deadline and deadline < end_today:
-                    due_today += 1
-                    d_due += 1
-            by_domain[entity] = {"due_today": d_due, "overdue": d_over}
+                    preview_candidates.append(item)
+            by_domain[bucket] = {"due_today": d_due, "overdue": d_over}
+        deadline_key = lambda it: (
+            _parse_dt(it.get("deadline")) or datetime.max.replace(tzinfo=timezone.utc),
+            it.get("commitment_id") or "",
+        )
+        overdue_preview = sorted(
+            (it for it in preview_candidates if it["overdue"]),
+            key=deadline_key,
+        )[:4]
+        due_today_preview = sorted(
+            (it for it in preview_candidates if not it["overdue"]),
+            key=deadline_key,
+        )[:4]
+        preview = overdue_preview + due_today_preview
+        await self._hydrate_page_items(
+            preview, allowed=allowed, org=org, current_user=current_user,
+        )
         return {
             "operator_id": target,
             "generated_at": now_dt.isoformat(),
@@ -1918,6 +2216,9 @@ class CommitmentService:
             "total_open": total_open,
             "by_domain": by_domain,
             "domains": allowed,
+            "includes_deal_commitments": include_deal_only or "lead" in allowed,
+            "preview": preview,
+            "errors": errors,
         }
 
 _UNSET = object()

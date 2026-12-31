@@ -433,6 +433,18 @@ async def list_leads(
         None,
         description="Opportunity responsibility filter: mine, unassigned, or an operator id in the caller's permitted scope.",
     ),
+    personal_seller: bool = Query(
+        False,
+        description=(
+            "Personal seller-activity projection used by Operational Home and "
+            "the Direct-to-Seller workspace track: seller-intent leads with no "
+            "agent association where the caller is the canonical acquisition "
+            "opportunity owner (including direct-to-seller responsibility "
+            "fallback and excluding management-reassigned rows; excludes "
+            "buyer-intent rows). Does not change the global Leads view unless "
+            "explicitly requested."
+        ),
+    ),
     page: int = 1,
     per_page: int = 50,
 ):
@@ -550,6 +562,9 @@ async def list_leads(
         acquisition_method=acquisition_method if isinstance(acquisition_method, str) else None,
         opportunity_owner_operator_id=opportunity_owner_filter,
         needs_reassignment_scope_ids=needs_reassignment_scope_ids,
+        personal_seller_operator_id=(
+            current_user.get("operator_id") if personal_seller else None
+        ),
     )
 
     # Calculate pages

@@ -31,7 +31,8 @@ from core.deps import (
     has_buyer_access,
     has_prospect_access,
 )
-from core.feature_flags import phase4_enabled
+from core.feature_flags import phase4_enabled, phase5d_enabled, phase5e_enabled
+from deals.ownership import acquisition_owner_sql, effective_task_owner_sql
 from deals.permissions import permissions_for_scope, resolve_deal_scope
 from sms.access import allowed_kinds_for_user
 
@@ -2769,6 +2770,7 @@ class ContactTimelineService:
                    l.address AS lead_address, l.city AS lead_city, l.state AS lead_state,
                    l.assigned_representative_id AS lead_owner_id,
                    l.opportunity_owner_operator_id AS lead_opportunity_owner_id,
+                   {acquisition_owner_sql('l')} AS effective_acquisition_owner_id,
                    b.assigned_representative_id AS assignment_buyer_owner_id
             FROM deals d
             JOIN leads l ON l.id = d.lead_id AND l.organization_id = d.organization_id
@@ -2860,14 +2862,29 @@ class ContactTimelineService:
         collaborators_by_deal: dict[str, set[str]] = {}
         for r in collab_rows:
             collaborators_by_deal.setdefault(r["deal_id"], set()).add(r["operator_id"])
-        task_resp_rows = await self.db.fetch(
-            """
-            SELECT deal_id, responsible_operator_id
-            FROM deal_tasks
-            WHERE deal_id = ANY($1::TEXT[]) AND responsible_operator_id IS NOT NULL
-            """,
-            deal_ids,
-        )
+        if phase5e_enabled() and phase5d_enabled():
+            task_owner_expr = effective_task_owner_sql("t", "l", "a", "ddr", "tdr")
+            task_resp_rows = await self.db.fetch(
+                f"""
+                SELECT t.deal_id, ({task_owner_expr}) AS responsible_operator_id
+                FROM deal_tasks t
+                JOIN leads l
+                  ON l.id = t.lead_id AND l.organization_id = t.organization_id
+                 AND l.deleted_at IS NULL
+                WHERE t.deal_id = ANY($1::TEXT[])
+                  AND ({task_owner_expr}) IS NOT NULL
+                """,
+                deal_ids,
+            )
+        else:
+            task_resp_rows = await self.db.fetch(
+                """
+                SELECT deal_id, responsible_operator_id
+                FROM deal_tasks
+                WHERE deal_id = ANY($1::TEXT[]) AND responsible_operator_id IS NOT NULL
+                """,
+                deal_ids,
+            )
         task_resp_by_deal: dict[str, set[str]] = {}
         for r in task_resp_rows:
             task_resp_by_deal.setdefault(r["deal_id"], set()).add(r["responsible_operator_id"])
@@ -2878,6 +2895,7 @@ class ContactTimelineService:
             context = {
                 "lead_owner_id": d.get("lead_owner_id"),
                 "lead_opportunity_owner_id": d.get("lead_opportunity_owner_id"),
+                "effective_acquisition_owner_id": d.get("effective_acquisition_owner_id"),
                 "created_by_operator_id": d.get("created_by_operator_id"),
                 "updated_by_operator_id": d.get("updated_by_operator_id"),
                 "closing_coordinator_operator_id": d.get("closing_coordinator_operator_id"),

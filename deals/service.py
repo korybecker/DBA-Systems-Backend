@@ -29,9 +29,10 @@ import uuid
 
 from core.contributions import record_contribution
 from core.db import transaction
-from core.feature_flags import phase5d_enabled
+from core.feature_flags import phase5d_enabled, phase5e_enabled
 from deals.closing import closing_prerequisites, closing_responsibility_state
 from core.money import cents_to_dollars
+from deals.ownership import acquisition_owner_sql, effective_task_owner_sql
 from deals.constants import (
     DEAL_STAGE_LABELS,
     DEAL_STAGES,
@@ -43,7 +44,9 @@ from deals.constants import (
 from deals.permissions import (
     DealForbiddenError,
     DealPermission,
+    has_deal_domain_access,
     permissions_for_scope,
+    redact_deal_metadata,
     redact_deal_public,
     resolve_deal_scope,
 )
@@ -252,7 +255,7 @@ async def _fetch_lead(conn: Any, organization_id: str, lead_id: str, *, for_upda
         SELECT id, organization_id, address, owner_name, city, state,
                kanban_stage, offer_price, contract_signed_at,
                assigned_representative_id, opportunity_owner_operator_id,
-               acquired_by_operator_id,
+               agent_id, acquired_by_operator_id,
                created_at, deleted_at
         FROM leads
         WHERE id = $1 AND organization_id = $2
@@ -262,10 +265,78 @@ async def _fetch_lead(conn: Any, organization_id: str, lead_id: str, *, for_upda
     return dict(row) if row else None
 
 
+_FINANCIAL_DEAL_EVENT_TYPES = {"funds_received", "financial_updated", "correction"}
+_FINANCIAL_EVENT_STRIP_TOKENS = (
+    "amount_cents", "funds_received_cents", "legacy_funds_receipt_shortcut",
+    "evidence_note", "evidence_reference", "correction_reason", "notes",
+    "fell_through_reason", "financing_structure", "receipt_id", "receipt_",
+)
+_FINANCIAL_EVENT_EXACT_KEYS = {"previous", "new", "changed_fields"}
+_ASSIGNMENT_EVENT_STRIP_TOKENS = (
+    "reference", "document_id", "provider_document_id", "provider_response",
+    "provider_error", "provider_status", "evidence_note", "execution_evidence",
+    "execution_notes",
+)
+_BUYER_EVENT_STRIP_TOKENS = (
+    "buyer_id", "buyer_name", "buyer_email", "buyer_phone", "from_email",
+)
+_BUYER_CONTRIBUTION_TYPES = {
+    "buyer_engagement", "buyer_negotiation", "buyer_offer_made",
+    "buyer_engagement_selected", "buyer_engagement_lost", "email_reply_recorded",
+}
+_BUYER_HIDDEN_CONTRIBUTION_TYPES = _BUYER_CONTRIBUTION_TYPES | {
+    "assignment_prepared", "assignment_secured", "closing_coordinated",
+    "deal_closed", "deal_fell_through", "funds_received_recorded",
+}
+_FINANCIAL_CONTRIBUTION_TYPES = {
+    "funds_received_recorded", "assignment_prepared", "assignment_secured",
+}
+
+
+def _strip_metadata_fields(
+    value: Any,
+    tokens: tuple[str, ...],
+    *,
+    exact_keys: set[str] | None = None,
+) -> Any:
+    exact_keys = exact_keys or set()
+    if isinstance(value, dict):
+        cleaned = {}
+        for key, nested in value.items():
+            key_text = str(key).lower()
+            if key_text in exact_keys or any(token in key_text for token in tokens):
+                continue
+            cleaned[key] = _strip_metadata_fields(
+                nested, tokens, exact_keys=exact_keys
+            )
+        return cleaned
+    if isinstance(value, list):
+        return [
+            _strip_metadata_fields(entry, tokens, exact_keys=exact_keys)
+            for entry in value
+        ]
+    return value
+
+
+def _ensure_deal_visible_for_deleted_lead(
+    deleted_at: Any,
+    perms: Any,
+    *,
+    allow_correction: bool = True,
+) -> None:
+    if not deleted_at:
+        return
+    if perms is not None and perms.is_admin:
+        return
+    if allow_correction and perms is not None and perms.can_correct:
+        return
+    raise DealNotFoundError("Deal not found.")
+
+
 async def _fetch_deal_row(conn: Any, organization_id: str, lead_id: str, *, for_update: bool = False) -> Optional[dict[str, Any]]:
     lock = " FOR UPDATE OF d" if for_update else ""
     row = await conn.fetchrow(
-        """
+        f"""
         SELECT d.*, d.id AS deal_id,
                l.address AS lead_address, l.owner_name AS lead_owner_name,
                l.city AS lead_city, l.state AS lead_state,
@@ -274,12 +345,15 @@ async def _fetch_deal_row(conn: Any, organization_id: str, lead_id: str, *, for_
                l.offer_price AS lead_offer_price_cents,
                l.assigned_representative_id AS lead_owner_id,
                l.opportunity_owner_operator_id AS lead_opportunity_owner_id,
+               l.deleted_at AS lead_deleted_at,
+               {acquisition_owner_sql('l', 'a')} AS effective_acquisition_owner_id,
                b.full_name AS assignment_buyer_name,
                b.assigned_representative_id AS assignment_buyer_owner_id,
                TRIM(COALESCE(oc.first_name, '') || ' ' || COALESCE(oc.last_name, '')) AS closing_coordinator_name,
                d.created_at AS deal_created_at, d.updated_at AS deal_updated_at
         FROM deals d
         JOIN leads l ON l.id = d.lead_id
+        LEFT JOIN agents a ON a.id = l.agent_id AND a.deleted_at IS NULL
         LEFT JOIN buyers b ON b.id = d.assignment_buyer_id
         LEFT JOIN operators oc ON oc.id = d.closing_coordinator_operator_id
         WHERE d.lead_id = $1 AND d.organization_id = $2
@@ -329,8 +403,10 @@ def _receipt_public(r: dict[str, Any]) -> dict[str, Any]:
 
 async def _deal_context(conn: Any, organization_id: str, lead_id: str, existing: Optional[dict[str, Any]]) -> dict[str, Any]:
     context: dict[str, Any] = {
+        "has_deal": False,
         "lead_owner_id": None,
         "lead_opportunity_owner_id": None,
+        "effective_acquisition_owner_id": None,
         "created_by_operator_id": None,
         "updated_by_operator_id": None,
         "closing_coordinator_operator_id": None,
@@ -345,8 +421,10 @@ async def _deal_context(conn: Any, organization_id: str, lead_id: str, existing:
     }
     if existing:
         context.update({
+            "has_deal": True,
             "lead_owner_id": existing.get("lead_owner_id"),
             "lead_opportunity_owner_id": existing.get("lead_opportunity_owner_id"),
+            "effective_acquisition_owner_id": existing.get("effective_acquisition_owner_id"),
             "created_by_operator_id": existing.get("created_by_operator_id"),
             "updated_by_operator_id": existing.get("updated_by_operator_id"),
             "closing_coordinator_operator_id": existing.get("closing_coordinator_operator_id"),
@@ -400,23 +478,58 @@ async def _deal_context(conn: Any, organization_id: str, lead_id: str, existing:
             deal_id,
         )
         context["assignment_performer_ids"] = [r["op"] for r in perf_rows]
-        task_rows = await conn.fetch(
-            """
-            SELECT DISTINCT responsible_operator_id AS op
-            FROM deal_tasks
-            WHERE deal_id = $1 AND responsible_operator_id IS NOT NULL
-            """,
-            deal_id,
-        )
+        if phase5e_enabled() and phase5d_enabled():
+            task_owner_sql = effective_task_owner_sql(
+                task_alias="t",
+                lead_alias="l",
+                agent_alias="a",
+                disposition_alias="ddr",
+                tc_alias="tdr",
+            )
+            task_rows = await conn.fetch(
+                f"""
+                SELECT DISTINCT {task_owner_sql} AS op
+                FROM deal_tasks t
+                JOIN deals d ON d.id = t.deal_id AND d.organization_id = t.organization_id
+                JOIN leads l ON l.id = t.lead_id AND l.organization_id = t.organization_id
+                               AND l.deleted_at IS NULL
+                WHERE t.deal_id = $1 AND t.organization_id = $2
+                  AND ({task_owner_sql}) IS NOT NULL
+                """,
+                deal_id,
+                organization_id,
+            )
+        else:
+            task_rows = await conn.fetch(
+                """
+                SELECT DISTINCT t.responsible_operator_id AS op
+                FROM deal_tasks t
+                WHERE t.deal_id = $1 AND t.organization_id = $2
+                  AND NULLIF(t.responsible_operator_id, '') IS NOT NULL
+                """,
+                deal_id,
+                organization_id,
+            )
         context["task_responsible_ids"] = [r["op"] for r in task_rows]
     else:
         lead = await conn.fetchrow(
-            "SELECT assigned_representative_id AS lead_owner_id, opportunity_owner_operator_id AS lead_opportunity_owner_id FROM leads WHERE id = $1 AND organization_id = $2",
-            lead_id, organization_id,
+            f"""
+            SELECT l.assigned_representative_id AS lead_owner_id,
+                   l.opportunity_owner_operator_id AS lead_opportunity_owner_id,
+                   {acquisition_owner_sql('l', 'a')} AS effective_acquisition_owner_id
+            FROM leads l
+            LEFT JOIN agents a ON a.id = l.agent_id AND a.deleted_at IS NULL
+            WHERE l.id = $1 AND l.organization_id = $2
+            """,
+            lead_id,
+            organization_id,
         )
         if lead:
             context["lead_owner_id"] = lead.get("lead_owner_id")
             context["lead_opportunity_owner_id"] = lead.get("lead_opportunity_owner_id")
+            context["effective_acquisition_owner_id"] = lead.get(
+                "effective_acquisition_owner_id"
+            )
     return context
 
 
@@ -536,6 +649,30 @@ class DealService:
     def __init__(self, db: Any):
         self.db = db
 
+    async def _actor_has_task_access(self, organization_id: str, actor_id: str) -> bool:
+        task_owner = effective_task_owner_sql("t", "l2", "a2", "ddr", "tdr")
+        return bool(
+            await self.db.fetchval(
+                f"""
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM deal_tasks t
+                    JOIN deals d
+                      ON d.id = t.deal_id AND d.organization_id = t.organization_id
+                    JOIN leads l2
+                      ON l2.id = t.lead_id AND l2.organization_id = t.organization_id
+                     AND l2.deleted_at IS NULL
+                    LEFT JOIN agents a2
+                      ON a2.id = l2.agent_id AND a2.deleted_at IS NULL
+                    WHERE t.organization_id = $1
+                      AND ({task_owner}) = $2
+                )
+                """,
+                organization_id,
+                actor_id,
+            )
+        )
+
     # ── Listing and detail ─────────────────────────────────────────────────
     async def list_deals(
         self,
@@ -544,21 +681,52 @@ class DealService:
         page: int = 1,
         per_page: int = 25,
         stage: Optional[str] = None,
+        scope_mode: Optional[str] = None,
+        responsibility: Optional[str] = None,
         current_user: Optional[dict] = None,
     ) -> dict[str, Any]:
         scope = await resolve_deal_scope(self.db, current_user)
+        phase5d = bool(scope.get("phase5d"))
+        phase5e = bool(scope.get("phase5e"))
+        needs_task_predicate = False
         if not scope.get("internal") and not scope["is_admin"]:
-            phase5d_cap = any(
-                scope.get(k) for k in (
-                    "can_manage_dispositions", "can_coordinate_transactions",
-                    "can_approve_buyer_marketing", "can_prepare_buyer_marketing",
-                    "can_close_transactions", "can_view_deal_financials",
-                    "can_manage_deal_financials", "can_execute_assignment",
-                    "can_dispatch_assignment_agreements",
+            if not phase5d:
+                domain_const_ok = bool(
+                    scope.get("has_prospect") or scope.get("has_buyer")
                 )
-            )
-            if not (scope["has_prospect"] or scope["has_buyer"] or phase5d_cap):
-                raise DealForbiddenError("Deal access requires prospect or buyer domain access.")
+            else:
+                domain_const_ok = has_deal_domain_access(scope)
+            if not domain_const_ok:
+                if phase5d and phase5e and scope.get("actor_id"):
+                    has_task_access = await self._actor_has_task_access(
+                        organization_id, scope["actor_id"]
+                    )
+                    if not has_task_access:
+                        raise DealForbiddenError(
+                            "Deal access requires deal-domain access or a task you are responsible for."
+                        )
+                    needs_task_predicate = True
+                elif not phase5d:
+                    raise DealForbiddenError(
+                        "Deal access requires prospect or buyer domain access."
+                    )
+                else:
+                    raise DealForbiddenError(
+                        "Deal access requires deal-domain access or a task you are responsible for."
+                    )
+        if scope_mode not in (None, "mine", "team", "company"):
+            raise DealValidationError("Unknown deal scope filter.")
+        if responsibility not in (
+            None,
+            "acquisitions",
+            "dispositions",
+            "transaction_coordination",
+        ):
+            raise DealValidationError("Unknown deal responsibility filter.")
+        if scope_mode == "team" and not scope.get("is_manager"):
+            raise DealForbiddenError("Team scope is available to managers.")
+        if scope_mode == "company" and not scope.get("is_admin"):
+            raise DealForbiddenError("Company scope is available to administrators.")
         per_page = max(1, min(100, int(per_page or 25)))
         page = max(1, int(page or 1))
         offset = (page - 1) * per_page
@@ -573,36 +741,168 @@ class DealService:
                 params.append(stage)
                 stage_clause = f" AND d.stage = ${len(params)}"
 
+        if scope.get("internal"):
+            involvement_ids: Optional[list[str]] = None
+        elif scope_mode == "company" or (scope_mode is None and scope["is_admin"]):
+            involvement_ids = None
+        elif scope_mode == "team":
+            involvement_ids = list(scope.get("scope_ids") or [])
+        elif scope_mode == "mine":
+            involvement_ids = [scope["actor_id"]] if scope.get("actor_id") else []
+        elif scope["is_admin"]:
+            involvement_ids = None
+        else:
+            involvement_ids = list(scope.get("scope_ids") or [])
+
         scope_clause = ""
-        if not scope.get("internal") and not scope["is_admin"]:
-            ids = scope.get("scope_ids") or []
-            params.append(ids)
-            idx = len(params)
+        if involvement_ids is not None:
+            params.append(involvement_ids)
+            scope_param = len(params)
+            acquisition_owner = acquisition_owner_sql("l", "a")
+            task_owner = (
+                effective_task_owner_sql("t", "l2", "a2", "ddr", "tdr")
+                if (phase5e and phase5d)
+                else "t.responsible_operator_id"
+            )
             scope_clause = f"""
                 AND (
-                    l.assigned_representative_id = ANY(${idx}::TEXT[])
-                    OR l.opportunity_owner_operator_id = ANY(${idx}::TEXT[])
-                    OR d.created_by_operator_id = ANY(${idx}::TEXT[])
-                    OR d.updated_by_operator_id = ANY(${idx}::TEXT[])
-                    OR d.closing_coordinator_operator_id = ANY(${idx}::TEXT[])
-                    OR EXISTS (SELECT 1 FROM relationship_contributions rc
-                               WHERE rc.organization_id = l.organization_id AND rc.lead_id = l.id
-                                 AND rc.operator_id = ANY(${idx}::TEXT[]))
-                    OR EXISTS (SELECT 1 FROM deal_buyer_engagements e
-                               WHERE e.deal_id = d.id
-                                 AND (e.created_by_operator_id = ANY(${idx}::TEXT[])
-                                      OR e.updated_by_operator_id = ANY(${idx}::TEXT[])))
-                    OR EXISTS (SELECT 1 FROM buyers b2
-                               WHERE b2.id = d.assignment_buyer_id
-                                 AND b2.assigned_representative_id = ANY(${idx}::TEXT[]))
-                    OR EXISTS (SELECT 1 FROM deal_responsibilities dr
-                               WHERE dr.deal_id = d.id
-                                 AND dr.operator_id = ANY(${idx}::TEXT[]))
-                    OR EXISTS (SELECT 1 FROM deal_collaborators dc
-                               WHERE dc.deal_id = d.id AND dc.removed_at IS NULL
-                                 AND dc.operator_id = ANY(${idx}::TEXT[]))
+                    l.assigned_representative_id = ANY(${scope_param}::TEXT[])
+                    OR l.opportunity_owner_operator_id = ANY(${scope_param}::TEXT[])
+                    OR {acquisition_owner} = ANY(${scope_param}::TEXT[])
+                    OR d.created_by_operator_id = ANY(${scope_param}::TEXT[])
+                    OR d.updated_by_operator_id = ANY(${scope_param}::TEXT[])
+                    OR d.closing_coordinator_operator_id = ANY(${scope_param}::TEXT[])
+                    OR EXISTS (
+                        SELECT 1 FROM relationship_contributions rc
+                        WHERE rc.organization_id = l.organization_id
+                          AND (
+                              rc.lead_id = l.id
+                              OR (rc.entity_type = 'deal' AND rc.entity_id = d.id)
+                          )
+                          AND rc.operator_id = ANY(${scope_param}::TEXT[])
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM deal_buyer_engagements e
+                        WHERE e.deal_id = d.id
+                          AND (
+                              e.created_by_operator_id = ANY(${scope_param}::TEXT[])
+                              OR e.updated_by_operator_id = ANY(${scope_param}::TEXT[])
+                          )
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM deal_events de
+                        WHERE de.deal_id = d.id
+                          AND de.event_type IN ('assignment_signed', 'closed')
+                          AND COALESCE(de.performed_by_operator_id, de.actor_operator_id)
+                              = ANY(${scope_param}::TEXT[])
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM buyers b2
+                        WHERE b2.id = d.assignment_buyer_id
+                          AND b2.assigned_representative_id = ANY(${scope_param}::TEXT[])
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM deal_responsibilities dr
+                        WHERE dr.deal_id = d.id
+                          AND dr.operator_id = ANY(${scope_param}::TEXT[])
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM deal_collaborators dc
+                        WHERE dc.deal_id = d.id AND dc.removed_at IS NULL
+                          AND dc.operator_id = ANY(${scope_param}::TEXT[])
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM deal_tasks t
+                        JOIN leads l2
+                          ON l2.id = t.lead_id
+                         AND l2.organization_id = t.organization_id
+                        LEFT JOIN agents a2
+                          ON a2.id = l2.agent_id AND a2.deleted_at IS NULL
+                        LEFT JOIN deal_responsibilities ddr
+                          ON ddr.deal_id = t.deal_id
+                         AND ddr.department = 'dispositions'
+                        LEFT JOIN deal_responsibilities tdr
+                          ON tdr.deal_id = t.deal_id
+                         AND tdr.department = 'transaction_coordination'
+                        WHERE t.deal_id = d.id
+                          AND ({task_owner}) = ANY(${scope_param}::TEXT[])
+                    )
                 )
             """
+
+        if scope.get("internal") or scope_mode == "company" or (
+            scope_mode is None and scope["is_admin"]
+        ):
+            responsibility_owner_ids: Optional[list[str]] = None
+        elif scope_mode == "mine":
+            responsibility_owner_ids = (
+                [scope["actor_id"]] if scope.get("actor_id") else []
+            )
+        elif scope_mode == "team":
+            responsibility_owner_ids = list(scope.get("scope_ids") or [])
+        elif scope["is_admin"]:
+            responsibility_owner_ids = None
+        elif scope["is_manager"]:
+            responsibility_owner_ids = list(scope.get("scope_ids") or [])
+        else:
+            responsibility_owner_ids = (
+                [scope["actor_id"]] if scope.get("actor_id") else []
+            )
+
+        responsibility_clause = ""
+        if responsibility == "acquisitions":
+            acquisition_owner = acquisition_owner_sql("l", "a")
+            if responsibility_owner_ids is None:
+                responsibility_clause = f" AND {acquisition_owner} IS NOT NULL"
+            else:
+                params.append(responsibility_owner_ids)
+                owner_param = len(params)
+                responsibility_clause = (
+                    f" AND {acquisition_owner} = ANY(${owner_param}::TEXT[])"
+                )
+        elif responsibility in ("dispositions", "transaction_coordination"):
+            params.append(responsibility)
+            department_param = len(params)
+            if responsibility_owner_ids is None:
+                responsibility_clause = f"""
+                    AND EXISTS (
+                        SELECT 1 FROM deal_responsibilities rsp
+                        WHERE rsp.deal_id = d.id
+                          AND rsp.department = ${department_param}
+                    )
+                """
+            else:
+                params.append(responsibility_owner_ids)
+                owner_param = len(params)
+                responsibility_clause = f"""
+                    AND EXISTS (
+                        SELECT 1 FROM deal_responsibilities rsp
+                        WHERE rsp.deal_id = d.id
+                          AND rsp.department = ${department_param}
+                          AND rsp.operator_id = ANY(${owner_param}::TEXT[])
+                    )
+                """
+
+        task_auth_clause = ""
+        if needs_task_predicate:
+            params.append(scope["actor_id"])
+            actor_param = len(params)
+            task_auth_owner = effective_task_owner_sql("ta", "l2", "a2", "ddr", "tdr")
+            task_auth_clause = f"""
+                AND EXISTS (
+                    SELECT 1
+                    FROM deal_tasks ta
+                    JOIN deals da
+                      ON da.id = ta.deal_id AND da.organization_id = ta.organization_id
+                    JOIN leads l2
+                      ON l2.id = ta.lead_id AND l2.organization_id = ta.organization_id
+                     AND l2.deleted_at IS NULL
+                    WHERE ta.deal_id = d.id
+                      AND ta.organization_id = d.organization_id
+                      AND ({task_auth_owner}) = ${actor_param}
+                )
+            """
+
         base_where = """
             l.organization_id = $1
             AND l.deleted_at IS NULL
@@ -611,12 +911,18 @@ class DealService:
                 OR l.contract_signed_at IS NOT NULL
                 OR l.kanban_stage IN ('Under Contract', 'Sent to Buyers')
             )
-        """ + stage_clause + scope_clause
+        """ + stage_clause + scope_clause + responsibility_clause + task_auth_clause
+        task_responsible_sql = (
+            effective_task_owner_sql("t", "l3", "a3", "ddr", "tdr")
+            if (phase5e and phase5d)
+            else "t.responsible_operator_id"
+        )
         total_row = await self.db.fetchrow(
             f"""
             SELECT COUNT(*) AS count
             FROM leads l
             LEFT JOIN deals d ON d.lead_id = l.id AND d.organization_id = l.organization_id
+            LEFT JOIN agents a ON a.id = l.agent_id AND a.deleted_at IS NULL
             WHERE {base_where}
             """,
             *params,
@@ -630,6 +936,7 @@ class DealService:
                    l.contract_signed_at, l.offer_price AS lead_offer_price_cents,
                    l.assigned_representative_id AS lead_owner_id,
                    l.opportunity_owner_operator_id AS lead_opportunity_owner_id,
+                   {acquisition_owner_sql('l', 'a')} AS effective_acquisition_owner_id,
                    d.id AS deal_id, d.id, d.stage, d.transaction_type,
                    d.assignment_buyer_id, d.assignment_buyer_id AS deal_id_placeholder,
                    b.full_name AS assignment_buyer_name,
@@ -644,13 +951,30 @@ class DealService:
                    d.created_by_operator_id, d.updated_by_operator_id,
                    d.created_at AS deal_created_at, d.updated_at AS deal_updated_at,
                    ARRAY(SELECT DISTINCT rc.operator_id FROM relationship_contributions rc
-                         WHERE rc.organization_id = l.organization_id AND rc.lead_id = l.id) AS contributor_ids,
+                         WHERE rc.organization_id = l.organization_id
+                           AND (
+                               rc.lead_id = l.id
+                               OR (rc.entity_type = 'deal' AND rc.entity_id = d.id)
+                           )) AS contributor_ids,
                    ARRAY(SELECT DISTINCT e.created_by_operator_id FROM deal_buyer_engagements e
-                         WHERE e.deal_id = d.id AND e.created_by_operator_id IS NOT NULL) AS engagement_creator_ids,
+                         WHERE e.deal_id = d.id AND e.created_by_operator_id IS NOT NULL
+                         UNION
+                         SELECT DISTINCT e.updated_by_operator_id FROM deal_buyer_engagements e
+                         WHERE e.deal_id = d.id AND e.updated_by_operator_id IS NOT NULL) AS engagement_creator_ids,
                    ARRAY(SELECT DISTINCT COALESCE(de.performed_by_operator_id, de.actor_operator_id)
                          FROM deal_events de WHERE de.deal_id = d.id
                            AND de.event_type IN ('assignment_signed','closed')
                            AND COALESCE(de.performed_by_operator_id, de.actor_operator_id) IS NOT NULL) AS assignment_performer_ids,
+                   ARRAY(SELECT DISTINCT {task_responsible_sql}
+                         FROM deal_tasks t
+                         JOIN leads l3 ON l3.id = t.lead_id AND l3.organization_id = t.organization_id
+                         LEFT JOIN agents a3 ON a3.id = l3.agent_id AND a3.deleted_at IS NULL
+                         LEFT JOIN deal_responsibilities ddr
+                           ON ddr.deal_id = t.deal_id AND ddr.department = 'dispositions'
+                         LEFT JOIN deal_responsibilities tdr
+                           ON tdr.deal_id = t.deal_id
+                          AND tdr.department = 'transaction_coordination'
+                         WHERE t.deal_id = d.id AND ({task_responsible_sql}) IS NOT NULL) AS task_responsible_ids,
                    (SELECT operator_id FROM deal_responsibilities dr
                      WHERE dr.deal_id = d.id AND dr.department = 'dispositions' LIMIT 1) AS disposition_owner_id,
                    (SELECT operator_id FROM deal_responsibilities dr
@@ -663,6 +987,7 @@ class DealService:
                    (SELECT COUNT(*) FROM deal_buyer_engagements e WHERE e.deal_id = d.id) AS engagement_count
             FROM leads l
             LEFT JOIN deals d ON d.lead_id = l.id AND d.organization_id = l.organization_id
+            LEFT JOIN agents a ON a.id = l.agent_id AND a.deleted_at IS NULL
             LEFT JOIN buyers b ON b.id = d.assignment_buyer_id
             LEFT JOIN operators oc ON oc.id = d.closing_coordinator_operator_id
             WHERE {base_where}
@@ -695,6 +1020,7 @@ class DealService:
             context = {
                 "lead_owner_id": r.get("lead_owner_id"),
                 "lead_opportunity_owner_id": r.get("lead_opportunity_owner_id"),
+                "effective_acquisition_owner_id": r.get("effective_acquisition_owner_id"),
                 "created_by_operator_id": r.get("created_by_operator_id"),
                 "updated_by_operator_id": r.get("updated_by_operator_id"),
                 "closing_coordinator_operator_id": r.get("closing_coordinator_operator_id"),
@@ -705,6 +1031,7 @@ class DealService:
                 "disposition_owner_id": r.get("disposition_owner_id"),
                 "tc_owner_id": r.get("tc_owner_id"),
                 "collaborator_ids": r.get("collaborator_ids") or [],
+                "task_responsible_ids": r.get("task_responsible_ids") or [],
             }
             perms = permissions_for_scope(scope, context)
             # Avoid exposing rows with a forged scope mismatch.
@@ -714,12 +1041,17 @@ class DealService:
             public = _deal_public(public_row, receipts, perms)
             public["engagement_count"] = int(r.get("engagement_count") or 0)
             items.append(public)
+        effective_scope = scope_mode or (
+            "company" if scope["is_admin"] else "team" if scope.get("is_manager") else "mine"
+        )
         return {
             "items": items,
             "total": total,
             "page": page,
             "per_page": per_page,
             "pages": math.ceil(total / per_page) if per_page else 1,
+            "scope": effective_scope,
+            "responsibility": responsibility,
         }
 
     async def get_deal_by_lead(
@@ -731,26 +1063,38 @@ class DealService:
     ) -> dict[str, Any]:
         scope = await resolve_deal_scope(self.db, current_user)
         lead = await self.db.fetchrow(
-            """
-            SELECT id, organization_id, address, owner_name, city, state,
-                   kanban_stage, offer_price, contract_signed_at,
-                   assigned_representative_id, opportunity_owner_operator_id,
-                   acquired_by_operator_id, created_at
-            FROM leads WHERE id = $1 AND organization_id = $2
+            f"""
+            SELECT l.id, l.organization_id, l.address, l.owner_name, l.city, l.state,
+                   l.kanban_stage, l.offer_price, l.contract_signed_at,
+                   l.assigned_representative_id, l.opportunity_owner_operator_id,
+                   l.acquired_by_operator_id, l.created_at, l.deleted_at,
+                   {acquisition_owner_sql('l', 'a')} AS effective_acquisition_owner_id
+            FROM leads l
+            LEFT JOIN agents a ON a.id = l.agent_id AND a.deleted_at IS NULL
+            WHERE l.id = $1 AND l.organization_id = $2
             """,
             lead_id, organization_id,
         )
         if not lead:
             raise DealNotFoundError("Lead not found.")
         lead_dict = dict(lead)
+        lead_effective_owner = lead_dict.pop("effective_acquisition_owner_id", None)
+        lead_deleted_at = lead_dict.pop("deleted_at", None)
         deal_row = await _fetch_deal_row(self.db, organization_id, lead_id)
         context = await _deal_context(self.db, organization_id, lead_id, deal_row)
         if not deal_row:
             context["lead_owner_id"] = lead_dict.get("assigned_representative_id")
             context["lead_opportunity_owner_id"] = lead_dict.get("opportunity_owner_operator_id")
+            context["effective_acquisition_owner_id"] = lead_effective_owner
         perms = permissions_for_scope(scope, context)
+        _ensure_deal_visible_for_deleted_lead(lead_deleted_at, perms)
         if not perms.can_read:
             raise DealForbiddenError("You do not have access to this deal.")
+        if not perms.can_view_acquisition_price:
+            lead_dict["offer_price"] = None
+            lead_dict["acquisition_price_restricted"] = True
+        else:
+            lead_dict["acquisition_price_restricted"] = False
         receipts: list[dict[str, Any]] = []
         if deal_row:
             receipts = await _fetch_receipts(self.db, deal_row["id"])
@@ -776,11 +1120,22 @@ class DealService:
         if deal.get("deal_id"):
             if perms.can_view_buyer_details:
                 eng_rows = await self.db.fetch(
-                    "SELECT * FROM deal_buyer_engagements WHERE deal_id = $1 ORDER BY updated_at DESC",
+                    """
+                    SELECT e.*, b.full_name AS buyer_full_name,
+                           b.email AS buyer_email, b.phone AS buyer_phone
+                    FROM deal_buyer_engagements e
+                    LEFT JOIN buyers b ON b.id = e.buyer_id
+                    WHERE e.deal_id = $1
+                    ORDER BY e.updated_at DESC
+                    """,
                     deal["deal_id"],
                 )
                 for raw in eng_rows:
-                    engagements.append(await self._engagement_public(dict(raw)))
+                    engagements.append(
+                        await self._engagement_public(
+                            dict(raw), perms=perms, buyer_loaded=True
+                        )
+                    )
                 reply_rows = await self.db.fetch(
                     "SELECT * FROM email_reply_events WHERE deal_id = $1 ORDER BY received_at DESC",
                     deal["deal_id"],
@@ -801,23 +1156,48 @@ class DealService:
             )
             for raw in event_rows:
                 ev = dict(raw)
-                if not perms.can_view_disposition_financials:
-                    try:
-                        meta = json.loads(ev.get("metadata_json") or "{}")
-                    except (TypeError, ValueError):
-                        meta = {}
-                    for k in list(meta.keys()):
-                        if any(tok in k for tok in ("fee", "fund", "cost", "outstanding", "gross", "receipt")):
-                            meta.pop(k, None)
-                    ev["metadata_json"] = json.dumps(meta)
-                if not perms.can_view_buyer_details:
+                event_type = str(ev.get("event_type") or "")
+                buyer_visible = bool(perms.can_view_buyer_details)
+                can_fin = bool(perms.can_view_disposition_financials)
+                can_task_evidence = bool(can_fin or perms.can_correct)
+                if event_type == "email_reply_recorded" and not buyer_visible:
+                    continue
+                if not buyer_visible:
                     ev["buyer_id"] = None
-                    try:
-                        meta = json.loads(ev.get("metadata_json") or "{}")
-                        meta.pop("buyer_id", None)
-                        ev["metadata_json"] = json.dumps(meta)
-                    except (TypeError, ValueError):
-                        pass
+                is_task_event = event_type.startswith("task_")
+                is_assignment_event = event_type.startswith("assignment_")
+                if is_task_event or is_assignment_event:
+                    if not can_task_evidence:
+                        if "notes" in ev:
+                            ev["notes"] = None
+                        if "evidence_reference" in ev:
+                            ev["evidence_reference"] = None
+                elif not can_fin:
+                    if "notes" in ev:
+                        ev["notes"] = None
+                    if "correction_reason" in ev:
+                        ev["correction_reason"] = None
+                    if "evidence_reference" in ev:
+                        ev["evidence_reference"] = None
+                try:
+                    meta = json.loads(ev.get("metadata_json") or "{}")
+                except (TypeError, ValueError):
+                    meta = {}
+                meta = redact_deal_metadata(meta, perms)
+                if not buyer_visible:
+                    meta = _strip_metadata_fields(meta, _BUYER_EVENT_STRIP_TOKENS)
+                if not can_fin:
+                    if event_type in _FINANCIAL_DEAL_EVENT_TYPES:
+                        meta = _strip_metadata_fields(
+                            meta,
+                            _FINANCIAL_EVENT_STRIP_TOKENS,
+                            exact_keys=_FINANCIAL_EVENT_EXACT_KEYS,
+                        )
+                    if is_assignment_event:
+                        meta = _strip_metadata_fields(
+                            meta, _ASSIGNMENT_EVENT_STRIP_TOKENS
+                        )
+                ev["metadata_json"] = json.dumps(meta)
                 events.append(ev)
             contrib_rows = await self.db.fetch(
                 """
@@ -833,23 +1213,31 @@ class DealService:
             )
             for raw in contrib_rows:
                 row = dict(raw)
-                if not perms.can_view_buyer_details and row.get("contribution_type") in (
-                    "buyer_engagement", "buyer_negotiation", "buyer_offer_made",
-                    "buyer_engagement_selected", "buyer_engagement_lost",
-                    "assignment_prepared", "assignment_secured", "closing_coordinated",
-                    "deal_closed", "deal_fell_through", "email_reply_recorded",
-                    "funds_received_recorded",
+                ctype = row.get("contribution_type")
+                if not perms.can_view_buyer_details and ctype in _BUYER_HIDDEN_CONTRIBUTION_TYPES:
+                    continue
+                if (
+                    not perms.can_view_disposition_financials
+                    and ctype in _FINANCIAL_CONTRIBUTION_TYPES
                 ):
                     continue
+                try:
+                    meta = json.loads(row.get("metadata_json") or "{}")
+                except (TypeError, ValueError):
+                    meta = {}
+                meta = redact_deal_metadata(meta, perms)
+                if not perms.can_view_buyer_details:
+                    meta = _strip_metadata_fields(meta, _BUYER_EVENT_STRIP_TOKENS)
                 if not perms.can_view_disposition_financials:
-                    try:
-                        meta = json.loads(row.get("metadata_json") or "{}")
-                    except (TypeError, ValueError):
-                        meta = {}
-                    for k in list(meta.keys()):
-                        if any(tok in k for tok in ("fee", "fund", "cost", "outstanding", "gross", "receipt", "amount")):
-                            meta.pop(k, None)
-                    row["metadata_json"] = json.dumps(meta)
+                    meta = _strip_metadata_fields(
+                        meta,
+                        _FINANCIAL_EVENT_STRIP_TOKENS,
+                        exact_keys=_FINANCIAL_EVENT_EXACT_KEYS,
+                    )
+                    meta = _strip_metadata_fields(
+                        meta, _ASSIGNMENT_EVENT_STRIP_TOKENS
+                    )
+                row["metadata_json"] = json.dumps(meta)
                 contributions.append(row)
         receipt_public = [_receipt_public(r) for r in receipts] if perms.can_view_disposition_financials else []
         return {
@@ -864,26 +1252,49 @@ class DealService:
         }
 
     # ── Engagement helpers ─────────────────────────────────────────────────
-    async def _engagement_public(self, row: dict[str, Any]) -> dict[str, Any]:
-        buyer = await self.db.fetchrow(
-            "SELECT full_name, email, phone FROM buyers WHERE id = $1",
-            row.get("buyer_id"),
-        ) if row.get("buyer_id") else None
+    async def _engagement_public(
+        self,
+        row: dict[str, Any],
+        *,
+        perms: Any = None,
+        buyer_loaded: bool = False,
+    ) -> dict[str, Any]:
+        def _allowed(attr: str) -> bool:
+            if perms is None:
+                return True
+            if isinstance(perms, dict):
+                return bool(perms.get(attr))
+            return bool(getattr(perms, attr, False))
+
+        buyer_allowed = _allowed("can_view_buyer_details")
+        financial_allowed = _allowed("can_view_disposition_financials")
+        if buyer_loaded:
+            buyer = {
+                "full_name": row.get("buyer_full_name"),
+                "email": row.get("buyer_email"),
+                "phone": row.get("buyer_phone"),
+            } if buyer_allowed else None
+        else:
+            buyer = await self.db.fetchrow(
+                "SELECT full_name, email, phone FROM buyers WHERE id = $1",
+                row.get("buyer_id"),
+            ) if buyer_allowed and row.get("buyer_id") else None
         status = row.get("status") or "interested"
+        offer_cents = row.get("offer_amount_cents") if financial_allowed else None
         return {
             "id": row.get("id"),
             "deal_id": row.get("deal_id"),
             "lead_id": row.get("lead_id"),
-            "buyer_id": row.get("buyer_id"),
+            "buyer_id": row.get("buyer_id") if buyer_allowed else None,
             "buyer_name": buyer.get("full_name") if buyer else None,
             "buyer_email": buyer.get("email") if buyer else None,
             "buyer_phone": buyer.get("phone") if buyer else None,
             "status": status,
             "status_label": ENGAGEMENT_STATUS_LABELS.get(status, status),
             "channel": row.get("channel") or "manual",
-            "offer_amount_cents": row.get("offer_amount_cents"),
-            "offer_amount": _money_out(row.get("offer_amount_cents")),
-            "notes": row.get("notes"),
+            "offer_amount_cents": offer_cents,
+            "offer_amount": _money_out(offer_cents),
+            "notes": row.get("notes") if buyer_allowed else None,
             "next_follow_up_at": row.get("next_follow_up_at"),
             "created_by_operator_id": row.get("created_by_operator_id"),
             "updated_by_operator_id": row.get("updated_by_operator_id"),
@@ -957,6 +1368,7 @@ class DealService:
                 raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_write:
                 raise DealForbiddenError("You do not have permission to update this deal.")
+            _ensure_deal_visible_for_deleted_lead(lead.get("deleted_at"), perms)
 
             old_stage = existing.get("stage") if existing else None
             old_type = (existing.get("transaction_type") if existing else None) or "assignment"
@@ -1903,6 +2315,9 @@ class DealService:
                 raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_manage_engagements:
                 raise DealForbiddenError("Buyer engagement management requires buyer access and deal involvement.")
+            _ensure_deal_visible_for_deleted_lead(
+                lead.get("deleted_at"), perms, allow_correction=False
+            )
             buyer = await _validate_buyer(conn, organization_id, fields["buyer_id"])
             status = fields.get("status") or "interested"
             if status not in ENGAGEMENT_STATUSES:
@@ -1988,7 +2403,9 @@ class DealService:
         result = await self.get_deal_by_lead(organization_id, lead_id, current_user=current_user)
         eng_row = await self.db.fetchrow("SELECT * FROM deal_buyer_engagements WHERE id = $1", engagement_id)
         if eng_row:
-            result["engagement"] = await self._engagement_public(dict(eng_row))
+            result["engagement"] = await self._engagement_public(
+                dict(eng_row), perms=result.get("permissions")
+            )
         return result
 
     async def update_engagement(
@@ -2013,7 +2430,7 @@ class DealService:
                 raise DealNotFoundError("Buyer engagement not found.")
             # Consistent lock order across deal/engagement mutations:
             # lead -> deal -> engagement (prevents create/select vs update deadlocks).
-            await _fetch_lead(conn, organization_id, initial["lead_id"], for_update=True)
+            lead_locked = await _fetch_lead(conn, organization_id, initial["lead_id"], for_update=True)
             deal_locked = await _fetch_deal_row(conn, organization_id, initial["lead_id"], for_update=True)
             row = await conn.fetchrow(
                 "SELECT * FROM deal_buyer_engagements WHERE id = $1 AND organization_id = $2 FOR UPDATE",
@@ -2027,6 +2444,11 @@ class DealService:
                 raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_manage_engagements:
                 raise DealForbiddenError("Buyer engagement management requires buyer access and deal involvement.")
+            _ensure_deal_visible_for_deleted_lead(
+                (lead_locked or {}).get("deleted_at"),
+                perms,
+                allow_correction=False,
+            )
             new_status = fields.get("status", eng.get("status"))
             if new_status and new_status not in ENGAGEMENT_STATUSES:
                 raise DealValidationError("Unknown buyer engagement status.")
@@ -2112,7 +2534,9 @@ class DealService:
         result = await self.get_deal_by_lead(organization_id, eng["lead_id"], current_user=current_user)
         eng_row = await self.db.fetchrow("SELECT * FROM deal_buyer_engagements WHERE id = $1", engagement_id)
         if eng_row:
-            result["engagement"] = await self._engagement_public(dict(eng_row))
+            result["engagement"] = await self._engagement_public(
+                dict(eng_row), perms=result.get("permissions")
+            )
         return result
 
     # ── Verified email replies ─────────────────────────────────────────────
@@ -2139,6 +2563,9 @@ class DealService:
                 raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_manage_engagements:
                 raise DealForbiddenError("Recording buyer email replies requires buyer access and deal involvement.")
+            _ensure_deal_visible_for_deleted_lead(
+                deal_row.get("lead_deleted_at"), perms, allow_correction=False
+            )
             engagement = None
             if fields.get("engagement_id"):
                 eng_row = await conn.fetchrow(
@@ -2237,6 +2664,9 @@ class DealService:
                 raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_manage_financials:
                 raise DealForbiddenError("Financial permission is required to record receipts.")
+            _ensure_deal_visible_for_deleted_lead(
+                lead.get("deleted_at"), perms, allow_correction=False
+            )
             if idem_key:
                 existing_receipt = await conn.fetchrow(
                     """
@@ -2336,6 +2766,9 @@ class DealService:
                 raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_manage_financials:
                 raise DealForbiddenError("Financial permission is required to correct receipts.")
+            _ensure_deal_visible_for_deleted_lead(
+                (lead or {}).get("deleted_at"), perms
+            )
             if receipt.get("status") != "active":
                 raise DealValidationError("Voided receipts cannot be edited.")
             reason = (fields.get("correction_reason") or "").strip()
@@ -2452,7 +2885,7 @@ class DealService:
             if idem_key:
                 await _idempotency_lock(conn, organization_id, f"receipt-void:{receipt_id}:{idem_key}")
             # Consistent lock order: lead -> deal -> receipt.
-            await _fetch_lead(conn, organization_id, receipt_lead_id, for_update=True)
+            lead_locked = await _fetch_lead(conn, organization_id, receipt_lead_id, for_update=True)
             deal = await _fetch_deal_row(conn, organization_id, receipt_lead_id, for_update=True)
             receipt_row = await conn.fetchrow(
                 "SELECT * FROM deal_receipts WHERE id = $1 AND organization_id = $2 FOR UPDATE",
@@ -2466,6 +2899,9 @@ class DealService:
                 raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_correct:
                 raise DealForbiddenError("Only a manager or administrator may void a recorded receipt.")
+            _ensure_deal_visible_for_deleted_lead(
+                (lead_locked or {}).get("deleted_at"), perms
+            )
             reason = (fields.get("correction_reason") or "").strip()
             if len(reason) < 3:
                 raise DealValidationError("correction_reason is required to void a receipt.")

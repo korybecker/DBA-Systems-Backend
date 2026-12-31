@@ -561,6 +561,9 @@ def test_calendar_commitment_domain_authorization_self_assignee_team_org(monkeyp
             await _assign_resp(conn, fx, deal_id, lead_id, "dispositions", p["dispo"])
             await _assign_resp(conn, fx, deal_id, lead_id, "transaction_coordination", p["tc"])
             now = datetime.now(timezone.utc)
+            # Keep due time and calendar query month aligned even when the
+            # test runs near a month boundary (e.g. Dec 31 UTC).
+            due_at = now + timedelta(hours=2)
             # Ordinary prospect-calendar event assigned to restricted TC owner.
             event_id = f"calauth-event-{fx.tag}"
             await conn.execute(
@@ -571,7 +574,7 @@ def test_calendar_commitment_domain_authorization_self_assignee_team_org(monkeyp
                     booked_by_operator_id, booked_at, assigned_by_operator_id
                 ) VALUES ($1,$2,$3,'Pending',$4,$4,$5,$6,$7,'follow_up',$8,$4,$8)
                 """,
-                event_id, lead_id, (now + timedelta(hours=2)).isoformat(),
+                event_id, lead_id, due_at.isoformat(),
                 now.isoformat(), p["tc"], fx.org_id, p["tc"], p["acq"],
             )
             task_id = f"calauth-task-{fx.tag}"
@@ -586,7 +589,7 @@ def test_calendar_commitment_domain_authorization_self_assignee_team_org(monkeyp
                           'transaction_coordination',$5,$6,'pending',$7,$7,$8,$8)
                 """,
                 task_id, fx.org_id, deal_id, lead_id, p["tc"],
-                (now + timedelta(hours=2)).isoformat(), p["admin"], now.isoformat(),
+                due_at.isoformat(), p["admin"], now.isoformat(),
             )
             # Department-queue task for the no-prospect Dispositions owner.
             dispo_task_id = f"calauth-dispotask-{fx.tag}"
@@ -601,7 +604,7 @@ def test_calendar_commitment_domain_authorization_self_assignee_team_org(monkeyp
                           'dispositions',NULL,$5,'pending',$6,$6,$7,$7)
                 """,
                 dispo_task_id, fx.org_id, deal_id, lead_id,
-                (now + timedelta(hours=2)).isoformat(), p["admin"], now.isoformat(),
+                due_at.isoformat(), p["admin"], now.isoformat(),
             )
 
             tc_user = await _live_user(conn, p["tc"])
@@ -630,7 +633,7 @@ def test_calendar_commitment_domain_authorization_self_assignee_team_org(monkeyp
                 ) as client:
                     res = await client.get(
                         "/api/calendar",
-                        params={"year": now.year, "month": now.month, **params},
+                        params={"year": due_at.year, "month": due_at.month, **params},
                     )
                     assert res.status_code == 200, res.text
                     data = res.json()
