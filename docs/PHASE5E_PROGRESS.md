@@ -482,3 +482,128 @@ communications, merges, deployments, Phase 5E.3 or Phase 5F work.
   non-task/non-assignment acquisition events remain governed by existing
   financial/buyer redaction; no broader redaction of operational acquisition
   notices was introduced.
+
+## Phase 5E.2 independent-review authorization and confidentiality correction pass (2026-12-31)
+
+Reviewed at `de36ef3ffb1e4b2c282114c280c3e0167511dce6`; implementation commit for
+this pass is `892481c3fc2a3386c6c8190c8a8444b4f14fb90c` on
+`feat/phase5e-departmental-workspaces` (backend draft PR #118).
+
+### Finding dispositions
+
+1. **Buyer communication and financial event redaction - corrected.**
+   - `deals/service.py::get_deal_by_lead()` now applies event-specific
+     authorization/projection rather than relying only on metadata substring
+     redaction:
+     - `email_reply_recorded` events are omitted from general deal event history
+       when buyer details are not visible (matching Contact Timeline's dedicated
+       buyer-reply visibility policy), and `from_email`/buyer fields are stripped
+       from metadata without buyer visibility.
+     - For `funds_received`, `correction` (receipt update/void and deal
+       corrections), and `financial_updated` events, restricted viewers without
+       disposition financial visibility no longer receive `notes`,
+       `correction_reason`, or `evidence_reference`; metadata snapshots
+       (`previous`, `new`, `changed_fields`, evidence notes/references, receipt,
+       funding, fee, amount fields) are stripped recursively.
+     - Assignment-related event metadata strips document/provider/reference/
+       execution evidence fields for non-financial viewers; buyer contribution
+       types and financial contribution types (`funds_received_recorded`,
+       `assignment_prepared`, `assignment_secured`) are filtered and their
+       metadata deep-stripped consistently.
+     - `redact_deal_metadata()` buyer tokens were extended to include
+       `buyer_phone` and `from_email` for defense in depth in existing callers.
+   - Verified actual response bodies for prospect-only/acquisition, buyer-only,
+     financial-only, and correction-manager participants.
+
+2. **Assignment evidence redaction bypass - corrected.**
+   - `_agreement_public()` now gates `external_reference` and
+     `execution_evidence` by disposition financial visibility, `document_id` by
+     combined buyer+financial evidence visibility, `buyer_engagement_id` by buyer
+     visibility, provider fields by buyer visibility with nested financial/
+     evidence stripping on `provider_response` when financial visibility is
+     absent, and `execution_notes` by combined buyer+financial visibility.
+   - Every `_agreement_public()` call now receives explicit permissions,
+     including dispatch, external execution recording, agreement execution,
+     replay/idempotent-return, and failure/replay mutation responses. Dispatch
+     top-level document/provider identifiers are also redacted for restricted
+     responders.
+   - Assignment overview history notes and metadata now require combined buyer+
+     financial evidence visibility; metadata is recursively stripped of private
+     assignment fields (`reference`, `document_id`, `external_reference`,
+     provider/execution evidence, buyer email/phone, `from_email`, `subject`).
+   - Added regressions using actual external execution recording and replay,
+     verifying restricted executors still complete the operation while not
+     receiving evidence back, plus read responses for acquisition/buyer/
+     financial/task-only viewers and full-visibility authorized actors.
+
+3. **Acquisition release authorization after partial permission revocation - corrected.**
+   - Added `DealPermission.has_acquisition_authority` (acquisition domain
+     participation: prospect access, or Phase 5E agent access when enabled).
+   - `_can_manage_release()` now requires canonical opportunity ownership plus
+     generic deal write plus live acquisition authority for employees; unrelated
+     buyer, financial-management, disposition, or TC capabilities no longer
+     preserve acquisition release or contract-evidence authority after
+     acquisition access is revoked.
+   - Preserved administrator bypass and scoped-manager authority (manager in
+     deal-team scope with current deal write); preserved Phase 5E-disabled
+     seller-only compatibility and relationship-only/management-reassignment
+     restrictions, and kept ordinary deal read access intact.
+   - Regressions cover agent-only owner, seller-only owner, former acquisition
+     employee retaining buyer/financial/TC capability, multi-responsibility
+     employee, scoped manager, administrator, opportunity transfer, management
+     reassignment state, and Phase 5E-disabled mode.
+
+4. **Deleted opportunity direct-access consistency - corrected.**
+   - Direct Deals API detail and mutations now reject soft-deleted opportunities
+     with 404 for ordinary operational access and stale task/deal deep links:
+     `get_deal_by_lead`, deal upsert, engagement create/update, email reply
+     recording, receipt create, and receipt update/void (void requires correction
+     authority and is denied for ordinary users).
+   - Preserved authorized recovery and administrative correction: administrators
+     retain direct recovery access/correction; scoped managers with live
+     `can_correct` retain detail access and audited receipt void/correction;
+     leads trash restoration remains in the Leads trash module; task and
+     workflow endpoints continue to reject deleted opportunities; no historical
+     rows are destructively deleted (deal/receipt/task rows verified intact and
+     ordinary access/task lists restored after lead restoration).
+
+### Verification
+
+- New regression file `test_phase5e_review_correction_db.py`: 4 tests covering
+  all four findings; each confirmed failing before the fixes (status/field
+  evidence captured during pass).
+- Complete targeted regression selection (Phase 5E deal access/tasks/
+  workspaces/review corrections, Phase 5D release/tasks/responsibilities/cross-
+  system/final integrity/assignments, Phase 5C handoffs/integrity/corrections,
+  Phase 4 analytics/deals/attribution/integrity/corrections, Phase 5A timeline/
+  API/corrections/integrity): **111 passed**.
+- Focused Semgrep (`p/owasp-top-ten` + `p/python`) on the five changed Python
+  files: **0 findings** (only non-finding taint fixpoint timeout warnings).
+- No new migration. Running local backend/frontend, testdb, `.env.test`, QA
+  data, and mocked integrations preserved.
+
+### Changed files in this pass
+
+- `deals/service.py`
+- `deals/permissions.py`
+- `deal_workflow/service.py`
+- `deal_workflow/assignment_service.py`
+- `test_phase5e_review_correction_db.py` (new)
+- `docs/PHASE5E_PROGRESS.md`
+
+### Limitations / deliberate policies
+
+- Deal `notes` remains visible to authorized deal readers as operational deal
+  context; financial evidence hidden is the event `notes`/`evidence_reference`/
+  financial snapshots and evidence metadata, not the active deal's operational
+  notes field.
+- Provider error/status/response remain available with buyer visibility (and
+  financial-token/nested-evidence redaction when financial visibility is
+  absent); external execution references and execution evidence remain
+  financial-visibility gated.
+- Correction-capable managers retain task/assignment operational evidence needed
+  for authorized corrections (`can_correct`) while financial deal-event
+  notes/evidence remain financial-visibility gated.
+- Administrators and correction-authorized scoped managers may access trashed
+  opportunities for recovery/administrative correction; ordinary users and stale
+  task links receive 404 until restoration. Historical rows are retained.
