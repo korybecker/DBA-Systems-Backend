@@ -265,8 +265,11 @@ def test_capability_only_dispositions_and_coordination_workspaces():
             MODULE_DISPO_ASSIGNMENT_AGREEMENTS,
         ]
     }
-    assert "personal.deal_handoffs" in _personal_modules(disposition_context)
-    assert "personal.commitments" not in _personal_modules(disposition_context)
+    assert _personal_modules(disposition_context) == [
+        "personal.calendar",
+        "personal.commitments",
+        "personal.deal_handoffs",
+    ]
     assert disposition_context["primary_workspace_key"] == "dispositions"
 
     coordination_context = resolve_workspace_context(
@@ -287,10 +290,10 @@ def test_capability_only_dispositions_and_coordination_workspaces():
     }
     assert _personal_modules(coordination_context) == [
         "personal.calendar",
+        "personal.commitments",
         "personal.deal_handoffs",
         MODULE_TC_TASKS,
     ]
-    assert "personal.commitments" not in _personal_modules(coordination_context)
 
     close_only = resolve_workspace_context(
         _user(can_close_transactions=True),
@@ -552,6 +555,7 @@ def test_financial_correction_and_task_only_participants_get_minimal_contract():
     }
     assert _personal_modules(task_only) == [
         "personal.calendar",
+        "personal.commitments",
         "transaction_coordination.tasks",
     ]
 

@@ -13,6 +13,7 @@ produce phantom or stale deadlines. No writes occur here.
 
 from __future__ import annotations
 
+import logging
 import math
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
@@ -36,6 +37,15 @@ from sms.workflow import response_deadline_for
 
 FOLLOW_UP_HORIZON_DAYS = 7
 DOMAINS = ("agent", "buyer", "lead")
+# Deal-specific commitments are collected from the lead entity's canonical
+# Phase 5D projection but are authorized by departmental responsibility or
+# explicit task ownership, not by lead-directory access.
+DEAL_COMMITMENT_TYPES = frozenset({
+    "deal_handoff",
+    "transaction_task",
+    "assignment_execution",
+})
+logger = logging.getLogger(__name__)
 
 
 def _now() -> datetime:
@@ -1739,6 +1749,94 @@ class CommitmentService:
         })
         return item
 
+    async def _gather_sources(
+        self,
+        *,
+        allowed: list[str],
+        entities: list[str],
+        include_deal_only: bool,
+        org: Optional[str],
+        target: str,
+        now_dt: datetime,
+    ) -> tuple[list[tuple[str, list[dict[str, Any]]]], list[dict[str, str]]]:
+        """Collect canonical sources with per-source partial-failure reporting."""
+        sources: list[tuple[str, list[dict[str, Any]]]] = []
+        errors: list[dict[str, str]] = []
+        for entity in entities:
+            try:
+                raw = await collect_operator_commitments(
+                    self.db, entity=entity, organization_id=org,
+                    operator_id=target, now=now_dt, include_beyond_horizon=True,
+                )
+            except Exception:
+                logger.exception("Failed to collect %s commitments", entity)
+                errors.append({
+                    "source": entity,
+                    "message": f"The {entity} commitments could not be loaded.",
+                })
+                continue
+            sources.append((entity, raw))
+        if include_deal_only:
+            try:
+                raw = await collect_operator_commitments(
+                    self.db, entity="lead", organization_id=org,
+                    operator_id=target, now=now_dt, include_beyond_horizon=True,
+                )
+                deal_raw = [
+                    c for c in raw
+                    if str(c.get("type") or "") in DEAL_COMMITMENT_TYPES
+                ]
+                sources.append(("deal", deal_raw))
+            except Exception:
+                logger.exception("Failed to collect deal commitments")
+                errors.append({
+                    "source": "deal",
+                    "message": "Authorized departmental deal commitments could not be loaded.",
+                })
+        return sources, errors
+
+    async def _hydrate_page_items(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        allowed: list[str],
+        org: Optional[str],
+    ) -> None:
+        # Hydrate contact identity only for domains the caller is authorized to
+        # browse. Capability-only deal participants never receive lead
+        # contact names/phones through the commitment projection.
+        names_by_domain: dict[str, dict[str, dict[str, Any]]] = {}
+        for entity in {it["contact_type"] for it in items}:
+            if entity not in allowed:
+                names_by_domain[entity] = {}
+                continue
+            ids = {it["contact_id"] for it in items if it["contact_type"] == entity}
+            names_by_domain[entity] = await self._contact_names(entity, ids)
+        operator_ids: set[str] = set()
+        for it in items:
+            for key in ("assigned_operator_id", "assigning_operator_id"):
+                if it.get(key):
+                    operator_ids.add(it[key])
+        operator_names: dict[str, str] = {}
+        if operator_ids:
+            op_rows = await self.db.fetch(
+                """
+                SELECT id,
+                       COALESCE(NULLIF(TRIM(COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')), ''), username) AS name
+                FROM operators
+                WHERE id = ANY($1::TEXT[]) AND organization_id = $2
+                """,
+                list(operator_ids), org,
+            )
+            operator_names = {r["id"]: r["name"] for r in op_rows}
+        for it in items:
+            info = names_by_domain.get(it["contact_type"], {}).get(it["contact_id"], {})
+            it["contact_name"] = info.get("name")
+            it["contact_phone"] = info.get("phone")
+            it["owner_operator_id"] = it.get("relationship_owner_id")
+            it["assigned_operator_name"] = operator_names.get(it.get("assigned_operator_id"))
+            it["assigning_operator_name"] = operator_names.get(it.get("assigning_operator_id"))
+
     async def list_commitments(
         self,
         current_user: dict[str, Any],
@@ -1776,13 +1874,30 @@ class CommitmentService:
             raise CommitmentValidationError("Unsupported commitment status filter.")
         tz_name = await _organization_timezone(self.db, org)
         _start_today, end_today = _local_day_bounds(now_dt, tz_name)
+        include_deal_only = (
+            domain is None
+            and contact_type is None
+            and "lead" not in allowed
+        )
+        if domain is None and contact_type is None and "lead" in allowed:
+            # The full lead source already carries authorized deal commitments.
+            include_deal_only = False
+        sources, errors = await self._gather_sources(
+            allowed=allowed,
+            entities=entities,
+            include_deal_only=include_deal_only,
+            org=org,
+            target=target,
+            now_dt=now_dt,
+        )
+        seen: set[str] = set()
         items: list[dict[str, Any]] = []
-        for entity in entities:
-            raw = await collect_operator_commitments(
-                self.db, entity=entity, organization_id=org,
-                operator_id=target, now=now_dt, include_beyond_horizon=True,
-            )
+        for _bucket, raw in sources:
             for c in raw:
+                commitment_id = str(c.get("commitment_id") or "")
+                if commitment_id in seen:
+                    continue
+                seen.add(commitment_id)
                 if contact_type and c["contact_type"] != normalize_domain(contact_type):
                     continue
                 if contact_id and c["contact_id"] != contact_id:
@@ -1814,42 +1929,17 @@ class CommitmentService:
         pages = max(1, math.ceil(total / per_page)) if total else 0
         start = (page - 1) * per_page
         page_items = items[start:start + per_page]
-        # Hydrate contact identity for the page only (authorization already
-        # held at source collection; contact name is within allowed domains).
-        names_by_domain: dict[str, dict[str, dict[str, Any]]] = {}
-        for entity in {it["contact_type"] for it in page_items}:
-            ids = {it["contact_id"] for it in page_items if it["contact_type"] == entity}
-            names_by_domain[entity] = await self._contact_names(entity, ids)
-        operator_ids: set[str] = set()
-        for it in page_items:
-            for key in ("assigned_operator_id", "assigning_operator_id"):
-                if it.get(key):
-                    operator_ids.add(it[key])
-        operator_names: dict[str, str] = {}
-        if operator_ids:
-            op_rows = await self.db.fetch(
-                """
-                SELECT id,
-                       COALESCE(NULLIF(TRIM(COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')), ''), username) AS name
-                FROM operators
-                WHERE id = ANY($1::TEXT[]) AND organization_id = $2
-                """,
-                list(operator_ids), org,
-            )
-            operator_names = {r["id"]: r["name"] for r in op_rows}
-        for it in page_items:
-            info = names_by_domain.get(it["contact_type"], {}).get(it["contact_id"], {})
-            it["contact_name"] = info.get("name")
-            it["contact_phone"] = info.get("phone")
-            it["owner_operator_id"] = it.get("relationship_owner_id")
-            it["assigned_operator_name"] = operator_names.get(it.get("assigned_operator_id"))
-            it["assigning_operator_name"] = operator_names.get(it.get("assigning_operator_id"))
+        await self._hydrate_page_items(page_items, allowed=allowed, org=org)
         return {
             "items": page_items,
             "total": total,
             "page": page,
             "per_page": per_page,
             "pages": pages,
+            "timezone": tz_name,
+            "domains": allowed,
+            "includes_deal_commitments": include_deal_only or "lead" in allowed,
+            "errors": errors,
         }
 
     async def summary(
@@ -1864,35 +1954,54 @@ class CommitmentService:
         now_dt = _now()
         tz_name = await _organization_timezone(self.db, org)
         start_today, end_today = _local_day_bounds(now_dt, tz_name)
+        include_deal_only = "lead" not in allowed
+        sources, errors = await self._gather_sources(
+            allowed=allowed,
+            entities=allowed,
+            include_deal_only=include_deal_only,
+            org=org,
+            target=target,
+            now_dt=now_dt,
+        )
         seen: set[str] = set()
         due_today = 0
         overdue = 0
         total_open = 0
         by_domain: dict[str, dict[str, int]] = {}
-        for entity in allowed:
-            raw = await collect_operator_commitments(
-                self.db, entity=entity, organization_id=org,
-                operator_id=target, now=now_dt, include_beyond_horizon=True,
-            )
+        preview_candidates: list[dict[str, Any]] = []
+        for bucket, raw in sources:
             d_due = 0
             d_over = 0
             for c in raw:
-                if c["commitment_id"] in seen:
+                commitment_id = str(c.get("commitment_id") or "")
+                if commitment_id in seen:
                     continue
-                seen.add(c["commitment_id"])
-                deadline = _parse_dt(c.get("deadline"))
-                immediate = bool(c.get("immediate"))
+                seen.add(commitment_id)
                 total_open += 1
-                if immediate:
+                item = self._serialize_item(c, now_dt, end_today)
+                if item["due_today"]:
                     due_today += 1
                     d_due += 1
-                elif deadline and deadline < now_dt:
+                    preview_candidates.append(item)
+                elif item["overdue"]:
                     overdue += 1
                     d_over += 1
-                elif deadline and deadline < end_today:
-                    due_today += 1
-                    d_due += 1
-            by_domain[entity] = {"due_today": d_due, "overdue": d_over}
+                    preview_candidates.append(item)
+            by_domain[bucket] = {"due_today": d_due, "overdue": d_over}
+        deadline_key = lambda it: (
+            _parse_dt(it.get("deadline")) or datetime.max.replace(tzinfo=timezone.utc),
+            it.get("commitment_id") or "",
+        )
+        overdue_preview = sorted(
+            (it for it in preview_candidates if it["overdue"]),
+            key=deadline_key,
+        )[:4]
+        due_today_preview = sorted(
+            (it for it in preview_candidates if not it["overdue"]),
+            key=deadline_key,
+        )[:4]
+        preview = overdue_preview + due_today_preview
+        await self._hydrate_page_items(preview, allowed=allowed, org=org)
         return {
             "operator_id": target,
             "generated_at": now_dt.isoformat(),
@@ -1906,6 +2015,9 @@ class CommitmentService:
             "total_open": total_open,
             "by_domain": by_domain,
             "domains": allowed,
+            "includes_deal_commitments": include_deal_only or "lead" in allowed,
+            "preview": preview,
+            "errors": errors,
         }
 
 _UNSET = object()

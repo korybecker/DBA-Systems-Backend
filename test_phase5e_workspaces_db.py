@@ -399,6 +399,7 @@ def test_financial_correction_and_task_only_workspace_contracts(monkeypatch):
             }
             assert _personal_modules(context) == [
                 "personal.calendar",
+                "personal.commitments",
                 "transaction_coordination.tasks",
             ]
             assert context["primary_workspace_key"] is None
@@ -450,6 +451,7 @@ def test_capability_only_disposition_and_coordination_contexts_and_flag_dependen
             ]
             assert _personal_modules(context) == [
                 "personal.calendar",
+                "personal.commitments",
                 "personal.deal_handoffs",
             ]
             assert context["primary_workspace_key"] == "dispositions"
@@ -479,6 +481,7 @@ def test_capability_only_disposition_and_coordination_contexts_and_flag_dependen
             }
             assert _personal_modules(context) == [
                 "personal.calendar",
+                "personal.commitments",
                 "personal.deal_handoffs",
                 "transaction_coordination.tasks",
             ]

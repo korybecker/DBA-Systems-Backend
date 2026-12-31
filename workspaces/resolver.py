@@ -131,7 +131,19 @@ def _available_module_keys(
 
     available = {
         MODULE_PERSONAL_CALENDAR: True,
-        MODULE_PERSONAL_COMMITMENTS: has_any_domain,
+        # Capability-only and task-only deal participants retain their
+        # authorized departmental deal/transaction task commitments without
+        # receiving contact-domain (prospect/agent/buyer) directory access.
+        MODULE_PERSONAL_COMMITMENTS: has_any_domain
+        or (
+            deal_workflow
+            and (
+                is_admin
+                or can_manage_dispositions
+                or can_coordinate
+                or has_task_responsibility
+            )
+        ),
         MODULE_PERSONAL_AGENT_WORK: flags.work_queues and has_agent,
         MODULE_PERSONAL_SELLER_WORK: flags.work_queues and has_prospect,
         MODULE_PERSONAL_BUYER_WORK: flags.work_queues and has_buyer,
