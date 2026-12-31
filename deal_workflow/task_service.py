@@ -51,6 +51,8 @@ from deal_workflow.service import (
     DealWorkflowValidation,
 )
 from deals.closing import closing_prerequisites
+from deals.ownership import effective_task_owner_sql
+from deals.permissions import has_deal_domain_access, resolve_deal_scope
 from deals.service import (
     _deal_context,
     _insert_deal_event,
@@ -102,20 +104,17 @@ def _status_rowcount(result: Any) -> int:
 async def _effective_task_operator(conn, task: dict) -> Optional[str]:
     if task.get("responsible_operator_id"):
         return task.get("responsible_operator_id")
+    task_owner = effective_task_owner_sql("t", "l", "a", "ddr", "tdr")
     row = await conn.fetchrow(
-        """
-        SELECT COALESCE(
-                 t.responsible_operator_id,
-                 CASE t.responsible_department
-                   WHEN 'acquisitions' THEN COALESCE(l.opportunity_owner_operator_id, l.assigned_representative_id)
-                   ELSE dr.operator_id
-                 END
-               ) AS operator_id
+        f"""
+        SELECT ({task_owner}) AS operator_id
         FROM deal_tasks t
-        JOIN deals d ON d.id = t.deal_id AND d.organization_id = t.organization_id
         JOIN leads l ON l.id = t.lead_id AND l.organization_id = t.organization_id
-        LEFT JOIN deal_responsibilities dr
-          ON dr.deal_id = t.deal_id AND dr.department = t.responsible_department
+        LEFT JOIN agents a ON a.id = l.agent_id AND a.deleted_at IS NULL
+        LEFT JOIN deal_responsibilities ddr
+          ON ddr.deal_id = t.deal_id AND ddr.department = 'dispositions'
+        LEFT JOIN deal_responsibilities tdr
+          ON tdr.deal_id = t.deal_id AND tdr.department = 'transaction_coordination'
         WHERE t.id = $1
         """,
         task.get("id"),
@@ -249,7 +248,9 @@ class TransactionTaskService:
         is_disp_collab = bool(actor.get("id") in set(context.get("collaborator_ids") or []))
         is_acq_owner = bool(
             actor.get("id") in {
-                context.get("lead_owner_id"), context.get("lead_opportunity_owner_id")
+                context.get("lead_owner_id"),
+                context.get("lead_opportunity_owner_id"),
+                context.get("effective_acquisition_owner_id"),
             }
         )
         can_manage = bool(is_admin or is_scoped_manager or is_tc_owner)
@@ -485,6 +486,273 @@ class TransactionTaskService:
                 ),
                 "task_types": list(TASK_TYPES),
                 "responsible_departments": list(TASK_RESPONSIBLE_DEPARTMENTS),
+            }
+
+    async def list_tasks(
+        self,
+        current_user: dict,
+        *,
+        status_filter: Optional[str] = "open",
+        department: Optional[str] = None,
+        scope_mode: str = "mine",
+        page: int = 1,
+        per_page: int = 25,
+    ) -> dict:
+        status_filter = (status_filter or "open").strip().lower()
+        allowed_statuses = set(TASK_STATUSES) | {
+            "open",
+            "overdue",
+            "due_today",
+            "upcoming",
+            "all",
+        }
+        if status_filter not in allowed_statuses:
+            raise DealWorkflowValidation("Unknown task status filter.")
+        if department is not None:
+            department = str(department).strip().lower()
+            if department not in TASK_RESPONSIBLE_DEPARTMENTS:
+                raise DealWorkflowValidation("Unknown responsible department filter.")
+        if scope_mode not in ("mine", "team", "company"):
+            raise DealWorkflowValidation("Unknown task scope filter.")
+        page = max(1, int(page or 1))
+        per_page = max(1, min(100, int(per_page or 25)))
+
+        async with transaction(self.db) as conn:
+            actor = await self.wf._require_actor(conn, current_user)
+            actor_id = actor["id"]
+            organization_id = actor["organization_id"]
+            role = actor.get("role")
+
+            owner_ids: Optional[list[str]] = None
+            if scope_mode == "team":
+                if role != "manager":
+                    raise DealWorkflowForbidden(
+                        "Team task scope is available to managers."
+                    )
+                scope = await resolve_deal_scope(
+                    conn, self.wf._scope_user(actor, current_user)
+                )
+                if not has_deal_domain_access(scope):
+                    raise DealWorkflowForbidden(
+                        "Team task scope requires deal-domain access."
+                    )
+                owner_ids = list(scope.get("scope_ids") or [])
+            elif scope_mode == "company" and role != "admin":
+                raise DealWorkflowForbidden(
+                    "Company task scope is available to administrators."
+                )
+
+            tz_name = await self._timezone_name(conn, organization_id)
+            now_dt = datetime.now(timezone.utc)
+            local_now = now_dt.astimezone(ZoneInfo(tz_name))
+            day_start = datetime.combine(
+                local_now.date(), time.min, tzinfo=ZoneInfo(tz_name)
+            ).astimezone(timezone.utc)
+            day_end = day_start + timedelta(days=1)
+            now_iso = now_dt.isoformat()
+            day_start_iso = day_start.isoformat()
+            day_end_iso = day_end.isoformat()
+
+            task_owner = effective_task_owner_sql("t", "l", "a", "ddr", "tdr")
+            base_params: list[Any] = [organization_id]
+            where = ["t.organization_id = $1"]
+            if scope_mode == "mine":
+                base_params.append(actor_id)
+                where.append(f"({task_owner}) = ${len(base_params)}")
+            elif scope_mode == "team":
+                base_params.append(owner_ids or [])
+                where.append(
+                    f"({task_owner}) = ANY(${len(base_params)}::TEXT[])"
+                )
+            if department:
+                base_params.append(department)
+                where.append(f"t.responsible_department = ${len(base_params)}")
+
+            cte = f"""
+                WITH scoped_tasks AS (
+                    SELECT t.*,
+                           d.stage AS deal_stage,
+                           d.transaction_type,
+                           l.address AS lead_address,
+                           l.city AS lead_city,
+                           l.state AS lead_state,
+                           ({task_owner}) AS effective_responsible_operator_id,
+                           {_OPERATOR_NAME_SQL.format(a='eop')}
+                               AS effective_responsible_operator_name,
+                           {_OPERATOR_NAME_SQL.format(a='rop')}
+                               AS responsible_operator_name
+                    FROM deal_tasks t
+                    JOIN deals d
+                      ON d.id = t.deal_id AND d.organization_id = t.organization_id
+                    JOIN leads l
+                      ON l.id = t.lead_id AND l.organization_id = t.organization_id
+                    LEFT JOIN agents a
+                      ON a.id = l.agent_id AND a.deleted_at IS NULL
+                    LEFT JOIN deal_responsibilities ddr
+                      ON ddr.deal_id = t.deal_id AND ddr.department = 'dispositions'
+                    LEFT JOIN deal_responsibilities tdr
+                      ON tdr.deal_id = t.deal_id
+                     AND tdr.department = 'transaction_coordination'
+                    LEFT JOIN operators eop ON eop.id = ({task_owner})
+                    LEFT JOIN operators rop ON rop.id = t.responsible_operator_id
+                    WHERE {' AND '.join(where)}
+                )
+            """
+            count_params = [*base_params, now_dt, day_start, day_end]
+            now_param = len(base_params) + 1
+            day_start_param = len(base_params) + 2
+            day_end_param = len(base_params) + 3
+            count_row = await conn.fetchrow(
+                f"""
+                {cte}
+                SELECT COUNT(*) AS all_total,
+                       COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+                       COUNT(*) FILTER (WHERE status = 'completed') AS completed,
+                       COUNT(*) FILTER (WHERE status = 'waived') AS waived,
+                       COUNT(*) FILTER (WHERE status = 'failed') AS failed,
+                       COUNT(*) FILTER (WHERE status = 'canceled') AS canceled,
+                       COUNT(*) FILTER (
+                           WHERE status = 'pending'
+                             AND NULLIF(due_at, '')::TIMESTAMPTZ < ${now_param}
+                       ) AS overdue,
+                       COUNT(*) FILTER (
+                           WHERE status = 'pending'
+                             AND NULLIF(due_at, '')::TIMESTAMPTZ >= ${day_start_param}
+                             AND NULLIF(due_at, '')::TIMESTAMPTZ < ${day_end_param}
+                       ) AS due_today,
+                       COUNT(*) FILTER (
+                           WHERE status = 'pending'
+                             AND NULLIF(due_at, '')::TIMESTAMPTZ >= ${now_param}
+                       ) AS upcoming
+                FROM scoped_tasks
+                """,
+                *count_params,
+            )
+            counts_raw = dict(count_row) if count_row else {}
+            counts = {
+                "all": int(counts_raw.get("all_total") or 0),
+                "pending": int(counts_raw.get("pending") or 0),
+                "completed": int(counts_raw.get("completed") or 0),
+                "waived": int(counts_raw.get("waived") or 0),
+                "failed": int(counts_raw.get("failed") or 0),
+                "canceled": int(counts_raw.get("canceled") or 0),
+                "overdue": int(counts_raw.get("overdue") or 0),
+                "due_today": int(counts_raw.get("due_today") or 0),
+                "upcoming": int(counts_raw.get("upcoming") or 0),
+            }
+            if status_filter == "all":
+                total = counts["all"]
+            elif status_filter in ("open", "pending"):
+                total = counts["pending"]
+            else:
+                total = counts[status_filter]
+
+            item_params = list(base_params)
+            status_where = ""
+            if status_filter in ("open", "pending"):
+                status_where = "WHERE status = 'pending'"
+            elif status_filter in TASK_STATUSES:
+                item_params.append(status_filter)
+                status_where = f"WHERE status = ${len(item_params)}"
+            elif status_filter == "overdue":
+                item_params.append(now_dt)
+                status_where = (
+                    "WHERE status = 'pending' "
+                    f"AND NULLIF(due_at, '')::TIMESTAMPTZ < ${len(item_params)}"
+                )
+            elif status_filter == "due_today":
+                item_params.extend([day_start, day_end])
+                status_where = (
+                    "WHERE status = 'pending' "
+                    f"AND NULLIF(due_at, '')::TIMESTAMPTZ >= ${len(item_params) - 1} "
+                    f"AND NULLIF(due_at, '')::TIMESTAMPTZ < ${len(item_params)}"
+                )
+            elif status_filter == "upcoming":
+                item_params.append(now_dt)
+                status_where = (
+                    "WHERE status = 'pending' "
+                    f"AND NULLIF(due_at, '')::TIMESTAMPTZ >= ${len(item_params)}"
+                )
+            limit_param = len(item_params) + 1
+            offset_param = len(item_params) + 2
+            rows = await conn.fetch(
+                f"""
+                {cte}
+                SELECT * FROM scoped_tasks
+                {status_where}
+                ORDER BY
+                    CASE WHEN status = 'pending' THEN 0 ELSE 1 END,
+                    CASE WHEN due_at IS NULL OR due_at = '' THEN 1 ELSE 0 END,
+                    NULLIF(due_at, '')::TIMESTAMPTZ ASC NULLS LAST,
+                    created_at DESC,
+                    id DESC
+                LIMIT ${limit_param} OFFSET ${offset_param}
+                """,
+                *item_params,
+                per_page,
+                (page - 1) * per_page,
+            )
+            tasks = []
+            for raw in rows:
+                row = dict(raw)
+                due_dt = _parse_iso(row.get("due_at"))
+                overdue = bool(
+                    row.get("status") in TASK_OPEN_STATUSES
+                    and due_dt is not None
+                    and due_dt < now_dt
+                )
+                task_id = row.get("id")
+                deal_id = row.get("deal_id")
+                lead_id = row.get("lead_id")
+                effective_operator_id = row.get("effective_responsible_operator_id")
+                tasks.append({
+                    "id": task_id,
+                    "deal_id": deal_id,
+                    "lead_id": lead_id,
+                    "task_type": row.get("task_type"),
+                    "title": row.get("title"),
+                    "description": row.get("description"),
+                    "responsible_department": row.get("responsible_department"),
+                    "responsible_operator_id": row.get("responsible_operator_id"),
+                    "responsible_operator_name": row.get("responsible_operator_name"),
+                    "effective_responsible_operator_id": effective_operator_id,
+                    "effective_responsible_operator_name": row.get(
+                        "effective_responsible_operator_name"
+                    ),
+                    "due_at": row.get("due_at"),
+                    "status": row.get("status"),
+                    "is_overdue": overdue,
+                    "completion_evidence": row.get("completion_evidence"),
+                    "completion_notes": row.get("completion_notes"),
+                    "completed_at": row.get("completed_at"),
+                    "completed_by_operator_id": row.get("completed_by_operator_id"),
+                    "waived_at": row.get("waived_at"),
+                    "waived_by_operator_id": row.get("waived_by_operator_id"),
+                    "waiver_reason": row.get("waiver_reason"),
+                    "failed_at": row.get("failed_at"),
+                    "canceled_at": row.get("canceled_at"),
+                    "created_at": row.get("created_at"),
+                    "updated_at": row.get("updated_at"),
+                    "deal_stage": row.get("deal_stage"),
+                    "transaction_type": row.get("transaction_type"),
+                    "lead_address": row.get("lead_address"),
+                    "lead_city": row.get("lead_city"),
+                    "lead_state": row.get("lead_state"),
+                    "is_responsible": str(effective_operator_id or "") == str(actor_id),
+                    "href": f"/leads/{lead_id}?deal={deal_id}&task={task_id}",
+                })
+            return {
+                "tasks": tasks,
+                "total": total,
+                "page": page,
+                "per_page": per_page,
+                "pages": max(1, (total + per_page - 1) // per_page),
+                "scope": scope_mode,
+                "status": status_filter,
+                "department": department,
+                "organization_timezone": tz_name,
+                "server_time": now_iso,
+                "counts": counts,
             }
 
     async def get_task(self, deal_id: str, task_id: str, current_user: dict) -> dict:

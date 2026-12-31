@@ -157,6 +157,7 @@ def test_direct_to_agent_workspace_without_prospect_directory_access():
     assert workspaces["acquisitions"] == [
         MODULE_ACQ_DIRECT_TO_AGENT,
         MODULE_ACQ_OFFERS,
+        MODULE_ACQ_RELEASE,
     ]
     assert _module_href(context, "acquisitions", MODULE_ACQ_OFFERS) == "/agents"
     assert context["primary_workspace_key"] == "acquisitions"
@@ -180,6 +181,7 @@ def test_direct_to_agent_workspace_without_prospect_directory_access():
         MODULE_ACQ_DIRECT_TO_AGENT,
         MODULE_ACQ_OFFERS,
         MODULE_ACQ_CONTRACTS,
+        MODULE_ACQ_RELEASE,
     ]
     assert _module_href(official_context, "acquisitions", MODULE_ACQ_CONTRACTS) == "/agents"
 
@@ -189,7 +191,8 @@ def test_direct_to_agent_workspace_without_prospect_directory_access():
         flags=_flags(),
     )
     assert _workspace_modules(outreach_only)["acquisitions"] == [
-        MODULE_ACQ_DIRECT_TO_AGENT
+        MODULE_ACQ_DIRECT_TO_AGENT,
+        MODULE_ACQ_RELEASE,
     ]
 
 
@@ -441,7 +444,8 @@ def test_dependent_feature_flags_remove_unusable_modules():
         "personal.commitments",
     ]
     assert _workspace_modules(no_queues)["acquisitions"] == [
-        MODULE_ACQ_DIRECT_TO_AGENT
+        MODULE_ACQ_DIRECT_TO_AGENT,
+        MODULE_ACQ_RELEASE,
     ]
 
     buyer = _user(buyer=True)

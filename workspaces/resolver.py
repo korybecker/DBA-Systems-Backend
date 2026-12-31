@@ -54,19 +54,6 @@ from workspaces.catalog import (
 
 DEFAULT_ROUTE = "/dashboard"
 
-_PHASE5D_CAPABILITY_KEYS = (
-    "can_manage_dispositions",
-    "can_prepare_buyer_marketing",
-    "can_approve_buyer_marketing",
-    "can_dispatch_assignment_agreements",
-    "can_execute_assignment",
-    "can_coordinate_transactions",
-    "can_close_transactions",
-    "can_view_deal_financials",
-    "can_manage_deal_financials",
-    "can_manage_deal_corrections",
-)
-
 _DISPOSITION_OPERATIONAL_CAPABILITY_KEYS = (
     "can_manage_dispositions",
     "can_prepare_buyer_marketing",
@@ -125,9 +112,6 @@ def _available_module_keys(
     can_coordinate = bool(current_user.get("can_coordinate_transactions"))
     can_close = bool(current_user.get("can_close_transactions"))
 
-    any_phase5d_capability = any(
-        bool(current_user.get(key)) for key in _PHASE5D_CAPABILITY_KEYS
-    )
     disposition_operational_capability = any(
         bool(current_user.get(key))
         for key in _DISPOSITION_OPERATIONAL_CAPABILITY_KEYS
@@ -146,8 +130,7 @@ def _available_module_keys(
         MODULE_ACQ_HANDOFFS: has_prospect,
         MODULE_ACQ_OFFERS: has_acquisition_domain and can_offer,
         MODULE_ACQ_CONTRACTS: has_acquisition_domain and can_contract,
-        MODULE_ACQ_RELEASE: deal_workflow
-        and (has_prospect or (has_agent and any_phase5d_capability)),
+        MODULE_ACQ_RELEASE: deal_workflow and (has_prospect or has_agent),
         MODULE_DISPO_BUYER_RELATIONSHIPS: has_buyer,
         MODULE_DISPO_DEALS: flags.phase4
         and (

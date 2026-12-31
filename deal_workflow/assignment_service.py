@@ -59,6 +59,7 @@ from deal_workflow.service import (
     DealWorkflowService,
     DealWorkflowValidation,
 )
+from deals.permissions import redact_deal_metadata
 from deals.service import _deal_context, _insert_deal_event
 
 ASSIGNMENT_TEMPLATE_KEY = "assignment_agreement"
@@ -2452,7 +2453,7 @@ class AssignmentDispositionService:
 
     # -- Overview / read surface ------------------------------------------
     async def _agreement_public(
-        self, conn: Any, agreement: dict, deal: dict
+        self, conn: Any, agreement: dict, deal: dict, *, perms: Any = None
     ) -> dict:
         buyer = None
         if agreement.get("buyer_id"):
@@ -2480,13 +2481,18 @@ class AssignmentDispositionService:
                 provider_response = json.loads(agreement["provider_response_json"])
             except Exception:
                 provider_response = None
+        buyer_visible = perms is None or bool(perms.can_view_buyer_details)
+        if provider_response is not None and perms is not None:
+            provider_response = redact_deal_metadata(provider_response, perms)
+        if perms is not None and not perms.can_view_buyer_details:
+            provider_response = None
         return {
             "id": agreement.get("id"),
             "deal_id": agreement.get("deal_id"),
             "lead_id": agreement.get("lead_id"),
-            "buyer_id": agreement.get("buyer_id"),
-            "buyer_name": buyer.get("full_name") if buyer else None,
-            "buyer_email": buyer.get("email") if buyer else None,
+            "buyer_id": agreement.get("buyer_id") if buyer_visible else None,
+            "buyer_name": buyer.get("full_name") if buyer and buyer_visible else None,
+            "buyer_email": buyer.get("email") if buyer and buyer_visible else None,
             "source_type": agreement.get("source_type"),
             "status": agreement.get("status"),
             "document_id": agreement.get("document_id"),
@@ -2501,7 +2507,9 @@ class AssignmentDispositionService:
             "executed_at": agreement.get("executed_at"),
             "execution_evidence": agreement.get("execution_evidence"),
             "execution_source": agreement.get("execution_source"),
-            "execution_notes": agreement.get("execution_notes"),
+            "execution_notes": (
+                agreement.get("execution_notes") if buyer_visible else None
+            ),
             "execution_recorded_at": agreement.get("execution_recorded_at"),
             "execution_applied": bool(agreement.get("execution_applied")),
             "execution_applied_at": agreement.get("execution_applied_at"),
@@ -2538,7 +2546,8 @@ class AssignmentDispositionService:
             deal["id"], deal["organization_id"],
         )
         agreements = [
-            await self._agreement_public(conn, dict(r), deal) for r in agreement_rows
+            await self._agreement_public(conn, dict(r), deal, perms=perms)
+            for r in agreement_rows
         ]
         engagement_rows = await conn.fetch(
             """
@@ -2555,7 +2564,7 @@ class AssignmentDispositionService:
             item = dict(er)
             engagements_payload.append({
                 "id": item.get("id"),
-                "buyer_id": item.get("buyer_id"),
+                "buyer_id": item.get("buyer_id") if perms.can_view_buyer_details else None,
                 "buyer_name": item.get("buyer_name") if perms.can_view_buyer_details else None,
                 "buyer_email": item.get("buyer_email") if perms.can_view_buyer_details else None,
                 "status": item.get("status"),
@@ -2599,8 +2608,12 @@ class AssignmentDispositionService:
         history = []
         for r in history_rows:
             item = dict(r)
+            if not perms.can_view_buyer_details:
+                item["buyer_id"] = None
             try:
-                item["metadata"] = json.loads(item.pop("metadata_json") or "{}")
+                item["metadata"] = redact_deal_metadata(
+                    json.loads(item.pop("metadata_json") or "{}"), perms
+                )
             except Exception:
                 item["metadata"] = {}
             history.append(item)
@@ -2630,7 +2643,7 @@ class AssignmentDispositionService:
                 "next_follow_up_at": engagement.get("next_follow_up_at") if engagement else None,
             }
         elif resolved["buyer_id"]:
-            selected_buyer_payload = {"id": resolved["buyer_id"], "restricted": True}
+            selected_buyer_payload = {"restricted": True}
         return {
             "deal_id": deal["id"],
             "lead_id": deal["lead_id"],

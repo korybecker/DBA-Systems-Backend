@@ -29,6 +29,7 @@ from typing import Any, Optional
 
 from core.db import transaction
 from core.deps import get_scoped_operator_ids
+from core.feature_flags import phase5e_enabled
 from core.training import is_training_restricted
 from deal_workflow.constants import (
     RESPONSIBILITY_DEPARTMENTS,
@@ -49,8 +50,10 @@ from deal_workflow.readiness import (
     release_blockers,
     valid_iso_timestamp,
 )
+from deals.ownership import acquisition_owner_sql
 from deals.permissions import (
     DealPermission,
+    deal_involvement,
     permissions_for_scope,
     resolve_deal_scope,
 )
@@ -375,23 +378,9 @@ class DealWorkflowService:
         if actor.get("role") != "manager":
             return False
         scoped = set(await self._team_scope_ids(actor, current_user, executor) or [])
-        involved = {
-            v for v in (
-                context.get("lead_owner_id"),
-                context.get("lead_opportunity_owner_id"),
-                context.get("created_by_operator_id"),
-                context.get("updated_by_operator_id"),
-                context.get("closing_coordinator_operator_id"),
-                context.get("assignment_buyer_owner_id"),
-                context.get("disposition_owner_id"),
-                context.get("tc_owner_id"),
-                deal.get("closing_coordinator_operator_id"),
-            ) if v
-        }
-        involved |= set(context.get("contributor_ids") or [])
-        involved |= set(context.get("collaborator_ids") or [])
-        involved |= set(context.get("engagement_creator_ids") or [])
-        involved |= set(context.get("assignment_performer_ids") or [])
+        involved = deal_involvement(context)
+        if deal.get("closing_coordinator_operator_id"):
+            involved.add(str(deal["closing_coordinator_operator_id"]))
         return bool(involved & scoped)
 
     # ── Deal / context / permission helpers ───────────────────────────────
@@ -400,7 +389,7 @@ class DealWorkflowService:
     ) -> dict:
         lock = " FOR UPDATE OF d" if for_update else ""
         row = await executor.fetchrow(
-            """
+            f"""
             SELECT d.*, d.id AS deal_id,
                    l.address AS lead_address, l.owner_name AS lead_owner_name,
                    l.city AS lead_city, l.state AS lead_state,
@@ -409,11 +398,13 @@ class DealWorkflowService:
                    l.offer_price AS lead_offer_price_cents,
                    l.assigned_representative_id AS lead_owner_id,
                    l.opportunity_owner_operator_id AS lead_opportunity_owner_id,
+                   {acquisition_owner_sql('l', 'a')} AS effective_acquisition_owner_id,
                    b.full_name AS assignment_buyer_name,
                    b.assigned_representative_id AS assignment_buyer_owner_id,
                    TRIM(COALESCE(oc.first_name, '') || ' ' || COALESCE(oc.last_name, '')) AS closing_coordinator_name
             FROM deals d
             JOIN leads l ON l.id = d.lead_id AND l.deleted_at IS NULL
+            LEFT JOIN agents a ON a.id = l.agent_id AND a.deleted_at IS NULL
             LEFT JOIN buyers b ON b.id = d.assignment_buyer_id
             LEFT JOIN operators oc ON oc.id = d.closing_coordinator_operator_id
             WHERE d.id = $1 AND d.organization_id = $2
@@ -733,6 +724,11 @@ class DealWorkflowService:
             return True
         if context.get("lead_opportunity_owner_id") == actor.get("id"):
             return True
+        if (
+            phase5e_enabled()
+            and context.get("effective_acquisition_owner_id") == actor.get("id")
+        ):
+            return True
         return await self._is_manager_in_deal_scope(executor, actor, current_user, context, deal)
 
     async def _release_readiness_payload(self, conn, deal: dict, actor: dict, current_user: dict) -> dict:
@@ -794,7 +790,12 @@ class DealWorkflowService:
             "address": deal_row.get("lead_address"),
             "stage": deal_row.get("stage"),
             "transaction_type": deal_row.get("transaction_type"),
-            "acquisition_price_cents": effective_acquisition_price_cents(deal_row),
+            "acquisition_price_cents": (
+                effective_acquisition_price_cents(deal_row)
+                if perms.can_view_acquisition_price
+                else None
+            ),
+            "acquisition_price_restricted": not perms.can_view_acquisition_price,
             "contract_executed": contract_executed(deal_row),
             "contract_signed_at": deal_row.get("contract_signed_at"),
             "evidence": evidence,
@@ -1111,7 +1112,11 @@ class DealWorkflowService:
                     )
                     if not existing_resp and not existing_pending:
                         queue_id = str(uuid.uuid4())
-                        from_id = context.get("lead_opportunity_owner_id") or actor["id"]
+                        from_id = (
+                            context.get("effective_acquisition_owner_id")
+                            if phase5e_enabled()
+                            else None
+                        ) or context.get("lead_opportunity_owner_id") or actor["id"]
                         await conn.execute(
                             """
                             INSERT INTO deal_handoffs (
@@ -1211,7 +1216,11 @@ class DealWorkflowService:
                 "ready_for_dispositions_at": deal.get("ready_for_dispositions_at"),
                 "ready_for_marketing_at": deal.get("ready_for_marketing_at"),
                 "closing_coordinator_operator_id": deal.get("closing_coordinator_operator_id"),
-                "acquisition_owner_operator_id": deal.get("lead_opportunity_owner_id"),
+                "acquisition_owner_operator_id": (
+                    deal.get("effective_acquisition_owner_id")
+                    if phase5e_enabled()
+                    else deal.get("lead_opportunity_owner_id")
+                ) or deal.get("lead_opportunity_owner_id"),
                 "relationship_owner_operator_id": deal.get("lead_owner_id"),
                 "responsibilities": responsibilities,
                 "handoffs": handoffs,

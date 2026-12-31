@@ -228,7 +228,8 @@ def test_agent_only_workspace_and_independent_offer_contract_capabilities(monkey
             context = await _get_context(conn, user)
             assert list(_workspace_modules(context)) == ["acquisitions"]
             assert _workspace_modules(context)["acquisitions"] == [
-                "acquisitions.direct_to_agent"
+                "acquisitions.direct_to_agent",
+                "acquisitions.release",
             ]
             assert _personal_modules(context) == [
                 "personal.calendar",
@@ -246,7 +247,9 @@ def test_agent_only_workspace_and_independent_offer_contract_capabilities(monkey
             assert _workspace_modules(context)["acquisitions"] == [
                 "acquisitions.direct_to_agent",
                 "acquisitions.offers",
+                "acquisitions.release",
             ]
+            assert "acquisitions.contracts" not in _workspace_modules(context)["acquisitions"]
             assert _module_href(context, "acquisitions", "acquisitions.offers") == "/agents"
 
             await conn.execute(
@@ -259,6 +262,7 @@ def test_agent_only_workspace_and_independent_offer_contract_capabilities(monkey
                 "acquisitions.direct_to_agent",
                 "acquisitions.offers",
                 "acquisitions.contracts",
+                "acquisitions.release",
             ]
             assert _module_href(context, "acquisitions", "acquisitions.contracts") == "/agents"
             assert "acquisitions.direct_to_seller" not in _workspace_modules(context)[

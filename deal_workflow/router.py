@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from core.deps import get_current_user, get_db
 from core.errors import ERROR_BASE, problem
 from core.phase5d import require_phase5d
+from core.phase5e import require_phase5e
 from deal_workflow.schemas import (
     AssignmentAgreementDispatchRequest,
     AssignmentAgreementPreviewRequest,
@@ -524,6 +525,37 @@ async def renew_marketing(
     service = AssignmentDispositionService(get_db(request))
     try:
         return await service.renew_marketing(deal_id, data, current_user)
+    except DealWorkflowError as exc:
+        raise _workflow_error(exc, request.url.path) from exc
+
+
+# ---------------------------------------------------------------------------
+# Phase 5E.2 — Cross-deal transaction task projection
+# ---------------------------------------------------------------------------
+
+
+@router.get("/tasks", dependencies=[Depends(require_phase5e)])
+async def list_workspace_tasks(
+    request: Request,
+    status_filter: Optional[str] = Query("open", alias="status"),
+    department: Optional[str] = Query(None),
+    scope: str = Query("mine"),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(25, ge=1, le=100),
+    current_user: dict = Depends(get_current_user),
+):
+    from deal_workflow.task_service import TransactionTaskService
+
+    service = TransactionTaskService(get_db(request))
+    try:
+        return await service.list_tasks(
+            current_user,
+            status_filter=status_filter,
+            department=department,
+            scope_mode=scope,
+            page=page,
+            per_page=per_page,
+        )
     except DealWorkflowError as exc:
         raise _workflow_error(exc, request.url.path) from exc
 
