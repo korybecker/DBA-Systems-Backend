@@ -1190,10 +1190,219 @@ Verification for this follow-up:
   transaction task assigned to the operator, waiting 16.5s and dispatching
   window focus caused `/api/auth/me` + `/api/workspaces/context` revalidation
   and the mounted commitments module re-fetched and displayed
-  `Due today · Transaction task · Task: Investigation live responsibility task`
+  `Due today Â· Transaction task Â· Task: Investigation live responsibility task`
   without reload; deleting the task and repeating revalidation removed it.
   Clicking `Refresh access` issued `/api/auth/me`,
   `/api/workspaces/context` and `/api/commitments?status=open&page=1&per_page=25`.
   Temporary task removed; QA datasets preserved.
 - Frontend commit `8423bcc11975ec7f3b71a86b77b6f1990cdef876`; progress-record
   documentation commit follows on the same branch.
+
+---
+
+## Phase 5E.5 Acquisitions workspace and bounded 5E.4 corrections (2026-12-31)
+
+### Baseline
+
+- Backend branch `feat/phase5e-departmental-workspaces`, draft PR #118, started
+  from reviewed head `0c79ed3bb632bc02e7960b243724d8382a4cf3bf`.
+- Frontend branch `feat/phase5e-departmental-workspaces`, draft PR #119, started
+  from reviewed head `8423bcc11975ec7f3b71a86b77b6f1990cdef876`.
+- Migration head 119 (no new migrations). Local dev stack preserved with
+  `APP_ENV=test`, `DOTENV_FILE=.env.test`, `PHASE4_ENABLED=true`,
+  `PHASE5D_ENABLED=true`, `PHASE5E_ENABLED=true`, mocked integrations.
+
+### Bounded Phase 5E.4 corrections and dispositions
+
+1. **Assignment execution commitment authorization - confirmed and fixed.**
+   `commitments/service.py` selected agreement responsibility with raw
+   `COALESCE(dr.operator_id, tcr.operator_id)` from `deal_responsibilities`,
+   which let revoked-capability and inactive operators keep receiving
+   assignment execution commitments and could fall back to an ineligible TC
+   owner. The collector now resolves responsibility with the same live
+   departmental-eligibility rule used by task ownership
+   (`deals.ownership.live_department_owner_sql`): current disposition owner
+   must be active/in-organization/training-valid with live
+   `can_manage_dispositions` (or admin), with a live-eligible TC fallback
+   (`can_coordinate_transactions`); no new responsibility rows are invented,
+   no per-deal queries were added, and `deal_responsibility_history` records
+   are untouched. Commitments list and summary now evaluate buyer-detail
+   visibility per deal in batched canonical deal-context queries (live
+   `resolve_deal_scope` + `permissions_for_scope`) and strip buyer detail keys
+   from nested evidence/metadata for restricted viewers (for example a
+   manager without buyer/disposition authority). Task-only participants retain
+   only explicit task commitments; manager oversight of a direct report does
+   not grant assignment responsibility.
+   Regression file: `test_phase5e_4_corrections_db.py` covering capability
+   revocation, inactive owner, responsibility transfer with historical row
+   preservation, eligible TC fallback and precedence, task-only participation,
+   restricted/admin/manager buyer visibility in list + summary preview/evidence/
+   metadata.
+2. **Feature-flag compatibility - confirmed and fixed.** The Phase 5E.4
+   all-domain/deal-only commitment expansion (`include_deal_only`) ran in both
+   list and summary regardless of `PHASE5E_ENABLED`. Both paths now gate that
+   widened reachability on `phase5e_enabled()`, while preserving legitimate
+   Phase 5D behavior: users with existing domain access (for example prospect
+   access through the lead source) still receive authorized deal commitments
+   with the flag off. Added direct API regressions for list and summary in both
+   flag states, including capability-only versus domain-authorized users.
+3. **Session-aware unauthorized responses - confirmed and fixed.**
+   The frontend API client associated responses only with the issuing token,
+   so a delayed 401 from a superseded session could log out a newer session
+   when the token string was reused after logout/login. `lib/auth.ts` now
+   exposes the existing monotonic `getSessionGeneration()`; `api/client.ts`
+   records both token and generation per response and only logs out for a
+   current-session 401. Genuine current-session 401 logout behavior is
+   preserved. Added focused `client.session.test.ts` regression for same-token
+   logout/login; no authentication redesign.
+
+### Phase 5E.5 Acquisitions workspace implementation
+
+- Reused existing server workspace resolver/modules and canonical endpoints
+  (no parallel sources of truth, no new backend endpoints or migrations).
+  Backend catalog/resolver already gates direct-to-agent, direct-to-seller,
+  handoffs, offers, contracts, release and training isolation; 5E.5 applies
+  those authorized modules in the frontend.
+- Added `lib/acquisitions.ts`, `AcquisitionsWorkspaceContainer`,
+  `AcquisitionsWorkspacePresenter`, and wired `/workspaces/acquisitions` in
+  `WorkspaceHubRoute`. Direct-to-Agent and Direct-to-Seller are independent
+  URL-backed tracks (`?track=agent|seller`), canonicalized to an authorized
+  default (including rejecting unauthorized track params). Each track renders
+  only server-authorized modules with URL-backed canonical destinations
+  (`/agents?owner=mine`, `/leads?view=list&opportunity_owner=mine`,
+  `/work?view=acquisition_handoffs&scope=...`, `/deals?scope=mine&
+  responsibility=acquisitions`), plus its authorized personal work queue.
+  Personal operational scope is separated from managerial/company oversight
+  links derived only from the authorized `team_oversight` workspace.
+- URL-backed filter hook (`useUrlFilters`) powers `?track=`, Leads
+  (`view`, `stage`, `source`, `opportunity_owner`, `search`), Agents
+  (`owner`, `relationship`, `acquisition`, `market`, preserving `?agent=`) and
+  Deals (`stage`, `scope`, `responsibility`) with deep links, direct reloads,
+  history push, popstate restore and unrelated-param preservation. Leads list
+  hydrates filters and requests the canonical `/api/leads` params; Agents
+  owner filter requests `/api/agents?...&owner=mine`; Deals requests
+  `/api/deals?...&scope=mine&responsibility=acquisitions`.
+- Agent-only acquisition representatives can open the release module: `/deals`
+  route now admits `PHASE4`-enabled agent access when prospect/buyer access is
+  absent, and buyer-search requests are skipped when the viewer lacks buyer
+  access. Unauthorized modules are neither rendered nor fetched (route guards
+  and server-resolved modules).
+- Phase 5E-disabled compatibility preserved: with `PHASE5E_ENABLED=false`,
+  `/api/workspaces/context` returns `{enabled:false, ...}`, `/workspaces/*`
+  redirects to Dashboard, legacy navigation renders, and canonical Leads URL
+  filters still work.
+
+### Verification
+
+- Backend local targeted PostgreSQL selection: **51 passed**
+  (`test_phase5e_4_corrections_db.py`, `test_phase5e_deal_access_db.py`,
+  `test_phase5e_my_work_commitments_db.py`, `test_phase5e_workspaces.py`,
+  `test_phase5e_workspaces_db.py`, `test_phase5e_review_correction_db.py`,
+  `test_phase5e_home_seller_leads_db.py`, `test_phase5e_task_integrity_db.py`,
+  `test_phase5d_cross_system_db.py`, `test_phase5d_final_integrity_db.py`,
+  `test_phase5d_responsibilities_db.py`, `test_phase5d_release_db.py`).
+  Environment note: local `testdb` had recorded migration 119 but a stale
+  `deal_events_event_type_check` constraint missing migration-118 event types;
+  restored the intended migration-118 constraint on the local testdb before
+  rerunning (no migration file changes).
+- Frontend: `npx tsc --noEmit --pretty false` passed; `npm run test:run`
+  **113 files / 726 tests passed** (new acquisition track/module, URL filter,
+  Leads deep-link, presenter/container, session tests); `npm run build`
+  passed.
+- Focused Semgrep: new/changed backend corrections and frontend 5E.5 files
+  0 findings except the pre-existing generic dynamic-SQL warning at
+  `commitments/service.py` (unchanged shape involving fixed fragments).
+  Semgrep MCP hit a Windows cp1252 decode error on `api/client.ts` and
+  `WorkspaceHubRoute.tsx`; local Semgrep CLI (`p/owasp-top-ten`) scanned both
+  with 0 findings.
+- Playwright MCP (headed local browser, `PHASE5E_ENABLED=true` unless noted;
+  temporary QA accounts created with `phase5e5.qa.*` and removed afterward):
+  - Agent-only employee: `/workspaces/acquisitions` canonicalized to
+    `?track=agent` with only Direct to Agent + offers/contracts/release; no
+    seller/handoffs modules; workspace context/module hub made no
+    leads/agents/deals requests. `/agents?owner=mine` loaded with `owner=mine`
+    and requested `/api/agents?...&owner=mine` with no `/api/leads`;
+    `/deals?scope=mine&responsibility=acquisitions` opened with both filters
+    selected and no buyer-search request.
+  - Seller-only employee: only Direct to Seller track with handoffs/offers/
+    contracts/release, seller work queue and seller directory link; no agent
+    module. Deep link `/leads?view=list&opportunity_owner=mine&stage=Under
+    Contract` requested canonical filters, survived reload, changed to
+    `opportunity_owner=unassigned` with URL update, and browser Back restored
+    the prior URL/state; stage search param remained in URL.
+  - Appointment setter (seller + draft offers, no official offers): seller
+    track showed offers but not contracts; no agent track.
+  - Full-cycle representative (both domains + offer capabilities): both track
+    tabs rendered; clicking Direct to Seller updated URL to `?track=seller`
+    and switched module hrefs; browser Back restored `?track=agent`; reload
+    preserved it.
+  - Multi-responsibility employee: both acquisition tracks plus independent
+    Dispositions workspace switcher; switching to `/workspaces/dispositions`
+    preserved personal scope; Leads and Agents deep links hydrated correctly.
+  - Manager: acquisitions workspace showed Personal operational scope and a
+    separate Managerial oversight section with only authorized team oversight
+    links; personal module links remained mine-scoped.
+  - Administrator: both tracks, post-login redirect preserved, separate
+    Company oversight section and full workspace switcher.
+  - Restricted account (no domain access): direct `/workspaces/acquisitions`
+    redirected to Dashboard with no acquisition hub and zero leads/agents/deals
+    requests.
+  - Training-isolated account: login and workspace route remained on
+    `/training` with production features locked and zero leads/agents/deals
+    requests.
+  - Live capability changes: revoking agent access + offer capabilities
+    immediately removed the acquisitions workspace/direct workspace route
+    (redirect Dashboard) and blocked `/agents` with zero `/api/agents`
+    requests; revoking `can_send_official_offers` removed Contracts from the
+    seller track while Offers remained.
+  - Feature-disabled (`PHASE5E_ENABLED=false`): context returned
+    `enabled:false`, Dashboard had no Workspaces navigation, workspace route
+    redirected to Dashboard, and `/leads?view=list&opportunity_owner=mine`
+    remained usable with URL filters. Backend restored to
+    `PHASE5E_ENABLED=true` afterward.
+  - Screenshots recorded under `.kilo/screenshots/phase5e5-*.png`:
+    acquisitions (agentonly, selleronly, setter, fullcycle-seller, multi,
+    manager, admin), agents-agentonly-filter, deals-agentonly-release,
+    leads-selleronly-filter, live-capability-seller, restricted-dashboard,
+    training-isolated, flag-disabled-dashboard, flag-disabled-leads.
+  - Temporary accounts removed; QA datasets, `.env.test`, local testdb,
+    mocked integrations and running dev services preserved.
+
+### Commits
+
+- Backend `feat/phase5e-departmental-workspaces` (PR #118):
+  - `d4137b1ea079d015d9ed8ae32dd0822df1cadf89` - bounded Phase 5E.4
+    commitment authorization, flag gating, buyer redaction corrections and
+    regressions.
+- Frontend `feat/phase5e-departmental-workspaces` (PR #119):
+  - `d67faad` - session-generation-aware stale 401 correction and regression.
+  - `517858356f5c801391bc7960f428a547d881fee2` - Phase 5E.5 Acquisitions
+    workspace, URL-backed filters, route/request gating and tests.
+- Progress-record documentation commit follows on the same branches and is
+  verified before completion.
+
+### CI evidence
+
+- Backend head `d4137b1ea079d015d9ed8ae32dd0822df1cadf89`: workflow run
+  `52916776644` (https://github.com/korybecker/DBA-Systems-Backend/actions/runs/52916776644)
+  - `unit-tests` pass (2m25s; 1203 passed, 258 skipped);
+    `test` pass (4m29s; mandatory PostgreSQL integration gate executed 247,
+    passed 247, 0 failures, 0 skipped/forbidden skips; 1459 passed, 2 skipped;
+    bootstrap verified migrations=119 head=119).
+- Frontend head `517858356f5c801391bc7960f428a547d881fee2`: workflow run
+  `52916776016` (https://github.com/korybecker/DBA-Systems-Frontend/actions/runs/52916776016)
+  - `ci` pass (1m36s), Vercel pass, Vercel Preview Comments pass.
+
+### Limitations / deferred boundaries
+
+- Dispositions and Transaction Coordination workspace hubs, full deal-context
+ /detail surfaces and financial/receipt workflows remain 5E.6-5E.8 scope.
+- Agent/Leads URL filters cover the workspace operational filters; legacy
+  secondary filters remain local state.
+- Acquisitions track links rely on existing canonical pages and modals; no
+  new offer/contract/release endpoints or migrations were added.
+- Live permission changes were verified by reload/route guard/context
+  revalidation; existing bounded background revalidation remains as built in
+  5E.4.
+- No merge, deploy, production access, or real external communications
+  occurred; stopping after 5E.5 for independent review.
