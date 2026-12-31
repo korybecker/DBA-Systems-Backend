@@ -91,6 +91,7 @@ class DealPermission:
     can_manage_dispositions: bool = False
     can_prepare_marketing: bool = False
     can_approve_marketing: bool = False
+    can_view_marketing: bool = False
     can_dispatch_assignment: bool = False
     can_execute_assignment: bool = False
     can_coordinate_transactions: bool = False
@@ -274,7 +275,8 @@ def permissions_for_scope(scope: dict[str, Any], context: dict[str, Any]) -> Dea
             can_view_acquisition_price=True, can_view_disposition_financials=True,
             can_view_buyer_details=True, can_correct=True,
             can_manage_dispositions=True, can_prepare_marketing=True,
-            can_approve_marketing=True, can_dispatch_assignment=True,
+            can_approve_marketing=True, can_view_marketing=True,
+            can_dispatch_assignment=True,
             can_execute_assignment=True, can_coordinate_transactions=True,
             can_close_transactions=True, can_manage_responsibilities=True,
             can_manage_collaborators=True,
@@ -380,6 +382,29 @@ def permissions_for_scope(scope: dict[str, Any], context: dict[str, Any]) -> Dea
     manager_scope = is_manager and in_scope
     can_operate_dispositions = disposition_ctx or manager_scope
     can_operate_tc = is_tc_owner or manager_scope
+    # Marketing authority is deal-scoped to current Dispositions
+    # responsibility/collaboration actors (plus a manager whose team includes
+    # them), mirroring deal_workflow.marketing_access. It remains independent
+    # of buyer-directory access, financial visibility and assignment authority.
+    if context.get("has_deal", True):
+        marketing_participants = set(collaborator_ids)
+        if disposition_owner_id:
+            marketing_participants.add(str(disposition_owner_id))
+    else:
+        marketing_participants = {
+            str(context.get(key))
+            for key in (
+                "lead_owner_id",
+                "lead_opportunity_owner_id",
+                "effective_acquisition_owner_id",
+            )
+            if context.get(key)
+        }
+    team_ids = set(scope.get("scope_ids") or [])
+    manager_marketing_scope = bool(
+        is_manager and marketing_participants & team_ids
+    )
+    marketing_participant = bool(disposition_ctx or manager_marketing_scope)
     if phase5e:
         operational_capability = any(
             capabilities[key] for key in _DEAL_WRITE_CAPABILITY_KEYS
@@ -437,9 +462,12 @@ def permissions_for_scope(scope: dict[str, Any], context: dict[str, Any]) -> Dea
         ),
         can_manage_dispositions=can_manage_disp,
         can_prepare_marketing=(
-            capabilities["can_prepare_buyer_marketing"] and disposition_ctx
+            capabilities["can_prepare_buyer_marketing"] and marketing_participant
         ),
-        can_approve_marketing=capabilities["can_approve_buyer_marketing"],
+        can_approve_marketing=(
+            capabilities["can_approve_buyer_marketing"] and marketing_participant
+        ),
+        can_view_marketing=marketing_participant,
         can_dispatch_assignment=(
             capabilities["can_dispatch_assignment_agreements"]
             and can_operate_dispositions

@@ -829,6 +829,7 @@ def test_financial_viewer_correction_manager_and_redaction_boundaries(monkeypatc
             assert body["permissions"]["can_view_acquisition_price"] is False
             assert body["permissions"]["can_view_disposition_financials"] is False
             assert body["permissions"]["can_view_buyer_details"] is False
+            assert body["permissions"]["can_view_marketing"] is False
             assert body["lead"]["offer_price"] is None
             assert body["deal"]["acquisition_purchase_price_cents"] is None
             assert body["deal"]["buyer_assignment_price_cents"] is None
@@ -881,6 +882,7 @@ def test_financial_viewer_correction_manager_and_redaction_boundaries(monkeypatc
             assert fin_body["permissions"]["can_view_acquisition_price"] is True
             assert fin_body["permissions"]["can_view_disposition_financials"] is True
             assert fin_body["permissions"]["can_view_buyer_details"] is False
+            assert fin_body["permissions"]["can_view_marketing"] is False
             assert fin_body["lead"]["offer_price"] == 9500000
             assert fin_body["deal"]["acquisition_purchase_price_cents"] == 9500000
             assert fin_body["deal"]["buyer_assignment_price_cents"] == 15000000
@@ -949,6 +951,7 @@ def test_financial_viewer_correction_manager_and_redaction_boundaries(monkeypatc
             assert buyer_body["permissions"]["can_view_buyer_details"] is True
             assert buyer_body["permissions"]["can_view_acquisition_price"] is True
             assert buyer_body["permissions"]["can_view_disposition_financials"] is False
+            assert buyer_body["permissions"]["can_view_marketing"] is False
             assert buyer_body["lead"]["offer_price"] == 9500000
             assert buyer_body["deal"]["acquisition_purchase_price_cents"] == 9500000
             assert buyer_body["deal"]["buyer_assignment_price_cents"] is None
@@ -969,6 +972,9 @@ def test_financial_viewer_correction_manager_and_redaction_boundaries(monkeypatc
             assert mgr_body["permissions"]["can_view_acquisition_price"] is False
             assert mgr_body["permissions"]["can_view_disposition_financials"] is False
             assert mgr_body["permissions"]["can_view_buyer_details"] is False
+            assert mgr_body["permissions"]["can_view_marketing"] is True
+            assert mgr_body["permissions"]["can_prepare_marketing"] is False
+            assert mgr_body["permissions"]["can_approve_marketing"] is False
             assert mgr_body["lead"]["offer_price"] is None
             assert mgr_body["deal"]["acquisition_purchase_price_cents"] is None
             assert mgr_body["deal"]["buyer_assignment_price_cents"] is None

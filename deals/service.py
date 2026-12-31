@@ -403,6 +403,7 @@ def _receipt_public(r: dict[str, Any]) -> dict[str, Any]:
 
 async def _deal_context(conn: Any, organization_id: str, lead_id: str, existing: Optional[dict[str, Any]]) -> dict[str, Any]:
     context: dict[str, Any] = {
+        "has_deal": False,
         "lead_owner_id": None,
         "lead_opportunity_owner_id": None,
         "effective_acquisition_owner_id": None,
@@ -420,6 +421,7 @@ async def _deal_context(conn: Any, organization_id: str, lead_id: str, existing:
     }
     if existing:
         context.update({
+            "has_deal": True,
             "lead_owner_id": existing.get("lead_owner_id"),
             "lead_opportunity_owner_id": existing.get("lead_opportunity_owner_id"),
             "effective_acquisition_owner_id": existing.get("effective_acquisition_owner_id"),

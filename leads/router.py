@@ -436,11 +436,13 @@ async def list_leads(
     personal_seller: bool = Query(
         False,
         description=(
-            "Personal seller-activity projection used by Operational Home: "
-            "seller-intent leads where the caller is the canonical acquisition "
+            "Personal seller-activity projection used by Operational Home and "
+            "the Direct-to-Seller workspace track: seller-intent leads with no "
+            "agent association where the caller is the canonical acquisition "
             "opportunity owner (including direct-to-seller responsibility "
-            "fallback; excludes buyer-intent rows). Does not change the global "
-            "Leads view unless explicitly requested."
+            "fallback and excluding management-reassigned rows; excludes "
+            "buyer-intent rows). Does not change the global Leads view unless "
+            "explicitly requested."
         ),
     ),
     page: int = 1,

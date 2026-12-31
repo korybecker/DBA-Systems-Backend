@@ -102,6 +102,7 @@ def test_personal_seller_projection_mixed_intent_multi_rep_and_pagination():
             unowned = await fx.add_lead("unowned")
             owned_mgr = await fx.add_lead("owned-mgr")
             owned_admin = await fx.add_lead("owned-admin")
+            explicit_agent_associated = await fx.add_lead("explicit-agent-a")
             deleted_a = await fx.add_lead("deleted-a")
 
             await _configure_lead(
@@ -141,10 +142,18 @@ def test_personal_seller_projection_mixed_intent_multi_rep_and_pagination():
                 conn, owned_admin, created_at=_ts(10),
                 opportunity_owner=admin, assigned_representative=admin,
             )
+            # Agent-associated opportunity with an explicit opportunity owner
+            # belongs to the Direct-to-Agent track, never the Direct-to-Seller
+            # personal seller projection.
             await _configure_lead(
-                conn, deleted_a, created_at=_ts(11),
+                conn, explicit_agent_associated, created_at=_ts(11),
                 opportunity_owner=rep_a, assigned_representative=rep_a,
-                deleted_at=_ts(12),
+                agent_id=agent_a,
+            )
+            await _configure_lead(
+                conn, deleted_a, created_at=_ts(12),
+                opportunity_owner=rep_a, assigned_representative=rep_a,
+                deleted_at=_ts(13),
             )
 
             rep_a_user = await _live_user(conn, rep_a)
@@ -214,10 +223,25 @@ def test_personal_seller_projection_mixed_intent_multi_rep_and_pagination():
             returned_ids = {item["id"] for item in global_page["items"]}
             assert explicit_a in returned_ids
             assert buyer_a in returned_ids
+            assert explicit_agent_associated in returned_ids
             assert owned_b in returned_ids
             assert unowned in returned_ids
             assert deleted_a not in returned_ids
-            assert global_page["total"] == 10
+            assert global_page["total"] == 11
+
+            # Explicit opportunity-owner filtering on the global directory
+            # retains its original explicit-ownership semantics (agent-linked
+            # rows and buyer-intent rows included).
+            global_mine = await _get_leads(
+                conn,
+                rep_a_user,
+                "?opportunity_owner=mine&sort_by=created_at&sort_dir=desc&per_page=100",
+            )
+            assert {item["id"] for item in global_mine["items"]} == {
+                explicit_a,
+                buyer_a,
+                explicit_agent_associated,
+            }
         finally:
             await fx.cleanup()
 
