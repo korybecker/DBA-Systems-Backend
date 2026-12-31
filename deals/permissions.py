@@ -102,6 +102,7 @@ class DealPermission:
     is_disposition_collaborator: bool = False
     is_admin: bool = False
     is_manager: bool = False
+    has_acquisition_authority: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -278,6 +279,7 @@ def permissions_for_scope(scope: dict[str, Any], context: dict[str, Any]) -> Dea
             can_close_transactions=True, can_manage_responsibilities=True,
             can_manage_collaborators=True,
             is_admin=True, is_manager=bool(scope.get("is_manager")),
+            has_acquisition_authority=True,
         )
     has_prospect = bool(scope.get("has_prospect"))
     has_buyer = bool(scope.get("has_buyer"))
@@ -315,6 +317,7 @@ def permissions_for_scope(scope: dict[str, Any], context: dict[str, Any]) -> Dea
                 can_correct=in_scope,
                 is_admin=False,
                 is_manager=True,
+                has_acquisition_authority=has_prospect,
             )
         self_in_scope = bool(actor_id and actor_id in involved)
         return DealPermission(
@@ -330,6 +333,7 @@ def permissions_for_scope(scope: dict[str, Any], context: dict[str, Any]) -> Dea
             can_correct=False,
             is_admin=False,
             is_manager=False,
+            has_acquisition_authority=has_prospect,
         )
 
     # Phase 5D: deal-scoped access is distinct from directory/domain access.
@@ -459,6 +463,7 @@ def permissions_for_scope(scope: dict[str, Any], context: dict[str, Any]) -> Dea
         is_disposition_collaborator=is_disp_collab,
         is_admin=False,
         is_manager=is_manager,
+        has_acquisition_authority=bool(has_prospect or has_agent),
     )
 
 
@@ -519,7 +524,9 @@ _DISPOSITION_FINANCIAL_TOKENS = (
     "asking_price",
 )
 
-_BUYER_DETAIL_TOKENS = ("buyer_id", "buyer_name", "buyer_email")
+_BUYER_DETAIL_TOKENS = (
+    "buyer_id", "buyer_name", "buyer_email", "buyer_phone", "from_email",
+)
 
 _TASK_EVIDENCE_TOKENS = (
     "completion_evidence",

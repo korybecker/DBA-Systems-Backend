@@ -265,6 +265,74 @@ async def _fetch_lead(conn: Any, organization_id: str, lead_id: str, *, for_upda
     return dict(row) if row else None
 
 
+_FINANCIAL_DEAL_EVENT_TYPES = {"funds_received", "financial_updated", "correction"}
+_FINANCIAL_EVENT_STRIP_TOKENS = (
+    "amount_cents", "funds_received_cents", "legacy_funds_receipt_shortcut",
+    "evidence_note", "evidence_reference", "correction_reason", "notes",
+    "fell_through_reason", "financing_structure", "receipt_id", "receipt_",
+)
+_FINANCIAL_EVENT_EXACT_KEYS = {"previous", "new", "changed_fields"}
+_ASSIGNMENT_EVENT_STRIP_TOKENS = (
+    "reference", "document_id", "provider_document_id", "provider_response",
+    "provider_error", "provider_status", "evidence_note", "execution_evidence",
+    "execution_notes",
+)
+_BUYER_EVENT_STRIP_TOKENS = (
+    "buyer_id", "buyer_name", "buyer_email", "buyer_phone", "from_email",
+)
+_BUYER_CONTRIBUTION_TYPES = {
+    "buyer_engagement", "buyer_negotiation", "buyer_offer_made",
+    "buyer_engagement_selected", "buyer_engagement_lost", "email_reply_recorded",
+}
+_BUYER_HIDDEN_CONTRIBUTION_TYPES = _BUYER_CONTRIBUTION_TYPES | {
+    "assignment_prepared", "assignment_secured", "closing_coordinated",
+    "deal_closed", "deal_fell_through", "funds_received_recorded",
+}
+_FINANCIAL_CONTRIBUTION_TYPES = {
+    "funds_received_recorded", "assignment_prepared", "assignment_secured",
+}
+
+
+def _strip_metadata_fields(
+    value: Any,
+    tokens: tuple[str, ...],
+    *,
+    exact_keys: set[str] | None = None,
+) -> Any:
+    exact_keys = exact_keys or set()
+    if isinstance(value, dict):
+        cleaned = {}
+        for key, nested in value.items():
+            key_text = str(key).lower()
+            if key_text in exact_keys or any(token in key_text for token in tokens):
+                continue
+            cleaned[key] = _strip_metadata_fields(
+                nested, tokens, exact_keys=exact_keys
+            )
+        return cleaned
+    if isinstance(value, list):
+        return [
+            _strip_metadata_fields(entry, tokens, exact_keys=exact_keys)
+            for entry in value
+        ]
+    return value
+
+
+def _ensure_deal_visible_for_deleted_lead(
+    deleted_at: Any,
+    perms: Any,
+    *,
+    allow_correction: bool = True,
+) -> None:
+    if not deleted_at:
+        return
+    if perms is not None and perms.is_admin:
+        return
+    if allow_correction and perms is not None and perms.can_correct:
+        return
+    raise DealNotFoundError("Deal not found.")
+
+
 async def _fetch_deal_row(conn: Any, organization_id: str, lead_id: str, *, for_update: bool = False) -> Optional[dict[str, Any]]:
     lock = " FOR UPDATE OF d" if for_update else ""
     row = await conn.fetchrow(
@@ -277,6 +345,7 @@ async def _fetch_deal_row(conn: Any, organization_id: str, lead_id: str, *, for_
                l.offer_price AS lead_offer_price_cents,
                l.assigned_representative_id AS lead_owner_id,
                l.opportunity_owner_operator_id AS lead_opportunity_owner_id,
+               l.deleted_at AS lead_deleted_at,
                {acquisition_owner_sql('l', 'a')} AS effective_acquisition_owner_id,
                b.full_name AS assignment_buyer_name,
                b.assigned_representative_id AS assignment_buyer_owner_id,
@@ -996,7 +1065,7 @@ class DealService:
             SELECT l.id, l.organization_id, l.address, l.owner_name, l.city, l.state,
                    l.kanban_stage, l.offer_price, l.contract_signed_at,
                    l.assigned_representative_id, l.opportunity_owner_operator_id,
-                   l.acquired_by_operator_id, l.created_at,
+                   l.acquired_by_operator_id, l.created_at, l.deleted_at,
                    {acquisition_owner_sql('l', 'a')} AS effective_acquisition_owner_id
             FROM leads l
             LEFT JOIN agents a ON a.id = l.agent_id AND a.deleted_at IS NULL
@@ -1008,6 +1077,7 @@ class DealService:
             raise DealNotFoundError("Lead not found.")
         lead_dict = dict(lead)
         lead_effective_owner = lead_dict.pop("effective_acquisition_owner_id", None)
+        lead_deleted_at = lead_dict.pop("deleted_at", None)
         deal_row = await _fetch_deal_row(self.db, organization_id, lead_id)
         context = await _deal_context(self.db, organization_id, lead_id, deal_row)
         if not deal_row:
@@ -1015,6 +1085,7 @@ class DealService:
             context["lead_opportunity_owner_id"] = lead_dict.get("opportunity_owner_operator_id")
             context["effective_acquisition_owner_id"] = lead_effective_owner
         perms = permissions_for_scope(scope, context)
+        _ensure_deal_visible_for_deleted_lead(lead_deleted_at, perms)
         if not perms.can_read:
             raise DealForbiddenError("You do not have access to this deal.")
         if not perms.can_view_acquisition_price:
@@ -1083,25 +1154,48 @@ class DealService:
             )
             for raw in event_rows:
                 ev = dict(raw)
-                if not perms.can_view_buyer_details:
-                    ev["buyer_id"] = None
                 event_type = str(ev.get("event_type") or "")
-                if (
-                    not (perms.can_view_disposition_financials or perms.can_correct)
-                    and (
-                        event_type.startswith("task_")
-                        or event_type.startswith("assignment_")
-                    )
-                ):
+                buyer_visible = bool(perms.can_view_buyer_details)
+                can_fin = bool(perms.can_view_disposition_financials)
+                can_task_evidence = bool(can_fin or perms.can_correct)
+                if event_type == "email_reply_recorded" and not buyer_visible:
+                    continue
+                if not buyer_visible:
+                    ev["buyer_id"] = None
+                is_task_event = event_type.startswith("task_")
+                is_assignment_event = event_type.startswith("assignment_")
+                if is_task_event or is_assignment_event:
+                    if not can_task_evidence:
+                        if "notes" in ev:
+                            ev["notes"] = None
+                        if "evidence_reference" in ev:
+                            ev["evidence_reference"] = None
+                elif not can_fin:
                     if "notes" in ev:
                         ev["notes"] = None
+                    if "correction_reason" in ev:
+                        ev["correction_reason"] = None
                     if "evidence_reference" in ev:
                         ev["evidence_reference"] = None
                 try:
                     meta = json.loads(ev.get("metadata_json") or "{}")
                 except (TypeError, ValueError):
                     meta = {}
-                ev["metadata_json"] = json.dumps(redact_deal_metadata(meta, perms))
+                meta = redact_deal_metadata(meta, perms)
+                if not buyer_visible:
+                    meta = _strip_metadata_fields(meta, _BUYER_EVENT_STRIP_TOKENS)
+                if not can_fin:
+                    if event_type in _FINANCIAL_DEAL_EVENT_TYPES:
+                        meta = _strip_metadata_fields(
+                            meta,
+                            _FINANCIAL_EVENT_STRIP_TOKENS,
+                            exact_keys=_FINANCIAL_EVENT_EXACT_KEYS,
+                        )
+                    if is_assignment_event:
+                        meta = _strip_metadata_fields(
+                            meta, _ASSIGNMENT_EVENT_STRIP_TOKENS
+                        )
+                ev["metadata_json"] = json.dumps(meta)
                 events.append(ev)
             contrib_rows = await self.db.fetch(
                 """
@@ -1117,19 +1211,31 @@ class DealService:
             )
             for raw in contrib_rows:
                 row = dict(raw)
-                if not perms.can_view_buyer_details and row.get("contribution_type") in (
-                    "buyer_engagement", "buyer_negotiation", "buyer_offer_made",
-                    "buyer_engagement_selected", "buyer_engagement_lost",
-                    "assignment_prepared", "assignment_secured", "closing_coordinated",
-                    "deal_closed", "deal_fell_through", "email_reply_recorded",
-                    "funds_received_recorded",
+                ctype = row.get("contribution_type")
+                if not perms.can_view_buyer_details and ctype in _BUYER_HIDDEN_CONTRIBUTION_TYPES:
+                    continue
+                if (
+                    not perms.can_view_disposition_financials
+                    and ctype in _FINANCIAL_CONTRIBUTION_TYPES
                 ):
                     continue
                 try:
                     meta = json.loads(row.get("metadata_json") or "{}")
                 except (TypeError, ValueError):
                     meta = {}
-                row["metadata_json"] = json.dumps(redact_deal_metadata(meta, perms))
+                meta = redact_deal_metadata(meta, perms)
+                if not perms.can_view_buyer_details:
+                    meta = _strip_metadata_fields(meta, _BUYER_EVENT_STRIP_TOKENS)
+                if not perms.can_view_disposition_financials:
+                    meta = _strip_metadata_fields(
+                        meta,
+                        _FINANCIAL_EVENT_STRIP_TOKENS,
+                        exact_keys=_FINANCIAL_EVENT_EXACT_KEYS,
+                    )
+                    meta = _strip_metadata_fields(
+                        meta, _ASSIGNMENT_EVENT_STRIP_TOKENS
+                    )
+                row["metadata_json"] = json.dumps(meta)
                 contributions.append(row)
         receipt_public = [_receipt_public(r) for r in receipts] if perms.can_view_disposition_financials else []
         return {
@@ -1260,6 +1366,7 @@ class DealService:
                 raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_write:
                 raise DealForbiddenError("You do not have permission to update this deal.")
+            _ensure_deal_visible_for_deleted_lead(lead.get("deleted_at"), perms)
 
             old_stage = existing.get("stage") if existing else None
             old_type = (existing.get("transaction_type") if existing else None) or "assignment"
@@ -2206,6 +2313,9 @@ class DealService:
                 raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_manage_engagements:
                 raise DealForbiddenError("Buyer engagement management requires buyer access and deal involvement.")
+            _ensure_deal_visible_for_deleted_lead(
+                lead.get("deleted_at"), perms, allow_correction=False
+            )
             buyer = await _validate_buyer(conn, organization_id, fields["buyer_id"])
             status = fields.get("status") or "interested"
             if status not in ENGAGEMENT_STATUSES:
@@ -2318,7 +2428,7 @@ class DealService:
                 raise DealNotFoundError("Buyer engagement not found.")
             # Consistent lock order across deal/engagement mutations:
             # lead -> deal -> engagement (prevents create/select vs update deadlocks).
-            await _fetch_lead(conn, organization_id, initial["lead_id"], for_update=True)
+            lead_locked = await _fetch_lead(conn, organization_id, initial["lead_id"], for_update=True)
             deal_locked = await _fetch_deal_row(conn, organization_id, initial["lead_id"], for_update=True)
             row = await conn.fetchrow(
                 "SELECT * FROM deal_buyer_engagements WHERE id = $1 AND organization_id = $2 FOR UPDATE",
@@ -2332,6 +2442,11 @@ class DealService:
                 raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_manage_engagements:
                 raise DealForbiddenError("Buyer engagement management requires buyer access and deal involvement.")
+            _ensure_deal_visible_for_deleted_lead(
+                (lead_locked or {}).get("deleted_at"),
+                perms,
+                allow_correction=False,
+            )
             new_status = fields.get("status", eng.get("status"))
             if new_status and new_status not in ENGAGEMENT_STATUSES:
                 raise DealValidationError("Unknown buyer engagement status.")
@@ -2446,6 +2561,9 @@ class DealService:
                 raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_manage_engagements:
                 raise DealForbiddenError("Recording buyer email replies requires buyer access and deal involvement.")
+            _ensure_deal_visible_for_deleted_lead(
+                deal_row.get("lead_deleted_at"), perms, allow_correction=False
+            )
             engagement = None
             if fields.get("engagement_id"):
                 eng_row = await conn.fetchrow(
@@ -2544,6 +2662,9 @@ class DealService:
                 raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_manage_financials:
                 raise DealForbiddenError("Financial permission is required to record receipts.")
+            _ensure_deal_visible_for_deleted_lead(
+                lead.get("deleted_at"), perms, allow_correction=False
+            )
             if idem_key:
                 existing_receipt = await conn.fetchrow(
                     """
@@ -2643,6 +2764,9 @@ class DealService:
                 raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_manage_financials:
                 raise DealForbiddenError("Financial permission is required to correct receipts.")
+            _ensure_deal_visible_for_deleted_lead(
+                (lead or {}).get("deleted_at"), perms
+            )
             if receipt.get("status") != "active":
                 raise DealValidationError("Voided receipts cannot be edited.")
             reason = (fields.get("correction_reason") or "").strip()
@@ -2759,7 +2883,7 @@ class DealService:
             if idem_key:
                 await _idempotency_lock(conn, organization_id, f"receipt-void:{receipt_id}:{idem_key}")
             # Consistent lock order: lead -> deal -> receipt.
-            await _fetch_lead(conn, organization_id, receipt_lead_id, for_update=True)
+            lead_locked = await _fetch_lead(conn, organization_id, receipt_lead_id, for_update=True)
             deal = await _fetch_deal_row(conn, organization_id, receipt_lead_id, for_update=True)
             receipt_row = await conn.fetchrow(
                 "SELECT * FROM deal_receipts WHERE id = $1 AND organization_id = $2 FOR UPDATE",
@@ -2773,6 +2897,9 @@ class DealService:
                 raise DealForbiddenError("You do not have access to this deal.")
             if not perms.can_correct:
                 raise DealForbiddenError("Only a manager or administrator may void a recorded receipt.")
+            _ensure_deal_visible_for_deleted_lead(
+                (lead_locked or {}).get("deleted_at"), perms
+            )
             reason = (fields.get("correction_reason") or "").strip()
             if len(reason) < 3:
                 raise DealValidationError("correction_reason is required to void a receipt.")

@@ -738,6 +738,12 @@ class DealWorkflowService:
             return False
         if actor.get("role") == "admin":
             return True
+        if perms is not None and perms.is_manager:
+            if not perms.can_write:
+                return False
+            return await self._is_manager_in_deal_scope(
+                executor, actor, current_user, context, deal
+            )
         if phase5e_enabled():
             is_opportunity_owner = (
                 context.get("effective_acquisition_owner_id") == actor.get("id")
@@ -746,13 +752,13 @@ class DealWorkflowService:
             is_opportunity_owner = (
                 context.get("lead_opportunity_owner_id") == actor.get("id")
             )
-        if is_opportunity_owner:
-            return True if perms is None else bool(perms.can_write)
-        if not await self._is_manager_in_deal_scope(
-            executor, actor, current_user, context, deal
-        ):
+        if not is_opportunity_owner:
             return False
-        return True if perms is None else bool(perms.can_write)
+        if perms is None:
+            return True
+        if not perms.can_write:
+            return False
+        return bool(perms.has_acquisition_authority)
 
     async def _release_readiness_payload(self, conn, deal: dict, actor: dict, current_user: dict) -> dict:
         deal_row = await self._fetch_deal(conn, deal["organization_id"], deal["id"])
