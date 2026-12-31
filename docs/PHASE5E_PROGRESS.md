@@ -757,3 +757,167 @@ production access, and no Phase 5E.4-5E.8 or 5F implementation.
 - Local `testdb`, `.env.test`, QA datasets, mocked integrations, and running
   frontend/backend development services were preserved (temporary agent-only
   verification account removed).
+
+## 5E.3 - Independent-review correction pass (2026-12-31)
+
+### Finding dispositions
+
+1. **Workspace context failure and revalidation — fixed.**
+   - `lib/workspaceContext.ts` now models explicit statuses
+     (`idle|loading|ready|error|isolated`), `hasData`, `requestId`,
+     `lastAttemptAt`, `lastSucceededAt` so an authoritative disabled feature
+     response is distinct from a failed request.
+   - Initial failures render a recoverable `WorkspaceContextErrorState`
+     (dashboard/workspace routes) plus a global retry banner in Layout instead
+     of mounting legacy Dashboard data hooks. Revalidation failures preserve
+     the last authoritative snapshot and surface a retryable warning.
+   - `useWorkspaceContext` adds generation/request-id guards, abort-on-scope
+     change, shared caching and in-flight dedupe, and bounded revalidation:
+     60s interval plus focus/visibility refresh with a 15s throttle (manual
+     retry/refresh bypasses). Bounded ticks also refresh `/api/auth/me` before
+     context revalidation when unchanged so live capability/responsibility/
+     task-only changes update both workspace modules and profile-gated
+     canonical navigation/route guards.
+   - Operational Home Refresh now force-revalidates workspace context in
+     addition to authorized Calendar/lead card data.
+2. **Personally scoped recent seller leads — fixed canonically.**
+   - Added opt-in `personal_seller=true` filter to `GET /api/leads`
+     (`leads/router.py`, `leads/service.py`). It enforces seller intent
+     (`buyer_intent` false) and canonical `acquisition_owner_sql` ownership:
+     explicit opportunity ownership wins, relationship assignment is not
+     promoted, durable reassignment suppresses fallback, and direct-to-seller
+     responsibility fallback is preserved. Filtering happens before counts and
+     pagination; the global Leads page scope is unchanged unless it opts in.
+   - Operational Home requests
+     `/api/leads?personal_seller=true&sort_by=created_at&sort_dir=desc&per_page=5`.
+     Managers and administrators see only their own personal seller activity.
+   - Added `test_phase5e_home_seller_leads_db.py` covering mixed buyer/seller
+     rows, two representatives, fallback/relationship/reassignment cases,
+     manager/admin personal-only results, filtered pagination/counts, and
+     unchanged global Leads results.
+3. **Context lifecycle and isolated training — fixed.**
+   - Workspace scope keys now include the active isolated training context.
+     Entering a training exercise invalidates/cancels production context
+     immediately and renders an isolated disabled snapshot without requesting
+     production workspace context; exiting starts a fresh production fetch so
+     sandbox state cannot contaminate the production shell.
+   - Request-generation guards cover A -> B -> A transitions, logout/login,
+     resets, concurrent requests, and stale Calendar/lead responses. SMS/calls
+     navigation badge hooks also ignore stale in-flight responses across access
+     transitions.
+   - Added frontend lifecycle/training/stale tests and a backend DB regression
+     (`test_phase5e_workspaces_db.py`) proving production, qualified-preview
+     isolated-training, mandatory-restricted, and restored production contexts
+     behave correctly (existing resolver already blocked isolated context).
+4. **Home Calendar and commitment integrity — fixed.**
+   - Operational Home now consumes the single `/api/calendar` response for both
+     today's appointments (`days`) and the canonical `commitments` projection +
+     `commitments_error`; the separate `/api/commitments/summary` call was
+     removed from Home (no duplicate counts/redundant endpoint).
+   - Appointments and commitments render in distinct cards, preserve backend
+     canonical deduplication and organization-timezone/DST month boundaries,
+     expose shared/overdue commitment badges, and surface partial commitment
+     retrieval failures instead of treating them as zero.
+
+### Correction commits
+
+Backend (`feat/phase5e-departmental-workspaces`, draft PR #118
+https://github.com/korybecker/DBA-Systems-Backend/pull/118):
+- `f6f5861b385522a2b48ab0e6244787a2dc62e8d0` — canonical personal-seller leads
+  filter + backend Home/training-isolation regressions.
+- Progress-record documentation commit follows on the same branch.
+
+Frontend (`feat/phase5e-departmental-workspaces`, draft PR #119
+https://github.com/korybecker/DBA-Systems-Frontend/pull/119):
+- `afd2a80ed878cc14495f83936b3c2b4ba0ccd2a8` — context error/retry state,
+  bounded revalidation, training isolation, stale-response guards, personal
+  seller lead query, Home Calendar commitments, badge stale guards, tests,
+  screenshots.
+- `f423001b3b5bc2aa7fcd8aa61bd14852c9240299` — live profile permission refresh
+  during bounded workspace revalidation + regression test and refreshed
+  capability-update screenshot.
+
+### Correction verification
+
+- Frontend: `npx tsc --noEmit --pretty false` passed; targeted Vitest
+  14 files / 75 tests passed (including 13 workspace-context lifecycle tests,
+  8 operational Home tests, 8 presenter tests, 7 badge stale/access tests, and
+  14 affected regression suites); `npm run build` passed; focused Semgrep on
+  changed source files 0 findings.
+- Backend: targeted PostgreSQL tests 22 passed
+  (`test_phase5e_home_seller_leads_db.py`, `test_phase5e_workspaces_db.py`,
+  `test_phase5d_final_integrity_db.py`, `test_ownership_concurrency_db.py`);
+  focused Semgrep on changed leads files surfaced no new issues (only
+  pre-existing generic asyncpg dynamic-SQL pattern warnings in unrelated
+  `leads/service.py` sections).
+- Playwright MCP headed-browser verification (local app, backend restored to
+  `PHASE5E_ENABLED=true` unless noted):
+  - Representative/appointment setter (`phase4.qa.setter`): Home requested
+    `/api/leads?personal_seller=true&sort_by=created_at&sort_dir=desc&per_page=5`
+    (200, total 13; returned 5 newest all with `buyer_intent=false` and
+    canonical acquisition owner = setter), no `/api/commitments/summary`,
+    Calendar commitments card showed 3 canonical items, Home Refresh bumped
+    context/calendar/leads requests 2->3 / 1->2 / 1->2 all 200.
+  - Manager (`phase4.qa.manager`): personal-seller query returned only 1
+    canonical-owned lead (`phase5-qa-lead-handoff-reassigned`), not team/org
+    book. Administrator (`admin`): personal-seller query returned 0 own leads
+    despite global org book; commitments card showed 1 canonical item.
+  - Capability-only (`phase5.qa.dispowner`): dispositions workspace only,
+    Calendar commitment `deal_handoff` displayed in Home, no leads/commitments
+    summary/performance requests, zero failed API responses.
+  - Task-only (temporary `phase5e3.qa.taskonly` + temporary pending deal task):
+    TC tasks workspace only, Calendar commitment `transaction_task` rendered in
+    Home commitments card, no leads/summary/performance requests, zero failed
+    API responses; temporary task/operator/presence removed afterward.
+  - Async context failure: intercepted `/api/workspaces/context` abort showed
+    error card + retry banner, no Operational Home, and zero legacy dashboard
+    data requests; unroute + Retry restored Home and commitments card.
+  - Live external-session capability change: temporarily granted
+    `phase5.qa.dispowner` prospect access in DB; after bounded focus
+    revalidation `/api/auth/me` + `/api/workspaces/context` both 200 and nav
+    updated to Acquisitions + Pipeline (Leads/Prospects/Shared Inventory) +
+    My Work, Home showed 2 workspaces and seller leads card; reverting DB and
+    next bounded revalidation removed Acquisitions/Pipeline/leads card and
+    restored dispositions-only Home. QA dispowner access restored to 0.
+  - Isolated training (`admin` opening published exercise
+    `9e8aa623-97aa-5053-9595-3668f54d2094` via SPA transition): training banner
+    shown, workspace switcher hidden, legacy shell nav, zero context requests
+    during the exercise; exiting to `/dashboard` triggered fresh production
+    context fetch (2->3), restored 4 workspaces and workspace switcher, zero
+    failed requests.
+  - Phase 5E disabled (`PHASE5E_ENABLED=false`): legacy Dashboard heading shown
+    with no error state/banner, legacy nav groups, 1 authoritative context
+    request, workspace URL redirected to legacy Dashboard, zero failed
+    requests; backend restored to `PHASE5E_ENABLED=true` afterward.
+- New correction screenshots in `frontend/docs/phase5e3-screenshots/`:
+  `c01-rep-home.png`, `c02-rep-home-refreshed.png`, `c03-manager-home.png`,
+  `c04-admin-home.png`, `c05-capability-only-home.png`,
+  `c06-task-only-home.png`, `c07-context-error-retry.png`,
+  `c08-context-recovered.png`, `c09-live-capability-update.png`,
+  `c10-training-isolated.png`, `c11-training-exit-production-home.png`,
+  `c12-feature-disabled-legacy-dashboard.png`.
+
+### CI evidence
+
+- Frontend final correction head
+  `f423001b3b5bc2aa7fcd8aa61bd14852c9240299`: workflow run
+  `52904686172` — `ci` pass (1m34s), Vercel pass, Vercel Preview Comments pass.
+- Backend correction head
+  `f6f5861b385522a2b48ab0e6244787a2dc62e8d0`: workflow run
+  `52903814155` — `unit-tests` pass (2m52s), `test` pass (3m54s).
+- Progress-record docs commit follows on PR #118 and is verified on the same
+  branch before completion.
+
+### Remaining limitations
+
+- Bounded live context/profile revalidation runs on focus/visibility (15s
+  threshold) and a 60s interval, plus manual Home Refresh; changes made by
+  another session may take up to that bounded window without manual refresh.
+- Universal My Work/task modules remain 5E.4, financial/correction deal route
+  expansion remains 5E.6, and workspace-specific hub modules remain 5E.7.
+- Existing global Twilio token/presence initialization remains unchanged in the
+  app shell.
+- Local `testdb`, `.env.test`, QA datasets, mocked integrations, and running
+  development services were preserved; temporary verification accounts/tasks
+  were removed and the temporary capability mutation on `phase5.qa.dispowner`
+  was reverted.
