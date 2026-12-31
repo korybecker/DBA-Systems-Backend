@@ -2482,6 +2482,9 @@ class AssignmentDispositionService:
             except Exception:
                 provider_response = None
         buyer_visible = perms is None or bool(perms.can_view_buyer_details)
+        financial_visible = perms is None or bool(
+            perms.can_view_disposition_financials
+        )
         if provider_response is not None and perms is not None:
             provider_response = redact_deal_metadata(provider_response, perms)
         if perms is not None and not perms.can_view_buyer_details:
@@ -2498,17 +2501,21 @@ class AssignmentDispositionService:
             "document_id": agreement.get("document_id"),
             "provider_document_id": agreement.get("provider_document_id"),
             "provider_status": agreement.get("provider_status"),
-            "provider_error": agreement.get("provider_error"),
+            "provider_error": agreement.get("provider_error") if buyer_visible else None,
             "provider_response": provider_response,
             "template_version": agreement.get("template_version"),
             "marketing_cycle_id": agreement.get("marketing_cycle_id"),
             "buyer_engagement_id": agreement.get("buyer_engagement_id"),
             "external_reference": agreement.get("external_reference"),
             "executed_at": agreement.get("executed_at"),
-            "execution_evidence": agreement.get("execution_evidence"),
+            "execution_evidence": (
+                agreement.get("execution_evidence") if financial_visible else None
+            ),
             "execution_source": agreement.get("execution_source"),
             "execution_notes": (
-                agreement.get("execution_notes") if buyer_visible else None
+                agreement.get("execution_notes")
+                if buyer_visible and financial_visible
+                else None
             ),
             "execution_recorded_at": agreement.get("execution_recorded_at"),
             "execution_applied": bool(agreement.get("execution_applied")),
@@ -2610,6 +2617,9 @@ class AssignmentDispositionService:
             item = dict(r)
             if not perms.can_view_buyer_details:
                 item["buyer_id"] = None
+            if not perms.can_view_disposition_financials:
+                if "notes" in item:
+                    item["notes"] = None
             try:
                 item["metadata"] = redact_deal_metadata(
                     json.loads(item.pop("metadata_json") or "{}"), perms
@@ -2680,8 +2690,14 @@ class AssignmentDispositionService:
             "assignment_signed_at": deal.get("assignment_signed_at"),
             "assignment_execution_evidence": {
                 "type": deal.get("assignment_execution_evidence_type"),
-                "document_id": deal.get("assignment_execution_evidence_document_id"),
-                "reference": deal.get("assignment_execution_evidence_reference"),
+                "document_id": (
+                    deal.get("assignment_execution_evidence_document_id")
+                    if perms.can_view_disposition_financials else None
+                ),
+                "reference": (
+                    deal.get("assignment_execution_evidence_reference")
+                    if perms.can_view_disposition_financials else None
+                ),
                 "recorded_by_operator_id": deal.get("assignment_execution_evidence_recorded_by_operator_id"),
                 "recorded_at": deal.get("assignment_execution_evidence_recorded_at"),
             },

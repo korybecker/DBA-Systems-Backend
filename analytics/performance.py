@@ -49,6 +49,7 @@ from analytics.registry import (
 from analytics.settings import get_analytics_settings
 from core.feature_flags import phase5d_enabled
 from core.money import cents_to_dollars
+from deals.ownership import acquisition_owner_sql
 from core.role_history import (
     ROLE_ADMINISTRATOR,
     ROLE_APPOINTMENT_SETTER,
@@ -2692,14 +2693,15 @@ class PerformanceAnalyticsService:
         # referencing actual supporting deals/tasks/history rows.
         if "workload" in active_sections and people_ids and phase5d_enabled():
             phase5d_now = datetime.now(timezone.utc).isoformat()
+            acquisition_owner = acquisition_owner_sql("l", "a")
             task_wl_rows = await self.db.fetch(
-                """
+                f"""
                 WITH task_effective AS (
                   SELECT t.id, t.deal_id, t.lead_id, t.title, t.due_at, t.task_type,
                          COALESCE(
                            t.responsible_operator_id,
                            CASE t.responsible_department
-                             WHEN 'acquisitions' THEN COALESCE(l.opportunity_owner_operator_id, l.assigned_representative_id)
+                             WHEN 'acquisitions' THEN {acquisition_owner}
                              ELSE dr.operator_id
                            END
                          ) AS operator_id,

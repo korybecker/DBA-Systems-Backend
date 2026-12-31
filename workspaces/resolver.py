@@ -25,6 +25,7 @@ from workspaces.catalog import (
     MODULE_ACQ_RELEASE,
     MODULE_DISPO_ASSIGNMENT_AGREEMENTS,
     MODULE_DISPO_BUYER_RELATIONSHIPS,
+    MODULE_DISPO_DEAL_FINANCIALS,
     MODULE_DISPO_DEALS,
     MODULE_DISPO_HANDOFFS,
     MODULE_DISPO_MARKETING,
@@ -41,6 +42,7 @@ from workspaces.catalog import (
     MODULE_TEAM_ACQUISITION_HANDOFFS,
     MODULE_TEAM_ATTENTION,
     MODULE_TEAM_CALENDAR,
+    MODULE_TEAM_DEAL_CORRECTIONS,
     MODULE_TEAM_DEAL_HANDOFFS,
     MODULE_TEAM_WORKLOAD,
     MODULES,
@@ -84,7 +86,10 @@ def _training_blocked(current_user: dict[str, Any]) -> bool:
 
 
 def _available_module_keys(
-    current_user: dict[str, Any], flags: ResolverFlags
+    current_user: dict[str, Any],
+    flags: ResolverFlags,
+    *,
+    has_task_responsibility: bool = False,
 ) -> set[str]:
     role = str(current_user.get("role") or "")
     is_admin = role == ROLE_ADMIN
@@ -111,6 +116,11 @@ def _available_module_keys(
     can_execute_assignment = bool(current_user.get("can_execute_assignment"))
     can_coordinate = bool(current_user.get("can_coordinate_transactions"))
     can_close = bool(current_user.get("can_close_transactions"))
+    can_view_deal_financials = bool(current_user.get("can_view_deal_financials"))
+    can_manage_deal_financials = bool(current_user.get("can_manage_deal_financials"))
+    can_manage_deal_corrections = bool(
+        current_user.get("can_manage_deal_corrections")
+    )
 
     disposition_operational_capability = any(
         bool(current_user.get(key))
@@ -137,6 +147,18 @@ def _available_module_keys(
             has_buyer
             or (flags.phase5d and disposition_operational_capability)
         ),
+        MODULE_DISPO_DEAL_FINANCIALS: flags.phase4
+        and flags.phase5d
+        and (
+            is_admin
+            or (
+                not has_buyer
+                and (
+                    can_view_deal_financials
+                    or can_manage_deal_financials
+                )
+            )
+        ),
         MODULE_DISPO_HANDOFFS: deal_workflow
         and (is_admin or can_manage_dispositions),
         MODULE_DISPO_MARKETING: deal_workflow
@@ -144,7 +166,8 @@ def _available_module_keys(
         MODULE_DISPO_ASSIGNMENT_AGREEMENTS: deal_workflow
         and (is_admin or can_dispatch_assignment or can_execute_assignment),
         MODULE_TC_HANDOFFS: deal_workflow and (is_admin or can_coordinate),
-        MODULE_TC_TASKS: deal_workflow and (is_admin or can_coordinate),
+        MODULE_TC_TASKS: deal_workflow
+        and (is_admin or can_coordinate or has_task_responsibility),
         MODULE_TC_DEALS: deal_workflow
         and (is_admin or can_coordinate or can_close),
         MODULE_TC_CLOSING_READINESS: deal_workflow
@@ -155,6 +178,12 @@ def _available_module_keys(
         MODULE_TEAM_CALENDAR: is_leader,
         MODULE_TEAM_ATTENTION: is_leader and flags.phase4,
         MODULE_TEAM_DEAL_HANDOFFS: is_leader and deal_workflow,
+        MODULE_TEAM_DEAL_CORRECTIONS: is_leader
+        and deal_workflow
+        and (
+            is_admin
+            or (is_manager and can_manage_deal_corrections)
+        ),
         MODULE_TEAM_ACQUISITION_HANDOFFS: is_leader and has_prospect,
         MODULE_PERSONAL_DEAL_HANDOFFS: deal_workflow
         and (is_admin or can_manage_dispositions or can_coordinate),
@@ -193,11 +222,16 @@ def resolve_workspace_context(
     *,
     primary_department: Optional[str],
     flags: ResolverFlags,
+    has_task_responsibility: bool = False,
 ) -> dict[str, Any]:
     if not current_user or _training_blocked(current_user):
         return _empty_context(enabled=False)
 
-    available_keys = _available_module_keys(current_user, flags)
+    available_keys = _available_module_keys(
+        current_user,
+        flags,
+        has_task_responsibility=has_task_responsibility,
+    )
     workspace_modules: dict[str, list[dict[str, Any]]] = {
         workspace.key: [] for workspace in WORKSPACES
     }

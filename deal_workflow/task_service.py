@@ -29,6 +29,7 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from core.db import transaction
+from core.feature_flags import phase5d_enabled, phase5e_enabled
 from deal_workflow.constants import (
     TASK_OPEN_STATUSES,
     TASK_RESPONSIBLE_DEPARTMENTS,
@@ -51,8 +52,15 @@ from deal_workflow.service import (
     DealWorkflowValidation,
 )
 from deals.closing import closing_prerequisites
-from deals.ownership import effective_task_owner_sql
-from deals.permissions import has_deal_domain_access, resolve_deal_scope
+from deals.ownership import acquisition_owner_sql, effective_task_owner_sql
+from deals.permissions import (
+    DealPermission,
+    can_view_task_evidence,
+    has_deal_domain_access,
+    permissions_for_scope,
+    redact_deal_metadata,
+    resolve_deal_scope,
+)
 from deals.service import (
     _deal_context,
     _insert_deal_event,
@@ -80,6 +88,12 @@ TASK_SELECT = f"""
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _task_day_bounds(now_dt: datetime, tz_name: str) -> tuple[datetime, datetime]:
+    from commitments.service import _local_day_bounds
+
+    return _local_day_bounds(now_dt, tz_name)
 
 
 def _parse_iso(value: Any) -> Optional[datetime]:
@@ -110,11 +124,7 @@ async def _effective_task_operator(conn, task: dict) -> Optional[str]:
         SELECT ({task_owner}) AS operator_id
         FROM deal_tasks t
         JOIN leads l ON l.id = t.lead_id AND l.organization_id = t.organization_id
-        LEFT JOIN agents a ON a.id = l.agent_id AND a.deleted_at IS NULL
-        LEFT JOIN deal_responsibilities ddr
-          ON ddr.deal_id = t.deal_id AND ddr.department = 'dispositions'
-        LEFT JOIN deal_responsibilities tdr
-          ON tdr.deal_id = t.deal_id AND tdr.department = 'transaction_coordination'
+                       AND l.deleted_at IS NULL
         WHERE t.id = $1
         """,
         task.get("id"),
@@ -247,11 +257,7 @@ class TransactionTaskService:
         is_disp_owner = bool(context.get("disposition_owner_id") == actor.get("id"))
         is_disp_collab = bool(actor.get("id") in set(context.get("collaborator_ids") or []))
         is_acq_owner = bool(
-            actor.get("id") in {
-                context.get("lead_owner_id"),
-                context.get("lead_opportunity_owner_id"),
-                context.get("effective_acquisition_owner_id"),
-            }
+            context.get("effective_acquisition_owner_id") == actor.get("id")
         )
         can_manage = bool(is_admin or is_scoped_manager or is_tc_owner)
         can_correct = bool(
@@ -327,6 +333,7 @@ class TransactionTaskService:
     def _task_public(
         self, row: dict, *, now_dt: Optional[datetime] = None, tz_name: Optional[str] = None,
         authority: Optional[dict] = None, actor_id: Optional[str] = None,
+        perms: Optional[DealPermission] = None,
     ) -> dict:
         now_dt = now_dt or datetime.now(timezone.utc)
         due_dt = _parse_iso(row.get("due_at"))
@@ -339,6 +346,13 @@ class TransactionTaskService:
                 metadata = json.loads(row["metadata_json"])
             except Exception:
                 metadata = None
+        if perms is not None:
+            metadata = redact_deal_metadata(metadata, perms)
+        can_financial = can_view_task_evidence(perms)
+        completion_evidence = (
+            row.get("completion_evidence") if can_financial else None
+        )
+        completion_notes = row.get("completion_notes") if can_financial else None
         return {
             "id": row.get("id"),
             "deal_id": row.get("deal_id"),
@@ -351,8 +365,8 @@ class TransactionTaskService:
             "responsible_operator_name": row.get("responsible_operator_name"),
             "due_at": row.get("due_at"),
             "status": row.get("status"),
-            "completion_evidence": row.get("completion_evidence"),
-            "completion_notes": row.get("completion_notes"),
+            "completion_evidence": completion_evidence,
+            "completion_notes": completion_notes,
             "completed_at": row.get("completed_at"),
             "completed_by_operator_id": row.get("completed_by_operator_id"),
             "completed_by_operator_name": row.get("completed_by_operator_name"),
@@ -368,7 +382,13 @@ class TransactionTaskService:
             "permissions": self._task_permission_flags(authority, row, actor_id),
         }
 
-    async def _event_public(self, conn: Any, organization_id: str, task_id: str) -> list[dict]:
+    async def _event_public(
+        self,
+        conn: Any,
+        organization_id: str,
+        task_id: str,
+        perms: Optional[DealPermission] = None,
+    ) -> list[dict]:
         rows = await conn.fetch(
             """
             SELECT e.*, {name} AS actor_operator_name
@@ -383,9 +403,14 @@ class TransactionTaskService:
         for row in rows:
             item = dict(row)
             try:
-                item["metadata"] = json.loads(item.pop("metadata_json") or "{}")
+                metadata = json.loads(item.pop("metadata_json") or "{}")
             except Exception:
-                item["metadata"] = {}
+                metadata = {}
+            if perms is not None:
+                metadata = redact_deal_metadata(metadata, perms)
+                if not can_view_task_evidence(perms):
+                    item["reason"] = None
+            item["metadata"] = metadata
             events.append(item)
         return events
 
@@ -461,7 +486,7 @@ class TransactionTaskService:
             tz_name = await self._timezone_name(conn, deal["organization_id"])
             now_dt = datetime.now(timezone.utc)
             rows = await self._list_tasks_rows(conn, deal["organization_id"], deal_id)
-            tasks = [self._task_public(r, now_dt=now_dt, tz_name=tz_name, authority=authority, actor_id=actor['id']) for r in rows]
+            tasks = [self._task_public(r, now_dt=now_dt, tz_name=tz_name, authority=authority, actor_id=actor['id'], perms=perms) for r in rows]
             counts = {status: 0 for status in TASK_STATUSES}
             for task in tasks:
                 if task["status"] in counts:
@@ -487,6 +512,114 @@ class TransactionTaskService:
                 "task_types": list(TASK_TYPES),
                 "responsible_departments": list(TASK_RESPONSIBLE_DEPARTMENTS),
             }
+
+    async def _task_permissions_by_deal(
+        self,
+        conn: Any,
+        actor: dict,
+        current_user: dict,
+        deal_ids: list[str],
+        *,
+        scope: Optional[dict] = None,
+    ) -> dict[str, DealPermission]:
+        if not deal_ids:
+            return {}
+        if scope is None:
+            scope = await resolve_deal_scope(
+                conn, self.wf._scope_user(actor, current_user)
+            )
+        use_canonical = phase5e_enabled() and phase5d_enabled()
+        if use_canonical:
+            task_resp_sql = effective_task_owner_sql(
+                "t", "l3", "a3", "ddr", "tdr"
+            )
+        else:
+            task_resp_sql = "t.responsible_operator_id"
+        acquisition_owner = acquisition_owner_sql("l", "a")
+        rows = await conn.fetch(
+            f"""
+            SELECT d.id AS deal_id,
+                   l.assigned_representative_id AS lead_owner_id,
+                   l.opportunity_owner_operator_id AS lead_opportunity_owner_id,
+                   {acquisition_owner} AS effective_acquisition_owner_id,
+                   d.created_by_operator_id,
+                   d.updated_by_operator_id,
+                   d.closing_coordinator_operator_id,
+                   b.assigned_representative_id AS assignment_buyer_owner_id,
+                   ARRAY(
+                       SELECT DISTINCT rc.operator_id
+                       FROM relationship_contributions rc
+                       WHERE rc.organization_id = l.organization_id
+                         AND (
+                             rc.lead_id = l.id
+                             OR (rc.entity_type = 'deal' AND rc.entity_id = d.id)
+                         )
+                   ) AS contributor_ids,
+                   ARRAY(
+                       SELECT DISTINCT e.created_by_operator_id
+                       FROM deal_buyer_engagements e
+                       WHERE e.deal_id = d.id AND e.created_by_operator_id IS NOT NULL
+                       UNION
+                       SELECT DISTINCT e.updated_by_operator_id
+                       FROM deal_buyer_engagements e
+                       WHERE e.deal_id = d.id AND e.updated_by_operator_id IS NOT NULL
+                   ) AS engagement_creator_ids,
+                   ARRAY(
+                       SELECT DISTINCT COALESCE(de.performed_by_operator_id, de.actor_operator_id)
+                       FROM deal_events de
+                       WHERE de.deal_id = d.id
+                         AND de.event_type IN ('assignment_signed', 'closed')
+                         AND COALESCE(de.performed_by_operator_id, de.actor_operator_id) IS NOT NULL
+                   ) AS assignment_performer_ids,
+                   ARRAY(
+                       SELECT DISTINCT {task_resp_sql}
+                       FROM deal_tasks t
+                       JOIN leads l3
+                         ON l3.id = t.lead_id
+                        AND l3.organization_id = t.organization_id
+                        AND l3.deleted_at IS NULL
+                       WHERE t.deal_id = d.id
+                         AND ({task_resp_sql}) IS NOT NULL
+                   ) AS task_responsible_ids,
+                   (SELECT operator_id FROM deal_responsibilities dr
+                     WHERE dr.deal_id = d.id AND dr.department = 'dispositions' LIMIT 1) AS disposition_owner_id,
+                   (SELECT operator_id FROM deal_responsibilities dr
+                     WHERE dr.deal_id = d.id AND dr.department = 'transaction_coordination' LIMIT 1) AS tc_owner_id,
+                   COALESCE(
+                       (SELECT ARRAY_AGG(dc.operator_id) FROM deal_collaborators dc
+                         WHERE dc.deal_id = d.id AND dc.removed_at IS NULL),
+                       ARRAY[]::TEXT[]
+                   ) AS collaborator_ids
+            FROM deals d
+            JOIN leads l ON l.id = d.lead_id AND l.organization_id = d.organization_id
+            LEFT JOIN agents a ON a.id = l.agent_id AND a.deleted_at IS NULL
+            LEFT JOIN buyers b ON b.id = d.assignment_buyer_id
+            WHERE d.organization_id = $1 AND d.id = ANY($2::TEXT[])
+            """,
+            actor["organization_id"],
+            deal_ids,
+        )
+        result: dict[str, DealPermission] = {}
+        for raw in rows:
+            r = dict(raw)
+            context = {
+                "lead_owner_id": r.get("lead_owner_id"),
+                "lead_opportunity_owner_id": r.get("lead_opportunity_owner_id"),
+                "effective_acquisition_owner_id": r.get("effective_acquisition_owner_id"),
+                "created_by_operator_id": r.get("created_by_operator_id"),
+                "updated_by_operator_id": r.get("updated_by_operator_id"),
+                "closing_coordinator_operator_id": r.get("closing_coordinator_operator_id"),
+                "assignment_buyer_owner_id": r.get("assignment_buyer_owner_id"),
+                "contributor_ids": r.get("contributor_ids") or [],
+                "engagement_creator_ids": r.get("engagement_creator_ids") or [],
+                "assignment_performer_ids": r.get("assignment_performer_ids") or [],
+                "disposition_owner_id": r.get("disposition_owner_id"),
+                "tc_owner_id": r.get("tc_owner_id"),
+                "collaborator_ids": r.get("collaborator_ids") or [],
+                "task_responsible_ids": r.get("task_responsible_ids") or [],
+            }
+            result[r["deal_id"]] = permissions_for_scope(scope, context)
+        return result
 
     async def list_tasks(
         self,
@@ -524,6 +657,7 @@ class TransactionTaskService:
             role = actor.get("role")
 
             owner_ids: Optional[list[str]] = None
+            scope: Optional[dict] = None
             if scope_mode == "team":
                 if role != "manager":
                     raise DealWorkflowForbidden(
@@ -544,11 +678,7 @@ class TransactionTaskService:
 
             tz_name = await self._timezone_name(conn, organization_id)
             now_dt = datetime.now(timezone.utc)
-            local_now = now_dt.astimezone(ZoneInfo(tz_name))
-            day_start = datetime.combine(
-                local_now.date(), time.min, tzinfo=ZoneInfo(tz_name)
-            ).astimezone(timezone.utc)
-            day_end = day_start + timedelta(days=1)
+            day_start, day_end = _task_day_bounds(now_dt, tz_name)
             now_iso = now_dt.isoformat()
             day_start_iso = day_start.isoformat()
             day_end_iso = day_end.isoformat()
@@ -586,6 +716,7 @@ class TransactionTaskService:
                       ON d.id = t.deal_id AND d.organization_id = t.organization_id
                     JOIN leads l
                       ON l.id = t.lead_id AND l.organization_id = t.organization_id
+                     AND l.deleted_at IS NULL
                     LEFT JOIN agents a
                       ON a.id = l.agent_id AND a.deleted_at IS NULL
                     LEFT JOIN deal_responsibilities ddr
@@ -693,6 +824,14 @@ class TransactionTaskService:
                 (page - 1) * per_page,
             )
             tasks = []
+            page_deal_ids = sorted({
+                str(raw.get("deal_id"))
+                for raw in rows
+                if raw.get("deal_id")
+            })
+            perms_by_deal = await self._task_permissions_by_deal(
+                conn, actor, current_user, page_deal_ids, scope=scope
+            )
             for raw in rows:
                 row = dict(raw)
                 due_dt = _parse_iso(row.get("due_at"))
@@ -705,6 +844,10 @@ class TransactionTaskService:
                 deal_id = row.get("deal_id")
                 lead_id = row.get("lead_id")
                 effective_operator_id = row.get("effective_responsible_operator_id")
+                deal_perms = perms_by_deal.get(str(deal_id)) if deal_id else None
+                can_financial = bool(
+                    deal_perms and can_view_task_evidence(deal_perms)
+                )
                 tasks.append({
                     "id": task_id,
                     "deal_id": deal_id,
@@ -722,13 +865,19 @@ class TransactionTaskService:
                     "due_at": row.get("due_at"),
                     "status": row.get("status"),
                     "is_overdue": overdue,
-                    "completion_evidence": row.get("completion_evidence"),
-                    "completion_notes": row.get("completion_notes"),
+                    "completion_evidence": (
+                        row.get("completion_evidence") if can_financial else None
+                    ),
+                    "completion_notes": (
+                        row.get("completion_notes") if can_financial else None
+                    ),
                     "completed_at": row.get("completed_at"),
                     "completed_by_operator_id": row.get("completed_by_operator_id"),
                     "waived_at": row.get("waived_at"),
                     "waived_by_operator_id": row.get("waived_by_operator_id"),
-                    "waiver_reason": row.get("waiver_reason"),
+                    "waiver_reason": (
+                        row.get("waiver_reason") if can_financial else None
+                    ),
                     "failed_at": row.get("failed_at"),
                     "canceled_at": row.get("canceled_at"),
                     "created_at": row.get("created_at"),
@@ -762,8 +911,8 @@ class TransactionTaskService:
             tz_name = await self._timezone_name(conn, deal["organization_id"])
             row = await self._fetch_task(conn, deal["organization_id"], deal_id, task_id)
             return {
-                "task": self._task_public(row, tz_name=tz_name, authority=authority, actor_id=actor["id"]),
-                "events": await self._event_public(conn, deal["organization_id"], task_id),
+                "task": self._task_public(row, tz_name=tz_name, authority=authority, actor_id=actor["id"], perms=perms),
+                "events": await self._event_public(conn, deal["organization_id"], task_id, perms=perms),
                 "permissions": self._permission_flags(authority),
                 "organization_timezone": tz_name,
             }
@@ -859,8 +1008,8 @@ class TransactionTaskService:
             )
             tz_name = await self._timezone_name(conn, deal["organization_id"])
             return {
-                "task": self._task_public(task, tz_name=tz_name, authority=authority, actor_id=actor["id"]),
-                "events": await self._event_public(conn, deal["organization_id"], task_id),
+                "task": self._task_public(task, tz_name=tz_name, authority=authority, actor_id=actor["id"], perms=perms),
+                "events": await self._event_public(conn, deal["organization_id"], task_id, perms=perms),
                 "permissions": self._permission_flags(authority),
                 "organization_timezone": tz_name,
             }
@@ -1077,8 +1226,8 @@ class TransactionTaskService:
             if not changed_keys and not status_changed:
                 # No-op update still returns current state without audit noise.
                 return {
-                    "task": self._task_public(task, tz_name=tz_name, authority=authority, actor_id=actor["id"]),
-                    "events": await self._event_public(conn, deal["organization_id"], task_id),
+                    "task": self._task_public(task, tz_name=tz_name, authority=authority, actor_id=actor["id"], perms=perms),
+                    "events": await self._event_public(conn, deal["organization_id"], task_id, perms=perms),
                     "permissions": self._permission_flags(authority),
                     "organization_timezone": tz_name,
                 }
@@ -1196,8 +1345,8 @@ class TransactionTaskService:
                     evidence_reference=refreshed.get("completion_evidence"),
                 )
             return {
-                "task": self._task_public(refreshed, tz_name=tz_name, authority=authority, actor_id=actor["id"]),
-                "events": await self._event_public(conn, deal["organization_id"], task_id),
+                "task": self._task_public(refreshed, tz_name=tz_name, authority=authority, actor_id=actor["id"], perms=perms),
+                "events": await self._event_public(conn, deal["organization_id"], task_id, perms=perms),
                 "permissions": self._permission_flags(authority),
                 "organization_timezone": tz_name,
             }
@@ -1275,7 +1424,7 @@ class TransactionTaskService:
         tz_name = await self._timezone_name(conn, deal["organization_id"])
         now_dt = datetime.now(timezone.utc)
         task_rows = await self._list_tasks_rows(conn, deal["organization_id"], deal["id"])
-        tasks = [self._task_public(r, now_dt=now_dt, tz_name=tz_name, authority=authority, actor_id=actor['id']) for r in task_rows]
+        tasks = [self._task_public(r, now_dt=now_dt, tz_name=tz_name, authority=authority, actor_id=actor['id'], perms=perms) for r in task_rows]
         blockers: list[dict[str, Any]] = list(prerequisites["blockers"])
         warnings: list[dict[str, Any]] = []
         stage = deal.get("stage")

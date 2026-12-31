@@ -11,6 +11,7 @@ from core.feature_flags import (
     phase5e_enabled,
     work_queues_enabled,
 )
+from deals.ownership import effective_task_owner_sql
 from workspaces.catalog import ResolverFlags
 from workspaces.resolver import resolve_workspace_context
 
@@ -35,6 +36,7 @@ class WorkspaceContextService:
         primary_department: Optional[str] = None
         operator_id = current_user.get("operator_id")
         organization_id = current_user.get("organization_id")
+        has_task_responsibility = False
         if operator_id and not current_user.get("training_restricted"):
             primary_department = await self.db.fetchval(
                 """
@@ -47,6 +49,32 @@ class WorkspaceContextService:
                 operator_id,
                 organization_id,
             )
+            if phase5d_enabled() and organization_id:
+                task_owner = effective_task_owner_sql(
+                    "t", "l", "a", "ddr", "tdr"
+                )
+                has_task_responsibility = bool(
+                    await self.db.fetchval(
+                        f"""
+                        SELECT EXISTS (
+                            SELECT 1
+                            FROM deal_tasks t
+                            JOIN deals d
+                              ON d.id = t.deal_id
+                             AND d.organization_id = t.organization_id
+                            JOIN leads l
+                              ON l.id = t.lead_id
+                             AND l.organization_id = t.organization_id
+                             AND l.deleted_at IS NULL
+                            WHERE t.organization_id = $2
+                              AND t.status = 'pending'
+                              AND ({task_owner}) = $1
+                        )
+                        """,
+                        operator_id,
+                        organization_id,
+                    )
+                )
 
         return resolve_workspace_context(
             current_user,
@@ -57,4 +85,5 @@ class WorkspaceContextService:
                 phase4=phase4_enabled(),
                 phase5d=phase5d_enabled(),
             ),
+            has_task_responsibility=has_task_responsibility,
         )

@@ -18,6 +18,7 @@ from workspaces.catalog import (
     MODULE_ACQ_RELEASE,
     MODULE_DISPO_ASSIGNMENT_AGREEMENTS,
     MODULE_DISPO_BUYER_RELATIONSHIPS,
+    MODULE_DISPO_DEAL_FINANCIALS,
     MODULE_DISPO_DEALS,
     MODULE_DISPO_HANDOFFS,
     MODULE_DISPO_MARKETING,
@@ -28,6 +29,7 @@ from workspaces.catalog import (
     MODULE_TEAM_ACQUISITION_HANDOFFS,
     MODULE_TEAM_ATTENTION,
     MODULE_TEAM_CALENDAR,
+    MODULE_TEAM_DEAL_CORRECTIONS,
     MODULE_TEAM_DEAL_HANDOFFS,
     MODULE_TEAM_WORKLOAD,
     MODULES,
@@ -409,13 +411,14 @@ def test_manager_and_admin_oversight_are_scope_separated():
         "team_oversight",
     ]
     assert len(admin_workspaces["acquisitions"]) == 6
-    assert len(admin_workspaces["dispositions"]) == 5
+    assert len(admin_workspaces["dispositions"]) == 6
     assert len(admin_workspaces["transaction_coordination"]) == 4
     assert admin_workspaces["team_oversight"] == [
         MODULE_TEAM_WORKLOAD,
         MODULE_TEAM_CALENDAR,
         MODULE_TEAM_ATTENTION,
         MODULE_TEAM_DEAL_HANDOFFS,
+        MODULE_TEAM_DEAL_CORRECTIONS,
         MODULE_TEAM_ACQUISITION_HANDOFFS,
     ]
     assert {w["key"]: w["scope"] for w in admin_context["workspaces"]}[
@@ -492,6 +495,84 @@ def test_dependent_feature_flags_remove_unusable_modules():
     assert MODULE_TEAM_WORKLOAD not in _workspace_modules(no_allocation)[
         "team_oversight"
     ]
+
+
+def test_financial_correction_and_task_only_participants_get_minimal_contract():
+    financial_only = resolve_workspace_context(
+        _user(can_view_deal_financials=True),
+        primary_department="dispositions",
+        flags=_flags(),
+    )
+    assert _workspace_modules(financial_only) == {
+        "dispositions": [MODULE_DISPO_DEAL_FINANCIALS]
+    }
+    assert _module_href(
+        financial_only, "dispositions", MODULE_DISPO_DEAL_FINANCIALS
+    ) == "/deals?scope=mine"
+    assert _personal_modules(financial_only) == ["personal.calendar"]
+
+    financial_disabled = resolve_workspace_context(
+        _user(can_view_deal_financials=True),
+        primary_department="dispositions",
+        flags=_flags(phase5d=False),
+    )
+    assert financial_disabled["workspaces"] == []
+
+    correction_only = resolve_workspace_context(
+        _user(
+            "manager",
+            can_manage_deal_corrections=True,
+        ),
+        primary_department="acquisitions",
+        flags=_flags(),
+    )
+    assert _workspace_modules(correction_only) == {
+        "team_oversight": [
+            MODULE_TEAM_CALENDAR,
+            MODULE_TEAM_ATTENTION,
+            MODULE_TEAM_DEAL_HANDOFFS,
+            MODULE_TEAM_DEAL_CORRECTIONS,
+        ]
+    }
+    employee_correction = resolve_workspace_context(
+        _user(can_manage_deal_corrections=True),
+        primary_department="acquisitions",
+        flags=_flags(),
+    )
+    assert employee_correction["workspaces"] == []
+
+    task_only = resolve_workspace_context(
+        _user(),
+        primary_department="acquisitions",
+        flags=_flags(),
+        has_task_responsibility=True,
+    )
+    assert _workspace_modules(task_only) == {
+        "transaction_coordination": [MODULE_TC_TASKS]
+    }
+    assert _personal_modules(task_only) == [
+        "personal.calendar",
+        "transaction_coordination.tasks",
+    ]
+
+    task_only_phase5d_off = resolve_workspace_context(
+        _user(),
+        primary_department="acquisitions",
+        flags=_flags(phase5d=False),
+        has_task_responsibility=True,
+    )
+    assert task_only_phase5d_off["workspaces"] == []
+    assert _personal_modules(task_only_phase5d_off) == ["personal.calendar"]
+
+    # Outgoing acquisition departmental release remains available to
+    # authorized acquisition participants without adding disposition access.
+    agent_only = resolve_workspace_context(
+        _user(agent=True),
+        primary_department="acquisitions",
+        flags=_flags(),
+    )
+    assert MODULE_ACQ_RELEASE in _workspace_modules(agent_only)["acquisitions"]
+    assert "dispositions" not in _workspace_modules(agent_only)
 
 
 def test_context_endpoint_returns_disabled_shape_without_touching_database(monkeypatch):

@@ -229,7 +229,15 @@ def has_deal_domain_access(
     )
 
 
-def deal_involvement(context: dict[str, Any]) -> set[str]:
+def can_view_task_evidence(perms: Optional[DealPermission]) -> bool:
+    if perms is None:
+        return True
+    return bool(perms.can_view_disposition_financials or perms.can_correct)
+
+
+def deal_involvement(
+    context: dict[str, Any], *, include_tasks: bool = True
+) -> set[str]:
     ids: set[str] = set()
     for key in (
         "lead_owner_id", "lead_opportunity_owner_id", "effective_acquisition_owner_id",
@@ -240,10 +248,13 @@ def deal_involvement(context: dict[str, Any]) -> set[str]:
         val = context.get(key)
         if val:
             ids.add(str(val))
-    for key in (
+    array_keys = [
         "contributor_ids", "engagement_creator_ids", "assignment_performer_ids",
-        "collaborator_ids", "task_responsible_ids",
-    ):
+        "collaborator_ids",
+    ]
+    if include_tasks:
+        array_keys.append("task_responsible_ids")
+    for key in array_keys:
         for val in context.get(key) or []:
             if val:
                 ids.add(str(val))
@@ -465,6 +476,8 @@ def redact_deal_public(deal: dict[str, Any], perms: DealPermission) -> dict[str,
             "funds_received_cents", "funds_received", "funds_received_at",
             "outstanding_receivables_cents", "outstanding_receivables",
             "deal_gross_profit_cents", "deal_gross_profit",
+            "assignment_execution_evidence_document_id",
+            "assignment_execution_evidence_reference",
         ):
             if key in out:
                 out[key] = None
@@ -508,6 +521,14 @@ _DISPOSITION_FINANCIAL_TOKENS = (
 
 _BUYER_DETAIL_TOKENS = ("buyer_id", "buyer_name", "buyer_email")
 
+_TASK_EVIDENCE_TOKENS = (
+    "completion_evidence",
+    "completion_notes",
+    "waiver_reason",
+    "execution_evidence",
+    "execution_notes",
+)
+
 
 def _redact_metadata_value(value: Any, *, should_strip) -> Any:
     if isinstance(value, dict):
@@ -540,6 +561,10 @@ def redact_deal_metadata(metadata: Any, perms: DealPermission) -> Any:
             return True
         if not perms.can_view_buyer_details and any(
             token in key for token in _BUYER_DETAIL_TOKENS
+        ):
+            return True
+        if not can_view_task_evidence(perms) and any(
+            token in key for token in _TASK_EVIDENCE_TOKENS
         ):
             return True
         return False

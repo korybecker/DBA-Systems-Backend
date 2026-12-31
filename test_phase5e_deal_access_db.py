@@ -19,6 +19,8 @@ from deal_workflow.router import router as workflow_router
 from deal_workflow.task_service import TransactionTaskService
 from deals.router import router as deals_router
 from deals.service import DealService, _insert_deal_event
+from handoffs.schemas import OpportunityManagerAssignRequest
+from handoffs.service import HandoffService
 from test_phase2_communication_db import Fixture, _connect
 from test_phase5d_responsibilities_db import _add_operator
 from workspaces.router import router as workspaces_router
@@ -243,6 +245,22 @@ async def _make_deal(
     return deal_id, lead_id
 
 
+async def _assign_opportunity_owner(
+    conn, fx: Fixture, lead_id: str, to_operator_id: str,
+    *, by_operator_id: Optional[str] = None,
+) -> None:
+    actor_id = by_operator_id or fx.operator_ids["admin"]
+    actor = await _live_user(conn, actor_id)
+    await HandoffService(conn).manager_assign_opportunity(
+        lead_id,
+        OpportunityManagerAssignRequest(
+            to_operator_id=to_operator_id,
+            reason="Canonical opportunity ownership assignment for regression",
+        ),
+        actor,
+    )
+
+
 async def _insert_receipt(
     conn, fx: Fixture, deal_id: str, lead_id: str, *, recorded_by: str
 ) -> str:
@@ -330,6 +348,7 @@ def test_agent_only_acquisitions_access_release_and_redaction(monkeypatch):
             await _set_access(
                 conn,
                 agent_only,
+                prospect=1,
                 agent=1,
                 can_send_draft_offers=1,
                 can_send_official_offers=1,
@@ -346,6 +365,14 @@ def test_agent_only_acquisitions_access_release_and_redaction(monkeypatch):
                 buyer_id=buyer_id,
                 contract_done=False,
                 released=False,
+            )
+            await _assign_opportunity_owner(conn, fx, lead_id, agent_only)
+            await _set_access(
+                conn,
+                agent_only,
+                agent=1,
+                can_send_draft_offers=1,
+                can_send_official_offers=1,
             )
             await _insert_receipt(conn, fx, deal_id, lead_id, recorded_by=rep_b)
             user = await _live_user(conn, agent_only)
@@ -927,6 +954,9 @@ def test_financial_viewer_correction_manager_and_redaction_boundaries(monkeypatc
             assert buyer_body["deal"]["buyer_assignment_price_cents"] is None
             assert buyer_body["deal"]["expected_assignment_fee_cents"] is None
             assert len(buyer_body["engagements"]) == 1
+            assert buyer_body["engagements"][0]["offer_amount_cents"] is None
+            assert buyer_body["engagements"][0]["offer_amount"] is None
+            assert buyer_body["engagements"][0]["buyer_name"] == "Buyer redbuyer"
             assert buyer_body["receipts"] == []
 
             mgr_user = await _live_user(conn, mgr)
@@ -1536,6 +1566,788 @@ def test_live_revocation_and_phase5e_disabled_compatibility(monkeypatch):
             context_off = await _api(conn, agent_off, "GET", "/api/workspaces/context")
             assert context_off.status_code == 200
             assert context_off.json()["enabled"] is False
+        finally:
+            await fx.cleanup()
+
+    asyncio.run(run())
+
+
+def test_canonical_ownership_transfer_reassignment_and_release_authorization(monkeypatch):
+    _set_flags(monkeypatch)
+
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            admin = fx.operator_ids["admin"]
+            rep_a = fx.operator_ids["rep-a"]
+            rep_b = fx.operator_ids["rep-b"]
+            agent_only = fx.operator_ids["agentonly"]
+            await _set_access(conn, rep_a, prospect=1)
+            await _set_access(conn, rep_b, prospect=1)
+            await _set_access(conn, agent_only, agent=1)
+
+            agent_id = await fx.add_agent("relown", owner=agent_only, status="Active")
+            # Relationship ownership (assigned representative) is visible to
+            # Phase 5E deal involvement but is never opportunity ownership.
+            rel_deal, rel_lead = await _make_deal(
+                conn,
+                fx,
+                "relown",
+                lead_owner=agent_only,
+                created_by=admin,
+                agent_id=agent_id,
+                contract_done=False,
+                released=False,
+            )
+            # Agent relationship owner without any representative assignment is
+            # not even a deal participant.
+            no_rel_deal, no_rel_lead = await _make_deal(
+                conn,
+                fx,
+                "relzero",
+                created_by=admin,
+                agent_id=agent_id,
+                contract_done=False,
+                released=False,
+            )
+            agent_user = await _live_user(conn, agent_only)
+            rel_detail = await _api(
+                conn, agent_user, "GET", f"/api/deals/by-lead/{rel_lead}"
+            )
+            assert rel_detail.status_code == 200, rel_detail.text
+            assert rel_detail.json()["permissions"]["can_read"] is True
+            assert (
+                await _api(
+                    conn, agent_user, "GET", f"/api/deals/by-lead/{no_rel_lead}"
+                )
+            ).status_code == 403
+            rel_ready = await _api(
+                conn, agent_user, "GET", f"/api/deal-workflow/deals/{rel_deal}/readiness"
+            )
+            assert rel_ready.status_code == 200
+            assert rel_ready.json()["permissions"]["can_release"] is False
+            assert (
+                await _api(
+                    conn,
+                    agent_user,
+                    "POST",
+                    f"/api/deal-workflow/deals/{rel_deal}/contract-evidence",
+                    json={
+                        "evidence_type": "external",
+                        "reference": "relationship-owner-evidence",
+                        "executed_at": _iso(),
+                    },
+                )
+            ).status_code == 403
+
+            # Management-reassignment state blocks relationship fallback.
+            await conn.execute(
+                "UPDATE leads SET opportunity_reassignment_required = 1 WHERE id = $1",
+                no_rel_lead,
+            )
+            rep_b_user = await _live_user(conn, rep_b)
+            assert (
+                await _api(conn, rep_b_user, "GET", f"/api/deals/by-lead/{no_rel_lead}")
+            ).status_code == 403
+
+            # Canonical manager assignment creates opportunity ownership for a
+            # representative who is not the agent relationship owner.
+            await _assign_opportunity_owner(conn, fx, no_rel_lead, rep_a)
+            await conn.execute(
+                "UPDATE leads SET opportunity_reassignment_required = 0 WHERE id = $1",
+                no_rel_lead,
+            )
+            rep_a_user = await _live_user(conn, rep_a)
+            rep_a_list = await _api(conn, rep_a_user, "GET", "/api/deals?scope=mine")
+            assert rep_a_list.status_code == 200, rep_a_list.text
+            assert rep_a_list.json()["total"] == 1
+            assert rep_a_list.json()["items"][0]["deal_id"] == no_rel_deal
+            rep_a_detail = await _api(
+                conn, rep_a_user, "GET", f"/api/deals/by-lead/{no_rel_lead}"
+            )
+            assert rep_a_detail.status_code == 200, rep_a_detail.text
+            rep_a_ready = await _api(
+                conn, rep_a_user, "GET", f"/api/deal-workflow/deals/{no_rel_deal}/readiness"
+            )
+            assert rep_a_ready.status_code == 200
+            assert rep_a_ready.json()["permissions"]["can_record_evidence"] is True
+            assert rep_a_ready.json()["permissions"]["can_release"] is False
+            evidence = await _api(
+                conn,
+                rep_a_user,
+                "POST",
+                f"/api/deal-workflow/deals/{no_rel_deal}/contract-evidence",
+                json={
+                    "evidence_type": "external",
+                    "reference": "canonical-owner-evidence",
+                    "executed_at": _iso(),
+                },
+            )
+            assert evidence.status_code == 200, evidence.text
+            rep_a_ready = await _api(
+                conn, rep_a_user, "GET", f"/api/deal-workflow/deals/{no_rel_deal}/readiness"
+            )
+            assert rep_a_ready.status_code == 200
+            assert rep_a_ready.json()["permissions"]["can_release"] is True
+
+            # Canonical transfer moves opportunity authority to the recipient.
+            await _assign_opportunity_owner(conn, fx, no_rel_lead, rep_b)
+            rep_a_ready = await _api(
+                conn, rep_a_user, "GET", f"/api/deal-workflow/deals/{no_rel_deal}/readiness"
+            )
+            assert rep_a_ready.status_code == 200
+            assert rep_a_ready.json()["permissions"]["can_release"] is False
+            assert (
+                await _api(
+                    conn,
+                    rep_a_user,
+                    "POST",
+                    f"/api/deal-workflow/deals/{no_rel_deal}/contract-evidence",
+                    json={
+                        "evidence_type": "external",
+                        "reference": "former-owner-evidence",
+                        "executed_at": _iso(),
+                    },
+                )
+            ).status_code == 403
+            rep_b_detail = await _api(
+                conn, rep_b_user, "GET", f"/api/deals/by-lead/{no_rel_lead}"
+            )
+            assert rep_b_detail.status_code == 200, rep_b_detail.text
+            rep_b_ready = await _api(
+                conn, rep_b_user, "GET", f"/api/deal-workflow/deals/{no_rel_deal}/readiness"
+            )
+            assert rep_b_ready.status_code == 200
+            assert rep_b_ready.json()["permissions"]["can_release"] is True
+
+            # Domain revocation removes current release/readiness/evidence
+            # authorization even for the canonical owner.
+            await _set_access(conn, rep_b)
+            rep_b_revoked = await _live_user(conn, rep_b)
+            assert (
+                await _api(
+                    conn, rep_b_revoked, "GET", f"/api/deals/by-lead/{no_rel_lead}"
+                )
+            ).status_code == 403
+            assert (
+                await _api(
+                    conn,
+                    rep_b_revoked,
+                    "GET",
+                    f"/api/deal-workflow/deals/{no_rel_deal}/readiness",
+                )
+            ).status_code == 403
+            assert (
+                await _api(
+                    conn,
+                    rep_b_revoked,
+                    "POST",
+                    f"/api/deal-workflow/deals/{no_rel_deal}/contract-evidence",
+                    json={
+                        "evidence_type": "external",
+                        "reference": "revoked-owner-evidence",
+                        "executed_at": _iso(),
+                    },
+                )
+            ).status_code == 403
+            assert (
+                await _api(
+                    conn,
+                    rep_b_revoked,
+                    "POST",
+                    f"/api/deal-workflow/deals/{no_rel_deal}/release",
+                    json={"note": "revoked", "release_to_queue": True},
+                )
+            ).status_code == 403
+        finally:
+            await fx.cleanup()
+
+    asyncio.run(run())
+
+
+def test_phase5e_disabled_phase5d_record_compatibility_and_flag_combos(monkeypatch):
+    _set_flags(monkeypatch, PHASE5E_ENABLED="false")
+
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            admin = fx.operator_ids["admin"]
+            mgr = fx.operator_ids["mgr"]
+            rep_a = fx.operator_ids["rep-a"]
+            agent_only = fx.operator_ids["agentonly"]
+            await _set_access(conn, rep_a, prospect=1)
+            await _set_access(conn, agent_only, prospect=1, agent=1)
+            task_only_id = await _add_operator(conn, fx, "off-task")
+            await _set_access(conn, task_only_id)
+            cap_only_id = await _add_operator(conn, fx, "off-cap")
+            await _set_access(conn, cap_only_id, can_coordinate_transactions=1)
+
+            buyer_id = await fx.add_buyer("offbuyer", owner=rep_a, status="Active")
+            deal_id, lead_id = await _make_deal(
+                conn,
+                fx,
+                "offmain",
+                lead_owner=rep_a,
+                opp_owner=rep_a,
+                created_by=admin,
+                buyer_id=buyer_id,
+                released=False,
+            )
+            buyer_only_id = await _add_operator(conn, fx, "off-buyer")
+            await _set_access(conn, buyer_only_id, buyer=1)
+            await conn.execute(
+                "UPDATE buyers SET assigned_representative_id = $1 WHERE id = $2",
+                buyer_only_id,
+                buyer_id,
+            )
+            await _insert_task(
+                conn,
+                fx,
+                deal_id=deal_id,
+                lead_id=lead_id,
+                title="Explicit 5D task involvement",
+                responsible_operator_id=rep_a,
+                due_at=_iso(datetime.now(timezone.utc) + timedelta(days=1)),
+            )
+            await _insert_task(
+                conn,
+                fx,
+                deal_id=deal_id,
+                lead_id=lead_id,
+                title="Task-only non-domain task",
+                responsible_operator_id=task_only_id,
+                due_at=_iso(datetime.now(timezone.utc) + timedelta(days=1)),
+            )
+
+            rep_a_user = await _live_user(conn, rep_a)
+            rep_a_list = await _api(conn, rep_a_user, "GET", "/api/deals")
+            assert rep_a_list.status_code == 200
+            assert rep_a_list.json()["total"] == 1
+            assert (
+                await _api(conn, rep_a_user, "GET", f"/api/deals/by-lead/{lead_id}")
+            ).status_code == 200
+
+            buyer_user = await _live_user(conn, buyer_only_id)
+            assert (
+                await _api(conn, buyer_user, "GET", f"/api/deals/by-lead/{lead_id}")
+            ).status_code == 200
+
+            # Relationship-only ownership keeps 5D involvement (prospect access)
+            # but gains no opportunity release authority.
+            agent_id = await fx.add_agent("offrel", owner=agent_only, status="Active")
+            rel_deal, rel_lead = await _make_deal(
+                conn,
+                fx,
+                "offrel",
+                lead_owner=agent_only,
+                created_by=admin,
+                agent_id=agent_id,
+                contract_done=False,
+                released=False,
+            )
+            agent_user = await _live_user(conn, agent_only)
+            assert (
+                await _api(conn, agent_user, "GET", f"/api/deals/by-lead/{rel_lead}")
+            ).status_code == 200
+            rel_ready = await _api(
+                conn, agent_user, "GET", f"/api/deal-workflow/deals/{rel_deal}/readiness"
+            )
+            assert rel_ready.status_code == 200
+            assert rel_ready.json()["permissions"]["can_release"] is False
+
+            # Task-only records have no Phase 5D domain authorization.
+            task_user = await _live_user(conn, task_only_id)
+            assert (await _api(conn, task_user, "GET", "/api/deals")).status_code == 403
+            assert (
+                await _api(conn, task_user, "GET", f"/api/deals/by-lead/{lead_id}")
+            ).status_code == 403
+            assert (
+                await _api(conn, task_user, "GET", "/api/deal-workflow/tasks")
+            ).status_code == 404
+
+            # Scoped manager keeps 5D team management/release authority.
+            mgr_user = await _live_user(conn, mgr)
+            mgr_list = await _api(conn, mgr_user, "GET", "/api/deals?scope=team")
+            assert mgr_list.status_code == 200
+            assert any(item["deal_id"] == deal_id for item in mgr_list.json()["items"])
+            mgr_ready = await _api(
+                conn, mgr_user, "GET", f"/api/deal-workflow/deals/{deal_id}/readiness"
+            )
+            assert mgr_ready.status_code == 200
+            assert mgr_ready.json()["permissions"]["can_release"] is True
+
+            # Phase 5E enabled + Phase 5D disabled behaves like Phase 4 for
+            # record access: prospect domain remains, capability-only denied.
+            monkeypatch.setenv("PHASE5E_ENABLED", "true")
+            monkeypatch.setenv("PHASE5D_ENABLED", "false")
+            task_only_user = await _live_user(conn, task_only_id)
+            assert (
+                await _api(conn, task_only_user, "GET", "/api/deals")
+            ).status_code == 403
+            assert (
+                await _api(
+                    conn, task_only_user, "GET", f"/api/deals/by-lead/{lead_id}"
+                )
+            ).status_code == 403
+            cap_only = await _live_user(conn, cap_only_id)
+            assert (await _api(conn, cap_only, "GET", "/api/deals")).status_code == 403
+            rep_a_user = await _live_user(conn, rep_a)
+            assert (
+                await _api(conn, rep_a_user, "GET", "/api/deals?scope=mine")
+            ).status_code == 200
+            assert (
+                await _api(conn, rep_a_user, "GET", f"/api/deals/by-lead/{lead_id}")
+            ).status_code == 200
+            monkeypatch.setenv("PHASE5D_ENABLED", "true")
+
+            # With Phase 5E restored, task-only record access returns.
+            task_only_user = await _live_user(conn, task_only_id)
+            task_detail = await _api(
+                conn, task_only_user, "GET", f"/api/deals/by-lead/{lead_id}"
+            )
+            assert task_detail.status_code == 200, task_detail.text
+            task_list = await _api(conn, task_only_user, "GET", "/api/deals")
+            assert task_list.status_code == 200
+            assert task_list.json()["total"] == 1
+        finally:
+            await fx.cleanup()
+
+    asyncio.run(run())
+
+
+def test_task_only_list_authorization_precedes_count_and_pagination(monkeypatch):
+    _set_flags(monkeypatch)
+
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            admin = fx.operator_ids["admin"]
+            task_user_id = await _add_operator(conn, fx, "page-task")
+            await _set_access(conn, task_user_id)
+            task_deals: list[str] = []
+            task_leads: list[str] = []
+            for index in range(3):
+                deal_id, lead_id = await _make_deal(
+                    conn,
+                    fx,
+                    f"pagetask{index}",
+                    opp_owner=admin,
+                    lead_owner=admin,
+                    created_by=admin,
+                    released=True,
+                )
+                task_deals.append(deal_id)
+                task_leads.append(lead_id)
+                await _insert_task(
+                    conn,
+                    fx,
+                    deal_id=deal_id,
+                    lead_id=lead_id,
+                    title=f"Paged task {index}",
+                    responsible_operator_id=task_user_id,
+                    due_at=_iso(datetime.now(timezone.utc) + timedelta(days=index + 1)),
+                )
+            history_deals: list[str] = []
+            history_leads: list[str] = []
+            now = _iso()
+            for index in range(2):
+                deal_id, lead_id = await _make_deal(
+                    conn,
+                    fx,
+                    f"pagehist{index}",
+                    opp_owner=admin,
+                    lead_owner=admin,
+                    created_by=admin,
+                    released=True,
+                )
+                history_deals.append(deal_id)
+                history_leads.append(lead_id)
+                await conn.execute(
+                    """
+                    INSERT INTO relationship_contributions (
+                        id, organization_id, entity_type, entity_id, lead_id,
+                        operator_id, contribution_type, source_type, source_id,
+                        occurred_at, attribution_basis, metadata_json, created_at
+                    ) VALUES ($1,$2,'deal',$3,$4,$5,'assignment_secured','test',
+                              $3,$6,'recorded','{}',$6)
+                    """,
+                    str(uuid.uuid4()),
+                    fx.org_id,
+                    deal_id,
+                    lead_id,
+                    task_user_id,
+                    now,
+                )
+
+            task_user = await _live_user(conn, task_user_id)
+            seen: list[str] = []
+            for page in (1, 2):
+                response = await _api(
+                    conn,
+                    task_user,
+                    "GET",
+                    f"/api/deals?scope=mine&per_page=2&page={page}",
+                )
+                assert response.status_code == 200, response.text
+                body = response.json()
+                assert body["total"] == 3
+                assert body["pages"] == 2
+                seen.extend(item["deal_id"] for item in body["items"])
+            assert sorted(seen) == sorted(task_deals)
+            assert not set(seen) & set(history_deals)
+            for lead_id in history_leads:
+                assert (
+                    await _api(conn, task_user, "GET", f"/api/deals/by-lead/{lead_id}")
+                ).status_code == 403
+            for lead_id in task_leads:
+                assert (
+                    await _api(conn, task_user, "GET", f"/api/deals/by-lead/{lead_id}")
+                ).status_code == 200
+
+            # Company scope for admin still sees all legitimate deals.
+            admin_user = await _live_user(conn, admin)
+            admin_list = await _api(conn, admin_user, "GET", "/api/deals?per_page=100")
+            assert admin_list.status_code == 200
+            assert admin_list.json()["total"] == 5
+        finally:
+            await fx.cleanup()
+
+    asyncio.run(run())
+
+
+def test_task_and_assignment_evidence_redaction_for_restricted_participants(monkeypatch):
+    _set_flags(monkeypatch)
+
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            admin = fx.operator_ids["admin"]
+            rep_a = fx.operator_ids["rep-a"]
+            rep_b = fx.operator_ids["rep-b"]
+            task_only_id = await _add_operator(conn, fx, "evid-task")
+            buyer_only_id = await _add_operator(conn, fx, "evid-buyer")
+            fin_only_id = await _add_operator(conn, fx, "evid-fin")
+            await _set_access(conn, task_only_id)
+            await _set_access(conn, buyer_only_id, buyer=1)
+            await _set_access(conn, fin_only_id, can_view_deal_financials=1)
+            await _set_access(conn, rep_a, prospect=1)
+
+            buyer_id = await fx.add_buyer("evidbuyer", owner=buyer_only_id, status="Active")
+            deal_id, lead_id = await _make_deal(
+                conn,
+                fx,
+                "evidence",
+                opp_owner=rep_a,
+                lead_owner=rep_a,
+                created_by=admin,
+                buyer_id=buyer_id,
+                disposal_owner=rep_b,
+                released=True,
+            )
+            now = _iso()
+            await conn.execute(
+                """
+                INSERT INTO relationship_contributions (
+                    id, organization_id, entity_type, entity_id, lead_id,
+                    operator_id, contribution_type, source_type, source_id,
+                    occurred_at, attribution_basis, metadata_json, created_at
+                ) VALUES ($1,$2,'deal',$3,$4,$5,'deal_financial_review','test',
+                          $3,$6,'recorded','{}',$6)
+                """,
+                f"rc-{uuid.uuid4().hex[:8]}",
+                fx.org_id,
+                deal_id,
+                lead_id,
+                fin_only_id,
+                now,
+            )
+            await conn.execute(
+                """
+                INSERT INTO deal_buyer_engagements (
+                    id, organization_id, deal_id, lead_id, buyer_id, status,
+                    offer_amount_cents, notes, created_by_operator_id,
+                    updated_by_operator_id, created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,'selected',12000000,'buyer note',
+                          $6,$6,$7,$7)
+                """,
+                f"eng-{uuid.uuid4().hex[:8]}",
+                fx.org_id,
+                deal_id,
+                lead_id,
+                buyer_id,
+                rep_b,
+                now,
+            )
+            task_id = await _insert_task(
+                conn,
+                fx,
+                deal_id=deal_id,
+                lead_id=lead_id,
+                title="Evidence redaction task",
+                responsible_operator_id=task_only_id,
+                due_at=_iso(datetime.now(timezone.utc) + timedelta(days=1)),
+                status="completed",
+            )
+            await conn.execute(
+                """
+                UPDATE deal_tasks
+                   SET completion_evidence = 'secret-completion-evidence',
+                       completion_notes = 'secret-completion-notes'
+                 WHERE id = $1
+                """,
+                task_id,
+            )
+            await conn.execute(
+                """
+                INSERT INTO deal_task_events (
+                    id, organization_id, task_id, deal_id, event_type,
+                    actor_operator_id, from_status, to_status, reason,
+                    metadata_json, created_at
+                ) VALUES ($1,$2,$3,$4,'completed',$5,'pending','completed',
+                          'secret completion reason',
+                          $6,$7)
+                """,
+                f"te-{uuid.uuid4().hex[:8]}",
+                fx.org_id,
+                task_id,
+                deal_id,
+                admin,
+                json.dumps(
+                    {
+                        "completion_evidence": "secret-evidence",
+                        "reopened_from": {
+                            "status": "completed",
+                            "completion_evidence": "nested-secret",
+                        },
+                    }
+                ),
+                now,
+            )
+            await _insert_deal_event(
+                conn,
+                organization_id=fx.org_id,
+                deal_id=deal_id,
+                lead_id=lead_id,
+                event_type="task_completed",
+                from_stage="assignment_pending",
+                to_stage="assignment_pending",
+                actor_operator_id=admin,
+                performed_by_operator_id=None,
+                buyer_id=None,
+                notes="secret completion evidence in event notes",
+                evidence_reference="secret-evidence-reference",
+                occurred_at=now,
+                metadata={
+                    "completion_evidence": "secret-event-evidence",
+                    "reopened_from": {"completion_evidence": "nested-event-secret"},
+                    "safe": True,
+                },
+            )
+            agreement_id = f"agr-{uuid.uuid4().hex[:8]}"
+            await conn.execute(
+                """
+                INSERT INTO deal_assignment_agreements (
+                    id, organization_id, deal_id, lead_id, buyer_id,
+                    source_type, status, created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,'generated','executed',$6,$6)
+                """,
+                agreement_id,
+                fx.org_id,
+                deal_id,
+                lead_id,
+                buyer_id,
+                now,
+            )
+            await conn.execute(
+                """
+                UPDATE deal_assignment_agreements
+                   SET execution_evidence = 'signed-agreement-doc',
+                       execution_notes = 'secret-buyer-execution-note',
+                       provider_error = 'buyer-restricted@example.com',
+                       provider_response_json = $2
+                 WHERE id = $1
+                """,
+                agreement_id,
+                json.dumps(
+                    {
+                        "buyer_id": buyer_id,
+                        "buyer_name": "Restricted Buyer",
+                        "offer_amount_cents": 12000000,
+                        "safe": True,
+                    }
+                ),
+            )
+            await conn.execute(
+                """
+                UPDATE deals
+                   SET assignment_execution_evidence_type = 'external',
+                       assignment_execution_evidence_document_id = 'secret-doc-id',
+                       assignment_execution_evidence_reference = 'secret-evidence-ref',
+                       assignment_execution_evidence_recorded_by_operator_id = $2,
+                       assignment_execution_evidence_recorded_at = $3
+                 WHERE id = $1
+                """,
+                deal_id,
+                rep_b,
+                now,
+            )
+
+            def _assert_no_evidence_key(value: Any) -> None:
+                if isinstance(value, dict):
+                    for key, nested in value.items():
+                        assert "completion_evidence" not in str(key)
+                        assert "completion_notes" not in str(key)
+                        _assert_no_evidence_key(nested)
+                elif isinstance(value, list):
+                    for entry in value:
+                        _assert_no_evidence_key(entry)
+
+            task_user = await _live_user(conn, task_only_id)
+            task_detail = await _api(
+                conn, task_user, "GET", f"/api/deals/by-lead/{lead_id}"
+            )
+            assert task_detail.status_code == 200, task_detail.text
+            task_body = task_detail.json()
+            task_event = next(
+                ev for ev in task_body["events"] if ev["event_type"] == "task_completed"
+            )
+            assert task_event["notes"] is None
+            assert task_event["evidence_reference"] is None
+            task_meta = json.loads(task_event["metadata_json"])
+            _assert_no_evidence_key(task_meta)
+            assert task_meta["safe"] is True
+
+            deal_tasks = await _api(
+                conn,
+                task_user,
+                "GET",
+                f"/api/deal-workflow/deals/{deal_id}/tasks?status=all",
+            )
+            assert deal_tasks.status_code == 200, deal_tasks.text
+            deal_task = next(
+                t for t in deal_tasks.json()["tasks"] if t["id"] == task_id
+            )
+            assert deal_task["completion_evidence"] is None
+            assert deal_task["completion_notes"] is None
+
+            cross_deal = await _api(
+                conn, task_user, "GET", "/api/deal-workflow/tasks?status=all"
+            )
+            assert cross_deal.status_code == 200
+            cross_task = next(
+                t for t in cross_deal.json()["tasks"] if t["id"] == task_id
+            )
+            assert cross_task["completion_evidence"] is None
+            assert cross_task["completion_notes"] is None
+
+            task_single = await _api(
+                conn,
+                task_user,
+                "GET",
+                f"/api/deal-workflow/deals/{deal_id}/tasks/{task_id}",
+            )
+            assert task_single.status_code == 200, task_single.text
+            single_body = task_single.json()
+            assert single_body["task"]["completion_evidence"] is None
+            assert single_body["task"]["completion_notes"] is None
+            single_event = next(
+                ev for ev in single_body["events"] if ev["event_type"] == "completed"
+            )
+            assert single_event["reason"] is None
+            _assert_no_evidence_key(single_event["metadata"])
+
+            overview = await _api(
+                conn,
+                task_user,
+                "GET",
+                f"/api/deal-workflow/deals/{deal_id}/assignment-disposition",
+            )
+            assert overview.status_code == 200, overview.text
+            ov = overview.json()
+            assert ov["assignment_execution_evidence"]["document_id"] is None
+            assert ov["assignment_execution_evidence"]["reference"] is None
+            agreement = next(
+                a for a in ov["agreements"] if a["id"] == agreement_id
+            )
+            assert agreement["execution_evidence"] is None
+            assert agreement["execution_notes"] is None
+            assert agreement["provider_error"] is None
+            assert agreement["provider_response"] is None
+
+            buyer_user = await _live_user(conn, buyer_only_id)
+            buyer_detail = await _api(
+                conn, buyer_user, "GET", f"/api/deals/by-lead/{lead_id}"
+            )
+            assert buyer_detail.status_code == 200, buyer_detail.text
+            buyer_body = buyer_detail.json()
+            assert buyer_body["engagements"][0]["offer_amount_cents"] is None
+            assert buyer_body["engagements"][0]["offer_amount"] is None
+            assert buyer_body["engagements"][0]["buyer_name"] == "Buyer evidbuyer"
+            buyer_event = next(
+                ev
+                for ev in buyer_body["events"]
+                if ev["event_type"] == "task_completed"
+            )
+            assert buyer_event["notes"] is None
+            assert buyer_event["evidence_reference"] is None
+            _assert_no_evidence_key(json.loads(buyer_event["metadata_json"]))
+            buyer_overview = await _api(
+                conn,
+                buyer_user,
+                "GET",
+                f"/api/deal-workflow/deals/{deal_id}/assignment-disposition",
+            )
+            assert buyer_overview.status_code == 200, buyer_overview.text
+            bov = buyer_overview.json()
+            assert bov["assignment_execution_evidence"]["document_id"] is None
+            assert bov["assignment_execution_evidence"]["reference"] is None
+            buyer_agreement = next(
+                a for a in bov["agreements"] if a["id"] == agreement_id
+            )
+            assert buyer_agreement["execution_evidence"] is None
+            assert buyer_agreement["execution_notes"] is None
+            assert buyer_agreement["provider_error"] == "buyer-restricted@example.com"
+            assert buyer_agreement["provider_response"] is not None
+            assert "offer_amount_cents" not in buyer_agreement["provider_response"]
+            assert buyer_agreement["provider_response"]["buyer_id"] == buyer_id
+
+            fin_user = await _live_user(conn, fin_only_id)
+            fin_detail = await _api(
+                conn, fin_user, "GET", f"/api/deals/by-lead/{lead_id}"
+            )
+            assert fin_detail.status_code == 200, fin_detail.text
+            fin_body = fin_detail.json()
+            fin_event = next(
+                ev
+                for ev in fin_body["events"]
+                if ev["event_type"] == "task_completed"
+            )
+            assert fin_event["notes"] == "secret completion evidence in event notes"
+            assert fin_event["evidence_reference"] == "secret-evidence-reference"
+            fin_meta = json.loads(fin_event["metadata_json"])
+            assert fin_meta["completion_evidence"] == "secret-event-evidence"
+            assert fin_body["engagements"] == []
+            fin_overview = await _api(
+                conn,
+                fin_user,
+                "GET",
+                f"/api/deal-workflow/deals/{deal_id}/assignment-disposition",
+            )
+            assert fin_overview.status_code == 200, fin_overview.text
+            fov = fin_overview.json()
+            assert fov["assignment_execution_evidence"]["document_id"] == "secret-doc-id"
+            assert fov["assignment_execution_evidence"]["reference"] == "secret-evidence-ref"
+            fin_agreement = next(
+                a for a in fov["agreements"] if a["id"] == agreement_id
+            )
+            assert fin_agreement["execution_evidence"] == "signed-agreement-doc"
+            assert fin_agreement["execution_notes"] is None
+            assert fin_agreement["provider_error"] is None
+            assert fin_agreement["provider_response"] is None
         finally:
             await fx.cleanup()
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 import httpx
@@ -274,6 +274,91 @@ def test_agent_only_workspace_and_independent_offer_contract_capabilities(monkey
     asyncio.run(run())
 
 
+def test_financial_correction_and_task_only_workspace_contracts(monkeypatch):
+    _set_flags(monkeypatch)
+
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            financial = await _add_operator(conn, fx, "ctx-fin")
+            await _set_access(conn, financial, can_view_deal_financials=1)
+            await _set_affiliations(
+                conn,
+                financial,
+                primary_department="dispositions",
+                departments=("dispositions",),
+            )
+            context = await _get_context(conn, await _live_user(conn, financial))
+            assert _workspace_modules(context) == {
+                "dispositions": ["dispositions.deal_financials"]
+            }
+            assert _personal_modules(context) == ["personal.calendar"]
+            assert context["primary_workspace_key"] == "dispositions"
+
+            manager = fx.operator_ids["mgr"]
+            await _set_access(conn, manager, can_manage_deal_corrections=1)
+            await _set_affiliations(
+                conn,
+                manager,
+                primary_department="acquisitions",
+                departments=("acquisitions",),
+            )
+            context = await _get_context(conn, await _live_user(conn, manager))
+            assert _workspace_modules(context) == {
+                "team_oversight": [
+                    "team_oversight.calendar",
+                    "team_oversight.attention",
+                    "team_oversight.deal_handoffs",
+                    "team_oversight.deal_corrections",
+                ]
+            }
+            assert _personal_modules(context) == ["personal.calendar"]
+            assert context["primary_workspace_key"] is None
+
+            task_only = await _add_operator(conn, fx, "ctx-task")
+            await _set_access(conn, task_only)
+            from test_phase5e_deal_access_db import _insert_task, _make_deal
+
+            deal_id, lead_id = await _make_deal(
+                conn,
+                fx,
+                "ctxtask",
+                opp_owner=fx.operator_ids["admin"],
+                lead_owner=fx.operator_ids["admin"],
+                created_by=fx.operator_ids["admin"],
+                released=True,
+            )
+            await _insert_task(
+                conn,
+                fx,
+                deal_id=deal_id,
+                lead_id=lead_id,
+                title="Context task",
+                responsible_operator_id=task_only,
+                due_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+            )
+            context = await _get_context(conn, await _live_user(conn, task_only))
+            assert _workspace_modules(context) == {
+                "transaction_coordination": ["transaction_coordination.tasks"]
+            }
+            assert _personal_modules(context) == [
+                "personal.calendar",
+                "transaction_coordination.tasks",
+            ]
+            assert context["primary_workspace_key"] is None
+        finally:
+            await conn.execute(
+                "DELETE FROM deal_task_events WHERE organization_id = $1", fx.org_id
+            )
+            await conn.execute(
+                "DELETE FROM deal_tasks WHERE organization_id = $1", fx.org_id
+            )
+            await fx.cleanup()
+
+    asyncio.run(run())
+
+
 def test_capability_only_disposition_and_coordination_contexts_and_flag_dependency(monkeypatch):
     _set_flags(monkeypatch)
 
@@ -428,9 +513,9 @@ def test_manager_admin_scope_and_cross_organization_affiliation_filter(monkeypat
                 "team_oversight",
             ]
             assert len(modules["acquisitions"]) == 6
-            assert len(modules["dispositions"]) == 5
+            assert len(modules["dispositions"]) == 6
             assert len(modules["transaction_coordination"]) == 4
-            assert len(modules["team_oversight"]) == 5
+            assert len(modules["team_oversight"]) == 6
             scopes = {w["key"]: w["scope"] for w in context["workspaces"]}
             assert scopes["team_oversight"] == "company"
             assert context["primary_workspace_key"] is None

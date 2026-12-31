@@ -29,7 +29,7 @@ from typing import Any, Optional
 
 from core.db import transaction
 from core.deps import get_scoped_operator_ids
-from core.feature_flags import phase5e_enabled
+from core.feature_flags import phase5d_enabled, phase5e_enabled
 from core.training import is_training_restricted
 from deal_workflow.constants import (
     RESPONSIBILITY_DEPARTMENTS,
@@ -378,7 +378,10 @@ class DealWorkflowService:
         if actor.get("role") != "manager":
             return False
         scoped = set(await self._team_scope_ids(actor, current_user, executor) or [])
-        involved = deal_involvement(context)
+        involved = deal_involvement(
+            context,
+            include_tasks=phase5e_enabled() and phase5d_enabled(),
+        )
         if deal.get("closing_coordinator_operator_id"):
             involved.add(str(deal["closing_coordinator_operator_id"]))
         return bool(involved & scoped)
@@ -436,6 +439,8 @@ class DealWorkflowService:
         perms, context = await self._load_permissions(executor, actor, current_user, deal)
         if actor.get("role") == "admin":
             return perms, context
+        if not perms.can_read:
+            raise DealWorkflowForbidden("You do not have access to this deal.")
         if not await self._is_manager_in_deal_scope(executor, actor, current_user, context, deal):
             raise DealWorkflowForbidden(
                 "Only an administrator or a manager with this deal in their authorized team scope may manage responsibilities."
@@ -719,17 +724,35 @@ class DealWorkflowService:
                     f"Acquisition contract must be executed before {action} for Transaction Coordination."
                 )
 
-    async def _can_manage_release(self, executor, actor: dict, current_user: dict, deal: dict, context: dict) -> bool:
+    async def _can_manage_release(
+        self,
+        executor,
+        actor: dict,
+        current_user: dict,
+        deal: dict,
+        context: dict,
+        *,
+        perms: Optional[DealPermission] = None,
+    ) -> bool:
+        if perms is not None and not perms.can_read:
+            return False
         if actor.get("role") == "admin":
             return True
-        if context.get("lead_opportunity_owner_id") == actor.get("id"):
-            return True
-        if (
-            phase5e_enabled()
-            and context.get("effective_acquisition_owner_id") == actor.get("id")
+        if phase5e_enabled():
+            is_opportunity_owner = (
+                context.get("effective_acquisition_owner_id") == actor.get("id")
+            )
+        else:
+            is_opportunity_owner = (
+                context.get("lead_opportunity_owner_id") == actor.get("id")
+            )
+        if is_opportunity_owner:
+            return True if perms is None else bool(perms.can_write)
+        if not await self._is_manager_in_deal_scope(
+            executor, actor, current_user, context, deal
         ):
-            return True
-        return await self._is_manager_in_deal_scope(executor, actor, current_user, context, deal)
+            return False
+        return True if perms is None else bool(perms.can_write)
 
     async def _release_readiness_payload(self, conn, deal: dict, actor: dict, current_user: dict) -> dict:
         deal_row = await self._fetch_deal(conn, deal["organization_id"], deal["id"])
@@ -773,7 +796,9 @@ class DealWorkflowService:
                 "code": "buyer_price_optional",
                 "message": "Buyer-facing asking price and marketing materials are not required for release to Dispositions.",
             })
-        can_release = await self._can_manage_release(conn, actor, current_user, deal_row, context)
+        can_release = await self._can_manage_release(
+            conn, actor, current_user, deal_row, context, perms=perms
+        )
         can_record_evidence = can_release
         is_disposition_actor = bool(
             (context.get("disposition_owner_id") == actor.get("id"))
@@ -866,7 +891,9 @@ class DealWorkflowService:
             actor = await self._require_actor(conn, current_user)
             deal = await self._fetch_deal(conn, org, deal_id, for_update=True)
             perms, context = await self._load_permissions(conn, actor, current_user, deal)
-            if not await self._can_manage_release(conn, actor, current_user, deal, context):
+            if not await self._can_manage_release(
+                conn, actor, current_user, deal, context, perms=perms
+            ):
                 raise DealWorkflowForbidden(
                     "Only the current acquisition opportunity owner, a scoped manager, or an administrator may record contract evidence."
                 )
@@ -976,7 +1003,9 @@ class DealWorkflowService:
             actor = await self._require_actor(conn, current_user)
             deal = await self._fetch_deal(conn, org, deal_id, for_update=True)
             perms, context = await self._load_permissions(conn, actor, current_user, deal)
-            can_manage = await self._can_manage_release(conn, actor, current_user, deal, context)
+            can_manage = await self._can_manage_release(
+                conn, actor, current_user, deal, context, perms=perms
+            )
             is_disposition = (
                 context.get("disposition_owner_id") == actor.get("id")
                 and self._has_department_capability(actor, "dispositions")
@@ -1038,7 +1067,9 @@ class DealWorkflowService:
             actor = await self._require_actor(conn, current_user)
             deal = await self._fetch_deal(conn, org, deal_id, for_update=True)
             perms, context = await self._load_permissions(conn, actor, current_user, deal)
-            if not await self._can_manage_release(conn, actor, current_user, deal, context):
+            if not await self._can_manage_release(
+                conn, actor, current_user, deal, context, perms=perms
+            ):
                 raise DealWorkflowForbidden(
                     "Only the current acquisition opportunity owner, a scoped manager, or an administrator may release to Dispositions."
                 )

@@ -29,6 +29,7 @@ from core.deps import (
 )
 from core.feature_flags import phase5d_enabled
 from core.relationships import compute_maintenance_state
+from deals.ownership import effective_task_owner_sql
 from inventory.eligibility import ENTITY_CONFIG, normalize_domain
 from sms.response import SmsResponseService
 from sms.workflow import response_deadline_for
@@ -822,34 +823,21 @@ async def collect_operator_commitments_set(
 
         # 8c. Pending structured transaction tasks assigned to an operator or
         # their accountable department queue (single canonical task id, no N+1).
+        task_owner = effective_task_owner_sql("t", "l", "a", "dr", "dr2")
         task_rows = await db.fetch(
-            """
+            f"""
             SELECT t.id, t.deal_id, t.lead_id, t.task_type, t.title,
                    t.responsible_department, t.responsible_operator_id,
                    t.due_at, t.created_at, t.created_by_operator_id,
                    l.assigned_representative_id AS relationship_owner_id,
                    l.address AS lead_address,
-                   COALESCE(
-                     t.responsible_operator_id,
-                     CASE t.responsible_department
-                       WHEN 'acquisitions' THEN COALESCE(l.opportunity_owner_operator_id, l.assigned_representative_id)
-                       ELSE dr.operator_id
-                     END
-                   ) AS effective_responsible
+                   ({task_owner}) AS effective_responsible
             FROM deal_tasks t
             JOIN deals d ON d.id = t.deal_id AND d.organization_id = t.organization_id
             JOIN leads l ON l.id = t.lead_id AND l.organization_id = t.organization_id
                         AND l.deleted_at IS NULL
-            LEFT JOIN deal_responsibilities dr
-              ON dr.deal_id = t.deal_id AND dr.department = t.responsible_department
             WHERE t.organization_id = $1 AND t.status = 'pending'
-              AND COALESCE(
-                    t.responsible_operator_id,
-                    CASE t.responsible_department
-                      WHEN 'acquisitions' THEN COALESCE(l.opportunity_owner_operator_id, l.assigned_representative_id)
-                      ELSE dr.operator_id
-                    END
-                  ) = ANY($2::TEXT[])
+              AND ({task_owner}) = ANY($2::TEXT[])
             """,
             org, ops,
         )

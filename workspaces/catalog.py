@@ -45,6 +45,7 @@ MODULE_ACQ_RELEASE = "acquisitions.release"
 
 MODULE_DISPO_BUYER_RELATIONSHIPS = "dispositions.buyer_relationships"
 MODULE_DISPO_DEALS = "dispositions.deals"
+MODULE_DISPO_DEAL_FINANCIALS = "dispositions.deal_financials"
 MODULE_DISPO_HANDOFFS = "dispositions.handoffs"
 MODULE_DISPO_MARKETING = "dispositions.marketing"
 MODULE_DISPO_ASSIGNMENT_AGREEMENTS = "dispositions.assignment_agreements"
@@ -58,6 +59,7 @@ MODULE_TEAM_WORKLOAD = "team_oversight.workload"
 MODULE_TEAM_CALENDAR = "team_oversight.calendar"
 MODULE_TEAM_ATTENTION = "team_oversight.attention"
 MODULE_TEAM_DEAL_HANDOFFS = "team_oversight.deal_handoffs"
+MODULE_TEAM_DEAL_CORRECTIONS = "team_oversight.deal_corrections"
 MODULE_TEAM_ACQUISITION_HANDOFFS = "team_oversight.acquisition_handoffs"
 
 MODULE_PERSONAL_CALENDAR = "personal.calendar"
@@ -209,6 +211,15 @@ MODULES: tuple[ModuleDefinition, ...] = (
         order=120,
     ),
     ModuleDefinition(
+        key=MODULE_DISPO_DEAL_FINANCIALS,
+        label="Deal financials",
+        description="Deal pricing, fees, and receipts you are authorized to view.",
+        href="/deals?scope=mine",
+        workspace=WORKSPACE_DISPOSITIONS,
+        personal=False,
+        order=125,
+    ),
+    ModuleDefinition(
         key=MODULE_DISPO_HANDOFFS,
         label="Disposition handoffs",
         description="Disposition queue and responsibility handoffs.",
@@ -307,6 +318,15 @@ MODULES: tuple[ModuleDefinition, ...] = (
         workspace=WORKSPACE_TEAM_OVERSIGHT,
         personal=False,
         order=340,
+    ),
+    ModuleDefinition(
+        key=MODULE_TEAM_DEAL_CORRECTIONS,
+        label="Deal corrections",
+        description="Authorized corrections and reopening for team deals.",
+        href="/deals?scope=team",
+        workspace=WORKSPACE_TEAM_OVERSIGHT,
+        personal=False,
+        order=345,
     ),
     ModuleDefinition(
         key=MODULE_TEAM_ACQUISITION_HANDOFFS,
