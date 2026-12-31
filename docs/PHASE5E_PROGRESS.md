@@ -921,3 +921,208 @@ https://github.com/korybecker/DBA-Systems-Frontend/pull/119):
   development services were preserved; temporary verification accounts/tasks
   were removed and the temporary capability mutation on `phase5.qa.dispowner`
   was reverted.
+
+## 5E.4 - Universal My Work, shared modules and personal commitments (2026-12-31)
+
+### Carry-forward findings corrected
+
+1. **Authentication refresh lifecycle - fixed.**
+   - `lib/auth.ts` now tracks a monotonic session generation plus a profile
+     request sequence. `saveToken`/`removeToken` invalidate outstanding profile
+     refreshes; `fetchMe` captures token, generation, request sequence and the
+     active isolated-training flag at request start and applies a response only
+     when all four still match. Overlapping refreshes apply in request order
+     only (latest wins), `A -> B -> A` transitions cannot apply an old A
+     profile, and a stale 401 only logs out the session that issued it.
+   - `api/client.ts` records the token used for every response in a WeakMap
+     (`apiFetch`); a delayed 401 for a superseded token throws `APIError` for
+     its caller without logout/redirect, while a 401 for the current session
+     still logs out and redirects to `/login`.
+   - `useWorkspaceContext` bounded ticks re-check live auth/training state
+     after `fetchMe` and skip revalidation if the session changed; SMS/calls
+     navigation badge hooks include session identity/permissions/training in
+     their scope key and ignore stale responses across scope transitions that
+     retain access.
+   - Added `src/lib/auth.test.ts`, `src/api/client.session.test.ts`, and stale
+     session badge tests covering delayed responses after logout/login,
+     A -> B -> A, overlapping out-of-order refreshes, stale/current 401,
+     entering/exiting isolated training during an outstanding refresh, and
+     retained-access stale badge responses.
+
+2. **Canonical commitment coverage / Home regression - fixed.**
+   - `commitments/service.py` extends the canonical personal commitment
+     projection to capability-only deal participants: when lead-directory
+     access is absent, the lead entity is collected but filtered to
+     `deal_handoff`, `transaction_task` and `assignment_execution`
+     responsibility-owned commitments. Contact names/phones are only hydrated
+     for domains the caller may browse; capability-only participants receive
+     only deal context/address metadata.
+   - Commitment summary/list now dedupe canonical ids across allowed domains
+     and deal sources, include a bounded actionable `preview` (up to 4 overdue
+     + 4 due-today items, preserving prior-month overdue and immediate
+     callbacks), expose `timezone`, `domains`, `includes_deal_commitments` and
+     per-source `errors` for partial-failure reporting. Failures in one source
+     no longer fail the whole response; callers render partial warnings while
+     full failures render error/retry states instead of zero counts.
+   - `workspaces/resolver.py` grants `personal.commitments` to capability-only
+     dispositions/coordination participants and task-only participants when
+     deal workflow responsibilities/access exist, without granting prospect,
+     agent or buyer directory modules.
+   - Operational Home no longer uses Calendar's narrower monthly commitment
+     projection: it requests `/api/commitments/summary` when
+     `personal.commitments` is granted and renders the canonical counts,
+     due-today/overdue distinctions, prior-month overdue, immediate callbacks,
+     organization-timezone labels and partial failures alongside Calendar
+     appointments (Calendar remains independently requested only when granted).
+   - Added backend PostgreSQL regressions in
+     `test_phase5e_my_work_commitments_db.py` covering capability-only
+     disposition queue handoffs, task-only immediate/overdue transaction tasks,
+     user-owned lead commitment exclusion, contact redaction, domain-filter
+     denial, manager/other-operator denial, buyer+deal dedupe, partial source
+     failure reporting, DST 23h/25h day bounds, organization-timezone
+     due-today/overdue classification, and prior-month/immediate coverage.
+   - Updated workspace resolver unit/DB expectations and added frontend Home
+     hook/presenter tests for canonical summary usage, partial/full failures,
+     capability-only/task-only commitment rendering, independent calendar
+     errors, module-scoped requests and stale-response guards.
+
+### Universal My Work implementation
+
+- `/work` is now resolved through `WorkRoute`: canonical enabled contexts
+  render `UniversalWorkContainer`; authoritative disabled contexts preserve the
+  legacy domain-gated Phase 3 page; isolated training redirects to Dashboard;
+  capability-only/task-only operators with legitimate modules are not blocked
+  by directory-domain route guards.
+- `lib/myWork.ts` derives available modules from server `personal_modules` in
+  canonical order and supports URL-backed `?view=` and queue `?domain=` deep
+  links, valid default selection, and rejection of hidden/unauthorized module
+  URLs. Navigation updates wouter history (browser back/forward + reload) and
+  only the selected module mounts and fetches.
+- Modules reuse canonical surfaces/endpoints:
+  - Personal commitments (`CommitmentsModule` + `usePersonalCommitments`) with
+    status/type/page filters, URL sync, due/overdue/immediate badges, partial
+    errors, pagination, loading/empty/error/retry, and directory-href gating.
+  - Agent/seller/buyer work queues reuse `WorkContainer` in module mode with a
+    fixed authorized domain, hiding domain tabs and unrelated handoff modules;
+    retry states added for config/summary/list errors.
+  - Acquisition opportunity handoffs reuse `HandoffInbox` (loading/empty/error/
+    retry); departmental deal handoffs reuse `DealHandoffInbox` with
+    URL-backed `department` and `box` deep links; transaction tasks use
+    `TransactionTasksModule` + `useTransactionTasks` against the existing
+    `/api/deal-workflow/tasks` endpoint with `scope=mine` always, counts,
+    filters, pagination and loading/empty/error/retry states.
+  - Task-only/capability-only views never mount or request work queues,
+    directory handoffs or deal handoff modules they are not granted; canonical
+    commitment/transaction task links to inaccessible directories are hidden.
+- Workspace navigation now includes My Work when any canonical personal My Work
+  module is available, including capability-only/task-only operators.
+- Live permission changes during bounded revalidation recompute available
+  modules, unmount removed modules, select a valid fallback, and refresh the
+  selected module's data (`accessSignature` keying + manual refresh).
+
+### Verification
+
+- Frontend: `npx tsc --noEmit --pretty false` passed; `npm run test:run`
+  passed **108 files / 704 tests** (new auth lifecycle, API client stale 401,
+  My Work selection/container, timeline href gating, Home canonical summary,
+  workspace navigation, badge stale-scope tests included); `npm run build`
+  passed (356 modules, dist size warning unchanged).
+- Backend: targeted PostgreSQL regression selection passed **43 tests**
+  (`test_phase5e_workspaces.py`, `test_phase5e_workspaces_db.py`,
+  `test_phase5e_my_work_commitments_db.py`, `test_phase5e_deal_access_db.py`,
+  `test_phase5e_home_seller_leads_db.py`, `test_phase5e_review_correction_db.py`,
+  `test_phase5e_task_integrity_db.py`, `test_phase5b_commitments_db.py`,
+  `test_phase5b_integrity_pass_db.py`).
+- Focused Semgrep: new/changed frontend files 0 findings; changed backend files
+  surfaced only the pre-existing generic asyncpg dynamic-SQL pattern at
+  `commitments/service.py:2064` (fixed-literal SET fragments, unrelated to
+  this change); no new findings.
+- Playwright MCP (headed local browser, backend `PHASE5E_ENABLED=true` unless
+  noted):
+  - Administrator: Home requested `/api/commitments/summary` (not Calendar
+    monthly commitments), displayed 2 open commitments; `/work` canonicalized
+    to `/work?view=commitments` with all 7 modules; tab clicks produced
+    `/work?view=deal_handoffs` and `/work?view=transaction_tasks`, fetch only
+    selected module; back twice restored deal handoffs then commitments;
+    deep link `/work?view=deal_handoffs&department=dispositions&box=queue`
+    loaded shared queue offer and survived reload; mobile viewport (390px
+    target) rendered horizontally scrollable module tabs with no page-level
+    horizontal overflow.
+  - Agent-only employee (`phase5e4.qa.agentonly`, temporary): Home had
+    commitments card, no seller leads card; `/work` tabs only Commitments +
+    Agent work queue; `/work?domain=agent` fetched only
+    `/api/work/summary?domain=agent` and `/api/work/items?domain=agent...`;
+    hidden `/work?view=buyer_work` fell back to commitments with no buyer
+    request.
+  - Seller-only employee (`phase5e4.qa.selleronly`, temporary): Home showed
+    seller leads card + commitments; tabs Commitments, Seller work queue,
+    Opportunity handoffs; requests only lead work queue + `/api/handoffs`,
+    no agents/buyers/deal/tasks.
+  - Buyer-only employee (`phase5e4.qa.buyeronly`, temporary): Home no seller
+    leads card; tabs Commitments + Buyer work queue; `/work?view=buyer_work`
+    fetched only buyer work summary/items, no leads/agents/handoffs/deal.
+  - Multi-responsibility employee (`phase5e4.qa.multi`, temporary): all 7
+    modules present; Home commitments showed Deal handoff immediate due today;
+    transaction tasks and deal handoff modules loaded via canonical endpoints.
+  - Manager (`phase4.qa.manager`): Home showed team oversight workspace
+    shortcut but personal commitments were empty; My Work exposed only personal
+    modules (Commitments, three work queues, Opportunity handoffs), no team
+    commitment data mixed in.
+  - Dispositions capability-only (`phase5.qa.dispowner`): Home showed
+    Deal handoff commitment immediate due today, no leads card; My Work tabs
+    only Commitments + Deal handoffs; canonical deep link
+    `/work?view=deal_handoffs&department=dispositions&box=queue` displayed the
+    shared queue offer with Claim action; no directory requests.
+  - Transaction task-only (`phase5e4.qa.taskonly`, temporary + 1 due-today task
+    + 1 immediate task): Home showed 2 open transaction task commitments
+    (Due today 2) with no directory open links; My Work tabs only Commitments +
+    Transaction tasks; task module requested scope=mine, showed Pending 2 /
+    Due today 1 / Upcoming 1, filter URL updated to
+    `?view=transaction_tasks&status=overdue` and empty state; no open-task
+    directory links for task-only.
+  - Training-restricted (`phase5.qa.training`): login and `/work` remained on
+    `/training` with production features locked.
+  - Isolated training (`admin` opening published exercise
+    `9e8aa623-97aa-5053-9595-3668f54d2094` via SPA transition): training banner
+    shown, workspace switcher hidden, zero `/api/workspaces/context` requests
+    during the exercise; leaving the exercise restored the fresh production
+    shell.
+  - Live permission change: temporarily granted `phase5.qa.dispowner` prospect
+    access; after 16.5s + focus, `/api/auth/me` and context revalidated and My
+    Work tabs expanded to Commitments, Seller work queue, Opportunity handoffs,
+    Deal handoffs with Pipeline nav; reverting and repeating revalidation
+    removed those modules and nav without reload. QA access restored to 0.
+  - Feature-disabled (`PHASE5E_ENABLED=false`): capability-only `/work`
+    redirected to legacy Dashboard; admin saw legacy Dashboard (no operational
+    Home/workspace switcher) and legacy My Work with Agents/Buyers/Seller
+    Prospects tabs, Shared Inventory and handoffs; backend restored to
+    `PHASE5E_ENABLED=true` afterward and `/work` returned to universal modules.
+  - Temporary QA accounts/tasks were removed; `phase5.qa.dispowner` access
+    restored; local testdb, `.env.test`, QA datasets, mocked integrations and
+    running services preserved.
+
+### Commits
+
+Backend (`feat/phase5e-departmental-workspaces`, draft PR #118):
+- `64763fcd3839a304aac930a9b95c6c21bf3e7aa4` - canonical personal
+  commitments, capability-only My Work resolver access, backend regressions.
+- Progress-record documentation commit follows on the same branch.
+
+Frontend (`feat/phase5e-departmental-workspaces`, draft PR #119):
+- `28c4ace757ef5d72efab229d13b6e5503bf09212` - auth refresh lifecycle and
+  stale-401 guards, universal My Work composition/modules, canonical Home
+  commitment summary, tests, screenshots.
+
+### Limitations / deferred boundaries
+
+- Deal deep-link expansion beyond existing supported destinations (for
+  example opening a capability-only/task-only lead/deal destination) remains
+  later-checkpoint scope (5E.6/5E.7); inaccessible directory links are hidden
+  from capability-only/task-only presentation.
+- Full acquisitions/dispositions/transaction-coordination workspace hub
+  composition, dedicated `/work` task-completion actions, and Team Oversight
+  remain assigned to later checkpoints.
+- Bounded live profile/context revalidation still runs on focus/visibility
+  (15s throttle) and a 60s interval plus manual refresh.
+- No migrations were added (head remains 119); no production access,
+  deployments, merges or real external communications occurred.
