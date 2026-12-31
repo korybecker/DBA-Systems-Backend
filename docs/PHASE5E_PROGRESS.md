@@ -1126,3 +1126,12 @@ Frontend (`feat/phase5e-departmental-workspaces`, draft PR #119):
   (15s throttle) and a 60s interval plus manual refresh.
 - No migrations were added (head remains 119); no production access,
   deployments, merges or real external communications occurred.
+
+### CI evidence
+
+- Backend head `89f2e08c1efca4cba803ed0755a00a641466bea6`: workflow run
+  `52910473776` - `unit-tests` pass (2m7s), `test` pass (4m23s).
+- Frontend head `28c4ace757ef5d72efab229d13b6e5503bf09212`: workflow run
+  `52910481834` - `ci` pass (1m28s), Vercel pass, Vercel Preview Comments pass.
+- Progress-record documentation commit follows on PR #118 and is verified on
+  the same branch before completion.
