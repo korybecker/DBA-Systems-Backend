@@ -1932,3 +1932,207 @@ Verification for this follow-up:
 - No schema migration, deployment, production access, real external
   communication, Phase 5E.8 or Phase 5F work was performed.
 - Stopping after 5E.7 for independent review.
+
+---
+
+## Phase 5E.8 — Team Oversight, Administration navigation and rollout readiness
+
+### Bounded 5E.7 independent-review corrections
+
+**A. Background refresh must not interrupt active work (frontend)**
+
+- Findings: bounded workspace revalidation ticks and same-record manual
+  post-mutation refreshes called the same detail/list loaders used for initial
+  navigation. `useDealDetail` flipped `detailLoading`, cleared `saving` and
+  bumped mutation selection epochs, which could unmount nested workflow panels
+  and clear pending action ownership. `LeadDealWorkflowPanel` also reset its
+  resolved state on every tick, unmounting `DealWorkflowPanel` and discarding
+  unsaved evidence/notes drafts. The nested workflow, marketing, assignment
+  disposition and transaction-task hooks cleared busy/action/notice state on
+  every tick.
+- Disposition / implementation:
+  - `useDealDetail` now distinguishes initial/selection loads from same-record
+    background revalidation. Background revalidation keeps the detail and
+    mounted surface, does not flip `detailLoading`/`detailStatus('loading')`,
+    does not clear `saving`/notices, and does not bump selection/mutation
+    ownership. An authoritative mutation response invalidates any older
+    in-flight background refresh so a stale refresh cannot overwrite a durable
+    save. 401/403/404 background responses still clear detail, drafts, controls
+    and mutation ownership; transient background failures preserve the last
+    authorized view until the next bounded tick.
+  - `DealsPresenter` resets its form only on selected-lead change (including
+    authorization revoking detail), preserving authorized unsaved edits across
+    same-record refreshes.
+  - `LeadDealWorkflowPanel` keeps the nested panel mounted on same-lead ticks;
+    selection/scope changes still reset with an explicit loading state, and
+    401/403/404 background revocation hides and unmounts the panel/drafts.
+  - `useDealWorkflow`, `useDealTransactionTasks`, `useDealMarketing` and
+    `useDealAssignmentDisposition` skip ownership/notice/loading reset for
+    same-deal background ticks while retaining selection/scope invalidation and
+    reconciliation of stale durable actions. Revocation in background bumps
+    epochs, clears busy ownership and clears restricted data.
+  - Focused regressions added/updated: draft preservation across same-lead
+    revalidation, pending mutation busy ownership and stale-refresh isolation,
+    revocation clearing draft/controls, and updated workflow-action ownership
+    expectations.
+
+**B. TC handoff navigation for mixed-capability employees (frontend)**
+
+- Finding: `buildTransactionCoordinationModuleLinks` converted the general
+  `personal.deal_handoffs` module (legitimately granted by Dispositions
+  management) into a TC-specific handoff card/quick link whenever a TC closing
+  workspace existed, even without `can_coordinate_transactions`.
+- Disposition: TC-specific handoff cards and quick links now require the
+  canonical server-authorized `transaction_coordination.handoffs` module.
+  `personal.deal_handoffs` is no longer injected into the TC hub without that
+  authority. Dispositions handoff access (`dispositions.handoffs` /
+  `personal.deal_handoffs`) and independent closing capability are preserved.
+  Added a focused mixed-capability regression (Dispositions management +
+  closing, no coordination capability) asserting TC handoffs are absent while
+  Dispositions handoffs remain authorized.
+
+### Phase 5E.8 implementation
+
+**Team Oversight workspace**
+
+- Added `frontend/src/lib/teamOversight.ts`,
+  `TeamOversightWorkspaceContainer.tsx` and
+  `TeamOversightWorkspacePresenter.tsx`, wired through `WorkspaceHubRoute` for
+  `workspace.key === 'team_oversight'` (`/workspaces/team`).
+- Composes only server-authorized canonical modules in canonical order:
+  - Team workload: existing `/workload` page.
+  - Team calendar: existing `/calendar?scope=all`; `useCalendar` and
+    `CalendarContainer` now honor and preserve the URL-backed `scope=all`
+    filter so the deep link selects the authorized all-appointments view.
+  - Attention/operational exceptions: existing `/performance?view=team` for
+    managers; administrators are mapped to company scope
+    `/performance?view=company`; `usePerformance` honors the allowed
+    URL-backed `view` tab on initial load/scope resolution.
+  - Deal handoff oversight: reuses existing `DealHandoffInbox` locked to the
+    management `all` box (team-scoped for managers, company-scoped for admins
+    by server authorization), with personal queue/claim/accept/decline/return
+    actions hidden; only reassign/withdraw-management actions remain.
+  - Acquisition handoff oversight: reuses existing `HandoffInbox` locked to
+    the management `managed` box (team/company scoped by backend); personal
+    accept/decline/withdraw actions hidden, management reassignment retained.
+    My Work `/work?view=acquisition_handoffs&box=managed` now honors the
+    URL-backed `box` parameter.
+  - Authorized deal corrections: maps to existing
+    `/deals?scope=team` for manager-team workspaces and
+    `/deals?scope=company` for administrator-company workspaces; absent when
+    the canonical correction module is not authorized.
+- Manager team oversight and administrator company oversight derive scope from
+  the authoritative server workspace descriptor (`workspace.scope`); managers'
+  personal operational workspaces and quick links remain separate from
+  oversight. Hidden/unauthorized modules are not rendered or mounted and issue
+  no requests. `refreshSignal` from bounded workspace context revalidation
+  refreshes mounted oversight inboxes; removing a module unmounts its inbox.
+- Training-restricted, agent-only, prospect-only, buyer-only, capability-only
+  and multi-responsibility behavior remains server-authoritative and
+  unchanged.
+
+**Administration navigation**
+
+- `workspaceNavigation` now retains an explicit admin-only global
+  **Administration** navigation group (`id: administration`,
+  `testId: nav-administration`) containing the existing legitimate admin
+  destinations (`/admin/team`, `/admin/billing`, `/marketing`) for
+  administrators only, without exposing admin destinations to managers or
+  employees and without creating a departmental Administration workspace or
+  workspace switcher entry. Admin destinations are not duplicated in
+  Execution/System in Phase 5E-enabled navigation. Disabled-context legacy
+  navigation remains the pre-Phase-5E rollback shape.
+
+### Rollout readiness
+
+- **Existing feature flags** (no new flags; no migration beyond head 119):
+  - Prerequisite/rollout flags: `PHASE3_ALLOCATION_ENABLED=true`,
+    `PHASE3_WORK_QUEUES_ENABLED=true`,
+    `PHASE3_CONTINUOUS_ALLOCATION_ENABLED=true`, `PHASE4_ENABLED=true`,
+    `PHASE5D_ENABLED=true`, and `PHASE5E_ENABLED=true` for Phase 5E rollout.
+  - Callback/SMS workflow flags remain unchanged and independent.
+- **Rollout prerequisites**: migration head 119 applied; prerequisite flags
+  enabled in dependency order (Phase 3 → Phase 4 → Phase 5D → Phase 5E);
+  authoritative manager reporting lines (`manager_id`) and live operator
+  capabilities configured; mock/log-only local integrations preserved; no
+  production flag activation performed in this checkpoint.
+- **Workspace routing / deep links verified**: `/workspaces/team` resolves via
+  canonical workspace slug; `/workspaces/team` redirects to `/dashboard` when
+  5E is disabled or unauthorized; scope-aware deep links
+  `/calendar?scope=all`, `/performance?view=team|company`,
+  `/work?view=acquisition_handoffs&box=managed`, and
+  `/deals?scope=team|company` resolve through existing pages; Administration
+  destinations remain global admin-only nav.
+- **Feature-disabled compatibility**: with `PHASE5E_ENABLED=false`, workspace
+  routes redirect without mounting workspace hubs, no oversight handoff
+  requests are issued, and legacy `/deals` and lead detail routes remain
+  available. Backend restored to `PHASE5E_ENABLED=true` after verification;
+  `.env.test` unchanged.
+- **Known limitations / boundaries**:
+  - Team workload, team calendar, attention/performance and corrections remain
+    canonical existing pages linked from the hub; full tables/queues are not
+    duplicated into the hub. Deal and acquisition handoff oversight reuse the
+    existing inbox components in locked management mode rather than building a
+    competing assignment/reporting model.
+  - Background refresh preserves authorized drafts and busy ownership, but
+    selection/scope changes and authorization revocation intentionally discard
+    drafts/controls. Transient same-record refresh errors keep the last
+    authorized view until the next successful bounded revalidation.
+  - Deal handoff oversight is management-box (`box=all`) only; acquisition
+    handoff oversight is management-box (`box=managed`) only; backend
+    authorization remains authoritative for team vs company scope.
+  - Training isolation and Phase 5E-disabled rollback behavior depend on the
+    existing server context contract; no Phase 5F functionality was added.
+- **Rollback behavior**: disable `PHASE5E_ENABLED` to restore legacy routing
+  and pre-Phase-5E navigation without schema rollback (no migrations added);
+  local `.env.test` and QA data remain intact.
+
+### Targeted verification (Phase 5E.8)
+
+- **Frontend unit/regression tests** (targeted only; full suite not rerun
+  locally): new/updated Phase 5E.8 suites plus directly affected 5E.6/5E.7
+  suites passed, including `TeamOversightWorkspacePresenter.test.tsx` (7 tests),
+  `workspaceNavigation.test.ts` (10 tests), TC mixed-capability tests,
+  `useDealMutationIsolation`, `useDealWorkflowHooks.isolation`,
+  `useDealLiveRevalidation`, `LeadDealWorkflowPanel` (7 tests),
+  `useCalendar.assignee`, `usePerformance`, `UniversalWorkContainer`,
+  `myWork`, and DealsPresenter context/corrections suites.
+- **Frontend TypeScript/build**: `npx tsc --noEmit --pretty false` passed;
+  `npm run build` passed (Vite 5.4.21; only pre-existing chunk/browserslist
+  notices).
+- **Backend targeted PostgreSQL tests** (existing authorization/scope suites,
+  no backend code change): 6 passed — manager/admin oversight scope separation,
+  capability-only dispositions/coordination, multi-responsibility ordering,
+  no-access/training workspace exclusion, manager/admin cross-organization
+  scope filter, training-context isolation.
+- **Semgrep**: focused scan on all 26 modified/new frontend files
+  (`p/owasp-top-ten`, `p/typescript`, metrics off): **0 findings** (79 rules
+  run, 0 errors, exit 0); `outputs/phase5e8/semgrep.json`.
+- **Headed Playwright browser verification** (Microsoft Edge, headed; reusable
+  script `outputs/phase5e8/verify.cjs`):
+  - Phase 5E enabled: **79/79 checks passed**, **0 failed**; screenshots `01`–`13`
+    and `results.json` in `outputs/phase5e8/`. Covered manager team oversight,
+    admin company oversight + Administration navigation, ordinary
+    employee/capability-only exclusions, multi-responsibility personal/oversight
+    separation, background refresh draft preservation and live revocation,
+    mixed-capability TC handoff gating with preserved Dispositions handoffs,
+    mobile 390×844 overflow/navigation, training isolation, and deep links.
+  - Phase 5E disabled (`PHASE5E_ENABLED=false`, backend restarted then restored
+    true): **7/7 checks passed**, `results-disabled.json`; workspace routes
+    redirected, no hubs rendered, legacy deals/lead detail remained available.
+  - Temporary mixed-capability operator and revocation fixture changes were
+    removed/restored; QA data, `.env.test`, local testdb and mocked
+    integrations preserved.
+
+### Final commits / CI
+
+- Backend `feat/phase5e-departmental-workspaces` (PR #118): this progress
+  record update (implementation verification documented here; no backend
+  production code change).
+- Frontend `feat/phase5e-departmental-workspaces` (PR #119): bounded 5E.7
+  corrections A/B regressions plus Phase 5E.8 Team Oversight, Administration
+  navigation and rollout-readiness implementation.
+- Final CI status and mandatory PostgreSQL gate counts are monitored at the
+  exact final head SHAs and reported with the completion summary; no merges,
+  deployments, production access, external communications or Phase 5F work
+  performed. Stopping after Phase 5E.8 for independent review.
