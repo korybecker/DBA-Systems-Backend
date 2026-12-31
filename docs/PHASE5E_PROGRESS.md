@@ -6,8 +6,10 @@ Canonical specification: `docs/PHASE5E_DEPARTMENTAL_WORKSPACES.md`.
 
 - Backend branch: `feat/phase5e-departmental-workspaces` (from Phase 5D head);
   draft PR #118 is open against `feat/phase5d-transaction-coordination`.
-- Frontend branch: `feat/phase5e-departmental-workspaces` (from Phase 5D head;
-  no frontend changes in 5E.1 or 5E.2).
+- Frontend branch: `feat/phase5e-departmental-workspaces` (from Phase 5D head
+  `0f603fc7f7f998e86e0d8fc7c899b2f8c6ec6cf7`); draft PR #119 is open against
+  `feat/phase5d-transaction-coordination`. 5E.3 implementation commit:
+  `d8b96ba8e912fdccc5d2321aad92bcdf770b7080`.
 - No pull request has been merged or deployed for Phase 5E yet.
 
 ## Checkpoint status
@@ -16,7 +18,7 @@ Canonical specification: `docs/PHASE5E_DEPARTMENTAL_WORKSPACES.md`.
 |---|---|---|
 | 5E.1 | Implemented; awaiting review | Flag, catalog, resolver, context endpoint, unit + PostgreSQL permission-matrix tests |
 | 5E.2 | Implemented; awaiting review | Canonical deal/task access, live capability resolution, redaction, scope/responsibility filtering, cross-deal task API |
-| 5E.3 | Not started | Frontend shell, navigation, Home |
+| 5E.3 | Implemented; awaiting review | Frontend workspace shell, role-aware nav/switcher, operational Home, hub routes, browser verification |
 | 5E.4 | Not started | Shared modules and universal My Work |
 | 5E.5 | Not started | Acquisitions workspace |
 | 5E.6 | Not started | Authorized deal context and Dispositions workspace |
@@ -607,3 +609,146 @@ this pass is `892481c3fc2a3386c6c8190c8a8444b4f14fb90c` on
 - Administrators and correction-authorized scoped managers may access trashed
   opportunities for recovery/administrative correction; ordinary users and stale
   task links receive 404 until restoration. Historical rows are retained.
+
+## 5E.3 - Frontend workspace shell, role-aware navigation, and operational Home (2026-12-31)
+
+### Delivered
+
+- Added canonical workspace context client contract
+  (`apiGetWorkspaceContext`, `WorkspaceContextResponse`,
+  `WorkspaceDescriptor`, `WorkspaceModuleDescriptor`) for
+  `GET /api/workspaces/context`.
+- Added session/scope-keyed `lib/workspaceContext.ts` + `useWorkspaceContext`:
+  one in-flight request shared across Layout/Home/workspace routes, scope-key
+  invalidation on identity/role/domain/capability/training changes, reset on
+  token save/logout, no request for training-restricted sessions, and safe
+  disabled fallback on failure.
+- Added pure `lib/workspaceNavigation.ts` navigation builder and wired Layout to
+  it:
+  - Home direct link at `/dashboard`.
+  - Context-driven workspace switcher (role-aware, de-duplicated, active label
+    inside workspace hubs, desktop + mobile parity).
+  - Existing canonical permission-gated groups preserved (Pipeline, Execution,
+    Intelligence, System); no new permission inference from presets or nav
+    visibility.
+  - Pre-Phase-5E navigation unchanged when the context is disabled.
+- Added `/workspaces/:slug` workspace shell hub route with canonical workspace
+  switcher, module cards using server-supplied hrefs, primary/scope badges, and
+  redirect to `/dashboard` when the context is disabled or the workspace is not
+  present in the canonical context.
+- Added operational Home at `/dashboard` for Phase 5E-enabled unrestricted
+  authenticated users: workspace shortcuts with primary emphasis, personal
+  module shortcuts, today's calendar/commitments, and recent seller leads only
+  when the canonical context grants those modules. No performance scorecard or
+  hidden-module requests; sections load incrementally.
+- Gated existing shell-only call/SMS badge summary requests and PostCallHost by
+  effective domain/call access so capability-only roles do not call hidden
+  module endpoints.
+- Preserved training redirects, demo restrictions, existing URLs/history
+  behavior, and Phase 5E-disabled dashboard/navigation compatibility.
+- Added unit/component/hook tests and saved 19 browser verification screenshots
+  in `frontend/docs/phase5e3-screenshots/`.
+
+### Changed files
+
+Backend (this progress record only):
+- `docs/PHASE5E_PROGRESS.md`
+
+Frontend (`feat/phase5e-departmental-workspaces`, implementation commit
+`d8b96ba8e912fdccc5d2321aad92bcdf770b7080`, draft PR #119 against
+`feat/phase5d-transaction-coordination`):
+- `src/api/client.ts`
+- `src/App.tsx`
+- `src/lib/auth.ts`
+- `src/lib/workspaceContext.ts` (new)
+- `src/lib/workspaceContext.test.ts` (new)
+- `src/lib/workspaceNavigation.ts` (new)
+- `src/lib/workspaceNavigation.test.ts` (new)
+- `src/hooks/useWorkspaceContext.ts` (new)
+- `src/hooks/useWorkspaceContext.test.tsx` (new)
+- `src/hooks/useOperationalHome.ts` (new)
+- `src/hooks/useOperationalHome.test.tsx` (new)
+- `src/hooks/useCallsNavBadge.ts`
+- `src/hooks/useSmsNavBadge.ts`
+- `src/hooks/shellNavBadges.test.tsx` (new)
+- `src/components/Layout.tsx`
+- `src/components/containers/DashboardContainer.tsx`
+- `src/components/containers/OperationalHomeContainer.tsx` (new)
+- `src/components/containers/WorkspaceHubRoute.tsx` (new)
+- `src/components/presenters/OperationalHomePresenter.tsx` (new)
+- `src/components/presenters/OperationalHomePresenter.test.tsx` (new)
+- `src/components/presenters/WorkspaceHubPresenter.tsx` (new)
+- `src/components/presenters/WorkspaceHubPresenter.test.tsx` (new)
+- `docs/phase5e3-screenshots/*.png` (19 screenshots)
+
+No backend contract changes, no migrations, no merges/deployments, no
+production access, and no Phase 5E.4-5E.8 or 5F implementation.
+
+### Verification
+
+- Frontend TypeScript: `npx tsc --noEmit --pretty false` passed.
+- Targeted frontend tests: 11 files / 55 tests passed, including 32 new
+  Phase 5E.3 tests (workspace navigation contracts for disabled/legacy,
+  administrator, agent-only, financial-only, correction-only, task-only,
+  multi-responsibility and de-duplication; context loader dedupe/scope/reset/
+  training-restriction/failure fallback; operational Home module-scoped
+  requests; presenter and workspace hub contracts; shell badge gating) plus
+  affected regression suites (`usePhase4Config`, `TrainingPresenters`,
+  `DashboardPresenter`, `useCommitmentSummary`).
+- Frontend production build: `npm run build` passed.
+- Focused Semgrep on all changed source files (existing non-UTF8-readable
+  `src/api/client.ts` scanned via an ASCII-normalized copy): 0 findings.
+- Playwright MCP headed-browser verification against the locally running app:
+  - Administrator: operational Home, four workspaces, workspace switcher,
+    workspace hub, canonical module link (`/leads`) + browser back/reload,
+    Calendar shortcut.
+  - Representative/appointment setter (`phase4.qa.setter`) and full-cycle
+    acquisitions (`phase4.qa.fullcycle`): workspace shortcuts, primary badge,
+    personal module shortcuts, switcher.
+  - Dispositions (`phase4.qa.dispositions`), TC (`phase5.qa.tcowner`), manager
+    (`phase4.qa.manager`), multi-responsibility manager (`phase5.qa.dmgr`):
+    context-derived navigation, distinct multi-responsibility workspaces without
+    duplicates, capability/financial/correction/task contracts.
+  - Capability-only (`phase5.qa.dispowner`): dispositions-only Home/hub, no
+    leads/commitments/performance/callback/post-call/SMS-summary requests, zero
+    failed API responses, inaccessible workspace URL redirect to `/dashboard`.
+  - Direct-to-seller-only (`phase5.qa.acquisitions`), buyer-only
+    (`phase5.qa.dispositions`), and a temporary agent-only verification account:
+    independent direct-to-agent/seller/buyer access without cross-leakage;
+    temporary account and its presence row removed afterward.
+  - Training-restricted (`phase5.qa.training`): `/training` redirect, no
+    workspace context request, workspace URL remains confined to training.
+  - Phase 5E disabled (`PHASE5E_ENABLED=false`): legacy Dashboard/navigation
+    unchanged, no operational Home/workspace switcher, workspace URL redirects
+    to legacy Dashboard; local backend restored to `PHASE5E_ENABLED=true`.
+  - Mobile viewport (390px): mobile nav trigger, groups, and workspace links
+    verified.
+- Screenshots saved in `frontend/docs/phase5e3-screenshots/`:
+  `01-admin-home.png`, `01b-admin-workspace-team.png`,
+  `02-setter-home.png`, `03-fullcycle-home.png`,
+  `04-dispositions-home.png`, `05-tc-home.png`, `06-tc-workspace.png`,
+  `07-manager-home.png`, `08-multiresponsibility-home.png`,
+  `09-capability-only-home.png`,
+  `09b-capability-only-dispositions-hub.png`,
+  `10-direct-seller-home.png`,
+  `10b-direct-seller-acquisitions-hub.png`,
+  `11-agent-only-home.png`,
+  `11b-agent-only-acquisitions-hub.png`, `12-buyer-only-home.png`,
+  `13-training-restricted.png`,
+  `14-feature-disabled-legacy-dashboard.png`, `15-mobile-nav.png`.
+
+### Limitations / deferred checkpoint boundaries
+
+- Workspace module deep links whose destination route/context is owned by later
+  checkpoints remain contract links for now: 5E.4 (universal My Work/task
+  modules; `/work?view=transaction_tasks` currently falls back to the existing
+  Work default view for domain users and redirects capability-only users to
+  Dashboard), 5E.6 (financial-only `/deals?scope=mine` and correction-only
+  `/deals?scope=team` route access), and 5E.7 (workspace-specific hub modules).
+- Existing global Twilio token/presence initialization remains unchanged in the
+  app shell.
+- Workspace routes redirect to `/dashboard` for disabled/unknown contexts; no
+  standalone 404 was added for new Phase 5E routes so rollback remains graceful.
+- Local `testdb`, `.env.test`, QA datasets, mocked integrations, and running
+  frontend/backend development services were preserved (temporary agent-only
+  verification account removed).
