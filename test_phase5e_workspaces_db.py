@@ -160,6 +160,61 @@ def _module_href(context: dict[str, Any], workspace_key: str, module_key: str) -
     raise AssertionError(f"{module_key} not found in {workspace_key}")
 
 
+def test_workspace_context_is_isolated_during_training_context(monkeypatch):
+    _set_flags(monkeypatch)
+
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        try:
+            rep_a = fx.operator_ids["rep-a"]
+            await _set_access(
+                conn,
+                rep_a,
+                prospect=1,
+                agent=1,
+                buyer=1,
+                can_coordinate_transactions=1,
+                can_view_deal_financials=1,
+            )
+            await _set_affiliations(
+                conn,
+                rep_a,
+                primary_department="acquisitions",
+                departments=("acquisitions", "transaction_coordination"),
+                responsibilities=("seller_outreach",),
+            )
+            production = await _get_context(conn, await _live_user(conn, rep_a))
+            assert production["enabled"] is True
+            assert production["workspaces"]
+
+            # Qualified/admin preview in an isolated training exercise must not
+            # receive production workspace state.
+            preview_user = await _live_user(conn, rep_a)
+            preview_user["is_training_context"] = True
+            preview = await _get_context(conn, preview_user)
+            assert preview["enabled"] is False
+            assert preview["workspaces"] == []
+            assert preview["personal_modules"] == []
+
+            # Mandatory training-restricted operators are blocked identically.
+            restricted_user = await _live_user(conn, rep_a)
+            restricted_user["is_training_context"] = True
+            restricted_user["training_restricted"] = True
+            restricted = await _get_context(conn, restricted_user)
+            assert restricted["enabled"] is False
+            assert restricted["workspaces"] == []
+            assert restricted["personal_modules"] == []
+
+            # Production context returns normally once the isolated context exits.
+            restored = await _get_context(conn, await _live_user(conn, rep_a))
+            assert restored == production
+        finally:
+            await fx.cleanup()
+
+    asyncio.run(run())
+
+
 def test_preset_affiliations_do_not_grant_workspace_until_effective_access(monkeypatch):
     _set_flags(monkeypatch)
 
