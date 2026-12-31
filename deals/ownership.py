@@ -23,23 +23,23 @@ def acquisition_owner_sql(lead_alias: str = "l", agent_alias: str = "a") -> str:
     )
 
 
-def _department_task_owner_sql(
-    task_alias: str, department: str, capability_column: str
+def live_department_owner_sql(
+    alias: str, department: str, capability_column: str
 ) -> str:
-    """Current, live department responsibility owner.
+    """Current, live department responsibility owner for a deal-scoped row.
 
     Explicit task assignment is handled separately and survives capability
     revocation. Department-derived responsibility requires the current owner to
-    be active in the task organization and hold the live department capability
+    be active in the row organization and hold the live department capability
     (with training validity), matching analytics/commitment eligibility.
     """
     return (
         "(SELECT dr.operator_id "
         "FROM deal_responsibilities dr "
         "JOIN operators dro ON dro.id = dr.operator_id "
-        f"WHERE dr.deal_id = {task_alias}.deal_id "
+        f"WHERE dr.deal_id = {alias}.deal_id "
         f"AND dr.department = '{department}' "
-        f"AND dro.organization_id = {task_alias}.organization_id "
+        f"AND dro.organization_id = {alias}.organization_id "
         "AND dro.deleted_at IS NULL AND dro.is_active = 1 "
         f"AND (dro.role = 'admin' OR dro.{capability_column} = 1) "
         "AND (dro.role = 'admin' OR COALESCE(dro.training_required, 0) = 0 "
@@ -47,6 +47,12 @@ def _department_task_owner_sql(
         "AND COALESCE(dro.training_requalification_required, 0) = 0)) "
         "LIMIT 1)"
     )
+
+
+def _department_task_owner_sql(
+    task_alias: str, department: str, capability_column: str
+) -> str:
+    return live_department_owner_sql(task_alias, department, capability_column)
 
 
 def effective_task_owner_sql(
