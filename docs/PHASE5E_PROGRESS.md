@@ -1135,3 +1135,65 @@ Frontend (`feat/phase5e-departmental-workspaces`, draft PR #119):
   `52910481834` - `ci` pass (1m28s), Vercel pass, Vercel Preview Comments pass.
 - Progress-record documentation commit follows on PR #118 and is verified on
   the same branch before completion.
+
+### Thorough investigation follow-up (2026-12-31)
+
+The Phase 5E.4 implementation was re-audited after the initial green CI
+reported above. The audit found and corrected the following gaps:
+
+1. **Auth profile refresh cancellation was generation-only.** `fetchMe` now
+   uses an `AbortController` per request: session invalidation
+   (`saveToken`/`removeToken`) aborts any in-flight profile refresh and a newer
+   refresh aborts the superseded one, in addition to the existing
+   token/generation/request-sequence/training-context guards. Added tests for
+   abort on session invalidation and supersession. Also fixed the API client's
+   AbortSignal-incompatibility fallback to rebuild headers for the current
+   token so a retried request cannot pair stale headers with a new recorded
+   response token.
+2. **Live responsibility changes within an unchanged module set did not
+   refresh module data.** `UniversalWorkContainer` now forwards the bounded
+   workspace revalidation timestamp (`lastSucceededAt`) as a refresh signal to
+   the mounted module (commitments, work queues, both handoff inboxes,
+   transaction tasks). Hooks/containers refresh on that signal without
+   remounting or losing filters. `Refresh access` now refreshes `/api/auth/me`
+   before revalidating the workspace context, and skips stale-scope
+   revalidation when the profile scope changed (the hook's scope effect loads
+   the new scope).
+3. **Stale responses in shared handoff/work-queue modules.** Added
+   request-sequence and session-scope guards (token/profile/role/org/
+   capabilities/training via `workspaceContextScopeKey`) to
+   `useDealHandoffInbox`, `HandoffInbox`, and `WorkContainer` summary/list
+   loaders, plus scope-change reset and refresh-signal handling. This prevents
+   a delayed response from a prior session/permission scope (or rapid filter
+   change) from overwriting current data. Added
+   `useDealHandoffInbox.session.test.ts` and expanded `Work` container tests.
+4. **Same-module URL filter changes were ignored.** `CommitmentsModule` and
+   `TransactionTasksModule` now sync local filter state when the wouter search
+   prop changes externally (deep links/history), while still using
+   replaceState for local filter changes so in-progress filters are not
+   clobbered. Added regression test for external
+   `?view=commitments&status=overdue&page=2` navigation.
+5. **Filter and error-state completeness.** Added Acquisitions to the
+   transaction task department filter, relationship check-in/parked review to
+   the commitment type filter, explicit Retry on departmental handoff inbox
+   errors, and accurate partial-failure empty-state copy on Home and My Work
+   commitments. Universal same-module canonicalization effect now depends on
+   search changes.
+
+Verification for this follow-up:
+- Frontend: `npx tsc --noEmit --pretty false` pass; `npm run test:run`
+  **109 files / 710 tests** pass; `npm run build` pass; focused Semgrep 0
+  findings (one pre-existing JSX parse warning for `&status=` in an href
+  string).
+- Browser (Playwright MCP headed, local stack): `phase5.qa.dispowner` My Work
+  commitments showed the pending deal handoff; inserting a temporary pending
+  transaction task assigned to the operator, waiting 16.5s and dispatching
+  window focus caused `/api/auth/me` + `/api/workspaces/context` revalidation
+  and the mounted commitments module re-fetched and displayed
+  `Due today · Transaction task · Task: Investigation live responsibility task`
+  without reload; deleting the task and repeating revalidation removed it.
+  Clicking `Refresh access` issued `/api/auth/me`,
+  `/api/workspaces/context` and `/api/commitments?status=open&page=1&per_page=25`.
+  Temporary task removed; QA datasets preserved.
+- Frontend commit `8423bcc11975ec7f3b71a86b77b6f1990cdef876`; progress-record
+  documentation commit follows on the same branch.
