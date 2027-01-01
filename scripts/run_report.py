@@ -51,7 +51,10 @@ async def _main(
     if organization_id is not None and not organization_id.strip():
         print("run_report: --organization-id must be non-empty.")
         return 2
-    assert_safe_database_environment("read" if dry_run else "write")
+    if dry_run:
+        assert_safe_database_environment("read")
+    else:
+        assert_safe_database_environment("write")
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         print("run_report: DATABASE_URL not set — cannot dispatch.")

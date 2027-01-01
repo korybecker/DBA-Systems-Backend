@@ -814,6 +814,9 @@ def test_daily_briefing_notifies_assignee_with_creator_fallback(monkeypatch):
             emitted.append(kwargs)
 
     class BriefingDB:
+        async def fetchrow(self, query, *params):
+            return None
+
         async def fetch(self, query, *params):
             assert "e.assigned_operator_id" in query
             assert "ao.id AS assignee_pk" in query
