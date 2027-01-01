@@ -247,6 +247,23 @@ class AuthService:
         return dict(row) if row else None
 
     @staticmethod
+    def token_operator_id_matches(payload: dict, operator_id: Optional[str]) -> bool:
+        """Bind a token's immutable operator id claim to the resolved operator.
+
+        Login mints the `oid` claim from the operator's immutable UUID. Live
+        account reloads still resolve by username, so if an account row is ever
+        replaced/reassigned under the same username an existing token must not
+        inherit the new identity. Tokens minted before the `oid` claim existed
+        (claim absent) keep the legacy username-only compatibility path.
+        """
+        if not isinstance(payload, dict) or "oid" not in payload:
+            return True
+        claimed = payload.get("oid")
+        if claimed is None:
+            return True
+        return bool(operator_id) and str(claimed).strip() == str(operator_id).strip()
+
+    @staticmethod
     def require_profile_organization(profile: dict) -> dict:
         """Fail closed when an /auth/me profile lacks a valid organization.
 

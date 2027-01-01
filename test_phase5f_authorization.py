@@ -129,8 +129,14 @@ class AuthDB:
                         "operator_id": op["id"], "username": op["username"],
                         "role": op["role"], "organization_id": op["organization_id"],
                         "is_active": op["is_active"],
+                        "training_required": op.get("training_required", 0),
+                        "training_qualified_at": op.get("training_qualified_at"),
+                        "training_requalification_required": op.get(
+                            "training_requalification_required", 0
+                        ),
                         "organization_exists_id": org["id"] if org else None,
                         "organization_is_approved": org.get("is_approved") if org else None,
+                        "organization_is_demo": org.get("is_demo", 0) if org else None,
                     }
             return None
         if "LEFT JOIN organizations org" in q:
@@ -444,6 +450,79 @@ def test_api_key_ingest_identity_fails_closed_on_org_state():
         for op_id in ("op-null", "op-missing", "op-pending"):
             db.api_keys[0]["operator_id"] = op_id
             assert await svc.authenticate_ingest_key(raw) is None
+
+    asyncio.run(run())
+
+
+def test_api_key_ingest_cannot_bypass_training_or_demo_restrictions():
+    async def run():
+        db = AuthDB()
+        db.add_operator(
+            "op-trainee", "trainee", role="employee", org_id="org-1",
+            training_required=1, training_qualified_at=None,
+            training_requalification_required=0,
+        )
+        db.add_operator(
+            "op-qualified", "qualified", role="employee", org_id="org-1",
+            training_required=1, training_qualified_at=_now(),
+            training_requalification_required=0,
+        )
+        db.add_operator(
+            "op-requal", "requal", role="employee", org_id="org-1",
+            training_required=1, training_qualified_at=_now(),
+            training_requalification_required=1,
+        )
+        db.add_operator("op-demo", "demo-ingest", role="admin", org_id="org-demo")
+        raw = "dba_test_key"
+        import hashlib
+        key_hash = hashlib.sha256(raw.encode()).hexdigest()
+        db.api_keys = [
+            {"id": "k-test", "key_hash": key_hash, "operator_id": "op-trainee",
+             "scopes": '["ingest"]'},
+        ]
+        svc = ApiKeysService(db)
+
+        assert await svc.authenticate_ingest_key(raw) is None
+        db.api_keys[0]["operator_id"] = "op-qualified"
+        assert await svc.authenticate_ingest_key(raw) is not None
+        db.api_keys[0]["operator_id"] = "op-requal"
+        assert await svc.authenticate_ingest_key(raw) is None
+        db.api_keys[0]["operator_id"] = "op-demo"
+        assert await svc.authenticate_ingest_key(raw) is None
+
+    asyncio.run(run())
+
+
+def test_token_operator_id_mismatch_is_rejected_and_legacy_tokens_work():
+    async def run():
+        db = AuthDB()
+        db.add_operator("op-alice", "alice", role="admin", org_id="org-1")
+        app = _make_app(db)
+        client = TestClient(app)
+
+        matching = AuthService.create_access_token(
+            subject="alice",
+            extra_claims={"oid": "op-alice", "role": "employee", "org": "org-2"},
+        )
+        ok = client.get("/api/protected", headers=_auth_headers(matching))
+        assert ok.status_code == 200, ok.text
+        assert ok.json() == {"organization_id": "org-1", "role": "admin"}
+        me = client.get("/api/auth/me", headers=_auth_headers(matching))
+        assert me.status_code == 200, me.text
+        assert me.json()["id"] == "op-alice"
+
+        mismatched = AuthService.create_access_token(
+            subject="alice", extra_claims={"oid": "op-reused-username"},
+        )
+        for path in ("/api/protected", "/api/auth/me"):
+            denied = client.get(path, headers=_auth_headers(mismatched))
+            assert denied.status_code == 401, (path, denied.text)
+            assert denied.json()["detail"]["type"].endswith("/auth-failed")
+
+        # Tokens minted before the oid claim keep working by username.
+        legacy = AuthService.create_access_token(subject="alice")
+        assert client.get("/api/protected", headers=_auth_headers(legacy)).status_code == 200
+        assert client.get("/api/auth/me", headers=_auth_headers(legacy)).status_code == 200
 
     asyncio.run(run())
 

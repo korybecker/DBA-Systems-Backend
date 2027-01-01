@@ -29,6 +29,9 @@ from typing import Optional
 
 import asyncpg
 
+from core.demo import DEMO_ORG_ID
+from core.training import is_training_org, is_training_restricted
+
 logger = logging.getLogger(__name__)
 
 # Bound on active keys per operator — prevents unbounded key sprawl and
@@ -161,8 +164,11 @@ class ApiKeysService:
             SELECT k.id AS key_id, k.scopes,
                    o.id AS operator_id, o.username, o.role, o.organization_id,
                    o.is_active,
+                   o.training_required, o.training_qualified_at,
+                   o.training_requalification_required,
                    org.id AS organization_exists_id,
-                   org.is_approved AS organization_is_approved
+                   org.is_approved AS organization_is_approved,
+                   COALESCE(org.is_demo, 0) AS organization_is_demo
             FROM operator_api_keys k
             JOIN operators o ON o.id = k.operator_id
             LEFT JOIN organizations org ON org.id = o.organization_id
@@ -180,6 +186,27 @@ class ApiKeysService:
             not str(row["organization_id"] or "").strip()
             or not row.get("organization_exists_id")
             or not row.get("organization_is_approved")
+        ):
+            return None
+
+        # Demo isolation: the read-only demo tenant must not ingest records,
+        # even with a key minted before the organization was flagged demo.
+        if (
+            bool(row.get("organization_is_demo", 0))
+            or str(row["organization_id"]).strip() == DEMO_ORG_ID
+        ):
+            return None
+
+        # Live DBA Academy eligibility: an existing key cannot bypass a later
+        # training requirement/requalification restriction or training-sandbox
+        # isolation (same live boundary as session authentication).
+        if is_training_org(row["organization_id"]):
+            return None
+        if is_training_restricted(
+            row.get("role"),
+            bool(row.get("training_required", 0)),
+            row.get("training_qualified_at"),
+            bool(row.get("training_requalification_required", 0)),
         ):
             return None
 

@@ -241,6 +241,21 @@ async def get_me(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    # Immutable identity binding: tokens carrying an operator id claim must
+    # resolve to that exact operator, never a reused/reassigned username.
+    if not AuthService.token_operator_id_matches(payload, profile.get("id")):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=create_problem_detail(
+                status_code=401,
+                error_type="https://dba-system.example.com/errors/auth-failed",
+                title="Authentication Failed",
+                detail="Token identity does not match the active account.",
+                instance="/api/auth/me"
+            ),
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     # Phase 5F.1A: /auth/me is an alternate authenticated entry point and
     # must enforce the same fail-closed organization boundary as protected
     # route dependencies (no profile/session for malformed identities).

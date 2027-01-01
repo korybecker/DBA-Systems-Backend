@@ -207,6 +207,22 @@ async def get_current_user(request: Request) -> dict:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    # Immutable identity binding: a token carrying an operator id claim must
+    # resolve to that exact operator, never a different account that later
+    # reused/reassigned the username.
+    if not AuthService.token_operator_id_matches(payload, operator["id"]):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "type": "https://dba-system.example.com/errors/auth-failed",
+                "title": "Authentication Failed",
+                "status": 401,
+                "detail": "Token identity does not match the active account.",
+                "instance": request.url.path,
+            },
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     # Phase 5F.1A fail-closed identity boundary: validate the live
     # organization ownership (not token claims). Missing, dangling, or
     # unapproved organizations cannot access protected surfaces.

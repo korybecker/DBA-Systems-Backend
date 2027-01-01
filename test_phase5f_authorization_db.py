@@ -148,11 +148,17 @@ def _op_id(username: str) -> str:
     return f"p5f-{username}"
 
 
-def _token(username: str, *, org: Optional[str] = None, role: str = "employee") -> str:
-    return AuthService.create_access_token(
-        subject=username,
-        extra_claims={"role": role, "org": org},
-    )
+def _token(
+    username: str,
+    *,
+    org: Optional[str] = None,
+    role: str = "employee",
+    oid: Optional[str] = None,
+) -> str:
+    claims = {"role": role, "org": org}
+    if oid is not None:
+        claims["oid"] = oid
+    return AuthService.create_access_token(subject=username, extra_claims=claims)
 
 
 def test_null_org_identities_denied_at_login_session_profile_and_twilio_entry():
@@ -638,6 +644,402 @@ def test_shared_suppression_enforcement_audited_revoke_and_global_fail_closed():
                     "DELETE FROM communication_suppressions WHERE id = ANY($1)",
                     suppression_ids,
                 )
+            if extra_ops:
+                await conn.execute("DELETE FROM operators WHERE id = ANY($1)", extra_ops)
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_ingest_api_key_enforces_training_demo_scopes_and_attribution():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        extra_ops: list[str] = []
+        key_ids: list[str] = []
+        try:
+            app = _make_app(_ConnPool(conn))
+            ingest_user = f"p5f-ingest-{fx.tag}"
+            op_id = await _add_operator(
+                conn, fx, ingest_user, org_id=fx.org_id, role="employee"
+            )
+            extra_ops.append(op_id)
+            svc = ApiKeysService(conn)
+            created = await svc.create_key(op_id, "phase5f correction ingest")
+            key_ids.append(created["id"])
+            key_headers = {"Authorization": f"Bearer {created['key']}"}
+
+            from core.ratelimit import reset_rate_limits
+            reset_rate_limits()
+
+            async with _client(app) as client:
+                # Valid bookmarklet ingestion, org attribution and operator
+                # acquisition attribution still work end to end.
+                addr_valid = f"101 Ingest {fx.tag} St, Saint Louis, MO 63111"
+                resp = await client.post(
+                    "/api/webhook/ingest",
+                    json={"address": addr_valid, "source": "Zillow"},
+                    headers=key_headers,
+                )
+                assert resp.status_code == 201, resp.text
+                lead_id = resp.json()["lead_id"]
+                lead = dict(await conn.fetchrow(
+                    "SELECT organization_id FROM leads WHERE id = $1", lead_id
+                ))
+                assert lead["organization_id"] == fx.org_id
+                acq = await conn.fetchrow(
+                    "SELECT acquired_by_operator_id FROM contact_acquisition_events "
+                    "WHERE entity_type = 'lead' AND entity_id = $1",
+                    lead_id,
+                )
+                assert acq is not None
+                assert acq["acquired_by_operator_id"] == op_id
+
+                async def denied_ingest(address: str) -> None:
+                    response = await client.post(
+                        "/api/webhook/ingest",
+                        json={"address": address, "source": "Zillow"},
+                        headers=key_headers,
+                    )
+                    assert response.status_code == 401, (address, response.text)
+                    detail = response.json()["detail"]
+                    assert detail["type"].endswith("/auth-failed")
+                    assert detail["detail"] == "Invalid, revoked, or expired API key."
+                    assert await conn.fetchval(
+                        "SELECT COUNT(*) FROM leads WHERE address = $1", address
+                    ) == 0
+
+                # Subsequent training requirement blocks the existing key and
+                # leaves no database effects.
+                await conn.execute(
+                    "UPDATE operators SET training_required = 1, "
+                    "training_qualified_at = NULL, "
+                    "training_requalification_required = 0 WHERE id = $1",
+                    op_id,
+                )
+                await denied_ingest(f"102 Trainee {fx.tag} St, Saint Louis, MO 63111")
+
+                # Qualified employees are eligible again.
+                await conn.execute(
+                    "UPDATE operators SET training_qualified_at = $1 WHERE id = $2",
+                    _now(), op_id,
+                )
+                addr_qualified = f"103 Qualified {fx.tag} St, Saint Louis, MO 63111"
+                resp = await client.post(
+                    "/api/webhook/ingest",
+                    json={"address": addr_qualified, "source": "Zillow"},
+                    headers=key_headers,
+                )
+                assert resp.status_code == 201, resp.text
+
+                # Requalification restriction blocks the key again.
+                await conn.execute(
+                    "UPDATE operators SET training_requalification_required = 1 "
+                    "WHERE id = $1",
+                    op_id,
+                )
+                await denied_ingest(f"104 Requal {fx.tag} St, Saint Louis, MO 63111")
+                await conn.execute(
+                    "UPDATE operators SET training_required = 0, "
+                    "training_qualified_at = NULL, "
+                    "training_requalification_required = 0 WHERE id = $1",
+                    op_id,
+                )
+
+                # Live demo flag on any organization blocks ingestion, not only
+                # the canonical seeded demo org id.
+                await conn.execute(
+                    "UPDATE organizations SET is_demo = 1 WHERE id = $1", fx.org_id
+                )
+                try:
+                    await denied_ingest(f"105 Demo {fx.tag} St, Saint Louis, MO 63111")
+                finally:
+                    await conn.execute(
+                        "UPDATE organizations SET is_demo = 0 WHERE id = $1", fx.org_id
+                    )
+
+                # Revoked key, wrong-scope key, and unknown key all fail with
+                # the same generic 401 and create no lead rows.
+                revoked = await svc.create_key(op_id, "phase5f revoked")
+                key_ids.append(revoked["id"])
+                await svc.revoke_key(revoked["id"], op_id)
+                revoked_headers = {"Authorization": f"Bearer {revoked['key']}"}
+                response = await client.post(
+                    "/api/webhook/ingest",
+                    json={"address": f"106 Revoked {fx.tag} St", "source": "Zillow"},
+                    headers=revoked_headers,
+                )
+                assert response.status_code == 401
+                assert response.json()["detail"]["type"].endswith("/auth-failed")
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM leads WHERE address = $1",
+                    f"106 Revoked {fx.tag} St",
+                ) == 0
+
+                wrong_scope = await svc.create_key(op_id, "phase5f wrong scope")
+                key_ids.append(wrong_scope["id"])
+                await conn.execute(
+                    "UPDATE operator_api_keys SET scopes = $1 WHERE id = $2",
+                    '["leads:read"]', wrong_scope["id"],
+                )
+                response = await client.post(
+                    "/api/webhook/ingest",
+                    json={"address": f"107 Scope {fx.tag} St", "source": "Zillow"},
+                    headers={"Authorization": f"Bearer {wrong_scope['key']}"},
+                )
+                assert response.status_code == 401
+                assert response.json()["detail"]["type"].endswith("/auth-failed")
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM leads WHERE address = $1",
+                    f"107 Scope {fx.tag} St",
+                ) == 0
+
+                response = await client.post(
+                    "/api/webhook/ingest",
+                    json={"address": f"108 Forged {fx.tag} St", "source": "Zillow"},
+                    headers={"Authorization": "Bearer dba_not_a_real_key"},
+                )
+                assert response.status_code == 401
+                assert response.json()["detail"]["type"].endswith("/auth-failed")
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM leads WHERE address = $1",
+                    f"108 Forged {fx.tag} St",
+                ) == 0
+        finally:
+            if key_ids:
+                await conn.execute(
+                    "DELETE FROM operator_api_keys WHERE id = ANY($1)", key_ids
+                )
+            if extra_ops:
+                await conn.execute("DELETE FROM operators WHERE id = ANY($1)", extra_ops)
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_immutable_jwt_binding_username_reuse_and_training_scope():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        extra_ops: list[str] = []
+        try:
+            app = _make_app(_ConnPool(conn))
+            admin_user = f"p5f-id-{fx.tag}"
+            admin_id = await _add_operator(
+                conn, fx, admin_user, org_id=fx.org_id, role="admin"
+            )
+            extra_ops.append(admin_id)
+
+            async with _client(app) as client:
+                # Matching oid works and live role/org still win over stale
+                # role/org token claims.
+                matching = _token(
+                    admin_user, oid=admin_id, org=fx.org2_id, role="employee"
+                )
+                me = await client.get("/api/auth/me", headers=_headers(matching))
+                assert me.status_code == 200, me.text
+                assert me.json()["id"] == admin_id
+                assert me.json()["role"] == "admin"
+                assert me.json()["organization"]["id"] == fx.org_id
+                assert (await client.get("/api/leads", headers=_headers(matching))).status_code == 200
+
+                # Token whose immutable operator id claim does not match the
+                # username-resolved account is rejected at every entry point.
+                mismatched = _token(
+                    admin_user, oid="different-operator-id", org=fx.org_id, role="admin"
+                )
+                for path in ("/api/auth/me", "/api/leads"):
+                    denied = await client.get(path, headers=_headers(mismatched))
+                    assert denied.status_code == 401, (path, denied.text)
+                    assert denied.json()["detail"]["type"].endswith("/auth-failed")
+
+                # Legacy tokens minted before the oid claim remain compatible.
+                legacy = _token(admin_user, org=fx.org_id, role="admin")
+                assert (await client.get("/api/auth/me", headers=_headers(legacy))).status_code == 200
+
+                # Simulate username reassignment/reuse outside supported API
+                # lifecycle: old token must not inherit the new account.
+                reuse_user = f"p5f-reuse-{fx.tag}"
+                old_id = await _add_operator(
+                    conn, fx, reuse_user, org_id=fx.org_id, role="employee"
+                )
+                extra_ops.append(old_id)
+                old_token = _token(reuse_user, oid=old_id, org=fx.org_id)
+                assert (await client.get("/api/auth/me", headers=_headers(old_token))).status_code == 200
+                await conn.execute(
+                    "UPDATE operators SET username = $1 WHERE id = $2",
+                    f"{reuse_user}-old", old_id,
+                )
+                new_id = f"p5f-reused-new-{fx.tag}"
+                await conn.execute(
+                    """
+                    INSERT INTO operators (
+                        id, username, password_hash, created_at, first_name, last_name,
+                        role, organization_id, is_active, prospect_dialer_access,
+                        agent_dialer_access, buyer_dialer_access, receives_inbound_calls,
+                        training_required
+                    ) VALUES ($1,$2,$3,$4,'Test','User','employee',$5,1,1,1,1,0,0)
+                    """,
+                    new_id, reuse_user, PASSWORD_HASH, _now(), fx.org_id,
+                )
+                extra_ops.append(new_id)
+                denied = await client.get("/api/auth/me", headers=_headers(old_token))
+                assert denied.status_code == 401, denied.text
+                assert denied.json()["detail"]["type"].endswith("/auth-failed")
+                new_token = _token(reuse_user, oid=new_id, org=fx.org_id)
+                assert (await client.get("/api/auth/me", headers=_headers(new_token))).status_code == 200
+        finally:
+            if extra_ops:
+                await conn.execute("DELETE FROM operators WHERE id = ANY($1)", extra_ops)
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_recording_audio_enforces_live_training_demo_and_oid_scope(monkeypatch):
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        extra_ops: list[str] = []
+        try:
+            app = _make_app(_ConnPool(conn))
+            rec_user = f"p5f-rec-{fx.tag}"
+            rec_id = await _add_operator(
+                conn, fx, rec_user, org_id=fx.org_id, role="employee",
+                prospect=1, agent=1, buyer=1,
+            )
+            extra_ops.append(rec_id)
+            lead_id = await fx.add_lead("p5frec", owner=fx.operator_ids["rep-a"])
+            rec_sid = f"RE-P5F-{fx.tag}"
+            await fx.add_call(
+                contact_type="lead", contact_id=lead_id,
+                recording_sid=rec_sid, org=fx.org_id, operator_id=rec_user,
+            )
+
+            class _FakeProvider:
+                def __init__(self):
+                    self.calls: list[tuple[str, Optional[str]]] = []
+
+                def is_configured(self):
+                    return True
+
+                async def fetch_recording_audio(self, recording_sid, range_header=None):
+                    self.calls.append((recording_sid, range_header))
+                    if range_header == "bytes=0-3":
+                        return 206, b"mp3!"
+                    return 200, b"mp3-bytes"
+
+            provider = _FakeProvider()
+            monkeypatch.setattr(
+                "twilio_integration.router.get_twilio_service", lambda: provider
+            )
+
+            async with _client(app) as client:
+                token = _token(rec_user, oid=rec_id, org=fx.org_id)
+                # Query-token compatibility retained.
+                ok = await client.get(
+                    f"/api/twilio/recordings/{rec_sid}/audio?token={quote(token)}"
+                )
+                assert ok.status_code == 200, ok.text
+                assert ok.content == b"mp3-bytes"
+                assert provider.calls == [(rec_sid, None)]
+
+                # Header-token compatibility and Range forwarding retained.
+                ranged = await client.get(
+                    f"/api/twilio/recordings/{rec_sid}/audio",
+                    headers=_headers(token, Range="bytes=0-3"),
+                )
+                assert ranged.status_code == 206, ranged.text
+                assert ranged.content == b"mp3!"
+                assert ranged.headers["accept-ranges"] == "bytes"
+                assert provider.calls[-1] == (rec_sid, "bytes=0-3")
+
+                calls_before = len(provider.calls)
+                # Mismatched immutable identity is rejected before provider.
+                mismatched = _token(
+                    rec_user, oid="different-operator-id", org=fx.org_id
+                )
+                denied = await client.get(
+                    f"/api/twilio/recordings/{rec_sid}/audio?token={quote(mismatched)}"
+                )
+                assert denied.status_code == 401, denied.text
+                assert denied.json()["detail"]["type"].endswith("/auth-failed")
+                assert len(provider.calls) == calls_before
+
+                # Training restriction blocks before provider retrieval.
+                await conn.execute(
+                    "UPDATE operators SET training_required = 1, "
+                    "training_qualified_at = NULL, "
+                    "training_requalification_required = 0 WHERE id = $1",
+                    rec_id,
+                )
+                denied = await client.get(
+                    f"/api/twilio/recordings/{rec_sid}/audio",
+                    headers=_headers(token),
+                )
+                assert denied.status_code == 403, denied.text
+                assert denied.json()["detail"]["type"].endswith("/training-required")
+                assert len(provider.calls) == calls_before
+
+                # Qualified employee regains access.
+                await conn.execute(
+                    "UPDATE operators SET training_qualified_at = $1 WHERE id = $2",
+                    _now(), rec_id,
+                )
+                ok2 = await client.get(
+                    f"/api/twilio/recordings/{rec_sid}/audio",
+                    headers=_headers(token),
+                )
+                assert ok2.status_code == 200, ok2.text
+                calls_after_ok = len(provider.calls)
+                assert calls_after_ok == calls_before + 1
+
+                # Requalification blocks again before provider retrieval.
+                await conn.execute(
+                    "UPDATE operators SET training_requalification_required = 1 "
+                    "WHERE id = $1",
+                    rec_id,
+                )
+                denied = await client.get(
+                    f"/api/twilio/recordings/{rec_sid}/audio",
+                    headers=_headers(token),
+                )
+                assert denied.status_code == 403, denied.text
+                assert denied.json()["detail"]["type"].endswith("/training-required")
+                assert len(provider.calls) == calls_after_ok
+                await conn.execute(
+                    "UPDATE operators SET training_required = 0, "
+                    "training_qualified_at = NULL, "
+                    "training_requalification_required = 0 WHERE id = $1",
+                    rec_id,
+                )
+
+                # Live demo flag (not only the canonical demo id) blocks
+                # before provider retrieval.
+                await conn.execute(
+                    "UPDATE organizations SET is_demo = 1 WHERE id = $1", fx.org_id
+                )
+                try:
+                    denied = await client.get(
+                        f"/api/twilio/recordings/{rec_sid}/audio",
+                        headers=_headers(token),
+                    )
+                    assert denied.status_code == 403, denied.text
+                    assert denied.json()["detail"]["type"].endswith("/demo-restricted")
+                    assert len(provider.calls) == calls_after_ok
+                finally:
+                    await conn.execute(
+                        "UPDATE organizations SET is_demo = 0 WHERE id = $1", fx.org_id
+                    )
+                ok3 = await client.get(
+                    f"/api/twilio/recordings/{rec_sid}/audio",
+                    headers=_headers(token),
+                )
+                assert ok3.status_code == 200, ok3.text
+        finally:
             if extra_ops:
                 await conn.execute("DELETE FROM operators WHERE id = ANY($1)", extra_ops)
             await fx.cleanup()
