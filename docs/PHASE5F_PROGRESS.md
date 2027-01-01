@@ -1,5 +1,40 @@
 # Phase 5F - Progress
 
+## Phase 5F.1B.4 - Final Transactional and Coverage-Consistency Correction
+
+Status: bounded correction on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120) from baseline `493ab3137e124ff001b11e3b66fa8a8f29fbe95a`; frontend unchanged at `262a4b7d9ae3b8e96d28142469d4bffefdec1c48`; migration 123 unchanged (no new migration, approved coverage model preserved); both PRs open/unmerged; no production access, real communications, merge or deploy.
+
+### Confirmed findings and corrections
+
+1. **Explicit-period successful sync bypassed full required-scope coverage verification.**
+   - `_period_snapshot_status` returned complete immediately after a successful sync without re-running `_get_period_coverage()`; historical cached Twilio categories or Meta accounts contributing to the period total could therefore be silently uncovered.
+   - Correction: successful explicit-period syncs now re-evaluate persisted coverage for every required scope (tracked plus cached contributing categories/accounts). If any contributing historical scope lacks verified coverage, the provider is reported `complete=False`, `coverage_status="missing"` (not verified/authoritative) even though the configured scope refresh succeeded.
+2. **Month-to-date completeness inferred from snapshot freshness alone.**
+   - MTD summary paths used `_ensure_fresh_*`/freshness to set complete/verified_zero without persisted coverage evidence.
+   - Correction: MTD completeness now requires persisted `billing_snapshot_coverage` evidence spanning the full month-to-date period for every required category/account. Fresh cached rows without coverage are `coverage_status="missing"`, `complete=False` and never `verified_zero`; verified zero requires persisted full-period coverage. Dry-run MTD remains read-only and uses the same coverage evidence.
+3. **Sync writes were not atomic and lacked overlap protection / provider response validation.**
+   - Correction:
+     - `sync_twilio_usage` and `sync_meta_spend` now run fetch/validation + snapshot upserts + scoped reconciliation deletes + coverage evidence writes inside one database transaction (`self.db.transaction()`), so any failure rolls back all three together.
+     - Each sync acquires a PostgreSQL transaction-scoped advisory lock (`pg_advisory_xact_lock(hashtext('billing_snapshot_sync'), hashtext(provider))`) before fetching, serializing overlapping synchronization operations per provider while allowing Twilio/Meta independence.
+     - Provider responses are structurally validated (list payload, object rows, valid `usage_date`, non-negative integer `price_cents`/`spend_cents`, valid currency when present) after all pages are fetched and before any upsert/reconciliation delete; malformed responses map to the existing sync error types and leave snapshots/coverage untouched.
+
+### Changed files (this correction)
+- `billing/service.py`
+- `test_billing.py`
+- `test_phase5f_report_isolation_db.py`
+- `docs/PHASE5F_PROGRESS.md`
+
+### Targeted verification (local)
+- Directly affected suites (`test_billing.py`, `test_reports.py`, `test_phase5f_report_isolation_db.py`): **96 passed** against local `testdb` / `.env.test`.
+- New regressions cover: explicit-period success with historical cached category/account -> missing coverage; MTD fresh cache without coverage -> missing/not verified_zero and with persisted coverage -> verified_zero; malformed provider response rejected before reconciliation; real PostgreSQL transaction rollback for both Twilio and Meta confirming snapshot upserts, scoped deletes and coverage evidence are rolled back together when coverage write fails.
+- Focused Semgrep CLI (`p/owasp-top-ten` + `p/python`) on `billing/service.py`: **0 findings**.
+- Migration 123 unchanged; provider pagination helpers, sparse-response support, out-of-scope historical preservation, organization isolation, read-only dry runs, and previously approved A/C implementations preserved. No frontend work.
+
+### Remaining limitations
+- The advisory lock is held during provider fetch inside the transaction to serialize overlapping sync operations deterministically; this can lengthen a transaction during provider latency, which is accepted for snapshot consistency.
+- Existing snapshot rows from before migration 123 remain unverified until a successful full-period synchronization records coverage evidence; no backfill was performed.
+- Raw cached platform amounts remain present in backward-compatible API fields when coverage is missing/unconfigured/stale; reports/CSV explicitly qualify them as non-authoritative for those components.
+
 ## Phase 5F.1B.4 - Final Billing Snapshot Integrity Correction
 
 Status: bounded correction on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120) from approved SHA `860121bd8ad87b62c6b7b7ce17a120dd0cdf2c4a`; frontend unchanged at `262a4b7d9ae3b8e96d28142469d4bffefdec1c48`; migration head now **123** (additive coverage evidence only); both PRs open/unmerged; no production access, real communications, workflow execution against production, merge or deploy.

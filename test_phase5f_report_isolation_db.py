@@ -965,3 +965,181 @@ def test_delivery_time_authorization_revalidation_db():
             await conn.close()
 
     _run(run())
+
+def test_snapshot_sync_transaction_rollback_db():
+    async def run():
+        conn = await _connect()
+        tag = uuid.uuid4().hex[:8]
+        twilio_period = ("2035-03-01", "2035-03-31")
+        meta_period = ("2035-04-01", "2035-04-30")
+        meta_account = f"act_rollback_{tag}"
+        categories = ["calls", "recordings", "recordingstorage", "phonenumbers"]
+
+        class _RollbackTwilio:
+            account_sid = "ACrollback"
+
+            def is_configured(self):
+                return True
+
+            async def fetch_usage_records(self, category, start_date, end_date):
+                if category == "calls":
+                    return [
+                        {"category": "calls", "usage_date": "2035-03-11",
+                         "price_cents": 999, "usage_quantity": "1",
+                         "usage_unit": "minutes", "usage_count": 1,
+                         "description": "Updated"},
+                        {"category": "calls", "usage_date": "2035-03-12",
+                         "price_cents": 333, "usage_quantity": "1",
+                         "usage_unit": "minutes", "usage_count": 1,
+                         "description": "New"},
+                    ]
+                return []
+
+        class _RollbackMeta:
+            def is_configured(self):
+                return True
+
+            def account_path(self):
+                return meta_account
+
+            async def fetch_daily_spend(self, start_date, end_date):
+                return [
+                    {"usage_date": "2035-04-11", "spend_cents": 777, "currency": "USD"},
+                ]
+
+        class _FailingCoveragePool:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def transaction(self):
+                return self.inner.transaction()
+
+            async def execute(self, query, *params):
+                if "billing_snapshot_coverage" in query:
+                    raise RuntimeError("simulated coverage evidence write failure")
+                return await self.inner.execute(query, *params)
+
+            async def fetch(self, query, *params):
+                return await self.inner.fetch(query, *params)
+
+            async def fetchrow(self, query, *params):
+                return await self.inner.fetchrow(query, *params)
+
+            async def fetchval(self, query, *params):
+                return await self.inner.fetchval(query, *params)
+
+            async def executemany(self, query, args):
+                if "billing_snapshot_coverage" in query:
+                    raise RuntimeError("simulated coverage evidence write failure")
+                return await self.inner.executemany(query, args)
+
+        try:
+            # --- Twilio rollback ---
+            await conn.execute(
+                "DELETE FROM twilio_usage_snapshots WHERE usage_date >= $1 AND usage_date <= $2",
+                *twilio_period,
+            )
+            await conn.execute(
+                "DELETE FROM billing_snapshot_coverage WHERE provider='twilio' "
+                "AND period_start=$1 AND period_end=$2",
+                *twilio_period,
+            )
+            await conn.execute(
+                "INSERT INTO twilio_usage_snapshots "
+                "(id, category, usage_date, usage_quantity, usage_unit, usage_count, price_cents, description, synced_at) "
+                "VALUES ($1,'calls','2035-03-10','1','minutes',1,111,'Stale','2026-01-01T00:00:00+00:00'),"
+                "($2,'calls','2035-03-11','1','minutes',1,222,'Old','2026-01-01T00:00:00+00:00')",
+                f"p5fr-rb-a-{tag}", f"p5fr-rb-b-{tag}",
+            )
+            await conn.executemany(
+                "INSERT INTO billing_snapshot_coverage "
+                "(provider, scope_key, period_start, period_end, verified_at, record_count) "
+                "VALUES ('twilio',$1,$2,$3,'2026-01-01T00:00:00+00:00',2)",
+                [(cat, twilio_period[0], twilio_period[1]) for cat in categories],
+            )
+            service = BillingService(
+                _FailingCoveragePool(conn), twilio=_RollbackTwilio()
+            )
+            with pytest.raises(RuntimeError):
+                await service.sync_twilio_usage(
+                    start_date=date(2035, 3, 1), end_date=date(2035, 3, 31)
+                )
+            rows = await conn.fetch(
+                "SELECT category, usage_date, price_cents FROM twilio_usage_snapshots "
+                "WHERE usage_date >= $1 AND usage_date <= $2 ORDER BY usage_date",
+                *twilio_period,
+            )
+            assert [(r["usage_date"], r["price_cents"]) for r in rows] == [
+                ("2035-03-10", 111), ("2035-03-11", 222),
+            ]
+            cov = await conn.fetch(
+                "SELECT verified_at FROM billing_snapshot_coverage "
+                "WHERE provider='twilio' AND scope_key='calls' "
+                "AND period_start=$1 AND period_end=$2",
+                *twilio_period,
+            )
+            assert cov[0]["verified_at"] == "2026-01-01T00:00:00+00:00"
+
+            # --- Meta rollback ---
+            await conn.execute(
+                "DELETE FROM meta_ad_spend_snapshots WHERE ad_account_id=$1 AND usage_date >= $2 AND usage_date <= $3",
+                meta_account, *meta_period,
+            )
+            await conn.execute(
+                "DELETE FROM billing_snapshot_coverage WHERE provider='meta' "
+                "AND scope_key=$1 AND period_start=$2 AND period_end=$3",
+                meta_account, *meta_period,
+            )
+            await conn.execute(
+                "INSERT INTO meta_ad_spend_snapshots "
+                "(id, ad_account_id, usage_date, spend_cents, currency, synced_at) "
+                "VALUES ($1,$2,'2035-04-11',500,'USD','2026-01-01T00:00:00+00:00')",
+                f"p5fr-rb-m-{tag}", meta_account,
+            )
+            await conn.execute(
+                "INSERT INTO billing_snapshot_coverage "
+                "(provider, scope_key, period_start, period_end, verified_at, record_count) "
+                "VALUES ('meta',$1,$2,$3,'2026-01-01T00:00:00+00:00',1)",
+                meta_account, *meta_period,
+            )
+            meta_service = BillingService(
+                _FailingCoveragePool(conn), meta_ads=_RollbackMeta()
+            )
+            with pytest.raises(RuntimeError):
+                await meta_service.sync_meta_spend(
+                    start_date=date(2035, 4, 1), end_date=date(2035, 4, 30)
+                )
+            meta_row = await conn.fetchrow(
+                "SELECT spend_cents FROM meta_ad_spend_snapshots "
+                "WHERE ad_account_id=$1 AND usage_date='2035-04-11'",
+                meta_account,
+            )
+            assert meta_row["spend_cents"] == 500
+            meta_cov = await conn.fetchrow(
+                "SELECT verified_at FROM billing_snapshot_coverage "
+                "WHERE provider='meta' AND scope_key=$1 "
+                "AND period_start=$2 AND period_end=$3",
+                meta_account, *meta_period,
+            )
+            assert meta_cov["verified_at"] == "2026-01-01T00:00:00+00:00"
+        finally:
+            await conn.execute(
+                "DELETE FROM twilio_usage_snapshots WHERE usage_date >= $1 AND usage_date <= $2",
+                *twilio_period,
+            )
+            await conn.execute(
+                "DELETE FROM billing_snapshot_coverage WHERE provider='twilio' "
+                "AND period_start=$1 AND period_end=$2",
+                *twilio_period,
+            )
+            await conn.execute(
+                "DELETE FROM meta_ad_spend_snapshots WHERE ad_account_id=$1",
+                meta_account,
+            )
+            await conn.execute(
+                "DELETE FROM billing_snapshot_coverage WHERE provider='meta' AND scope_key=$1",
+                meta_account,
+            )
+            await conn.close()
+
+    _run(run())

@@ -230,6 +230,10 @@ _UPSERT_COVERAGE_SQL = """
         record_count = EXCLUDED.record_count
 """
 
+class _ProviderResponseError(Exception):
+    """Provider payload failed structural validation before reconciliation."""
+
+
 COVERAGE_COMPLETE = "complete"
 COVERAGE_VERIFIED_ZERO = "verified_zero"
 COVERAGE_STALE = "stale"
@@ -519,18 +523,28 @@ class BillingService:
                     "meta", start_day, end_day, refresh_snapshots
                 )
             elif refresh_snapshots:
-                twilio_meta = self._mtd_snapshot_status(await self._ensure_fresh_snapshots())
-                meta_meta = self._mtd_snapshot_status(await self._ensure_fresh_meta_snapshots())
+                twilio_meta = await self._mtd_coverage_status(
+                    "twilio", await self._ensure_fresh_snapshots(), start_day, end_day
+                )
+                meta_meta = await self._mtd_coverage_status(
+                    "meta", await self._ensure_fresh_meta_snapshots(), start_day, end_day
+                )
             else:
-                twilio_meta = self._mtd_snapshot_status(
+                twilio_meta = await self._mtd_coverage_status(
+                    "twilio",
                     await self._read_only_snapshot_status(
                         "twilio_usage_snapshots", SYNC_STALENESS_HOURS, self._get_twilio()
-                    )
+                    ),
+                    start_day,
+                    end_day,
                 )
-                meta_meta = self._mtd_snapshot_status(
+                meta_meta = await self._mtd_coverage_status(
+                    "meta",
                     await self._read_only_snapshot_status(
                         "meta_ad_spend_snapshots", META_SYNC_STALENESS_HOURS, self._get_meta()
-                    )
+                    ),
+                    start_day,
+                    end_day,
                 )
         else:
             twilio_meta = {
@@ -599,18 +613,44 @@ class BillingService:
             "meta_synced_at": meta_meta["synced_at"],
         }
 
-    @staticmethod
-    def _mtd_snapshot_status(meta: dict) -> dict:
+    async def _mtd_coverage_status(
+        self,
+        kind: str,
+        meta: dict,
+        start_day: date,
+        end_day: date,
+    ) -> dict:
+        """Month-to-date completeness requires persisted coverage evidence.
+
+        Snapshot freshness alone never yields complete/verified_zero: the
+        persisted coverage rows must contain the full requested MTD period
+        for every required category/account.
+        """
         if not meta.get("configured"):
             return {
                 **meta,
                 "complete": False,
                 "coverage_status": COVERAGE_UNCONFIGURED,
             }
+        integration = self._get_twilio() if kind == "twilio" else self._get_meta()
+        coverage = await self._get_period_coverage(
+            kind, start_day, end_day, integration
+        )
+        synced_at = meta.get("synced_at") or coverage["synced_at"]
+        if coverage["complete"]:
+            return {
+                **meta,
+                "synced_at": synced_at,
+                "complete": True,
+                "coverage_status": (
+                    COVERAGE_STALE if meta.get("stale") else COVERAGE_COMPLETE
+                ),
+            }
         return {
             **meta,
-            "complete": True,
-            "coverage_status": COVERAGE_STALE if meta.get("stale") else COVERAGE_COMPLETE,
+            "synced_at": synced_at,
+            "complete": False,
+            "coverage_status": COVERAGE_MISSING,
         }
 
     @staticmethod
@@ -657,12 +697,27 @@ class BillingService:
                     result = await self.sync_meta_spend(
                         start_date=start_day, end_date=end_day
                     )
+                # A successful sync only verifies the scopes it synchronized;
+                # re-evaluate required coverage so historical cached
+                # categories/accounts contributing to the total are not
+                # silently treated as covered.
+                coverage = await self._get_period_coverage(
+                    kind, start_day, end_day, integration
+                )
+                if coverage["complete"]:
+                    return {
+                        "configured": True,
+                        "stale": False,
+                        "synced_at": result["synced_at"],
+                        "complete": True,
+                        "coverage_status": COVERAGE_COMPLETE,
+                    }
                 return {
                     "configured": True,
                     "stale": False,
                     "synced_at": result["synced_at"],
-                    "complete": True,
-                    "coverage_status": COVERAGE_COMPLETE,
+                    "complete": False,
+                    "coverage_status": COVERAGE_MISSING,
                 }
             except (
                 TwilioSyncError,
@@ -935,62 +990,77 @@ class BillingService:
 
         upserted = 0
         try:
-            snapshot_params: list[tuple] = []
-            dates_by_category: dict[str, set[str]] = {}
-            for category in TWILIO_USAGE_CATEGORIES:
-                records = await twilio.fetch_usage_records(
-                    category, start.isoformat(), end.isoformat()
-                )
-                dates: set[str] = set()
-                for record in records:
-                    raw_date = record.get("usage_date")
-                    if not raw_date:
-                        continue  # defensive: never persist a rowless date
-                    period_date = self._normalize_period_date(raw_date, start, end)
-                    if period_date is not None:
-                        dates.add(period_date)
-                    snapshot_params.append((
-                        str(uuid.uuid4()),
-                        category,
-                        str(raw_date),
-                        record.get("usage_quantity"),
-                        record.get("usage_unit"),
-                        record.get("usage_count"),
-                        record["price_cents"],
-                        record.get("description"),
-                        synced_at,
-                    ))
-                dates_by_category[category] = dates
-
-            # Pipeline every snapshot upsert in one executemany.
-            if snapshot_params:
-                await self.db.executemany(_UPSERT_SNAPSHOT_SQL, snapshot_params)
-
-            # Reconcile cached rows omitted by the fresh provider response for
-            # this exact period/category scope (sparse zero-activity days are
-            # legitimate and must not be fabricated).
-            for category in TWILIO_USAGE_CATEGORIES:
+            async with self.db.transaction():
                 await self.db.execute(
-                    _DELETE_TWILIO_SNAPSHOT_SQL,
-                    category, start.isoformat(), end.isoformat(),
-                    sorted(dates_by_category.get(category, set())),
+                    "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+                    "billing_snapshot_sync", "twilio",
                 )
+                responses: dict[str, list[dict]] = {}
+                for category in TWILIO_USAGE_CATEGORIES:
+                    records = await twilio.fetch_usage_records(
+                        category, start.isoformat(), end.isoformat()
+                    )
+                    responses[category] = self._validate_twilio_records(
+                        records, category
+                    )
 
-            coverage_params = [
-                (
-                    "twilio", category, start.isoformat(), end.isoformat(),
-                    synced_at, len(dates_by_category.get(category, set())),
-                )
-                for category in TWILIO_USAGE_CATEGORIES
-            ]
-            await self.db.executemany(_UPSERT_COVERAGE_SQL, coverage_params)
-            upserted = len(snapshot_params)
+                snapshot_params: list[tuple] = []
+                dates_by_category: dict[str, set[str]] = {}
+                for category in TWILIO_USAGE_CATEGORIES:
+                    dates: set[str] = set()
+                    for record in responses[category]:
+                        raw_date = str(record["usage_date"])
+                        period_date = self._normalize_period_date(raw_date, start, end)
+                        if period_date is not None:
+                            dates.add(period_date)
+                        snapshot_params.append((
+                            str(uuid.uuid4()),
+                            category,
+                            raw_date,
+                            record.get("usage_quantity"),
+                            record.get("usage_unit"),
+                            record.get("usage_count"),
+                            record["price_cents"],
+                            record.get("description"),
+                            synced_at,
+                        ))
+                    dates_by_category[category] = dates
+
+                # Pipeline every snapshot upsert in one executemany.
+                if snapshot_params:
+                    await self.db.executemany(_UPSERT_SNAPSHOT_SQL, snapshot_params)
+
+                # Reconcile cached rows omitted by the fresh provider response for
+                # this exact period/category scope (sparse zero-activity days are
+                # legitimate and must not be fabricated).
+                for category in TWILIO_USAGE_CATEGORIES:
+                    await self.db.execute(
+                        _DELETE_TWILIO_SNAPSHOT_SQL,
+                        category, start.isoformat(), end.isoformat(),
+                        sorted(dates_by_category.get(category, set())),
+                    )
+
+                coverage_params = [
+                    (
+                        "twilio", category, start.isoformat(), end.isoformat(),
+                        synced_at, len(dates_by_category.get(category, set())),
+                    )
+                    for category in TWILIO_USAGE_CATEGORIES
+                ]
+                await self.db.executemany(_UPSERT_COVERAGE_SQL, coverage_params)
+                upserted = len(snapshot_params)
         except httpx.HTTPError as e:
             # Log the type server-side only; the upstream body never reaches
             # the client (ASVS V7.4.1) — the router raises a generic 502.
             logger.warning(
                 "[WARNING] Twilio usage sync failed (%s) account=%s",
                 type(e).__name__, getattr(twilio, "account_sid", None),
+            )
+            raise TwilioSyncError() from e
+        except _ProviderResponseError as e:
+            logger.warning(
+                "[WARNING] Twilio usage response validation failed account=%s: %s",
+                getattr(twilio, "account_sid", None), e,
             )
             raise TwilioSyncError() from e
 
@@ -1103,39 +1173,44 @@ class BillingService:
 
         upserted = 0
         try:
-            records = await meta.fetch_daily_spend(start.isoformat(), end.isoformat())
-            meta_params: list[tuple] = []
-            dates: set[str] = set()
-            for record in records:
-                raw_date = record.get("usage_date")
-                if not raw_date:
-                    continue  # defensive: never persist a rowless date
-                period_date = self._normalize_period_date(raw_date, start, end)
-                if period_date is not None:
-                    dates.add(period_date)
-                meta_params.append((
-                    str(uuid.uuid4()),
-                    account_path,
-                    str(raw_date),
-                    record["spend_cents"],
-                    record.get("currency") or "USD",
-                    synced_at,
-                ))
-            # Pipeline every daily spend upsert in one executemany.
-            if meta_params:
-                await self.db.executemany(_UPSERT_META_SQL, meta_params)
-            # Reconcile cached rows omitted by the fresh provider response for
-            # this exact period/ad-account scope.
-            await self.db.execute(
-                _DELETE_META_SNAPSHOT_SQL,
-                account_path, start.isoformat(), end.isoformat(), sorted(dates),
-            )
-            await self.db.execute(
-                _UPSERT_COVERAGE_SQL,
-                "meta", account_path, start.isoformat(), end.isoformat(),
-                synced_at, len(dates),
-            )
-            upserted = len(meta_params)
+            async with self.db.transaction():
+                await self.db.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+                    "billing_snapshot_sync", "meta",
+                )
+                records = self._validate_meta_records(
+                    await meta.fetch_daily_spend(start.isoformat(), end.isoformat())
+                )
+                meta_params: list[tuple] = []
+                dates: set[str] = set()
+                for record in records:
+                    raw_date = str(record["usage_date"])
+                    period_date = self._normalize_period_date(raw_date, start, end)
+                    if period_date is not None:
+                        dates.add(period_date)
+                    meta_params.append((
+                        str(uuid.uuid4()),
+                        account_path,
+                        raw_date,
+                        record["spend_cents"],
+                        record.get("currency") or "USD",
+                        synced_at,
+                    ))
+                # Pipeline every daily spend upsert in one executemany.
+                if meta_params:
+                    await self.db.executemany(_UPSERT_META_SQL, meta_params)
+                # Reconcile cached rows omitted by the fresh provider response for
+                # this exact period/ad-account scope.
+                await self.db.execute(
+                    _DELETE_META_SNAPSHOT_SQL,
+                    account_path, start.isoformat(), end.isoformat(), sorted(dates),
+                )
+                await self.db.execute(
+                    _UPSERT_COVERAGE_SQL,
+                    "meta", account_path, start.isoformat(), end.isoformat(),
+                    synced_at, len(dates),
+                )
+                upserted = len(meta_params)
         except MetaAdsAPIError as e:
             # Meta returned a structured error (bad token, missing ads_read,
             # invalid/inaccessible ad account, rate limit, ...). Log the full
@@ -1159,6 +1234,12 @@ class BillingService:
                 account_path, e,
             )
             raise MetaSyncError(str(e)) from e
+        except _ProviderResponseError as e:
+            logger.warning(
+                "[WARNING] Meta ad spend response validation failed account=%s: %s",
+                account_path, e,
+            )
+            raise MetaSyncError() from e
 
         return {
             "records_upserted": upserted,
@@ -1195,6 +1276,71 @@ class BillingService:
                 e,
             )
             return {"configured": True, "stale": True, "synced_at": health["synced_at"]}
+
+    @staticmethod
+    def _validate_twilio_records(records: object, category: str) -> list[dict]:
+        if not isinstance(records, list):
+            raise _ProviderResponseError(
+                f"Twilio response for {category} must be a list."
+            )
+        for record in records:
+            if not isinstance(record, dict):
+                raise _ProviderResponseError(
+                    f"Twilio response for {category} contains a non-object record."
+                )
+            raw_date = record.get("usage_date")
+            try:
+                date.fromisoformat(str(raw_date)[:10])
+            except (TypeError, ValueError):
+                raise _ProviderResponseError(
+                    f"Twilio response for {category} has an invalid usage_date."
+                ) from None
+            if not raw_date:
+                raise _ProviderResponseError(
+                    f"Twilio response for {category} has a missing usage_date."
+                )
+            price_cents = record.get("price_cents")
+            if (
+                isinstance(price_cents, bool)
+                or not isinstance(price_cents, int)
+                or price_cents < 0
+            ):
+                raise _ProviderResponseError(
+                    f"Twilio response for {category} has an invalid price_cents."
+                )
+        return records
+
+    @staticmethod
+    def _validate_meta_records(records: object) -> list[dict]:
+        if not isinstance(records, list):
+            raise _ProviderResponseError("Meta response must be a list.")
+        for record in records:
+            if not isinstance(record, dict):
+                raise _ProviderResponseError("Meta response contains a non-object record.")
+            raw_date = record.get("usage_date")
+            try:
+                date.fromisoformat(str(raw_date)[:10])
+            except (TypeError, ValueError):
+                raise _ProviderResponseError(
+                    "Meta response has an invalid usage_date."
+                ) from None
+            if not raw_date:
+                raise _ProviderResponseError("Meta response has a missing usage_date.")
+            spend_cents = record.get("spend_cents")
+            if (
+                isinstance(spend_cents, bool)
+                or not isinstance(spend_cents, int)
+                or spend_cents < 0
+            ):
+                raise _ProviderResponseError(
+                    "Meta response has an invalid spend_cents."
+                )
+            currency = record.get("currency")
+            if currency is not None and (
+                not isinstance(currency, str) or not currency.strip()
+            ):
+                raise _ProviderResponseError("Meta response has an invalid currency.")
+        return records
 
     @staticmethod
     def _normalize_period_date(

@@ -74,6 +74,14 @@ def _hash(password: str) -> str:
 # In-memory asyncpg stand-in: operators (auth), expense_items, snapshots
 # ─────────────────────────────────────────────────────────────────────────────
 
+class _MockTransaction:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
 class MockDB:
     def __init__(self):
         self.operators = {}       # id -> row
@@ -263,12 +271,17 @@ class MockDB:
             ]
         raise AssertionError(f"Unexpected fetch: {q}")
 
+    def transaction(self):
+        return _MockTransaction()
+
     async def executemany(self, query, args_list):
         for args in args_list:
             await self.execute(query, *args)
 
     async def execute(self, query, *params):
         q = " ".join(query.split())
+        if "pg_advisory_xact_lock" in q:
+            return "SELECT 1"
         if q.startswith("INSERT INTO expense_items"):
             # (id, org, name, vendor, amount_cents, cadence, start, end, notes,
             #  invoice_number, tax_category, payment_date, tax_deductible, now)
@@ -1530,3 +1543,113 @@ def test_csv_completeness_labels_distinguish_all_coverage_states():
         "twilio_configured": False,
     })
     assert "Twilio Usage Status,Not applicable (platform costs excluded for this organization)" in not_applicable
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 9. Phase 5F.1B.4 final coverage-consistency correction
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_explicit_period_success_still_requires_historical_scope_coverage():
+    async def run():
+        primary = "org-driven-by-assets"
+        # Twilio: historical cached untracked category contributes to total.
+        db = MockDB()
+        db.add_org(primary, "Driven By Assets")
+        db.add_snapshot("legacy_sms", "2026-01-15", 50)
+        twilio = FakeTwilio(records_by_category={
+            "calls": [_usage_record("calls", "2026-01-15", 100)],
+        })
+        meta = FakeMeta()
+        service = BillingService(db, twilio=twilio, meta_ads=meta)
+        summary = await service.get_summary(
+            primary, period_start="2026-01-01", period_end="2026-01-31"
+        )
+        assert summary["mtd_twilio"] == 150
+        assert summary["twilio_complete"] is False
+        assert summary["twilio_coverage_status"] == "missing"
+        assert summary["twilio_stale"] is False
+        assert ("twilio", "legacy_sms", "2026-01-01", "2026-01-31") not in db.coverage
+
+        # Meta: historical cached other account contributes to total.
+        db2 = MockDB()
+        db2.add_org(primary, "Driven By Assets")
+        db2.add_meta_snapshot("act_legacy", "2026-01-15", 70)
+        meta2 = FakeMeta(records=[
+            {"usage_date": "2026-01-15", "spend_cents": 100, "currency": "USD"},
+        ])
+        summary2 = await BillingService(
+            db2, twilio=FakeTwilio(), meta_ads=meta2
+        ).get_summary(
+            primary, period_start="2026-01-01", period_end="2026-01-31"
+        )
+        assert summary2["mtd_meta"] == 170
+        assert summary2["meta_complete"] is False
+        assert summary2["meta_coverage_status"] == "missing"
+        assert summary2["meta_stale"] is False
+    asyncio.run(run())
+
+
+def test_mtd_completeness_requires_persisted_coverage_not_freshness():
+    async def run():
+        primary = "org-driven-by-assets"
+        db = MockDB()
+        db.add_org(primary, "Driven By Assets")
+        today = datetime.now(timezone.utc).date()
+        yesterday = (today - timedelta(days=1)).isoformat()
+        # Fresh cache rows (price 0) with no persisted coverage evidence:
+        # must not be inferred complete or verified_zero.
+        for cat in ("calls", "recordings", "recordingstorage", "phonenumbers"):
+            db.add_snapshot(cat, yesterday, 0)
+        twilio = FakeTwilio()
+        meta = FakeMeta()
+        service = BillingService(db, twilio=twilio, meta_ads=meta)
+        uncov = await service.get_summary(primary)
+        assert uncov["mtd_twilio"] == 0
+        assert uncov["twilio_stale"] is False
+        assert uncov["twilio_complete"] is False
+        assert uncov["twilio_coverage_status"] == "missing"
+
+        # Same fresh cache with persisted coverage spanning the MTD period
+        # is authoritative verified zero activity.
+        now = datetime.now(timezone.utc).isoformat()
+        for cat in ("calls", "recordings", "recordingstorage", "phonenumbers"):
+            db.coverage[("twilio", cat, today.replace(day=1).isoformat(), today.isoformat())] = {
+                "provider": "twilio", "scope_key": cat,
+                "period_start": today.replace(day=1).isoformat(),
+                "period_end": today.isoformat(),
+                "verified_at": now, "record_count": 1,
+            }
+        cov = await service.get_summary(primary)
+        assert cov["twilio_stale"] is False
+        assert cov["twilio_complete"] is True
+        assert cov["twilio_coverage_status"] == "verified_zero"
+    asyncio.run(run())
+
+
+def test_malformed_provider_response_rejected_before_reconciliation():
+    async def run():
+        primary = "org-driven-by-assets"
+        db = MockDB()
+        db.add_org(primary, "Driven By Assets")
+        db.add_snapshot("calls", "2026-01-15", 500)
+        db.add_meta_snapshot("act_123", "2026-01-15", 500)
+        twilio = FakeTwilio(records_by_category={
+            "calls": [{"usage_date": "not-a-date", "price_cents": 100}],
+        })
+        meta = FakeMeta(records=[
+            {"usage_date": "2026-01-15", "spend_cents": -5, "currency": "USD"},
+        ])
+        service = BillingService(db, twilio=twilio, meta_ads=meta)
+        from billing.service import TwilioSyncError, MetaSyncError
+        with pytest.raises(TwilioSyncError):
+            await service.sync_twilio_usage(
+                start_date=date(2026, 1, 1), end_date=date(2026, 1, 31)
+            )
+        with pytest.raises(MetaSyncError):
+            await service.sync_meta_spend(
+                start_date=date(2026, 1, 1), end_date=date(2026, 1, 31)
+            )
+        # Existing snapshots and coverage untouched by rejected responses.
+        assert db.snapshots[("calls", "2026-01-15")]["price_cents"] == 500
+        assert db.meta_snapshots[("act_123", "2026-01-15")]["spend_cents"] == 500
+        assert db.coverage == {}
+    asyncio.run(run())
