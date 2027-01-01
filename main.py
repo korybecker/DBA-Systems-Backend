@@ -348,7 +348,7 @@ app.add_middleware(
     allow_origin_regex=r"https://(.*\.zillow\.com|.*\.realtor\.com|.*\.homes\.com|.*\.trulia\.com|.*\.redfin\.com|.*\.vercel\.app)",
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-Ingest-Secret"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 from fastapi.exceptions import RequestValidationError

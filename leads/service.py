@@ -2078,7 +2078,9 @@ class LeadService:
         their own section. A market can therefore have both an active-agent
         list and a directory list with the same "City, ST" name.
         """
-        org_id = organization_id or DEFAULT_ORG_ID
+        org_id = str(organization_id or "").strip()
+        if not org_id:
+            raise ValueError("organization_id is required for agent directory lists")
         async with transaction(self.db) as conn:
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext($1))",
@@ -2159,7 +2161,9 @@ class LeadService:
         not create a listing lead per card or hit the 30/min listing limit.
         """
         agent_service = AgentService(self.db)
-        org_id = organization_id or DEFAULT_ORG_ID
+        org_id = str(organization_id or "").strip()
+        if not org_id:
+            raise ValueError("organization_id is required for directory agent ingestion")
         source = (data.source or "Homes.com").strip()
         market_city = " ".join((data.market_city or "").split())
         market_state = (data.market_state or "").strip().upper()
@@ -2640,10 +2644,13 @@ class LeadService:
         the lead. Returns the lead id plus the agent/lead status flags the
         bookmarklet uses for its "already in database" message.
 
-        organization_id comes from the operator's API-key identity; the
-        legacy no-identity path (deprecated shared secret) passes None and
-        falls back to the default organization.
+        organization_id comes from the authenticated API-key identity and is
+        required; the retired legacy no-identity path can no longer fall back
+        to a default organization.
         """
+        org_id = str(organization_id or "").strip()
+        if not org_id:
+            raise ValueError("organization_id is required for ingest webhook leads")
         # Only pass kanban_stage if explicitly set to "Agent Listing";
         # otherwise let create_lead default to "Ingested"
         kanban_stage = data.kanban_stage if data.kanban_stage == "Agent Listing" else "Ingested"
@@ -2696,8 +2703,7 @@ class LeadService:
             lead_data["agent_id"] = agent_result["agent_id"]
 
         # API-key-authenticated scrapes attribute rows to the operator's
-        # organization; the legacy no-identity path (P1-5) falls back to the
-        # default organization. The ingest key (normalized address + source_url)
+        # organization. The ingest key (normalized address + source_url)
         # makes a re-delivered POST idempotent: it conflicts on the partial
         # unique index and create_lead echoes the existing lead.
         ingest_key = hashlib.sha256(
@@ -2705,7 +2711,7 @@ class LeadService:
         ).hexdigest()
         lead_id, lead_created = await self.create_lead(
             lead_data,
-            organization_id=organization_id or DEFAULT_ORG_ID,
+            organization_id=org_id,
             ingest_key=ingest_key,
             acquisition_method=ACQUISITION_LISTING_SCRAPE,
             acquisition_source=source or "Zillow",
@@ -2729,7 +2735,7 @@ class LeadService:
 
                 await NotificationService(self.db).emit(
                     event_type="lead.ingested",
-                    organization_id=organization_id or DEFAULT_ORG_ID,
+                    organization_id=org_id,
                     title=f"New {lead_source or 'inbound'} lead",
                     body=(
                         f"{data.address or 'A new property'} was added from "
