@@ -1,5 +1,72 @@
 # Phase 5F — Progress
 
+## Phase 5F.1B.2 — Retirement of Legacy Unauthenticated and Shared-Secret Ingestion
+
+Status: implemented and ready for independent review; pushed to the existing backend draft PR #120 on `feat/phase5f-organization-cleanup`; CI green at implementation commit `d04aeaa19afbff6b9daf6ccd52f473b17379cf49`; no migrations (head remains 119); no frontend changes required.
+
+### Findings
+
+- Both bookmarklet ingestion routes (`POST /api/webhook/ingest` and `POST /api/webhook/ingest/directory-agents` in `leads/router.py`) shared the `ingest_identity` dependency. It accepted a per-operator `Authorization: Bearer dba_...` key, but otherwise fell back to `verify_ingest_secret` (`X-Ingest-Secret` / `INGEST_WEBHOOK_SECRET`, skipped entirely when the env var was unset) and returned `None`.
+- A `None` identity caused both `LeadService.ingest_webhook_lead` and `LeadService.ingest_directory_agents` (plus `get_or_create_agent_directory_list`) to fall back to `DEFAULT_ORG_ID`, creating forged/legacy rows with no operator attribution.
+- The shipped bookmarklet (`frontend/src/bookmarklet/scraper.mjs` and built `INSTALL.md`) already authenticates exclusively with `Authorization: Bearer dba_...` from Settings → API Keys; no frontend code referenced the shared secret.
+- `main.py` CORS allowed the obsolete `X-Ingest-Secret` header and `.env.test.example` still documented `INGEST_WEBHOOK_SECRET`.
+- Existing `ApiKeysService.authenticate_ingest_key` already enforced live active operator, approved organization, ingest scope, demo exclusion (`is_demo` + canonical demo id), and DBA Academy training/requalification/sandbox restrictions with a generic fail-closed result.
+
+### Implementation
+
+- `leads/router.py`: removed `verify_ingest_secret` and the legacy password/header/no-credential path. `ingest_identity` now requires `Authorization: Bearer dba_...` and delegates only to the existing `ApiKeysService.authenticate_ingest_key`; missing, malformed, non-`dba_`, invalid, revoked, deactivated, wrong-scope, demo, training-restricted, unapproved-org, and sandbox credentials all fail closed with one generic RFC 7807 401 (`auth-failed`, no enumeration oracle) before the handler runs. Both handlers now require the resolved identity dict (rejecting direct-call sentinels) and take organization/operator attribution solely from the authenticated server-side identity. Removed now-unused imports.
+- `leads/service.py`: `ingest_webhook_lead`, `ingest_directory_agents`, and `get_or_create_agent_directory_list` now require a non-empty `organization_id` (raise `ValueError` otherwise) instead of falling back to `DEFAULT_ORG_ID`; lead, notification, agent, list, membership, and acquisition-event attribution use that validated server-side organization and operator id.
+- `main.py`: removed `X-Ingest-Secret` from the CORS allowlist.
+- `.env.test.example`: removed `INGEST_WEBHOOK_SECRET`.
+- No competing API-key implementation was added; existing keys and bookmarklet workflows are unchanged. Historical migration 012 comment was left untouched (applied migrations are never edited).
+
+### Changed files
+
+Production:
+- `backend/leads/router.py`
+- `backend/leads/service.py`
+- `backend/main.py`
+- `backend/.env.test.example`
+
+Tests:
+- `backend/test_phase5f_ingest_auth_db.py` (new real PostgreSQL + ASGI regressions for both ingestion endpoints)
+- `backend/test_apikeys.py`
+- `backend/test_ingest_dedup.py`
+- `backend/test_directory_agents.py`
+- `backend/test_agent_email_states.py` (CI-only direct handler calls updated to pass the resolved identity)
+
+Docs:
+- `backend/docs/PHASE5F_PROGRESS.md` (this file)
+
+### Targeted verification
+
+- New real PostgreSQL/ASGI suite `test_phase5f_ingest_auth_db.py`: **2 passed** against isolated local `testdb` (`127.0.0.1:5432/testdb`). Both endpoints are covered for: valid keys with lead/agent/list/membership/acquisition attribution; missing, malformed, non-`dba_`, forged, revoked, and wrong-scope keys; legacy `X-Ingest-Secret` even when `INGEST_WEBHOOK_SECRET` is set; cross-organization payload manipulation ignored in favour of key identity; inactive operator, live organization approval revocation, demo flag, training restriction/requalification (with qualification restoring access), and training-sandbox organizations; row-count snapshots proving zero mutations on every rejected request; duplicate-ingestion idempotency; and directory-list/membership inventory consistency with isolated second-organization attribution.
+- Directly affected suites: `test_phase5f_ingest_auth_db.py`, `test_phase5f_authorization_db.py::test_ingest_api_key_enforces_training_demo_scopes_and_attribution`, `test_apikeys.py`, `test_ingest_dedup.py`, `test_directory_agents.py`, `test_phase5f_authorization.py` — **40 passed**.
+- `test_agent_email_states.py`: **18 passed** locally with local env `MARKETING_TEST_MODE=false` (the pre-existing marketing test-mode check is environment-dependent; the 4 ingest tests updated for canonical identity pass).
+- Focused Semgrep local CLI (`p/owasp-top-ten`) on the modified production files `leads/router.py`, `leads/service.py`, `main.py`: **152 rules, 3 targets, 0 findings**.
+- Live backend verification: restarted only the backend process with preserved `APP_ENV=test`, `DOTENV_FILE=.env.test`, and existing Phase 3/4/5 feature flags; unauthenticated, legacy `X-Ingest-Secret`, and unauthenticated directory requests now return generic 401 `auth-failed` with zero rows created.
+- Headed Playwright against the running local stack: admin login reached `/dashboard`; `/settings?tab=api-keys` listed existing keys; created a temporary synthetic key (`phase5f-temp-browser-key`) and confirmed the one-time save modal and Active list row; revoked it through the UI and confirmed the `Revoked` row; **0 application console errors** (only pre-existing favicon 404). The temporary key row was removed from local `testdb` afterward; existing QA data was preserved.
+- Local dev services left running: backend `http://127.0.0.1:8000` (background process `bgp_2cfb0c9f5001M0N5D1HTwVSIA0`, PID 31608) and existing Vite frontend `http://127.0.0.1:5173`.
+
+### CI evidence (implementation commit)
+
+- Backend branch: `feat/phase5f-organization-cleanup`, PR: https://github.com/korybecker/DBA-Systems-Backend/pull/120 (draft, stacked; not merged)
+- Implementation commit: `d04aeaa19afbff6b9daf6ccd52f473b17379cf49`
+- CI run: https://github.com/korybecker/DBA-Systems-Backend/actions/runs/53094256940
+- Results: `unit-tests` **1218 passed / 272 skipped**; `test` **1488 passed / 2 skipped** (missing sibling frontend clone only); mandatory PostgreSQL integration gate `collected=261 executed_passed=261 executed_failed=0 skipped=0 forbidden_db_skips=0`; bootstrap and gate verified `migrations=119 head=119`.
+- Initial CI run 53093861355 failed only in `test_agent_email_states.py` (4 direct `ingest_lead` handler calls without the now-required identity); fixed in `d04aeaa` by passing the resolved identity, with no assertions weakened, and the rerun passed.
+
+### Decisions and remaining limitations
+
+- Legacy unauthenticated and shared-secret ingestion is fully retired; both bookmarklet ingestion endpoints now accept only canonical operator-scoped API keys. The existing `ApiKeysService` remains the single key implementation.
+- Per approved decisions, organization isolation, operator attribution, public buyer registration, and unrelated public website integrations were intentionally preserved untouched.
+- No migrations, schema changes, frontend changes, production access, external communications, PR merges, or deployments were performed.
+- Remaining Phase 5F checkpoints are untouched: 5F.1B.3 global suppression revocation authority, 5F.1B.4 scheduled report isolation, and audit-gated organization schema hardening.
+
+### Approximate elapsed time
+
+Approximately 15 minutes of implementation, targeted verification, browser QA, CI monitoring, and documentation.
+
 ## Phase 5F.1B.1 — Removal of Public Organization Signup
 
 Status: implemented and ready for independent review; draft PRs open on stacked branches; CI green at the implementation commits; no migrations.
