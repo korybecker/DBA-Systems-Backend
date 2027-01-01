@@ -1,5 +1,74 @@
 # Phase 5F — Progress
 
+## Phase 5F.1B.2 — Independent-Review Correction Pass
+
+Status: implemented and ready for independent review on backend PR #120 (`feat/phase5f-organization-cleanup`); CI green at correction commit `193966e8e875f6cbd9b3e5c08e29687596150aa8`; migration head is now **120**; frontend PR #121 unchanged (bookmarklet already sends canonical Bearer auth for both routes).
+
+### Findings and dispositions
+
+**A. Live departmental authorization — corrected.**
+- Both bookmarklet routes (`POST /api/webhook/ingest` and `POST /api/webhook/ingest/directory-agents`) are agent-acquisition-domain ingestion: the single-listing route creates/links scraped agent-listings (`kanban_stage = Agent Listing`), and the directory route creates agents and directory lists. The canonical requirement for both is live agent-domain access via the existing `has_agent_access` helper (admins bypass; non-admins need `agent_dialer_access`). Prospect-only operators are intentionally not ingestion-authorized; multi-responsibility operators, agent-only operators, managers with agent access, and administrators remain supported. Both routes are gated at the credential layer regardless of payload fields, so `kanban_stage: Agent Listing` or embedded agent details cannot bypass the boundary.
+- `apikeys/service.py`: `authenticate_ingest_key` now selects live `prospect_dialer_access` / `agent_dialer_access`, builds the full identity dict, and enforces `has_agent_access(identity)` on every request before returning. Existing keys minted before a permission change or revocation fail closed with the same generic `None` → 401 `auth-failed` (no enumeration oracle). Training, demo, organization-approval, operator-active, revocation, and ingest-scope checks are unchanged.
+- `apikeys/router.py`: `POST /api/api-keys` now requires live agent acquisition access (`has_agent_access(current_user)`) after the existing `require_not_demo` organization/demo/training gate, returning the canonical RFC 7807 403 `forbidden` problem with the standard agent-access message. Operators without agent access can still list (`GET`) and revoke (`DELETE`) their existing keys.
+- Removed the now-unnecessary record id argument from the best-effort `last_used_at` failure log line after Semgrep flagged the log statement as a potential credential leak; no secrets/key ids are logged.
+
+**B. Organization-scoped ingestion deduplication — corrected.**
+- Reproduced the defect: migration 056 created a global unique partial index on `leads(ingest_key)`, and `create_lead` used `ON CONFLICT (ingest_key)` plus an unscoped `SELECT id FROM leads WHERE ingest_key = $1`. Two approved organizations ingesting the same normalized address + source URL resolved the first organization's lead id.
+- Added additive migration `120_ingest_key_org_scope.py`: drops the global `idx_leads_ingest_key` and creates unique partial index `idx_leads_ingest_key_org ON leads(organization_id, ingest_key) WHERE ingest_key IS NOT NULL`. No previous migration edited, no rows deleted, no organization backfill performed. Because the prior global unique index already prevented duplicates, no inconsistent pre-existing `(organization_id, ingest_key)` pairs can exist; local check confirmed 0 duplicate pairs and 0 `ingest_key` rows with null/empty organization.
+- `leads/service.py`: `create_lead` now uses `ON CONFLICT (organization_id, ingest_key) WHERE ingest_key IS NOT NULL DO NOTHING`, resolves conflicts only with `WHERE organization_id = $1 AND ingest_key = $2`, and raises instead of returning anything if a same-organization conflict cannot be resolved. Same-organization idempotency, acquisition evidence preservation, and concurrent deduplication are preserved.
+- Directory-agent deduplication was inspected: all lookups (`get_agent_by_email`, `get_agent_by_license`, `get_agent_by_phone`, `get_scraped_agent_by_name_and_brokerage`, directory-list advisory lock/lookup) are organization-scoped with the validated organization id; added two-organization regression coverage confirming identical directory pages create independent agents, lists, memberships, and acquisition events. Pre-existing global `agents.email` uniqueness remains unchanged (out of scope); duplicate cross-org emails are skipped without revealing the other organization's record.
+- Also removed remaining ingest-path `DEFAULT_ORG_ID` fallbacks in `resolve_scraped_agent` and `get_or_create_agent_campaign_list` so both now require a non-empty server-side organization.
+
+**C. Explicit agent reference authorization — corrected.**
+- `leads/service.py`: when `agent_id` is supplied to `ingest_webhook_lead`, it is validated through canonical `AgentService.get_agent_by_id(agent_id, organization_id=org_id)` before any lead/agent/acquisition/membership/notification mutation. Missing, empty, soft-deleted, and cross-organization ids all raise the same `IngestAgentReferenceError`; the handler maps it to one opaque RFC 7807 400 `https://dba-system.example.com/errors/invalid-agent-reference` problem whose body never includes the supplied id or another organization's data. Validation occurs before scraped-agent resolution, so a payload cannot pair an invalid explicit id with agent details to create records instead.
+- Valid same-organization explicit agent references still associate the lead without creating or mutating an agent and keep normal scraped-agent resolution intact when no explicit id is supplied.
+
+### Changed files
+
+Production:
+- `backend/apikeys/service.py`
+- `backend/apikeys/router.py`
+- `backend/leads/service.py`
+- `backend/leads/router.py`
+- `backend/db/migrations/120_ingest_key_org_scope.py` (new, additive)
+- `backend/scripts/ci_prepare_test_database.py` (migration 120 head guard/assertions and upgrade delta 111–120)
+
+Tests:
+- `backend/test_phase5f_ingest_corrections_db.py` (new real PostgreSQL + ASGI suite for A/B/C)
+- `backend/test_apikeys.py`, `backend/test_ingest_dedup.py`, `backend/test_phase5f_authorization.py` (mock/unit fixtures updated for organization-scoped SQL and live permission fields)
+
+Docs:
+- `backend/docs/PHASE5F_PROGRESS.md` (this file)
+
+### Targeted verification
+
+- New `test_phase5f_ingest_corrections_db.py`: **3 passed** against real PostgreSQL `testdb`.
+  - Departmental permissions: agent-only/multi/manager-with-agent/admin workflows accepted on both routes with correct lead/agent/list/membership/acquisition ownership; prospect-only key creation denied 403; prospect-only existing key listed and revoked; stale prospect-only key rejected 401 on both routes even with Agent Listing/agent payload fields; live `agent_dialer_access` revocation invalidated an already-minted key on both routes and restoration re-enabled it; every denied path asserted a content fingerprint (digests across leads, agents, lists, events, memberships, notifications, stage history) unchanged, not just row counts.
+  - Organization-scoped dedup: identical listing by two organizations produced two distinct leads/agents/evidence/notifications with relationship ownership verified by content; same-organization retry returned the same lead id/agent and no new evidence/notification; concurrent ASGI requests over a real multi-connection pool produced one lead, one acquisition event, one notification per recipient, and `lead_created` flags `[True, False]`; identical directory pages produced separate org-owned lists/agents/memberships; database uniqueness verified per organization (same-org duplicate insert raises `UniqueViolationError`).
+  - Explicit agent references: valid same-org association verified; cross-org, missing, empty, and soft-deleted references returned identical opaque 400 bodies with unchanged fingerprints and no lead/agent/evidence/membership/notification creation even with scraped-agent payload fields present.
+- Combined directly affected local suites (`test_phase5f_ingest_corrections_db.py`, `test_phase5f_ingest_auth_db.py`, `test_phase5f_authorization_db.py`, `test_phase5f_authorization.py`, `test_apikeys.py`, `test_ingest_dedup.py`, `test_agent_email_states.py`, `test_directory_agents.py`, `test_demo_account.py`, `test_phase3a_db.py::test_campaign_list_lookup_is_organization_scoped`): **85 passed**.
+- Migration 120 local disposable-database verification: fresh `init_database()` (and idempotent rerun) → head 120 with `idx_leads_ingest_key_org`; 110 → head upgrade → old `idx_leads_ingest_key` at 110 replaced by `idx_leads_ingest_key_org` at 120; disposable databases dropped afterward. Main local `testdb` upgraded to head 120 with existing QA data preserved.
+- Focused Semgrep local CLI (`p/owasp-top-ten`) on six modified production files: **152 rules, 0 findings** after the log-message fix.
+- Local backend restarted (background process `bgp_2cfb0c9f5001M0N5D1HTwVSIA0`, PID 31080) with preserved `APP_ENV=test`, `DOTENV_FILE=.env.test`, Phase 3/4/5 flags; startup complete and frontend left running on 5173.
+
+### CI evidence (correction implementation commit)
+
+- Branch `feat/phase5f-organization-cleanup`, PR https://github.com/korybecker/DBA-Systems-Backend/pull/120 (draft, stacked; not merged).
+- Correction implementation commit: `9421549d63d1772856637e5c5410cf65e5bb5caa`
+- CI fix commit: `193966e8e875f6cbd9b3e5c08e29687596150aa8` (updated `scripts/ci_prepare_test_database.py` expected migration head guard to 120; prior run 53096540151 failed only on the hardcoded expected head 119)
+- Passing CI run: https://github.com/korybecker/DBA-Systems-Backend/actions/runs/53096847039
+- Results: `unit-tests` **1218 passed / 275 skipped**; `test` **1491 passed / 2 skipped**; mandatory PostgreSQL gate `collected=264 executed_passed=264 executed_failed=0 skipped=0 forbidden_db_skips=0`; bootstrap `migrations=120 head=120`; gate environment `migrations=120 head=120`.
+
+### Remaining limitations
+
+- Migration 120 is additive and requires the prior global unique index (or none) on `leads.ingest_key`; fresh bootstrap and 110→head upgrade are verified locally and in CI. No historical data rewrite was needed or performed.
+- `agents.email` retains its pre-existing global unique constraint; directory ingestion of an email already held by another organization is skipped with a generic reason and does not leak the other organization's record. Changing that cross-domain schema was outside this correction pass.
+- No frontend changes were required; the existing bookmarklet/API-key UI remains compatible. Phase 5F.1B.3+ work (global suppression authorization, scheduled report isolation, organization schema hardening) remains untouched.
+
+### Approximate elapsed time
+
+Approximately 15 minutes of implementation, local regression/migration verification, Semgrep, CI monitoring, and documentation.
+
 ## Phase 5F.1B.2 — Retirement of Legacy Unauthenticated and Shared-Secret Ingestion
 
 Status: implemented and ready for independent review; pushed to the existing backend draft PR #120 on `feat/phase5f-organization-cleanup`; CI green at implementation commit `d04aeaa19afbff6b9daf6ccd52f473b17379cf49`; no migrations (head remains 119); no frontend changes required.
