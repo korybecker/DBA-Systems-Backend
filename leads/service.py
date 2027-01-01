@@ -616,6 +616,10 @@ async def insert_leads_into_list(
     return list_id, lead_ids
 
 
+class IngestAgentReferenceError(Exception):
+    """Raised when an explicit ingest agent_id is missing or out of scope."""
+
+
 class LeadService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
@@ -687,7 +691,8 @@ class LeadService:
                     raw_description, kanban_stage, created_at, updated_at,
                     organization_id, ingest_key
                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
-                ON CONFLICT (ingest_key) WHERE ingest_key IS NOT NULL DO NOTHING
+                ON CONFLICT (organization_id, ingest_key)
+                WHERE ingest_key IS NOT NULL DO NOTHING
                 RETURNING id
             """,
                 lead_id,
@@ -713,9 +718,16 @@ class LeadService:
                 ingest_key,
             )
             if row is None:
+                # Idempotency is organization-scoped (migration 120): never
+                # resolve or echo a lead belonging to another organization.
                 existing = await self.db.fetchrow(
-                    "SELECT id FROM leads WHERE ingest_key = $1", ingest_key
+                    "SELECT id FROM leads WHERE organization_id = $1 AND ingest_key = $2",
+                    organization_id, ingest_key,
                 )
+                if not existing:
+                    raise RuntimeError(
+                        "ingest conflict could not be resolved within organization"
+                    )
                 if existing:
                     # Rediscovery of an existing listing: preserve original
                     # acquisition and append idempotent supplementary evidence.
@@ -2003,7 +2015,9 @@ class LeadService:
         auto-prune lifecycle (its flag is upgraded), so a market list that
         predates migration 058 cannot stay permanently exempt from pruning.
         """
-        org_id = organization_id or DEFAULT_ORG_ID
+        org_id = str(organization_id or "").strip()
+        if not org_id:
+            raise ValueError("organization_id is required for agent campaign lists")
         async with transaction(self.db) as conn:
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext($1))",
@@ -2054,9 +2068,8 @@ class LeadService:
             list_id = str(uuid.uuid4())
             now = datetime.now(timezone.utc).isoformat()
             # Ingest-created lists belong to the scraping operator's
-            # organization (API-key identity); the legacy no-identity path
-            # falls back to the default organization. auto_prune=1 marks the
-            # list as silently removable once it falls empty.
+            # organization (API-key identity). auto_prune=1 marks the list as
+            # silently removable once it falls empty.
             await conn.execute(
                 """
                 INSERT INTO campaign_lists
@@ -2359,6 +2372,9 @@ class LeadService:
         New scraped agents without a real email are stored with email=NULL and
         email_status='unknown' — no synthetic placeholder is fabricated.
         """
+        org_id = str(organization_id or "").strip()
+        if not org_id:
+            raise ValueError("organization_id is required for scraped agent resolution")
         agent_service = AgentService(self.db)
         direct_key = phone_key(agent_phone)
         broker_key = phone_key(agent_broker_phone)
@@ -2368,34 +2384,34 @@ class LeadService:
         matched_by = None
         if incoming_email:
             existing_agent = await agent_service.get_agent_by_email(
-                incoming_email, include_deleted=True, organization_id=organization_id
+                incoming_email, include_deleted=True, organization_id=org_id
             )
             matched_by = "email" if existing_agent else None
 
         if existing_agent is None and agent_license:
             existing_agent = await agent_service.get_agent_by_license(
-                agent_license, organization_id=organization_id
+                agent_license, organization_id=org_id
             )
             if existing_agent:
                 matched_by = "license"
 
         if existing_agent is None and direct_key:
             existing_agent = await agent_service.get_agent_by_phone(
-                agent_phone or "", organization_id=organization_id
+                agent_phone or "", organization_id=org_id
             )
             if existing_agent:
                 matched_by = "phone"
 
         if existing_agent is None:
             existing_agent = await agent_service.get_scraped_agent_by_name_and_brokerage(
-                agent_name, agent_broker, organization_id=organization_id
+                agent_name, agent_broker, organization_id=org_id
             )
             if existing_agent:
                 matched_by = "name_brokerage"
 
         if existing_agent is None:
             existing_agent = await agent_service.get_scraped_agent_by_name(
-                agent_name, organization_id=organization_id
+                agent_name, organization_id=org_id
             )
             if existing_agent:
                 matched_by = "name"
@@ -2406,19 +2422,19 @@ class LeadService:
         # instead of creating a duplicate.
         if existing_agent is None and agent_license:
             existing_agent = await agent_service.get_agent_by_license(
-                agent_license, include_deleted=True, organization_id=organization_id
+                agent_license, include_deleted=True, organization_id=org_id
             )
             if existing_agent:
                 matched_by = "license_restore"
         if existing_agent is None and direct_key:
             existing_agent = await agent_service.get_agent_by_phone(
-                agent_phone or "", include_deleted=True, organization_id=organization_id
+                agent_phone or "", include_deleted=True, organization_id=org_id
             )
             if existing_agent:
                 matched_by = "phone_restore"
         if existing_agent is None:
             existing_agent = await agent_service.get_scraped_agent_by_name_and_brokerage(
-                agent_name, agent_broker, include_deleted=True, organization_id=organization_id
+                agent_name, agent_broker, include_deleted=True, organization_id=org_id
             )
             if existing_agent:
                 matched_by = "name_brokerage_restore"
@@ -2502,7 +2518,7 @@ class LeadService:
             if updates:
                 try:
                     await agent_service.update_agent(
-                        existing_agent["id"], updates, organization_id=organization_id
+                        existing_agent["id"], updates, organization_id=org_id
                     )
                 except ValueError:
                     # Real email already belongs to another row; keep the
@@ -2512,7 +2528,7 @@ class LeadService:
                     email_filled = False
                     if updates:
                         await agent_service.update_agent(
-                            existing_agent["id"], updates, organization_id=organization_id
+                            existing_agent["id"], updates, organization_id=org_id
                         )
 
             # Directory rediscovery / listing association: never overwrite
@@ -2524,8 +2540,7 @@ class LeadService:
                     self.db,
                     entity_type="agent",
                     entity_id=existing_agent["id"],
-                    organization_id=organization_id
-                    or existing_agent.get("organization_id"),
+                    organization_id=org_id,
                     method=ACQUISITION_LISTING_SCRAPE,
                     source=source or "Zillow",
                     acquired_by_operator_id=actor_operator_id,
@@ -2540,8 +2555,7 @@ class LeadService:
                     entity_type="agent",
                     entity_id=existing_agent["id"],
                     list_id=listing_list_id,
-                    organization_id=organization_id
-                    or existing_agent.get("organization_id"),
+                    organization_id=org_id,
                     actor_operator_id=actor_operator_id,
                     origin="listing_rediscovery",
                 )
@@ -2594,7 +2608,7 @@ class LeadService:
                 "source": source or "Zillow",
                 "is_scraped": 1,
             },
-            organization_id=organization_id or DEFAULT_ORG_ID,
+            organization_id=org_id,
             acquisition_method=ACQUISITION_LISTING_SCRAPE,
             acquisition_source=source or "Zillow",
             acquired_by_operator_id=actor_operator_id,
@@ -2681,6 +2695,21 @@ class LeadService:
             "kanban_stage": kanban_stage,
         }
 
+        if data.agent_id is not None:
+            # Explicit agent references must resolve to a live, same-org
+            # agent before any ingestion-related mutation. Missing, deleted,
+            # and cross-organization ids share one opaque rejection so another
+            # organization's records are never disclosed.
+            agent_ref = str(data.agent_id).strip()
+            if not agent_ref:
+                raise IngestAgentReferenceError("Invalid agent reference.")
+            referenced_agent = await AgentService(self.db).get_agent_by_id(
+                agent_ref, organization_id=org_id
+            )
+            if referenced_agent is None:
+                raise IngestAgentReferenceError("Invalid agent reference.")
+            lead_data["agent_id"] = referenced_agent["id"]
+
         agent_result = None
         if data.agent_id is None and data.agent_name and (
             data.agent_phone
@@ -2754,7 +2783,7 @@ class LeadService:
         return {
             "lead_id": lead_id,
             "lead_created": lead_created,
-            "agent_id": agent_result["agent_id"] if agent_result else data.agent_id,
+            "agent_id": agent_result["agent_id"] if agent_result else lead_data.get("agent_id"),
             "agent_created": bool(agent_result and agent_result["created"]),
             "agent_restored": bool(agent_result and agent_result["restored"]),
             "agent_name": agent_result["agent_name"] if agent_result else None,

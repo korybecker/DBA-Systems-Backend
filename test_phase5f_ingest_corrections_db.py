@@ -1,0 +1,932 @@
+"""
+backend/test_phase5f_ingest_corrections_db.py
+
+Real-PostgreSQL / ASGI regressions for the Phase 5F.1B.2 independent-review
+correction pass:
+
+A. Live departmental authorization
+- Agent-only, prospect-only, multi-responsibility, manager, and administrator
+  workflows across both bookmarklet ingestion routes.
+- API-key creation restricted to live agent acquisition access while existing
+  keys remain listable/revocable.
+- Live permission revocation on an already-minted key, with generic 401s.
+- Payload attempts (kanban_stage Agent Listing / agent fields) cannot bypass
+  the route's agent-domain permission.
+
+B. Organization-scoped ingestion deduplication
+- Two approved organizations ingest the identical address + source URL and
+  receive separate leads/agents/evidence without cross-organization leaks.
+- Same-organization retries and concurrent deduplication stay idempotent.
+- Directory-agent deduplication is organization-scoped for the same payload.
+
+C. Explicit agent reference authorization
+- Valid same-organization explicit agent_id associations are preserved.
+- Missing, cross-organization, deleted, and empty references return the same
+  opaque 400 before any lead/agent/evidence/membership/notification mutation.
+
+All denied paths assert a content fingerprint (not just row counts), and
+valid paths assert relationship integrity (organization, operator, agent,
+campaign-list, membership, and notification ownership).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from datetime import datetime, timezone
+from typing import Optional
+from urllib.parse import urlparse
+
+import asyncpg
+import pytest
+
+os.environ.setdefault("SECRET_KEY", "test-secret-key-for-pytest-only")
+os.environ.setdefault("ALGORITHM", "HS256")
+
+from apikeys.service import ApiKeysService
+from core.ratelimit import reset_rate_limits
+from test_phase2_communication_db import Fixture, _connect, _dsn
+from test_phase5f_authorization_db import (
+    _ConnPool,
+    _add_operator,
+    _client,
+    _make_app,
+    _token,
+)
+
+
+class _Pool(_ConnPool):
+    """_ConnPool adapter that also exposes executemany (notifications)."""
+
+    async def executemany(self, query, args):
+        return await self.conn.executemany(query, args)
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+async def _mint_key(svc: ApiKeysService, op_id: str, name: str) -> dict:
+    return await svc.create_key(op_id, name)
+
+
+async def _fingerprint(conn, orgs: list[str]) -> dict[str, str]:
+    """Content digest across ingest-side tables scoped to the fixture orgs."""
+    queries = {
+        "leads": (
+            "SELECT COALESCE(md5(string_agg(t::text, '|' ORDER BY t.id)), '') "
+            "FROM leads t WHERE t.organization_id = ANY($1::TEXT[])"
+        ),
+        "agents": (
+            "SELECT COALESCE(md5(string_agg(t::text, '|' ORDER BY t.id)), '') "
+            "FROM agents t WHERE t.organization_id = ANY($1::TEXT[])"
+        ),
+        "campaign_lists": (
+            "SELECT COALESCE(md5(string_agg(t::text, '|' ORDER BY t.id)), '') "
+            "FROM campaign_lists t WHERE t.organization_id = ANY($1::TEXT[])"
+        ),
+        "acquisition": (
+            "SELECT COALESCE(md5(string_agg(t::text, '|' ORDER BY t.id)), '') "
+            "FROM contact_acquisition_events t "
+            "WHERE t.organization_id = ANY($1::TEXT[])"
+        ),
+        "memberships": (
+            "SELECT COALESCE(md5(string_agg(t::text, '|' ORDER BY t.id)), '') "
+            "FROM campaign_memberships t "
+            "WHERE t.organization_id = ANY($1::TEXT[])"
+        ),
+        "notifications": (
+            "SELECT COALESCE(md5(string_agg(t::text, '|' ORDER BY t.id)), '') "
+            "FROM notifications t WHERE t.organization_id = ANY($1::TEXT[])"
+        ),
+        "stage_history": (
+            "SELECT COALESCE(md5(string_agg(h::text, '|' ORDER BY h.id)), '') "
+            "FROM lead_stage_history h JOIN leads l ON l.id = h.lead_id "
+            "WHERE l.organization_id = ANY($1::TEXT[])"
+        ),
+    }
+    return {
+        name: str(await conn.fetchval(sql, orgs)) for name, sql in queries.items()
+    }
+
+
+async def _cleanup_org_data(conn, fx: Fixture, orgs: list[str]) -> None:
+    await conn.execute(
+        "UPDATE agents SET list_id = NULL, original_campaign_list_id = NULL "
+        "WHERE organization_id = ANY($1::TEXT[])", orgs,
+    )
+    await conn.execute(
+        "UPDATE leads SET list_id = NULL WHERE organization_id = ANY($1::TEXT[])", orgs,
+    )
+    await conn.execute(
+        "DELETE FROM campaign_lists WHERE organization_id = ANY($1::TEXT[])", orgs
+    )
+    await fx.cleanup()
+
+
+def _problem_detail(response) -> dict:
+    body = response.json()
+    return body.get("detail", body)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# A. Live departmental authorization
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def test_departmental_permissions_key_creation_and_live_revocation():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        op_ids: list[str] = []
+        key_ids: list[str] = []
+        orgs = [fx.org_id, fx.org2_id]
+        try:
+            app = _make_app(_Pool(conn))
+            svc = ApiKeysService(conn)
+
+            accounts = {
+                "agent_only": dict(role="employee", prospect=0, agent=1),
+                "prospect_only": dict(role="employee", prospect=1, agent=0),
+                "multi": dict(role="employee", prospect=1, agent=1),
+                "manager_agent": dict(role="manager", prospect=0, agent=1),
+                "admin_no_agent": dict(role="admin", prospect=0, agent=0),
+            }
+            ops: dict[str, str] = {}
+            tokens: dict[str, str] = {}
+            for label, flags in accounts.items():
+                username = f"{label}-{fx.tag}"
+                op_id = await _add_operator(
+                    conn, fx, username, org_id=fx.org_id,
+                    role=flags["role"], prospect=flags["prospect"], agent=flags["agent"],
+                )
+                op_ids.append(op_id)
+                ops[label] = op_id
+                tokens[label] = _token(
+                    username, org=fx.org_id, role=flags["role"], oid=op_id
+                )
+
+            async with _client(app) as client:
+                def auth(label: str) -> dict:
+                    return {"Authorization": f"Bearer {tokens[label]}"}
+
+                # Prospect-only operator has a pre-existing key (minted while
+                # eligible or legacy) and can still inspect/revoke it, but
+                # cannot mint new ingestion keys.
+                legacy_prospect_key = await _mint_key(
+                    svc, ops["prospect_only"], "legacy prospect key"
+                )
+                key_ids.append(legacy_prospect_key["id"])
+                before_keys = await conn.fetchval(
+                    "SELECT COUNT(*) FROM operator_api_keys WHERE operator_id = $1",
+                    ops["prospect_only"],
+                )
+                denied_create = await client.post(
+                    "/api/api-keys", json={"name": "prospect-only new"},
+                    headers=auth("prospect_only"),
+                )
+                assert denied_create.status_code == 403, denied_create.text
+                detail = _problem_detail(denied_create)
+                assert detail["type"].endswith("/forbidden")
+                assert "agent dialer access" in detail["detail"]
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM operator_api_keys WHERE operator_id = $1",
+                    ops["prospect_only"],
+                ) == before_keys
+
+                listed = await client.get("/api/api-keys", headers=auth("prospect_only"))
+                assert listed.status_code == 200, listed.text
+                assert {row["id"] for row in listed.json()} == {legacy_prospect_key["id"]}
+                revoked = await client.delete(
+                    f"/api/api-keys/{legacy_prospect_key['id']}",
+                    headers=auth("prospect_only"),
+                )
+                assert revoked.status_code == 204, revoked.text
+
+                # Agent-only, multi-responsibility, manager-with-agent, and
+                # administrator (canonical bypass) can create ingestion keys.
+                created_keys: dict[str, dict] = {}
+                for label in ("agent_only", "multi", "manager_agent", "admin_no_agent"):
+                    response = await client.post(
+                        "/api/api-keys",
+                        json={"name": f"phase5f correction {label}"},
+                        headers=auth(label),
+                    )
+                    assert response.status_code == 201, (label, response.text)
+                    created_keys[label] = response.json()
+                    assert created_keys[label]["key"].startswith("dba_")
+                    key_ids.append(created_keys[label]["id"])
+
+                # A second pre-existing key for the prospect-only operator is
+                # minted directly through the service to model a credential
+                # that existed before the operator lost agent access.
+                stale_prospect_key = await _mint_key(
+                    svc, ops["prospect_only"], "stale prospect ingest key"
+                )
+                key_ids.append(stale_prospect_key["id"])
+
+                listing_body = {
+                    "source_url": f"https://www.zillow.com/homedetails/perm-{fx.tag}",
+                    "address": f"700 Permission {fx.tag} St, Saint Louis, MO 63111",
+                    "kanban_stage": "Agent Listing",
+                    "source": "Zillow",
+                    "agent_name": f"Perm Agent {fx.tag}",
+                    "agent_phone": "314-555-0177",
+                }
+                directory_body = {
+                    "source": "Homes.com",
+                    "source_url": f"https://www.homes.com/real-estate-agents/perm-{fx.tag}/",
+                    "market_city": f"Perm {fx.tag}",
+                    "market_state": "MO",
+                    "agents": [{
+                        "name": f"Perm Directory {fx.tag}",
+                        "phone": "+13145550188",
+                    }],
+                }
+
+                # Payload fields (Agent Listing stage, agent details) cannot
+                # bypass the agent-domain permission for a prospect-only key.
+                base = await _fingerprint(conn, orgs)
+                for path, body in (
+                    ("/api/webhook/ingest", listing_body),
+                    ("/api/webhook/ingest/directory-agents", directory_body),
+                ):
+                    reset_rate_limits()
+                    response = await client.post(
+                        path, json=body,
+                        headers={"Authorization": f"Bearer {stale_prospect_key['key']}"},
+                    )
+                    assert response.status_code == 401, (path, response.text)
+                    problem = _problem_detail(response)
+                    assert problem["type"].endswith("/auth-failed")
+                    assert problem["detail"] == "Invalid, revoked, or expired API key."
+                assert await _fingerprint(conn, orgs) == base
+
+                # Legitimate authorized acquisition workflows:
+                # agent-only, multi-responsibility, manager-with-agent, admin.
+                async def accepted(label: str, key: str, address: str) -> dict:
+                    reset_rate_limits()
+                    response = await client.post(
+                        "/api/webhook/ingest",
+                        json={
+                            "source_url": f"https://www.zillow.com/homedetails/{address}",
+                            "address": address,
+                            "kanban_stage": "Agent Listing",
+                            "source": "Zillow",
+                            "agent_name": f"Agent {address[:18]}",
+                            "agent_phone": "314-555-0190",
+                        },
+                        headers={"Authorization": f"Bearer {key}"},
+                    )
+                    assert response.status_code == 201, (label, response.text)
+                    body = response.json()
+                    lead = await conn.fetchrow(
+                        "SELECT organization_id, agent_id FROM leads WHERE id = $1",
+                        body["lead_id"],
+                    )
+                    assert lead["organization_id"] == fx.org_id
+                    acq = await conn.fetchrow(
+                        "SELECT organization_id, acquired_by_operator_id "
+                        "FROM contact_acquisition_events "
+                        "WHERE entity_type = 'lead' AND entity_id = $1",
+                        body["lead_id"],
+                    )
+                    assert acq["organization_id"] == fx.org_id
+                    assert acq["acquired_by_operator_id"] == ops[label]
+                    agent = await conn.fetchrow(
+                        "SELECT organization_id FROM agents WHERE id = $1", body["agent_id"]
+                    )
+                    assert agent["organization_id"] == fx.org_id
+                    return body
+
+                await accepted(
+                    "agent_only", created_keys["agent_only"]["key"],
+                    f"710 AgentOnly {fx.tag} St, Saint Louis, MO 63111",
+                )
+                await accepted(
+                    "multi", created_keys["multi"]["key"],
+                    f"711 Multi {fx.tag} St, Saint Louis, MO 63111",
+                )
+                await accepted(
+                    "manager_agent", created_keys["manager_agent"]["key"],
+                    f"712 Manager {fx.tag} St, Saint Louis, MO 63111",
+                )
+                await accepted(
+                    "admin_no_agent", created_keys["admin_no_agent"]["key"],
+                    f"713 Admin {fx.tag} St, Saint Louis, MO 63111",
+                )
+
+                # Directory ingestion works for agent-only and multi-domain.
+                for idx, label in enumerate(("agent_only", "multi")):
+                    reset_rate_limits()
+                    response = await client.post(
+                        "/api/webhook/ingest/directory-agents",
+                        json={
+                            "source": "Homes.com",
+                            "source_url": (
+                                f"https://www.homes.com/real-estate-agents/"
+                                f"{label}-{fx.tag}/"
+                            ),
+                            "market_city": f"Dir {label} {fx.tag}",
+                            "market_state": "MO",
+                            "agents": [{
+                                "name": f"Directory {label} {fx.tag}",
+                                "phone": f"+1314555021{idx}",
+                            }],
+                        },
+                        headers={"Authorization": f"Bearer {created_keys[label]['key']}"},
+                    )
+                    assert response.status_code == 201, (label, response.text)
+                    result = response.json()
+                    assert result["created"] == 1
+                    list_org = await conn.fetchval(
+                        "SELECT organization_id FROM campaign_lists WHERE id = $1",
+                        result["list_id"],
+                    )
+                    assert list_org == fx.org_id
+                    acq = await conn.fetchrow(
+                        "SELECT organization_id, acquired_by_operator_id "
+                        "FROM contact_acquisition_events "
+                        "WHERE entity_type = 'agent' AND entity_id = $1",
+                        result["results"][0]["agent_id"],
+                    )
+                    assert acq["organization_id"] == fx.org_id
+                    assert acq["acquired_by_operator_id"] == ops[label]
+
+                # Live permission revocation invalidates an already-minted key
+                # on both routes with zero mutations; restoring access makes
+                # the same key valid again.
+                await conn.execute(
+                    "UPDATE operators SET agent_dialer_access = 0 WHERE id = $1",
+                    ops["agent_only"],
+                )
+                agent_key = created_keys["agent_only"]["key"]
+                base = await _fingerprint(conn, orgs)
+                for path, body in (
+                    (
+                        "/api/webhook/ingest",
+                        {
+                            "address": f"720 Revoked {fx.tag} St, Saint Louis, MO 63111",
+                            "source": "Zillow",
+                            "agent_name": f"Revoked Agent {fx.tag}",
+                            "agent_phone": "314-555-0191",
+                        },
+                    ),
+                    (
+                        "/api/webhook/ingest/directory-agents",
+                        {
+                            "source": "Homes.com",
+                            "source_url": f"https://www.homes.com/revoked-{fx.tag}/",
+                            "market_city": f"Revoked {fx.tag}",
+                            "market_state": "MO",
+                            "agents": [{
+                                "name": f"Revoked Dir {fx.tag}",
+                                "phone": "+13145550300",
+                            }],
+                        },
+                    ),
+                ):
+                    reset_rate_limits()
+                    response = await client.post(
+                        path, json=body,
+                        headers={"Authorization": f"Bearer {agent_key}"},
+                    )
+                    assert response.status_code == 401, (path, response.text)
+                    problem = _problem_detail(response)
+                    assert problem["type"].endswith("/auth-failed")
+                    assert problem["detail"] == "Invalid, revoked, or expired API key."
+                assert await _fingerprint(conn, orgs) == base
+
+                await conn.execute(
+                    "UPDATE operators SET agent_dialer_access = 1 WHERE id = $1",
+                    ops["agent_only"],
+                )
+                await accepted(
+                    "agent_only", agent_key,
+                    f"721 Restored {fx.tag} St, Saint Louis, MO 63111",
+                )
+        finally:
+            if key_ids:
+                await conn.execute(
+                    "DELETE FROM operator_api_keys WHERE id = ANY($1::TEXT[])", key_ids
+                )
+            await _cleanup_org_data(conn, fx, orgs)
+            if op_ids:
+                await conn.execute(
+                    "DELETE FROM operators WHERE id = ANY($1::TEXT[])", op_ids
+                )
+            await conn.close()
+
+    _run(run())
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# B. Organization-scoped ingestion deduplication
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def test_org_scoped_ingestion_dedup_and_cross_org_isolation():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        op_ids: list[str] = []
+        key_ids: list[str] = []
+        orgs = [fx.org_id, fx.org2_id]
+        pool = None
+        try:
+            svc = ApiKeysService(conn)
+            op1 = await _add_operator(
+                conn, fx, f"dedup1-{fx.tag}", org_id=fx.org_id, role="employee"
+            )
+            op2 = await _add_operator(
+                conn, fx, f"dedup2-{fx.tag}", org_id=fx.org2_id, role="employee"
+            )
+            op_ids.extend([op1, op2])
+            key1 = await _mint_key(svc, op1, "dedup org1")
+            key2 = await _mint_key(svc, op2, "dedup org2")
+            key_ids.extend([key1["id"], key2["id"]])
+            h1 = {"Authorization": f"Bearer {key1['key']}"}
+            h2 = {"Authorization": f"Bearer {key2['key']}"}
+
+            app = _make_app(_Pool(conn))
+            async with _client(app) as client:
+                shared_url = f"https://www.zillow.com/homedetails/shared-{fx.tag}"
+                shared_address = f"500 Shared {fx.tag} St, Saint Louis, MO 63111"
+                listing_payload = {
+                    "source_url": shared_url,
+                    "address": shared_address,
+                    "listed_price": 200000.0,
+                    "kanban_stage": "Agent Listing",
+                    "source": "Zillow",
+                    "agent_name": f"Shared Listing Agent {fx.tag}",
+                    "agent_phone": "314-555-0161",
+                }
+                reset_rate_limits()
+                r1 = await client.post("/api/webhook/ingest", json=listing_payload, headers=h1)
+                assert r1.status_code == 201, r1.text
+                b1 = r1.json()
+                assert b1["lead_created"] is True
+                reset_rate_limits()
+                r2 = await client.post("/api/webhook/ingest", json=listing_payload, headers=h2)
+                assert r2.status_code == 201, r2.text
+                b2 = r2.json()
+                assert b2["lead_created"] is True
+                assert b1["lead_id"] != b2["lead_id"]
+                assert b1["agent_id"] and b2["agent_id"]
+                assert b1["agent_id"] != b2["agent_id"]
+
+                # Each lead/agent/evidence is owned by its caller's org and
+                # operator; relationship integrity is verified by content.
+                for body, org_id, op_id in ((b1, fx.org_id, op1), (b2, fx.org2_id, op2)):
+                    lead = await conn.fetchrow(
+                        "SELECT organization_id, agent_id, ingest_key, address, "
+                        "kanban_stage, lead_source FROM leads WHERE id = $1",
+                        body["lead_id"],
+                    )
+                    assert lead["organization_id"] == org_id
+                    assert lead["agent_id"] == body["agent_id"]
+                    assert lead["address"] == shared_address
+                    assert lead["ingest_key"]
+                    assert lead["kanban_stage"] == "Agent Listing"
+                    agent = await conn.fetchrow(
+                        "SELECT organization_id, full_name, phone_key "
+                        "FROM agents WHERE id = $1",
+                        body["agent_id"],
+                    )
+                    assert agent["organization_id"] == org_id
+                    assert agent["full_name"] == f"Shared Listing Agent {fx.tag}"
+                    assert agent["phone_key"]
+                    lead_acq = await conn.fetchrow(
+                        "SELECT organization_id, acquired_by_operator_id, evidence_key "
+                        "FROM contact_acquisition_events "
+                        "WHERE entity_type = 'lead' AND entity_id = $1",
+                        body["lead_id"],
+                    )
+                    assert lead_acq["organization_id"] == org_id
+                    assert lead_acq["acquired_by_operator_id"] == op_id
+                    assert lead_acq["evidence_key"] == lead["ingest_key"]
+                    agent_acq = await conn.fetchrow(
+                        "SELECT organization_id, acquired_by_operator_id "
+                        "FROM contact_acquisition_events "
+                        "WHERE entity_type = 'agent' AND entity_id = $1",
+                        body["agent_id"],
+                    )
+                    assert agent_acq["organization_id"] == org_id
+                    assert agent_acq["acquired_by_operator_id"] == op_id
+                    notifications = await conn.fetch(
+                        "SELECT organization_id, entity_id, recipient_operator_id "
+                        "FROM notifications WHERE entity_id = $1",
+                        body["lead_id"],
+                    )
+                    assert notifications, "expected an in-app ingest notification"
+                    assert all(row["organization_id"] == org_id for row in notifications)
+                    assert all(row["entity_id"] == body["lead_id"] for row in notifications)
+                    memberships = await conn.fetch(
+                        "SELECT organization_id FROM campaign_memberships "
+                        "WHERE entity_type = 'agent' AND entity_id = $1",
+                        body["agent_id"],
+                    )
+                    assert memberships
+                    assert all(row["organization_id"] == org_id for row in memberships)
+
+                # No cross-organization evidence was written for the shared
+                # listing/agent identifiers.
+                cross_evidence = await conn.fetch(
+                    "SELECT organization_id, entity_type, entity_id "
+                    "FROM contact_acquisition_events "
+                    "WHERE entity_id = ANY($1::TEXT[])",
+                    [b1["lead_id"], b1["agent_id"], b2["lead_id"], b2["agent_id"]],
+                )
+                entity_org = {
+                    b1["lead_id"]: fx.org_id, b1["agent_id"]: fx.org_id,
+                    b2["lead_id"]: fx.org2_id, b2["agent_id"]: fx.org2_id,
+                }
+                assert all(row["organization_id"] == entity_org[row["entity_id"]]
+                           for row in cross_evidence)
+                notification_owner = await conn.fetch(
+                    "SELECT organization_id, entity_id FROM notifications "
+                    "WHERE entity_id = ANY($1::TEXT[])",
+                    [b1["lead_id"], b2["lead_id"]],
+                )
+                assert all(row["organization_id"] == entity_org[row["entity_id"]]
+                           for row in notification_owner)
+                # Exactly one lead and one scraped agent per organization.
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM leads WHERE address = $1", shared_address
+                ) == 2
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM agents WHERE full_name = $1",
+                    f"Shared Listing Agent {fx.tag}",
+                ) == 2
+
+                # Same-organization retry is idempotent and stays within org1.
+                notifications_before = await conn.fetchval(
+                    "SELECT COUNT(*) FROM notifications WHERE entity_id = $1",
+                    b1["lead_id"],
+                )
+                reset_rate_limits()
+                retry = await client.post(
+                    "/api/webhook/ingest", json=listing_payload, headers=h1
+                )
+                assert retry.status_code == 201, retry.text
+                rb = retry.json()
+                assert rb["lead_id"] == b1["lead_id"]
+                assert rb["lead_created"] is False
+                assert rb["agent_id"] == b1["agent_id"]
+                assert rb["agent_created"] is False
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM leads WHERE address = $1", shared_address
+                ) == 2
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM contact_acquisition_events "
+                    "WHERE entity_type = 'lead' AND entity_id = $1",
+                    b1["lead_id"],
+                ) == 1
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM notifications WHERE entity_id = $1",
+                    b1["lead_id"],
+                ) == notifications_before
+
+                # Directory-agent deduplication is also organization-scoped:
+                # the identical directory page creates independent agents and
+                # directory lists per organization.
+                directory = {
+                    "source": "Homes.com",
+                    "source_url": f"https://www.homes.com/real-estate-agents/shared-{fx.tag}/",
+                    "market_city": f"Shared City {fx.tag}",
+                    "market_state": "MO",
+                    "agents": [{
+                        "name": f"Shared Directory Agent {fx.tag}",
+                        "phone": "+13145550400",
+                    }],
+                }
+                reset_rate_limits()
+                d1 = await client.post(
+                    "/api/webhook/ingest/directory-agents", json=directory, headers=h1
+                )
+                assert d1.status_code == 201, d1.text
+                db1 = d1.json()
+                reset_rate_limits()
+                d2 = await client.post(
+                    "/api/webhook/ingest/directory-agents", json=directory, headers=h2
+                )
+                assert d2.status_code == 201, d2.text
+                db2 = d2.json()
+                assert db1["created"] == 1 and db2["created"] == 1
+                assert db1["existing"] == 0 and db2["existing"] == 0
+                assert db1["list_id"] != db2["list_id"]
+                assert db1["results"][0]["agent_id"] != db2["results"][0]["agent_id"]
+                for body, org_id, op_id in (
+                    (db1, fx.org_id, op1), (db2, fx.org2_id, op2)
+                ):
+                    d_agent_id = body["results"][0]["agent_id"]
+                    d_agent = await conn.fetchrow(
+                        "SELECT organization_id, list_id FROM agents WHERE id = $1",
+                        d_agent_id,
+                    )
+                    assert d_agent["organization_id"] == org_id
+                    assert d_agent["list_id"] == body["list_id"]
+                    d_list = await conn.fetchrow(
+                        "SELECT organization_id FROM campaign_lists WHERE id = $1",
+                        body["list_id"],
+                    )
+                    assert d_list["organization_id"] == org_id
+                    d_acq = await conn.fetchrow(
+                        "SELECT organization_id, acquired_by_operator_id "
+                        "FROM contact_acquisition_events "
+                        "WHERE entity_type = 'agent' AND entity_id = $1",
+                        d_agent_id,
+                    )
+                    assert d_acq["organization_id"] == org_id
+                    assert d_acq["acquired_by_operator_id"] == op_id
+                    membership = await conn.fetchrow(
+                        "SELECT organization_id FROM campaign_memberships "
+                        "WHERE entity_type = 'agent' AND entity_id = $1 "
+                        "AND campaign_list_id = $2",
+                        d_agent_id, body["list_id"],
+                    )
+                    assert membership["organization_id"] == org_id
+                reset_rate_limits()
+                d_retry = await client.post(
+                    "/api/webhook/ingest/directory-agents", json=directory, headers=h1
+                )
+                assert d_retry.status_code == 201, d_retry.text
+                assert d_retry.json()["existing"] == 1
+                assert d_retry.json()["results"][0]["agent_id"] == db1["results"][0]["agent_id"]
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM agents WHERE full_name = $1",
+                    f"Shared Directory Agent {fx.tag}",
+                ) == 2
+
+            # Concurrent same-organization deduplication through real ASGI
+            # with a multi-connection pool so each request has its own conn.
+            dsn = _dsn()
+            assert dsn, "PostgreSQL DSN required"
+            pool = await asyncpg.create_pool(
+                dsn, min_size=2, max_size=4, statement_cache_size=0
+            )
+            pool_app = _make_app(pool)
+            concurrent_address = f"501 Concurrent {fx.tag} St, Saint Louis, MO 63111"
+            concurrent_payload = {
+                "source_url": (
+                    f"https://www.zillow.com/homedetails/concurrent-{fx.tag}"
+                ),
+                "address": concurrent_address,
+                "kanban_stage": "Agent Listing",
+                "source": "Zillow",
+                "agent_id": b1["agent_id"],
+            }
+            reset_rate_limits()
+            async with _client(pool_app) as client:
+                responses = await asyncio.gather(
+                    client.post("/api/webhook/ingest", json=concurrent_payload, headers=h1),
+                    client.post("/api/webhook/ingest", json=concurrent_payload, headers=h1),
+                )
+            assert [r.status_code for r in responses] == [201, 201], [
+                r.text for r in responses
+            ]
+            bodies = [r.json() for r in responses]
+            assert bodies[0]["lead_id"] == bodies[1]["lead_id"]
+            assert sorted(body["lead_created"] for body in bodies) == [False, True]
+            concurrent_lead_id = bodies[0]["lead_id"]
+            assert await conn.fetchval(
+                "SELECT COUNT(*) FROM leads WHERE address = $1", concurrent_address
+            ) == 1
+            lead_row = await conn.fetchrow(
+                "SELECT organization_id, agent_id, ingest_key FROM leads WHERE id = $1",
+                concurrent_lead_id,
+            )
+            assert lead_row["organization_id"] == fx.org_id
+            assert lead_row["agent_id"] == b1["agent_id"]
+            assert await conn.fetchval(
+                "SELECT COUNT(*) FROM contact_acquisition_events "
+                "WHERE entity_type = 'lead' AND entity_id = $1",
+                concurrent_lead_id,
+            ) == 1
+            conc_notifications = await conn.fetch(
+                "SELECT organization_id, recipient_operator_id FROM notifications "
+                "WHERE entity_id = $1",
+                concurrent_lead_id,
+            )
+            assert conc_notifications
+            assert all(row["organization_id"] == fx.org_id for row in conc_notifications)
+            assert len({row["recipient_operator_id"] for row in conc_notifications}) == len(
+                conc_notifications
+            )
+
+            # Database-level uniqueness is per organization: an insert for the
+            # same ingest_key in the other organization succeeds, while a
+            # duplicate within the same organization is rejected.
+            shared_ingest_key = lead_row["ingest_key"]
+            assert await conn.fetchval(
+                "SELECT COUNT(*) FROM leads WHERE ingest_key = $1", shared_ingest_key
+            ) == 1
+            with pytest.raises(asyncpg.UniqueViolationError):
+                await conn.execute(
+                    """
+                    INSERT INTO leads (id, address, kanban_stage, created_at, updated_at,
+                                       organization_id, ingest_key)
+                    VALUES ($1, $2, 'Agent Listing', $3, $3, $4, $5)
+                    """,
+                    f"dup-{fx.tag}", f"Dupe {fx.tag}", _now(), fx.org_id, shared_ingest_key,
+                )
+        finally:
+            if pool is not None:
+                await pool.close()
+            if key_ids:
+                await conn.execute(
+                    "DELETE FROM operator_api_keys WHERE id = ANY($1::TEXT[])", key_ids
+                )
+            await _cleanup_org_data(conn, fx, orgs)
+            if op_ids:
+                await conn.execute(
+                    "DELETE FROM operators WHERE id = ANY($1::TEXT[])", op_ids
+                )
+            await conn.close()
+
+    _run(run())
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# C. Explicit agent reference authorization
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def test_explicit_agent_reference_authorization():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        op_ids: list[str] = []
+        key_ids: list[str] = []
+        orgs = [fx.org_id, fx.org2_id]
+        try:
+            app = _make_app(_Pool(conn))
+            svc = ApiKeysService(conn)
+            op1 = await _add_operator(
+                conn, fx, f"ref1-{fx.tag}", org_id=fx.org_id, role="employee"
+            )
+            op2 = await _add_operator(
+                conn, fx, f"ref2-{fx.tag}", org_id=fx.org2_id, role="employee"
+            )
+            op_ids.extend([op1, op2])
+            key1 = await _mint_key(svc, op1, "ref org1")
+            key2 = await _mint_key(svc, op2, "ref org2")
+            key_ids.extend([key1["id"], key2["id"]])
+            h1 = {"Authorization": f"Bearer {key1['key']}"}
+            h2 = {"Authorization": f"Bearer {key2['key']}"}
+
+            agent1 = f"agent-ref1-{fx.tag}"
+            agent2 = f"agent-ref2-{fx.tag}"
+            for agent_id, org_id, name in (
+                (agent1, fx.org_id, f"Ref Agent One {fx.tag}"),
+                (agent2, fx.org2_id, f"Ref Agent Two {fx.tag}"),
+            ):
+                await conn.execute(
+                    """
+                    INSERT INTO agents (
+                        id, full_name, phone, phone_type, created_at,
+                        updated_at, source, organization_id, connection_status,
+                        is_scraped
+                    ) VALUES ($1,$2,$3,'direct',$4,$4,'manual',$5,'Cold',1)
+                    """,
+                    agent_id, name, "314-555-0181", _now(), org_id,
+                )
+
+            async with _client(app) as client:
+                # Valid same-organization explicit agent reference creates a
+                # lead associated with that agent without creating a new one.
+                reset_rate_limits()
+                valid_address = f"800 ValidRef {fx.tag} St, Saint Louis, MO 63111"
+                valid = await client.post(
+                    "/api/webhook/ingest",
+                    json={
+                        "source_url": f"https://www.zillow.com/homedetails/ref-{fx.tag}",
+                        "address": valid_address,
+                        "kanban_stage": "Agent Listing",
+                        "source": "Zillow",
+                        "agent_id": agent1,
+                    },
+                    headers=h1,
+                )
+                assert valid.status_code == 201, valid.text
+                vb = valid.json()
+                assert vb["agent_id"] == agent1
+                assert vb["lead_created"] is True
+                assert vb["agent_created"] is False
+                lead = await conn.fetchrow(
+                    "SELECT organization_id, agent_id FROM leads WHERE id = $1",
+                    vb["lead_id"],
+                )
+                assert lead["organization_id"] == fx.org_id
+                assert lead["agent_id"] == agent1
+                lead_acq = await conn.fetchrow(
+                    "SELECT organization_id, acquired_by_operator_id "
+                    "FROM contact_acquisition_events "
+                    "WHERE entity_type = 'lead' AND entity_id = $1",
+                    vb["lead_id"],
+                )
+                assert lead_acq["organization_id"] == fx.org_id
+                assert lead_acq["acquired_by_operator_id"] == op1
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM agents WHERE organization_id = $1",
+                    fx.org_id,
+                ) == 1
+
+                # Cross-organization, missing, deleted, and empty references
+                # are rejected with the same opaque problem before any
+                # mutation — even when the payload also carries new scraped
+                # agent details that would otherwise trigger resolution.
+                async def rejected(
+                    headers: dict, agent_ref: str, address: str, *, extra: Optional[dict] = None
+                ) -> dict:
+                    payload = {
+                        "source_url": f"https://www.zillow.com/homedetails/{address}",
+                        "address": address,
+                        "kanban_stage": "Agent Listing",
+                        "source": "Zillow",
+                        "agent_id": agent_ref,
+                        "agent_name": f"Should Not Resolve {fx.tag}",
+                        "agent_phone": "314-555-0182",
+                    }
+                    if extra:
+                        payload.update(extra)
+                    before = await _fingerprint(conn, orgs)
+                    reset_rate_limits()
+                    response = await client.post(
+                        "/api/webhook/ingest", json=payload, headers=headers
+                    )
+                    assert response.status_code == 400, (agent_ref, response.text)
+                    problem = _problem_detail(response)
+                    assert problem["type"].endswith("/invalid-agent-reference")
+                    assert problem["title"] == "Invalid Agent Reference"
+                    assert (
+                        problem["detail"]
+                        == "The referenced agent is not available in this organization."
+                    )
+                    assert agent1 not in response.text and agent2 not in response.text
+                    assert await _fingerprint(conn, orgs) == before
+                    assert await conn.fetchval(
+                        "SELECT COUNT(*) FROM leads WHERE address = $1", address
+                    ) == 0
+                    return problem
+
+                cross_problem = await rejected(
+                    h2, agent1,
+                    f"801 CrossRef {fx.tag} St, Saint Louis, MO 63111",
+                )
+                missing_problem = await rejected(
+                    h1, f"missing-agent-{fx.tag}",
+                    f"802 MissingRef {fx.tag} St, Saint Louis, MO 63111",
+                )
+                assert cross_problem == missing_problem
+
+                # Empty-string reference is rejected the same way.
+                await rejected(
+                    h1, "",
+                    f"803 EmptyRef {fx.tag} St, Saint Louis, MO 63111",
+                )
+
+                # Soft-deleted (ineligible) same-organization agent is rejected.
+                await conn.execute(
+                    "UPDATE agents SET deleted_at = $1 WHERE id = $2", _now(), agent1
+                )
+                try:
+                    await rejected(
+                        h1, agent1,
+                        f"804 DeletedRef {fx.tag} St, Saint Louis, MO 63111",
+                    )
+                finally:
+                    await conn.execute(
+                        "UPDATE agents SET deleted_at = NULL WHERE id = $1", agent1
+                    )
+                # Still exactly the two fixture agents; no rejected payload
+                # created leads, agents, evidence, memberships, or notifications.
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM agents WHERE full_name = $1",
+                    f"Should Not Resolve {fx.tag}",
+                ) == 0
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM leads WHERE organization_id = ANY($1::TEXT[])",
+                    orgs,
+                ) == 1
+        finally:
+            if key_ids:
+                await conn.execute(
+                    "DELETE FROM operator_api_keys WHERE id = ANY($1::TEXT[])", key_ids
+                )
+            await _cleanup_org_data(conn, fx, orgs)
+            await conn.execute(
+                "DELETE FROM agents WHERE id = ANY($1::TEXT[])",
+                [f"agent-ref1-{fx.tag}", f"agent-ref2-{fx.tag}"],
+            )
+            if op_ids:
+                await conn.execute(
+                    "DELETE FROM operators WHERE id = ANY($1::TEXT[])", op_ids
+                )
+            await conn.close()
+
+    _run(run())

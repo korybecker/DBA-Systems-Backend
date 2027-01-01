@@ -346,6 +346,25 @@ async def _assert_head_schema(dsn: str) -> None:
             "assignment_execution_evidence_marketing_cycle_id",
             "assignment_execution_evidence_buyer_id",
         }, integrity_cols
+        # Migration 120 — organization-scoped bookmarklet ingest dedup index.
+        ingest_indexes = {
+            row["indexname"]
+            for row in await conn.fetch(
+                """
+                SELECT indexname FROM pg_indexes
+                WHERE tablename = 'leads'
+                  AND indexname IN (
+                    'idx_leads_ingest_key', 'idx_leads_ingest_key_org'
+                  )
+                """
+            )
+        }
+        assert ingest_indexes == {"idx_leads_ingest_key_org"}, ingest_indexes
+        ingest_index_def = await conn.fetchval(
+            "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_leads_ingest_key_org'"
+        )
+        assert "UNIQUE INDEX" in ingest_index_def, ingest_index_def
+        assert "(organization_id, ingest_key)" in ingest_index_def, ingest_index_def
     finally:
         await conn.close()
 
@@ -408,7 +427,7 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
 
         await init_database(max_migration_version=110)
         applied_110 = await _applied_versions(upgrade_dsn)
-        if any(v in applied_110 for v in (111, 112, 113, 114, 115, 116, 117, 118, 119)):
+        if any(v in applied_110 for v in (111, 112, 113, 114, 115, 116, 117, 118, 119, 120)):
             raise SystemExit("Upgrade bootstrap applied post-110 migrations too early.")
         conn = await _connect(upgrade_dsn)
         try:
@@ -423,9 +442,9 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
 
         await init_database()  # upgrade 110 -> current head
         applied_head = await _verify_head(upgrade_dsn, expected, "upgrade database")
-        if applied_head - applied_110 != {111, 112, 113, 114, 115, 116, 117, 118, 119}:
+        if applied_head - applied_110 != {111, 112, 113, 114, 115, 116, 117, 118, 119, 120}:
             raise SystemExit(
-                f"Upgrade delta expected {{111, 112, 113, 114, 115, 116, 117, 118, 119}}, got {sorted(applied_head - applied_110)}"
+                f"Upgrade delta expected {{111, 112, 113, 114, 115, 116, 117, 118, 119, 120}}, got {sorted(applied_head - applied_110)}"
             )
     finally:
         if previous_dsn is None:

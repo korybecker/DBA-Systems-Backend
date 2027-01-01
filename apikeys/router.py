@@ -5,12 +5,16 @@ FastAPI router for per-operator API key management
 (Settings → API Keys in the SPA):
 
 - GET    /api/api-keys           (list own keys — secrets never included)
-- POST   /api/api-keys           (create; raw key returned exactly once)
+- POST   /api/api-keys           (create; raw key returned exactly once;
+                                  requires live agent acquisition access)
 - DELETE /api/api-keys/{key_id}  (soft-revoke own key)
 
 Thin HTTP layer: all SQL and key mechanics live in apikeys/service.py.
 Every route requires a session JWT (get_current_user) — API keys are
-managed via the SPA, and keys themselves can never manage keys.
+managed via the SPA, and keys themselves can never manage keys. Creating
+an ingest key is restricted to the agent acquisition domain (admins
+bypass); operators without that permission can still list and revoke
+their existing keys.
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Request
 
 from apikeys.schemas import ApiKeyCreateRequest, ApiKeyCreateResponse, ApiKeySummary
 from apikeys.service import ApiKeysService, KeyLimitExceededError, MAX_ACTIVE_KEYS
-from core.deps import get_db, get_current_user, require_not_demo
+from core.deps import get_current_user, get_db, has_agent_access, require_not_demo
 from core.errors import problem as create_problem_detail, not_found
 
 
@@ -64,9 +68,24 @@ async def create_api_key(
 
     Creates an ingest-scoped API key. The response is the ONLY payload
     that ever carries the raw key — the client must show it once and
-    discard it. Response 422 when the operator already has
-    MAX_ACTIVE_KEYS active keys.
+    discard it. Requires live agent acquisition access (admins bypass)
+    because both bookmarklet ingestion routes are agent-domain ingestion.
+    Response 422 when the operator already has MAX_ACTIVE_KEYS active keys.
     """
+    if not has_agent_access(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/forbidden",
+                title="Forbidden",
+                detail=(
+                    "You do not have agent dialer access. "
+                    "Contact your administrator."
+                ),
+                instance=request.url.path,
+            ),
+        )
     service = ApiKeysService(get_db(request))
     try:
         row = await service.create_key(current_user["operator_id"], data.name.strip())

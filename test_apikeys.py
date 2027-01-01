@@ -59,22 +59,28 @@ class MockDB:
         self.operators[operator_id] = {
             "id": operator_id, "username": username, "role": "admin",
             "organization_id": org, "is_active": is_active, "deleted_at": deleted_at,
+            "prospect_dialer_access": 1, "agent_dialer_access": 1,
         }
 
     async def fetchrow(self, query, *params):
         if "INSERT INTO leads" in query and "ingest_key" in query:
             # create_lead ingest path: organization_id = $20, ingest_key = $21
             ingest_key = params[20]
+            organization_id = params[19]
             for row in self.leads.values():
-                if row.get("ingest_key") == ingest_key:
+                if (row.get("ingest_key") == ingest_key
+                        and row.get("organization_id") == organization_id):
                     return None
             self.leads[params[0]] = {
-                "id": params[0], "organization_id": params[19], "ingest_key": ingest_key,
+                "id": params[0], "organization_id": organization_id,
+                "ingest_key": ingest_key,
             }
             return {"id": params[0]}
-        if "SELECT id FROM leads WHERE ingest_key" in query:
+        if "SELECT id FROM leads WHERE organization_id" in query:
+            organization_id, ingest_key = params[0], params[1]
             for row in self.leads.values():
-                if row.get("ingest_key") == params[0]:
+                if (row.get("ingest_key") == ingest_key
+                        and row.get("organization_id") == organization_id):
                     return {"id": row["id"]}
             return None
         if "FROM operator_api_keys k" in query:
@@ -88,6 +94,8 @@ class MockDB:
                             "operator_id": op["id"], "username": op["username"],
                             "role": op["role"], "organization_id": op["organization_id"],
                             "is_active": op["is_active"],
+                            "prospect_dialer_access": op.get("prospect_dialer_access", 1),
+                            "agent_dialer_access": op.get("agent_dialer_access", 1),
                             "organization_exists_id": (
                                 op["organization_id"] if op["organization_id"] else None
                             ),

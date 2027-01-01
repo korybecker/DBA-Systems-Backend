@@ -60,7 +60,7 @@ from leads.schemas import (
     ImportStatusResponse,
     VALID_KANBAN_STAGES,
 )
-from leads.service import LeadService
+from leads.service import IngestAgentReferenceError, LeadService
 from agents.schemas import (
     BulkOwnershipUpdateRequest as LeadBulkAssignmentRequest,
     BulkOwnershipUpdateResponse,
@@ -183,11 +183,23 @@ async def ingest_lead(
     organization_id, actor_operator_id = _require_ingest_identity(request, identity)
 
     service = LeadService(get_db(request))
-    result = await service.ingest_webhook_lead(
-        data,
-        organization_id=organization_id,
-        actor_operator_id=actor_operator_id,
-    )
+    try:
+        result = await service.ingest_webhook_lead(
+            data,
+            organization_id=organization_id,
+            actor_operator_id=actor_operator_id,
+        )
+    except IngestAgentReferenceError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=create_problem_detail(
+                status_code=400,
+                error_type="https://dba-system.example.com/errors/invalid-agent-reference",
+                title="Invalid Agent Reference",
+                detail="The referenced agent is not available in this organization.",
+                instance=request.url.path,
+            ),
+        )
     return WebhookIngestResponse(**result)
 
 

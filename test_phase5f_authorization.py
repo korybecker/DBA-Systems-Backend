@@ -129,6 +129,8 @@ class AuthDB:
                         "operator_id": op["id"], "username": op["username"],
                         "role": op["role"], "organization_id": op["organization_id"],
                         "is_active": op["is_active"],
+                        "prospect_dialer_access": op.get("prospect_dialer_access", 1),
+                        "agent_dialer_access": op.get("agent_dialer_access", 1),
                         "training_required": op.get("training_required", 0),
                         "training_qualified_at": op.get("training_qualified_at"),
                         "training_requalification_required": op.get(

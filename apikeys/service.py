@@ -30,6 +30,7 @@ from typing import Optional
 import asyncpg
 
 from core.demo import DEMO_ORG_ID
+from core.deps import has_agent_access
 from core.training import is_training_org, is_training_restricted
 
 logger = logging.getLogger(__name__)
@@ -164,6 +165,7 @@ class ApiKeysService:
             SELECT k.id AS key_id, k.scopes,
                    o.id AS operator_id, o.username, o.role, o.organization_id,
                    o.is_active,
+                   o.prospect_dialer_access, o.agent_dialer_access,
                    o.training_required, o.training_qualified_at,
                    o.training_requalification_required,
                    org.id AS organization_exists_id,
@@ -219,6 +221,24 @@ class ApiKeysService:
         if INGEST_SCOPE not in scopes:
             return None
 
+        identity = {
+            "authenticated": True,
+            "sub": row["username"],
+            "username": row["username"],
+            "operator_id": row["operator_id"],
+            "role": row["role"],
+            "organization_id": row["organization_id"],
+            "prospect_dialer_access": bool(row.get("prospect_dialer_access", 0)),
+            "agent_dialer_access": bool(row.get("agent_dialer_access", 0)),
+            "is_training_context": False,
+        }
+        # Live departmental authorization: ingest credentials belong to the
+        # agent-acquisition domain. A key minted before the operator lost
+        # agent access fails closed on the next request with the same generic
+        # None/401 (admins bypass via the canonical helper).
+        if not has_agent_access(identity):
+            return None
+
         # Best-effort usage telemetry — a failed touch must not reject an
         # otherwise valid scrape.
         try:
@@ -227,16 +247,6 @@ class ApiKeysService:
                 datetime.now(timezone.utc).isoformat(), row["key_id"],
             )
         except Exception:
-            logger.exception(
-                "api key last_used_at touch failed for key %s (best-effort)",
-                row["key_id"],
-            )
+            logger.exception("last_used_at touch failed (best-effort)")
 
-        return {
-            "authenticated": True,
-            "sub": row["username"],
-            "username": row["username"],
-            "operator_id": row["operator_id"],
-            "role": row["role"],
-            "organization_id": row["organization_id"],
-        }
+        return identity

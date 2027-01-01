@@ -96,18 +96,23 @@ class MockDB:
         # ingest-key idempotent lead insert (ON CONFLICT ... DO NOTHING)
         if "INSERT INTO leads" in query and "ingest_key" in query:
             ingest_key = params[-1]
+            organization_id = params[-2]
             for row in self.leads.values():
-                if row.get("ingest_key") == ingest_key:
+                if (row.get("ingest_key") == ingest_key
+                        and row.get("organization_id") == organization_id):
                     return None  # conflict -> no row returned
             self.leads[params[0]] = {
                 "id": params[0], "agent_id": params[8],
                 "address": params[2], "source_url": params[1],
+                "organization_id": organization_id,
                 "ingest_key": ingest_key,
             }
             return {"id": params[0]}
-        if "SELECT id FROM leads WHERE ingest_key" in query:
+        if "SELECT id FROM leads WHERE organization_id" in query:
+            organization_id, ingest_key = params[0], params[1]
             for row in self.leads.values():
-                if row.get("ingest_key") == params[0]:
+                if (row.get("ingest_key") == ingest_key
+                        and row.get("organization_id") == organization_id):
                     return {"id": row["id"]}
             return None
         # advisory-locked AGENT campaign-list lookup (live + revive-by-name)
