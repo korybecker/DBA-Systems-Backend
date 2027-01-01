@@ -74,14 +74,21 @@ class MockDB:
             self.leads[params[0]] = {
                 "id": params[0], "organization_id": organization_id,
                 "ingest_key": ingest_key,
+                "lead_source": params[7], "agent_id": params[8],
+                "kanban_stage": params[17],
             }
             return {"id": params[0]}
-        if "SELECT id FROM leads WHERE organization_id" in query:
+        if "FROM leads WHERE organization_id = $1 AND ingest_key = $2" in query:
             organization_id, ingest_key = params[0], params[1]
             for row in self.leads.values():
                 if (row.get("ingest_key") == ingest_key
                         and row.get("organization_id") == organization_id):
-                    return {"id": row["id"]}
+                    return {
+                        "id": row["id"],
+                        "kanban_stage": row.get("kanban_stage"),
+                        "lead_source": row.get("lead_source"),
+                        "agent_id": row.get("agent_id"),
+                    }
             return None
         if "FROM operator_api_keys k" in query:
             key_hash = params[0]

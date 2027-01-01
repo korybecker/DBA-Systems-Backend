@@ -42,6 +42,7 @@ from core.acquisition import (
 from core.address import parse_address_market
 from core.db import transaction
 from core.demo import DEMO_ORG_ID
+from core.deps import has_agent_access, has_prospect_access
 from core.email import (
     AGENT_EMAIL_STATUS_UNKNOWN,
     AGENT_EMAIL_STATUS_UNVERIFIED,
@@ -63,6 +64,7 @@ from lists.memberships import (
 )
 from core.lead_events import record_initial_stage
 from leads.constants import (
+    ACQUISITION_TRACK_AGENT,
     DRAFT_SENT_ADVANCEABLE_STAGES,
     STAGE_ORDER,
     classify_acquisition_track,
@@ -157,6 +159,35 @@ def _infer_lead_acquisition(
 def _normalize_address(value: Optional[str]) -> str:
     """Collapse case + whitespace so equivalent address strings share a key."""
     return " ".join(str(value or "").strip().lower().split())
+
+
+def ingest_track_authorized(identity: object, acquisition_track: str) -> bool:
+    """Return True when the ingest identity may act in the acquisition track."""
+    if not isinstance(identity, dict):
+        return False
+    if acquisition_track == ACQUISITION_TRACK_AGENT:
+        return has_agent_access(identity)
+    return has_prospect_access(identity)
+
+
+class IngestExistingDomainError(Exception):
+    """Raised when an ingest-key conflict resolves outside the caller's domain."""
+
+    def __init__(self, acquisition_track: str):
+        self.acquisition_track = acquisition_track
+        super().__init__(
+            "Ingest conflict resolved to an unauthorized acquisition domain."
+        )
+
+
+def _ensure_existing_ingest_authorized(existing, identity: object) -> None:
+    existing_track = classify_acquisition_track(
+        kanban_stage=existing.get("kanban_stage"),
+        lead_source=existing.get("lead_source"),
+        has_agent_association=existing.get("agent_id") is not None,
+    )
+    if not ingest_track_authorized(identity, existing_track):
+        raise IngestExistingDomainError(existing_track)
 
 
 def ingest_webhook_acquisition_track(data: WebhookIngestRequest) -> str:
@@ -662,6 +693,24 @@ class LeadService:
         # a new SDK Client per request (round-robin caller-ID state is shared).
         self.twilio_svc = get_twilio_service()
 
+    async def _get_ingest_conflict_lead(
+        self,
+        organization_id: Optional[str],
+        ingest_key: str,
+        *,
+        lock: bool = False,
+        db=None,
+    ):
+        query = (
+            "SELECT id, kanban_stage, lead_source, agent_id FROM leads "
+            "WHERE organization_id = $1 AND ingest_key = $2"
+        )
+        if lock:
+            query += " FOR UPDATE"
+        return await (db or self.db).fetchrow(
+            query, organization_id, ingest_key
+        )
+
     async def create_lead(
         self,
         data: dict,
@@ -675,6 +724,7 @@ class LeadService:
         referring_operator_id: Optional[str] = None,
         referring_external: Optional[str] = None,
         acquisition_metadata: Optional[dict] = None,
+        ingest_identity: Optional[dict] = None,
     ) -> tuple[str, bool]:
         lead_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
@@ -755,19 +805,22 @@ class LeadService:
             if row is None:
                 # Idempotency is organization-scoped (migration 120): never
                 # resolve or echo a lead belonging to another organization.
-                existing = await self.db.fetchrow(
-                    "SELECT id FROM leads WHERE organization_id = $1 AND ingest_key = $2",
-                    organization_id, ingest_key,
-                )
-                if not existing:
-                    raise RuntimeError(
-                        "ingest conflict could not be resolved within organization"
+                # Re-read the committed conflict row under a row lock and
+                # re-check its acquisition domain before mutating evidence, so
+                # concurrent conflict resolution cannot bypass authorization.
+                async with transaction(self.db) as conn:
+                    existing = await self._get_ingest_conflict_lead(
+                        organization_id, ingest_key, lock=True, db=conn
                     )
-                if existing:
+                    if not existing:
+                        raise RuntimeError(
+                            "ingest conflict could not be resolved within organization"
+                        )
+                    _ensure_existing_ingest_authorized(existing, ingest_identity)
                     # Rediscovery of an existing listing: preserve original
                     # acquisition and append idempotent supplementary evidence.
                     await record_original_acquisition(
-                        self.db,
+                        conn,
                         entity_type=ENTITY_LEAD,
                         entity_id=existing["id"],
                         organization_id=organization_id,
@@ -779,7 +832,6 @@ class LeadService:
                         evidence_key=ingest_key,
                     )
                     return existing["id"], False
-                return lead_id, False
             await _record_acquisition(str(row["id"]))
             # Fresh ingest: seed the lane entry (Ingested, or Agent Listing for
             # the bookmarklet's pocket-listing mode) as the funnel base.
@@ -2684,6 +2736,7 @@ class LeadService:
         data: WebhookIngestRequest,
         organization_id: Optional[str] = None,
         actor_operator_id: Optional[str] = None,
+        ingest_identity: Optional[dict] = None,
     ) -> dict:
         """
         Ingest a new lead from the bookmarklet webhook.
@@ -2730,6 +2783,13 @@ class LeadService:
             "kanban_stage": kanban_stage,
         }
 
+        ingest_key = hashlib.sha256(
+            f"{_normalize_address(data.address)}|{data.source_url or ''}".encode()
+        ).hexdigest()
+        existing_ingest = await self._get_ingest_conflict_lead(org_id, ingest_key)
+        if existing_ingest is not None:
+            _ensure_existing_ingest_authorized(existing_ingest, ingest_identity)
+
         if data.agent_id is not None:
             # Explicit agent references must resolve to a live, same-org
             # agent before any ingestion-related mutation. Missing, deleted,
@@ -2770,9 +2830,6 @@ class LeadService:
         # organization. The ingest key (normalized address + source_url)
         # makes a re-delivered POST idempotent: it conflicts on the partial
         # unique index and create_lead echoes the existing lead.
-        ingest_key = hashlib.sha256(
-            f"{_normalize_address(data.address)}|{data.source_url or ''}".encode()
-        ).hexdigest()
         lead_id, lead_created = await self.create_lead(
             lead_data,
             organization_id=org_id,
@@ -2785,6 +2842,7 @@ class LeadService:
                 "source_url": data.source_url,
                 "ingest_key": ingest_key,
             },
+            ingest_identity=ingest_identity,
         )
 
         # In-app notification (best-effort): every active operator in the org

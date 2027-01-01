@@ -37,8 +37,6 @@ from core.deps import (
     get_db,
     get_current_user,
     get_scoped_operator_ids,
-    has_agent_access,
-    has_prospect_access,
     require_prospect_access,
 )
 from core.errors import problem as create_problem_detail
@@ -70,7 +68,9 @@ from leads.schemas import (
 )
 from leads.service import (
     IngestAgentReferenceError,
+    IngestExistingDomainError,
     LeadService,
+    ingest_track_authorized,
     ingest_webhook_acquisition_track,
 )
 from agents.schemas import (
@@ -157,23 +157,12 @@ def _require_ingest_identity(request: Request, identity: object) -> tuple[str, O
     return organization_id, identity.get("operator_id")
 
 
-def _require_ingest_domain(
-    request: Request, identity: dict, acquisition_track: str
+def _raise_ingest_domain_forbidden(
+    request: Request, acquisition_track: str
 ) -> None:
-    """Enforce live departmental authorization for the payload's acquisition track.
-
-    Bookmarklet listing ingestion is agent-domain; seller-domain payloads
-    require live prospect-domain access so an agent-only credential cannot
-    create seller records. Runs before any service/business-data mutation.
-    """
-    if acquisition_track == ACQUISITION_TRACK_AGENT:
-        if has_agent_access(identity):
-            return
-        scope_label = "agent"
-    else:
-        if has_prospect_access(identity):
-            return
-        scope_label = "prospect"
+    scope_label = (
+        "agent" if acquisition_track == ACQUISITION_TRACK_AGENT else "prospect"
+    )
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
         detail=create_problem_detail(
@@ -187,6 +176,19 @@ def _require_ingest_domain(
             instance=request.url.path,
         ),
     )
+
+
+def _require_ingest_domain(
+    request: Request, identity: dict, acquisition_track: str
+) -> None:
+    """Enforce live departmental authorization for the payload's acquisition track.
+
+    Bookmarklet listing ingestion is agent-domain; seller-domain payloads
+    require live prospect-domain access so an agent-only credential cannot
+    create seller records. Runs before any service/business-data mutation.
+    """
+    if not ingest_track_authorized(identity, acquisition_track):
+        _raise_ingest_domain_forbidden(request, acquisition_track)
 
 
 # ==============================================================================
@@ -235,7 +237,10 @@ async def ingest_lead(
             data,
             organization_id=organization_id,
             actor_operator_id=actor_operator_id,
+            ingest_identity=identity,
         )
+    except IngestExistingDomainError as exc:
+        _raise_ingest_domain_forbidden(request, exc.acquisition_track)
     except IngestAgentReferenceError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

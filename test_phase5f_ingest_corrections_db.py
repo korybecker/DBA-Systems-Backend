@@ -31,6 +31,10 @@ D. Ingestion acquisition-domain authorization
   including listings without extracted agent contact details.
 - Seller-domain ingestion requires live prospect-domain authorization and is
   linked to the real-time permission state.
+- Agent-track payloads matching an existing seller-track ingestion key are
+  denied against the existing record's acquisition domain (including during
+  concurrent conflict resolution), without returning its id or mutating
+  supplementary acquisition evidence.
 
 All denied paths assert a content fingerprint (not just row counts), and
 valid paths assert relationship integrity (organization, operator, agent,
@@ -40,7 +44,9 @@ campaign-list, membership, and notification ownership).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
+import time
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlparse
@@ -139,6 +145,26 @@ async def _cleanup_org_data(conn, fx: Fixture, orgs: list[str]) -> None:
 def _problem_detail(response) -> dict:
     body = response.json()
     return body.get("detail", body)
+
+
+async def _wait_for_ingest_insert_blocked(conn, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        blocked = await conn.fetchval(
+            """
+            SELECT COUNT(*) FROM pg_stat_activity
+            WHERE datname = current_database()
+              AND state = 'active'
+              AND wait_event_type IS NOT NULL
+              AND query ILIKE '%INSERT INTO leads%'
+            """
+        )
+        if blocked:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(
+        "concurrent ingest insert did not block on the uncommitted ingest key"
+    )
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1147,6 +1173,339 @@ def test_ingestion_domain_authorization_blocks_seller_domain_payloads():
                     CANONICAL_ACQUISITION_TRACK_SQL, restored_body["lead_id"]
                 ) == "seller"
         finally:
+            if key_ids:
+                await conn.execute(
+                    "DELETE FROM operator_api_keys WHERE id = ANY($1::TEXT[])", key_ids
+                )
+            await _cleanup_org_data(conn, fx, orgs)
+            if op_ids:
+                await conn.execute(
+                    "DELETE FROM operators WHERE id = ANY($1::TEXT[])", op_ids
+                )
+            await conn.close()
+
+    _run(run())
+
+
+def test_cross_track_ingest_conflict_authorization():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        op_ids: list[str] = []
+        key_ids: list[str] = []
+        orgs = [fx.org_id, fx.org2_id]
+        pool = None
+        tx_conn = None
+        try:
+            app = _make_app(_Pool(conn))
+            svc = ApiKeysService(conn)
+            accounts = {
+                "multi": dict(
+                    org_id=fx.org_id, role="employee", prospect=1, agent=1
+                ),
+                "agent_only": dict(
+                    org_id=fx.org_id, role="employee", prospect=0, agent=1
+                ),
+                "agent_only_org2": dict(
+                    org_id=fx.org2_id, role="employee", prospect=0, agent=1
+                ),
+            }
+            ops: dict[str, str] = {}
+            keys: dict[str, str] = {}
+            for label, cfg in accounts.items():
+                username = f"cross-{label}-{fx.tag}"
+                op_id = await _add_operator(
+                    conn, fx, username, org_id=cfg["org_id"],
+                    role=cfg["role"], prospect=cfg["prospect"], agent=cfg["agent"],
+                )
+                op_ids.append(op_id)
+                ops[label] = op_id
+                minted = await _mint_key(svc, op_id, f"cross {label}")
+                key_ids.append(minted["id"])
+                keys[label] = minted["key"]
+
+            async with _client(app) as client:
+                def headers(label: str) -> dict:
+                    return {"Authorization": f"Bearer {keys[label]}"}
+
+                seller_url = f"https://www.zillow.com/homedetails/cross-seller-{fx.tag}"
+                seller_address = (
+                    f"920 CrossSeller {fx.tag} St, Saint Louis, MO 63111"
+                )
+                seller_payload = {
+                    "source_url": seller_url,
+                    "address": seller_address,
+                    "owner_name": "Cross Track Seller",
+                    "owner_phone": "314-555-0301",
+                }
+                reset_rate_limits()
+                seller_resp = await client.post(
+                    "/api/webhook/ingest",
+                    json=seller_payload,
+                    headers=headers("multi"),
+                )
+                assert seller_resp.status_code == 201, seller_resp.text
+                seller_body = seller_resp.json()
+                seller_id = seller_body["lead_id"]
+                assert seller_body["lead_created"] is True
+                assert await conn.fetchval(
+                    CANONICAL_ACQUISITION_TRACK_SQL, seller_id
+                ) == "seller"
+                seller_events_before = await conn.fetchval(
+                    "SELECT COUNT(*) FROM contact_acquisition_events "
+                    "WHERE entity_type = 'lead' AND entity_id = $1",
+                    seller_id,
+                )
+                assert seller_events_before == 1
+
+                cross_track_payloads = [
+                    {
+                        "source_url": seller_url,
+                        "address": seller_address,
+                        "kanban_stage": "Agent Listing",
+                        "source": "Zillow",
+                    },
+                    {
+                        "source_url": seller_url,
+                        "address": seller_address,
+                        "kanban_stage": "Agent Listing",
+                        "source": "Zillow",
+                        "agent_name": f"Cross Track Agent {fx.tag}",
+                        "agent_phone": "314-555-0302",
+                    },
+                    {
+                        "source_url": seller_url,
+                        "address": seller_address,
+                        "lead_source": "Zillow",
+                    },
+                ]
+                base = await _fingerprint(conn, orgs)
+                for payload in cross_track_payloads:
+                    reset_rate_limits()
+                    denied = await client.post(
+                        "/api/webhook/ingest",
+                        json=payload,
+                        headers=headers("agent_only"),
+                    )
+                    assert denied.status_code == 403, (payload, denied.text)
+                    problem = _problem_detail(denied)
+                    assert problem["type"].endswith("/forbidden")
+                    assert problem["status"] == 403
+                    assert "prospect dialer access" in problem["detail"]
+                    assert seller_id not in denied.text
+                    assert await _fingerprint(conn, orgs) == base
+                    assert await conn.fetchval(
+                        "SELECT COUNT(*) FROM leads "
+                        "WHERE organization_id = $1 AND address = $2",
+                        fx.org_id, seller_address,
+                    ) == 1
+                    assert await conn.fetchval(
+                        "SELECT COUNT(*) FROM contact_acquisition_events "
+                        "WHERE entity_type = 'lead' AND entity_id = $1",
+                        seller_id,
+                    ) == seller_events_before
+                    assert await conn.fetchval(
+                        "SELECT COUNT(*) FROM agents "
+                        "WHERE organization_id = $1 AND full_name = $2",
+                        fx.org_id, f"Cross Track Agent {fx.tag}",
+                    ) == 0
+
+                # Legitimate same-track retries remain idempotent.
+                reset_rate_limits()
+                seller_retry = await client.post(
+                    "/api/webhook/ingest",
+                    json=seller_payload,
+                    headers=headers("multi"),
+                )
+                assert seller_retry.status_code == 201, seller_retry.text
+                seller_retry_body = seller_retry.json()
+                assert seller_retry_body["lead_id"] == seller_id
+                assert seller_retry_body["lead_created"] is False
+                assert await _fingerprint(conn, orgs) == base
+
+                listing_payload = {
+                    "source_url": (
+                        f"https://www.zillow.com/homedetails/cross-listing-{fx.tag}"
+                    ),
+                    "address": (
+                        f"921 CrossListing {fx.tag} St, Saint Louis, MO 63111"
+                    ),
+                    "kanban_stage": "Agent Listing",
+                    "source": "Zillow",
+                }
+                reset_rate_limits()
+                listing_first = await client.post(
+                    "/api/webhook/ingest",
+                    json=listing_payload,
+                    headers=headers("agent_only"),
+                )
+                assert listing_first.status_code == 201, listing_first.text
+                listing_body = listing_first.json()
+                assert listing_body["lead_created"] is True
+                after_listing = await _fingerprint(conn, orgs)
+                reset_rate_limits()
+                listing_retry = await client.post(
+                    "/api/webhook/ingest",
+                    json=listing_payload,
+                    headers=headers("agent_only"),
+                )
+                assert listing_retry.status_code == 201, listing_retry.text
+                listing_retry_body = listing_retry.json()
+                assert listing_retry_body["lead_id"] == listing_body["lead_id"]
+                assert listing_retry_body["lead_created"] is False
+                assert await _fingerprint(conn, orgs) == after_listing
+
+                # Organization isolation: the same agent-track payload in
+                # another organization creates a separate listing lead and does
+                # not resolve the first organization's seller record.
+                reset_rate_limits()
+                org2_resp = await client.post(
+                    "/api/webhook/ingest",
+                    json=cross_track_payloads[0],
+                    headers=headers("agent_only_org2"),
+                )
+                assert org2_resp.status_code == 201, org2_resp.text
+                org2_body = org2_resp.json()
+                assert org2_body["lead_created"] is True
+                assert org2_body["lead_id"] != seller_id
+                assert await conn.fetchval(
+                    "SELECT organization_id FROM leads WHERE id = $1",
+                    org2_body["lead_id"],
+                ) == fx.org2_id
+                assert await conn.fetchval(
+                    CANONICAL_ACQUISITION_TRACK_SQL, org2_body["lead_id"]
+                ) == "listing"
+                assert await conn.fetchval(
+                    "SELECT organization_id FROM leads WHERE id = $1", seller_id
+                ) == fx.org_id
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM leads WHERE address = $1",
+                    seller_address,
+                ) == 2
+                assert await conn.fetchval(
+                    CANONICAL_ACQUISITION_TRACK_SQL, seller_id
+                ) == "seller"
+
+            # Concurrent conflict resolution: an uncommitted seller row is
+            # invisible to the initial existence check, so the agent-track
+            # request must be re-authorized when its INSERT resolves the
+            # conflict after the seller transaction commits.
+            dsn = _dsn()
+            assert dsn, "PostgreSQL DSN required"
+            pool = await asyncpg.create_pool(
+                dsn, min_size=2, max_size=4, statement_cache_size=0
+            )
+            pool_app = _make_app(pool)
+            concurrent_url = (
+                f"https://www.zillow.com/homedetails/cross-concurrent-{fx.tag}"
+            )
+            concurrent_address = (
+                f"922 CrossConcurrent {fx.tag} St, Saint Louis, MO 63111"
+            )
+            concurrent_seller_id = f"cross-seller-{fx.tag}"
+            concurrent_ingest_key = hashlib.sha256(
+                (
+                    f"{' '.join(concurrent_address.strip().lower().split())}"
+                    f"|{concurrent_url}"
+                ).encode()
+            ).hexdigest()
+            tx_conn = await _connect()
+            tx = tx_conn.transaction()
+            await tx.start()
+            committed = False
+            try:
+                await tx_conn.execute(
+                    """
+                    INSERT INTO leads (
+                        id, address, source_url, kanban_stage, lead_source,
+                        agent_id, created_at, updated_at, organization_id,
+                        ingest_key
+                    ) VALUES ($1, $2, $3, 'Ingested', NULL, NULL, $4, $4, $5, $6)
+                    """,
+                    concurrent_seller_id, concurrent_address, concurrent_url,
+                    _now(), fx.org_id, concurrent_ingest_key,
+                )
+                expected_seller_row = dict(await tx_conn.fetchrow(
+                    "SELECT acquisition_method, acquisition_source, "
+                    "acquired_by_operator_id, acquisition_metadata, acquired_at, "
+                    "referring_operator_id, referring_external, kanban_stage, "
+                    "lead_source, agent_id FROM leads WHERE id = $1",
+                    concurrent_seller_id,
+                ))
+                concurrent_payload = {
+                    "source_url": concurrent_url,
+                    "address": concurrent_address,
+                    "kanban_stage": "Agent Listing",
+                    "source": "Zillow",
+                }
+                async with _client(pool_app) as client:
+                    reset_rate_limits()
+                    task = asyncio.create_task(client.post(
+                        "/api/webhook/ingest",
+                        json=concurrent_payload,
+                        headers={
+                            "Authorization": f"Bearer {keys['agent_only']}",
+                        },
+                    ))
+                    try:
+                        await _wait_for_ingest_insert_blocked(conn)
+                        await tx.commit()
+                        committed = True
+                    except Exception:
+                        await tx.rollback()
+                        task.cancel()
+                        raise
+                    denied = await task
+                assert denied.status_code == 403, denied.text
+                problem = _problem_detail(denied)
+                assert problem["type"].endswith("/forbidden")
+                assert problem["status"] == 403
+                assert "prospect dialer access" in problem["detail"]
+                assert concurrent_seller_id not in denied.text
+                seller_row_after = dict(await conn.fetchrow(
+                    "SELECT acquisition_method, acquisition_source, "
+                    "acquired_by_operator_id, acquisition_metadata, acquired_at, "
+                    "referring_operator_id, referring_external, kanban_stage, "
+                    "lead_source, agent_id FROM leads WHERE id = $1",
+                    concurrent_seller_id,
+                ))
+                assert seller_row_after == expected_seller_row
+                assert await conn.fetchval(
+                    CANONICAL_ACQUISITION_TRACK_SQL, concurrent_seller_id
+                ) == "seller"
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM leads WHERE address = $1",
+                    concurrent_address,
+                ) == 1
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM contact_acquisition_events "
+                    "WHERE entity_type = 'lead' AND entity_id = $1",
+                    concurrent_seller_id,
+                ) == 0
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM lead_stage_history WHERE lead_id = $1",
+                    concurrent_seller_id,
+                ) == 0
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM notifications WHERE entity_id = $1",
+                    concurrent_seller_id,
+                ) == 0
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM agents "
+                    "WHERE organization_id = $1 AND full_name = $2",
+                    fx.org_id, f"Cross Track Agent {fx.tag}",
+                ) == 0
+            finally:
+                if not committed:
+                    try:
+                        await tx.rollback()
+                    except Exception:
+                        pass
+        finally:
+            if tx_conn is not None:
+                await tx_conn.close()
+            if pool is not None:
+                await pool.close()
             if key_ids:
                 await conn.execute(
                     "DELETE FROM operator_api_keys WHERE id = ANY($1::TEXT[])", key_ids

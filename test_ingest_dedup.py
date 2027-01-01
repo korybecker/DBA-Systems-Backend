@@ -104,16 +104,22 @@ class MockDB:
             self.leads[params[0]] = {
                 "id": params[0], "agent_id": params[8],
                 "address": params[2], "source_url": params[1],
+                "lead_source": params[7], "kanban_stage": params[17],
                 "organization_id": organization_id,
                 "ingest_key": ingest_key,
             }
             return {"id": params[0]}
-        if "SELECT id FROM leads WHERE organization_id" in query:
+        if "FROM leads WHERE organization_id = $1 AND ingest_key = $2" in query:
             organization_id, ingest_key = params[0], params[1]
             for row in self.leads.values():
                 if (row.get("ingest_key") == ingest_key
                         and row.get("organization_id") == organization_id):
-                    return {"id": row["id"]}
+                    return {
+                        "id": row["id"],
+                        "kanban_stage": row.get("kanban_stage"),
+                        "lead_source": row.get("lead_source"),
+                        "agent_id": row.get("agent_id"),
+                    }
             return None
         # advisory-locked AGENT campaign-list lookup (live + revive-by-name)
         if "FROM campaign_lists" in query and "name = $1" in query:
