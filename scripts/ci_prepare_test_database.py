@@ -415,7 +415,32 @@ async def _assert_head_schema(dsn: str) -> None:
             "WHERE tgname = 'trg_governance_audit_log_append_only'"
         )
         assert audit_trigger == "trg_governance_audit_log_append_only", audit_trigger
-        assert await conn.fetchval("SELECT COUNT(*) FROM system_owner_designations") == 0
+        # Migration 122 — Phase 5F.1B.3 governance integrity corrections.
+        for table_name, column_name in (
+            ("communication_suppressions", "revoked_by_operator_id"),
+            ("communication_suppressions", "revocation_reason"),
+            ("governance_audit_log", "actor_organization_id"),
+            ("system_owner_designations", "suspended_at"),
+            ("system_owner_designations", "suspension_reason"),
+            ("global_suppression_grants", "granted_by_designation_id"),
+            ("global_suppression_grants", "suspended_at"),
+            ("global_suppression_grants", "suspension_reason"),
+        ):
+            assert await conn.fetchval(
+                "SELECT COUNT(*) FROM information_schema.columns "
+                "WHERE table_name = $1 AND column_name = $2",
+                table_name, column_name,
+            ) == 1, (table_name, column_name)
+        for trigger_name in (
+            "trg_governance_operators_suspend",
+            "trg_governance_organizations_suspend",
+        ):
+            assert await conn.fetchval(
+                "SELECT tgname FROM pg_trigger WHERE tgname = $1", trigger_name
+            ) == trigger_name
+        assert await conn.fetchval(
+            "SELECT COUNT(*) FROM system_owner_designations"
+        ) == 0
         assert await conn.fetchval("SELECT COUNT(*) FROM global_suppression_grants") == 0
     finally:
         await conn.close()
@@ -479,7 +504,7 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
 
         await init_database(max_migration_version=110)
         applied_110 = await _applied_versions(upgrade_dsn)
-        if any(v in applied_110 for v in (111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121)):
+        if any(v in applied_110 for v in (111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122)):
             raise SystemExit("Upgrade bootstrap applied post-110 migrations too early.")
         conn = await _connect(upgrade_dsn)
         try:
@@ -494,9 +519,9 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
 
         await init_database()  # upgrade 110 -> current head
         applied_head = await _verify_head(upgrade_dsn, expected, "upgrade database")
-        if applied_head - applied_110 != {111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121}:
+        if applied_head - applied_110 != {111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122}:
             raise SystemExit(
-                f"Upgrade delta expected {{111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121}}, got {sorted(applied_head - applied_110)}"
+                f"Upgrade delta expected {{111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122}}, got {sorted(applied_head - applied_110)}"
             )
     finally:
         if previous_dsn is None:
@@ -513,8 +538,8 @@ async def main() -> None:
     target_dsn = _require_ci_safety()
     expected = _expected_migration_versions()
     expected_head = max(expected)
-    if expected_head != 121:
-        raise SystemExit(f"Expected migration head 121, discovered {expected_head}.")
+    if expected_head != 122:
+        raise SystemExit(f"Expected migration head 122, discovered {expected_head}.")
     await _fresh_bootstrap(target_dsn, expected)
     await _upgrade_bootstrap(target_dsn, expected)
     print(f"CI test database bootstrap verified: migrations={len(expected)} head={expected_head}")

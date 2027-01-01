@@ -45,9 +45,20 @@ that need an explicit business decision rather than a hidden default.
     resubscribe and inbound SMS START) remain preserved and record verified
     consent evidence; generic admin consent recording does not revoke protected
     suppressions.
-  - Manual suppression revocations require a reason and atomically write an
-    append-only governance audit entry (owner-only governance audit access);
-    suppression rows remain soft-revoked and preserved.
+  - Manual suppression revocations require a reason and atomically
+    write an append-only governance audit entry (owner-only governance audit
+    access); suppression rows remain soft-revoked and preserved. Administrative
+    revocations also record the immutable revoking operator id and reason on
+    the suppression row (migration 122); governance audit stores the target
+    suppression organization separately from the acting operator's
+    organization (including NULL target organization for global targets).
+  - Recording protected recipient evidence (email unsubscribe, SMS STOP,
+    protected/manual-DNC reasons) upgrades a pre-existing administrative
+    suppression in place regardless of all/marketing scope, preserves or
+    restores indefinite expiration, and protected provenance can never be
+    downgraded or expired by a later administrative write. Concurrent
+    creation/promotion/revocation serialize transactionally so protected
+    evidence is not discarded and no nonexistent suppression id is returned.
 - **Purposes**: `promotional`, `transactional`, `internal`.
   - `promotional` enforces hard do-not-contact, all channel suppressions,
     email unsubscribes, `buyers.email_subscribed`, consent revocations and the
@@ -67,8 +78,10 @@ that need an explicit business decision rather than a hidden default.
   create consent records: existence of a phone/email is not consent.
 - **Suppression records** (`communication_suppressions`) store reason, source,
   source entity, timestamps, scope (`all` vs `marketing`), optional expiry,
-  and `revoked_at`/`revoked_by`. Revocation is soft (rows are preserved for
-  audit); nothing hard-deletes opt-out history. Migration 077 backfills
+  and `revoked_at`/`revoked_by` plus immutable administrative
+  `revoked_by_operator_id`/`revocation_reason` evidence (migration 122).
+  Revocation is soft (rows are preserved for audit); nothing hard-deletes
+  opt-out history. Migration 077 backfills
   `leads/agents/buyers.do_not_contact`, `buyers.email_subscribed=0`,
   `email_unsubscribes`, and closed/opted-out `sms_conversations`.
 
@@ -129,7 +142,7 @@ These are intentionally left at documented defaults and exposed in
    if transactional must also be blocked.
 5. **Shared-pool suppression governance**: global suppression revocation is
    implemented through explicit system-owner/delegated authority and protected
-   opt-out policy (migration 121, Phase 5F.1B.3). Remaining business approval:
+   opt-out policy (migrations 121 and 122, Phase 5F.1B.3). Remaining business approval:
    complete the mandatory legacy operational data and ownership reconciliation
    checkpoint before production rollout, and do not designate production owners
    outside the documented out-of-band provisioning procedure.

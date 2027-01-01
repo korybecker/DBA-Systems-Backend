@@ -41,6 +41,12 @@ class AuthorityFakeDB:
         if "FROM operators o" in q and "LEFT JOIN organizations org" in q:
             return self.operators.get(str(params[0]))
         if "FROM system_owner_designations" in q:
+            if "WHERE id = $1" in q:
+                designation_id = str(params[0])
+                op_id = str(params[1])
+                if self.owners.get(op_id) == designation_id:
+                    return {"id": designation_id}
+                return None
             op_id = str(params[0])
             if op_id in self.owners:
                 return {"id": self.owners[op_id]}
@@ -121,6 +127,7 @@ def test_live_owner_and_delegate_authority_fail_closed():
         db.grants["op-delegate"] = {
             "id": "grant-1",
             "granted_by_operator_id": "op-owner",
+            "granted_by_designation_id": "des-1",
         }
         actor_owner = {"operator_id": "op-owner", "username": "owner"}
         actor_delegate = {"operator_id": "op-delegate", "username": "delegate"}
@@ -160,6 +167,10 @@ def test_live_owner_and_delegate_authority_fail_closed():
         # Delegation is ineffective immediately when the granting owner loses
         # active owner authority (removal, deactivation, etc.).
         del db.owners["op-owner"]
+        assert await resolve_actor_global_authority(db, actor_delegate) is None
+        # Re-designating the same operator (new designation id) must not
+        # revive grants bound to the prior designation.
+        db.owners["op-owner"] = "des-2"
         assert await resolve_actor_global_authority(db, actor_delegate) is None
         db.owners["op-owner"] = "des-1"
 

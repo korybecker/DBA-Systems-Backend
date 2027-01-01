@@ -106,6 +106,8 @@ class SuppressionRevokeRequest(BaseModel):
 class SuppressionRevokeResponse(BaseModel):
     id: str
     revoked: bool
+    revoked_by_operator_id: Optional[str] = None
+    revocation_reason: Optional[str] = None
 
 
 class ConsentCreateRequest(BaseModel):

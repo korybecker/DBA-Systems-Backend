@@ -51,15 +51,19 @@ def _require_text(value: Any, field: str) -> str:
 
 def _serialize_grant(row: Any) -> dict:
     revoked_at = _value(row, "revoked_at")
+    suspended_at = _value(row, "suspended_at")
     return {
         "id": _value(row, "id"),
         "delegate_operator_id": _value(row, "delegate_operator_id"),
         "delegate_identity": _value(row, "delegate_identity"),
         "granted_by_operator_id": _value(row, "granted_by_operator_id"),
         "granted_by_identity": _value(row, "granted_by_identity"),
+        "granted_by_designation_id": _value(row, "granted_by_designation_id"),
         "granted_at": _value(row, "granted_at"),
         "reason": _value(row, "reason"),
-        "active": revoked_at is None,
+        "active": revoked_at is None and suspended_at is None,
+        "suspended_at": suspended_at,
+        "suspension_reason": _value(row, "suspension_reason"),
         "revoked_at": revoked_at,
         "revoked_by_operator_id": _value(row, "revoked_by_operator_id"),
         "revoked_by_identity": _value(row, "revoked_by_identity"),
@@ -69,6 +73,7 @@ def _serialize_grant(row: Any) -> dict:
 
 def _serialize_owner(row: Any) -> dict:
     removed_at = _value(row, "removed_at")
+    suspended_at = _value(row, "suspended_at")
     return {
         "id": _value(row, "id"),
         "operator_id": _value(row, "operator_id"),
@@ -77,7 +82,9 @@ def _serialize_owner(row: Any) -> dict:
         "designated_at": _value(row, "designated_at"),
         "reason": _value(row, "reason"),
         "evidence_reference": _value(row, "evidence_reference"),
-        "active": removed_at is None,
+        "active": removed_at is None and suspended_at is None,
+        "suspended_at": suspended_at,
+        "suspension_reason": _value(row, "suspension_reason"),
         "removed_at": removed_at,
         "removed_by_identity": _value(row, "removed_by_identity"),
         "removal_reason": _value(row, "removal_reason"),
@@ -89,6 +96,7 @@ def _serialize_audit(row: Any) -> dict:
         "id": _value(row, "id"),
         "seq": int(_value(row, "seq") or 0),
         "organization_id": _value(row, "organization_id"),
+        "actor_organization_id": _value(row, "actor_organization_id"),
         "action": _value(row, "action"),
         "actor_operator_id": _value(row, "actor_operator_id"),
         "actor_identity": _value(row, "actor_identity"),
@@ -134,6 +142,8 @@ class GovernanceService:
         return {
             "operator_id": authority.operator_id,
             "operator_identity": authority.operator_identity,
+            "organization_id": authority.organization_id,
+            "designation_id": authority.designation_id,
         }
 
     async def grant_delegated_authority(
@@ -156,7 +166,14 @@ class GovernanceService:
         async with transaction(self.db) as conn:
             await lock_governance(conn)
             owner = await self._require_owner(conn, actor)
-            ctx = await load_operator_context(conn, delegate_id)
+            if not owner.get("designation_id"):
+                raise GovernanceError(
+                    403,
+                    f"{ERROR_BASE}/forbidden",
+                    "Forbidden",
+                    "System owner authority required.",
+                )
+            ctx = await load_operator_context(conn, delegate_id, lock=True)
             if ctx is None:
                 raise GovernanceError(
                     404,
@@ -191,14 +208,15 @@ class GovernanceService:
                 INSERT INTO global_suppression_grants (
                     id, delegate_operator_id, delegate_identity,
                     granted_by_operator_id, granted_by_identity,
-                    granted_at, reason
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+                    granted_by_designation_id, granted_at, reason
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                 """,
                 grant_id,
                 delegate_id,
                 delegate_identity,
                 owner["operator_id"],
                 owner["operator_identity"],
+                owner["designation_id"],
                 now,
                 why,
             )
@@ -207,6 +225,7 @@ class GovernanceService:
                 action=AUDIT_ACTION_GRANT_CREATED,
                 actor_identity=owner["operator_identity"],
                 actor_operator_id=owner["operator_id"],
+                actor_organization_id=owner.get("organization_id"),
                 target_type="operator",
                 target_id=delegate_id,
                 target_operator_id=delegate_id,
@@ -218,10 +237,12 @@ class GovernanceService:
                     "grant_id": grant_id,
                     "delegate_operator_id": delegate_id,
                     "delegate_identity": delegate_identity,
+                    "granted_by_designation_id": owner["designation_id"],
                 },
                 evidence={
                     "grant_id": grant_id,
                     "granted_by_operator_id": owner["operator_id"],
+                    "granted_by_designation_id": owner["designation_id"],
                 },
             )
             row = await conn.fetchrow(
@@ -277,6 +298,7 @@ class GovernanceService:
                 action=AUDIT_ACTION_GRANT_REVOKED,
                 actor_identity=owner["operator_identity"],
                 actor_operator_id=owner["operator_id"],
+                actor_organization_id=owner.get("organization_id"),
                 target_type="operator",
                 target_id=delegate_id,
                 target_operator_id=delegate_id,

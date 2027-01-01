@@ -10,7 +10,7 @@ Real-PostgreSQL / ASGI regressions for Phase 5F.1B.3:
   bypass denial, legitimate resubscription preservation and enforcement.
 - Cross-organization, demo/training/unapproved/inactive/deleted isolation.
 - Atomic audit persistence, append-only trigger and history preservation.
-- Fresh migration and 120 -> 121 upgrade compatibility.
+- Fresh migration and 120 -> head upgrade compatibility (including 121 -> 122).
 """
 
 from __future__ import annotations
@@ -1431,6 +1431,103 @@ def test_atomic_audit_append_only_and_history_preservation():
     _run(run())
 
 
+def test_migration_122_121_to_122_upgrade_preserves_historical_suppressions():
+    async def run():
+        base_dsn = os.environ["DATABASE_URL"]
+        if not base_dsn:
+            pytest.skip("DATABASE_URL not configured")
+        tag = uuid.uuid4().hex[:10]
+        upgrade_db = f"testdb_up121_{tag}"
+        admin = await asyncpg.connect(_maintenance_dsn())
+        previous_dsn = os.environ.get("DATABASE_URL")
+        from db.connection import init_database
+
+        try:
+            await admin.execute(f'DROP DATABASE IF EXISTS "{upgrade_db}" WITH (FORCE)')
+            await admin.execute(f'CREATE DATABASE "{upgrade_db}"')
+            os.environ["DATABASE_URL"] = _db_dsn(base_dsn, upgrade_db)
+            await init_database(max_migration_version=121)
+            up_conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+            try:
+                assert await up_conn.fetchval("SELECT MAX(version) FROM _migrations") == 121
+                await up_conn.execute(
+                    "INSERT INTO organizations (id, name, created_at, is_approved) "
+                    "VALUES ($1,'Legacy Org',$2,1)",
+                    f"legacy-org-{tag}", _now(),
+                )
+                await up_conn.execute(
+                    """
+                    INSERT INTO communication_suppressions (
+                        id, organization_id, organization_scope, channel, scope,
+                        address_key, reason, source, created_at, revoked_at, revoked_by
+                    ) VALUES ($1,NULL,'','email','all',$2,'administrative cleanup',
+                              'admin_manual',$3,$4,'legacy-admin')
+                    """,
+                    f"legacy-revoked-{tag}", f"legacy-{tag}@example.com",
+                    _now(), _now(),
+                )
+                await up_conn.execute(
+                    """
+                    INSERT INTO operators (id, username, password_hash, created_at,
+                        first_name, last_name, role, organization_id, is_active)
+                    VALUES ($1,$2,'x',$3,'Legacy','Owner','admin',$4,1)
+                    """,
+                    f"legacy-op-{tag}", f"legacy-op-{tag}", _now(),
+                    f"legacy-org-{tag}",
+                )
+                await up_conn.execute(
+                    """
+                    INSERT INTO system_owner_designations (
+                        id, operator_id, operator_identity, designated_by_identity,
+                        designated_at, reason
+                    ) VALUES ($1,$2,$3,'legacy-proc',$4,'legacy designation')
+                    """,
+                    f"legacy-des-{tag}", f"legacy-op-{tag}", f"legacy-op-{tag}",
+                    _now(),
+                )
+            finally:
+                await up_conn.close()
+
+            await init_database()
+            up_conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+            try:
+                assert await up_conn.fetchval("SELECT MAX(version) FROM _migrations") == 122
+                row = await up_conn.fetchrow(
+                    "SELECT reason, source, revoked_at, revoked_by, "
+                    "revoked_by_operator_id, revocation_reason "
+                    "FROM communication_suppressions WHERE id=$1",
+                    f"legacy-revoked-{tag}",
+                )
+                assert row["reason"] == "administrative cleanup"
+                assert row["source"] == "admin_manual"
+                assert row["revoked_at"] is not None
+                assert row["revoked_by"] == "legacy-admin"
+                # Historical revocation evidence is not rewritten.
+                assert row["revoked_by_operator_id"] is None
+                assert row["revocation_reason"] is None
+                # Migration does not designate owners or re-bind legacy grants.
+                des = await up_conn.fetchrow(
+                    "SELECT suspended_at, suspension_reason "
+                    "FROM system_owner_designations WHERE id=$1",
+                    f"legacy-des-{tag}",
+                )
+                assert des["suspended_at"] is None
+                assert await up_conn.fetchval(
+                    "SELECT COUNT(*) FROM global_suppression_grants"
+                ) == 0
+            finally:
+                await up_conn.close()
+        finally:
+            if previous_dsn is not None:
+                os.environ["DATABASE_URL"] = previous_dsn
+            try:
+                await admin.execute(f'DROP DATABASE IF EXISTS "{upgrade_db}" WITH (FORCE)')
+            finally:
+                await admin.close()
+
+    _run(run())
+
+
 def _maintenance_dsn() -> str:
     dsn = os.environ["DATABASE_URL"]
     parsed = urlparse(dsn)
@@ -1442,7 +1539,7 @@ def _db_dsn(base_dsn: str, db_name: str) -> str:
     return urlunparse(parsed._replace(path=f"/{db_name}"))
 
 
-def test_migration_121_fresh_and_120_to_121_upgrade():
+def test_migration_122_fresh_and_120_to_122_upgrade():
     async def run():
         base_dsn = os.environ["DATABASE_URL"]
         if not base_dsn:
@@ -1455,14 +1552,14 @@ def test_migration_121_fresh_and_120_to_121_upgrade():
         from db.connection import init_database
 
         try:
-            # Fresh database at head 121.
+            # Fresh database at head 122.
             await admin.execute(f'DROP DATABASE IF EXISTS "{fresh_db}" WITH (FORCE)')
             await admin.execute(f'CREATE DATABASE "{fresh_db}"')
             os.environ["DATABASE_URL"] = _db_dsn(base_dsn, fresh_db)
             await init_database()
             fresh_conn = await asyncpg.connect(os.environ["DATABASE_URL"])
             try:
-                assert await fresh_conn.fetchval("SELECT MAX(version) FROM _migrations") == 121
+                assert await fresh_conn.fetchval("SELECT MAX(version) FROM _migrations") == 122
                 for table in (
                     "system_owner_designations",
                     "global_suppression_grants",
@@ -1477,12 +1574,38 @@ def test_migration_121_fresh_and_120_to_121_upgrade():
                 assert await fresh_conn.fetchval(
                     "SELECT COUNT(*) FROM global_suppression_grants"
                 ) == 0
+                for table, column in (
+                    ("communication_suppressions", "revoked_by_operator_id"),
+                    ("communication_suppressions", "revocation_reason"),
+                    ("governance_audit_log", "actor_organization_id"),
+                    ("system_owner_designations", "suspended_at"),
+                    ("system_owner_designations", "suspension_reason"),
+                    ("global_suppression_grants", "granted_by_designation_id"),
+                    ("global_suppression_grants", "suspended_at"),
+                    ("global_suppression_grants", "suspension_reason"),
+                ):
+                    assert await fresh_conn.fetchval(
+                        "SELECT to_regclass('public.communication_suppressions') IS NOT NULL"
+                    ) is True
+                    assert await fresh_conn.fetchval(
+                        "SELECT COUNT(*) FROM information_schema.columns "
+                        "WHERE table_name=$1 AND column_name=$2",
+                        table, column,
+                    ) == 1, (table, column)
+                for trigger_name in (
+                    "trg_governance_operators_suspend",
+                    "trg_governance_organizations_suspend",
+                ):
+                    assert await fresh_conn.fetchval(
+                        "SELECT tgname FROM pg_trigger WHERE tgname=$1",
+                        trigger_name,
+                    ) == trigger_name
                 await init_database()  # idempotent
-                assert await fresh_conn.fetchval("SELECT MAX(version) FROM _migrations") == 121
+                assert await fresh_conn.fetchval("SELECT MAX(version) FROM _migrations") == 122
             finally:
                 await fresh_conn.close()
 
-            # 120 -> 121 upgrade preserves existing legacy suppression data and
+            # 120 -> head upgrade preserves existing legacy suppression data and
             # grants no owners/authority.
             await admin.execute(f'DROP DATABASE IF EXISTS "{upgrade_db}" WITH (FORCE)')
             await admin.execute(f'CREATE DATABASE "{upgrade_db}"')
@@ -1522,7 +1645,7 @@ def test_migration_121_fresh_and_120_to_121_upgrade():
             await init_database()
             up_conn = await asyncpg.connect(os.environ["DATABASE_URL"])
             try:
-                assert await up_conn.fetchval("SELECT MAX(version) FROM _migrations") == 121
+                assert await up_conn.fetchval("SELECT MAX(version) FROM _migrations") == 122
                 legacy = await up_conn.fetchrow(
                     "SELECT reason, source, revoked_at FROM communication_suppressions "
                     "WHERE id=$1", f"legacy-sup-{tag}"

@@ -71,13 +71,31 @@ class AuthorityGrant:
     operator_identity: str
     grant_id: Optional[str] = None
     grantor_operator_id: Optional[str] = None
+    organization_id: Optional[str] = None
+    designation_id: Optional[str] = None
 
 
-async def load_operator_context(db, operator_id: Optional[str]) -> Optional[dict]:
+async def load_operator_context(
+    db, operator_id: Optional[str], *, lock: bool = False
+) -> Optional[dict]:
     cleaned = str(operator_id or "").strip()
     if not cleaned:
         return None
-    row = await db.fetchrow(_OPERATOR_CONTEXT_SQL, cleaned)
+    if not lock:
+        row = await db.fetchrow(_OPERATOR_CONTEXT_SQL, cleaned)
+        return dict(row) if row is not None else None
+    # Privileged mutation consistency: lock the live operator row (and its
+    # organization row when present) so concurrent deactivation/eligibility or
+    # organization approval changes serialize with authorization checks.
+    row = await db.fetchrow(_OPERATOR_CONTEXT_SQL + " FOR SHARE OF o", cleaned)
+    if row is None:
+        return None
+    org_id = _value(row, "organization_id")
+    if org_id:
+        await db.fetchrow(
+            "SELECT id FROM organizations WHERE id = $1 FOR SHARE", org_id
+        )
+        row = await db.fetchrow(_OPERATOR_CONTEXT_SQL + " FOR SHARE OF o", cleaned)
     return dict(row) if row is not None else None
 
 
@@ -151,14 +169,41 @@ def _profile_eligible(profile: Optional[Any], *, operator_id: str) -> tuple[bool
     )
 
 
-async def _operator_is_active_owner(db, operator_id: str, *, lock: bool = False) -> bool:
-    ctx = await load_operator_context(db, operator_id)
+async def _designation_is_active_owner(
+    db,
+    designation_id: Optional[str],
+    operator_id: str,
+    *,
+    lock: bool = False,
+) -> bool:
+    designation = str(designation_id or "").strip()
+    if not designation:
+        # Delegations recorded before designation binding (or otherwise
+        # unbound) fail closed until explicitly renewed.
+        return False
+    ctx = await load_operator_context(db, operator_id, lock=lock)
     if not operator_context_eligible(ctx):
         return False
     lock_sql = " FOR SHARE" if lock else ""
     row = await db.fetchrow(
         "SELECT id FROM system_owner_designations "
-        "WHERE operator_id = $1 AND removed_at IS NULL LIMIT 1" + lock_sql,
+        "WHERE id = $1 AND operator_id = $2 AND removed_at IS NULL "
+        "AND suspended_at IS NULL LIMIT 1" + lock_sql,
+        designation,
+        str(operator_id),
+    )
+    return row is not None
+
+
+async def _operator_is_active_owner(db, operator_id: str, *, lock: bool = False) -> bool:
+    ctx = await load_operator_context(db, operator_id, lock=lock)
+    if not operator_context_eligible(ctx):
+        return False
+    lock_sql = " FOR SHARE" if lock else ""
+    row = await db.fetchrow(
+        "SELECT id FROM system_owner_designations "
+        "WHERE operator_id = $1 AND removed_at IS NULL "
+        "AND suspended_at IS NULL LIMIT 1" + lock_sql,
         str(operator_id),
     )
     return row is not None
@@ -174,14 +219,15 @@ async def resolve_operator_global_authority(
     operator_id = str(operator_id or "").strip()
     if not operator_id:
         return None
-    ctx = await load_operator_context(db, operator_id)
+    ctx = await load_operator_context(db, operator_id, lock=lock)
     eligible, _ = _context_eligible(ctx, identity=identity)
     if not eligible:
         return None
     lock_sql = " FOR SHARE" if lock else ""
     owner_row = await db.fetchrow(
         "SELECT id FROM system_owner_designations "
-        "WHERE operator_id = $1 AND removed_at IS NULL LIMIT 1" + lock_sql,
+        "WHERE operator_id = $1 AND removed_at IS NULL "
+        "AND suspended_at IS NULL LIMIT 1" + lock_sql,
         operator_id,
     )
     if owner_row is not None:
@@ -189,16 +235,25 @@ async def resolve_operator_global_authority(
             kind="owner",
             operator_id=operator_id,
             operator_identity=str(_value(ctx, "username") or ""),
+            organization_id=_value(ctx, "organization_id"),
+            designation_id=str(_value(owner_row, "id") or ""),
         )
     grant_row = await db.fetchrow(
-        "SELECT id, granted_by_operator_id FROM global_suppression_grants "
-        "WHERE delegate_operator_id = $1 AND revoked_at IS NULL LIMIT 1" + lock_sql,
+        "SELECT id, granted_by_operator_id, granted_by_designation_id "
+        "FROM global_suppression_grants "
+        "WHERE delegate_operator_id = $1 AND revoked_at IS NULL "
+        "AND suspended_at IS NULL LIMIT 1" + lock_sql,
         operator_id,
     )
     if grant_row is None:
         return None
     grantor_id = str(_value(grant_row, "granted_by_operator_id") or "").strip()
-    if not grantor_id or not await _operator_is_active_owner(db, grantor_id, lock=lock):
+    designation_id = str(
+        _value(grant_row, "granted_by_designation_id") or ""
+    ).strip()
+    if not grantor_id or not await _designation_is_active_owner(
+        db, designation_id, grantor_id, lock=lock
+    ):
         return None
     return AuthorityGrant(
         kind="delegate",
@@ -206,6 +261,8 @@ async def resolve_operator_global_authority(
         operator_identity=str(_value(ctx, "username") or ""),
         grant_id=str(_value(grant_row, "id") or ""),
         grantor_operator_id=grantor_id,
+        organization_id=_value(ctx, "organization_id"),
+        designation_id=designation_id,
     )
 
 
@@ -239,7 +296,8 @@ async def governance_capabilities(db, profile: Optional[dict]) -> dict:
     try:
         owner_row = await db.fetchrow(
             "SELECT id FROM system_owner_designations "
-            "WHERE operator_id = $1 AND removed_at IS NULL LIMIT 1",
+            "WHERE operator_id = $1 AND removed_at IS NULL "
+            "AND suspended_at IS NULL LIMIT 1",
             operator_id,
         )
         if owner_row is not None:
@@ -247,13 +305,18 @@ async def governance_capabilities(db, profile: Optional[dict]) -> dict:
             caps["can_manage_global_suppressions"] = True
             return caps
         grant_row = await db.fetchrow(
-            "SELECT id, granted_by_operator_id FROM global_suppression_grants "
-            "WHERE delegate_operator_id = $1 AND revoked_at IS NULL LIMIT 1",
+            "SELECT id, granted_by_operator_id, granted_by_designation_id "
+            "FROM global_suppression_grants "
+            "WHERE delegate_operator_id = $1 AND revoked_at IS NULL "
+            "AND suspended_at IS NULL LIMIT 1",
             operator_id,
         )
         if grant_row is not None:
             grantor_id = str(_value(grant_row, "granted_by_operator_id") or "").strip()
-            if grantor_id and await _operator_is_active_owner(db, grantor_id):
+            designation_id = _value(grant_row, "granted_by_designation_id")
+            if grantor_id and await _designation_is_active_owner(
+                db, designation_id, grantor_id
+            ):
                 caps["can_manage_global_suppressions"] = True
     except Exception:
         return {
@@ -285,7 +348,7 @@ async def provision_system_owner(
     evidence_ref = str(evidence_reference).strip() if evidence_reference else None
     async with transaction(db) as conn:
         await lock_governance(conn)
-        ctx = await load_operator_context(conn, target_id)
+        ctx = await load_operator_context(conn, target_id, lock=True)
         if ctx is None:
             raise ProvisioningError("Target operator does not exist (immutable operator id required).")
         eligible, failure = _context_eligible(ctx)

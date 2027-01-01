@@ -1,5 +1,56 @@
 # Phase 5F — Progress
 
+## Phase 5F.1B.3 — Focused Governance Integrity Corrections
+
+Status: implemented on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120); migration head is now **122** (additive correction migration on top of 121); frontend PR #121 unchanged at `4206646cafd43e5b1b7cf606daa19e7f7d7ea6ad`; backend-only; no production access, production owner designation, merge, deploy, or Phase 5F.1B.4 work.
+
+### Reproduced findings and dispositions
+
+- **Correction A — Protected suppression provenance lifecycle (confirmed):** `communications/eligibility.py::record_suppression()` returned a pre-existing administrative row unchanged when protected recipient evidence arrived, so a pre-existing `admin_manual` suppression (including expired or all/marketing-scoped rows) concealed a later SMS STOP or email unsubscribe and remained administratively revocable; concurrent insert/revoke races could also lose protected evidence or return a generated id that was never inserted.
+  - Fixed by making suppression recording transactional with row locking (`SELECT ... FOR UPDATE` on the active row plus `ON CONFLICT DO NOTHING` conflict retry/re-selection so only real row ids are returned). Merge rules now: non-administrative protected incoming evidence upgrades provenance, scope, creator and clears an administrative expiration/extends indefinite protection regardless of existing all/marketing scope; protected provenance is never downgraded or expired by later administrative writes; administrative-to-administrative writes merge conservatively (never shorten expiry); administrative revocation uses the same row lock/policy check so concurrent revocation/promotion serializes safely and cannot leave protected restrictions revocable. Admin `revoke_suppression_by_id` also locks transactionally. Recipient-driven resubscription (`revoke_suppression_by_address`) remains functional and preserves verified resubscription semantics. Generic admin consent recording still cannot bypass protected suppressions (canonical eligibility checks suppression before consent).
+  - Regressions use real writers (`MarketingService.record_unsubscribe`, `SmsService._apply_opt_out`, `CommunicationEligibilityService.record_suppression`, `CommunicationService.revoke_suppression`) and canonical PostgreSQL eligibility in `test_phase5f_governance_integrity_db.py`, including concurrent creation/promotion/revocation.
+- **Correction B.1 — Stale delegated grants after owner re-designation (confirmed):** delegation validity only checked that the grantor had *any* active designation, so removing and re-designating the same owner silently reactivated prior grants.
+  - Migration 122 adds `global_suppression_grants.granted_by_designation_id` bound to the original designation row; new grants store the owner's active designation id. Authority resolution (`governance/authority.py` owner/grant/capabilities paths) requires the bound designation to be active, non-suspended and owned by the same grantor. Legacy unbound (NULL) grants fail closed until explicitly renewed. Grant/revoke audit retains designation evidence.
+- **Correction B.2 — Ordinary paths restoring suspended privileged authority (confirmed):** deactivating an owner/delegate and then reactivating/recovering/updating identity through ordinary admin paths restored authority because eligibility was only live-derived.
+  - Migration 122 adds durable `suspended_at` / `suspension_reason` to `system_owner_designations` and `global_suppression_grants`, plus additive PostgreSQL triggers on operator eligibility-relevant updates and organization approval/demo updates. When an owner/delegate becomes ineligible (or an eligibility transition crosses an ineligible state), active designations/grants are durably suspended with append-only audit entries (`system_owner.suspended`, `global_suppression_grant.suspended`). Ordinary reactivation, credential recovery, identity changes and later eligibility restoration never clear suspension. Controlled owner recovery is the documented out-of-band remove + re-designate procedure (new designation id); delegate renewal requires explicit owner revoke + re-grant. Multiple owners and ordinary employee administration are unaffected.
+- **Correction B.3 — Transactional authorization consistency (confirmed):** privileged mutations did not lock the live operator/organization designation state used for authorization, so an uncommitted deactivation/eligibility change could race a successful privileged mutation.
+  - `load_operator_context(..., lock=True)` now locks the live operator row and its organization row `FOR SHARE`; owner/grant/designation reads use `FOR SHARE` under the same transaction. Global/delegate revocation, grant/revoke, provisioning and organization-admin suppression revocation (now revalidating live admin role, eligibility, organization and immutable operator identity inside the transaction) serialize with concurrent eligibility/designation/grant changes. Focused PostgreSQL regressions cover concurrent deactivation and designation removal.
+- **Correction C — Audit completeness (confirmed):** governance audit stored only the target suppression organization, so global targets (NULL) did not distinguish the acting operator's organization; suppression rows lacked immutable revoking operator id and revocation reason.
+  - Migration 122 adds `governance_audit_log.actor_organization_id` (exposed in governance audit API), `communication_suppressions.revoked_by_operator_id`, and `communication_suppressions.revocation_reason` (immutable operator id + meaningful mandatory reason written atomically with every administrative revocation via both organization-admin and global paths; response exposes them). Historical suppression rows/revocations are not rewritten (existing revoked rows keep NULL new fields; new CHECK requires both fields together once populated). Audit state/evidence continues to use masked addresses only and contains no raw recipient PII or secrets. Resubscription by address does not fabricate administrative operator evidence.
+
+### Changed files (Correction A/B/C)
+
+Production:
+- `backend/db/migrations/122_phase5f_governance_integrity.py` (new, additive; migration 121 and earlier untouched)
+- `backend/communications/eligibility.py`, `service.py`, `schemas.py`
+- `backend/governance/authority.py`, `service.py`, `audit.py`, `schemas.py`
+- `backend/scripts/ci_prepare_test_database.py` (head 122, new column/trigger assertions, upgrade delta)
+
+Tests:
+- `backend/test_phase5f_governance_integrity_db.py` (new real PostgreSQL/ASGI regressions for A/B/C lifecycle and concurrency)
+- `backend/test_phase5f_global_governance_db.py` (fresh/upgrade migration assertions updated to head 122 plus 121→122 historical-preservation upgrade test)
+- Directly affected existing fixtures/assertions updated for new SQL shapes/audit fields (`test_phase5f_authorization.py`, `test_phase5f_authorization_db.py`, `test_phase5f_global_governance.py`, `test_communication_eligibility.py`, `test_buyers.py`, `test_marketing.py`, `sms_test_helpers.py`); no assertions weakened.
+
+Docs:
+- `backend/docs/PHASE5F_PROGRESS.md` (this section)
+- `backend/docs/SYSTEM_OWNER_PROVISIONING.md` (durable suspension, designation-bound delegation, controlled recovery)
+- `backend/docs/communication-eligibility.md` (protected provenance merge/lifecycle + administrative revocation evidence)
+
+### Targeted verification (local)
+
+- New `test_phase5f_governance_integrity_db.py`: **8 passed** against local PostgreSQL `testdb` at head 122 (protected unsubscribe/SMS STOP/all/marketing transitions, admin write non-downgrade/expiry clearing, concurrent creation/promotion/revocation, owner re-designation delegation isolation, admin reactivation/delegate suspension/identity changes, training/org eligibility suspension, transactional authorization concurrency, actor/target organization audit + immutable revocation evidence + no raw PII).
+- Directly affected local suites: governance/authorization unit/PostgreSQL (`test_phase5f_authorization.py`, `test_phase5f_global_governance.py`, `test_communication_eligibility.py`, `test_phase5f_global_governance_db.py`, `test_phase5f_authorization_db.py`) and communication/SMS/buyers/marketing affected suites passed; migration fresh and 120→122 / 121→122 upgrade verified on disposable databases (dropped afterward).
+- Local `testdb` upgraded additively to head **122**; `.env.test`, feature flags, mocked integrations and existing QA data preserved; test-created artifacts removed.
+- Focused Semgrep on modified production files: recorded in delivery/CI summary below.
+- Final CI status for the exact pushed final SHA is recorded at delivery; mandatory PostgreSQL gate must execute without forbidden skips.
+
+### Remaining limitations
+
+- Historical pre-122 delegated grants with NULL `granted_by_designation_id` intentionally fail closed until an owner explicitly revokes and re-grants them.
+- Owner/delegate suspension is durable by design; reactivation or recovery of an account through ordinary administration does not restore privileged authority and requires the documented controlled owner remove+re-designate procedure or explicit grant revoke+re-grant.
+- No production owners designated and no production access; legacy production ownership/data reconciliation remains the mandatory future checkpoint before rollout.
+- Frontend PR #121 untouched; no Playwright needed for this backend-only correction.
+
 ## Phase 5F.1B.3 — Global Suppression Governance
 
 Status: implemented on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120); migration head is now **121**; backend-only (frontend PR #121 unchanged at `4206646cafd43e5b1b7cf606daa19e7f7d7ea6ad`); no production owners designated; no production access, merge, deployment, legacy-data reconciliation, or 5F.1B.4 work.

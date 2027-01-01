@@ -562,7 +562,7 @@ class FakeDB:
                 "email": row.get("owner_email"), "phone": row.get("owner_phone"),
             }
         if q.startswith(
-            "SELECT id, created_at, source, reason FROM communication_suppressions "
+            "SELECT id, created_at, source, reason, scope, expires_at, created_by FROM communication_suppressions "
             "WHERE channel = $1 AND address_key = $2 AND organization_scope = $3"
         ):
             for row in self.communication_suppressions.values():
@@ -1084,6 +1084,25 @@ class FakeDB:
             self.ownership_history = getattr(self, "ownership_history", [])
             self.ownership_history.append(params)
             return "INSERT 0 1"
+        if q.startswith("UPDATE communication_suppressions SET scope = $2, reason = $3, source = $4, created_by = $5, expires_at = $6"):
+            row = self.communication_suppressions.get(str(params[0]))
+            if row is not None:
+                row["scope"] = params[1]
+                row["reason"] = params[2]
+                row["source"] = params[3]
+                row["created_by"] = params[4]
+                row["expires_at"] = params[5]
+                return "UPDATE 1"
+            return "UPDATE 0"
+        if q.startswith("UPDATE communication_suppressions SET revoked_at = $1, revoked_by = $2, revoked_by_operator_id = $4, revocation_reason = $5 WHERE id = $3"):
+            row = self.communication_suppressions.get(str(params[2]))
+            if row is not None and not row.get("revoked_at"):
+                row["revoked_at"] = params[0]
+                row["revoked_by"] = params[1]
+                row["revoked_by_operator_id"] = params[3]
+                row["revocation_reason"] = params[4]
+                return "UPDATE 1"
+            return "UPDATE 0"
         if q.startswith("UPDATE communication_suppressions SET scope = 'all'"):
             row = self.communication_suppressions.get(params[0])
             if row and row.get("scope") != "all":

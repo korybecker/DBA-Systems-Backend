@@ -58,9 +58,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
 
+from core.db import transaction
 from core.demo import DEMO_ORG_ID
 from core.email import is_synthetic_placeholder_email
 from core.phone import phone_key
+from communications.suppression_policy import classify_suppression_revocation
 
 # ── Vocabulary ──────────────────────────────────────────────────────────────
 
@@ -996,73 +998,169 @@ class CommunicationEligibilityService:
         if not address_key:
             return None
 
-        existing = await self.db.fetchrow(
-            "SELECT id, created_at, source, reason FROM communication_suppressions "
-            "WHERE channel = $1 AND address_key = $2 AND organization_scope = $3 "
-            "AND revoked_at IS NULL LIMIT 1",
-            norm_channel, address_key, organization_id or "",
+        incoming_protected = not classify_suppression_revocation(
+            {"source": source, "reason": reason}
+        ).allowed
+        incoming_is_admin_manual = (
+            str(source or "").strip().lower() == "admin_manual"
         )
-        if existing is not None:
-            # Hard suppression is stricter than marketing-scope suppression for
-            # the same address: promote the existing row instead of silently
-            # keeping a softer rule. Protected/opt-out provenance is preserved
-            # and never rewritten into an administratively revocable record.
-            if norm_scope == SCOPE_ALL:
-                from communications.suppression_policy import (
-                    classify_suppression_revocation,
+        async with transaction(self.db) as conn:
+            for _ in range(4):
+                existing = await conn.fetchrow(
+                    "SELECT id, created_at, source, reason, scope, expires_at, "
+                    "created_by FROM communication_suppressions "
+                    "WHERE channel = $1 AND address_key = $2 "
+                    "AND organization_scope = $3 AND revoked_at IS NULL "
+                    "LIMIT 1 FOR UPDATE",
+                    norm_channel, address_key, organization_id or "",
                 )
+                if existing is not None:
+                    existing = dict(existing)
+                    existing_scope = normalize_scope(existing.get("scope"))
+                    existing_source = existing.get("source")
+                    existing_reason = existing.get("reason")
+                    existing_expires = existing.get("expires_at")
+                    existing_protected = not classify_suppression_revocation(
+                        {"source": existing_source, "reason": existing_reason}
+                    ).allowed
+                    merged_scope = (
+                        SCOPE_ALL
+                        if existing_scope == SCOPE_ALL or norm_scope == SCOPE_ALL
+                        else SCOPE_MARKETING
+                    )
+                    if incoming_protected and not existing_protected:
+                        merged_source = source
+                        merged_reason = reason
+                        merged_created_by = created_by
+                        merged_expires = expires_at
+                    elif incoming_protected and existing_protected:
+                        if not incoming_is_admin_manual:
+                            # Genuine protected recipient evidence supersedes
+                            # earlier protected evidence.
+                            merged_source = source
+                            merged_reason = reason
+                            merged_created_by = created_by
+                        else:
+                            # A generic administrative write (even with
+                            # protective reason wording) cannot downgrade
+                            # protected provenance.
+                            merged_source = existing_source
+                            merged_reason = existing_reason
+                            merged_created_by = existing.get("created_by")
+                        if existing_expires is None or expires_at is None:
+                            merged_expires = None
+                        else:
+                            merged_expires = max(
+                                str(existing_expires), str(expires_at)
+                            )
+                    elif existing_protected:
+                        # Administrative writes cannot downgrade protected
+                        # provenance, weaken its scope, or expire it.
+                        merged_source = existing_source
+                        merged_reason = existing_reason
+                        merged_created_by = existing.get("created_by")
+                        merged_expires = existing_expires
+                    else:
+                        if norm_scope == SCOPE_ALL and existing_scope != SCOPE_ALL:
+                            merged_source = source
+                            merged_reason = reason
+                            merged_created_by = created_by
+                        else:
+                            merged_source = existing_source
+                            merged_reason = existing_reason
+                            merged_created_by = existing.get("created_by")
+                        if existing_expires is None or expires_at is None:
+                            merged_expires = None
+                        else:
+                            merged_expires = max(
+                                str(existing_expires), str(expires_at)
+                            )
+                    if (
+                        merged_scope != existing_scope
+                        or merged_source != existing_source
+                        or merged_reason != existing_reason
+                        or merged_created_by != existing.get("created_by")
+                        or merged_expires != existing_expires
+                    ):
+                        await conn.execute(
+                            "UPDATE communication_suppressions SET scope = $2, "
+                            "reason = $3, source = $4, created_by = $5, "
+                            "expires_at = $6 WHERE id = $1",
+                            existing.get("id"),
+                            merged_scope,
+                            merged_reason,
+                            merged_source,
+                            merged_created_by,
+                            merged_expires,
+                        )
+                    return {
+                        "id": existing.get("id"),
+                        "already_existed": True,
+                        "address_key": address_key,
+                        "created_at": existing.get("created_at"),
+                        "scope": merged_scope,
+                        "source": merged_source,
+                        "reason": merged_reason,
+                        "expires_at": merged_expires,
+                    }
 
-                existing_policy = classify_suppression_revocation(existing)
-                if existing_policy.allowed:
-                    await self.db.execute(
-                        "UPDATE communication_suppressions SET scope = 'all', reason = $2, "
-                        "source = $3, created_by = $4 WHERE id = $1 AND scope <> 'all'",
-                        existing.get("id"), reason, source, created_by,
-                    )
-                else:
-                    await self.db.execute(
-                        "UPDATE communication_suppressions SET scope = 'all' "
-                        "WHERE id = $1 AND scope <> 'all'",
-                        existing.get("id"),
-                    )
+                suppression_id = str(uuid.uuid4())
+                now = _now()
+                result = await conn.execute(
+                    """
+                    INSERT INTO communication_suppressions (
+                        id, organization_id, organization_scope, channel, scope,
+                        address_key, reason, source, source_entity_type,
+                        source_entity_id, created_by, created_at, expires_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    suppression_id,
+                    organization_id,
+                    organization_id or "",
+                    norm_channel,
+                    norm_scope,
+                    address_key,
+                    reason,
+                    source,
+                    entity_type,
+                    str(entity_id) if entity_id else None,
+                    created_by,
+                    now,
+                    expires_at,
+                )
+                if _rowcount(result, default=1) > 0:
+                    return {
+                        "id": suppression_id,
+                        "already_existed": False,
+                        "address_key": address_key,
+                        "created_at": now,
+                        "scope": norm_scope,
+                        "source": source,
+                        "reason": reason,
+                        "expires_at": expires_at,
+                    }
+            # Conflict persisted across retries; return the real active row.
+            existing = await conn.fetchrow(
+                "SELECT id, created_at, scope, source, reason, expires_at "
+                "FROM communication_suppressions "
+                "WHERE channel = $1 AND address_key = $2 "
+                "AND organization_scope = $3 AND revoked_at IS NULL LIMIT 1",
+                norm_channel, address_key, organization_id or "",
+            )
+            if existing is None:
+                return None
+            existing = dict(existing)
             return {
                 "id": existing.get("id"),
                 "already_existed": True,
                 "address_key": address_key,
                 "created_at": existing.get("created_at"),
+                "scope": normalize_scope(existing.get("scope")),
+                "source": existing.get("source"),
+                "reason": existing.get("reason"),
+                "expires_at": existing.get("expires_at"),
             }
-
-        suppression_id = str(uuid.uuid4())
-        now = _now()
-        await self.db.execute(
-            """
-            INSERT INTO communication_suppressions (
-                id, organization_id, organization_scope, channel, scope,
-                address_key, reason, source, source_entity_type,
-                source_entity_id, created_by, created_at, expires_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-            ON CONFLICT DO NOTHING
-            """,
-            suppression_id,
-            organization_id,
-            organization_id or "",
-            norm_channel,
-            norm_scope,
-            address_key,
-            reason,
-            source,
-            entity_type,
-            str(entity_id) if entity_id else None,
-            created_by,
-            now,
-            expires_at,
-        )
-        return {
-            "id": suppression_id,
-            "already_existed": False,
-            "address_key": address_key,
-            "created_at": now,
-        }
 
     async def revoke_suppression_by_address(
         self,
@@ -1116,6 +1214,8 @@ class CommunicationEligibilityService:
         *,
         organization_id: Optional[str] = None,
         revoked_by: Optional[str] = None,
+        revoked_by_operator_id: Optional[str] = None,
+        revocation_reason: Optional[str] = None,
     ) -> bool:
         """Revoke one suppression row, enforcing scope and protected policy.
 
@@ -1125,29 +1225,36 @@ class CommunicationEligibilityService:
         not found, outside the caller's scope, or not administratively
         revocable.
         """
-        from communications.suppression_policy import classify_suppression_revocation
-
-        row = await self.db.fetchrow(
-            "SELECT id, organization_id, source, reason FROM communication_suppressions "
-            "WHERE id = $1 AND revoked_at IS NULL",
-            suppression_id,
-        )
-        if row is None:
-            return False
-        row_org = row.get("organization_id")
-        if organization_id is None:
-            if row_org is not None:
+        async with transaction(self.db) as conn:
+            row = await conn.fetchrow(
+                "SELECT id, organization_id, source, reason "
+                "FROM communication_suppressions "
+                "WHERE id = $1 AND revoked_at IS NULL LIMIT 1 FOR UPDATE",
+                suppression_id,
+            )
+            if row is None:
                 return False
-        elif row_org != organization_id:
-            return False
-        if not classify_suppression_revocation(row).allowed:
-            return False
-        result = await self.db.execute(
-            "UPDATE communication_suppressions SET revoked_at = $1, revoked_by = $2 "
-            "WHERE id = $3 AND revoked_at IS NULL",
-            _now(), revoked_by, suppression_id,
-        )
-        return _rowcount(result, default=1) > 0
+            row = dict(row)
+            row_org = row.get("organization_id")
+            if organization_id is None:
+                if row_org is not None:
+                    return False
+            elif row_org != organization_id:
+                return False
+            if not classify_suppression_revocation(row).allowed:
+                return False
+            result = await conn.execute(
+                "UPDATE communication_suppressions "
+                "SET revoked_at = $1, revoked_by = $2, "
+                "revoked_by_operator_id = $4, revocation_reason = $5 "
+                "WHERE id = $3 AND revoked_at IS NULL",
+                _now(),
+                revoked_by,
+                suppression_id,
+                revoked_by_operator_id,
+                revocation_reason,
+            )
+            return _rowcount(result, default=1) > 0
 
     # ── Consent writes ──────────────────────────────────────────────────────
 

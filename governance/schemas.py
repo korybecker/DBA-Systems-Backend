@@ -22,9 +22,12 @@ class DelegatedAuthorityGrantItem(BaseModel):
     delegate_identity: str
     granted_by_operator_id: str
     granted_by_identity: str
+    granted_by_designation_id: Optional[str] = None
     granted_at: str
     reason: str
     active: bool
+    suspended_at: Optional[str] = None
+    suspension_reason: Optional[str] = None
     revoked_at: Optional[str] = None
     revoked_by_operator_id: Optional[str] = None
     revoked_by_identity: Optional[str] = None
@@ -45,6 +48,8 @@ class OwnerDesignationItem(BaseModel):
     reason: str
     evidence_reference: Optional[str] = None
     active: bool
+    suspended_at: Optional[str] = None
+    suspension_reason: Optional[str] = None
     removed_at: Optional[str] = None
     removed_by_identity: Optional[str] = None
     removal_reason: Optional[str] = None
@@ -59,6 +64,7 @@ class GovernanceAuditItem(BaseModel):
     id: str
     seq: int
     organization_id: Optional[str] = None
+    actor_organization_id: Optional[str] = None
     action: str
     actor_operator_id: Optional[str] = None
     actor_identity: str

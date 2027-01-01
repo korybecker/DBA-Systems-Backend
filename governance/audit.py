@@ -53,6 +53,7 @@ async def insert_governance_audit(
     reason: str,
     actor_operator_id: Optional[str] = None,
     organization_id: Optional[str] = None,
+    actor_organization_id: Optional[str] = None,
     target_operator_id: Optional[str] = None,
     target_identity: Optional[str] = None,
     previous_state: Optional[dict] = None,
@@ -64,17 +65,19 @@ async def insert_governance_audit(
     await conn.execute(
         """
         INSERT INTO governance_audit_log (
-            id, organization_id, action, actor_operator_id, actor_identity,
+            id, organization_id, actor_organization_id, action,
+            actor_operator_id, actor_identity,
             target_type, target_id, target_operator_id, target_identity,
             reason, previous_state, new_state, evidence, created_at
         ) VALUES (
             $1, $2, $3, $4, $5,
-            $6, $7, $8, $9,
-            $10, $11::jsonb, $12::jsonb, $13::jsonb, $14
+            $6, $7, $8, $9, $10,
+            $11, $12::jsonb, $13::jsonb, $14::jsonb, $15
         )
         """,
         audit_id,
         organization_id,
+        actor_organization_id,
         action,
         actor_operator_id,
         actor_identity,

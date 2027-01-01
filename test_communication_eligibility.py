@@ -83,9 +83,24 @@ class GovernanceDB:
         self.consents: list[dict] = []
         self.email_unsubscribes: set[str] = set()
         self.governance_audit: list = []
+        self.operators: dict[str, dict] = {}
+        self.organizations: dict[str, dict] = {}
 
     async def fetchrow(self, query, *params):
         q = " ".join(query.split())
+        if "FROM operators o" in q and "LEFT JOIN organizations org" in q and "WHERE o.id = $1" in q:
+            op = self.operators.get(str(params[0]))
+            if op is None:
+                return None
+            org = self.organizations.get(op.get("organization_id")) if op.get("organization_id") else None
+            row = dict(op)
+            row["organization_exists_id"] = org["id"] if org else None
+            row["organization_is_approved"] = org.get("is_approved") if org else None
+            row["organization_is_demo"] = (org or {}).get("is_demo", 0)
+            return row
+        if "SELECT id FROM organizations WHERE id = $1 FOR SHARE" in q:
+            org = self.organizations.get(str(params[0]))
+            return {"id": org["id"]} if org else None
         if q.startswith("SELECT id, organization_id, do_not_contact, deleted_at, owner_email AS email, owner_phone AS phone FROM leads WHERE id = $1"):
             row = self.leads.get(str(params[0]))
             if row is None:
@@ -113,7 +128,7 @@ class GovernanceDB:
                 "email": row.get("email"), "phone": row.get("phone"),
                 "is_active": row.get("is_active"),
             }
-        if q.startswith("SELECT id, created_at, source, reason FROM communication_suppressions WHERE channel = $1"):
+        if q.startswith("SELECT id, created_at, source, reason, scope, expires_at, created_by FROM communication_suppressions WHERE channel = $1"):
             channel, address_key, org_scope = params[0], params[1], params[2]
             for row in self.suppressions.values():
                 if (row["channel"] == channel and row["address_key"] == address_key
@@ -229,6 +244,25 @@ class GovernanceDB:
 
     async def execute(self, query, *params):
         q = " ".join(query.split())
+        if q.startswith("UPDATE communication_suppressions SET scope = $2, reason = $3, source = $4, created_by = $5, expires_at = $6"):
+            row = self.suppressions.get(str(params[0]))
+            if row is not None:
+                row["scope"] = params[1]
+                row["reason"] = params[2]
+                row["source"] = params[3]
+                row["created_by"] = params[4]
+                row["expires_at"] = params[5]
+                return "UPDATE 1"
+            return "UPDATE 0"
+        if q.startswith("UPDATE communication_suppressions SET revoked_at = $1, revoked_by = $2, revoked_by_operator_id = $4, revocation_reason = $5 WHERE id = $3"):
+            row = self.suppressions.get(str(params[2]))
+            if row is not None and not row.get("revoked_at"):
+                row["revoked_at"] = params[0]
+                row["revoked_by"] = params[1]
+                row["revoked_by_operator_id"] = params[3]
+                row["revocation_reason"] = params[4]
+                return "UPDATE 1"
+            return "UPDATE 0"
         if q.startswith("UPDATE communication_suppressions SET scope = 'all'"):
             row = self.suppressions.get(str(params[0]))
             if row and row.get("scope") != "all":
@@ -307,6 +341,22 @@ class GovernanceDB:
 
 def _gov_db():
     db = GovernanceDB()
+    db.organizations = {
+        "org-1": {"id": "org-1", "name": "Org One", "is_approved": 1, "is_demo": 0},
+        "org-2": {"id": "org-2", "name": "Org Two", "is_approved": 1, "is_demo": 0},
+    }
+    db.operators = {
+        "op-a1": {
+            "id": "op-a1", "username": "a1", "role": "admin", "organization_id": "org-1",
+            "is_active": 1, "deleted_at": None, "training_required": 0,
+            "training_qualified_at": None, "training_requalification_required": 0,
+        },
+        "op-a2": {
+            "id": "op-a2", "username": "a2", "role": "admin", "organization_id": "org-2",
+            "is_active": 1, "deleted_at": None, "training_required": 0,
+            "training_qualified_at": None, "training_requalification_required": 0,
+        },
+    }
     db.leads["lead-1"] = {
         "id": "lead-1", "organization_id": "org-1", "do_not_contact": 0,
         "deleted_at": None, "email": "seller@example.com", "phone": "+13145550111",
@@ -675,8 +725,10 @@ def test_safe_public_shape_and_masking():
 def test_org_cannot_view_or_revoke_another_orgs_suppression():
     db = _gov_db()
     svc = CommunicationService(db)
-    org1 = {"sub": "a1", "username": "a1", "role": "admin", "organization_id": "org-1"}
-    org2 = {"sub": "a2", "username": "a2", "role": "admin", "organization_id": "org-2"}
+    org1 = {"sub": "a1", "username": "a1", "role": "admin", "organization_id": "org-1",
+            "operator_id": "op-a1"}
+    org2 = {"sub": "a2", "username": "a2", "role": "admin", "organization_id": "org-2",
+            "operator_id": "op-a2"}
 
     async def run():
         created = await svc.create_suppression(org1, {
@@ -708,7 +760,10 @@ def test_org_cannot_view_or_revoke_another_orgs_suppression():
         revoked = await svc.revoke_suppression(
             org1, created["id"], reason="administrative cleanup"
         )
-        assert revoked == {"id": created["id"], "revoked": True}
+        assert revoked["id"] == created["id"]
+        assert revoked["revoked"] is True
+        assert revoked["revoked_by_operator_id"] == "op-a1"
+        assert revoked["revocation_reason"] == "administrative cleanup"
         row = db.suppressions[created["id"]]
         assert row["revoked_at"] and row["revoked_by"] == "a1"
 
@@ -723,8 +778,10 @@ def test_shared_pool_suppression_is_global_and_platform_managed():
         "do_not_contact": 0, "email_subscribed": 1, "deleted_at": None,
     }
     svc = CommunicationService(db)
-    org1 = {"sub": "a1", "username": "a1", "role": "admin", "organization_id": "org-1"}
-    org2 = {"sub": "a2", "username": "a2", "role": "admin", "organization_id": "org-2"}
+    org1 = {"sub": "a1", "username": "a1", "role": "admin", "organization_id": "org-1",
+            "operator_id": "op-a1"}
+    org2 = {"sub": "a2", "username": "a2", "role": "admin", "organization_id": "org-2",
+            "operator_id": "op-a2"}
     platform = {"sub": "root", "username": "root", "role": "admin", "organization_id": None}
 
     async def run():

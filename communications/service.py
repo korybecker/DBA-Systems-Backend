@@ -20,7 +20,11 @@ import asyncpg
 from core.db import transaction
 from core.demo import DEMO_ORG_ID
 from governance.audit import AUDIT_ACTION_SUPPRESSION_REVOKED, insert_governance_audit
-from governance.authority import resolve_actor_global_authority
+from governance.authority import (
+    load_operator_context,
+    operator_context_eligible,
+    resolve_actor_global_authority,
+)
 from communications.eligibility import (
     CommunicationEligibilityService,
     get_policy,
@@ -29,6 +33,7 @@ from communications.eligibility import (
     normalize_entity_type,
     normalize_scope,
     normalize_suppression_channel,
+    _rowcount,
 )
 from communications.suppression_policy import classify_suppression_revocation
 from communications.templates import get_email_links, get_sms_links
@@ -330,14 +335,14 @@ class CommunicationService:
         return {
             "id": stored["id"],
             "channel": norm_channel or "all",
-            "scope": scope,
+            "scope": stored.get("scope", scope),
             "masked_address": mask_address(stored["address_key"]),
-            "reason": reason,
-            "source": source,
+            "reason": stored.get("reason", reason),
+            "source": stored.get("source", source),
             "entity_type": kind,
             "entity_id": target_id,
             "created_at": stored["created_at"],
-            "expires_at": data.get("expires_at"),
+            "expires_at": stored.get("expires_at", data.get("expires_at")),
         }
 
     async def revoke_suppression(
@@ -372,7 +377,8 @@ class CommunicationService:
             row = await conn.fetchrow(
                 "SELECT id, organization_id, organization_scope, channel, scope, "
                 "address_key, reason, source, source_entity_type, source_entity_id, "
-                "created_by, created_at, expires_at, revoked_at, revoked_by "
+                "created_by, created_at, expires_at, revoked_at, revoked_by, "
+                "revoked_by_operator_id, revocation_reason "
                 "FROM communication_suppressions WHERE id = $1 FOR UPDATE",
                 suppression_id,
             )
@@ -386,6 +392,7 @@ class CommunicationService:
             authority = None
             actor_username = str(actor.get("username") or actor.get("sub") or "").strip()
             actor_operator_id = str(actor.get("operator_id") or "").strip() or None
+            actor_organization_id: Optional[str] = None
             if row_org is None:
                 if norm_scope != "global":
                     raise CommunicationGovernanceError(
@@ -400,28 +407,39 @@ class CommunicationService:
                     )
                 actor_username = authority.operator_identity
                 actor_operator_id = authority.operator_id
+                actor_organization_id = authority.organization_id
             else:
                 if norm_scope == "global":
                     raise CommunicationGovernanceError(
                         422, f"{ERROR_BASE}/validation", "Validation Error",
                         "Global revocation scope does not apply to an organization-scoped suppression.",
                     )
-                actor_org = str(actor.get("organization_id") or "").strip()
-                if not actor_org:
+                if not actor_operator_id:
                     raise CommunicationGovernanceError(
                         403, f"{ERROR_BASE}/forbidden", "Forbidden",
-                        "An organization-scoped administrator is required to revoke a suppression.",
+                        "An immutable acting operator identity is required to revoke a suppression.",
                     )
-                if str(actor.get("role") or "").strip() != "admin":
+                live_ctx = await load_operator_context(
+                    conn, actor_operator_id, lock=True
+                )
+                live_eligible = operator_context_eligible(live_ctx)
+                if not live_eligible or str(
+                    (live_ctx or {}).get("role") or ""
+                ).strip() != "admin":
                     raise CommunicationGovernanceError(
                         403, f"{ERROR_BASE}/forbidden", "Forbidden",
                         "Administrator role required to revoke an organization suppression.",
                     )
-                if actor_org != row_org:
+                live_org = str((live_ctx or {}).get("organization_id") or "").strip()
+                if not live_org or live_org != row_org:
                     raise CommunicationGovernanceError(
                         404, f"{ERROR_BASE}/not-found", "Resource Not Found",
                         "Suppression not found.",
                     )
+                actor_username = str(
+                    (live_ctx or {}).get("username") or actor_username
+                ).strip()
+                actor_organization_id = live_org
             policy = classify_suppression_revocation(row)
             if not policy.allowed:
                 raise CommunicationGovernanceError(
@@ -429,18 +447,33 @@ class CommunicationService:
                     policy.denial_detail,
                 )
             if row.get("revoked_at"):
-                return {"id": suppression_id, "revoked": True}
+                return {
+                    "id": suppression_id,
+                    "revoked": True,
+                    "revoked_by_operator_id": row.get("revoked_by_operator_id"),
+                    "revocation_reason": row.get("revocation_reason"),
+                }
             now = datetime.now(timezone.utc).isoformat()
-            await conn.execute(
+            result = await conn.execute(
                 "UPDATE communication_suppressions "
-                "SET revoked_at = $1, revoked_by = $2 "
+                "SET revoked_at = $1, revoked_by = $2, "
+                "revoked_by_operator_id = $4, revocation_reason = $5 "
                 "WHERE id = $3 AND revoked_at IS NULL",
                 now, actor_username, suppression_id,
+                actor_operator_id, revocation_reason,
             )
+            if _rowcount(result, default=1) <= 0:
+                return {
+                    "id": suppression_id,
+                    "revoked": True,
+                    "revoked_by_operator_id": actor_operator_id,
+                    "revocation_reason": revocation_reason,
+                }
             await insert_governance_audit(
                 conn,
                 action=AUDIT_ACTION_SUPPRESSION_REVOKED,
                 organization_id=row_org,
+                actor_organization_id=actor_organization_id,
                 actor_operator_id=actor_operator_id,
                 actor_identity=actor_username or "unknown",
                 target_type="suppression",
@@ -461,10 +494,13 @@ class CommunicationService:
                     "revoked": True,
                     "revoked_at": now,
                     "revoked_by": actor_username,
+                    "revoked_by_operator_id": actor_operator_id,
+                    "revocation_reason": revocation_reason,
                 },
                 evidence={
                     "suppression_id": suppression_id,
                     "organization_id": row_org,
+                    "actor_organization_id": actor_organization_id,
                     "suppression_scope": "global" if row_org is None else "organization",
                     "requested_scope": norm_scope,
                     "channel": row.get("channel"),
@@ -477,7 +513,12 @@ class CommunicationService:
                     "masked_address": mask_address(row.get("address_key")),
                 },
             )
-        return {"id": suppression_id, "revoked": True}
+        return {
+            "id": suppression_id,
+            "revoked": True,
+            "revoked_by_operator_id": actor_operator_id,
+            "revocation_reason": revocation_reason,
+        }
 
     async def record_consent(self, actor: dict, data: dict) -> dict:
         """Record explicit consent evidence for the actor's organization."""

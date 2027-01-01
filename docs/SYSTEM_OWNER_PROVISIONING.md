@@ -18,10 +18,22 @@ out-of-band procedure in `backend/scripts/system_owners.py`, using immutable
 - Authority is evaluated live on every request. Inactive, deleted, unapproved,
   demo, training-restricted, training-organization and training-context
   identities fail closed.
+- Authority loss due to an ordinary eligibility change (account deactivation,
+  credential/identity change, training restriction, organization approval/demo
+  change) is **durably suspended** on the active designation/grant row with an
+  append-only audit entry. Ordinary reactivation, credential recovery, identity
+  changes or later eligibility restoration do not clear suspension.
 - Delegated global-suppression grants are separate rows granted/revoked only by
   an eligible system owner (never by delegates). Active grants are unique per
-  delegate and preserve full grant/revocation history. Removing/deactivating a
-  granting owner makes their delegations ineffective immediately.
+  delegate and preserve full grant/revocation history. Each grant is bound to
+  the granting owner's original designation id; removing/re-designating an
+  owner creates a new designation id and does not revive prior grants
+  (pre-migration/unbound grants fail closed until explicitly renewed).
+  Removing/deactivating a granting owner makes their delegations ineffective
+  immediately.
+- Privileged mutation authorization locks the live operator/organization row
+  and designation/grant rows in the same transaction, so concurrent
+  eligibility/designation/authority changes serialize with mutations.
 - The script requires `--confirm` for mutations and uses the standard database
   environment guard. Production writes additionally require explicit
   `APP_ENV=production` and `ALLOW_PRODUCTION_DATABASE_WRITES=true`; do not use
@@ -80,8 +92,32 @@ Removal sets `removed_at`, `removed_by_identity`, `removal_reason`, and writes
 a `system_owner.removed` audit row; history is preserved. Removal takes effect
 immediately; reactivating/recovering the account later does not restore owner
 authority because the active designation is gone. Any delegated grants made by
-the removed owner immediately stop being effective; an active owner can revoke
-the stale grant row and re-grant if needed.
+the removed owner immediately stop being effective (delegations are bound to
+the original designation id); an active owner can revoke the stale grant row
+and re-grant if needed.
+
+If an owner/delegate becomes ineligible through ordinary administrator action
+or an eligibility change (deactivation, training restriction, organization
+approval/demo change, identity/credential recovery), the designation/grant is
+marked suspended (`suspended_at`/`suspension_reason`) and an append-only
+`system_owner.suspended` or `global_suppression_grant.suspended` audit row is
+written. Ordinary reactivation or eligibility restoration does **not** clear
+suspension.
+
+## Controlled recovery after suspension
+
+- **Owner:** remove the suspended designation with the `remove` command above
+  (this closes the historical row), then designate the eligible operator again
+  with the `designate` command under the same approved change ticket. The new
+  designation has a new id; old delegated grants bound to the prior designation
+  remain ineffective.
+- **Delegate:** an active owner explicitly revokes the suspended grant
+  (`POST /api/governance/global-suppression-grants/{grant_id}/revoke` with a
+  reason) and then grants renewed authority only where approved. A suspended
+  grant still occupies the delegate's unique active slot until revoked.
+
+Suspension history (and the reason) remains on the historical rows and in the
+governance audit log.
 
 ## List current/historical designations
 
@@ -120,7 +156,21 @@ owners are unavailable/locked out:
 
 No recovery action may be performed through an HTTP account-management,
 credential-recovery, reactivation or identity-change path; those paths cannot
-grant or restore owner authority.
+grant or restore owner authority. If the operator's prior designation is
+suspended, use `remove` followed by `designate` so a fresh controlled
+designation (with new audit evidence) is created; a stale or suspended grant
+must be revoked and re-granted by an active owner.
+
+## Administrative suppression revocation evidence
+
+Administrative suppression revocations (organization-admin and global
+owner/delegate paths) record the immutable revoking operator id
+(`communication_suppressions.revoked_by_operator_id`) and mandatory revocation
+reason in the suppression row, in addition to the append-only governance audit
+entry. Audit records store the target suppression's organization in
+`organization_id` (NULL for global targets) and the acting operator's
+organization separately in `actor_organization_id`. Recipient-driven
+resubscription does not create administrative revocation evidence.
 
 ## Legacy data and ownership reconciliation checkpoint
 
