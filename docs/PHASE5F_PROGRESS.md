@@ -51,7 +51,15 @@ Docs:
 - No production owners were designated, and no actual production owners are hardcoded or seeded. The provisioning script is documented for controlled use under an approved change ticket; production writes retain the standard environment write guard.
 - **Mandatory future release checkpoint before production rollout:** complete the read-only legacy operational data and ownership reconciliation (identify the two business owners' immutable operator ids, reconcile legacy owner/NULL-organization operational records, document approved changes) before designating production owners or rolling out 5F.1B.3.
 - Frontend PR #121 was not modified; browser verification was therefore not performed/required.
-- CI results at the final pushed implementation SHA are recorded below after GitHub Actions completes.
+- CI results at the implementation commit are recorded below; the docs-only follow-up commit that records this evidence is verified at the final pushed documentation HEAD.
+
+### CI evidence (implementation commit)
+
+- Backend branch `feat/phase5f-organization-cleanup`, existing draft PR: https://github.com/korybecker/DBA-Systems-Backend/pull/120 (not merged).
+- Implementation commit: `9639b8affb81ff0db9cb5a1016db7f01d9be1246`
+- CI run: https://github.com/korybecker/DBA-Systems-Backend/actions/runs/53173474351
+- Results: `unit-tests` **1222 passed / 284 skipped** (including 7 new governance DB regressions skipped by design in unit-only mode); `test` **1504 passed / 2 skipped** (missing sibling frontend clone only); mandatory PostgreSQL integration gate `collected=273 executed_passed=273 executed_failed=0 skipped=0 forbidden_db_skips=0`; bootstrap and gate verified `migrations=121 head=121`.
+- Both required checks completed successfully at the exact pushed implementation SHA; no CI failures or test weakening were required.
 
 ### Approximate elapsed time
 
