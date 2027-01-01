@@ -174,9 +174,11 @@ class BillingSummaryResponse(BaseModel):
     active_expense_count: int = Field(..., description="Recurring expenses active today")
     twilio_configured: bool = Field(..., description="False when Twilio credentials are unset (mock mode)")
     twilio_stale: bool = Field(..., description="True when the last sync failed or data is older than the freshness window")
+    twilio_complete: bool = Field(True, description="True when snapshot coverage is complete for the requested period")
     twilio_synced_at: Optional[str] = Field(None, description="ISO 8601 UTC of the last successful snapshot sync")
     meta_configured: bool = Field(..., description="False when Meta ad credentials are unset (mock mode)")
     meta_stale: bool = Field(..., description="True when the last Meta sync failed or data is older than the freshness window")
+    meta_complete: bool = Field(True, description="True when snapshot coverage is complete for the requested period")
     meta_synced_at: Optional[str] = Field(None, description="ISO 8601 UTC of the last successful Meta snapshot sync")
 
     _run_rate = field_validator("monthly_run_rate", mode="before")(_cents_to_dollars)

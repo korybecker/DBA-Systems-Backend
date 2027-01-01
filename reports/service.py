@@ -33,9 +33,14 @@ from typing import Optional
 
 import asyncpg
 
+from auth.service import (
+    OrganizationPendingError,
+    OrganizationRequiredError,
+    load_eligible_operator_organization,
+)
 from core.authorization import normalize_organization_id, require_organization_id
 from core.demo import DEMO_ORG_ID
-from core.training import TRAINING_ORG_PREFIX
+from core.training import TRAINING_ORG_PREFIX, is_training_org, is_training_restricted
 from reports.schemas import REPORT_CATALOG
 
 
@@ -332,6 +337,58 @@ class ReportsService:
             "recipients": recipients,
             "last_sent_at": row.get("last_sent_at"),
         }
+
+    async def is_live_eligible_notification_recipient(
+        self,
+        organization_id: Optional[str],
+        operator_id: Optional[str],
+    ) -> bool:
+        """Canonical live org + operator eligibility check for notifications.
+
+        Reuses auth.service.load_eligible_operator_organization for the live
+        approved-organization requirement, then excludes demo/training
+        organizations and operators who are deleted, inactive, belong to a
+        different organization, or are training-restricted.
+        """
+        org_id = require_organization_id(
+            organization_id, context="notification recipient"
+        )
+        recipient_id = str(operator_id or "").strip()
+        if not recipient_id:
+            return False
+        if org_id == DEMO_ORG_ID or is_training_org(org_id):
+            return False
+        try:
+            org = await load_eligible_operator_organization(self.db, org_id)
+        except (OrganizationRequiredError, OrganizationPendingError):
+            return False
+        if bool(org.get("is_demo")) or org.get("id") == DEMO_ORG_ID:
+            return False
+
+        row = await self.db.fetchrow(
+            """
+            SELECT id, organization_id, role, is_active, deleted_at,
+                   training_required, training_qualified_at,
+                   training_requalification_required
+            FROM operators
+            WHERE id = $1
+            """,
+            recipient_id,
+        )
+        if row is None:
+            return False
+        if str(row.get("organization_id") or "").strip() != org_id:
+            return False
+        if row.get("deleted_at") is not None or not bool(row.get("is_active")):
+            return False
+        if is_training_restricted(
+            row.get("role"),
+            bool(row.get("training_required", 0)),
+            row.get("training_qualified_at"),
+            bool(row.get("training_requalification_required", 0)),
+        ):
+            return False
+        return True
 
     async def record_sent(
         self,

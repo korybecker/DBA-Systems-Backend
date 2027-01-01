@@ -33,6 +33,19 @@ def _safe(value: object) -> str:
     return text
 
 
+def _snapshot_status(summary: dict, prefix: str) -> str:
+    configured = summary.get(f"{prefix}_configured")
+    complete = summary.get(f"{prefix}_complete", True)
+    stale = summary.get(f"{prefix}_stale")
+    if configured is False:
+        return "Not configured"
+    if not complete:
+        return "Unavailable (incomplete snapshot coverage)"
+    if stale:
+        return "Stale (refresh failed)"
+    return "Complete"
+
+
 def _dollars(cents: object) -> str:
     """Integer cents -> '0.00' display string (never float money math)."""
     try:
@@ -61,6 +74,8 @@ def render_expense_report_csv(report: dict) -> str:
     writer.writerow(["Month-to-Date Twilio Usage", _dollars(summary.get("mtd_twilio"))])
     writer.writerow(["Month-to-Date Meta Ads", _dollars(summary.get("mtd_meta"))])
     writer.writerow(["Month-to-Date Total", _dollars(summary.get("mtd_total"))])
+    writer.writerow(["Twilio Usage Status", _snapshot_status(summary, "twilio")])
+    writer.writerow(["Meta Ads Status", _snapshot_status(summary, "meta")])
     writer.writerow(["Active Recurring Expenses", _safe(summary.get("active_expense_count", 0))])
     writer.writerow([])
 

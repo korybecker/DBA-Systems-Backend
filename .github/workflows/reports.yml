@@ -30,7 +30,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: email-reports-${{ github.event.schedule || github.event.inputs.report_type || 'manual' }}
+  # Canonical per-report-type group: manual dispatch and the scheduled cron
+  # for the same report type share one group and cannot overlap, while
+  # different report types still run independently.
+  group: >-
+    email-reports-${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.report_type)
+    || (github.event.schedule == '0 12 1 * *' && 'monthly_financial_summary')
+    || (github.event.schedule == '0 12 * * 1' && 'weekly_team_performance')
+    || 'daily_briefing' }}
   cancel-in-progress: false
 
 jobs:

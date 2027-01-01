@@ -815,3 +815,153 @@ def test_weekly_performance_historical_attribution_db():
             await conn.close()
 
     _run(run())
+
+def test_delivery_time_authorization_revalidation_db():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        tag = fx.tag
+        created_orgs: list[str] = []
+        sub_ids: list[str] = []
+        op_ids: list[str] = []
+        event_ids: list[str] = []
+        original_resolve = ReportsService.resolve_delivery
+        original_resend = reports_tasks.ResendService
+        try:
+            fixed_now = datetime(2026, 8, 13, 12, 0, tzinfo=timezone.utc)
+
+            # Provider-send time: recipient removed / subscription disabled /
+            # organization made ineligible during execution stops subsequent sends.
+            for idx, scenario in enumerate(("remove_recipient", "disable_sub", "ineligible_org")):
+                org_id = f"p5fr-delivery-{tag}-{idx}"
+                created_orgs.append(org_id)
+                await _add_org(conn, org_id, f"Delivery Org {idx}", approved=1)
+                sub_id = f"p5fr-delivery-sub-{tag}-{idx}"
+                sub_ids.append(sub_id)
+                await _add_subscription(
+                    conn, sub_id, org_id, "daily_briefing",
+                    ["first@example.com", "second@example.com"],
+                )
+
+                class MutatingResend:
+                    def __init__(self, target_org, target_sub, mode):
+                        self.sent: list[str] = []
+                        self.target_org = target_org
+                        self.target_sub = target_sub
+                        self.mode = mode
+
+                    async def send_html(self, *, to_email, subject, html_body,
+                                        from_email, reply_to=None):
+                        self.sent.append(to_email)
+                        if to_email == "first@example.com":
+                            if self.mode == "remove_recipient":
+                                await conn.execute(
+                                    "UPDATE report_subscriptions SET recipients_json=$2 WHERE id=$1",
+                                    self.target_sub, json.dumps(["first@example.com"]),
+                                )
+                            elif self.mode == "disable_sub":
+                                await conn.execute(
+                                    "UPDATE report_subscriptions SET enabled=0 WHERE id=$1",
+                                    self.target_sub,
+                                )
+                            else:
+                                await conn.execute(
+                                    "UPDATE organizations SET is_approved=0 WHERE id=$1",
+                                    self.target_org,
+                                )
+                        return True
+
+                fake = MutatingResend(org_id, sub_id, scenario)
+                reports_tasks.ResendService = lambda: fake
+                summary = await dispatch_report(
+                    "daily_briefing", conn,
+                    organization_id=org_id, now=fixed_now,
+                )
+                assert fake.sent == ["first@example.com"], (scenario, fake.sent)
+                assert summary["emails_sent"] == 1, scenario
+                assert summary["emails_skipped_unauthorized"] >= 1, scenario
+
+            # Notification emission time: operator becomes training-restricted
+            # or moved cross-organization after content generation.
+            for idx, mutation in enumerate(("training_restricted", "cross_org")):
+                event_id = f"p5fr-notif-event-{tag}-{idx}"
+                event_ids.append(event_id)
+                op_username = f"p5fr-notif-op-{tag}-{idx}"
+                op_id = await _add_operator(conn, op_username, fx.org_id)
+                op_ids.append(op_id)
+                await _add_event(
+                    conn, event_id, fx.org_id,
+                    "2026-08-13T14:00:00+00:00",
+                    operator_id=op_username,
+                    assigned_operator_id=op_id,
+                )
+
+                calls = {"count": 0}
+
+                async def mutate_after_generation(self, organization_id, report_type, *,
+                                                  mutation=mutation, op_id=op_id):
+                    calls["count"] += 1
+                    result = await original_resolve(self, organization_id, report_type)
+                    if calls["count"] == 2:
+                        if mutation == "training_restricted":
+                            await conn.execute(
+                                "UPDATE operators SET training_required=1, "
+                                "training_qualified_at=NULL WHERE id=$1",
+                                op_id,
+                            )
+                        else:
+                            await conn.execute(
+                                "UPDATE operators SET organization_id=$2 WHERE id=$1",
+                                op_id, fx.org2_id,
+                            )
+                    return result
+
+                ReportsService.resolve_delivery = mutate_after_generation
+                fake = FakeResend()
+                reports_tasks.ResendService = lambda: fake
+                sub_id = f"p5fr-notif-sub-{tag}-{idx}"
+                sub_ids.append(sub_id)
+                await _add_subscription(
+                    conn, sub_id, fx.org_id, "daily_briefing",
+                    ["notify@example.com"],
+                )
+                summary = await dispatch_report(
+                    "daily_briefing", conn,
+                    organization_id=fx.org_id, now=fixed_now,
+                )
+                assert [x["to"] for x in fake.sent] == ["notify@example.com"], mutation
+                rows = await conn.fetch(
+                    "SELECT id FROM notifications WHERE organization_id=$1 "
+                    "AND event_type='followup.due' AND entity_id=$2",
+                    fx.org_id, event_id,
+                )
+                assert rows == [], (mutation, [dict(r) for r in rows])
+                assert summary["notifications_skipped_unauthorized"] >= 1, mutation
+                ReportsService.resolve_delivery = original_resolve
+                await conn.execute(
+                    "UPDATE report_subscriptions SET last_sent_at=NULL WHERE id=$1",
+                    sub_id,
+                )
+                await conn.execute(
+                    "DELETE FROM report_subscriptions WHERE id=$1", sub_id
+                )
+        finally:
+            ReportsService.resolve_delivery = original_resolve
+            reports_tasks.ResendService = original_resend
+            await _cleanup_subscriptions(conn, sub_ids, created_orgs + [fx.org_id])
+            if event_ids:
+                await conn.execute("DELETE FROM events WHERE id = ANY($1::TEXT[])", event_ids)
+            await conn.execute(
+                "DELETE FROM notifications WHERE organization_id = ANY($1::TEXT[])",
+                [fx.org_id, fx.org2_id] + created_orgs,
+            )
+            if op_ids:
+                await conn.execute("DELETE FROM operators WHERE id = ANY($1::TEXT[])", op_ids)
+            if created_orgs:
+                await conn.execute(
+                    "DELETE FROM organizations WHERE id = ANY($1::TEXT[])", created_orgs
+                )
+            await fx.cleanup()
+            await conn.close()
+
+    _run(run())

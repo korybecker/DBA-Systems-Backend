@@ -83,6 +83,8 @@ class MockDB:
             "email": None, "first_name": "Test", "last_name": "User",
             "role": role, "organization_id": org_id, "is_active": 1,
             "prospect_dialer_access": 1, "agent_dialer_access": 1,
+            "training_required": 0, "training_qualified_at": None,
+            "training_requalification_required": 0,
         }
 
     def add_subscription(self, sub_id, org_id, report_type, recipients=None,
@@ -150,6 +152,9 @@ class MockDB:
                 if op["deleted_at"] is None and (op["username"] or "").lower() == (params[0] or "").lower():
                     return dict(op)
             return None
+        if "FROM operators WHERE id = $1" in q:
+            op = self.operators.get(params[0])
+            return dict(op) if op else None
         if "SELECT name FROM organizations WHERE id" in q:
             org = self.organizations.get(params[0])
             return {"name": org["name"]} if org else None
@@ -1117,3 +1122,185 @@ async def test_dry_run_monthly_builder_disables_snapshot_refresh(monkeypatch):
     assert captured["period_end"] == "2026-08-31"
     assert "August 2026" in subject
     assert "Previous month total costs" in body
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8. Phase 5F.1B.4 correction: delivery-time authorization + workflow concurrency
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_reports_workflow_normalizes_concurrency_group_by_report_type():
+    from pathlib import Path
+    workflow = Path(__file__).resolve().parent.joinpath(".github", "workflows", "reports.yml").read_text(encoding="utf-8")
+    assert "github.event.schedule ||" not in workflow
+    concurrency_block = workflow.split("concurrency:", 1)[1].split("jobs:", 1)[0]
+    assert "github.event.inputs.report_type" in concurrency_block
+    assert "'monthly_financial_summary'" in concurrency_block
+    assert "'weekly_team_performance'" in concurrency_block
+    assert "'daily_briefing'" in concurrency_block
+    assert "cancel-in-progress: false" in concurrency_block
+
+
+@pytest.mark.asyncio
+async def test_monthly_report_labels_incomplete_and_stale_costs(monkeypatch):
+    class IncompleteBilling:
+        def __init__(self, db):
+            self.db = db
+
+        async def get_summary(self, org_id, **kwargs):
+            return {
+                "monthly_run_rate": 100000, "mtd_static": 100000,
+                "mtd_twilio": 5000, "mtd_meta": 2500, "mtd_total": 107500,
+                "active_expense_count": 1,
+                "twilio_configured": True, "twilio_stale": True,
+                "twilio_complete": False,
+                "meta_configured": True, "meta_stale": False,
+                "meta_complete": True,
+            }
+
+    class FakePerformance:
+        def __init__(self, db):
+            self.db = db
+
+        async def get_performance(self, **kwargs):
+            return {
+                "aggregate": {"raw_counts": {}},
+                "period": {"start_date": kwargs["start_date"], "end_date": kwargs["end_date"]},
+                "people": [],
+            }
+
+    monkeypatch.setattr(reports_tasks, "BillingService", IncompleteBilling)
+    monkeypatch.setattr(reports_tasks, "PerformanceAnalyticsService", FakePerformance)
+    db = MockDB()
+    db.add_org("org-1", "Driven By Assets")
+    subject, body = await reports_tasks._build_monthly_financial_summary(
+        db, "org-1", "Driven By Assets",
+        now=datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc),
+    )
+    assert "Unavailable (incomplete snapshot coverage)" in body
+    assert "$25.00" in body  # Meta remains available
+    assert "Twilio unavailable/incomplete" in body
+    assert "$1,075.00 (Twilio unavailable/incomplete)" in body
+    assert "not authoritative" in body
+
+
+@pytest.mark.asyncio
+async def test_monthly_report_labels_stale_but_complete_costs(monkeypatch):
+    class StaleBilling:
+        def __init__(self, db):
+            self.db = db
+
+        async def get_summary(self, org_id, **kwargs):
+            return {
+                "monthly_run_rate": 100000, "mtd_static": 100000,
+                "mtd_twilio": 5000, "mtd_meta": 2500, "mtd_total": 107500,
+                "active_expense_count": 1,
+                "twilio_configured": True, "twilio_stale": True,
+                "twilio_complete": True,
+                "meta_configured": True, "meta_stale": False,
+                "meta_complete": True,
+            }
+
+    class FakePerformance:
+        def __init__(self, db):
+            self.db = db
+
+        async def get_performance(self, **kwargs):
+            return {
+                "aggregate": {"raw_counts": {}},
+                "period": {"start_date": kwargs["start_date"], "end_date": kwargs["end_date"]},
+                "people": [],
+            }
+
+    monkeypatch.setattr(reports_tasks, "BillingService", StaleBilling)
+    monkeypatch.setattr(reports_tasks, "PerformanceAnalyticsService", FakePerformance)
+    db = MockDB()
+    db.add_org("org-1", "Driven By Assets")
+    _, body = await reports_tasks._build_monthly_financial_summary(
+        db, "org-1", "Driven By Assets",
+        now=datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc),
+    )
+    assert "$50.00 (stale - refresh failed)" in body
+    assert "Twilio stale" in body
+
+
+@pytest.mark.asyncio
+async def test_delivery_revalidates_before_each_send_and_stops_on_config_change(monkeypatch):
+    # 1) recipient removed during execution after first send
+    for mutation in ("remove_recipient", "disable_subscription", "ineligible_org"):
+        db = MockDB()
+        db.add_org("org-1", "Driven By Assets", approved=1)
+        db.add_subscription(
+            "s1", "org-1", "daily_briefing",
+            recipients='["a@example.com", "b@example.com"]',
+        )
+
+        class MutatingResend:
+            def __init__(self):
+                self.sent = []
+
+            async def send_html(self, *, to_email, subject, html_body,
+                                from_email, reply_to=None):
+                self.sent.append(to_email)
+                if to_email == "a@example.com":
+                    if mutation == "remove_recipient":
+                        db._find_subscription("org-1", "daily_briefing")["recipients_json"] = '["a@example.com"]'
+                    elif mutation == "disable_subscription":
+                        db._find_subscription("org-1", "daily_briefing")["enabled"] = 0
+                    elif mutation == "ineligible_org":
+                        db.organizations["org-1"]["is_approved"] = 0
+                return True
+
+        fake = MutatingResend()
+        monkeypatch.setattr(reports_tasks, "ResendService", lambda: fake)
+        summary = await reports_tasks.dispatch_report(
+            "daily_briefing", db,
+            now=datetime(2026, 8, 13, 12, 0, tzinfo=timezone.utc),
+        )
+        assert fake.sent == ["a@example.com"], (mutation, fake.sent)
+        assert summary["emails_sent"] == 1
+        assert summary["emails_skipped_unauthorized"] >= 1, mutation
+
+
+@pytest.mark.asyncio
+async def test_pending_notifications_revalidate_live_operator_eligibility(monkeypatch):
+    original_resolve = ReportsService.resolve_delivery
+    for mutation in ("inactive", "cross_org", "training_restricted"):
+        db = MockDB()
+        db.add_org("org-1", "Driven By Assets", approved=1)
+        db.add_org("org-2", "Second Org", approved=1)
+        db.add_subscription("s1", "org-1", "daily_briefing", recipients='["a@example.com"]')
+        db.add_operator("operator-1", "op-1", "Admin123!", role="employee", org_id="org-1")
+        db.add_event("org-1", {
+            "id": "ev-1", "event_time": "2026-08-13T09:30:00Z",
+            "outcome_notes": "Call back", "status": "Pending",
+            "lead_id": None, "agent_id": None, "buyer_id": None,
+            "operator_id": "op-1", "assigned_operator_id": "operator-1",
+            "agent_name": "Agent", "agent_phone": "555-0100",
+        })
+        fake = FakeResend()
+        monkeypatch.setattr(reports_tasks, "ResendService", lambda: fake)
+
+        calls = {"count": 0}
+
+        async def mutate_after_generation(self, org_id, report_type):
+            calls["count"] += 1
+            result = await original_resolve(self, org_id, report_type)
+            if calls["count"] == 2:
+                op = db.operators["operator-1"]
+                if mutation == "inactive":
+                    op["is_active"] = 0
+                elif mutation == "cross_org":
+                    op["organization_id"] = "org-2"
+                elif mutation == "training_restricted":
+                    op["training_required"] = 1
+                    op["training_qualified_at"] = None
+            return result
+
+        monkeypatch.setattr(ReportsService, "resolve_delivery", mutate_after_generation)
+        summary = await reports_tasks.dispatch_report(
+            "daily_briefing", db,
+            now=datetime(2026, 8, 13, 12, 0, tzinfo=timezone.utc),
+        )
+        assert [x["to"] for x in fake.sent] == ["a@example.com"], mutation
+        assert db.notifications == [], (mutation, db.notifications)
+        assert summary["notifications_skipped_unauthorized"] >= 1, mutation
+        monkeypatch.setattr(ReportsService, "resolve_delivery", original_resolve)

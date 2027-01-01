@@ -464,30 +464,9 @@ class BillingService:
         """
         org_id = require_organization_id(organization_id, context="billing summary")
         include_platform_costs = org_id == PRIMARY_ORG_ID
+        explicit_period = period_start is not None or period_end is not None
 
-        if include_platform_costs:
-            if refresh_snapshots:
-                twilio_meta = await self._ensure_fresh_snapshots()
-                meta_meta = await self._ensure_fresh_meta_snapshots()
-            else:
-                twilio_meta = await self._read_only_snapshot_status(
-                    "twilio_usage_snapshots", SYNC_STALENESS_HOURS, self._get_twilio()
-                )
-                meta_meta = await self._read_only_snapshot_status(
-                    "meta_ad_spend_snapshots", META_SYNC_STALENESS_HOURS, self._get_meta()
-                )
-        else:
-            twilio_meta = {"configured": False, "stale": False, "synced_at": None}
-            meta_meta = {"configured": False, "stale": False, "synced_at": None}
-
-        rows = await self.db.fetch(
-            "SELECT * FROM expense_items "
-            "WHERE deleted_at IS NULL AND organization_id = $1",
-            org_id,
-        )
-        expenses = [dict(row) for row in rows]
-
-        if period_start is not None or period_end is not None:
+        if explicit_period:
             if not period_start or not period_end:
                 raise ValueError("period_start and period_end must be provided together.")
             start_day = date.fromisoformat(str(period_start)[:10])
@@ -497,6 +476,45 @@ class BillingService:
         else:
             end_day = datetime.now(timezone.utc).date()
             start_day = end_day.replace(day=1)
+
+        if include_platform_costs:
+            if explicit_period:
+                twilio_meta = await self._period_snapshot_status(
+                    "twilio", start_day, end_day, refresh_snapshots
+                )
+                meta_meta = await self._period_snapshot_status(
+                    "meta", start_day, end_day, refresh_snapshots
+                )
+            elif refresh_snapshots:
+                twilio_meta = {**await self._ensure_fresh_snapshots(), "complete": True}
+                meta_meta = {**await self._ensure_fresh_meta_snapshots(), "complete": True}
+            else:
+                twilio_meta = {
+                    **await self._read_only_snapshot_status(
+                        "twilio_usage_snapshots", SYNC_STALENESS_HOURS, self._get_twilio()
+                    ),
+                    "complete": True,
+                }
+                meta_meta = {
+                    **await self._read_only_snapshot_status(
+                        "meta_ad_spend_snapshots", META_SYNC_STALENESS_HOURS, self._get_meta()
+                    ),
+                    "complete": True,
+                }
+        else:
+            twilio_meta = {
+                "configured": False, "stale": False, "synced_at": None, "complete": True
+            }
+            meta_meta = {
+                "configured": False, "stale": False, "synced_at": None, "complete": True
+            }
+
+        rows = await self.db.fetch(
+            "SELECT * FROM expense_items "
+            "WHERE deleted_at IS NULL AND organization_id = $1",
+            org_id,
+        )
+        expenses = [dict(row) for row in rows]
 
         monthly_run_rate = run_rate_cents(expenses, end_day)
         mtd_static = period_static_cents(expenses, start_day, end_day)
@@ -535,10 +553,114 @@ class BillingService:
             "active_expense_count": active_count,
             "twilio_configured": twilio_meta["configured"],
             "twilio_stale": twilio_meta["stale"],
+            "twilio_complete": twilio_meta.get("complete", True),
             "twilio_synced_at": twilio_meta["synced_at"],
             "meta_configured": meta_meta["configured"],
             "meta_stale": meta_meta["stale"],
+            "meta_complete": meta_meta.get("complete", True),
             "meta_synced_at": meta_meta["synced_at"],
+        }
+
+    async def _period_snapshot_status(
+        self,
+        kind: str,
+        start_day: date,
+        end_day: date,
+        refresh_snapshots: bool,
+    ) -> dict:
+        """Synchronize/verify snapshot coverage for an explicit report period.
+
+        Previous-calendar-month reports cover the complete requested range,
+        not a generic rolling freshness window: when refresh is allowed the
+        provider sync is called with the exact inclusive period bounds.
+        Completeness is true only after a successful full-range sync or when
+        the cached snapshot period demonstrably spans start_day..end_day.
+        """
+        integration = self._get_twilio() if kind == "twilio" else self._get_meta()
+        if integration is None or not integration.is_configured():
+            coverage = await self._read_period_coverage(kind, start_day, end_day)
+            return {
+                "configured": False,
+                "stale": False,
+                "synced_at": coverage["synced_at"],
+                "complete": True,
+            }
+
+        if refresh_snapshots:
+            try:
+                if kind == "twilio":
+                    result = await self.sync_twilio_usage(
+                        start_date=start_day, end_date=end_day
+                    )
+                else:
+                    result = await self.sync_meta_spend(
+                        start_date=start_day, end_date=end_day
+                    )
+                return {
+                    "configured": True,
+                    "stale": False,
+                    "synced_at": result["synced_at"],
+                    "complete": True,
+                }
+            except (
+                TwilioSyncError,
+                TwilioNotConfiguredError,
+                MetaSyncError,
+                MetaAdsNotConfiguredError,
+                MetaAdsError,
+            ) as exc:
+                logger.warning(
+                    "[WARNING] %s snapshot period sync failed for %s..%s; "
+                    "reporting stale/incomplete costs: %s",
+                    kind, start_day.isoformat(), end_day.isoformat(),
+                    type(exc).__name__,
+                )
+                coverage = await self._read_period_coverage(kind, start_day, end_day)
+                return {
+                    "configured": True,
+                    "stale": True,
+                    "synced_at": coverage["synced_at"],
+                    "complete": bool(coverage["complete"]),
+                }
+
+        coverage = await self._read_period_coverage(kind, start_day, end_day)
+        return {
+            "configured": True,
+            "stale": not coverage["complete"],
+            "synced_at": coverage["synced_at"],
+            "complete": bool(coverage["complete"]),
+        }
+
+    async def _read_period_coverage(
+        self, kind: str, start_day: date, end_day: date
+    ) -> dict:
+        """Read-only check that cached snapshots span the full period."""
+        if kind == "twilio":
+            rows = await self.db.fetch(
+                "SELECT usage_date, synced_at FROM twilio_usage_snapshots "
+                "WHERE usage_date >= $1 AND usage_date <= $2",
+                start_day.isoformat(), end_day.isoformat(),
+            )
+        else:
+            rows = await self.db.fetch(
+                "SELECT usage_date, synced_at FROM meta_ad_spend_snapshots "
+                "WHERE usage_date >= $1 AND usage_date <= $2",
+                start_day.isoformat(), end_day.isoformat(),
+            )
+        dates = [
+            str(row.get("usage_date"))[:10]
+            for row in rows
+            if row and row.get("usage_date")
+        ]
+        synced_values = [
+            str(row.get("synced_at"))
+            for row in rows
+            if row and row.get("synced_at")
+        ]
+        complete = bool(dates) and min(dates) <= start_day.isoformat() and max(dates) >= end_day.isoformat()
+        return {
+            "complete": complete,
+            "synced_at": max(synced_values) if synced_values else None,
         }
 
     async def _read_only_snapshot_status(
@@ -674,18 +796,32 @@ class BillingService:
             "daily": daily,
         }
 
-    async def sync_twilio_usage(self, days_back: int = SYNC_WINDOW_DAYS) -> dict:
+    async def sync_twilio_usage(
+        self,
+        days_back: int = SYNC_WINDOW_DAYS,
+        *,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> dict:
         """
         Pull daily usage records for every tracked category and upsert them
         into twilio_usage_snapshots. Idempotent: the (category, usage_date)
-        unique constraint makes re-syncs safe.
+        unique constraint makes re-syncs safe. An explicit inclusive
+        start_date/end_date range overrides the rolling days_back window.
         """
         twilio = self._get_twilio()
         if twilio is None or not twilio.is_configured():
             raise TwilioNotConfiguredError()
 
-        end = datetime.now(timezone.utc).date()
-        start = end - timedelta(days=days_back)
+        if start_date is not None or end_date is not None:
+            if start_date is None or end_date is None:
+                raise ValueError("start_date and end_date must be provided together.")
+            if end_date < start_date:
+                raise ValueError("end_date must be on or after start_date.")
+            start, end = start_date, end_date
+        else:
+            end = datetime.now(timezone.utc).date()
+            start = end - timedelta(days=days_back)
         synced_at = datetime.now(timezone.utc).isoformat()
 
         upserted = 0
@@ -725,6 +861,8 @@ class BillingService:
         return {
             "records_upserted": upserted,
             "synced_at": synced_at,
+            "period_start": start.isoformat(),
+            "period_end": end.isoformat(),
             "categories": list(TWILIO_USAGE_CATEGORIES),
         }
 
@@ -798,18 +936,32 @@ class BillingService:
             "daily": daily,
         }
 
-    async def sync_meta_spend(self, days_back: int = META_SYNC_WINDOW_DAYS) -> dict:
+    async def sync_meta_spend(
+        self,
+        days_back: int = META_SYNC_WINDOW_DAYS,
+        *,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> dict:
         """
         Pull daily account-level ad spend and upsert it into
         meta_ad_spend_snapshots. Idempotent: the (ad_account_id, usage_date)
-        unique constraint makes re-syncs safe.
+        unique constraint makes re-syncs safe. An explicit inclusive
+        start_date/end_date range overrides the rolling days_back window.
         """
         meta = self._get_meta()
         if meta is None or not meta.is_configured():
             raise MetaAdsNotConfiguredError()
 
-        end = datetime.now(timezone.utc).date()
-        start = end - timedelta(days=days_back)
+        if start_date is not None or end_date is not None:
+            if start_date is None or end_date is None:
+                raise ValueError("start_date and end_date must be provided together.")
+            if end_date < start_date:
+                raise ValueError("end_date must be on or after start_date.")
+            start, end = start_date, end_date
+        else:
+            end = datetime.now(timezone.utc).date()
+            start = end - timedelta(days=days_back)
         synced_at = datetime.now(timezone.utc).isoformat()
         account_path = meta.account_path()
 
@@ -860,6 +1012,8 @@ class BillingService:
             "records_upserted": upserted,
             "ad_account_id": account_path,
             "synced_at": synced_at,
+            "period_start": start.isoformat(),
+            "period_end": end.isoformat(),
         }
 
     async def _ensure_fresh_meta_snapshots(self) -> dict:

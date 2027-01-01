@@ -357,12 +357,36 @@ async def _build_monthly_financial_summary(
     assignments_monthly = int(raw.get("assignments_secured") or 0)
     closed_monthly = int(raw.get("deals_closed") or 0)
 
+    def platform_cost_display(prefix: str, amount_cents: int) -> str:
+        configured = bool(billing.get(f"{prefix}_configured", False))
+        complete = bool(billing.get(f"{prefix}_complete", True))
+        stale = bool(billing.get(f"{prefix}_stale", False))
+        if not configured:
+            return "Not configured"
+        if not complete:
+            return "Unavailable (incomplete snapshot coverage)"
+        if stale:
+            return f"{_fmt_dollars(amount_cents)} (stale - refresh failed)"
+        return _fmt_dollars(amount_cents)
+
+    cost_issues: list[str] = []
+    for prefix, label in (("twilio", "Twilio"), ("meta", "Meta")):
+        if not bool(billing.get(f"{prefix}_configured", False)):
+            continue
+        if not bool(billing.get(f"{prefix}_complete", True)):
+            cost_issues.append(f"{label} unavailable/incomplete")
+        elif bool(billing.get(f"{prefix}_stale", False)):
+            cost_issues.append(f"{label} stale")
+    total_display = _fmt_dollars(billing["mtd_total"])
+    if cost_issues:
+        total_display = f"{total_display} ({'; '.join(cost_issues)})"
+
     rows_html = f"""
     <tr style="background: #f5f5f5;"><td><strong>Monthly run rate (projected)</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(billing['monthly_run_rate']))}</td></tr>
     <tr><td><strong>Previous month static costs</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(billing['mtd_static']))}</td></tr>
-    <tr style="background: #f5f5f5;"><td><strong>Previous month Twilio usage</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(billing['mtd_twilio']))}</td></tr>
-    <tr><td><strong>Previous month Meta ad spend</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(billing['mtd_meta']))}</td></tr>
-    <tr style="background: #f5f5f5;"><td><strong>Previous month total costs</strong></td><td style="text-align:right; font-weight:bold;">{html.escape(_fmt_dollars(billing['mtd_total']))}</td></tr>
+    <tr style="background: #f5f5f5;"><td><strong>Previous month Twilio usage</strong></td><td style="text-align:right;">{html.escape(platform_cost_display('twilio', billing['mtd_twilio']))}</td></tr>
+    <tr><td><strong>Previous month Meta ad spend</strong></td><td style="text-align:right;">{html.escape(platform_cost_display('meta', billing['mtd_meta']))}</td></tr>
+    <tr style="background: #f5f5f5;"><td><strong>Previous month total costs</strong></td><td style="text-align:right; font-weight:bold;">{html.escape(total_display)}</td></tr>
     <tr><td><strong>Active expense items</strong></td><td style="text-align:right;">{billing['active_expense_count']}</td></tr>
     <tr style="background: #f5f5f5;"><td><strong>Offers submitted last month</strong></td><td style="text-align:right;">{offers_monthly}</td></tr>
     <tr><td><strong>Acquisition contracts secured last month</strong></td><td style="text-align:right;">{contracts_monthly}</td></tr>
@@ -389,7 +413,7 @@ async def _build_monthly_financial_summary(
 </tbody>
 </table>
 <p style="color: #888; font-size: 12px; margin-top: 16px;">
-Acquisition contract value is purchase price, not revenue. Actual assignment fees, funds received, outstanding fees and gross profit are shown only where recorded; unknown values are not coerced to zero. ROI/ROAS is not calculated until authoritative campaign-level costs are available. Twilio and Meta figures come from the last synced usage snapshot and appear only in the primary Driven By Assets organization's report.
+Acquisition contract value is purchase price, not revenue. Actual assignment fees, funds received, outstanding fees and gross profit are shown only where recorded; unknown values are not coerced to zero. ROI/ROAS is not calculated until authoritative campaign-level costs are available. Twilio and Meta figures are synchronized for the complete previous calendar month and appear only in the primary Driven By Assets organization's report; unavailable, incomplete or stale provider costs are labeled explicitly and totals containing them are not authoritative for the missing provider component.
 </p>
 </body>
 </html>"""
@@ -550,6 +574,8 @@ async def dispatch_report(
         "orgs_skipped": 0,
         "emails_sent": 0,
         "emails_would_send": 0,
+        "emails_skipped_unauthorized": 0,
+        "notifications_skipped_unauthorized": 0,
         "failures": [],
         "dry_run": dry_run,
     }
@@ -632,8 +658,29 @@ async def dispatch_report(
 
         if pending_notifications:
             for payload in pending_notifications:
+                live_subscription = await service.resolve_delivery(org_id, report_type)
+                if live_subscription is None or set(live_subscription.get("recipients") or []) != set(recipients):
+                    summary["notifications_skipped_unauthorized"] += 1
+                    break
+                payload_org = payload.get("organization_id")
+                if payload_org != org_id:
+                    summary["notifications_skipped_unauthorized"] += 1
+                    continue
+                eligible_ids = []
+                for recipient_id in payload.get("recipient_operator_ids") or []:
+                    if await service.is_live_eligible_notification_recipient(
+                        org_id, recipient_id
+                    ):
+                        eligible_ids.append(recipient_id)
+                if not eligible_ids:
+                    summary["notifications_skipped_unauthorized"] += 1
+                    continue
+                validated_payload = {
+                    **payload,
+                    "recipient_operator_ids": eligible_ids,
+                }
                 try:
-                    await NotificationService(db).emit(**payload)
+                    await NotificationService(db).emit(**validated_payload)
                 except Exception as exc:
                     logger.warning(
                         "followup.due emit failed for event %s: %s",
@@ -644,7 +691,19 @@ async def dispatch_report(
             resend = ResendService()
 
         sent = 0
-        for email in recipients:
+        planned_recipients = list(recipients)
+        planned_set = set(planned_recipients)
+        for email in planned_recipients:
+            # Revalidate live organization eligibility and current
+            # subscription/recipient membership immediately before each send.
+            fresh_delivery = await service.resolve_delivery(org_id, report_type)
+            if fresh_delivery is None:
+                summary["emails_skipped_unauthorized"] += 1
+                break
+            fresh_recipients = fresh_delivery.get("recipients") or []
+            if set(fresh_recipients) != planned_set or email not in fresh_recipients:
+                summary["emails_skipped_unauthorized"] += 1
+                break
             # Internal report mail: validate the internal address only; it is
             # not marketing outreach to a lead/buyer and is not subject to
             # recipient marketing suppression.
@@ -667,6 +726,16 @@ async def dispatch_report(
                     "error": decision.detail,
                 })
                 continue
+            # Revalidate one last time immediately before the provider call
+            # (eligibility evaluation may itself yield).
+            final_delivery = await service.resolve_delivery(org_id, report_type)
+            if (
+                final_delivery is None
+                or set(final_delivery.get("recipients") or []) != planned_set
+                or email not in (final_delivery.get("recipients") or [])
+            ):
+                summary["emails_skipped_unauthorized"] += 1
+                break
             try:
                 await resend.send_html(
                     to_email=email,

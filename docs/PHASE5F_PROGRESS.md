@@ -1,5 +1,51 @@
 # Phase 5F - Progress
 
+## Phase 5F.1B.4 - Integrity Correction (Concurrency, Previous-Month Completeness, Delivery-Time Authorization)
+
+Status: narrowly bounded correction on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120); frontend unchanged at `262a4b7d9ae3b8e96d28142469d4bffefdec1c48`; migration head remains **122** (no new migration, no new queue); both PRs open/unmerged; no production workflow executed, no real email delivery, no production access.
+
+### Confirmed findings and corrections
+
+#### A. Report concurrency normalization
+- Finding: `.github/workflows/reports.yml` used `github.event.schedule` (cron expression) for scheduled runs and `github.event.inputs.report_type` for manual runs, so a manual execution and the scheduled execution of the same report type could overlap.
+- Correction: workflow-level concurrency group is now `email-reports-${{ (workflow_dispatch && report_type) || (cron monthly -> monthly_financial_summary) || (cron weekly -> weekly_team_performance) || 'daily_briefing' }}`. Manual and scheduled runs of the same report type share one canonical group; different report types retain independent groups. `cancel-in-progress: false` preserved.
+- Sequential rerun deduplication (`report_subscriptions.last_sent_at` vs fixed schedule delivery window) is unchanged and covered by existing + new dispatch tests.
+- No delivery queue, schema change, or exactly-once claim introduced.
+
+#### B. Previous-month financial completeness
+- Finding: explicit previous-calendar-month summaries called the generic rolling `_ensure_fresh_*` path (30-day Twilio/Meta sync window and generic recent-snapshot freshness), which could omit early-month snapshots for a 31-day month and could serve generic recent cache on delayed execution without proving coverage of the requested month.
+- Correction in `billing/service.py`:
+  - Explicit-period summaries (`period_start`/`period_end`) synchronize Twilio/Meta with the exact inclusive requested period bounds, regardless of generic freshness, via explicit `start_date`/`end_date` parameters on `sync_twilio_usage` and `sync_meta_spend`.
+  - After sync/failure/dry-run, period coverage is verified from cached snapshots spanning `start_day..end_day`; summary exposes `twilio_complete` / `meta_complete` alongside existing `*_stale`/`*_configured` fields.
+  - On refresh failure with incomplete coverage: `stale=True`, `complete=False`; cached subset remains visible in API data but monthly email labels the provider cost `Unavailable (incomplete snapshot coverage)` and marks the total `(Twilio unavailable/incomplete)` / `(Meta unavailable/incomplete)` or `(stale - refresh failed)` instead of presenting it as authoritative.
+  - Manual billing CSV includes Twilio/Meta snapshot status rows (`Not configured`, `Unavailable (incomplete snapshot coverage)`, `Stale (refresh failed)`, `Complete`).
+  - Ordinary MTD billing behavior, unconfigured/mock mode, primary-organization-only platform cost visibility and mutation-free dry runs (`refresh_snapshots=False` makes no provider calls) are preserved. No provider idempotency/exactly-once claim added.
+
+#### C. Delivery-time authorization
+- Finding: dispatch revalidated before generation and once before entering the delivery phase, but did not revalidate organization/subscription/recipient membership immediately before each provider send; pending follow-up notifications were emitted without a final live organization/operator check.
+- Correction:
+  - Each provider send now calls `ReportsService.resolve_delivery` immediately before the send (and again after communication eligibility evaluation). If the organization becomes ineligible, subscription disabled/deleted, or recipient membership changes/removed during execution, subsequent sends stop (`emails_skipped_unauthorized` recorded); sends already accepted by the provider are not withdrawn.
+  - Pending follow-up notifications are validated immediately before emission: subscription/org delivery eligibility is rechecked, payload organization must match the report organization, and each recipient is checked through canonical live org/operator eligibility (`auth.service.load_eligible_operator_organization`, demo/training org exclusion, same organization, `is_active=1`, `deleted_at IS NULL`, and `core.training.is_training_restricted`). Stale cross-organization or restricted-operator notifications are skipped (`notifications_skipped_unauthorized`).
+  - Already-accepted sends cannot be withdrawn and no elaborate exactly-once mechanism added; delivery remains at-least-once under concurrent/crash races.
+
+### Changed files (this correction)
+- `.github/workflows/reports.yml`
+- `billing/service.py`, `billing/schemas.py`, `billing/report.py`
+- `reports/service.py`, `reports/tasks.py`
+- `test_reports.py`, `test_billing.py`, `test_phase5f_report_isolation_db.py`
+- `docs/PHASE5F_PROGRESS.md`
+
+### Targeted verification (local)
+- Backend targeted suites (`test_reports.py`, `test_billing.py`, `test_phase5f_report_isolation_db.py`, `test_phase5f_authorization_db.py`): **93 passed** against local `testdb` / `.env.test`.
+  - New coverage: 28/29/30/31-day month exact sync bounds; missing early-month snapshot detection; delayed execution fully covering previous month; dry-run no provider calls; monthly email incomplete/stale labeling; pre-send revalidation stopping on recipient removal / disabled subscription / ineligible org; pending notification live operator eligibility mutations (inactive, cross-org, training-restricted) mocked and real PostgreSQL; workflow concurrency group normalization.
+- Focused Semgrep CLI (`p/owasp-top-ten` + `p/python`) on modified production files: **0 findings**.
+- Migration head unchanged **122**; frontend and local QA data/.env.test preserved; no production workflow executed; no real communications.
+
+### Remaining delivery limitations
+- A send already accepted by Resend before a mid-execution authorization change is not withdrawn (provider wrapper has no cancellation/idempotency key); concurrent runs or crash after provider acceptance before timestamp update may duplicate. Ordinary sequential reruns of a completed reporting period are suppressed via `last_sent_at` and the fixed schedule window.
+- Previous-month platform costs are only authoritative when the full requested period was successfully synchronized or cached snapshots demonstrably span it; incomplete/stale data is explicitly labeled and withheld from authoritative display, but existing cached/partial snapshot rows are not rewritten or backfilled.
+- Unconfigured Twilio/Meta credentials remain mock-mode/not configured (no network sync); no historical ownership/attribution backfill is performed.
+
 ## Phase 5F.1B.4 - Scheduled Report Organization Isolation
 
 Status: implemented on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120); frontend change on `feat/phase5f-organization-cleanup` (existing draft PR #121); migration head remains **122** (no new migration required); both PRs left open/unmerged; no production reporting workflow executed, no real email delivery, no production access.
