@@ -41,8 +41,16 @@ Docs:
 - New `test_phase5f_governance_integrity_db.py`: **8 passed** against local PostgreSQL `testdb` at head 122 (protected unsubscribe/SMS STOP/all/marketing transitions, admin write non-downgrade/expiry clearing, concurrent creation/promotion/revocation, owner re-designation delegation isolation, admin reactivation/delegate suspension/identity changes, training/org eligibility suspension, transactional authorization concurrency, actor/target organization audit + immutable revocation evidence + no raw PII).
 - Directly affected local suites: governance/authorization unit/PostgreSQL (`test_phase5f_authorization.py`, `test_phase5f_global_governance.py`, `test_communication_eligibility.py`, `test_phase5f_global_governance_db.py`, `test_phase5f_authorization_db.py`) and communication/SMS/buyers/marketing affected suites passed; migration fresh and 120→122 / 121→122 upgrade verified on disposable databases (dropped afterward).
 - Local `testdb` upgraded additively to head **122**; `.env.test`, feature flags, mocked integrations and existing QA data preserved; test-created artifacts removed.
-- Focused Semgrep on modified production files: recorded in delivery/CI summary below.
-- Final CI status for the exact pushed final SHA is recorded at delivery; mandatory PostgreSQL gate must execute without forbidden skips.
+- Focused Semgrep CLI (`p/owasp-top-ten`, 152 rules) on the 9 modified production files (`db/migrations/122_phase5f_governance_integrity.py`, `communications/eligibility.py`, `communications/service.py`, `communications/schemas.py`, `governance/authority.py`, `governance/service.py`, `governance/audit.py`, `governance/schemas.py`, `scripts/ci_prepare_test_database.py`): **0 findings**.
+- Final CI status for the exact pushed final SHA is recorded below; mandatory PostgreSQL gate executed without forbidden skips.
+
+### CI evidence (implementation commit)
+
+- Backend branch `feat/phase5f-organization-cleanup`, existing draft PR: https://github.com/korybecker/DBA-Systems-Backend/pull/120 (not merged).
+- Implementation commit: `b9f53fd0d90c5fd348c2907b84e5bf939f0a7d76`
+- CI run: https://github.com/korybecker/DBA-Systems-Backend/actions/runs/53180770764
+- Results: `unit-tests` **1222 passed / 293 skipped** (including 8 new governance integrity DB regressions skipped by design in unit-only mode); `test` **1513 passed / 2 skipped** (only sibling frontend clone absent); bootstrap verified `migrations=122 head=122` fresh and 110→122 upgrade; mandatory PostgreSQL integration gate `collected=282 executed_passed=282 executed_failed=0 skipped=0 forbidden_db_skips=0`.
+- Both required checks completed successfully at the exact pushed implementation SHA. A docs-only follow-up commit records this evidence and is verified at the final pushed documentation HEAD.
 
 ### Remaining limitations
 
