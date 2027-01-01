@@ -37,8 +37,9 @@ Docs:
 ### CI evidence
 
 - Backend branch `feat/phase5f-organization-cleanup`, existing draft PR: https://github.com/korybecker/DBA-Systems-Backend/pull/120 (stacked; not merged).
-- Implementation commit: `PENDING_CI`
-- CI run: `PENDING_CI`
+- Implementation commit: `51a15b7869281e4580308c7e4738dedb292b5706`
+- CI run: https://github.com/korybecker/DBA-Systems-Backend/actions/runs/53098841168
+- Results: `unit-tests` **1218 passed / 276 skipped**; `test` **1492 passed / 2 skipped**; mandatory PostgreSQL integration gate `collected=265 executed_passed=265 executed_failed=0 skipped=0 forbidden_db_skips=0`; bootstrap and gate verified `migrations=120 head=120`.
 
 ## Phase 5F.1B.2 — Independent-Review Correction Pass
 
