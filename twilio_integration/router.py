@@ -12,7 +12,13 @@ from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, Query, status
 
-from auth.service import AuthService
+from auth.service import (
+    AuthService,
+    OrganizationPendingError,
+    OrganizationRequiredError,
+    load_eligible_operator_organization,
+)
+from core.authorization import ORG_PENDING_ERROR_TYPE, ORG_REQUIRED_ERROR_TYPE
 from core.demo import DEMO_ORG_ID
 from core.deps import (
     ROLE_ADMIN,
@@ -831,6 +837,35 @@ async def get_recording_audio(
                 detail="Account is inactive or no longer exists.",
                 instance=f"/api/twilio/recordings/{recording_sid}/audio",
             ),
+        )
+    # Phase 5F.1A: this alternate token entry point must enforce the same
+    # fail-closed live organization boundary as core.deps.get_current_user.
+    recording_instance = f"/api/twilio/recordings/{recording_sid}/audio"
+    try:
+        await load_eligible_operator_organization(
+            db, operator_row.get("organization_id")
+        )
+    except OrganizationRequiredError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type=ORG_REQUIRED_ERROR_TYPE,
+                title="Organization Assignment Required",
+                detail="This account is not assigned to an active organization.",
+                instance=recording_instance,
+            ),
+        )
+    except OrganizationPendingError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type=ORG_PENDING_ERROR_TYPE,
+                title="Organization Pending Activation",
+                detail="Organization pending activation",
+                instance=recording_instance,
+            ) | {"organization_name": exc.organization_name},
         )
     identity = {
         "operator_id": operator_row["id"],

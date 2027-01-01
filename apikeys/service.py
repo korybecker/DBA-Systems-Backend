@@ -160,9 +160,12 @@ class ApiKeysService:
             """
             SELECT k.id AS key_id, k.scopes,
                    o.id AS operator_id, o.username, o.role, o.organization_id,
-                   o.is_active
+                   o.is_active,
+                   org.id AS organization_exists_id,
+                   org.is_approved AS organization_is_approved
             FROM operator_api_keys k
             JOIN operators o ON o.id = k.operator_id
+            LEFT JOIN organizations org ON org.id = o.organization_id
             WHERE k.key_hash = $1
               AND k.revoked_at IS NULL
               AND o.deleted_at IS NULL
@@ -170,6 +173,14 @@ class ApiKeysService:
             key_hash,
         )
         if not row or not row["is_active"]:
+            return None
+        # Phase 5F.1A: machine identities fail closed when the key operator
+        # has no live, approved organization (same boundary as user sessions).
+        if (
+            not str(row["organization_id"] or "").strip()
+            or not row.get("organization_exists_id")
+            or not row.get("organization_is_approved")
+        ):
             return None
 
         # Defensive parse at the storage boundary; an unparseable scopes

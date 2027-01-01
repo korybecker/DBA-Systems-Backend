@@ -231,7 +231,12 @@ class CommunicationService:
         targets produce global suppressions (organization_id NULL) so every
         tenant observing the shared buyer honors the opt-out.
         """
-        actor_org = actor.get("organization_id")
+        actor_org = str(actor.get("organization_id") or "").strip()
+        if not actor_org:
+            raise CommunicationGovernanceError(
+                403, f"{ERROR_BASE}/forbidden", "Forbidden",
+                "An organization-scoped administrator is required to manage suppressions.",
+            )
         kind = normalize_entity_type(entity_type)
         target_id = str(entity_id) if entity_id else None
         entity_row = None
@@ -329,7 +334,12 @@ class CommunicationService:
         }
 
     async def revoke_suppression(self, actor: dict, suppression_id: str) -> dict:
-        """Revoke a suppression row while enforcing organization ownership."""
+        """Revoke a suppression row while enforcing organization ownership.
+
+        Phase 5F.1A: revoked records remain preserved for audit. Organization
+        admins may only revoke their own org's suppression; global/shared
+        suppressions fail closed until explicit global authority exists.
+        """
         row = await self.db.fetchrow(
             "SELECT id, organization_id, revoked_at FROM communication_suppressions WHERE id = $1",
             suppression_id,
@@ -340,15 +350,22 @@ class CommunicationService:
                 "Suppression not found.",
             )
         row = dict(row)
-        actor_org = actor.get("organization_id")
+        actor_org = str(actor.get("organization_id") or "").strip()
         row_org = row.get("organization_id")
+        if not actor_org:
+            raise CommunicationGovernanceError(
+                403, f"{ERROR_BASE}/forbidden", "Forbidden",
+                "An organization-scoped administrator is required to revoke a suppression.",
+            )
         if row_org is None:
-            if actor_org is not None:
-                raise CommunicationGovernanceError(
-                    403, f"{ERROR_BASE}/forbidden", "Forbidden",
-                    "Global suppressions can only be managed by a platform administrator.",
-                )
-        elif actor_org != row_org and actor_org is not None:
+            # Phase 5F.1A: global suppressions remain enforced but revoking a
+            # shared/global record requires explicit global authority that is
+            # not yet representable (deferred to 5F.1B capability schema).
+            raise CommunicationGovernanceError(
+                403, f"{ERROR_BASE}/forbidden", "Forbidden",
+                "Global suppressions require explicit global administration authority.",
+            )
+        if actor_org != row_org:
             raise CommunicationGovernanceError(
                 404, f"{ERROR_BASE}/not-found", "Resource Not Found",
                 "Suppression not found.",

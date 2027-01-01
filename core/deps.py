@@ -42,7 +42,13 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer
 import asyncpg
 
-from auth.service import AuthService
+from auth.service import (
+    AuthService,
+    OrganizationPendingError,
+    OrganizationRequiredError,
+    load_eligible_operator_organization,
+)
+from core.authorization import ORG_PENDING_ERROR_TYPE, ORG_REQUIRED_ERROR_TYPE
 from core.demo import DEMO_ORG_ID
 from core.training import (
     TRAINING_ALLOWED_EXACT_PATHS,
@@ -81,6 +87,47 @@ class Role(str, Enum):
 def get_db(request: Request) -> asyncpg.Pool:
     """Get the database pool from app state."""
     return request.app.state.db
+
+
+def _organization_required_http(request: Request) -> HTTPException:
+    """Controlled 403 for an authenticated identity without valid org scope."""
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={
+            "type": ORG_REQUIRED_ERROR_TYPE,
+            "title": "Organization Assignment Required",
+            "status": 403,
+            "detail": "This account is not assigned to an active organization.",
+            "instance": request.url.path,
+        },
+    )
+
+
+def _organization_pending_http(request: Request, organization_name: Optional[str] = None) -> HTTPException:
+    """Controlled 403 for an authenticated identity in an unapproved org."""
+    detail: dict = {
+        "type": ORG_PENDING_ERROR_TYPE,
+        "title": "Organization Pending Activation",
+        "status": 403,
+        "detail": "Organization pending activation",
+        "instance": request.url.path,
+    }
+    if organization_name:
+        detail["organization_name"] = organization_name
+    return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
+
+def _require_organization_identity(current_user: dict, request: Request) -> str:
+    """Defense-in-depth org-scope gate for role/domain dependencies.
+
+    get_current_user already fails closed on missing/invalid organizations;
+    this also protects alternate identities injected directly into a
+    dependency override and ensures role-only checks carry a real org scope.
+    """
+    org_id = str(current_user.get("organization_id") or "").strip()
+    if not org_id:
+        raise _organization_required_http(request)
+    return org_id
 
 
 async def get_current_user(request: Request) -> dict:
@@ -160,6 +207,18 @@ async def get_current_user(request: Request) -> dict:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    # Phase 5F.1A fail-closed identity boundary: validate the live
+    # organization ownership (not token claims). Missing, dangling, or
+    # unapproved organizations cannot access protected surfaces.
+    try:
+        organization = await load_eligible_operator_organization(
+            db, operator["organization_id"]
+        )
+    except OrganizationRequiredError:
+        raise _organization_required_http(request)
+    except OrganizationPendingError as exc:
+        raise _organization_pending_http(request, exc.organization_name)
+
     training_required = bool(operator.get("training_required", 0))
     training_qualified_at = operator.get("training_qualified_at")
     training_requalification_required = bool(
@@ -216,8 +275,8 @@ async def get_current_user(request: Request) -> dict:
         # from outbound side effects (require_not_demo). The seeded demo org id
         # is canonical; organization_is_demo allows fakes/rows that carry the
         # flag explicitly without requiring a join in the hot auth query.
-        "is_demo": bool(operator.get("organization_is_demo", 0))
-        or operator.get("organization_id") == DEMO_ORG_ID,
+        "is_demo": bool(organization.get("is_demo", 0))
+        or organization.get("id") == DEMO_ORG_ID,
     }
 
     if training_restricted:
@@ -286,8 +345,10 @@ async def require_admin(
 ) -> dict:
     """
     Dependency that restricts an endpoint to admin-role operators.
-    Raises 403 (RFC 7807) for authenticated non-admin users.
+    Raises 403 (RFC 7807) for authenticated non-admin users and for identities
+    without a valid organization scope (no platform-admin bypass exists).
     """
+    _require_organization_identity(current_user, request)
     if current_user.get("role") != ROLE_ADMIN:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -310,6 +371,7 @@ async def require_manager_or_admin(
     Dependency that restricts an endpoint to admin or manager roles (the
     team-leadership surfaces). Raises 403 (RFC 7807) for employees.
     """
+    _require_organization_identity(current_user, request)
     if current_user.get("role") not in (ROLE_ADMIN, ROLE_MANAGER):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -337,6 +399,7 @@ async def require_not_demo(
     sends, buyer blasts, external sourcing jobs, API-key minting — must be
     blocked. Raises 403 (RFC 7807) with a dedicated demo-restricted type.
     """
+    _require_organization_identity(current_user, request)
     if current_user.get("is_demo"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -381,7 +444,13 @@ async def get_scoped_operator_ids(current_user: dict, db) -> Optional[list[str]]
     logs and stage-history tables store the JWT `sub` (username) in their
     operator_id columns, so callers translate ids -> usernames (via a
     `username IN (SELECT ... WHERE id = ANY($n))` subquery) when filtering.
+
+    Phase 5F.1A: an admin identity with a missing organization no longer gets
+    unrestricted scope; the helper fails closed with an empty operator list.
     """
+    org_id = str(current_user.get("organization_id") or "").strip()
+    if not org_id:
+        return []
     role = current_user.get("role")
     if role == ROLE_ADMIN:
         return None
@@ -392,10 +461,10 @@ async def get_scoped_operator_ids(current_user: dict, db) -> Optional[list[str]]
             """
             SELECT id FROM operators
             WHERE manager_id = $1 AND deleted_at IS NULL AND is_active = 1
-              AND ($2::TEXT IS NULL OR organization_id = $2)
+              AND organization_id = $2
             """,
             operator_id,
-            current_user.get("organization_id"),
+            org_id,
         )
         return [operator_id] + [row["id"] for row in rows]
 
@@ -450,6 +519,7 @@ def _require_scope(
     require_agent_access. Admins bypass scope checks (matching the
     list-claiming rule); every other role needs its scope flag set.
     """
+    _require_organization_identity(current_user, request)
     if current_user.get("role") == ROLE_ADMIN:
         return current_user
     # Isolated training sandbox: training-restricted employees may explore

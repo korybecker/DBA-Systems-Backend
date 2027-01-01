@@ -76,15 +76,21 @@ class MockDB:
     def __init__(self):
         self.operators = {}   # id -> row
         self.call_logs = {}   # call_sid -> row
+        self.organizations = {
+            "org-1": {
+                "id": "org-1", "name": "Driven By Assets",
+                "is_approved": 1, "is_demo": 0,
+            },
+        }
 
     def add_operator(self, op_id, username, role="admin", active=1,
-                     prospect=1, agent=1, buyer=0):
+                     prospect=1, agent=1, buyer=0, org_id="org-1"):
         self.operators[op_id] = {
             "id": op_id, "username": username,
             "password_hash": _hash("Password123!"),
             "created_at": _now(), "deleted_at": None,
             "email": f"{username}@example.com", "first_name": "Test",
-            "last_name": "User", "role": role, "organization_id": None,
+            "last_name": "User", "role": role, "organization_id": org_id,
             "is_active": active, "prospect_dialer_access": prospect,
             "agent_dialer_access": agent, "buyer_dialer_access": buyer,
             "manager_id": None,
@@ -101,10 +107,15 @@ class MockDB:
                 ident = (params[0] or "").lower()
                 if op["username"].lower() == ident or (op.get("email") or "").lower() == ident:
                     row = dict(op)
-                    row["organization_name"] = None
-                    row["organization_is_approved"] = None
+                    org = self.organizations.get(op.get("organization_id")) or {}
+                    row["organization_name"] = org.get("name")
+                    row["organization_is_approved"] = org.get("is_approved")
                     return row
             return None
+        # core.deps.get_current_user live organization eligibility
+        if "COALESCE(is_demo, 0) AS is_demo FROM organizations WHERE id = $1" in q:
+            org = self.organizations.get(params[0])
+            return dict(org) if org else None
         # core.deps.get_current_user live operator load
         if "FROM operators" in q and "LOWER(username)" in q:
             for op in self.operators.values():

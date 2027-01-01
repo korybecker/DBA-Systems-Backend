@@ -112,6 +112,14 @@ class _OperatorDB:
 
     async def fetchrow(self, query, *params):
         self.queries.append(" ".join(query.split()))
+        if "FROM organizations" in query:
+            org_id = params[0] if params else self.row.get("organization_id")
+            return {
+                "id": org_id,
+                "name": "Demo Sandbox" if org_id == DEMO_ORG_ID else "Organization",
+                "is_approved": 1,
+                "is_demo": 1 if org_id == DEMO_ORG_ID else 0,
+            }
         return self.row
 
 
@@ -255,6 +263,11 @@ def test_demo_cannot_stream_twilio_recordings():
 
     class _OpDB:
         async def fetchrow(self, query, *params):
+            if "FROM organizations" in query:
+                return {
+                    "id": DEMO_ORG_ID, "name": "Demo Sandbox",
+                    "is_approved": 1, "is_demo": 1,
+                }
             return {
                 "id": "op-demo",
                 "username": DEMO_USERNAME,

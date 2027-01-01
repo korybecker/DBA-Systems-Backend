@@ -88,6 +88,41 @@ class OrganizationPendingError(Exception):
         self.organization_name = organization_name
 
 
+class OrganizationRequiredError(Exception):
+    """Raised when an authenticated operator has no valid organization ownership."""
+
+    def __init__(self, detail: Optional[str] = None):
+        self.detail = detail or "This account is not assigned to an active organization."
+        super().__init__(self.detail)
+
+
+async def load_eligible_operator_organization(db, organization_id: Optional[str]) -> dict:
+    """Load the live organization for an operator and fail closed if ineligible.
+
+    Phase 5F.1A: authenticated identity must be backed by an existing, approved
+    organization row. Missing/NULL/blank ids and unresolved organization rows
+    raise OrganizationRequiredError; unapproved organizations raise
+    OrganizationPendingError (preserving the existing org-pending contract).
+    """
+    org_id = str(organization_id).strip() if organization_id is not None else ""
+    if not org_id:
+        raise OrganizationRequiredError()
+    row = await db.fetchrow(
+        """
+        SELECT id, name, is_approved, COALESCE(is_demo, 0) AS is_demo
+        FROM organizations
+        WHERE id = $1
+        """,
+        org_id,
+    )
+    if not row:
+        raise OrganizationRequiredError()
+    org = dict(row)
+    if not org.get("is_approved"):
+        raise OrganizationPendingError(org.get("name"))
+    return org
+
+
 class AuthService:
     """Service class for authentication operations."""
 
@@ -166,7 +201,16 @@ class AuthService:
             logger.warning("LOGIN BLOCKED: operator %s is deactivated", operator["id"])
             raise AccountDeactivatedError()
 
-        if operator.get("organization_id") and not operator.get("organization_is_approved", 1):
+        # Phase 5F.1A fail-closed identity boundary: a missing/NULL/blank
+        # organization, or a dangling organization_id with no matching row,
+        # can never authenticate as an unscoped operator.
+        if not str(operator.get("organization_id") or "").strip():
+            logger.warning("LOGIN BLOCKED: operator %s has no organization assignment", operator["id"])
+            raise OrganizationRequiredError()
+        if operator.get("organization_name") is None:
+            logger.warning("LOGIN BLOCKED: operator %s organization no longer exists", operator["id"])
+            raise OrganizationRequiredError()
+        if not operator.get("organization_is_approved"):
             logger.warning("LOGIN BLOCKED: operator %s org pending activation", operator["id"])
             raise OrganizationPendingError(operator.get("organization_name"))
 
@@ -202,21 +246,43 @@ class AuthService:
         )
         return dict(row) if row else None
 
+    @staticmethod
+    def require_profile_organization(profile: dict) -> dict:
+        """Fail closed when an /auth/me profile lacks a valid organization.
+
+        The profile query LEFT JOINs organizations: a missing row leaves
+        organization_is_approved NULL, an unapproved org is 0, and a missing
+        assignment leaves organization_id empty.
+        """
+        org_id = str(profile.get("organization_id") or "").strip()
+        if not org_id or profile.get("organization_is_approved") is None:
+            raise OrganizationRequiredError()
+        if not profile.get("organization_is_approved"):
+            raise OrganizationPendingError(profile.get("organization_name"))
+        return profile
+
     async def list_org_operators(self, organization_id: Optional[str]) -> list[dict]:
         """Active operators in the caller's org for appointment assignment and
-        team calendar filters. Names only — no auth/scope fields."""
+        team calendar filters. Names only — no auth/scope fields.
+
+        Phase 5F.1A: a missing organization argument is never treated as
+        unrestricted access to every organization's operators.
+        """
+        from core.authorization import require_organization_id
+
+        scoped_org = require_organization_id(organization_id, context="list_org_operators")
         rows = await self.db.fetch(
             """
             SELECT id, username, first_name, last_name, role, manager_id
             FROM operators
             WHERE deleted_at IS NULL AND is_active = 1
-              AND ($1::TEXT IS NULL OR organization_id = $1)
+              AND organization_id = $1
             ORDER BY COALESCE(
                 NULLIF(TRIM(COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')), ''),
                 username
             ) ASC
             """,
-            organization_id,
+            scoped_org,
         )
         operators = []
         for row in rows:

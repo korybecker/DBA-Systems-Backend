@@ -220,6 +220,17 @@ class MockDB:
                     return self._op_with_org(op)
             return None
         # get_current_user (core deps): live operator reload
+        # Phase 5F.1A: live organization eligibility lookup
+        if "COALESCE(is_demo, 0) AS is_demo FROM organizations WHERE id = $1" in q:
+            org = getattr(self, "organizations", {}).get(params[0]) if params else None
+            if org is not None:
+                return {
+                    "id": org.get("id", params[0]),
+                    "name": org.get("name", "Organization"),
+                    "is_approved": org.get("is_approved", 1),
+                    "is_demo": org.get("is_demo", 0),
+                }
+            return {"id": params[0], "name": "Organization", "is_approved": 1, "is_demo": 0}
         if "FROM operators WHERE LOWER(username)" in q:
             for op in self.operators.values():
                 if op["deleted_at"] is None and op["username"].lower() == (params[0] or "").lower():
@@ -992,16 +1003,16 @@ def _settings_http_scenario():
     r = client.patch("/api/admin/settings", json={"call_recordings_enabled": False}, headers=emp_h)
     assert r.status_code == 403, r.text
 
-    # Org-less (platform) admin reads/writes the default org's row.
+    # Phase 5F.1A: an org-less (legacy platform) admin no longer reads or
+    # writes the default org's settings via the authenticated boundary.
     db.add_operator("plat-adm", "platadm", role="admin", org_id=None)
-    plat_h = _login_headers(client, "platadm")
-    r = client.get("/api/admin/settings", headers=plat_h)
-    assert r.status_code == 200, r.text
-    assert r.json() == expected
-
-    r = client.patch("/api/admin/settings", json={"call_recordings_enabled": False}, headers=plat_h)
-    assert r.status_code == 200, r.text
-    assert db.organizations[DEFAULT_ORG_ID]["call_recordings_enabled"] == 0
+    r = client.post(
+        "/api/auth/login",
+        json={"username": "platadm", "password": "Password123!"},
+    )
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"]["type"] == "https://dba-system.example.com/errors/org-required"
+    assert db.organizations.get(DEFAULT_ORG_ID, {}).get("call_recordings_enabled", 1) != 0
     return True
 
 

@@ -266,6 +266,8 @@ class RecordingDB:
 
     async def fetchrow(self, query, *params):
         q = " ".join(query.split())
+        if "COALESCE(is_demo, 0) AS is_demo FROM organizations WHERE id = $1" in q:
+            return {"id": params[0], "name": "Organization", "is_approved": 1, "is_demo": 0}
         if "FROM operators" in q and "LOWER(username)" in q:
             return self.operators.get(str(params[0]).lower())
         if "FROM call_logs WHERE recording_sid" in q:
