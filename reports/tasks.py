@@ -357,26 +357,57 @@ async def _build_monthly_financial_summary(
     assignments_monthly = int(raw.get("assignments_secured") or 0)
     closed_monthly = int(raw.get("deals_closed") or 0)
 
-    def platform_cost_display(prefix: str, amount_cents: int) -> str:
+    def provider_state(prefix: str) -> str:
+        status = billing.get(f"{prefix}_coverage_status")
+        if status:
+            return str(status)
         configured = bool(billing.get(f"{prefix}_configured", False))
-        complete = bool(billing.get(f"{prefix}_complete", True))
-        stale = bool(billing.get(f"{prefix}_stale", False))
         if not configured:
-            return "Not configured"
-        if not complete:
-            return "Unavailable (incomplete snapshot coverage)"
-        if stale:
+            return "unconfigured"
+        if not bool(billing.get(f"{prefix}_complete", True)):
+            return "missing"
+        if bool(billing.get(f"{prefix}_stale", False)):
+            return "stale"
+        return "complete"
+
+    def platform_cost_display(prefix: str, amount_cents: int) -> str:
+        status = provider_state(prefix)
+        if status == "complete":
+            return _fmt_dollars(amount_cents)
+        if status == "verified_zero":
+            return f"{_fmt_dollars(amount_cents)} (verified zero activity)"
+        if status == "stale":
             return f"{_fmt_dollars(amount_cents)} (stale - refresh failed)"
-        return _fmt_dollars(amount_cents)
+        if status == "missing":
+            return "Unavailable (missing verified coverage)"
+        if status == "unconfigured":
+            if amount_cents != 0:
+                return (
+                    f"{_fmt_dollars(amount_cents)} "
+                    "(unverified cached cost - provider not configured)"
+                )
+            return "Not configured"
+        if status == "not_applicable":
+            return "Not included for this organization"
+        return "Unavailable (missing verified coverage)"
 
     cost_issues: list[str] = []
     for prefix, label in (("twilio", "Twilio"), ("meta", "Meta")):
-        if not bool(billing.get(f"{prefix}_configured", False)):
+        status = provider_state(prefix)
+        amount = int(billing.get(f"mtd_{prefix}") or 0)
+        if status in ("complete", "verified_zero", "not_applicable"):
             continue
-        if not bool(billing.get(f"{prefix}_complete", True)):
-            cost_issues.append(f"{label} unavailable/incomplete")
-        elif bool(billing.get(f"{prefix}_stale", False)):
+        if status == "stale":
             cost_issues.append(f"{label} stale")
+        elif status == "missing":
+            cost_issues.append(f"{label} unavailable/missing verified coverage")
+        elif status == "unconfigured":
+            if amount != 0:
+                cost_issues.append(
+                    f"{label} unverified cached cost (provider not configured)"
+                )
+        else:
+            cost_issues.append(f"{label} unavailable")
     total_display = _fmt_dollars(billing["mtd_total"])
     if cost_issues:
         total_display = f"{total_display} ({'; '.join(cost_issues)})"
@@ -413,7 +444,7 @@ async def _build_monthly_financial_summary(
 </tbody>
 </table>
 <p style="color: #888; font-size: 12px; margin-top: 16px;">
-Acquisition contract value is purchase price, not revenue. Actual assignment fees, funds received, outstanding fees and gross profit are shown only where recorded; unknown values are not coerced to zero. ROI/ROAS is not calculated until authoritative campaign-level costs are available. Twilio and Meta figures are synchronized for the complete previous calendar month and appear only in the primary Driven By Assets organization's report; unavailable, incomplete or stale provider costs are labeled explicitly and totals containing them are not authoritative for the missing provider component.
+Acquisition contract value is purchase price, not revenue. Actual assignment fees, funds received, outstanding fees and gross profit are shown only where recorded; unknown values are not coerced to zero. ROI/ROAS is not calculated until authoritative campaign-level costs are available. Twilio and Meta figures are synchronized for the complete previous calendar month and appear only in the primary Driven By Assets organization's report; verified zero activity, missing coverage, stale refresh failures and unconfigured cached costs are labeled explicitly and totals containing unverified, incomplete or stale provider components are not authoritative for those components.
 </p>
 </body>
 </html>"""

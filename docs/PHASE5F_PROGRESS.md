@@ -1,5 +1,54 @@
 # Phase 5F - Progress
 
+## Phase 5F.1B.4 - Final Billing Snapshot Integrity Correction
+
+Status: bounded correction on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120) from approved SHA `860121bd8ad87b62c6b7b7ce17a120dd0cdf2c4a`; frontend unchanged at `262a4b7d9ae3b8e96d28142469d4bffefdec1c48`; migration head now **123** (additive coverage evidence only); both PRs open/unmerged; no production access, real communications, workflow execution against production, merge or deploy.
+
+### Confirmed findings and corrections
+
+1. **Coverage inference from min/max snapshot dates was not proof of completeness.**
+   - `_read_period_coverage()` treated cached rows spanning the first and last date as covering the period, ignoring interior gaps and required Twilio categories / Meta accounts.
+   - Correction: explicit-period completeness is now verified from persisted `billing_snapshot_coverage` evidence for every required scope: all tracked Twilio categories (plus any cached category contributing in the period) and the configured Meta account (plus any cached account contributing in the period), with coverage rows whose verified range contains the requested inclusive period. Matching cache endpoints without coverage evidence now yields `coverage_status="missing"`, `complete=False`.
+2. **Successful synchronization did not reconcile stale cached rows omitted by the new provider response.**
+   - Correction: after a successful full-period provider response, `sync_twilio_usage` deletes cached rows for each tracked category in the exact period whose dates were not returned; `sync_meta_spend` deletes cached rows for the configured account in the exact period whose dates were not returned. Rows outside the exact period/category/account scope are preserved. Legitimate sparse responses (omitted zero-activity days) are not fabricated into zero rows; provider pagination remains in the existing provider helpers and coverage is recorded only after all pages/required scopes complete successfully.
+3. **Unconfigured providers could contribute cached costs to totals without qualification.**
+   - Correction: primary-organization platform costs now expose `twilio_coverage_status` / `meta_coverage_status` with authoritative states `complete`, `verified_zero`, `stale`, `missing`, `unconfigured`, `not_applicable` alongside `complete`/`stale`/`configured`. Unconfigured providers return `configured=False`, `complete=False`, `coverage_status="unconfigured"`; raw cached amounts remain available for backward-compatible API fields, but monthly email and billing CSV explicitly label them as unverified cached costs and qualify totals as non-authoritative for that component. Non-primary organizations remain `not_applicable` and never see platform costs.
+
+### Why persistent coverage metadata was necessary (migration 123)
+
+Additional persistent metadata was necessary before introducing a migration: with sparse provider responses, a verified zero-activity period, missing interior cache, and a previously verified period after a provider outage all look identical in snapshot rows alone, and dry runs must remain mutation-free while still reporting accurate completeness. In-memory state could not distinguish these across requests, restarts or later provider failures. Migration `123_billing_snapshot_coverage.py` adds one additive idempotent table keyed by `(provider, scope_key, period_start, period_end)` storing `verified_at` and observed `record_count`. No historical snapshot rows are backfilled or rewritten; pre-existing cache rows remain unverified (missing coverage) until a successful synchronization records evidence. Historical rows outside exact sync scope and prior coverage/evidence rows are preserved.
+
+### Coverage state behavior
+
+- `complete`: configured provider, verified full-period coverage, nonzero cost.
+- `verified_zero`: configured provider, verified full-period coverage, verified zero cost/activity (no fabricated rows).
+- `stale`: configured provider, previously verified full-period coverage retained after a failed refresh; cached cost shown with stale qualification.
+- `missing`: configured provider, no verified full-period coverage (interior gaps, partial categories/accounts, missing cache); cost is unavailable/not authoritative.
+- `unconfigured`: provider credentials are unset; cached historical cost is labeled unverified and totals are qualified.
+- `not_applicable`: non-primary organization (platform costs excluded by isolation).
+
+### Changed files (this correction)
+- `db/migrations/123_billing_snapshot_coverage.py` (new additive coverage evidence table)
+- `billing/service.py` (coverage evidence verification, exact-scope reconciliation, coverage states, unconfigured qualification, sparse/paginated provider support)
+- `billing/schemas.py` (coverage status fields)
+- `billing/report.py` (accurate CSV status and total qualification labels)
+- `reports/tasks.py` (accurate monthly email labels and unconfigured-stale-missing qualification)
+- `test_billing.py`, `test_reports.py` (focused regressions)
+- `docs/PHASE5F_PROGRESS.md`
+
+### Targeted verification (local)
+- Directly affected suites (`test_billing.py`, `test_reports.py`, `test_billing_seed.py`, `test_migration_runner.py`, `test_phase5f_report_isolation_db.py`): **106 passed** against local `testdb` / `.env.test`.
+- New focused regressions cover: missing interior coverage despite matching endpoints; legitimate zero-activity periods and sparse responses; successful refresh followed by provider failure; previously cached records omitted by a new response (including preserving out-of-scope rows); unconfigured providers with historical cached costs; accurate monthly email and CSV completeness/qualification labels for complete, verified-zero, stale, missing, unconfigured and not-applicable states.
+- Migration 123 applied idempotently to local `testdb` (verified columns and re-run safety).
+- Focused Semgrep CLI (`p/owasp-top-ten` + `p/python`) on modified production files: **0 findings**.
+- No frontend changes; local QA data/.env.test preserved; no full local suite or repository-wide Semgrep run; no production workflow executed.
+
+### Remaining delivery/data limitations
+- Existing snapshot rows created before migration 123 have no coverage evidence and are reported as missing/unverified until a successful full-period synchronization records coverage.
+- Raw API cached amounts remain present for backward compatibility when status is unconfigured/missing/stale; only qualified report/CSV rendering and coverage fields mark them non-authoritative. No unverified cached cost is relabeled as verified zero.
+- Coverage rows are retained per verified period/scope as evidence (small additive rows, no pruning added here); historical snapshot rows outside the exact synchronized scope are preserved and not backfilled.
+- Previously accepted A (concurrency) and C (delivery-time authorization) implementations are unchanged.
+
 ## Phase 5F.1B.4 - Integrity Correction (Concurrency, Previous-Month Completeness, Delivery-Time Authorization)
 
 Status: narrowly bounded correction on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120); frontend unchanged at `262a4b7d9ae3b8e96d28142469d4bffefdec1c48`; migration head remains **122** (no new migration, no new queue); both PRs open/unmerged; no production workflow executed, no real email delivery, no production access.

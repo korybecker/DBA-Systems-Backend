@@ -81,6 +81,7 @@ class MockDB:
         self.expenses = {}        # id -> row
         self.snapshots = {}       # (category, usage_date) -> row
         self.meta_snapshots = {}  # (ad_account_id, usage_date) -> row
+        self.coverage = {}        # (provider, scope_key, start, end) -> row
         self.history = []         # expense_item_history rows
 
     # ── seed helpers ────────────────────────────────────────────────────────
@@ -227,6 +228,12 @@ class MockDB:
             ]
             rows.sort(key=lambda r: (r["usage_date"], r["category"]), reverse=True)
             return rows
+        if "SELECT DISTINCT category FROM twilio_usage_snapshots" in q:
+            cats = sorted({
+                r["category"] for r in self.snapshots.values()
+                if params[0] <= r["usage_date"] <= params[1]
+            })
+            return [{"category": c} for c in cats]
         if "FROM meta_ad_spend_snapshots WHERE usage_date >=" in q:
             rows = [
                 dict(r) for r in self.meta_snapshots.values()
@@ -234,6 +241,26 @@ class MockDB:
             ]
             rows.sort(key=lambda r: r["usage_date"], reverse=True)
             return rows
+        if "SELECT DISTINCT ad_account_id FROM meta_ad_spend_snapshots" in q:
+            accts = sorted({
+                r["ad_account_id"] for r in self.meta_snapshots.values()
+                if params[0] <= r["usage_date"] <= params[1]
+            })
+            return [{"ad_account_id": a} for a in accts]
+        if "FROM billing_snapshot_coverage" in q:
+            provider, scopes, start, end = params[0], set(params[1]), params[2], params[3]
+            grouped = {}
+            for (prov, scope, pstart, pend), row in self.coverage.items():
+                if prov != provider or scope not in scopes:
+                    continue
+                if pstart <= start and pend >= end:
+                    existing = grouped.get(scope)
+                    if existing is None or row["verified_at"] > existing:
+                        grouped[scope] = row["verified_at"]
+            return [
+                {"scope_key": scope, "verified_at": verified_at}
+                for scope, verified_at in grouped.items()
+            ]
         raise AssertionError(f"Unexpected fetch: {q}")
 
     async def executemany(self, query, args_list):
@@ -301,6 +328,35 @@ class MockDB:
                     "usage_date": params[2], "spend_cents": params[3],
                     "currency": params[4], "synced_at": params[5],
                 }
+            return "INSERT 0 1"
+        if q.startswith("DELETE FROM twilio_usage_snapshots"):
+            category, start, end, keep_dates = params[0], params[1], params[2], set(params[3])
+            stale = [
+                key for key, row in self.snapshots.items()
+                if row["category"] == category
+                and start <= row["usage_date"] <= end
+                and row["usage_date"] not in keep_dates
+            ]
+            for key in stale:
+                del self.snapshots[key]
+            return f"DELETE {len(stale)}"
+        if q.startswith("DELETE FROM meta_ad_spend_snapshots"):
+            account, start, end, keep_dates = params[0], params[1], params[2], set(params[3])
+            stale = [
+                key for key, row in self.meta_snapshots.items()
+                if row["ad_account_id"] == account
+                and start <= row["usage_date"] <= end
+                and row["usage_date"] not in keep_dates
+            ]
+            for key in stale:
+                del self.meta_snapshots[key]
+            return f"DELETE {len(stale)}"
+        if q.startswith("INSERT INTO billing_snapshot_coverage"):
+            self.coverage[(params[0], params[1], params[2], params[3])] = {
+                "provider": params[0], "scope_key": params[1],
+                "period_start": params[2], "period_end": params[3],
+                "verified_at": params[4], "record_count": params[5],
+            }
             return "INSERT 0 1"
         if q.startswith("INSERT INTO expense_item_history"):
             # (id, expense_id, organization_id, action, snapshot, actor, changed_at)
@@ -1173,3 +1229,304 @@ def test_delayed_execution_syncs_previous_month_not_recent_window():
         assert summary["meta_stale"] is False
 
     asyncio.run(run())
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8. Phase 5F.1B.4 billing snapshot integrity correction — coverage evidence
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _all_category_snapshots(db, day, cents=100):
+    for cat in ("calls", "recordings", "recordingstorage", "phonenumbers"):
+        db.add_snapshot(cat, day, cents)
+
+
+def test_missing_interior_coverage_despite_matching_endpoints():
+    async def run():
+        primary = "org-driven-by-assets"
+        db = MockDB()
+        db.add_org(primary, "Driven By Assets")
+        # Endpoint dates match Jan 1 and Jan 31, but Jan 15 interior and all
+        # coverage evidence are missing.
+        for cat in ("calls", "recordings", "recordingstorage", "phonenumbers"):
+            db.add_snapshot(cat, "2026-01-01", 10)
+            db.add_snapshot(cat, "2026-01-31", 10)
+        db.add_meta_snapshot("act_123", "2026-01-01", 5)
+        db.add_meta_snapshot("act_123", "2026-01-31", 5)
+        twilio = FakeTwilio()
+        meta = FakeMeta()
+        service = BillingService(db, twilio=twilio, meta_ads=meta)
+
+        dry = await service.get_summary(
+            primary, period_start="2026-01-01", period_end="2026-01-31",
+            refresh_snapshots=False,
+        )
+        assert twilio.calls == []
+        assert meta.calls == []
+        assert dry["twilio_complete"] is False
+        assert dry["twilio_coverage_status"] == "missing"
+        assert dry["twilio_stale"] is True
+        assert dry["meta_complete"] is False
+        assert dry["meta_coverage_status"] == "missing"
+
+        # Partial coverage evidence (only one Twilio category) is insufficient.
+        db.coverage[("twilio", "calls", "2026-01-01", "2026-01-31")] = {
+            "provider": "twilio", "scope_key": "calls",
+            "period_start": "2026-01-01", "period_end": "2026-01-31",
+            "verified_at": datetime.now(timezone.utc).isoformat(), "record_count": 2,
+        }
+        partial = await service.get_summary(
+            primary, period_start="2026-01-01", period_end="2026-01-31",
+            refresh_snapshots=False,
+        )
+        assert partial["twilio_complete"] is False
+        assert partial["twilio_coverage_status"] == "missing"
+
+    asyncio.run(run())
+
+
+def test_legitimate_zero_activity_and_sparse_responses_are_complete():
+    async def run():
+        primary = "org-driven-by-assets"
+        db = MockDB()
+        db.add_org(primary, "Driven By Assets")
+        twilio = FakeTwilio()
+        meta = FakeMeta()
+        service = BillingService(db, twilio=twilio, meta_ads=meta)
+
+        summary = await service.get_summary(
+            primary, period_start="2026-01-01", period_end="2026-01-31"
+        )
+        assert len(twilio.calls) == 4
+        assert meta.calls == [("2026-01-01", "2026-01-31")]
+        assert summary["mtd_twilio"] == 0
+        assert summary["mtd_meta"] == 0
+        assert summary["twilio_complete"] is True
+        assert summary["meta_complete"] is True
+        assert summary["twilio_coverage_status"] == "verified_zero"
+        assert summary["meta_coverage_status"] == "verified_zero"
+        assert len(db.snapshots) == 0  # no fabricated zero rows
+        assert len(db.meta_snapshots) == 0
+        assert all(v["record_count"] == 0 for v in db.coverage.values())
+        assert len(db.coverage) == 5  # four Twilio categories + one Meta account
+
+        # Dry-run relies on persisted coverage: still verified zero, no calls.
+        twilio.calls.clear()
+        meta.calls.clear()
+        dry = await service.get_summary(
+            primary, period_start="2026-01-01", period_end="2026-01-31",
+            refresh_snapshots=False,
+        )
+        assert twilio.calls == []
+        assert meta.calls == []
+        assert dry["twilio_coverage_status"] == "verified_zero"
+        assert dry["meta_coverage_status"] == "verified_zero"
+        assert dry["twilio_complete"] is True
+
+        # Sparse leg response (one day only) still verifies full-period coverage.
+        db2 = MockDB()
+        db2.add_org(primary, "Driven By Assets")
+        sparse_twilio = FakeTwilio(records_by_category={
+            "calls": [_usage_record("calls", "2026-01-15", 250)],
+        })
+        sparse_meta = FakeMeta(records=[
+            {"usage_date": "2026-01-20", "spend_cents": 125, "currency": "USD"},
+        ])
+        sparse = await BillingService(
+            db2, twilio=sparse_twilio, meta_ads=sparse_meta
+        ).get_summary(
+            primary, period_start="2026-01-01", period_end="2026-01-31"
+        )
+        assert sparse["mtd_twilio"] == 250
+        assert sparse["mtd_meta"] == 125
+        assert sparse["twilio_complete"] is True
+        assert sparse["twilio_coverage_status"] == "complete"
+        assert sparse["meta_coverage_status"] == "complete"
+
+    asyncio.run(run())
+
+
+def test_successful_refresh_then_provider_failure_remains_verified_stale():
+    async def run():
+        primary = "org-driven-by-assets"
+        db = MockDB()
+        db.add_org(primary, "Driven By Assets")
+        twilio = FakeTwilio(records_by_category={
+            "calls": [_usage_record("calls", "2026-01-10", 300)],
+        })
+        meta = FakeMeta(records=[
+            {"usage_date": "2026-01-10", "spend_cents": 200, "currency": "USD"},
+        ])
+        service = BillingService(db, twilio=twilio, meta_ads=meta)
+        first = await service.get_summary(
+            primary, period_start="2026-01-01", period_end="2026-01-31"
+        )
+        assert first["twilio_coverage_status"] == "complete"
+        assert first["meta_coverage_status"] == "complete"
+        assert first["twilio_complete"] is True
+
+        twilio.error = httpx.ConnectError("outage")
+        meta.error = httpx.ConnectError("outage")
+        second = await service.get_summary(
+            primary, period_start="2026-01-01", period_end="2026-01-31"
+        )
+        assert second["mtd_twilio"] == 300
+        assert second["mtd_meta"] == 200
+        assert second["twilio_complete"] is True
+        assert second["meta_complete"] is True
+        assert second["twilio_stale"] is True
+        assert second["meta_stale"] is True
+        assert second["twilio_coverage_status"] == "stale"
+        assert second["meta_coverage_status"] == "stale"
+
+    asyncio.run(run())
+
+
+def test_sync_reconciles_previously_cached_rows_omitted_by_new_response():
+    async def run():
+        primary = "org-driven-by-assets"
+        db = MockDB()
+        db.add_org(primary, "Driven By Assets")
+        # Historical row outside the synced period must be preserved.
+        db.add_snapshot("calls", "2025-12-31", 999)
+        twilio = FakeTwilio(records_by_category={
+            "calls": [
+                _usage_record("calls", "2026-01-01", 150),
+                _usage_record("calls", "2026-01-02", 200),
+            ],
+        })
+        meta = FakeMeta(records=[
+            {"usage_date": "2026-01-01", "spend_cents": 100, "currency": "USD"},
+            {"usage_date": "2026-01-02", "spend_cents": 200, "currency": "USD"},
+        ])
+        service = BillingService(db, twilio=twilio, meta_ads=meta)
+        first = await service.get_summary(
+            primary, period_start="2026-01-01", period_end="2026-01-31"
+        )
+        assert first["mtd_twilio"] == 350
+        assert first["mtd_meta"] == 300
+
+        # New provider response omits Jan 1 entirely and corrects Jan 2.
+        twilio.records_by_category = {
+            "calls": [_usage_record("calls", "2026-01-02", 250)],
+        }
+        meta.records = [
+            {"usage_date": "2026-01-02", "spend_cents": 250, "currency": "USD"},
+        ]
+        second = await service.get_summary(
+            primary, period_start="2026-01-01", period_end="2026-01-31"
+        )
+        assert second["mtd_twilio"] == 250
+        assert second["mtd_meta"] == 250
+        assert ("calls", "2026-01-01") not in db.snapshots
+        assert ("act_123", "2026-01-01") not in db.meta_snapshots
+        assert ("calls", "2026-01-02") in db.snapshots
+        assert ("calls", "2025-12-31") in db.snapshots  # outside scope preserved
+        assert second["twilio_complete"] is True
+        assert second["meta_complete"] is True
+        twilio_cov = db.coverage[("twilio", "calls", "2026-01-01", "2026-01-31")]
+        meta_cov = db.coverage[("meta", "act_123", "2026-01-01", "2026-01-31")]
+        assert twilio_cov["record_count"] == 1
+        assert meta_cov["record_count"] == 1
+
+    asyncio.run(run())
+
+
+def test_unconfigured_providers_with_cached_costs_are_qualified():
+    async def run():
+        primary = "org-driven-by-assets"
+        db = MockDB()
+        db.add_org(primary, "Driven By Assets")
+        db.add_snapshot("calls", "2026-01-15", 700)
+        db.add_meta_snapshot("act_123", "2026-01-15", 500)
+        twilio = FakeTwilio(configured=False)
+        meta = FakeMeta(configured=False)
+        service = BillingService(db, twilio=twilio, meta_ads=meta)
+        summary = await service.get_summary(
+            primary, period_start="2026-01-01", period_end="2026-01-31"
+        )
+        assert twilio.calls == []
+        assert meta.calls == []
+        assert summary["twilio_configured"] is False
+        assert summary["meta_configured"] is False
+        assert summary["twilio_complete"] is False
+        assert summary["meta_complete"] is False
+        assert summary["twilio_coverage_status"] == "unconfigured"
+        assert summary["meta_coverage_status"] == "unconfigured"
+        # Raw cached figures remain available for callers, but qualified below.
+        assert summary["mtd_twilio"] == 700
+        assert summary["mtd_meta"] == 500
+        assert db.coverage == {}
+
+        from billing.report import render_expense_report_csv
+        csv_body = render_expense_report_csv({
+            "organization_id": primary,
+            "organization_name": "Driven By Assets",
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "period_start": "2026-01-01",
+            "period_end": "2026-01-31",
+            "summary": summary,
+            "expenses": [],
+        })
+        assert "Twilio Usage Status,Unconfigured (cached cost unverified: 7.00)" in csv_body
+        assert "Meta Ads Status,Unconfigured (cached cost unverified: 5.00)" in csv_body
+        assert "Twilio cached cost unverified (provider not configured)" in csv_body
+        assert "Meta cached cost unverified (provider not configured)" in csv_body
+
+    asyncio.run(run())
+
+def test_csv_completeness_labels_distinguish_all_coverage_states():
+    from billing.report import render_expense_report_csv
+
+    def render(prefix, status, amount, extra=None):
+        summary = {
+            "monthly_run_rate": 0, "mtd_static": 0, "mtd_total": amount,
+            f"mtd_{prefix}": amount,
+            f"{prefix}_configured": status != "unconfigured",
+            f"{prefix}_coverage_status": status,
+            f"{prefix}_complete": status in ("complete", "verified_zero", "stale", "not_applicable"),
+            f"{prefix}_stale": status == "stale",
+        }
+        other = "meta" if prefix == "twilio" else "twilio"
+        summary[f"mtd_{other}"] = 0
+        summary[f"{other}_configured"] = True
+        summary[f"{other}_coverage_status"] = "verified_zero"
+        summary[f"{other}_complete"] = True
+        summary[f"{other}_stale"] = False
+        summary["active_expense_count"] = 0
+        if extra:
+            summary.update(extra)
+        return render_expense_report_csv({
+            "organization_id": "org-driven-by-assets",
+            "organization_name": "Driven By Assets",
+            "generated_at": "2026-09-01T12:00:00+00:00",
+            "period_start": "2026-08-01",
+            "period_end": "2026-08-31",
+            "summary": summary,
+            "expenses": [],
+        })
+
+    complete = render("twilio", "complete", 500)
+    assert "Twilio Usage Status,Complete" in complete
+    assert "Month-to-Date Total,5.00\n" in complete
+
+    zero = render("twilio", "verified_zero", 0)
+    assert "Twilio Usage Status,Complete (verified zero activity)" in zero
+
+    stale = render("twilio", "stale", 500)
+    assert "Twilio Usage Status,Stale (refresh failed; prior verified coverage retained)" in stale
+    assert "Month-to-Date Total,5.00 (Twilio stale)" in stale
+
+    missing = render("twilio", "missing", 500)
+    assert "Twilio Usage Status,Unavailable (missing verified coverage)" in missing
+    assert "Month-to-Date Total,5.00 (Twilio missing verified coverage)" in missing
+
+    unconfigured = render("twilio", "unconfigured", 500)
+    assert "Twilio Usage Status,Unconfigured (cached cost unverified: 5.00)" in unconfigured
+    assert "Twilio cached cost unverified (provider not configured)" in unconfigured
+
+    unconfigured_zero = render("twilio", "unconfigured", 0)
+    assert "Twilio Usage Status,Unconfigured (no verified activity)" in unconfigured_zero
+
+    not_applicable = render("twilio", "not_applicable", 0, {
+        "twilio_configured": False,
+    })
+    assert "Twilio Usage Status,Not applicable (platform costs excluded for this organization)" in not_applicable

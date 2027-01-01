@@ -1175,10 +1175,10 @@ async def test_monthly_report_labels_incomplete_and_stale_costs(monkeypatch):
         db, "org-1", "Driven By Assets",
         now=datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc),
     )
-    assert "Unavailable (incomplete snapshot coverage)" in body
+    assert "Unavailable (missing verified coverage)" in body
     assert "$25.00" in body  # Meta remains available
-    assert "Twilio unavailable/incomplete" in body
-    assert "$1,075.00 (Twilio unavailable/incomplete)" in body
+    assert "Twilio unavailable/missing verified coverage" in body
+    assert "$1,075.00 (Twilio unavailable/missing verified coverage)" in body
     assert "not authoritative" in body
 
 
@@ -1304,3 +1304,73 @@ async def test_pending_notifications_revalidate_live_operator_eligibility(monkey
         assert db.notifications == [], (mutation, db.notifications)
         assert summary["notifications_skipped_unauthorized"] >= 1, mutation
         monkeypatch.setattr(ReportsService, "resolve_delivery", original_resolve)
+
+@pytest.mark.asyncio
+async def test_monthly_report_labels_unconfigured_cached_and_verified_zero(monkeypatch):
+    class UnconfiguredBilling:
+        def __init__(self, db):
+            self.db = db
+
+        async def get_summary(self, org_id, **kwargs):
+            return {
+                "monthly_run_rate": 100000, "mtd_static": 100000,
+                "mtd_twilio": 5000, "mtd_meta": 2500, "mtd_total": 107500,
+                "active_expense_count": 1,
+                "twilio_configured": False, "twilio_stale": False,
+                "twilio_complete": False,
+                "twilio_coverage_status": "unconfigured",
+                "meta_configured": False, "meta_stale": False,
+                "meta_complete": False,
+                "meta_coverage_status": "unconfigured",
+            }
+
+    class ZeroBilling:
+        def __init__(self, db):
+            self.db = db
+
+        async def get_summary(self, org_id, **kwargs):
+            return {
+                "monthly_run_rate": 100000, "mtd_static": 100000,
+                "mtd_twilio": 0, "mtd_meta": 0, "mtd_total": 100000,
+                "active_expense_count": 1,
+                "twilio_configured": True, "twilio_stale": False,
+                "twilio_complete": True,
+                "twilio_coverage_status": "verified_zero",
+                "meta_configured": True, "meta_stale": False,
+                "meta_complete": True,
+                "meta_coverage_status": "verified_zero",
+            }
+
+    class FakePerformance:
+        def __init__(self, db):
+            self.db = db
+
+        async def get_performance(self, **kwargs):
+            return {
+                "aggregate": {"raw_counts": {}},
+                "period": {"start_date": kwargs["start_date"], "end_date": kwargs["end_date"]},
+                "people": [],
+            }
+
+    monkeypatch.setattr(reports_tasks, "PerformanceAnalyticsService", FakePerformance)
+    db = MockDB()
+    db.add_org("org-1", "Driven By Assets")
+
+    monkeypatch.setattr(reports_tasks, "BillingService", UnconfiguredBilling)
+    _, body = await reports_tasks._build_monthly_financial_summary(
+        db, "org-1", "Driven By Assets",
+        now=datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc),
+    )
+    assert "$50.00 (unverified cached cost - provider not configured)" in body
+    assert "$25.00 (unverified cached cost - provider not configured)" in body
+    assert "Twilio unverified cached cost (provider not configured)" in body
+    assert "Meta unverified cached cost (provider not configured)" in body
+
+    monkeypatch.setattr(reports_tasks, "BillingService", ZeroBilling)
+    _, zero_body = await reports_tasks._build_monthly_financial_summary(
+        db, "org-1", "Driven By Assets",
+        now=datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc),
+    )
+    assert "$0.00 (verified zero activity)" in zero_body
+    assert "$1,000.00" in zero_body
+    assert "unverified cached cost" not in zero_body

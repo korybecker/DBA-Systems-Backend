@@ -33,17 +33,58 @@ def _safe(value: object) -> str:
     return text
 
 
-def _snapshot_status(summary: dict, prefix: str) -> str:
+def _coverage_state(summary: dict, prefix: str) -> str:
+    status = summary.get(f"{prefix}_coverage_status")
+    if status:
+        return str(status)
     configured = summary.get(f"{prefix}_configured")
-    complete = summary.get(f"{prefix}_complete", True)
-    stale = summary.get(f"{prefix}_stale")
     if configured is False:
-        return "Not configured"
-    if not complete:
-        return "Unavailable (incomplete snapshot coverage)"
-    if stale:
-        return "Stale (refresh failed)"
-    return "Complete"
+        return "unconfigured"
+    if not summary.get(f"{prefix}_complete", True):
+        return "missing"
+    if summary.get(f"{prefix}_stale"):
+        return "stale"
+    return "complete"
+
+
+def _snapshot_status(summary: dict, prefix: str) -> str:
+    status = _coverage_state(summary, prefix)
+    amount = summary.get(f"mtd_{prefix}")
+    if status == "complete":
+        return "Complete"
+    if status == "verified_zero":
+        return "Complete (verified zero activity)"
+    if status == "stale":
+        return "Stale (refresh failed; prior verified coverage retained)"
+    if status == "missing":
+        return "Unavailable (missing verified coverage)"
+    if status == "unconfigured":
+        if int(amount or 0) != 0:
+            return f"Unconfigured (cached cost unverified: {_dollars(amount)})"
+        return "Unconfigured (no verified activity)"
+    if status == "not_applicable":
+        return "Not applicable (platform costs excluded for this organization)"
+    return "Unavailable (missing verified coverage)"
+
+
+def total_qualification(summary: dict) -> str:
+    """Human-readable qualification for any non-authoritative platform costs."""
+    issues: list[str] = []
+    for prefix, label in (("twilio", "Twilio"), ("meta", "Meta")):
+        status = _coverage_state(summary, prefix)
+        amount = int(summary.get(f"mtd_{prefix}") or 0)
+        if status == "not_applicable" or status in ("complete", "verified_zero"):
+            continue
+        if status == "stale":
+            issues.append(f"{label} stale")
+        elif status == "missing":
+            issues.append(f"{label} missing verified coverage")
+        elif status == "unconfigured":
+            if amount != 0:
+                issues.append(f"{label} cached cost unverified (provider not configured)")
+        else:
+            issues.append(f"{label} unavailable")
+    return "; ".join(issues)
 
 
 def _dollars(cents: object) -> str:
@@ -73,7 +114,11 @@ def render_expense_report_csv(report: dict) -> str:
     writer.writerow(["Month-to-Date Static", _dollars(summary.get("mtd_static"))])
     writer.writerow(["Month-to-Date Twilio Usage", _dollars(summary.get("mtd_twilio"))])
     writer.writerow(["Month-to-Date Meta Ads", _dollars(summary.get("mtd_meta"))])
-    writer.writerow(["Month-to-Date Total", _dollars(summary.get("mtd_total"))])
+    total_display = _dollars(summary.get("mtd_total"))
+    qualification = total_qualification(summary)
+    if qualification:
+        total_display = f"{total_display} ({qualification})"
+    writer.writerow(["Month-to-Date Total", total_display])
     writer.writerow(["Twilio Usage Status", _snapshot_status(summary, "twilio")])
     writer.writerow(["Meta Ads Status", _snapshot_status(summary, "meta")])
     writer.writerow(["Active Recurring Expenses", _safe(summary.get("active_expense_count", 0))])
