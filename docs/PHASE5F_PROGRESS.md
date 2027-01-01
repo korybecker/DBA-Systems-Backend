@@ -29,9 +29,12 @@ Docs:
 - Combined directly affected ingestion suites (`test_phase5f_ingest_corrections_db.py`, `test_phase5f_ingest_auth_db.py`, `test_phase5f_authorization_db.py`, `test_phase5f_authorization.py`, `test_ingest_dedup.py`, `test_apikeys.py`, `test_directory_agents.py`, `test_agent_email_states.py`) with CI-equivalent feature-flag defaults: **70 passed**. Local `.env.test`, `testdb`, QA rows (`leads=210`, `operators=35`), mocked integrations, and migration head **120** remained untouched.
 - Focused Semgrep CLI (`p/owasp-top-ten`) on `leads/service.py`: **152 rules, 1 target, 0 findings**.
 
-### CI evidence
+### CI evidence (transaction-integrity correction)
 
-- Pending final push.
+- Backend branch `feat/phase5f-organization-cleanup`, existing PR: https://github.com/korybecker/DBA-Systems-Backend/pull/120 (stacked; not merged).
+- Implementation commit: `4d62b4d3a01e2e5ea5e3c0912de48301116b8bab`
+- CI run: https://github.com/korybecker/DBA-Systems-Backend/actions/runs/53161848696
+- Results: `unit-tests` **1218 passed / 277 skipped**; `test` **1493 passed / 2 skipped**; mandatory PostgreSQL integration gate `collected=266 executed_passed=266 executed_failed=0 skipped=0 forbidden_db_skips=0`; bootstrap and gate verified `migrations=120 head=120`.
 
 ## Phase 5F.1B.2 — Duplicate-Resolution Acquisition-Domain Authorization Correction
 
