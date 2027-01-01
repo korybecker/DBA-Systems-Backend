@@ -8,6 +8,9 @@ authorization tier as the telephony settings (/api/admin/settings).
 - GET   /api/admin/report-settings
 - PATCH /api/admin/report-settings/{report_type}
 
+Canonical live authorization, demo and training restrictions apply through
+require_admin + require_not_demo. Report schedules are fixed per report type;
+clients may confirm the fixed schedule but cannot choose an incompatible one.
 Thin HTTP layer: all SQL and merge logic live in reports/service.py.
 """
 
@@ -15,7 +18,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
-from core.deps import get_db, require_admin
+from core.deps import get_db, require_admin, require_not_demo
 from core.errors import problem as create_problem_detail
 from reports.schemas import (
     REPORT_CATALOG,
@@ -25,9 +28,26 @@ from reports.schemas import (
 )
 from reports.service import ReportsService
 
-router = APIRouter(prefix="/api/admin/report-settings", tags=["reports"])
+router = APIRouter(
+    prefix="/api/admin/report-settings",
+    tags=["reports"],
+    dependencies=[Depends(require_not_demo)],
+)
 
 ERROR_BASE = "https://dba-system.example.com/errors"
+
+
+def _validation_error(instance: str, detail: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail=create_problem_detail(
+            status_code=422,
+            error_type=f"{ERROR_BASE}/validation",
+            title="Input Validation Failed",
+            detail=detail,
+            instance=instance,
+        ),
+    )
 
 
 @router.get(
@@ -43,10 +63,9 @@ async def list_report_settings(
     """
     GET /api/admin/report-settings
 
-    Returns one resolved subscription per registered report type: the
-    admin's organization row when present, else the global default row,
-    else catalog defaults. Read-only surface for the Settings -> Reports
-    panel.
+    Returns one resolved subscription per registered report type from the
+    admin's organization explicit rows only (no global default fallback),
+    else catalog defaults. Read-only surface for Settings -> Reports.
     """
     service = ReportsService(get_db(request))
     items = await service.get_subscriptions(current_user.get("organization_id"))
@@ -58,7 +77,7 @@ async def list_report_settings(
 @router.patch(
     "/{report_type}",
     response_model=ReportSubscriptionResponse,
-    summary="Set report recipients and schedule (ADMIN only)",
+    summary="Set report recipients and enabled state (ADMIN only)",
     responses={
         401: {"description": "Authentication Failed"},
         403: {"description": "Forbidden"},
@@ -75,19 +94,26 @@ async def update_report_settings(
     PATCH /api/admin/report-settings/{reportType}
 
     Upserts the admin's organization subscription row for report_type:
-    recipient emails, delivery schedule, and enable flag. The org row
-    shadows the global default for this organization.
+    recipient emails and enable flag. The schedule is fixed by the catalog.
     """
     if report_type not in REPORT_CATALOG:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=create_problem_detail(
-                status_code=422,
-                error_type=f"{ERROR_BASE}/validation",
-                title="Input Validation Failed",
-                detail=f"Unknown report type '{report_type}'.",
-                instance=f"/api/admin/report-settings/{report_type}",
-            ),
+        raise _validation_error(
+            f"/api/admin/report-settings/{report_type}",
+            f"Unknown report type '{report_type}'.",
+        )
+
+    meta = REPORT_CATALOG[report_type]
+    fixed_schedule = str(meta["default_schedule"])
+    if body.schedule is not None and body.schedule != fixed_schedule:
+        raise _validation_error(
+            f"/api/admin/report-settings/{report_type}",
+            f"Report '{report_type}' has fixed schedule '{fixed_schedule}'.",
+        )
+
+    if body.enabled and not body.recipients:
+        raise _validation_error(
+            f"/api/admin/report-settings/{report_type}",
+            "At least one recipient is required when the report is enabled.",
         )
 
     service = ReportsService(get_db(request))
@@ -95,19 +121,24 @@ async def update_report_settings(
         organization_id=current_user.get("organization_id"),
         report_type=report_type,
         recipients=body.recipients,
-        schedule=body.schedule,
+        schedule=fixed_schedule,
         enabled=body.enabled,
     )
 
-    meta = REPORT_CATALOG[report_type]
+    stored_schedule = row.get("schedule")
     return ReportSubscriptionResponse(
         report_type=report_type,
         label=meta["label"],
         description=meta["description"],
-        default_schedule=meta["default_schedule"],
+        default_schedule=fixed_schedule,
         allowed_schedules=list(meta["allowed_schedules"]),
+        schedule_description=str(meta.get("schedule_description", "")),
         recipients=body.recipients,
-        schedule=body.schedule,
+        schedule=fixed_schedule,
+        stored_schedule=stored_schedule,
+        schedule_incompatible=bool(
+            stored_schedule and stored_schedule != fixed_schedule
+        ),
         enabled=body.enabled,
         is_org_override=True,
         last_sent_at=row.get("last_sent_at"),

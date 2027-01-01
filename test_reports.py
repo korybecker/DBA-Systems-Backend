@@ -69,9 +69,10 @@ class MockDB:
         self.leads = {}           # id -> row (contract revenue proxy)
 
     # ── seed helpers ────────────────────────────────────────────────────────
-    def add_org(self, org_id, name, approved=1):
+    def add_org(self, org_id, name, approved=1, is_demo=0):
         self.organizations[org_id] = {
             "id": org_id, "name": name, "is_approved": approved,
+            "is_demo": is_demo,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -152,15 +153,14 @@ class MockDB:
         if "SELECT name FROM organizations WHERE id" in q:
             org = self.organizations.get(params[0])
             return {"name": org["name"]} if org else None
+        if "FROM organization_analytics_settings" in q:
+            return None
         if "FROM report_subscriptions WHERE organization_id = $1 AND report_type = $2" in q:
             row = self._find_subscription(params[0], params[1])
             return dict(row) if row else None
-        if "organization_id IS NULL AND report_type = $1" in q and "LIMIT 1" in q:
-            for row in self.subscriptions.values():
-                if (row["organization_id"] is None and row["report_type"] == params[0]
-                        and row["deleted_at"] is None and row["enabled"] == 1):
-                    return {"recipients_json": row["recipients_json"]}
-            return None
+        if "FROM report_subscriptions s JOIN organizations o" in q and "s.organization_id = $1" in q:
+            result = self._delivery_row(params[0], params[1])
+            return result
         raise AssertionError(f"Unexpected fetchrow: {q}")
 
     async def fetchval(self, query, *params):
@@ -178,6 +178,28 @@ class MockDB:
             return total
         raise AssertionError(f"Unexpected fetchval: {q}")
 
+    def _eligible_org(self, org_id):
+        if not org_id or not str(org_id).strip():
+            return None
+        org = self.organizations.get(org_id)
+        if not org or org.get("is_approved") != 1 or int(org.get("is_demo") or 0) != 0:
+            return None
+        if org_id == "org-demo-sandbox" or str(org_id).startswith("training-sandbox-"):
+            return None
+        return org
+
+    def _delivery_row(self, org_id, report_type):
+        row = self._find_subscription(org_id, report_type)
+        if row is None or row["enabled"] != 1:
+            return None
+        if self._eligible_org(org_id) is None:
+            return None
+        return {
+            "org_id": org_id,
+            "recipients_json": row["recipients_json"],
+            "last_sent_at": row["last_sent_at"],
+        }
+
     async def fetch(self, query, *params):
         q = " ".join(query.split())
         if "FROM report_subscriptions WHERE organization_id = $1" in q and "organization_id IS NULL" not in q:
@@ -187,46 +209,61 @@ class MockDB:
                 and r["report_type"] in params[1]
                 and r["deleted_at"] is None
             ]
-        if "FROM report_subscriptions WHERE organization_id IS NULL" in q:
-            return [
-                dict(r) for r in self.subscriptions.values()
-                if r["organization_id"] is None
-                and r["report_type"] in params[0]
-                and r["deleted_at"] is None
-            ]
-        if "JOIN organizations o ON o.id = s.organization_id" in q:
+        if "FROM report_subscriptions s JOIN organizations o" in q:
+            if "AND s.organization_id = $2" in q:
+                report_type, selected_org = params[0], params[1]
+                rows = []
+                r = self._delivery_row(selected_org, report_type)
+                if r:
+                    rows.append(r)
+                return rows
+            report_type = params[0]
             rows = []
             for r in self.subscriptions.values():
-                org = self.organizations.get(r["organization_id"])
-                if (r["report_type"] == params[0] and r["deleted_at"] is None
-                        and r["enabled"] == 1 and org and org["is_approved"] == 1):
-                    rows.append({"org_id": r["organization_id"], "recipients_json": r["recipients_json"]})
+                if r["report_type"] != report_type or r["deleted_at"] is not None:
+                    continue
+                delivery = self._delivery_row(r["organization_id"], report_type)
+                if delivery:
+                    rows.append(delivery)
             return rows
-        if "SELECT id AS org_id FROM organizations WHERE is_approved = 1" in q:
-            return [
-                {"org_id": org_id}
-                for org_id, org in self.organizations.items()
-                if org["is_approved"] == 1
-                and self._find_subscription(org_id, params[0]) is None
-            ]
         if "FROM notification_preferences WHERE event_type = $1" in q:
             return []
         if "FROM events e" in q:
+            org_id, start_iso, end_iso = params[0], params[1], params[2]
             rows = []
-            for e in self.events.get(params[1], []):
+            for e in self.events.get(org_id, []):
+                raw = str(e.get("event_time") or "")
+                try:
+                    ts = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                    start = datetime.fromisoformat(str(start_iso).replace("Z", "+00:00"))
+                    end = datetime.fromisoformat(str(end_iso).replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if not (start <= ts < end):
+                    continue
                 row = dict(e)
-                # Mirror the real LEFT JOIN operators op ON op.username =
-                # e.operator_id: e.operator_id holds the operator USERNAME and
-                # operator_pk is the operators.id the notification feed needs.
-                row["operator_pk"] = next(
+                op = next(
                     (
-                        op["id"]
-                        for op in self.operators.values()
-                        if op.get("username") == e.get("operator_id")
-                        and op.get("deleted_at") is None
+                        o for o in self.operators.values()
+                        if o.get("username") == e.get("operator_id")
+                        and o.get("deleted_at") is None
+                        and o.get("is_active") == 1
+                        and o.get("organization_id") == org_id
                     ),
                     None,
                 )
+                row["operator_pk"] = op["id"] if op else None
+                ao = next(
+                    (
+                        o for o in self.operators.values()
+                        if o.get("id") == e.get("assigned_operator_id")
+                        and o.get("deleted_at") is None
+                        and o.get("is_active") == 1
+                        and o.get("organization_id") == org_id
+                    ),
+                    None,
+                )
+                row["assignee_pk"] = ao["id"] if ao else None
                 rows.append(row)
             return rows
         raise AssertionError(f"Unexpected fetch: {q}")
@@ -304,6 +341,8 @@ def _authed_client(role="admin", org_id="org-1"):
     db = MockDB()
     db.add_org("org-1", "Driven By Assets", approved=1)
     db.add_org("org-2", "Second Org", approved=1)
+    if org_id not in db.organizations:
+        db.add_org(org_id, org_id, approved=1, is_demo=1 if org_id == "org-demo-sandbox" else 0)
     db.add_operator("op-1", "admin", "Admin123!", role=role, org_id=org_id)
     client = make_client(db)
     r = client.post("/api/auth/login", json={"username": "admin", "password": "Admin123!"})
@@ -358,15 +397,16 @@ async def test_get_subscriptions_returns_catalog_defaults_with_no_rows():
     for item in items:
         assert item["recipients"] == []
         assert item["is_org_override"] is False
-        assert item["enabled"] is True
+        assert item["enabled"] is False
         assert item["schedule"] == REPORT_CATALOG[item["report_type"]]["default_schedule"]
+        assert item["allowed_schedules"] == [REPORT_CATALOG[item["report_type"]]["default_schedule"]]
 
 
 @pytest.mark.asyncio
-async def test_get_subscriptions_org_row_shadows_global_default():
+async def test_get_subscriptions_org_row_never_uses_global_default():
     db = MockDB()
     db.add_subscription("g1", None, "daily_briefing", recipients='["global@example.com"]')
-    db.add_subscription("o1", "org-1", "daily_briefing", recipients='["org@example.com"]')
+    db.add_subscription("o1", "org-1", "daily_briefing", recipients='["org@example.com"]', schedule="weekly")
     service = ReportsService(db)
 
     items = await service.get_subscriptions("org-1")
@@ -374,19 +414,24 @@ async def test_get_subscriptions_org_row_shadows_global_default():
 
     assert by_type["daily_briefing"]["recipients"] == ["org@example.com"]
     assert by_type["daily_briefing"]["is_org_override"] is True
-    # Other types fall back to the global row where present.
+    # Incompatible historical schedule is identified, not rewritten or hidden.
+    assert by_type["daily_briefing"]["schedule"] == "daily"
+    assert by_type["daily_briefing"]["stored_schedule"] == "weekly"
+    assert by_type["daily_briefing"]["schedule_incompatible"] is True
+    assert by_type["daily_briefing"]["allowed_schedules"] == ["daily"]
+    # Types without an org row never inherit NULL-org global defaults.
+    assert by_type["monthly_financial_summary"]["recipients"] == []
     assert by_type["monthly_financial_summary"]["is_org_override"] is False
 
 
 @pytest.mark.asyncio
-async def test_get_subscriptions_falls_back_to_global_default():
-    db = MockDB()
-    db.add_subscription("g1", None, "daily_briefing", recipients='["global@example.com"]')
-    service = ReportsService(db)
-    items = await service.get_subscriptions("org-1")
-    by_type = {i["report_type"]: i for i in items}
-    assert by_type["daily_briefing"]["recipients"] == ["global@example.com"]
-    assert by_type["daily_briefing"]["is_org_override"] is False
+async def test_get_subscriptions_requires_explicit_organization():
+    from core.authorization import OrganizationScopeError
+    service = ReportsService(MockDB())
+    with pytest.raises(OrganizationScopeError):
+        await service.get_subscriptions(None)
+    with pytest.raises(OrganizationScopeError):
+        await service.get_subscriptions("   ")
 
 
 @pytest.mark.asyncio
@@ -402,12 +447,32 @@ async def test_upsert_creates_then_updates_org_row():
     assert first["last_sent_at"] is None
 
     second = await service.upsert_subscription(
-        "org-1", "daily_briefing", ["b@example.com"], "weekly", False
+        "org-1", "daily_briefing", ["b@example.com"], None, False
     )
     assert second["recipients_json"] == '["b@example.com"]'
-    assert second["schedule"] == "weekly"
+    assert second["schedule"] == "daily"
     assert second["enabled"] == 0
     assert db._find_subscription("org-1", "daily_briefing") is not None
+
+
+@pytest.mark.asyncio
+async def test_upsert_rejects_incompatible_schedule_and_empty_enabled_recipients():
+    from reports.service import InvalidScheduleError, SubscriptionValidationError
+    db = MockDB()
+    db.add_org("org-1", "Driven By Assets")
+    service = ReportsService(db)
+    with pytest.raises(InvalidScheduleError):
+        await service.upsert_subscription(
+            "org-1", "daily_briefing", ["a@example.com"], "weekly", True
+        )
+    with pytest.raises(SubscriptionValidationError):
+        await service.upsert_subscription(
+            "org-1", "daily_briefing", [], None, True
+        )
+    # Disabled with empty recipients is valid and never delivers.
+    row = await service.upsert_subscription("org-1", "daily_briefing", [], None, False)
+    assert row["enabled"] == 0
+    assert await service.get_subscribers("daily_briefing") == []
 
 
 @pytest.mark.asyncio
@@ -419,28 +484,35 @@ async def test_upsert_rejects_unknown_report_type():
 
 
 @pytest.mark.asyncio
-async def test_get_subscribers_resolution_and_global_fallback():
+async def test_get_subscribers_resolution_and_global_fallback_retired():
     db = MockDB()
     db.add_org("org-1", "Driven By Assets", approved=1)
     db.add_org("org-2", "Second Org", approved=1)
     db.add_org("org-3", "Unapproved Org", approved=0)
     db.add_org("org-4", "Fourth Org", approved=1)
+    db.add_org("org-demo-sandbox", "Demo Org", approved=1, is_demo=1)
+    db.add_org("training-sandbox-1", "Training Sandbox", approved=1)
 
-    # org-1 has its own enabled row; org-2 has a DISABLED row (explicit
-    # opt-out — exempt from the global default); org-3 is unapproved (never
-    # delivered); org-4 has no row at all (global default applies).
+    # org-1 has its own enabled row; org-2 disabled; org-3 unapproved;
+    # org-4 has no row at all and must NOT receive the global default.
     db.add_subscription("s1", "org-1", "daily_briefing", recipients='["a@example.com", "b@example.com"]')
     db.add_subscription("s2", "org-2", "daily_briefing", recipients='["c@example.com"]', enabled=0)
+    db.add_subscription("s3", "org-3", "daily_briefing", recipients='["unapproved@example.com"]')
+    db.add_subscription("s4", "org-demo-sandbox", "daily_briefing", recipients='["demo@example.com"]')
+    db.add_subscription("s5", "training-sandbox-1", "daily_briefing", recipients='["training@example.com"]')
     db.add_subscription("g1", None, "daily_briefing", recipients='["global@example.com"]')
 
     service = ReportsService(db)
     subscribers = await service.get_subscribers("daily_briefing")
     by_org = {s["organization_id"]: s["recipients"] for s in subscribers}
 
-    assert by_org["org-1"] == ["a@example.com", "b@example.com"]
-    assert "org-2" not in by_org  # disabled row = opt-out, no global fallback
-    assert "org-3" not in by_org  # unapproved org never delivered
-    assert by_org["org-4"] == ["global@example.com"]
+    assert by_org == {"org-1": ["a@example.com", "b@example.com"]}
+    assert "org-4" not in by_org
+
+    # Manual targeting narrows to one explicit org, still applying eligibility.
+    targeted = await service.get_subscribers("daily_briefing", organization_id="org-1")
+    assert [s["organization_id"] for s in targeted] == ["org-1"]
+    assert await service.get_subscribers("daily_briefing", organization_id="org-4") == []
 
 
 @pytest.mark.asyncio
@@ -450,6 +522,22 @@ async def test_get_subscribers_skips_empty_recipients():
     db.add_subscription("s1", "org-1", "daily_briefing", recipients="[]")
     service = ReportsService(db)
     assert await service.get_subscribers("daily_briefing") == []
+
+
+@pytest.mark.asyncio
+async def test_missing_organization_scope_fails_closed():
+    from core.authorization import OrganizationScopeError
+    db = MockDB()
+    db.add_org("org-1", "Driven By Assets")
+    service = ReportsService(db)
+    with pytest.raises(OrganizationScopeError):
+        await service.record_sent(None, "daily_briefing")
+    with pytest.raises(OrganizationScopeError):
+        await service.record_sent("  ", "daily_briefing")
+    with pytest.raises(OrganizationScopeError):
+        await service.resolve_delivery(None, "daily_briefing")
+    with pytest.raises(OrganizationScopeError):
+        await service.upsert_subscription(None, "daily_briefing", ["a@example.com"], None, True)
 
 
 @pytest.mark.asyncio
@@ -497,9 +585,55 @@ def test_get_report_settings_lists_catalog_with_defaults():
     assert len(items) == len(REPORT_CATALOG)
     briefing = next(i for i in items if i["report_type"] == "daily_briefing")
     assert briefing["recipients"] == []
-    assert briefing["enabled"] is True
+    assert briefing["enabled"] is False
     assert briefing["is_org_override"] is False
-    assert briefing["allowed_schedules"] == ["daily", "weekly", "monthly"]
+    assert briefing["allowed_schedules"] == ["daily"]
+    assert briefing["schedule_description"]
+
+
+def test_patch_report_settings_disabled_empty_recipients_and_schedule_validation():
+    db, client, headers = _authed_client(role="admin")
+    r = client.patch(
+        "/api/admin/report-settings/daily_briefing",
+        json={"recipients": [], "enabled": False},
+        headers=headers,
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["recipients"] == []
+    assert r.json()["enabled"] is False
+
+    r2 = client.patch(
+        "/api/admin/report-settings/daily_briefing",
+        json={"recipients": ["a@example.com"], "enabled": True},
+        headers=headers,
+    )
+    assert r2.status_code == 200, r2.text
+
+    r3 = client.patch(
+        "/api/admin/report-settings/daily_briefing",
+        json={"recipients": [], "enabled": True},
+        headers=headers,
+    )
+    assert r3.status_code == 422
+
+    r4 = client.patch(
+        "/api/admin/report-settings/daily_briefing",
+        json={"recipients": ["a@example.com"], "schedule": "weekly", "enabled": True},
+        headers=headers,
+    )
+    assert r4.status_code == 422
+    assert r4.json()["detail"]["type"] == "https://dba-system.example.com/errors/validation"
+
+
+def test_report_settings_demo_and_training_orgs_denied():
+    _, client, headers = _authed_client(role="admin", org_id="org-demo-sandbox")
+    r = client.get("/api/admin/report-settings", headers=headers)
+    assert r.status_code == 403
+    assert r.json()["detail"]["type"].endswith("/demo-restricted")
+
+    _, client2, headers2 = _authed_client(role="admin", org_id="training-sandbox-abc")
+    r2 = client2.get("/api/admin/report-settings", headers=headers2)
+    assert r2.status_code == 403
 
 
 def test_patch_report_settings_creates_org_override():
@@ -603,7 +737,9 @@ async def test_dispatch_daily_briefing_fans_out_and_stamps_last_sent(monkeypatch
     fake = FakeResend()
     monkeypatch.setattr(reports_tasks, "ResendService", lambda: fake)
 
-    summary = await reports_tasks.dispatch_report("daily_briefing", db)
+    summary = await reports_tasks.dispatch_report(
+        "daily_briefing", db, now=datetime(2026, 8, 13, 12, 0, tzinfo=timezone.utc)
+    )
 
     assert summary["orgs_processed"] == 2
     assert summary["emails_sent"] == 3
@@ -636,7 +772,9 @@ async def test_dispatch_survives_send_failures(monkeypatch):
     fake = FlakyResend()
     monkeypatch.setattr(reports_tasks, "ResendService", lambda: fake)
 
-    summary = await reports_tasks.dispatch_report("daily_briefing", db)
+    summary = await reports_tasks.dispatch_report(
+        "daily_briefing", db, now=datetime(2026, 8, 13, 12, 0, tzinfo=timezone.utc)
+    )
 
     assert summary["emails_sent"] == 1
     assert len(summary["failures"]) == 1
@@ -657,7 +795,10 @@ async def test_dispatch_monthly_financial_summary(monkeypatch):
         def __init__(self, conn):
             self.conn = conn
 
-        async def get_summary(self, org_id):
+        async def get_summary(self, org_id, **kwargs):
+            assert org_id == "org-1"
+            assert kwargs.get("period_start") == "2026-08-01"
+            assert kwargs.get("period_end") == "2026-08-31"
             return {
                 "monthly_run_rate": 120000, "mtd_static": 120000,
                 "mtd_twilio": 5000, "mtd_meta": 2500, "mtd_total": 127500,
@@ -692,16 +833,20 @@ async def test_dispatch_monthly_financial_summary(monkeypatch):
     monkeypatch.setattr(reports_tasks, "BillingService", FakeBillingService)
     monkeypatch.setattr(reports_tasks, "PerformanceAnalyticsService", FakePerformanceAnalyticsService)
 
-    summary = await reports_tasks.dispatch_report("monthly_financial_summary", db)
+    summary = await reports_tasks.dispatch_report(
+        "monthly_financial_summary", db, now=datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
+    )
 
     assert summary["emails_sent"] == 1
     assert len(summary["failures"]) == 0
     subject = fake.sent[0]["subject"]
     assert "Driven By Assets" in subject
     assert "Financial Summary" in subject
+    assert "August 2026" in subject
     body = fake.sent[0]["html_body"]
     assert "Acquisition contract value (purchase price)" in body
     assert "Contract revenue proxy" not in body
+    assert "Previous month total costs" in body
     assert "$9,500" in body
     # Org row stamped.
     assert db._find_subscription("org-1", "monthly_financial_summary")["last_sent_at"] is not None
@@ -759,3 +904,216 @@ async def test_weekly_team_performance_uses_canonical_metrics(monkeypatch):
     assert ">3</td>" in html_body
     assert "2:10" in html_body
     assert "Buyer Dials" not in html_body
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. Phase 5F.1B.4 — fixed schedules, rerun dedupe, dry-run, live revalidation
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_fixed_schedule_catalog_and_period_boundaries():
+    from reports.schedule import resolve_report_period
+    for report_type, meta in REPORT_CATALOG.items():
+        assert meta["allowed_schedules"] == (meta["default_schedule"],)
+
+    # Monthly report on the first day of January at 04:30 UTC is still
+    # December 31 in America/New_York -> previous month is November.
+    before_midnight = resolve_report_period(
+        "monthly_financial_summary", "America/New_York",
+        now=datetime(2027, 1, 1, 4, 30, tzinfo=timezone.utc),
+    )
+    assert (before_midnight.start_date, before_midnight.end_date) == ("2026-11-01", "2026-11-30")
+    after_midnight = resolve_report_period(
+        "monthly_financial_summary", "America/New_York",
+        now=datetime(2027, 1, 1, 5, 30, tzinfo=timezone.utc),
+    )
+    assert (after_midnight.start_date, after_midnight.end_date) == ("2026-12-01", "2026-12-31")
+    assert after_midnight.label == "December 2026"
+
+    # DST spring-forward day in New York is a 23-hour local day.
+    dst_day = resolve_report_period(
+        "daily_briefing", "America/New_York",
+        now=datetime(2026, 3, 8, 12, 0, tzinfo=timezone.utc),
+    )
+    assert dst_day.start_date == "2026-03-08"
+    assert dst_day.start_utc.startswith("2026-03-08T05:00:00")
+    assert dst_day.end_utc.startswith("2026-03-09T04:00:00")
+
+    # Weekly report delivered Monday covers the trailing 7 days and dedupes
+    # within the local week starting Monday.
+    weekly = resolve_report_period(
+        "weekly_team_performance", "America/New_York",
+        now=datetime(2026, 3, 9, 12, 0, tzinfo=timezone.utc),
+    )
+    assert weekly.end_date == "2026-03-09"
+    assert weekly.start_date == "2026-03-03"
+    assert weekly.delivery_window_start_utc.startswith("2026-03-09T04:00:00")
+
+
+def test_delivery_dedupe_uses_reporting_period_window():
+    from reports.schedule import delivery_already_recorded
+    now = datetime(2026, 3, 9, 12, 30, tzinfo=timezone.utc)
+    assert delivery_already_recorded("2026-03-09T12:05:00+00:00", "weekly_team_performance", "America/New_York", now=now) is True
+    assert delivery_already_recorded("2026-03-08T12:05:00+00:00", "weekly_team_performance", "America/New_York", now=now) is False
+    # Monthly: delivered on the 1st suppresses reruns during that month.
+    jan_now = datetime(2027, 1, 15, 12, 0, tzinfo=timezone.utc)
+    assert delivery_already_recorded("2027-01-01T12:05:00+00:00", "monthly_financial_summary", "America/New_York", now=jan_now) is True
+    assert delivery_already_recorded("2026-12-01T12:05:00+00:00", "monthly_financial_summary", "America/New_York", now=jan_now) is False
+
+
+@pytest.mark.asyncio
+async def test_dispatch_dry_run_performs_no_mutations(monkeypatch):
+    db = MockDB()
+    db.add_org("org-1", "Driven By Assets", approved=1)
+    db.add_subscription("s1", "org-1", "daily_briefing", recipients='["a@example.com"]')
+    db.add_operator("operator-1", "op-1", "Admin123!", role="admin", org_id="org-1")
+    db.add_event("org-1", {
+        "id": "ev-1", "event_time": "2026-08-13T09:30:00Z", "outcome_notes": "Call back",
+        "status": "Pending", "lead_id": None, "agent_id": None, "buyer_id": None,
+        "operator_id": "op-1", "agent_name": "Agent", "agent_phone": "555-0100",
+    })
+
+    class ExplodingResend:
+        def __init__(self):
+            raise AssertionError("dry-run must not construct a provider client")
+
+    monkeypatch.setattr(reports_tasks, "ResendService", ExplodingResend)
+    summary = await reports_tasks.dispatch_report(
+        "daily_briefing", db, dry_run=True,
+        now=datetime(2026, 8, 13, 12, 0, tzinfo=timezone.utc),
+    )
+    assert summary["dry_run"] is True
+    assert summary["emails_sent"] == 0
+    assert summary["emails_would_send"] == 1
+    assert db.notifications == []
+    assert db._find_subscription("org-1", "daily_briefing")["last_sent_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_dispatch_manual_org_targeting_and_rerun_dedupe(monkeypatch):
+    db = MockDB()
+    db.add_org("org-1", "Driven By Assets", approved=1)
+    db.add_org("org-2", "Second Org", approved=1)
+    db.add_subscription("s1", "org-1", "daily_briefing", recipients='["a@example.com"]')
+    db.add_subscription("s2", "org-2", "daily_briefing", recipients='["b@example.com"]')
+    fake = FakeResend()
+    monkeypatch.setattr(reports_tasks, "ResendService", lambda: fake)
+
+    day1 = datetime(2026, 8, 13, 12, 0, tzinfo=timezone.utc)
+    first = await reports_tasks.dispatch_report(
+        "daily_briefing", db, organization_id="org-2", now=day1
+    )
+    assert first["emails_sent"] == 1
+    assert [x["to"] for x in fake.sent] == ["b@example.com"]
+    assert db._find_subscription("org-1", "daily_briefing")["last_sent_at"] is None
+
+    # Ordinary rerun of the same reporting period is suppressed.
+    rerun = await reports_tasks.dispatch_report(
+        "daily_briefing", db, organization_id="org-2", now=day1
+    )
+    assert rerun["emails_sent"] == 0
+    assert rerun["orgs_skipped"] == 1
+    assert len(fake.sent) == 1
+
+    # Next local day delivers again.
+    day2 = datetime(2026, 8, 14, 12, 0, tzinfo=timezone.utc)
+    next_day = await reports_tasks.dispatch_report(
+        "daily_briefing", db, organization_id="org-2", now=day2
+    )
+    assert next_day["emails_sent"] == 1
+    assert [x["to"] for x in fake.sent] == ["b@example.com", "b@example.com"]
+
+
+@pytest.mark.asyncio
+async def test_dispatch_skips_when_org_or_subscription_changes_before_delivery(monkeypatch):
+    db = MockDB()
+    db.add_org("org-1", "Driven By Assets", approved=1)
+    db.add_subscription("s1", "org-1", "daily_briefing", recipients='["a@example.com"]')
+    db.add_operator("operator-1", "op-1", "Admin123!", role="admin", org_id="org-1")
+    db.add_event("org-1", {
+        "id": "ev-1", "event_time": "2026-08-13T09:30:00Z", "outcome_notes": "Call back",
+        "status": "Pending", "lead_id": None, "agent_id": None, "buyer_id": None,
+        "operator_id": "op-1", "agent_name": "Agent", "agent_phone": "555-0100",
+    })
+    fake = FakeResend()
+    monkeypatch.setattr(reports_tasks, "ResendService", lambda: fake)
+
+    original = ReportsService.resolve_delivery
+    calls = {"count": 0}
+
+    async def mutate_after_generation(self, org_id, report_type):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            # Subscription disabled between generation and immediate
+            # pre-delivery revalidation.
+            db._find_subscription("org-1", "daily_briefing")["enabled"] = 0
+        return await original(self, org_id, report_type)
+
+    monkeypatch.setattr(ReportsService, "resolve_delivery", mutate_after_generation)
+    summary = await reports_tasks.dispatch_report(
+        "daily_briefing", db,
+        now=datetime(2026, 8, 13, 12, 0, tzinfo=timezone.utc),
+    )
+    assert calls["count"] >= 2
+    assert summary["emails_sent"] == 0
+    assert fake.sent == []
+    assert db.notifications == []
+    assert db._find_subscription("org-1", "daily_briefing")["last_sent_at"] is None
+
+@pytest.mark.asyncio
+async def test_dispatch_never_delivers_disabled_subscription(monkeypatch):
+    db = MockDB()
+    db.add_org("org-1", "Driven By Assets", approved=1)
+    db.add_subscription(
+        "s1", "org-1", "daily_briefing", recipients='["a@example.com"]', enabled=0
+    )
+    fake = FakeResend()
+    monkeypatch.setattr(reports_tasks, "ResendService", lambda: fake)
+    summary = await reports_tasks.dispatch_report(
+        "daily_briefing", db,
+        now=datetime(2026, 8, 13, 12, 0, tzinfo=timezone.utc),
+    )
+    assert summary["emails_sent"] == 0
+    assert fake.sent == []
+    assert db._find_subscription("org-1", "daily_briefing")["last_sent_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_dry_run_monthly_builder_disables_snapshot_refresh(monkeypatch):
+    captured = {}
+
+    class FakeBilling:
+        def __init__(self, db):
+            self.db = db
+
+        async def get_summary(self, org_id, **kwargs):
+            captured["refresh_snapshots"] = kwargs.get("refresh_snapshots")
+            captured["period_start"] = kwargs.get("period_start")
+            captured["period_end"] = kwargs.get("period_end")
+            return {
+                "monthly_run_rate": 1000, "mtd_static": 200, "mtd_twilio": 0,
+                "mtd_meta": 0, "mtd_total": 200, "active_expense_count": 1,
+            }
+
+    class FakePerformance:
+        def __init__(self, db):
+            self.db = db
+
+        async def get_performance(self, **kwargs):
+            return {
+                "aggregate": {"raw_counts": {"offers_submitted": 1}},
+                "period": {"start_date": kwargs["start_date"], "end_date": kwargs["end_date"]},
+                "people": [],
+            }
+
+    monkeypatch.setattr(reports_tasks, "BillingService", FakeBilling)
+    monkeypatch.setattr(reports_tasks, "PerformanceAnalyticsService", FakePerformance)
+    db = MockDB()
+    db.add_org("org-1", "Driven By Assets")
+    subject, body = await reports_tasks._build_monthly_financial_summary(
+        db, "org-1", "Driven By Assets", dry_run=True,
+        now=datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc),
+    )
+    assert captured["refresh_snapshots"] is False
+    assert captured["period_start"] == "2026-08-01"
+    assert captured["period_end"] == "2026-08-31"
+    assert "August 2026" in subject
+    assert "Previous month total costs" in body

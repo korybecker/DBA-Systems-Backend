@@ -37,6 +37,8 @@ from decimal import Decimal, ROUND_HALF_UP
 
 import httpx
 
+from core.authorization import require_organization_id
+from core.models import DEFAULT_ORG_ID
 from facebook_leads.service import (
     MetaAdsAPIError,
     MetaAdsError,
@@ -46,6 +48,11 @@ from facebook_leads.service import (
 from twilio_integration.service import TwilioService, get_twilio_service
 
 logger = logging.getLogger(__name__)
+
+# Platform-wide Twilio and Meta snapshots have no organization attribution.
+# They belong to the primary Driven By Assets organization's financial reports
+# only; other organizations never see them.
+PRIMARY_ORG_ID = DEFAULT_ORG_ID
 
 # Categories synced from the Twilio Usage Records API. `calls` is the
 # aggregate voice category — never combine it with calls-inbound/outbound
@@ -95,14 +102,18 @@ def monthly_equivalent_cents(cadence: str, amount_cents: int) -> int | None:
     return None
 
 
-def mtd_static_cents(expenses: list[dict], today: date) -> int:
+def period_static_cents(
+    expenses: list[dict], period_start: date, period_end: date
+) -> int:
     """
-    Month-to-date static cost: recurring expenses prorated by days active in
-    the current month up to `today`; one_time expenses counted in full when
-    their start_date falls inside [month start, today].
+    Static cost inside one calendar month period [period_start, period_end]:
+    recurring expenses prorated by days active in the month; one_time
+    expenses counted in full when their start_date falls inside the period.
     """
-    month_start = today.replace(day=1)
-    days_in_month = monthrange(today.year, today.month)[1]
+    if period_end < period_start:
+        raise ValueError("period_end must be on or after period_start.")
+    month_anchor = period_start
+    days_in_month = monthrange(month_anchor.year, month_anchor.month)[1]
     total = 0
 
     for row in expenses:
@@ -111,17 +122,19 @@ def mtd_static_cents(expenses: list[dict], today: date) -> int:
         amount = row["amount_cents"]
 
         if row["cadence"] == "one_time":
-            if month_start <= start <= today:
+            if period_start <= start <= period_end:
                 total += amount
             continue
 
-        active_from = max(start, month_start)
-        active_to = min(end, today) if end else today
+        active_from = max(start, period_start)
+        active_to = min(end, period_end) if end else period_end
         if active_from > active_to:
             continue
 
         days_active = (active_to - active_from).days + 1
         monthly = monthly_equivalent_cents(row["cadence"], amount)
+        if monthly is None:
+            continue
         total += int(
             (Decimal(monthly) * days_active / days_in_month).quantize(
                 Decimal("1"), rounding=ROUND_HALF_UP
@@ -129,6 +142,15 @@ def mtd_static_cents(expenses: list[dict], today: date) -> int:
         )
 
     return total
+
+
+def mtd_static_cents(expenses: list[dict], today: date) -> int:
+    """
+    Month-to-date static cost: recurring expenses prorated by days active in
+    the current month up to `today`; one_time expenses counted in full when
+    their start_date falls inside [month start, today].
+    """
+    return period_static_cents(expenses, today.replace(day=1), today)
 
 
 def run_rate_cents(expenses: list[dict], today: date) -> int:
@@ -419,47 +441,89 @@ class BillingService:
 
     # ── Summary ───────────────────────────────────────────────────────────
 
-    async def get_summary(self, organization_id: str | None) -> dict:
-        twilio_meta = await self._ensure_fresh_snapshots()
-        meta_meta = await self._ensure_fresh_meta_snapshots()
+    async def get_summary(
+        self,
+        organization_id: str | None,
+        *,
+        period_start: str | None = None,
+        period_end: str | None = None,
+        refresh_snapshots: bool = True,
+    ) -> dict:
+        """
+        Organization-scoped billing summary. Explicit organization scope is
+        required; expenses are strictly the organization's own records.
 
-        params: list = []
-        org_clause = ""
-        if organization_id:
-            org_clause = " AND organization_id = $1"
-            params.append(organization_id)
+        Platform-wide Twilio/Meta snapshot costs are included only for the
+        primary Driven By Assets organization. Other organizations receive
+        zero platform costs and never trigger a platform snapshot sync.
+
+        Optional period_start/period_end (inclusive YYYY-MM-DD) select a
+        previous-calendar-month report window; when omitted the summary is
+        month-to-date. refresh_snapshots=False is the read-only dry-run mode
+        (no Twilio/Meta sync or writes).
+        """
+        org_id = require_organization_id(organization_id, context="billing summary")
+        include_platform_costs = org_id == PRIMARY_ORG_ID
+
+        if include_platform_costs:
+            if refresh_snapshots:
+                twilio_meta = await self._ensure_fresh_snapshots()
+                meta_meta = await self._ensure_fresh_meta_snapshots()
+            else:
+                twilio_meta = await self._read_only_snapshot_status(
+                    "twilio_usage_snapshots", SYNC_STALENESS_HOURS, self._get_twilio()
+                )
+                meta_meta = await self._read_only_snapshot_status(
+                    "meta_ad_spend_snapshots", META_SYNC_STALENESS_HOURS, self._get_meta()
+                )
+        else:
+            twilio_meta = {"configured": False, "stale": False, "synced_at": None}
+            meta_meta = {"configured": False, "stale": False, "synced_at": None}
 
         rows = await self.db.fetch(
-            f"SELECT * FROM expense_items WHERE deleted_at IS NULL{org_clause}",
-            *params,
+            "SELECT * FROM expense_items "
+            "WHERE deleted_at IS NULL AND organization_id = $1",
+            org_id,
         )
         expenses = [dict(row) for row in rows]
 
-        today = datetime.now(timezone.utc).date()
-        monthly_run_rate = run_rate_cents(expenses, today)
-        mtd_static = mtd_static_cents(expenses, today)
+        if period_start is not None or period_end is not None:
+            if not period_start or not period_end:
+                raise ValueError("period_start and period_end must be provided together.")
+            start_day = date.fromisoformat(str(period_start)[:10])
+            end_day = date.fromisoformat(str(period_end)[:10])
+            if end_day < start_day:
+                raise ValueError("period_end must be on or after period_start.")
+        else:
+            end_day = datetime.now(timezone.utc).date()
+            start_day = end_day.replace(day=1)
 
-        month_start = today.replace(day=1).isoformat()
-        mtd_twilio = await self.db.fetchval(
-            "SELECT COALESCE(SUM(price_cents), 0) FROM twilio_usage_snapshots "
-            "WHERE usage_date >= $1 AND usage_date <= $2",
-            month_start, today.isoformat(),
-        )
-        mtd_twilio = mtd_twilio or 0
+        monthly_run_rate = run_rate_cents(expenses, end_day)
+        mtd_static = period_static_cents(expenses, start_day, end_day)
 
-        mtd_meta = await self.db.fetchval(
-            "SELECT COALESCE(SUM(spend_cents), 0) FROM meta_ad_spend_snapshots "
-            "WHERE usage_date >= $1 AND usage_date <= $2",
-            month_start, today.isoformat(),
-        )
-        mtd_meta = mtd_meta or 0
+        mtd_twilio = 0
+        mtd_meta = 0
+        if include_platform_costs:
+            mtd_twilio = await self.db.fetchval(
+                "SELECT COALESCE(SUM(price_cents), 0) FROM twilio_usage_snapshots "
+                "WHERE usage_date >= $1 AND usage_date <= $2",
+                start_day.isoformat(), end_day.isoformat(),
+            )
+            mtd_twilio = mtd_twilio or 0
+
+            mtd_meta = await self.db.fetchval(
+                "SELECT COALESCE(SUM(spend_cents), 0) FROM meta_ad_spend_snapshots "
+                "WHERE usage_date >= $1 AND usage_date <= $2",
+                start_day.isoformat(), end_day.isoformat(),
+            )
+            mtd_meta = mtd_meta or 0
 
         active_count = sum(
             1
             for row in expenses
             if row["cadence"] != "one_time"
-            and date.fromisoformat(row["start_date"]) <= today
-            and (not row.get("end_date") or date.fromisoformat(row["end_date"]) >= today)
+            and date.fromisoformat(row["start_date"]) <= end_day
+            and (not row.get("end_date") or date.fromisoformat(row["end_date"]) >= end_day)
         )
 
         return {
@@ -477,38 +541,61 @@ class BillingService:
             "meta_synced_at": meta_meta["synced_at"],
         }
 
+    async def _read_only_snapshot_status(
+        self,
+        snapshot_table: str,
+        staleness_hours: int,
+        integration,
+    ) -> dict:
+        """Read snapshot freshness without triggering a sync or DB write."""
+        if integration is None or not integration.is_configured():
+            return {"configured": False, "stale": False, "synced_at": None}
+        if snapshot_table == "twilio_usage_snapshots":
+            row = await self.db.fetchrow(
+                "SELECT MAX(synced_at) AS synced_at, MAX(usage_date) AS last_usage_date "
+                "FROM twilio_usage_snapshots"
+            )
+        else:
+            row = await self.db.fetchrow(
+                "SELECT MAX(synced_at) AS synced_at, MAX(usage_date) AS last_usage_date "
+                "FROM meta_ad_spend_snapshots"
+            )
+        health = self._freshness(row, staleness_hours)
+        return {
+            "configured": True,
+            "stale": not health["fresh"],
+            "synced_at": health["synced_at"],
+        }
+
     # ── Expense report (on-demand download) ───────────────────────────────
 
     async def get_expense_report(self, organization_id: str | None) -> dict:
         """
         Assemble the month-to-date expense report the Financial Summary email
         and the on-demand CSV download both describe: summary totals plus
-        every active expense line item (with its tax-audit fields).
+        the organization's own active expense line items (with tax-audit
+        fields). Explicit organization scope is required.
 
         Kept here (billing owns its data) so the router can render it without
-        reports/tasks.py importing billing back — no cycle.
+        reports/tasks.py importing billing back â€” no cycle.
         """
-        summary = await self.get_summary(organization_id)
-
-        params: list = []
-        org_clause = ""
-        if organization_id:
-            org_clause = " AND organization_id = $1"
-            params.append(organization_id)
+        org_id = require_organization_id(organization_id, context="expense report")
+        summary = await self.get_summary(org_id)
 
         rows = await self.db.fetch(
-            f"SELECT * FROM expense_items WHERE deleted_at IS NULL{org_clause} "
-            f"ORDER BY start_date ASC, created_at ASC",
-            *params,
+            "SELECT * FROM expense_items "
+            "WHERE deleted_at IS NULL AND organization_id = $1 "
+            "ORDER BY start_date ASC, created_at ASC",
+            org_id,
         )
         expenses = [self._row_to_response(dict(row)) for row in rows]
 
         today = datetime.now(timezone.utc).date()
-        org_name = await self._get_org_name(organization_id)
+        org_name = await self._get_org_name(org_id)
 
         return {
             "generated_at": datetime.now(timezone.utc).isoformat(),
-            "organization_id": organization_id,
+            "organization_id": org_id,
             "organization_name": org_name,
             "period_start": today.replace(day=1).isoformat(),
             "period_end": today.isoformat(),

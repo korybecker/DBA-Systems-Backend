@@ -1,4 +1,181 @@
-# Phase 5F — Progress
+# Phase 5F - Progress
+
+## Phase 5F.1B.4 - Scheduled Report Organization Isolation
+
+Status: implemented on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120); frontend change on `feat/phase5f-organization-cleanup` (existing draft PR #121); migration head remains **122** (no new migration required); both PRs left open/unmerged; no production reporting workflow executed, no real email delivery, no production access.
+
+### Findings and decisions
+
+1. **Explicit organization scope (confirmed):** `reports/service.py` used `_settings_org()` / `DEFAULT_ORG_ID` fallbacks and allowed `get_subscriptions(None)`; `get_subscribers()` merged a NULL-organization global fallback row for organizations without their own row; `billing/service.py` allowed `get_summary(None)` / `get_expense_report(None)` and used an optional organization predicate.
+   - Report settings, subscriber resolution, content generation, billing aggregation and delivery recording now require an explicit non-empty organization id and fail closed with `OrganizationScopeError`.
+   - NULL-organization global report rows are retired from effective settings and delivery resolution. Existing global/historical rows are preserved unchanged for reconciliation (no delete/rewrite/backfill).
+   - Delivery eligibility requires an approved, non-demo (`is_demo=0` and not `DEMO_ORG_ID`), non-training (`NOT LIKE training-sandbox-%`) organization with its own enabled subscription and at least one recipient.
+   - Live organization eligibility and current subscription configuration are revalidated before generation and again immediately before delivery; delivery uses the fresh recipient list.
+   - Report settings router applies canonical `require_admin` + `require_not_demo` (live authorization, demo and training restrictions). Unapproved organizations already fail session resolution.
+   - Existing behavior preserved: DBA Systems remains an internal single-company application; no new multi-tenant product functionality was introduced.
+2. **Daily briefing isolation defects (confirmed):**
+   - Removed the fail-open `(e.organization_id = $2 OR $2 IS NULL)` predicate.
+   - Linked leads, agents, buyers and operators join with `organization_id = $1`; events with mismatched/corrupted linked entity references are excluded from the email. Soft-deleted buyer behavior is preserved.
+   - Follow-up notification recipients resolve through live, same-organization operator joins (`is_active=1`, `deleted_at IS NULL`, same organization, live training eligibility). Inactive, deleted, training-restricted or other-organization operators are never notified; legitimate same-organization events and notifications remain.
+   - Daily reporting day boundaries use the organization's configured analytics timezone (default `America/New_York`) converted to UTC `[start, end)` bounds, not the execution machine's local timezone or UTC date slicing.
+3. **Monthly financial reporting (confirmed):**
+   - Billing summary and expense report require explicit organization scope; expense SQL uses exact `organization_id = $1` equality.
+   - Platform-wide Twilio/Meta cost snapshots are included only for the primary `org-driven-by-assets` (`DEFAULT_ORG_ID`) organization; other organizations receive zero platform costs and no platform snapshot sync side effect.
+   - Scheduled monthly financial summary now covers the previous calendar month (billing costs, expense totals, canonical performance `custom` period), label from that covered month. Manual billing report remains month-to-date and inherits the same primary-only platform cost rule and own-expense filtering.
+   - Existing platform-wide snapshots are not attributed to organizations; no fabricated org-level attribution or historical backfill.
+   - Canonical analytics definitions, historical employee attribution and inclusion of inactive employees with legitimate historical activity in weekly performance reports are preserved.
+4. **Fixed reporting schedules (confirmed):**
+   - `reports/schedule.py` defines fixed schedules: daily briefing every morning (local day), weekly team performance every Monday (trailing 7 days preserved), monthly financial summary first of each month covering the previous calendar month. Calendar boundaries and DST use `ZoneInfo` in the organization's configured analytics timezone (default `America/New_York`), never the execution machine timezone.
+   - Existing delivery hour preserved: workflow crons remain `0 12 * * *` (12:00 UTC).
+   - Backend validation accepts only the fixed schedule per report type (optional confirmation; incompatible values rejected 422); responses expose fixed `schedule`, `allowed_schedules=[fixed]`, `schedule_description`, and identify incompatible stored history via `stored_schedule` / `schedule_incompatible` without rewriting it.
+   - Empty recipients are allowed only while disabled; enabled reports require at least one recipient (backend validation and frontend guidance aligned). Disabled reports never deliver.
+   - Frontend report panel removes schedule selection, displays the fixed schedule text, flags incompatible historical schedules, and allows saving empty recipients only when disabled.
+   - No general scheduling engine implemented.
+5. **Runner/workflow hardening (confirmed):**
+   - `scripts/run_report.py` validates report types against `REPORT_CATALOG`; requires an explicit `--organization-id` OR `--all-eligible-organizations` mutually exclusive selector; supports `--dry-run` (read-only DB context, no provider sends, no notifications, no delivery timestamp updates, no billing snapshot refresh).
+   - Workflow `.github/workflows/reports.yml` passes dispatch inputs through environment variables into shell arrays/quoted args (no direct shell interpolation), requires manual organization id and dry-run input, preserves scheduled fan-out across eligible organizations, restricts jobs to `refs/heads/main`, uses minimal `contents: read` permissions, concurrency group with `cancel-in-progress: false`, and `environment: production`.
+   - Human configuration required: GitHub repository Settings -> Environments -> `production` should require reviewers/restrict deployment branches to `main`; `DATABASE_URL` and `RESEND_API_KEY` should be scoped to that environment/protected branch. The workflow `if` restricts executable refs, but environment protection rules require human setup.
+   - Rerun deduplication uses persisted `report_subscriptions.last_sent_at` against the fixed schedule delivery window (daily local day, weekly local week starting Monday, monthly local calendar month) via `reports/schedule.py::delivery_already_recorded`.
+   - No exactly-once claim: there is no atomic claim/lock, concurrent runs can duplicate; provider wrapper does not send an idempotency key; if at least one recipient succeeds `last_sent_at` is stamped so an ordinary rerun skips remaining failed recipients (partial delivery limitation); a crash after send before timestamp update can duplicate on rerun; if all sends fail no timestamp is stamped and a rerun retries all recipients.
+6. **Legacy-data reconciliation (documented only; no automatic ownership assignment, no backfills, no production data changes).**
+
+### Mandatory pre-production reconciliation queries
+
+Run read-only and reconcile manually before rollout:
+
+```sql
+-- 1. NULL-org report subscriptions and duplicate global defaults
+SELECT report_type, COUNT(*) AS global_rows
+FROM report_subscriptions
+WHERE organization_id IS NULL AND deleted_at IS NULL
+GROUP BY report_type;
+
+SELECT report_type, COUNT(*) AS row_count, array_agg(id) AS ids
+FROM report_subscriptions
+WHERE organization_id IS NULL AND deleted_at IS NULL
+GROUP BY report_type HAVING COUNT(*) > 1;
+
+-- 2. Organizations relying on retired global default recipients
+SELECT o.id, o.name, s.report_type
+FROM report_subscriptions s
+CROSS JOIN organizations o
+LEFT JOIN report_subscriptions own
+  ON own.organization_id = o.id
+ AND own.report_type = s.report_type
+ AND own.deleted_at IS NULL
+WHERE s.organization_id IS NULL AND s.deleted_at IS NULL AND s.enabled = 1
+  AND o.is_approved = 1
+  AND COALESCE(o.is_demo, 0) = 0
+  AND o.id <> 'org-demo-sandbox'
+  AND o.id NOT LIKE 'training-sandbox-%'
+  AND own.id IS NULL;
+
+-- 3. Incompatible legacy schedule configurations
+SELECT id, organization_id, report_type, schedule,
+       CASE report_type
+         WHEN 'daily_briefing' THEN 'daily'
+         WHEN 'weekly_team_performance' THEN 'weekly'
+         WHEN 'monthly_financial_summary' THEN 'monthly'
+       END AS fixed_schedule
+FROM report_subscriptions
+WHERE deleted_at IS NULL
+  AND schedule IS DISTINCT FROM CASE report_type
+         WHEN 'daily_briefing' THEN 'daily'
+         WHEN 'weekly_team_performance' THEN 'weekly'
+         WHEN 'monthly_financial_summary' THEN 'monthly'
+       END;
+
+-- 4. Residual organizations.daily_briefing_emails configuration
+SELECT id, name, daily_briefing_emails
+FROM organizations
+WHERE daily_briefing_emails IS NOT NULL
+  AND btrim(daily_briefing_emails) <> ''
+  AND daily_briefing_emails <> '[]';
+
+-- 5. NULL/blank-org report source records (review; snapshots are platform-wide by design)
+SELECT 'events' AS source, COUNT(*) FROM events WHERE organization_id IS NULL OR btrim(organization_id) = ''
+UNION ALL SELECT 'leads', COUNT(*) FROM leads WHERE organization_id IS NULL OR btrim(organization_id) = ''
+UNION ALL SELECT 'agents', COUNT(*) FROM agents WHERE organization_id IS NULL OR btrim(organization_id) = ''
+UNION ALL SELECT 'buyers', COUNT(*) FROM buyers WHERE organization_id IS NULL OR btrim(organization_id) = ''
+UNION ALL SELECT 'operators', COUNT(*) FROM operators WHERE organization_id IS NULL OR btrim(organization_id) = ''
+UNION ALL SELECT 'expense_items', COUNT(*) FROM expense_items WHERE organization_id IS NULL OR btrim(organization_id) = '';
+
+-- 6. Invalid cross-organization entity and operator references
+SELECT e.id, e.organization_id AS event_org, e.lead_id, l.organization_id AS lead_org,
+       e.agent_id, a.organization_id AS agent_org, e.buyer_id, b.organization_id AS buyer_org
+FROM events e
+LEFT JOIN leads l ON l.id = e.lead_id
+LEFT JOIN agents a ON a.id = e.agent_id
+LEFT JOIN buyers b ON b.id = e.buyer_id
+WHERE e.deleted_at IS NULL
+  AND (
+    (e.lead_id IS NOT NULL AND (l.id IS NULL OR l.organization_id IS DISTINCT FROM e.organization_id))
+    OR (e.agent_id IS NOT NULL AND (a.id IS NULL OR a.organization_id IS DISTINCT FROM e.organization_id))
+    OR (e.buyer_id IS NOT NULL AND (b.id IS NULL OR b.organization_id IS DISTINCT FROM e.organization_id))
+  );
+
+SELECT e.id, e.organization_id, e.operator_id, op.id AS operator_pk, op.organization_id AS operator_org,
+       op.is_active, op.deleted_at
+FROM events e
+JOIN operators op ON op.username = e.operator_id
+WHERE op.organization_id IS DISTINCT FROM e.organization_id
+   OR op.is_active <> 1
+   OR op.deleted_at IS NOT NULL;
+
+SELECT e.id, e.organization_id, e.assigned_operator_id, op.organization_id AS operator_org,
+       op.is_active, op.deleted_at
+FROM events e
+JOIN operators op ON op.id = e.assigned_operator_id
+WHERE op.organization_id IS DISTINCT FROM e.organization_id
+   OR op.is_active <> 1
+   OR op.deleted_at IS NOT NULL;
+```
+
+### Changed files
+
+Backend production:
+- `reports/schedule.py` (new fixed schedule/period/dedupe helpers)
+- `reports/schemas.py` (fixed schedule catalog, response/request validation)
+- `reports/service.py` (explicit org scope, no DEFAULT_ORG_ID/global fallback, live delivery resolution, record_sent org scope)
+- `reports/router.py` (require_not_demo, fixed schedule validation, disabled-empty recipients)
+- `reports/tasks.py` (daily briefing isolation/notifications, previous-month billing, dry-run/revalidation/dedupe)
+- `billing/service.py` (explicit org, own expenses, primary-only platform costs, previous-month window, dry-run snapshot read-only)
+- `scripts/run_report.py` (canonical validation, explicit selector, dry-run)
+- `.github/workflows/reports.yml` (safe inputs, trusted ref, permissions, concurrency, manual org/dry-run)
+
+Backend tests/docs:
+- `test_phase5f_report_isolation_db.py` (new real PostgreSQL/ASGI regressions)
+- `test_reports.py`, `test_billing.py`, `test_phase5f_authorization_db.py` (updated contracts + regressions)
+- `docs/PHASE5F_PROGRESS.md` (this section)
+
+Frontend:
+- `src/api/client.ts`, `src/hooks/useReportSettings.ts`
+- `src/components/presenters/ReportSettingsPanel.tsx`
+- `src/components/presenters/ReportSettingsPanel.test.tsx` (new)
+
+### Targeted verification (local)
+
+- Backend targeted suites (`test_reports.py`, `test_billing.py`, `test_phase5f_report_isolation_db.py`, `test_phase5f_authorization_db.py`): **84 passed** against local `testdb` (includes real PostgreSQL delivery eligibility/global-row retirement, live eligibility/subscription changes, daily related-entity + notification recipient isolation, monthly expense/platform cost isolation, weekly inactive historical attribution, fixed schedule/DST/previous-month boundaries, manual targeting, dry-run safety, rerun dedup).
+- Frontend: `npx tsc --noEmit --pretty false` passed; `npx vitest run src/components/presenters/ReportSettingsPanel.test.tsx` **4 passed**.
+- Headed Playwright verification (Microsoft Edge via cached playwright-core, temporary local Vite preview page removed afterward): report settings panel displayed fixed schedule "Every morning", had 0 schedule `<select>` controls, showed legacy schedule warning, rejected empty recipients while enabled, allowed save with empty recipients after disabling, 0 console errors.
+- Focused Semgrep CLI (`p/owasp-top-ten` + `p/python` backend; `p/owasp-top-ten` + `p/typescript` frontend) on all modified/new production files: **0 findings**.
+- Migration head unchanged **122**; local `testdb`/`.env.test`/QA data/mocked integrations preserved; test-created rows cleaned; no full local suite or repository-wide Semgrep run; no production reporting workflow executed; no real email sent.
+
+### CI evidence
+
+Recorded in the delivery report for the exact final pushed backend/frontend SHAs (including this documentation commit); both PRs remain open and unmerged.
+
+### Outstanding limitations / risks
+
+- Partial/concurrent delivery limitations described above; exactly-once delivery is not guaranteed by existing delivery state/provider wrapper.
+- Historical NULL-org rows, legacy schedules, residual `organizations.daily_briefing_emails`, NULL-org events and cross-org entity/operator references require the manual reconciliation above; code intentionally preserves them and excludes affected rows from delivery where they cannot be safely attributed.
+- GitHub `production` environment reviewer/branch protection and secret scoping require human repository configuration.
+- Daily briefing reports an event as excluded when its linked lead/agent/buyer belongs to another organization; reconciliation should identify and correct such corrupted references.
+- Existing weekly report behavior uses trailing 7 days ending on the delivery day (preserved); no general scheduling engine or arbitrary schedule support exists.
+
+### Approximate elapsed time
+
+Approximately 55 minutes of implementation, targeted local tests, Semgrep, headed Playwright verification, and documentation (excluding CI wait).
 
 ## Phase 5F.1B.3 — Final Bounded Corrections
 

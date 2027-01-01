@@ -2,24 +2,42 @@ name: Email Reports
 
 on:
   schedule:
-    # 12:00 UTC = 7:00 AM Central Daylight Time (CDT)
-    - cron: '0 12 * * *'   # Follow-up briefings — every day
-    - cron: '0 12 1 * *'   # Financial summary — 1st of each month
-    - cron: '0 12 * * 1'   # Team performance — Mondays
-  workflow_dispatch: # Allows manual trigger from GitHub UI for testing
+    # 12:00 UTC — preserved existing delivery hour for all fixed schedules.
+    - cron: '0 12 * * *'   # Daily briefing — every morning
+    - cron: '0 12 1 * *'   # Monthly financial summary — 1st of each month (previous calendar month)
+    - cron: '0 12 * * 1'   # Weekly team performance — every Monday
+  workflow_dispatch:
     inputs:
       report_type:
         description: 'Report type to dispatch'
-        required: false
-        default: 'daily_briefing'
+        required: true
         type: choice
         options:
           - daily_briefing
           - monthly_financial_summary
           - weekly_team_performance
+      organization_id:
+        description: 'Explicit organization id (required for manual executions)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Dry run (no sends, notifications, timestamp updates or mutations)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: email-reports-${{ github.event.schedule || github.event.inputs.report_type || 'manual' }}
+  cancel-in-progress: false
 
 jobs:
   dispatch:
+    # Production report execution is restricted to the trusted default branch.
+    if: github.ref == 'refs/heads/main'
+    environment: production
     runs-on: ubuntu-latest
     steps:
       - name: Check out repo
@@ -41,15 +59,34 @@ jobs:
           ALLOW_PRODUCTION_DATABASE_WRITES: "true"
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPORT_SCHEDULE: ${{ github.event.schedule }}
+          REPORT_TYPE_INPUT: ${{ github.event.inputs.report_type }}
+          ORGANIZATION_ID_INPUT: ${{ github.event.inputs.organization_id }}
+          DRY_RUN_INPUT: ${{ github.event.inputs.dry_run }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            REPORT_TYPE="${{ github.event.inputs.report_type }}"
-          elif [ "${{ github.event.schedule }}" = "0 12 1 * *" ]; then
-            REPORT_TYPE="monthly_financial_summary"
-          elif [ "${{ github.event.schedule }}" = "0 12 * * 1" ]; then
-            REPORT_TYPE="weekly_team_performance"
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -z "${REPORT_TYPE_INPUT:-}" ] || [ -z "${ORGANIZATION_ID_INPUT:-}" ]; then
+              echo "report_type and organization_id are required for manual execution" >&2
+              exit 1
+            fi
+            args=(--report-type "$REPORT_TYPE_INPUT" --organization-id "$ORGANIZATION_ID_INPUT")
+            if [ "${DRY_RUN_INPUT:-false}" = "true" ]; then
+              args+=(--dry-run)
+            fi
+            python scripts/run_report.py "${args[@]}"
           else
-            REPORT_TYPE="daily_briefing"
+            case "${REPORT_SCHEDULE:-}" in
+              '0 12 1 * *') REPORT_TYPE="monthly_financial_summary" ;;
+              '0 12 * * 1') REPORT_TYPE="weekly_team_performance" ;;
+              '0 12 * * *') REPORT_TYPE="daily_briefing" ;;
+              *)
+                echo "Unexpected report schedule: ${REPORT_SCHEDULE:-<empty>}" >&2
+                exit 1
+                ;;
+            esac
+            python scripts/run_report.py \
+              --report-type "$REPORT_TYPE" \
+              --all-eligible-organizations
           fi
-          echo "Dispatching report: $REPORT_TYPE"
-          python scripts/run_report.py --report-type "$REPORT_TYPE"

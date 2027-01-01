@@ -58,8 +58,10 @@ from billing.service import (
     TwilioSyncError,
     monthly_equivalent_cents,
     mtd_static_cents,
+    period_static_cents,
     run_rate_cents,
 )
+from core.authorization import OrganizationScopeError
 from core.ratelimit import reset_rate_limits
 from facebook_leads.service import MetaAdsAPIError, MetaAdsService
 
@@ -630,12 +632,18 @@ def test_stale_snapshots_trigger_sync_and_failure_sets_stale_flag():
 def test_summary_combines_static_and_twilio():
     async def run():
         db = MockDB()
+        primary = "org-driven-by-assets"
+        db.add_org(primary, "Driven By Assets")
         today = datetime.now(timezone.utc).date()
         month_day = today.strftime("%Y-%m")
         db.add_expense("e1", "Droplet", "DigitalOcean", 1200, "monthly",
-                       f"{month_day}-01", org_id=None)
+                       f"{month_day}-01", org_id=primary)
         db.add_expense("e2", "Setup Fee", "Acme", 5000, "one_time",
-                       today.isoformat(), org_id=None)
+                       today.isoformat(), org_id=primary)
+        # Another organization's expense must never appear in the primary
+        # organization's summary.
+        db.add_expense("e3", "Other Org Cost", "Other", 99999, "monthly",
+                       f"{month_day}-01", org_id="org-other")
         # Seed the snapshots inside the CURRENT month. Using "yesterday"
         # breaks on the 1st (yesterday falls in the prior month and is
         # correctly excluded from month-to-date). `today` is always in-month
@@ -646,7 +654,7 @@ def test_summary_combines_static_and_twilio():
         db.add_meta_snapshot("act_123", usage_day, 250)
 
         service = BillingService(db, twilio=FakeTwilio(), meta_ads=FakeMeta())
-        summary = await service.get_summary(None)
+        summary = await service.get_summary(primary)
 
         assert summary["monthly_run_rate"] == 1200  # one_time excluded
         assert summary["mtd_twilio"] == 315
@@ -658,6 +666,34 @@ def test_summary_combines_static_and_twilio():
         assert summary["twilio_stale"] is False
         assert summary["meta_configured"] is True
         assert summary["meta_stale"] is False
+
+        # Non-primary org: own expenses only, zero platform costs, no sync.
+        other = await service.get_summary("org-other")
+        assert other["mtd_static"] == period_static_cents(
+            [db.expenses["e3"]], today.replace(day=1), today
+        )
+        assert other["monthly_run_rate"] == 99999
+        assert other["mtd_twilio"] == 0
+        assert other["mtd_meta"] == 0
+        assert other["twilio_configured"] is False
+        assert other["meta_configured"] is False
+
+        # Explicit organization scope is required (fail closed).
+        with pytest.raises(OrganizationScopeError):
+            await service.get_summary(None)
+        with pytest.raises(OrganizationScopeError):
+            await service.get_summary("   ")
+        with pytest.raises(OrganizationScopeError):
+            await service.get_expense_report(None)
+
+        # Previous-calendar-month window for the primary org only includes
+        # the requested month.
+        prior = await service.get_summary(
+            primary, period_start="2026-02-01", period_end="2026-02-28"
+        )
+        assert prior["mtd_static"] == 0
+        assert prior["mtd_twilio"] == 0
+        assert prior["mtd_meta"] == 0
 
     asyncio.run(run())
 

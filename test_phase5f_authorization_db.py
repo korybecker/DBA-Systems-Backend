@@ -1129,12 +1129,16 @@ def test_api_key_machine_identity_and_internal_system_scope():
             with pytest.raises(OrganizationScopeError):
                 await admin_svc.get_deactivation_impact(fx.operator_ids["rep-a"], None)
 
-            # Trusted scheduled-report global defaults path (organization_id
-            # None = platform-wide default subscriptions) still works for
-            # internal callers while user-facing org-less admin is denied.
+            # Phase 5F.1B.4: report settings require explicit organization
+            # scope (no NULL-org global defaults path), while the trusted
+            # scheduled runner's system-wide subscriber scan still works
+            # without widening into NULL-org global rows.
             report_svc = ReportsService(conn)
-            global_subs = await report_svc.get_subscriptions(None)
-            assert isinstance(global_subs, list)
+            with pytest.raises(OrganizationScopeError):
+                await report_svc.get_subscriptions(None)
+            scheduled_subs = await report_svc.get_subscribers("daily_briefing")
+            assert isinstance(scheduled_subs, list)
+            assert all(s.get("organization_id") for s in scheduled_subs)
         finally:
             if key_ids:
                 await conn.execute(
