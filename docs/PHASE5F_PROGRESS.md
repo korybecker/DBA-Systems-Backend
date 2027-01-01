@@ -1,4 +1,71 @@
-# Phase 5F.1A — Authorization Foundation Progress
+# Phase 5F — Progress
+
+## Phase 5F.1B.1 — Removal of Public Organization Signup
+
+Status: implemented and ready for independent review; draft PRs open on stacked branches; CI green at the implementation commits; no migrations.
+
+### Approved Phase 5F.1B decisions
+
+1. DBA Systems is exclusively an internal application for Driven By Assets LLC. Public organization registration is removed entirely.
+2. Legacy unauthenticated/shared-secret ingestion will be retired in 5F.1B.2; the owner knows of no dependent legacy integrations outside the bookmarklet.
+3. Explicit global suppression revocation authority will be introduced in 5F.1B.3, default disabled, with owner-authorized grant/revoke and audited reasons. No ordinary administrator self-grant, platform-wide bypass, or demo/training access.
+4. Existing organization and operator records are preserved pending a read-only data audit.
+5. The existing organization model, demo and training isolation, and organization-level authorization are retained. Broader schema hardening is deferred until audit approval.
+6. Scheduled report isolation correction is deferred to 5F.1B.4.
+Only 5F.1B.1 was authorized and implemented in this checkpoint.
+
+### Implementation
+
+Backend:
+- Removed `POST /api/organizations/signup` and the exclusively signup-specific `organizations` package (`router.py`, `service.py`, `schemas.py`, `__init__.py`).
+- Removed the router import/registration from `main.py`; no replacement public organization-creation path exists.
+- Preserved existing authentication, approved/pending organization eligibility, bootstrap seeding, internal Admin Team employee creation, demo tenant provisioning/login, and DBA Academy per-employee training sandbox provisioning.
+- No existing organization or operator records were modified, deactivated, deleted, or reassigned; no migrations were added (head remains 119).
+- Updated the Phase 5A API scenario to seed its pending organization directly and assert the signup route returns 404 with zero records created.
+- Added `test_phase5f_org_cleanup.py` (route/OpenAPI absence + 404) and `test_phase5f_org_cleanup_db.py` (real PostgreSQL: 404 with unchanged organization/operator counts; approved/pending organization eligibility; bootstrap seeding to default org; internal employee creation; demo provisioning/login; Academy sandbox provisioning).
+- Updated `backend/AGENTS.md` local guidance to remove obsolete public signup/rate-limit references (`AGENTS.md` is gitignored and not part of the commit).
+
+Frontend:
+- Removed `src/components/OrgSignupModal.tsx`, the landing-page `Create Organization` action/modal path, and `OrgSignupRequest`/`OrgSignupResponse`/`apiSignupOrganization` from `src/api/client.ts`.
+- Updated the `PendingApproval` copy used by the login ORG_PENDING branch so it no longer implies public registration.
+- Preserved the landing page, login experience, demo access, and Admin Team employee-creation workflow.
+- Added `src/pages/OrgSignupRemoval.test.tsx` covering absence of registration controls/modal/signup requests, absence of the obsolete client export, available login form, and functional demo login/read-only demo state.
+
+### Targeted verification
+
+- Backend selection (`test_phase5f_org_cleanup.py`, `test_phase5f_org_cleanup_db.py`, `test_phase5a_api.py`, `test_bootstrap_org_db.py`, `test_openapi_schema.py`): **10 passed** against local isolated `testdb`.
+- Focused demo/academy selection (`test_demo_account.py`, `test_academy.py` with demo/seed/sandbox/training filter): **24 passed**.
+- Frontend typecheck: `npx tsc --noEmit --pretty false` passed.
+- Frontend focused tests: `npx vitest run src/pages/OrgSignupRemoval.test.tsx` — **4 passed**.
+- Focused Semgrep: `main.py` and `Landing.tsx` — no findings. `client.ts` and `PendingApproval.tsx` were scanned via ASCII-sanitized temp copies because the Semgrep MCP runner hits the Windows `charmap` decode failure on pre-existing non-ASCII bytes — no findings on the sanitized copies.
+- Headed Playwright against the local mocked stack: landing page shows only `Sign In` with no `Create Organization` control or signup modal; admin login reaches `/dashboard`; `/admin/team` loads and `+ Create Employee` opens the employee-creation modal with First Name/Email/Password fields; **0 console errors**.
+- Local dev stack: restarted only the affected backend with preserved `APP_ENV=test`, `DOTENV_FILE=.env.test`, and existing feature flags; `/` returns 200, admin login returns 200, `POST /api/organizations/signup` returns 404. An accidental probe signup accepted by the stale pre-restart backend was inspected and removed from local `testdb`; no QA dataset was modified.
+
+### CI evidence (implementation commits)
+
+- Backend commit: `68119d70f4a2f0b46784a9e2912242baa93b0c13`
+  - PR: https://github.com/korybecker/DBA-Systems-Backend/pull/120 (draft, stacked on `feat/phase5f-authorization-foundation`)
+  - CI run: https://github.com/korybecker/DBA-Systems-Backend/actions/runs/53091487573
+  - Results: `unit-tests` **1217 passed / 270 skipped** (including the 2 new cleanup DB tests skipped by design in unit-only mode); `test` **1485 passed / 2 skipped** (missing sibling frontend clone only); mandatory PostgreSQL integration gate `collected=259 executed_passed=259 executed_failed=0 skipped=0 forbidden_db_skips=0`; bootstrap and gate verified `migrations=119 head=119`.
+- Frontend commit: `4206646cafd43e5b1b7cf606daa19e7f7d7ea6ad`
+  - PR: https://github.com/korybecker/DBA-Systems-Frontend/pull/121 (draft, stacked on `feat/phase5f-deal-calendar-integrity`)
+  - CI run: https://github.com/korybecker/DBA-Systems-Frontend/actions/runs/53091488968
+  - Results: `ci` passed in 1m35s; TypeScript check passed; **132 test files / 836 tests passed, 1 skipped**; production build succeeded.
+
+### Delivery and remaining checkpoints
+
+- Branches: `feat/phase5f-organization-cleanup` in both repositories.
+- Only 5F.1B.1 is implemented; subsequent work remains untouched and unauthorized until review.
+- Remaining checkpoints: 5F.1B.2 legacy unauthenticated/shared-secret ingestion retirement; 5F.1B.3 explicit global suppression revocation authority (default disabled, owner-authorized grant/revoke with audited reasons); 5F.1B.4 scheduled report isolation correction; read-only organization/operator ownership data audit before any backfill/schema hardening; preserved legacy compatibility items noted under 5F.1A below.
+- Limitations: full suites were left to CI by instruction; the docs-only follow-up commit records this evidence and its own CI is verified separately at the final pushed documentation HEAD; no migrations, production access, external communications, merges, deployments, ingestion changes, suppression changes, or report-filtering changes were performed.
+
+### Approximate elapsed time
+
+Approximately 20 minutes of implementation, targeted verification, Playwright QA, CI monitoring, and documentation.
+
+---
+
+## Phase 5F.1A — Authorization Foundation Progress
 
 Status: independent review correction pass complete; draft PR open; CI green at the verification commit shown below.
 
