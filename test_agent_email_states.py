@@ -55,7 +55,7 @@ from leads.schemas import WebhookIngestRequest
 from marketing.schemas import MarketingTestSendRequest
 from marketing.service import MarketingService, MarketingValidationError
 from resend.service import ResendService
-from test_ingest_dedup import MockDB, make_request, make_agent_row
+from test_ingest_dedup import INGEST_IDENTITY, MockDB, make_request, make_agent_row
 from test_marketing import FakeDB as MarketingFakeDB, _run
 
 
@@ -374,7 +374,7 @@ async def _ingest(db, address, name, email, phone):
 
 async def _ingest_request(db, req):
     from leads.router import ingest_lead
-    return await ingest_lead(make_request(db), req)
+    return await ingest_lead(make_request(db), req, identity=INGEST_IDENTITY)
 
 
 def test_no_email_scrape_creates_null_and_repeat_scrape_reuses_agent():
