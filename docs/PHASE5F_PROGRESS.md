@@ -1,6 +1,6 @@
 # Phase 5F.1A — Authorization Foundation Progress
 
-Status: implementation complete; local targeted verification complete; PR/CI pending update below.
+Status: implementation complete; draft PR open; CI green at the verification commit shown below.
 
 ## Approved Phase 5F decisions (baseline for 5F.1A)
 
@@ -100,7 +100,7 @@ Tests:
 - `backend/test_phase5f_authorization.py` (new unit/ASGI-fake regressions)
 - `backend/test_phase5f_authorization_db.py` (new real PostgreSQL/ASGI regressions)
 - Updated existing fakes/expectations for live org eligibility and removed implicit NULL-org platform expectations:
-  `test_access_scopes.py`, `test_analytics_calls.py`, `test_apikeys.py`, `test_billing.py`, `test_call_recordings.py`, `test_communication_eligibility.py`, `test_contract_archive.py`, `test_demo_account.py`, `test_live_coaching.py`, `test_offer_custom_document.py`, `test_offer_preview.py`, `test_offline_forward.py`, `test_phase5a_api.py`, `test_reports.py`, `test_subject_to_offer.py`, `test_team_scoping.py`, `test_twilio_mock.py`, `test_verbal_offers.py`.
+  `test_access_scopes.py`, `test_academy.py`, `test_analytics_calls.py`, `test_apikeys.py`, `test_billing.py`, `test_call_recordings.py`, `test_communication_eligibility.py`, `test_contract_archive.py`, `test_demo_account.py`, `test_live_coaching.py`, `test_offer_custom_document.py`, `test_offer_preview.py`, `test_offline_forward.py`, `test_phase2e_meaningful_analytics_db.py`, `test_phase5a_api.py`, `test_reports.py`, `test_subject_to_offer.py`, `test_team_scoping.py`, `test_twilio_mock.py`, `test_verbal_offers.py`, and shared `sms_test_helpers.py`.
 
 Docs:
 - `backend/docs/PHASE5F_PROGRESS.md` (this file)
@@ -108,22 +108,24 @@ Docs:
 ## Delivery / verification record
 
 - Branch: `feat/phase5f-authorization-foundation` stacked on `feat/phase5e-departmental-workspaces` (backend PR #118 baseline `03387204bda3b5126e7c65357f2ab353663cec15`).
-- Implementation commit SHA: _pending_
-- PR URL: _pending_
-- Exact CI run URL: _pending_
+- Implementation commit SHA: `185dd2f9f6cb808028402c6b3756f323c4f55d8c` (Phase 5F.1A implementation + CI correction commit)
+- PR URL: https://github.com/korybecker/DBA-Systems-Backend/pull/119 (draft, stacked on `feat/phase5e-departmental-workspaces`)
+- Exact CI run URL: https://github.com/korybecker/DBA-Systems-Backend/actions/runs/53069303035
+- CI result at that SHA: `unit-tests` 1213 passed / 265 skipped (unit-only DB skips by design); `test` 1476 passed / 2 skipped (frontend sibling clone absent); PostgreSQL integration gate: collected=254 executed_passed=254 executed_failed=0 skipped=0 forbidden_db_skips=0. Initial CI run 53068533754 exposed remaining auth fixtures and a pre-existing month-boundary analytics seed; both were corrected in commit `185dd2f` without weakening assertions.
 
 ### Local targeted test evidence
 
 - `test_phase5f_authorization.py`: 10 passed (real HTTP via FastAPI/TestClient, fake DB) covering NULL-org admin/manager/employee login + session + `/auth/me`, dangling/unapproved org, stale claims/live invalidation, valid users, capability-only agent access, defensive dependency gates, `list_org_operators`/`get_scoped_operator_ids`, API-key identity, admin service org requirement, global suppression fail-closed + org revoke, internal eligibility helper.
 - `test_phase5f_authorization_db.py`: 5 passed against real PostgreSQL (`dba_postgres_test:5432/testdb`) via ASGI HTTP + database effect assertions: NULL-org identities across login/session/profile/Twilio, live invalidation and stale claims, cross-org lead/admin read + mutation isolation, default-org admin/manager/rep + agent-only + demo + training + feature-disabled compatibility, shared/global suppression visibility/enforcement/audited org revocation/fail-closed global revocation, API-key identity fail-closed, trusted internal/system scopes (global list, report global defaults, AdminService).
 - Targeted existing affected suites: `test_phase5a_api.py`, `test_demo_account.py`, `test_twilio_mock.py`, `test_apikeys.py`, `test_communication_eligibility.py`, `test_request_validation_endpoints.py`, `test_team_scoping.py`, `test_phase2_calls_api.py`, `test_call_recordings.py::test_settings_http_surface` — 85 passed after local env `MARKETING_TEST_MODE=false` and the intentional settings surface update (the two marketing test-mode checks are environment-dependent; they pass with test mode disabled).
-- Existing fakes in billing/analytics/contract/offer/reports/live-coaching/offline-forward/verbal-offer suites were updated only to answer the new live-organization eligibility query; no security assertions were weakened. (Local baseline worktree confirmed unrelated pre-existing local failures in `test_offline_forward.py`/`test_call_recordings.py` service-level inbound org-resolution mocks.)
+- CI-failure correction verification: `test_academy.py`, `test_sms_service.py`, `test_sms_media.py`, and `test_phase2e_meaningful_analytics_db.py` — 104 passed after fixing the remaining shared SMS/auth fakes and the month-boundary batch seed (no assertions weakened).
+- Existing fakes in billing/analytics/contract/offer/reports/live-coaching/offline-forward/verbal-offer/SMS/academy suites were updated only to answer the new live-organization eligibility query; no security assertions were weakened. (Local baseline worktree confirmed unrelated pre-existing local failures in `test_offline_forward.py`/`test_call_recordings.py` service-level inbound org-resolution mocks.)
 - Focused Semgrep scans on every changed production source file: no findings introduced. One pre-existing heuristic credential-log warning (`apikeys/service.py:203` logs only `key_id`) was not introduced by this change.
 
 ### PostgreSQL gate evidence
 
 - Local real PostgreSQL integration run: `test_phase5f_authorization_db.py` 5 passed, 0 skipped, against isolated local `testdb`.
-- CI mandatory PostgreSQL integration gate: _pending CI URL/results below_.
+- CI mandatory PostgreSQL integration gate: run https://github.com/korybecker/DBA-Systems-Backend/actions/runs/53069303035 — `collected=254 executed_passed=254 executed_failed=0 skipped=0 forbidden_db_skips=0` (full suite 1476 passed, 2 skipped for missing sibling frontend clone only).
 
 ### Remaining material risks and 5F.1B prerequisites
 
@@ -135,4 +137,4 @@ Docs:
 
 ### Approximate elapsed time
 
-Approximately 2 hours of implementation/verification work.
+Approximately 35 minutes of implementation/verification work.
