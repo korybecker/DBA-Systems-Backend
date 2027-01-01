@@ -14,6 +14,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.security import HTTPAuthorizationCredentials
 
+from core.authorization import ORG_PENDING_ERROR_TYPE, ORG_REQUIRED_ERROR_TYPE, OrganizationScopeError
 from core.deps import bearer_scheme, get_current_user
 from core.errors import problem as create_problem_detail
 from core.ratelimit import rate_limit
@@ -22,6 +23,7 @@ from auth.service import (
     AuthService,
     AccountDeactivatedError,
     OrganizationPendingError,
+    OrganizationRequiredError,
     revoke_token,
 )
 
@@ -76,12 +78,23 @@ async def login(
                 instance="/api/auth/login"
             ) | {"code": "ACCOUNT_DEACTIVATED"}
         )
+    except OrganizationRequiredError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type=ORG_REQUIRED_ERROR_TYPE,
+                title="Organization Assignment Required",
+                detail="This account is not assigned to an active organization. Contact your administrator.",
+                instance="/api/auth/login"
+            ) | {"code": "ORG_REQUIRED"}
+        )
     except OrganizationPendingError as exc:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=create_problem_detail(
                 status_code=403,
-                error_type="https://dba-system.example.com/errors/org-pending",
+                error_type=ORG_PENDING_ERROR_TYPE,
                 title="Organization Pending Activation",
                 detail="Organization pending activation",
                 instance="/api/auth/login"
@@ -228,6 +241,49 @@ async def get_me(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    # Immutable identity binding: tokens carrying an operator id claim must
+    # resolve to that exact operator, never a reused/reassigned username.
+    if not AuthService.token_operator_id_matches(payload, profile.get("id")):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=create_problem_detail(
+                status_code=401,
+                error_type="https://dba-system.example.com/errors/auth-failed",
+                title="Authentication Failed",
+                detail="Token identity does not match the active account.",
+                instance="/api/auth/me"
+            ),
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # Phase 5F.1A: /auth/me is an alternate authenticated entry point and
+    # must enforce the same fail-closed organization boundary as protected
+    # route dependencies (no profile/session for malformed identities).
+    try:
+        AuthService.require_profile_organization(profile)
+    except OrganizationRequiredError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type=ORG_REQUIRED_ERROR_TYPE,
+                title="Organization Assignment Required",
+                detail="This account is not assigned to an active organization.",
+                instance="/api/auth/me"
+            )
+        )
+    except OrganizationPendingError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type=ORG_PENDING_ERROR_TYPE,
+                title="Organization Pending Activation",
+                detail="Organization pending activation",
+                instance="/api/auth/me"
+            ) | {"organization_name": exc.organization_name}
+        )
+
     from core.training import is_training_restricted
 
     role = profile.get("role", "admin")
@@ -334,9 +390,9 @@ async def get_me(
         "organization": {
             "id": profile.get("organization_id"),
             "name": profile.get("organization_name"),
-            "is_approved": bool(profile.get("organization_is_approved", 1)),
+            "is_approved": bool(profile.get("organization_is_approved", 0)),
             "is_demo": bool(profile.get("organization_is_demo", 0)),
-        } if profile.get("organization_id") else None,
+        },
     }
 
 
@@ -357,5 +413,17 @@ async def list_org_operators(
     assignee picker and the admin/manager calendar team filter.
     """
     auth_service = AuthService(request.app.state.db)
-    rows = await auth_service.list_org_operators(current_user.get("organization_id"))
+    try:
+        rows = await auth_service.list_org_operators(current_user.get("organization_id"))
+    except OrganizationScopeError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type=ORG_REQUIRED_ERROR_TYPE,
+                title="Organization Assignment Required",
+                detail="This account is not assigned to an active organization.",
+                instance="/api/auth/operators"
+            )
+        )
     return [OrgOperator(**row) for row in rows]

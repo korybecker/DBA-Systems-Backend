@@ -735,8 +735,15 @@ def test_shared_pool_suppression_is_global_and_platform_managed():
             await svc.revoke_suppression(org2, created["id"])
         assert exc.value.status_code == 403
 
-        result = await svc.revoke_suppression(platform, created["id"])
-        assert result["revoked"] is True
+        # Phase 5F.1A: a NULL-organization "platform" actor no longer carries
+        # implicit global authority; global revocation fails closed until an
+        # explicit capability is introduced (5F.1B). The global suppression
+        # remains enforced and unrevoked.
+        with pytest.raises(CommunicationGovernanceError) as platform_exc:
+            await svc.revoke_suppression(platform, created["id"])
+        assert platform_exc.value.status_code == 403
+        assert db.suppressions[created["id"]]["revoked_at"] is None
+        assert db.suppressions[created["id"]]["organization_id"] is None
 
     _run(run())
 

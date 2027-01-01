@@ -12,7 +12,13 @@ from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, Query, status
 
-from auth.service import AuthService
+from auth.service import (
+    AuthService,
+    OrganizationPendingError,
+    OrganizationRequiredError,
+    load_eligible_operator_organization,
+)
+from core.authorization import ORG_PENDING_ERROR_TYPE, ORG_REQUIRED_ERROR_TYPE
 from core.demo import DEMO_ORG_ID
 from core.deps import (
     ROLE_ADMIN,
@@ -25,6 +31,7 @@ from core.deps import (
     require_not_demo,
 )
 from core.errors import problem as create_problem_detail, not_found
+from core.training import is_training_org, is_training_restricted
 from .schemas import (
     MockCallRequest,
     DispositionCleanupRequest,
@@ -815,7 +822,9 @@ async def get_recording_audio(
     operator_row = await db.fetchrow(
         """
         SELECT id, username, role, organization_id, is_active,
-               prospect_dialer_access, agent_dialer_access, buyer_dialer_access
+               prospect_dialer_access, agent_dialer_access, buyer_dialer_access,
+               training_required, training_qualified_at,
+               training_requalification_required
         FROM operators
         WHERE LOWER(username) = LOWER($1) AND deleted_at IS NULL
         """,
@@ -832,6 +841,46 @@ async def get_recording_audio(
                 instance=f"/api/twilio/recordings/{recording_sid}/audio",
             ),
         )
+    recording_instance = f"/api/twilio/recordings/{recording_sid}/audio"
+    if not AuthService.token_operator_id_matches(payload, operator_row["id"]):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=create_problem_detail(
+                status_code=401,
+                error_type="https://dba-system.example.com/errors/auth-failed",
+                title="Authentication Failed",
+                detail="Token identity does not match the active account.",
+                instance=recording_instance,
+            ),
+        )
+    # Phase 5F.1A: this alternate token entry point must enforce the same
+    # fail-closed live organization boundary as core.deps.get_current_user.
+    try:
+        organization = await load_eligible_operator_organization(
+            db, operator_row.get("organization_id")
+        )
+    except OrganizationRequiredError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type=ORG_REQUIRED_ERROR_TYPE,
+                title="Organization Assignment Required",
+                detail="This account is not assigned to an active organization.",
+                instance=recording_instance,
+            ),
+        )
+    except OrganizationPendingError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type=ORG_PENDING_ERROR_TYPE,
+                title="Organization Pending Activation",
+                detail="Organization pending activation",
+                instance=recording_instance,
+            ) | {"organization_name": exc.organization_name},
+        )
     identity = {
         "operator_id": operator_row["id"],
         "username": operator_row.get("username") or token_sub,
@@ -842,9 +891,54 @@ async def get_recording_audio(
         "buyer_dialer_access": bool(operator_row.get("buyer_dialer_access", 0)),
     }
 
+    # Live DBA Academy eligibility: mirror core.deps.get_current_user. This
+    # recording proxy path is not on the training allowlist, so a restricted
+    # operator is denied before any provider retrieval.
+    training_required = bool(operator_row.get("training_required", 0))
+    training_qualified_at = operator_row.get("training_qualified_at")
+    training_requalification_required = bool(
+        operator_row.get("training_requalification_required", 0)
+    )
+    if is_training_restricted(
+        operator_row.get("role"),
+        training_required,
+        training_qualified_at,
+        training_requalification_required,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/training-required",
+                title="Training Required",
+                detail=(
+                    "Complete your required DBA Academy training before "
+                    "accessing production features."
+                ),
+                instance=recording_instance,
+            ),
+        )
+    if is_training_org(identity.get("organization_id")):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=create_problem_detail(
+                status_code=403,
+                error_type="https://dba-system.example.com/errors/training-restricted",
+                title="Training Mode Restricted",
+                detail="This action is unavailable in training mode.",
+                instance=recording_instance,
+            ),
+        )
+
     # Demo accounts are read-only: never proxy Twilio recordings (which would
     # also expose shared-pool recordings via the NULL-org fallback below).
-    if identity.get("organization_id") == DEMO_ORG_ID:
+    # Use the live organization eligibility row so a flagged demo organization
+    # is covered even if its id is not the canonical seeded demo org id.
+    if (
+        bool(organization.get("is_demo", 0))
+        or organization.get("id") == DEMO_ORG_ID
+        or identity.get("organization_id") == DEMO_ORG_ID
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=create_problem_detail(
@@ -852,7 +946,7 @@ async def get_recording_audio(
                 error_type="https://dba-system.example.com/errors/demo-restricted",
                 title="Demo Account Restricted",
                 detail="This action is disabled for the read-only demo account.",
-                instance=f"/api/twilio/recordings/{recording_sid}/audio",
+                instance=recording_instance,
             ),
         )
 

@@ -162,6 +162,15 @@ class MockDB:
                 if (op["username"] or "").lower() == ident or (op.get("email") or "").lower() == ident:
                     return self._op_with_org(op)
             return None
+        if "COALESCE(is_demo, 0) AS is_demo FROM organizations WHERE id = $1" in q:
+            org = self.organizations.get(params[0])
+            if not org:
+                return None
+            return {
+                "id": org["id"], "name": org["name"],
+                "is_approved": org.get("is_approved", 0),
+                "is_demo": org.get("is_demo", 0),
+            }
         # core.deps.get_current_user operator load
         if "FROM operators WHERE LOWER(username)" in q:
             for op in self.operators.values():

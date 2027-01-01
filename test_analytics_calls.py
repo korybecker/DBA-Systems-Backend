@@ -142,6 +142,17 @@ class MockDB:
                     return self._op_with_org(op)
             return None
         # core.deps.get_current_user live operator load
+        # Phase 5F.1A: live organization eligibility lookup
+        if "COALESCE(is_demo, 0) AS is_demo FROM organizations WHERE id = $1" in q:
+            org = getattr(self, "organizations", {}).get(params[0]) if params else None
+            if org is not None:
+                return {
+                    "id": org.get("id", params[0]),
+                    "name": org.get("name", "Organization"),
+                    "is_approved": org.get("is_approved", 1),
+                    "is_demo": org.get("is_demo", 0),
+                }
+            return {"id": params[0], "name": "Organization", "is_approved": 1, "is_demo": 0}
         if "FROM operators" in q and "LOWER(username)" in q:
             for op in self.operators.values():
                 if op["deleted_at"] is None and op["username"].lower() == (params[0] or "").lower():

@@ -92,6 +92,12 @@ class MockDB:
                             "operator_id": op["id"], "username": op["username"],
                             "role": op["role"], "organization_id": op["organization_id"],
                             "is_active": op["is_active"],
+                            "organization_exists_id": (
+                                op["organization_id"] if op["organization_id"] else None
+                            ),
+                            "organization_is_approved": (
+                                1 if op["organization_id"] else None
+                            ),
                         }
             return None
         raise AssertionError(f"Unexpected fetchrow: {query}")

@@ -338,6 +338,13 @@ class _FakeDB:
         self.row = row
 
     async def fetchrow(self, query, *params):
+        if "COALESCE(is_demo, 0) AS is_demo FROM organizations WHERE id = $1" in " ".join(query.split()):
+            return {
+                "id": params[0] if params else self.row.get("organization_id"),
+                "name": "Test Organization",
+                "is_approved": 1,
+                "is_demo": 0,
+            }
         return self.row
 
 

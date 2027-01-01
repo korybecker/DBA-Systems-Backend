@@ -19,6 +19,7 @@ import anyio
 import asyncpg
 
 from auth.service import AuthService
+from core.authorization import require_organization_id
 from core.departments import (
     DEPARTMENT_LABELS,
     PRESETS,
@@ -495,7 +496,11 @@ class AdminService:
         List all operators in the admin's organization, each annotated with
         the campaign lists they currently have claimed and the display name of
         their assigned manager (LEFT JOIN on the self-referencing manager_id).
+
+        Phase 5F.1A: organization_id is required; a missing/NULL scope can no
+        longer widen the listing to every organization.
         """
+        organization_id = require_organization_id(organization_id, context="list_employees")
         rows = await self.db.fetch(
             """
             SELECT o.id, o.username, o.email, o.first_name, o.last_name, o.role,
@@ -513,7 +518,7 @@ class AdminService:
             FROM operators o
             LEFT JOIN operators m ON m.id = o.manager_id
             WHERE o.deleted_at IS NULL
-              AND ($1::TEXT IS NULL OR o.organization_id = $1)
+              AND o.organization_id = $1
             ORDER BY o.created_at ASC
             """,
             organization_id,
@@ -616,6 +621,7 @@ class AdminService:
         responsibilities: Optional[list[str]] = None,
     ) -> dict:
         """Create an employee account in the admin's organization."""
+        organization_id = require_organization_id(organization_id, context="create_employee")
         email = email.strip().lower()
 
         if not EMAIL_RE.match(email):
@@ -813,11 +819,14 @@ class AdminService:
         self, employee_id: str, organization_id: Optional[str] = None
     ) -> dict:
         """Counts of relationships/responsibilities that survive deactivation."""
+        organization_id = require_organization_id(
+            organization_id, context="get_deactivation_impact"
+        )
         row = await self.db.fetchrow(
             """
             SELECT id FROM operators
             WHERE id = $1 AND deleted_at IS NULL
-              AND ($2::TEXT IS NULL OR organization_id = $2)
+              AND organization_id = $2
             """,
             employee_id,
             organization_id,
@@ -929,6 +938,7 @@ class AdminService:
         with manager_id=None to clear the assignment, or omit the flag entirely
         to leave it untouched.
         """
+        organization_id = require_organization_id(organization_id, context="update_employee")
         if role is not None and role not in VALID_ROLES:
             raise ValueError("Role must be admin, manager, or employee.")
 
@@ -973,7 +983,7 @@ class AdminService:
                     FROM operators o
                     LEFT JOIN operators m ON m.id = o.manager_id
                     WHERE o.id = $1 AND o.deleted_at IS NULL
-                      AND ($2::TEXT IS NULL OR o.organization_id = $2)
+                      AND o.organization_id = $2
                     """,
                     employee_id, organization_id,
                 )
@@ -1093,13 +1103,10 @@ class AdminService:
                           AND is_active = 1
                           AND deleted_at IS NULL
                           AND id <> $1
-                          AND (
-                              ($2::TEXT IS NULL AND organization_id IS NULL)
-                              OR organization_id = $2
-                          )
+                          AND organization_id = $2
                         """,
                         employee_id,
-                        emp.get("organization_id"),
+                        emp.get("organization_id") or organization_id,
                     )
                     if not other_admins:
                         raise LastAdminError()
@@ -1413,16 +1420,18 @@ class AdminService:
     ) -> list[dict]:
         """Return recent administrative access changes, newest first.
 
-        Org-scoped for org admins; platform admins (organization_id NULL) see
-        org-less entries only, matching the rest of the admin surface.
+        Phase 5F.1A: org-scoped for every organization administrator; a
+        missing/NULL organization is rejected rather than returning audit
+        entries for every organization.
         """
+        organization_id = require_organization_id(organization_id, context="list_audit_log")
         safe_limit = min(max(1, int(limit or 100)), 200)
         rows = await self.db.fetch(
             """
             SELECT id, organization_id, actor_operator_id, actor_username,
                    target_operator_id, target_username, action, changes, created_at
             FROM admin_audit_log
-            WHERE ($1::TEXT IS NULL OR organization_id = $1)
+            WHERE organization_id = $1
               AND ($2::TEXT IS NULL OR target_operator_id = $2)
             ORDER BY created_at DESC
             LIMIT $3
@@ -1446,10 +1455,11 @@ class AdminService:
         return entries
 
     # ── Organization telephony settings ──────────────────────────────────────
-    # Org-less admins (seeded/legacy platform accounts, migration 003's
-    # backfill) read and write the default org's row so the Team-page toggle
-    # always has somewhere to live. CallService resolves NULL operator orgs to
-    # the same DEFAULT_ORG_ID, keeping both sides consistent.
+    # Phase 5F.1A: authenticated admins always carry a validated live
+    # organization, so this resolves to that org. The DEFAULT_ORG_ID fallback
+    # is retained only for legacy internal callers until the settings data
+    # plan (Phase 5F.1B schema hardening) replaces org-less records; it is not
+    # an authorization path for NULL-org identities (blocked at the boundary).
 
     @staticmethod
     def _settings_org(organization_id: Optional[str]) -> str:
