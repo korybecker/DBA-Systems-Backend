@@ -1,6 +1,34 @@
 # Phase 5F.1A — Authorization Foundation Progress
 
-Status: implementation complete; draft PR open; CI green at the verification commit shown below.
+Status: independent review correction pass complete; draft PR open; CI green at the verification commit shown below.
+
+## Independent review correction pass (approved baseline `7c18498`)
+
+Three findings were reproduced independently and corrected without migrations (migration head remains 119), frontend changes, or Phase 5F.1B/5F.2 work:
+
+1. **Twilio recording authorization (`twilio_integration/router.py::get_recording_audio`).**
+   - Confirmed: the alternate JWT path validated the live organization but skipped the live DBA Academy training restriction and checked only the fixed `DEMO_ORG_ID` value, not the live organization `is_demo` flag.
+   - Disposition: the live operator reload now selects `training_required`, `training_qualified_at`, and `training_requalification_required` and applies `is_training_restricted` (403 `training-required`) before any Twilio provider call; training-sandbox organizations are denied (403 `training-restricted`); demo eligibility uses the live `organizations.is_demo` row plus the canonical demo id (403 `demo-restricted`). Existing recording ownership, domain, organization, manager scope, query-token/header-token compatibility, and Range forwarding are unchanged.
+
+2. **Ingestion API-key eligibility (`apikeys/service.py::authenticate_ingest_key`).**
+   - Confirmed: key authentication validated organization existence/approval but ignored live training/requalification state and demo isolation, so an existing key could keep ingesting after the operator became training-restricted or the organization became demo.
+   - Disposition: the key lookup now reads live training fields and `organizations.is_demo`. Training-restricted/requalification-required operators and training-sandbox organizations fail closed with the same generic `None`/401 authentication failure; demo-flagged and canonical demo organizations also fail closed. Valid bookmarklet ingestion, key scopes, revocation, attribution (`acquired_by_operator_id`), and generic authentication failure behavior are preserved. Regression coverage exercises `POST /api/webhook/ingest` against real PostgreSQL, including zero lead/acquisition side effects on every denial and valid lead org/operator attribution.
+
+3. **Immutable JWT identity binding (`core/deps.py`, `/api/auth/me`, Twilio recording auth).**
+   - Investigation: `operators.username` is `UNIQUE NOT NULL` in the baseline schema with no migration dropping it; no supported account lifecycle operation updates `username` or hard-deletes operators (admin update only changes activation/role/scopes/manager/department fields; signup/create duplicate checks plus the DB unique constraint reject reuse). Username reuse/reassignment is therefore not reachable through supported API lifecycle operations, but username-based token resolution would inherit a different account if a username were ever reassigned by an unsupported/manual data operation.
+   - Disposition: login tokens already carry the immutable `oid` operator UUID claim. `AuthService.token_operator_id_matches` now rejects (401 `auth-failed`) any token whose `oid` claim does not match the live username-resolved operator in `get_current_user`, `/api/auth/me`, and recording audio authentication. Tokens without an `oid` claim remain compatible through the legacy username path (documented compatibility limitation below); live role/organization authorization still comes from live DB rows, not token claims. No session redesign or schema change was introduced.
+
+Boundary preserved: the deprecated unauthenticated/no-credential legacy ingest path was not changed and is recorded as a Phase 5F.1B prerequisite (see remaining prerequisites below).
+
+### Correction test evidence
+
+- Unit regressions: `test_phase5f_authorization.py` — 12 passed (added API-key training/qualification/requalification/demo cases and matching/mismatched/legacy `oid` token cases).
+- Real PostgreSQL/API regressions: `test_phase5f_authorization_db.py` — 8 passed against local isolated `testdb` via ASGI HTTP + database effects: valid ingestion attribution, training/requalification/demo/revoked/wrong-scope/forged-key ingestion denials with no lead rows, immutable `oid` binding across `/auth/me` + `/leads` + recording audio, username reassignment simulated via direct SQL, live training/qualification/requalification and demo-flag recording authorization with provider-not-called assertions for denials, and query-token/header-token/Range preservation.
+- Directly affected suites: `test_phase5f_authorization.py`, `test_apikeys.py`, `test_demo_account.py`, `test_access_scopes.py`, `test_academy.py`, `test_twilio_mock.py` — 91 passed; `test_call_recordings.py` — 9 passed with CI-like `CALLBACK_WORKFLOW_ENABLED=false` (local `.env.test` enables Phase 2C workflow against pre-existing mock gaps unrelated to this correction); real PostgreSQL recording auth test `test_phase2_communication_db.py::test_call_filters_details_contact_candidates_notes_messages_and_recording_auth` — 1 passed.
+- Focused Semgrep on all five modified production files (`auth/service.py`, `auth/router.py`, `core/deps.py`, `apikeys/service.py`, `twilio_integration/router.py`): no findings introduced; only the pre-existing heuristic credential-log warning remains (logs `key_id` only).
+- Correction implementation/test commit: `937a0839cd8eef83250da22d34d1f1fb5b9c512e`.
+- CI at that commit: run https://github.com/korybecker/DBA-Systems-Backend/actions/runs/53071312056 — `unit-tests` 1215 passed / 268 skipped; `test` 1481 passed / 2 skipped (missing sibling frontend clone only); PostgreSQL integration gate `collected=257 executed_passed=257 executed_failed=0 skipped=0 forbidden_db_skips=0`, migrations=119 head=119.
+- Remaining correction limitations: legacy tokens minted without the `oid` claim continue username-only resolution until natural expiry (no forced session invalidation in this pass); the deprecated unauthenticated/no-credential legacy ingest path remains accepted when `INGEST_WEBHOOK_SECRET` is unset/valid and is a Phase 5F.1B prerequisite; correction is docs-complete and ready for independent review.
 
 ## Approved Phase 5F decisions (baseline for 5F.1A)
 
@@ -96,6 +124,13 @@ Production:
 - `backend/communications/service.py`
 - `backend/twilio_integration/router.py`
 
+Correction pass additionally updated (no new production files/migrations):
+- `backend/auth/service.py` (immutable `oid` binding helper)
+- `backend/auth/router.py` (`/auth/me` `oid` mismatch 401)
+- `backend/core/deps.py` (session `oid` mismatch 401)
+- `backend/apikeys/service.py` (live training/demo eligibility)
+- `backend/twilio_integration/router.py` (live training/demo eligibility + `oid` binding)
+
 Tests:
 - `backend/test_phase5f_authorization.py` (new unit/ASGI-fake regressions)
 - `backend/test_phase5f_authorization_db.py` (new real PostgreSQL/ASGI regressions)
@@ -108,6 +143,8 @@ Docs:
 ## Delivery / verification record
 
 - Branch: `feat/phase5f-authorization-foundation` stacked on `feat/phase5e-departmental-workspaces` (backend PR #118 baseline `03387204bda3b5126e7c65357f2ab353663cec15`).
+### Approval-baseline CI (superseded by correction run above)
+
 - Implementation commit SHA: `185dd2f9f6cb808028402c6b3756f323c4f55d8c` (Phase 5F.1A implementation + CI correction commit)
 - PR URL: https://github.com/korybecker/DBA-Systems-Backend/pull/119 (draft, stacked on `feat/phase5e-departmental-workspaces`)
 - Exact CI run URL: https://github.com/korybecker/DBA-Systems-Backend/actions/runs/53069303035
@@ -129,6 +166,8 @@ Docs:
 
 ### Remaining material risks and 5F.1B prerequisites
 
+- Unauthenticated/no-credential legacy ingestion remains accepted when `INGEST_WEBHOOK_SECRET` is unset or valid (returning no operator identity and falling back to the default organization); it must be retired/closed in 5F.1B. Existing per-operator API-key ingestion now enforces live training/requalification and demo eligibility.
+- Legacy session tokens minted before the `oid` claim existed continue username-based resolution until expiry; they cannot be identity-bound to an immutable operator UUID without forced re-authentication. Live role/organization checks still apply.
 - Global suppression revocation is intentionally unavailable (fails closed) until 5F.1B adds explicit global authority/capability storage. Global suppression enforcement and org-scoped audited revocation remain operational.
 - Existing NULL-org operator rows / legacy platform accounts cannot authenticate after this change; operational ownership audit is required before any backfill or deactivation decision.
 - Remaining service-level optional organization filters (~90 occurrences across 21 modules) rely on routers now always passing validated non-null org; direct service misuse is mitigated only for the directly affected admin/auth/suppression methods in this checkpoint. Converting all services to an explicit system-scope sentinel/context is deferred.
