@@ -461,8 +461,8 @@ async def main() -> None:
     target_dsn = _require_ci_safety()
     expected = _expected_migration_versions()
     expected_head = max(expected)
-    if expected_head != 119:
-        raise SystemExit(f"Expected migration head 119, discovered {expected_head}.")
+    if expected_head != 120:
+        raise SystemExit(f"Expected migration head 120, discovered {expected_head}.")
     await _fresh_bootstrap(target_dsn, expected)
     await _upgrade_bootstrap(target_dsn, expected)
     print(f"CI test database bootstrap verified: migrations={len(expected)} head={expected_head}")
