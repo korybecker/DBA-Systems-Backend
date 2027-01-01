@@ -644,6 +644,15 @@ class MockDB:
             return dict(row) if row else None
         if "SELECT call_recordings_enabled FROM organizations WHERE id = $1" in q:
             return None  # missing org row -> enabled by default
+        if "COALESCE(is_demo, 0) AS is_demo FROM organizations WHERE id = $1" in q:
+            org = self.organizations.get(params[0])
+            if not org:
+                return None
+            return {
+                "id": org["id"], "name": org.get("name", org["id"]),
+                "is_approved": org.get("is_approved", 1),
+                "is_demo": org.get("is_demo", 0),
+            }
         if "FROM operators WHERE LOWER(username)" in q:
             for op in self.operators.values():
                 if (op.get("username") or "").lower() == (params[0] or "").lower() and not op.get("deleted_at"):
@@ -656,9 +665,9 @@ class MockDB:
                 ident = (params[0] or "").lower()
                 if (op.get("username") or "").lower() == ident or (op.get("email") or "").lower() == ident:
                     row = dict(op)
-                    row["organization_name"] = None
-                    # Approved by default so login proceeds (test fixture).
-                    row["organization_is_approved"] = 1
+                    org = self.organizations.get(op.get("organization_id")) if op.get("organization_id") else None
+                    row["organization_name"] = org.get("name", org["id"]) if org else None
+                    row["organization_is_approved"] = org.get("is_approved", 1) if org else None
                     return row
             return None
         # resolve_inbound_sender step 1: match an existing non-unknown thread by

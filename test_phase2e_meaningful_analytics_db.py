@@ -224,8 +224,15 @@ def test_cross_channel_call_resolution_and_analytics_reconciliation(monkeypatch)
             await rsvc.apply_dnc(conv_dnc["id"], admin, notes="Manual DNC")
 
             # Batch row + batch messages + reply for campaign metrics.
+            # Keep seeded timestamps inside the current monthly analytics period
+            # even during the first hours of a month (month-boundary flake).
             batch_id = str(uuid.uuid4())
-            batch_created = datetime.now(timezone.utc) - timedelta(hours=2)
+            now = datetime.now(timezone.utc)
+            month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            batch_created = max(month_start + timedelta(seconds=1), now - timedelta(hours=2))
+            if batch_created > now:
+                batch_created = now
+            batch_reply_created = min(batch_created + timedelta(minutes=30), now)
             async with pool.acquire() as c:
                 await c.execute(
                     """
@@ -264,7 +271,7 @@ def test_cross_channel_call_resolution_and_analytics_reconciliation(monkeypatch)
                     ) VALUES ($1,$2,'inbound','Interested in an offer',$3,$4,NULL,$5,0,0,$6,'+13145557771',$7,'inbound','human','received',$5)
                     """,
                     str(uuid.uuid4()), conv_a["id"], "sent",
-                    f"SM-batch-reply-{seed.tag}", (batch_created + timedelta(minutes=30)).isoformat(),
+                    f"SM-batch-reply-{seed.tag}", batch_reply_created.isoformat(),
                     seed.org_a, seed.num_a,
                 )
 
