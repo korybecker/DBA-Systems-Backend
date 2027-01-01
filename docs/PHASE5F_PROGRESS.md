@@ -1,5 +1,45 @@
 # Phase 5F — Progress
 
+## Phase 5F.1B.2 — Duplicate-Resolution Acquisition-Domain Authorization Correction
+
+Status: implemented and pushed to backend PR #120 (`feat/phase5f-organization-cleanup`); migration head remains **120**; no frontend changes; CI evidence recorded below.
+
+### Finding and disposition
+
+**Confirmed: an agent-only credential could resolve a seller-track ingestion-key conflict, receive the seller lead id, and append supplementary evidence.**
+
+- **Reproduction (pre-fix, real PostgreSQL/ASGI):** an agent-only operator (`agent_dialer_access = 1`, `prospect_dialer_access = 0`) posted an agent-track payload (`kanban_stage: Agent Listing`, `source: Zillow`) matching the existing seller-track lead's organization and ingestion key. The incoming-payload check authorized the agent track, then `create_lead()` resolved the conflict by organization + ingestion key without checking the existing record's acquisition domain. The pre-fix regression failed with `201 != 403` and returned the existing seller `lead_id`.
+- **Correction:** `leads/service.py` now exposes the shared `ingest_track_authorized()` helper (live `has_agent_access` / `has_prospect_access`, admins bypass as before), classifies the existing conflict record with the canonical `classify_acquisition_track()`, and raises `IngestExistingDomainError` when the existing track is outside the caller's authorized domain. `ingest_webhook_lead()` computes the ingestion key before agent resolution and checks an existing same-organization row before any agent resolution or evidence mutation. `create_lead()`'s conflict path re-reads the committed row with `SELECT ... FOR UPDATE` inside the shared `transaction()` helper, re-authorizes it, and only then appends supplementary acquisition evidence or returns its id — covering concurrent conflict resolution and avoiding a check-then-mutate race. `leads/router.py` reuses the shared authorization helper and maps the conflict-domain rejection to the same canonical RFC 7807 403 `forbidden` problem with zero business-data mutations.
+- **Preserved behavior:** legitimate same-track agent and seller retries remain idempotent; organization isolation remains `organization_id + ingest_key`; valid bookmarklet `Agent Listing` ingestion (including listings with no extracted agent contact details), explicit agent-reference validation, and the existing ingestion-key uniqueness model (migration 120) are unchanged. Denied cross-track requests are rejected before agent creation, seller ID disclosure, or supplementary acquisition/stage/notification mutations.
+
+### Changed files
+
+Production:
+- `backend/leads/service.py`
+- `backend/leads/router.py`
+
+Tests:
+- `backend/test_phase5f_ingest_corrections_db.py` (new section D regression `test_cross_track_ingest_conflict_authorization`)
+- `backend/test_ingest_dedup.py` (mock conflict lookup now carries acquisition-track fields)
+- `backend/test_apikeys.py` (mock conflict lookup now carries acquisition-track fields)
+
+Docs:
+- `backend/docs/PHASE5F_PROGRESS.md` (this section)
+
+### Targeted verification
+
+- New regression `test_phase5f_ingest_corrections_db.py::test_cross_track_ingest_conflict_authorization`: pre-fix failed with 201 returning the seller lead id; post-fix **1 passed** against real PostgreSQL `testdb`. Covers agent-track payload variants (bare `Agent Listing`, agent-associated payload, listing source) matching an existing seller ingestion key, all denied 403 with seller id absent and a content fingerprint (leads, agents, campaign lists, acquisition events, memberships, notifications, stage history) unchanged; legitimate same-track seller and agent retries remain idempotent; an identical key in another organization creates a separate listing lead; concurrent conflict resolution with an uncommitted seller transaction holding the ingestion key proves the request passes the initial lookup, blocks in `INSERT`, then is denied 403 after commit with the seller row unchanged and zero supplementary acquisition/stage/notification/agent rows.
+- Combined directly affected local ingestion suites (`test_phase5f_ingest_corrections_db.py`, `test_phase5f_ingest_auth_db.py`, `test_phase5f_authorization_db.py`, `test_phase5f_authorization.py`, `test_ingest_dedup.py`, `test_apikeys.py`, `test_agent_email_states.py`): **67 passed** (mock suites run with CI-equivalent feature-flag defaults; local `.env.test` remains untouched with its QA flags).
+- Focused Semgrep CLI (`p/owasp-top-ten`) on `leads/service.py` and `leads/router.py`: **152 rules, 2 targets, 0 findings**.
+- Pending migration **120** applied to local `testdb` only; existing QA rows preserved (`leads=210`, `operators=35`), head remains **120**.
+
+### CI evidence
+
+- Backend branch `feat/phase5f-organization-cleanup`, existing PR: https://github.com/korybecker/DBA-Systems-Backend/pull/120 (stacked; not merged).
+- Implementation commit: `909c61688abfc9db82bcafe34edcfb0d11e6bf53`
+- CI run: https://github.com/korybecker/DBA-Systems-Backend/actions/runs/53158543687
+- Results: `unit-tests` **1218 passed / 277 skipped**; `test` **1493 passed / 2 skipped**; mandatory PostgreSQL integration gate `collected=266 executed_passed=266 executed_failed=0 skipped=0 forbidden_db_skips=0`; bootstrap and gate verified `migrations=120 head=120`.
+
 ## Phase 5F.1B.2 — Final Ingestion-Domain Authorization Correction
 
 Status: implemented and ready for independent review on backend PR #120 (`feat/phase5f-organization-cleanup`); migration head remains **120**; no frontend changes; CI evidence recorded below.
