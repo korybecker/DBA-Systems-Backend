@@ -163,7 +163,13 @@ Frontend:
 
 ### CI evidence
 
-Recorded in the delivery report for the exact final pushed backend/frontend SHAs (including this documentation commit); both PRs remain open and unmerged.
+- Backend implementation commit: `36c562bce88392a34be2d68bada585a95457fa39` (initial CI run https://github.com/korybecker/DBA-Systems-Backend/actions/runs/53191534495 failed 3 regressions: environment-guard literal check on `run_report.py` and two existing daily-briefing test stubs missing the analytics-settings fetchrow; corrected in next commit without weakening assertions).
+- Backend CI-fix commit (verified successful): `96a06278eb8875439808e2462312432761d9b536` - CI run https://github.com/korybecker/DBA-Systems-Backend/actions/runs/53192145923
+  - `unit-tests`: **1233 passed / 300 skipped** (DB integration suites skipped by design in unit-only mode).
+  - `test`: **1531 passed / 2 skipped** (only sibling frontend clone absent).
+  - Mandatory PostgreSQL integration gate: `collected=289 executed_passed=289 executed_failed=0 skipped=0 forbidden_db_skips=0`; bootstrap verified `migrations=122 head=122` fresh and 110->head upgrade.
+- Frontend commit (verified successful): `262a4b7d9ae3b8e96d28142469d4bffefdec1c48` - CI run https://github.com/korybecker/DBA-Systems-Frontend/actions/runs/53191568072 (typecheck, unit tests, build passed). PR #121 head matches.
+- Both PRs remain open and unmerged (draft). A docs-only follow-up commit records this evidence and must pass CI at the exact final pushed backend HEAD before completion.
 
 ### Outstanding limitations / risks
 
