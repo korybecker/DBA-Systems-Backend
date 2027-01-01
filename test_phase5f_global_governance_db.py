@@ -1491,7 +1491,7 @@ def test_migration_122_121_to_122_upgrade_preserves_historical_suppressions():
             await init_database()
             up_conn = await asyncpg.connect(os.environ["DATABASE_URL"])
             try:
-                assert await up_conn.fetchval("SELECT MAX(version) FROM _migrations") == 122
+                assert await up_conn.fetchval("SELECT MAX(version) FROM _migrations") == 123
                 row = await up_conn.fetchrow(
                     "SELECT reason, source, revoked_at, revoked_by, "
                     "revoked_by_operator_id, revocation_reason "
@@ -1552,14 +1552,14 @@ def test_migration_122_fresh_and_120_to_122_upgrade():
         from db.connection import init_database
 
         try:
-            # Fresh database at head 122.
+            # Fresh database at head 123 (migration 122 governance compatibility + migration 123).
             await admin.execute(f'DROP DATABASE IF EXISTS "{fresh_db}" WITH (FORCE)')
             await admin.execute(f'CREATE DATABASE "{fresh_db}"')
             os.environ["DATABASE_URL"] = _db_dsn(base_dsn, fresh_db)
             await init_database()
             fresh_conn = await asyncpg.connect(os.environ["DATABASE_URL"])
             try:
-                assert await fresh_conn.fetchval("SELECT MAX(version) FROM _migrations") == 122
+                assert await fresh_conn.fetchval("SELECT MAX(version) FROM _migrations") == 123
                 for table in (
                     "system_owner_designations",
                     "global_suppression_grants",
@@ -1601,7 +1601,7 @@ def test_migration_122_fresh_and_120_to_122_upgrade():
                         trigger_name,
                     ) == trigger_name
                 await init_database()  # idempotent
-                assert await fresh_conn.fetchval("SELECT MAX(version) FROM _migrations") == 122
+                assert await fresh_conn.fetchval("SELECT MAX(version) FROM _migrations") == 123
             finally:
                 await fresh_conn.close()
 
@@ -1645,7 +1645,7 @@ def test_migration_122_fresh_and_120_to_122_upgrade():
             await init_database()
             up_conn = await asyncpg.connect(os.environ["DATABASE_URL"])
             try:
-                assert await up_conn.fetchval("SELECT MAX(version) FROM _migrations") == 122
+                assert await up_conn.fetchval("SELECT MAX(version) FROM _migrations") == 123
                 legacy = await up_conn.fetchrow(
                     "SELECT reason, source, revoked_at FROM communication_suppressions "
                     "WHERE id=$1", f"legacy-sup-{tag}"
