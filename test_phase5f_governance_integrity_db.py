@@ -32,7 +32,10 @@ os.environ.setdefault("ALGORITHM", "HS256")
 from admin.router import router as admin_router
 from auth.router import router as auth_router
 from auth.service import AuthService
-from communications.eligibility import CommunicationEligibilityService
+from communications.eligibility import (
+    CommunicationEligibilityService,
+    SuppressionWriteConflict,
+)
 from communications.router import router as communications_router
 from communications.service import CommunicationGovernanceError, CommunicationService
 from communications.suppression_policy import classify_suppression_revocation
@@ -543,6 +546,477 @@ def test_concurrent_suppression_creation_and_revocation_lifecycle():
                 )
             except Exception:
                 pass
+            await _cleanup(conn, operator_ids=ops, suppression_ids=sids,
+                           emails=emails, fixture=fx)
+            await conn.close()
+
+    _run(run())
+
+
+def test_suppression_retry_exhaustion_merges_or_raises_retryable_conflict():
+    class HiddenConflictConn:
+        """Simulates a conflict row invisible to the first four probes."""
+
+        def __init__(self, conn, *, reveal_on_attempt: int):
+            self._conn = conn
+            self.reveal_on_attempt = reveal_on_attempt
+            self.probe_count = 0
+
+        async def fetchrow(self, query, *params):
+            if (
+                "FROM communication_suppressions" in query
+                and "FOR UPDATE" in query
+            ):
+                self.probe_count += 1
+                if self.probe_count < self.reveal_on_attempt:
+                    return None
+            return await self._conn.fetchrow(query, *params)
+
+        async def fetch(self, query, *params):
+            return await self._conn.fetch(query, *params)
+
+        async def fetchval(self, query, *params):
+            return await self._conn.fetchval(query, *params)
+
+        async def execute(self, query, *params):
+            if (
+                "INSERT INTO communication_suppressions" in query
+                and "ON CONFLICT DO NOTHING" in query
+            ):
+                return "INSERT 0 0"
+            return await self._conn.execute(query, *params)
+
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        sids: list[str] = []
+        emails: list[str] = []
+        try:
+            email = f"retry-merge-{fx.tag}@example.com"
+            emails.append(email)
+            sid = f"sup-retry-{fx.tag}"
+            sids.append(sid)
+            await _insert_suppression(
+                conn, sid, None, email,
+                source="admin_manual", reason="administrative cleanup",
+                channel="email", scope="marketing",
+                expires_at="2000-01-01T00:00:00+00:00",
+            )
+            # Four conflict attempts, then the fifth locked read finds the
+            # competing active row; the fallback must apply the protected
+            # provenance merge rules rather than returning the admin row.
+            wrapper = HiddenConflictConn(conn, reveal_on_attempt=5)
+            result = await CommunicationEligibilityService(wrapper).record_suppression(
+                channel="email", address=email,
+                reason="recipient opt-out", source="email_unsubscribe",
+                scope="marketing", organization_id=None,
+                created_by="public_unsubscribe",
+            )
+            assert wrapper.probe_count == 5
+            assert result["id"] == sid
+            row = dict(await conn.fetchrow(
+                "SELECT source, reason, scope, expires_at FROM communication_suppressions "
+                "WHERE id=$1", sid
+            ))
+            assert row["source"] == "email_unsubscribe"
+            assert row["reason"] == "recipient opt-out"
+            assert row["scope"] == "marketing"
+            assert row["expires_at"] is None
+            assert classify_suppression_revocation(row).allowed is False
+
+            # If retry exhaustion cannot safely acquire and merge the active
+            # row, the write must fail explicitly and retryably rather than
+            # return a success that loses protected evidence.
+            email2 = f"retry-fail-{fx.tag}@example.com"
+            emails.append(email2)
+            never_found = HiddenConflictConn(conn, reveal_on_attempt=999)
+            with pytest.raises(SuppressionWriteConflict) as exc:
+                await CommunicationEligibilityService(never_found).record_suppression(
+                    channel="email", address=email2,
+                    reason="recipient opt-out", source="email_unsubscribe",
+                    scope="marketing", organization_id=None,
+                    created_by="public_unsubscribe",
+                )
+            assert exc.value.retryable is True
+            assert await conn.fetchval(
+                "SELECT COUNT(*) FROM communication_suppressions WHERE address_key=$1",
+                email2,
+            ) == 0
+        finally:
+            await _cleanup(conn, operator_ids=[], suppression_ids=sids,
+                           emails=emails, fixture=fx)
+            await conn.close()
+
+    _run(run())
+
+
+def test_audit_sanitizes_reason_fields_without_rewriting_history():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        ops: list[str] = []
+        sids: list[str] = []
+        emails: list[str] = []
+        try:
+            admin_user = f"sanitize-admin-{fx.tag}"
+            admin_id = await _add_op(conn, fx.tag, admin_user, fx.org_id, role="admin")
+            ops.append(admin_id)
+
+            raw_historical_email = f"historical.record-{fx.tag}@example.com"
+            historical_reason = (
+                f"manual account cleanup {raw_historical_email} "
+                "call +1 (314) 555-0199 password=HistoricalSyntheticSecret123"
+            )
+            email = f"sanitize-{fx.tag}@example.com"
+            emails.append(email)
+            sid = f"sup-sanitize-{fx.tag}"
+            sids.append(sid)
+            await _insert_suppression(
+                conn, sid, fx.org_id, email,
+                source="admin_manual", reason=historical_reason,
+                channel="email", scope="all",
+            )
+            submitted_email = f"revoker.two-{fx.tag}@example.com"
+            submitted_phone = "+1 (314) 555-0100"
+            submitted_secret = "SENSITIVE_VALUE_PLACEHOLDER_ABC123"
+            submitted_reason = (
+                f"remove after ticket review {submitted_email} "
+                f"relay {submitted_phone} token={submitted_secret} "
+                "account cleanup completed"
+            )
+            # A pre-existing historical audit record with raw text must not be
+            # rewritten by the new code.
+            historical_audit_id = f"audit-hist-{fx.tag}"
+            historical_target = f"hist-target-{fx.tag}"
+            sids.append(historical_target)
+            await conn.execute(
+                """
+                INSERT INTO governance_audit_log (
+                    id, organization_id, action, actor_identity,
+                    target_type, target_id, reason, previous_state,
+                    new_state, evidence, created_at
+                ) VALUES ($1,$2,'suppression.revoked','legacy-actor',
+                          'suppression',$3,$4,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,$5)
+                """,
+                historical_audit_id, fx.org_id, historical_target,
+                f"legacy raw record {raw_historical_email}", _now(),
+            )
+            await CommunicationService(conn).revoke_suppression(
+                _actor(admin_id, admin_user, fx.org_id, "admin"),
+                sid, reason=submitted_reason,
+            )
+            audit_row = await conn.fetchrow(
+                "SELECT reason, previous_state, new_state, evidence, "
+                "actor_operator_id, actor_organization_id "
+                "FROM governance_audit_log "
+                "WHERE action='suppression.revoked' AND target_id=$1", sid
+            )
+            audit_text = " ".join(
+                str(audit_row[k]) for k in (
+                    "reason", "previous_state", "new_state", "evidence"
+                )
+            )
+            for raw in (
+                raw_historical_email, historical_reason.split()[3],
+                "HistoricalSyntheticSecret123",
+                submitted_email, submitted_phone, "3145550100",
+                submitted_secret,
+            ):
+                assert raw not in audit_text
+            assert "account cleanup" in audit_row["reason"]
+            assert "remove after ticket review" in audit_row["reason"]
+            assert "***@example.com" in audit_row["reason"]
+            assert "***-***-0100" in audit_row["reason"]
+            assert "[REDACTED]" in audit_row["reason"]
+            previous = json.loads(audit_row["previous_state"])
+            new_state = json.loads(audit_row["new_state"])
+            assert "account cleanup" in previous["reason"]
+            assert "***@example.com" in previous["reason"]
+            assert "***-***-0199" in previous["reason"]
+            assert "HistoricalSyntheticSecret123" not in previous["reason"]
+            assert "remove after ticket review" in new_state["revocation_reason"]
+            assert submitted_secret not in new_state["revocation_reason"]
+            assert audit_row["actor_operator_id"] == admin_id
+            assert audit_row["actor_organization_id"] == fx.org_id
+            stored = await conn.fetchrow(
+                "SELECT revoked_by_operator_id, revocation_reason "
+                "FROM communication_suppressions WHERE id=$1", sid
+            )
+            assert stored["revoked_by_operator_id"] == admin_id
+            assert stored["revocation_reason"] == submitted_reason
+            old = await conn.fetchrow(
+                "SELECT reason FROM governance_audit_log WHERE id=$1",
+                historical_audit_id,
+            )
+            assert raw_historical_email in old["reason"]
+            # Cleanup historical audit fixture row explicitly.
+            await conn.execute(
+                "ALTER TABLE governance_audit_log "
+                "DISABLE TRIGGER trg_governance_audit_log_append_only"
+            )
+            try:
+                await conn.execute(
+                    "DELETE FROM governance_audit_log WHERE id=$1",
+                    historical_audit_id,
+                )
+            finally:
+                await conn.execute(
+                    "ALTER TABLE governance_audit_log "
+                    "ENABLE TRIGGER trg_governance_audit_log_append_only"
+                )
+        finally:
+            await _cleanup(conn, operator_ids=ops, suppression_ids=sids,
+                           emails=emails, fixture=fx)
+            await conn.close()
+
+    _run(run())
+
+
+def test_effective_grant_status_and_active_only_filter():
+    class CountingConn:
+        def __init__(self, conn):
+            self._conn = conn
+            self.fetch_calls = 0
+
+        async def fetchrow(self, query, *params):
+            return await self._conn.fetchrow(query, *params)
+
+        async def fetch(self, query, *params):
+            self.fetch_calls += 1
+            return await self._conn.fetch(query, *params)
+
+        async def fetchval(self, query, *params):
+            return await self._conn.fetchval(query, *params)
+
+        async def execute(self, query, *params):
+            return await self._conn.execute(query, *params)
+
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        ops: list[str] = []
+        sids: list[str] = []
+        emails: list[str] = []
+        try:
+            owner_user = f"eff-owner-{fx.tag}"
+            owner_id = await _add_op(conn, fx.tag, owner_user, fx.org_id)
+            delegate_user = f"eff-delegate-{fx.tag}"
+            delegate_id = await _add_op(conn, fx.tag, delegate_user, fx.org_id)
+            delegate2_user = f"eff-delegate2-{fx.tag}"
+            delegate2_id = await _add_op(conn, fx.tag, delegate2_user, fx.org_id)
+            ops.extend([owner_id, delegate_id, delegate2_id])
+            await provision_system_owner(
+                conn, target_operator_id=owner_id,
+                actor_identity=f"proc-{fx.tag}", reason="owner",
+            )
+            svc = GovernanceService(conn)
+            owner_actor = _actor(owner_id, owner_user, fx.org_id)
+            grant = await svc.grant_delegated_authority(
+                owner_actor, delegate_operator_id=delegate_id, reason="delegate",
+            )
+            assert grant["active"] is True
+            assert grant["effective"] is True
+            assert grant["outstanding"] is True
+            assert grant["effective_status"] == "effective"
+
+            # Legacy/unbound grant is outstanding historically but not
+            # effective, and is excluded from active_only=true.
+            unbound_id = f"grant-unbound-{fx.tag}"
+            await conn.execute(
+                """
+                INSERT INTO global_suppression_grants (
+                    id, delegate_operator_id, delegate_identity,
+                    granted_by_operator_id, granted_by_identity,
+                    granted_by_designation_id, granted_at, reason
+                ) VALUES ($1,$2,$3,$4,$5,NULL,$6,$7)
+                """,
+                unbound_id, delegate2_id, delegate2_user, owner_id, owner_user,
+                _now(), "legacy unbound",
+            )
+            active = await svc.list_grants(owner_actor, active_only=True)
+            assert [g["id"] for g in active["items"]] == [grant["id"]]
+            all_grants = await svc.list_grants(owner_actor, active_only=False)
+            unbound = [g for g in all_grants["items"] if g["id"] == unbound_id][0]
+            assert unbound["active"] is False
+            assert unbound["effective"] is False
+            assert unbound["outstanding"] is True
+            assert unbound["effective_status"] == "designation_unbound"
+            # Stale outstanding grant still requires explicit revocation before
+            # renewal.
+            with pytest.raises(Exception):
+                await svc.grant_delegated_authority(
+                    owner_actor, delegate_operator_id=delegate2_id,
+                    reason="renew",
+                )
+            revoked_unbound = await svc.revoke_delegated_authority(
+                owner_actor, grant_id=unbound_id, reason="revoke stale",
+            )
+            assert revoked_unbound["effective"] is False
+            assert revoked_unbound["outstanding"] is False
+            assert revoked_unbound["effective_status"] == "revoked"
+            renewed = await svc.grant_delegated_authority(
+                owner_actor, delegate_operator_id=delegate2_id,
+                reason="renewed after revoke",
+            )
+            assert renewed["effective"] is True
+
+            # Grantor designation removal + re-designation: old grant remains
+            # outstanding but ineffective until explicitly revoked.
+            await deprovision_system_owner(
+                conn, target_operator_id=owner_id,
+                actor_identity=f"proc-{fx.tag}", reason="re-designate",
+            )
+            await provision_system_owner(
+                conn, target_operator_id=owner_id,
+                actor_identity=f"proc-{fx.tag}", reason="re-designate",
+            )
+            active_after = await svc.list_grants(owner_actor, active_only=True)
+            assert grant["id"] not in [g["id"] for g in active_after["items"]]
+            stale = [
+                g for g in (await svc.list_grants(owner_actor, active_only=False))["items"]
+                if g["id"] == grant["id"]
+            ][0]
+            assert stale["active"] is False
+            assert stale["outstanding"] is True
+            assert stale["effective_status"] == "designation_removed"
+            with pytest.raises(Exception):
+                await svc.grant_delegated_authority(
+                    owner_actor, delegate_operator_id=delegate_id,
+                    reason="duplicate stale",
+                )
+            await svc.revoke_delegated_authority(
+                owner_actor, grant_id=grant["id"], reason="revoke stale",
+            )
+            fresh = await svc.grant_delegated_authority(
+                owner_actor, delegate_operator_id=delegate_id, reason="renewed",
+            )
+            assert fresh["effective"] is True
+
+            # Grantor eligibility change suspends the designation; grant
+            # response reflects designation suspension.
+            await conn.execute(
+                "UPDATE operators SET is_active=0 WHERE id=$1", owner_id
+            )
+            # Use a second active owner to inspect state while owner_id is
+            # ineligible.
+            owner2_user = f"eff-owner2-{fx.tag}"
+            owner2_id = await _add_op(conn, fx.tag, owner2_user, fx.org_id)
+            ops.append(owner2_id)
+            await provision_system_owner(
+                conn, target_operator_id=owner2_id,
+                actor_identity=f"proc-{fx.tag}", reason="observer owner",
+            )
+            observer = _actor(owner2_id, owner2_user, fx.org_id)
+            active_suspended = await svc.list_grants(observer, active_only=True)
+            assert fresh["id"] not in [g["id"] for g in active_suspended["items"]]
+            suspended_item = [
+                g for g in (await svc.list_grants(observer, active_only=False))["items"]
+                if g["id"] == fresh["id"]
+            ][0]
+            assert suspended_item["active"] is False
+            assert suspended_item["outstanding"] is True
+            assert suspended_item["effective_status"] == "designation_suspended"
+
+            # Delegate eligibility change suspends the grant row itself.
+            await conn.execute(
+                "UPDATE operators SET is_active=1 WHERE id=$1", owner_id
+            )
+            await deprovision_system_owner(
+                conn, target_operator_id=owner_id,
+                actor_identity=f"proc-{fx.tag}", reason="recover",
+            )
+            await provision_system_owner(
+                conn, target_operator_id=owner_id,
+                actor_identity=f"proc-{fx.tag}", reason="recovered",
+            )
+            # fresh grant was bound to the now-suspended old designation;
+            # revoke and create a new effective grant for delegate2.
+            await svc.revoke_delegated_authority(
+                owner_actor, grant_id=renewed["id"], reason="renew after owner recovery",
+            )
+            delegate2_grant = await svc.grant_delegated_authority(
+                owner_actor, delegate_operator_id=delegate2_id,
+                reason="fresh for delegate suspension",
+            )
+            assert delegate2_grant["effective"] is True
+            await conn.execute(
+                "UPDATE operators SET is_active=0 WHERE id=$1", delegate2_id
+            )
+            delegate_suspended = [
+                g for g in (await svc.list_grants(observer, active_only=False))["items"]
+                if g["id"] == delegate2_grant["id"]
+            ][0]
+            assert delegate_suspended["active"] is False
+            assert delegate_suspended["outstanding"] is True
+            assert delegate_suspended["effective_status"] == "suspended"
+
+            # Grantor/delegate eligibility expressions fail closed even if a
+            # legacy row is not explicitly suspended by a trigger.
+            ineligible_owner = await _add_op(
+                conn, fx.tag, f"eff-inelig-owner-{fx.tag}", fx.org_id,
+                is_active=0,
+            )
+            ops.append(ineligible_owner)
+            manual_des = f"des-inelig-{fx.tag}"
+            await conn.execute(
+                """
+                INSERT INTO system_owner_designations (
+                    id, operator_id, operator_identity, designated_by_identity,
+                    designated_at, reason
+                ) VALUES ($1,$2,$3,'proc',$4,'legacy ineligible')
+                """,
+                manual_des, ineligible_owner, f"eff-inelig-owner-{fx.tag}", _now(),
+            )
+            ineligible_delegate = await _add_op(
+                conn, fx.tag, f"eff-inelig-delegate-{fx.tag}", fx.org_id,
+                is_active=0,
+            )
+            ops.append(ineligible_delegate)
+            grant_inelig_id = f"grant-inelig-{fx.tag}"
+            await conn.execute(
+                """
+                INSERT INTO global_suppression_grants (
+                    id, delegate_operator_id, delegate_identity,
+                    granted_by_operator_id, granted_by_identity,
+                    granted_by_designation_id, granted_at, reason
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,'legacy ineligible')
+                """,
+                grant_inelig_id, owner2_id, owner2_user,
+                ineligible_owner, f"eff-inelig-owner-{fx.tag}",
+                manual_des, _now(),
+            )
+            items = (await svc.list_grants(observer, active_only=False))["items"]
+            inelig_item = [g for g in items if g["id"] == grant_inelig_id][0]
+            assert inelig_item["effective"] is False
+            assert inelig_item["effective_status"] == "grantor_ineligible"
+            # Delegate ineligibility status with an eligible grantor.
+            inelig_delegate_grant_id = f"grant-inelig-del-{fx.tag}"
+            await conn.execute(
+                """
+                INSERT INTO global_suppression_grants (
+                    id, delegate_operator_id, delegate_identity,
+                    granted_by_operator_id, granted_by_identity,
+                    granted_by_designation_id, granted_at, reason
+                ) SELECT $1,$2,$3,g.granted_by_operator_id,
+                         g.granted_by_identity,g.granted_by_designation_id,$4,
+                         'legacy ineligible delegate'
+                  FROM global_suppression_grants g WHERE g.id=$5
+                """,
+                inelig_delegate_grant_id, ineligible_delegate,
+                f"eff-inelig-delegate-{fx.tag}", _now(), delegate2_grant["id"],
+            )
+            items = (await svc.list_grants(observer, active_only=False))["items"]
+            inelig_del_item = [
+                g for g in items if g["id"] == inelig_delegate_grant_id
+            ][0]
+            assert inelig_del_item["effective"] is False
+            assert inelig_del_item["effective_status"] == "delegate_ineligible"
+
+            # Listing is a single query (no N+1 per-grant lookups).
+            counter = CountingConn(conn)
+            await GovernanceService(counter).list_grants(observer, active_only=False)
+            assert counter.fetch_calls == 1
+        finally:
             await _cleanup(conn, operator_ids=ops, suppression_ids=sids,
                            emails=emails, fixture=fx)
             await conn.close()

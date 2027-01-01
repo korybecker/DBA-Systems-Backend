@@ -1,5 +1,42 @@
 # Phase 5F — Progress
 
+## Phase 5F.1B.3 — Final Bounded Corrections
+
+Status: implemented on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120) from approved SHA `c59f207274e0d3eb763827a583fa050befd257e4`; migration head remains **122** (no migration required); frontend PR #121 unchanged at `4206646cafd43e5b1b7cf606daa19e7f7d7ea6ad`; backend-only; no production access, merge, deploy, or Phase 5F.1B.4 work.
+
+### Findings and dispositions
+
+1. **Suppression retry exhaustion (confirmed):** `communications/eligibility.py::record_suppression()` exhausted its four conflict retries by returning any existing active row without applying protected-provenance merge rules; this could report success while a pre-existing administrative row stayed administratively revocable.
+   - Fixed by extracting the merge rules into `_merge_existing_suppression()` used by both normal locked reads and conflict recovery, and by making retry exhaustion reacquire the active row with `SELECT ... FOR UPDATE` and apply the exact same merge rules. The merge verifies the provenance UPDATE rowcount and that protected incoming evidence is durably classified protected; if the row still cannot be safely merged/represented it raises explicit retryable `SuppressionWriteConflict` (`retryable=True`) instead of returning success. Existing transaction, provenance, scope, expiry/minimum-expiry, and recipient-resubscription behavior preserved.
+   - Regression: `test_suppression_retry_exhaustion_merges_or_raises_retryable_conflict` (real PostgreSQL via hidden-conflict wrapper: fallback upgrades admin → protected with expiry cleared and rejects unsafe exhaustion with no row written).
+2. **Audit sanitization (confirmed):** `communications/service.py::revoke_suppression()` copied historical free-text suppression reasons and submitted revocation reasons into governance audit `reason`, `previous_state.reason`, and `new_state.revocation_reason` without sanitization.
+   - Fixed centrally in `governance/audit.py::insert_governance_audit` with bounded `sanitize_audit_text` / `_sanitize_reason_fields`: masks email addresses using the approved `mask_address` convention (`b***@domain`), masks telephone numbers (`***-***-1234`), redacts bearer/sensitive key-value/secret-token placeholders (`[REDACTED]`), preserves plain-language mandatory reason text, and bounds audit reason fields to 500 characters. Applies to new audit writes only (top-level `reason` plus reason/`*_reason` fields in previous/new/evidence state); immutable operator ids/organization attribution and suppression-row mandatory reasons are preserved; historical audit rows are never rewritten.
+   - Regression: `test_audit_sanitizes_reason_fields_without_rewriting_history` with synthetic emails, phones and sensitive placeholders in both stored historical suppression reason and submitted revocation reason; verifies masks/redaction, meaningful reason retention, immutable operator attribution, suppression-row evidence retention, and unchanged historical audit row.
+3. **Effective governance grant status (confirmed):** grant responses reported `active = revoked_at IS NULL AND suspended_at IS NULL`, and `active_only=true` filtered only `revoked_at IS NULL`, so designation-unbound/mismatched/removed/suspended grants and grants with ineligible grantor/delegate appeared active/effective.
+   - Fixed `governance/service.py` with a single joined grant query (`_GRANT_SELECT_SQL`) that computes `effective`, `outstanding` (unrevoked lifecycle row), and `effective_status` (`effective`, `revoked`, `suspended`, `designation_unbound`, `designation_missing`, `designation_mismatch`, `designation_removed`, `designation_suspended`, `grantor_ineligible`, `delegate_ineligible`) in one query (no N+1), mirroring canonical operator/organization eligibility and designation binding. `active` now reflects effective authority; `active_only=true` lists only effective grants. Create/revoke responses use the same joined query. Stale outstanding grants still occupy the unique active slot so renewal still requires explicit revocation; suspended/stale grants remain historically listed with `active_only=false`.
+   - Regression: `test_effective_grant_status_and_active_only_filter` (real PostgreSQL/ASGI: effective creation, unbound legacy grant exclusion + explicit revoke before renewal, owner removal/re-designation, owner suspension, delegate suspension, grantor/delegate ineligibility statuses, single-query listing count).
+4. **Provisioning documentation accuracy:** updated `docs/SYSTEM_OWNER_PROVISIONING.md` to state that database triggers cover only operator/organization eligibility fields (activation/deletion, organization change, training/requalification, organization approval/demo) and that identity/credential-recovery paths are not trigger inputs (they cannot independently trigger suspension, and never clear suspension or restore suspended authority).
+
+### Changed files (this bounded correction)
+
+Production:
+- `backend/communications/eligibility.py` (retry-exhaustion merge + `SuppressionWriteConflict`)
+- `backend/governance/audit.py` (bounded audit reason sanitization)
+- `backend/governance/service.py`, `backend/governance/schemas.py` (effective/outstanding grant status, effective-only `active_only`, joined single-query responses)
+
+Tests/docs:
+- `backend/test_phase5f_governance_integrity_db.py` (3 new focused regressions)
+- `backend/docs/SYSTEM_OWNER_PROVISIONING.md` (accurate trigger coverage/recovery claims)
+- `backend/docs/PHASE5F_PROGRESS.md` (this section)
+
+### Focused local verification
+
+- New/affected governance + eligibility suites: **65 passed** (`test_phase5f_governance_integrity_db.py` now **11 passed**, plus `test_phase5f_global_governance_db.py`, `test_phase5f_global_governance.py`, `test_phase5f_authorization.py`, `test_phase5f_authorization_db.py`, `test_communication_eligibility.py`).
+- Affected buyers/marketing/SMS unit suites: **261 passed**.
+- Focused Semgrep (`p/owasp-top-ten`, 152 rules) on modified production files: **0 findings**.
+- Migration head unchanged **122**; local test environment/flags/mocks preserved; test-created local artifacts cleaned; no frontend changes/Playwright required.
+- CI verification for both required checks and the mandatory PostgreSQL gate at the exact final pushed SHA is recorded in the delivery report.
+
 ## Phase 5F.1B.3 — Focused Governance Integrity Corrections
 
 Status: implemented on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120); migration head is now **122** (additive correction migration on top of 121); frontend PR #121 unchanged at `4206646cafd43e5b1b7cf606daa19e7f7d7ea6ad`; backend-only; no production access, production owner designation, merge, deploy, or Phase 5F.1B.4 work.

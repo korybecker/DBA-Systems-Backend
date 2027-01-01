@@ -18,11 +18,17 @@ out-of-band procedure in `backend/scripts/system_owners.py`, using immutable
 - Authority is evaluated live on every request. Inactive, deleted, unapproved,
   demo, training-restricted, training-organization and training-context
   identities fail closed.
-- Authority loss due to an ordinary eligibility change (account deactivation,
-  credential/identity change, training restriction, organization approval/demo
-  change) is **durably suspended** on the active designation/grant row with an
-  append-only audit entry. Ordinary reactivation, credential recovery, identity
-  changes or later eligibility restoration do not clear suspension.
+- Authority loss due to an eligibility change covered by the additive
+  PostgreSQL triggers (operator account deactivation/`deleted_at`,
+  organization change, training restriction/requalification, or organization
+  approval/demo change) is **durably suspended** on the active
+  designation/grant row with an append-only audit entry. Ordinary reactivation
+  or later eligibility restoration does not clear suspension. Identity and
+  credential-recovery paths are not trigger inputs and therefore do not
+  independently trigger suspension, but they also never clear an existing
+  suspension or restore suspended authority (authority is bound to the
+  immutable operator id, and only the controlled recovery/explicit renewal
+  procedures below restore it).
 - Delegated global-suppression grants are separate rows granted/revoked only by
   an eligible system owner (never by delegates). Active grants are unique per
   delegate and preserve full grant/revocation history. Each grant is bound to
@@ -96,13 +102,17 @@ the removed owner immediately stop being effective (delegations are bound to
 the original designation id); an active owner can revoke the stale grant row
 and re-grant if needed.
 
-If an owner/delegate becomes ineligible through ordinary administrator action
-or an eligibility change (deactivation, training restriction, organization
-approval/demo change, identity/credential recovery), the designation/grant is
-marked suspended (`suspended_at`/`suspension_reason`) and an append-only
+If an owner/delegate loses authority through ordinary administrator action or
+an eligibility change covered by the database triggers (deactivation/deletion,
+organization change, training restriction/requalification, organization
+approval/demo change), the designation/grant is marked suspended
+(`suspended_at`/`suspension_reason`) and an append-only
 `system_owner.suspended` or `global_suppression_grant.suspended` audit row is
-written. Ordinary reactivation or eligibility restoration does **not** clear
-suspension.
+written. The triggers observe only operator/organization eligibility columns;
+identity changes and credential recovery are not trigger inputs and do not
+independently set suspension. Ordinary reactivation, identity changes,
+credential recovery or eligibility restoration do **not** clear suspension or
+restore suspended authority.
 
 ## Controlled recovery after suspension
 

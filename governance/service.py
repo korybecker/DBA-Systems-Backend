@@ -49,9 +49,104 @@ def _require_text(value: Any, field: str) -> str:
     return cleaned
 
 
+def _operator_eligible_sql(op_alias: str, org_alias: str) -> str:
+    truthy = "('1','true','t','yes','on')"
+    return f"""(
+        {op_alias}.id IS NOT NULL
+        AND ({op_alias}.deleted_at IS NULL OR btrim({op_alias}.deleted_at) = '')
+        AND lower(coalesce({op_alias}.is_active::text, '')) IN {truthy}
+        AND nullif(btrim(coalesce({op_alias}.organization_id, '')), '') IS NOT NULL
+        AND {org_alias}.id IS NOT NULL
+        AND lower(coalesce({org_alias}.is_approved::text, '')) IN {truthy}
+        AND lower(coalesce({org_alias}.is_demo::text, '')) NOT IN {truthy}
+        AND btrim({op_alias}.organization_id) <> 'org-demo-sandbox'
+        AND btrim({op_alias}.organization_id) NOT LIKE 'training-sandbox-%'
+        AND (
+            lower(coalesce({op_alias}.training_required::text, '')) NOT IN {truthy}
+            OR (
+                {op_alias}.training_qualified_at IS NOT NULL
+                AND btrim({op_alias}.training_qualified_at) <> ''
+                AND lower(coalesce(
+                    {op_alias}.training_requalification_required::text, ''
+                )) NOT IN {truthy}
+            )
+        )
+    )"""
+
+
+_GRANTOR_ELIGIBLE_SQL = _operator_eligible_sql("go", "gorg")
+_DELEGATE_ELIGIBLE_SQL = _operator_eligible_sql("de", "dorg")
+_DESIGNATION_BOUND_SQL = """(
+    g.granted_by_designation_id IS NOT NULL
+    AND btrim(g.granted_by_designation_id) <> ''
+    AND d.id IS NOT NULL
+    AND d.operator_id = g.granted_by_operator_id
+)"""
+
+_GRANT_OUTSTANDING_SQL = "(g.revoked_at IS NULL)"
+_GRANT_EFFECTIVE_SQL = f"""(
+    {_GRANT_OUTSTANDING_SQL}
+    AND g.suspended_at IS NULL
+    AND {_DESIGNATION_BOUND_SQL}
+    AND d.removed_at IS NULL
+    AND d.suspended_at IS NULL
+    AND {_GRANTOR_ELIGIBLE_SQL}
+    AND {_DELEGATE_ELIGIBLE_SQL}
+)"""
+
+_GRANT_EFFECTIVE_STATUS_SQL = f"""CASE
+    WHEN g.revoked_at IS NOT NULL THEN 'revoked'
+    WHEN g.suspended_at IS NOT NULL THEN 'suspended'
+    WHEN g.granted_by_designation_id IS NULL
+         OR btrim(g.granted_by_designation_id) = '' THEN 'designation_unbound'
+    WHEN d.id IS NULL THEN 'designation_missing'
+    WHEN d.operator_id <> g.granted_by_operator_id THEN 'designation_mismatch'
+    WHEN d.removed_at IS NOT NULL THEN 'designation_removed'
+    WHEN d.suspended_at IS NOT NULL THEN 'designation_suspended'
+    WHEN NOT {_GRANTOR_ELIGIBLE_SQL} THEN 'grantor_ineligible'
+    WHEN NOT {_DELEGATE_ELIGIBLE_SQL} THEN 'delegate_ineligible'
+    ELSE 'effective'
+END"""
+
+_GRANT_SELECT_SQL = f"""
+    SELECT g.*,
+           {_GRANT_OUTSTANDING_SQL} AS outstanding,
+           {_GRANT_EFFECTIVE_SQL} AS effective,
+           {_GRANT_EFFECTIVE_STATUS_SQL} AS effective_status
+    FROM global_suppression_grants g
+    LEFT JOIN system_owner_designations d
+           ON d.id = g.granted_by_designation_id
+    LEFT JOIN operators go ON go.id = g.granted_by_operator_id
+    LEFT JOIN organizations gorg ON gorg.id = go.organization_id
+    LEFT JOIN operators de ON de.id = g.delegate_operator_id
+    LEFT JOIN organizations dorg ON dorg.id = de.organization_id
+"""
+
+
 def _serialize_grant(row: Any) -> dict:
     revoked_at = _value(row, "revoked_at")
     suspended_at = _value(row, "suspended_at")
+    effective_value = _value(row, "effective")
+    effective = (
+        bool(effective_value)
+        if effective_value is not None
+        else revoked_at is None and suspended_at is None
+    )
+    outstanding_value = _value(row, "outstanding")
+    outstanding = (
+        bool(outstanding_value)
+        if outstanding_value is not None
+        else revoked_at is None
+    )
+    effective_status = _value(row, "effective_status") or (
+        "effective"
+        if effective
+        else "revoked"
+        if revoked_at is not None
+        else "suspended"
+        if suspended_at is not None
+        else "inactive"
+    )
     return {
         "id": _value(row, "id"),
         "delegate_operator_id": _value(row, "delegate_operator_id"),
@@ -61,7 +156,10 @@ def _serialize_grant(row: Any) -> dict:
         "granted_by_designation_id": _value(row, "granted_by_designation_id"),
         "granted_at": _value(row, "granted_at"),
         "reason": _value(row, "reason"),
-        "active": revoked_at is None and suspended_at is None,
+        "active": effective,
+        "effective": effective,
+        "outstanding": outstanding,
+        "effective_status": effective_status,
         "suspended_at": suspended_at,
         "suspension_reason": _value(row, "suspension_reason"),
         "revoked_at": revoked_at,
@@ -246,7 +344,8 @@ class GovernanceService:
                 },
             )
             row = await conn.fetchrow(
-                "SELECT * FROM global_suppression_grants WHERE id = $1", grant_id
+                f"SELECT * FROM ({_GRANT_SELECT_SQL}) AS grant_row WHERE id = $1",
+                grant_id,
             )
             return _serialize_grant(row)
 
@@ -274,7 +373,11 @@ class GovernanceService:
                     "Delegated authority grant not found.",
                 )
             if _value(existing, "revoked_at") is not None:
-                return _serialize_grant(existing)
+                row = await conn.fetchrow(
+                    f"SELECT * FROM ({_GRANT_SELECT_SQL}) AS grant_row WHERE id = $1",
+                    target_grant_id,
+                )
+                return _serialize_grant(row)
             now = _now()
             await conn.execute(
                 """
@@ -324,7 +427,7 @@ class GovernanceService:
                 },
             )
             row = await conn.fetchrow(
-                "SELECT * FROM global_suppression_grants WHERE id = $1",
+                f"SELECT * FROM ({_GRANT_SELECT_SQL}) AS grant_row WHERE id = $1",
                 target_grant_id,
             )
             return _serialize_grant(row)
@@ -333,12 +436,17 @@ class GovernanceService:
         self, actor: dict, *, active_only: bool = False
     ) -> dict:
         await self.assert_system_owner(actor)
-        query = "SELECT * FROM global_suppression_grants"
-        params: list[Any] = []
         if active_only:
-            query += " WHERE revoked_at IS NULL"
-        query += " ORDER BY granted_at DESC, id DESC"
-        rows = await self.db.fetch(query, *params)
+            query = (
+                f"SELECT * FROM ({_GRANT_SELECT_SQL}) AS grant_row "
+                "WHERE effective ORDER BY granted_at DESC, id DESC"
+            )
+        else:
+            query = (
+                f"SELECT * FROM ({_GRANT_SELECT_SQL}) AS grant_row "
+                "ORDER BY granted_at DESC, id DESC"
+            )
+        rows = await self.db.fetch(query)
         items = [_serialize_grant(row) for row in (rows or [])]
         return {"items": items, "total": len(items)}
 

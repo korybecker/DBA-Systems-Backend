@@ -413,6 +413,17 @@ class CommunicationSuppressed(Exception):
 # ── Service ─────────────────────────────────────────────────────────────────
 
 
+class SuppressionWriteConflict(RuntimeError):
+    """Retryable suppression persistence conflict.
+
+    Raised when concurrent suppression writes exhaust the bounded conflict
+    retry window and the active row cannot be safely merged while holding its
+    row lock.
+    """
+
+    retryable = True
+
+
 class CommunicationEligibilityService:
     """Single source of truth for outbound communication eligibility."""
 
@@ -960,6 +971,113 @@ class CommunicationEligibilityService:
 
     # ── Suppression writes ──────────────────────────────────────────────────
 
+    async def _merge_existing_suppression(
+        self,
+        conn,
+        existing: dict,
+        *,
+        norm_scope: str,
+        source: Optional[str],
+        reason: str,
+        created_by: Optional[str],
+        expires_at: Optional[str],
+        incoming_protected: bool,
+        incoming_is_admin_manual: bool,
+        address_key: str,
+    ) -> dict:
+        existing_scope = normalize_scope(existing.get("scope"))
+        existing_source = existing.get("source")
+        existing_reason = existing.get("reason")
+        existing_expires = existing.get("expires_at")
+        existing_protected = not classify_suppression_revocation(
+            {"source": existing_source, "reason": existing_reason}
+        ).allowed
+        merged_scope = (
+            SCOPE_ALL
+            if existing_scope == SCOPE_ALL or norm_scope == SCOPE_ALL
+            else SCOPE_MARKETING
+        )
+        if incoming_protected and not existing_protected:
+            merged_source = source
+            merged_reason = reason
+            merged_created_by = created_by
+            merged_expires = expires_at
+        elif incoming_protected and existing_protected:
+            if not incoming_is_admin_manual:
+                # Genuine protected recipient evidence supersedes earlier
+                # protected evidence.
+                merged_source = source
+                merged_reason = reason
+                merged_created_by = created_by
+            else:
+                # A generic administrative write (even with protective reason
+                # wording) cannot downgrade protected provenance.
+                merged_source = existing_source
+                merged_reason = existing_reason
+                merged_created_by = existing.get("created_by")
+            if existing_expires is None or expires_at is None:
+                merged_expires = None
+            else:
+                merged_expires = max(str(existing_expires), str(expires_at))
+        elif existing_protected:
+            # Administrative writes cannot downgrade protected provenance,
+            # weaken its scope, or expire it.
+            merged_source = existing_source
+            merged_reason = existing_reason
+            merged_created_by = existing.get("created_by")
+            merged_expires = existing_expires
+        else:
+            if norm_scope == SCOPE_ALL and existing_scope != SCOPE_ALL:
+                merged_source = source
+                merged_reason = reason
+                merged_created_by = created_by
+            else:
+                merged_source = existing_source
+                merged_reason = existing_reason
+                merged_created_by = existing.get("created_by")
+            if existing_expires is None or expires_at is None:
+                merged_expires = None
+            else:
+                merged_expires = max(str(existing_expires), str(expires_at))
+        if (
+            merged_scope != existing_scope
+            or merged_source != existing_source
+            or merged_reason != existing_reason
+            or merged_created_by != existing.get("created_by")
+            or merged_expires != existing_expires
+        ):
+            result = await conn.execute(
+                "UPDATE communication_suppressions SET scope = $2, "
+                "reason = $3, source = $4, created_by = $5, "
+                "expires_at = $6 WHERE id = $1",
+                existing.get("id"),
+                merged_scope,
+                merged_reason,
+                merged_source,
+                merged_created_by,
+                merged_expires,
+            )
+            if _rowcount(result, default=1) <= 0:
+                raise SuppressionWriteConflict(
+                    "Suppression row changed during provenance merge; retry."
+                )
+        if incoming_protected and classify_suppression_revocation(
+            {"source": merged_source, "reason": merged_reason}
+        ).allowed:
+            raise SuppressionWriteConflict(
+                "Protected suppression provenance was not durably represented."
+            )
+        return {
+            "id": existing.get("id"),
+            "already_existed": True,
+            "address_key": address_key,
+            "created_at": existing.get("created_at"),
+            "scope": merged_scope,
+            "source": merged_source,
+            "reason": merged_reason,
+            "expires_at": merged_expires,
+        }
+
     async def record_suppression(
         self,
         *,
@@ -1015,94 +1133,18 @@ class CommunicationEligibilityService:
                     norm_channel, address_key, organization_id or "",
                 )
                 if existing is not None:
-                    existing = dict(existing)
-                    existing_scope = normalize_scope(existing.get("scope"))
-                    existing_source = existing.get("source")
-                    existing_reason = existing.get("reason")
-                    existing_expires = existing.get("expires_at")
-                    existing_protected = not classify_suppression_revocation(
-                        {"source": existing_source, "reason": existing_reason}
-                    ).allowed
-                    merged_scope = (
-                        SCOPE_ALL
-                        if existing_scope == SCOPE_ALL or norm_scope == SCOPE_ALL
-                        else SCOPE_MARKETING
+                    return await self._merge_existing_suppression(
+                        conn,
+                        dict(existing),
+                        norm_scope=norm_scope,
+                        source=source,
+                        reason=reason,
+                        created_by=created_by,
+                        expires_at=expires_at,
+                        incoming_protected=incoming_protected,
+                        incoming_is_admin_manual=incoming_is_admin_manual,
+                        address_key=address_key,
                     )
-                    if incoming_protected and not existing_protected:
-                        merged_source = source
-                        merged_reason = reason
-                        merged_created_by = created_by
-                        merged_expires = expires_at
-                    elif incoming_protected and existing_protected:
-                        if not incoming_is_admin_manual:
-                            # Genuine protected recipient evidence supersedes
-                            # earlier protected evidence.
-                            merged_source = source
-                            merged_reason = reason
-                            merged_created_by = created_by
-                        else:
-                            # A generic administrative write (even with
-                            # protective reason wording) cannot downgrade
-                            # protected provenance.
-                            merged_source = existing_source
-                            merged_reason = existing_reason
-                            merged_created_by = existing.get("created_by")
-                        if existing_expires is None or expires_at is None:
-                            merged_expires = None
-                        else:
-                            merged_expires = max(
-                                str(existing_expires), str(expires_at)
-                            )
-                    elif existing_protected:
-                        # Administrative writes cannot downgrade protected
-                        # provenance, weaken its scope, or expire it.
-                        merged_source = existing_source
-                        merged_reason = existing_reason
-                        merged_created_by = existing.get("created_by")
-                        merged_expires = existing_expires
-                    else:
-                        if norm_scope == SCOPE_ALL and existing_scope != SCOPE_ALL:
-                            merged_source = source
-                            merged_reason = reason
-                            merged_created_by = created_by
-                        else:
-                            merged_source = existing_source
-                            merged_reason = existing_reason
-                            merged_created_by = existing.get("created_by")
-                        if existing_expires is None or expires_at is None:
-                            merged_expires = None
-                        else:
-                            merged_expires = max(
-                                str(existing_expires), str(expires_at)
-                            )
-                    if (
-                        merged_scope != existing_scope
-                        or merged_source != existing_source
-                        or merged_reason != existing_reason
-                        or merged_created_by != existing.get("created_by")
-                        or merged_expires != existing_expires
-                    ):
-                        await conn.execute(
-                            "UPDATE communication_suppressions SET scope = $2, "
-                            "reason = $3, source = $4, created_by = $5, "
-                            "expires_at = $6 WHERE id = $1",
-                            existing.get("id"),
-                            merged_scope,
-                            merged_reason,
-                            merged_source,
-                            merged_created_by,
-                            merged_expires,
-                        )
-                    return {
-                        "id": existing.get("id"),
-                        "already_existed": True,
-                        "address_key": address_key,
-                        "created_at": existing.get("created_at"),
-                        "scope": merged_scope,
-                        "source": merged_source,
-                        "reason": merged_reason,
-                        "expires_at": merged_expires,
-                    }
 
                 suppression_id = str(uuid.uuid4())
                 now = _now()
@@ -1140,27 +1182,33 @@ class CommunicationEligibilityService:
                         "reason": reason,
                         "expires_at": expires_at,
                     }
-            # Conflict persisted across retries; return the real active row.
+            # Conflict persisted across retries. Re-acquire the active row
+            # under a row lock and apply the same protected-provenance merge
+            # rules; never return an unmerged existing row.
             existing = await conn.fetchrow(
-                "SELECT id, created_at, scope, source, reason, expires_at "
-                "FROM communication_suppressions "
+                "SELECT id, created_at, source, reason, scope, expires_at, "
+                "created_by FROM communication_suppressions "
                 "WHERE channel = $1 AND address_key = $2 "
-                "AND organization_scope = $3 AND revoked_at IS NULL LIMIT 1",
+                "AND organization_scope = $3 AND revoked_at IS NULL "
+                "LIMIT 1 FOR UPDATE",
                 norm_channel, address_key, organization_id or "",
             )
             if existing is None:
-                return None
-            existing = dict(existing)
-            return {
-                "id": existing.get("id"),
-                "already_existed": True,
-                "address_key": address_key,
-                "created_at": existing.get("created_at"),
-                "scope": normalize_scope(existing.get("scope")),
-                "source": existing.get("source"),
-                "reason": existing.get("reason"),
-                "expires_at": existing.get("expires_at"),
-            }
+                raise SuppressionWriteConflict(
+                    "Suppression write conflict persisted after retry; retry."
+                )
+            return await self._merge_existing_suppression(
+                conn,
+                dict(existing),
+                norm_scope=norm_scope,
+                source=source,
+                reason=reason,
+                created_by=created_by,
+                expires_at=expires_at,
+                incoming_protected=incoming_protected,
+                incoming_is_admin_manual=incoming_is_admin_manual,
+                address_key=address_key,
+            )
 
     async def revoke_suppression_by_address(
         self,

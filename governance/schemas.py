@@ -26,6 +26,9 @@ class DelegatedAuthorityGrantItem(BaseModel):
     granted_at: str
     reason: str
     active: bool
+    effective: bool = True
+    outstanding: bool = True
+    effective_status: str = "effective"
     suspended_at: Optional[str] = None
     suspension_reason: Optional[str] = None
     revoked_at: Optional[str] = None
