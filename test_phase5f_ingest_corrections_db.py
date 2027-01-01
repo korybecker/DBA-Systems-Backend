@@ -1403,12 +1403,18 @@ def test_cross_track_ingest_conflict_authorization():
                 f"922 CrossConcurrent {fx.tag} St, Saint Louis, MO 63111"
             )
             concurrent_seller_id = f"cross-seller-{fx.tag}"
+            concurrent_agent_name = f"Cross Concurrent Agent {fx.tag}"
+            concurrent_agent_email = (
+                f"cross-concurrent-agent-{fx.tag}@example.com"
+            )
+            concurrent_agent_phone = "314-555-0399"
             concurrent_ingest_key = hashlib.sha256(
                 (
                     f"{' '.join(concurrent_address.strip().lower().split())}"
                     f"|{concurrent_url}"
                 ).encode()
             ).hexdigest()
+            pre_concurrent = await _fingerprint(conn, orgs)
             tx_conn = await _connect()
             tx = tx_conn.transaction()
             await tx.start()
@@ -1437,6 +1443,9 @@ def test_cross_track_ingest_conflict_authorization():
                     "address": concurrent_address,
                     "kanban_stage": "Agent Listing",
                     "source": "Zillow",
+                    "agent_name": concurrent_agent_name,
+                    "agent_email": concurrent_agent_email,
+                    "agent_phone": concurrent_agent_phone,
                 }
                 async with _client(pool_app) as client:
                     reset_rate_limits()
@@ -1495,6 +1504,25 @@ def test_cross_track_ingest_conflict_authorization():
                     "WHERE organization_id = $1 AND full_name = $2",
                     fx.org_id, f"Cross Track Agent {fx.tag}",
                 ) == 0
+                # The denied request carried scraped-agent contact details,
+                # which would have created an agent, campaign list,
+                # acquisition evidence, and membership before the blocked
+                # lead insert. None of those mutations may persist.
+                assert await conn.fetchval(
+                    "SELECT COUNT(*) FROM agents "
+                    "WHERE organization_id = $1 AND (full_name = $2 OR email = $3)",
+                    fx.org_id, concurrent_agent_name, concurrent_agent_email,
+                ) == 0
+                post_concurrent = await _fingerprint(conn, orgs)
+                assert {
+                    key: value
+                    for key, value in post_concurrent.items()
+                    if key != "leads"
+                } == {
+                    key: value
+                    for key, value in pre_concurrent.items()
+                    if key != "leads"
+                }
             finally:
                 if not committed:
                     try:

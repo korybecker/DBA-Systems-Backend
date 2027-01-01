@@ -1,5 +1,38 @@
 # Phase 5F — Progress
 
+## Phase 5F.1B.2 — Transaction-Integrity Concurrency Correction
+
+Status: implemented and pushed to backend PR #120 (`feat/phase5f-organization-cleanup`); migration head remains **120**; no frontend changes; CI evidence recorded below.
+
+### Finding and disposition
+
+**Confirmed: a rejected concurrent agent-track ingestion could persist scraped-agent business mutations before the HTTP 403.**
+
+- **Reproduction (pre-fix, real PostgreSQL/ASGI):** the existing concurrent conflict regression was extended so the agent-track payload included scraped-agent contact details (`agent_name`, `agent_email`, `agent_phone`) that trigger agent creation, campaign-list creation, membership, and acquisition evidence. `ingest_webhook_lead()` resolved the scraped agent before `create_lead()` entered its conflict-resolution transaction. After the uncommitted seller transaction committed, the request correctly returned HTTP 403 from `create_lead()`'s row-locked re-authorization, but the earlier agent row persisted (`COUNT(*) == 1`), and the pre/post fingerprint changed for `agents`, `campaign_lists`, `acquisition`, and `memberships`. Pre-fix the extended regression failed at the persisted-agent assertion.
+- **Correction:** `leads/service.py::ingest_webhook_lead()` now opens one `transaction()` and runs all ingestion-related business mutations through a connection-bound `LeadService` (`_ingest_webhook_lead_transactional`), so scraped-agent creation/restoration/enrichment, campaign-list and membership writes, acquisition evidence, lead insert, and stage history share the same transaction and connection. `create_lead()` retains its nested savepoint, row-locked conflict re-read, and existing-domain authorization check; raising `IngestExistingDomainError` now rolls back the entire outer ingestion transaction before the canonical 403 is returned. The initial existing-conflict authorization check is preserved. The best-effort `lead.ingested` notification is emitted after the transaction commits, so notification failures cannot roll back committed ingestion and the prior best-effort contract is unchanged.
+- **Preserved behavior:** existing row-lock protections, legitimate agent and seller ingestion, same-track idempotent retries, organization-scoped deduplication and isolation, explicit agent-reference validation, and post-commit notifications remain intact.
+
+### Changed files
+
+Production:
+- `backend/leads/service.py`
+
+Tests:
+- `backend/test_phase5f_ingest_corrections_db.py` (extended concurrent conflict regression with scraped-agent contact details and pre/post non-lead content fingerprint)
+
+Docs:
+- `backend/docs/PHASE5F_PROGRESS.md` (this section)
+
+### Targeted verification
+
+- Extended regression `test_phase5f_ingest_corrections_db.py::test_cross_track_ingest_conflict_authorization`: pre-fix failed with the scraped agent persisted after the expected 403; post-fix **1 passed** against real PostgreSQL `testdb`, asserting the agent is absent and the non-lead content fingerprint (`agents`, `campaign_lists`, acquisition events, memberships, notifications, stage history) is unchanged.
+- Combined directly affected ingestion suites (`test_phase5f_ingest_corrections_db.py`, `test_phase5f_ingest_auth_db.py`, `test_phase5f_authorization_db.py`, `test_phase5f_authorization.py`, `test_ingest_dedup.py`, `test_apikeys.py`, `test_directory_agents.py`, `test_agent_email_states.py`) with CI-equivalent feature-flag defaults: **70 passed**. Local `.env.test`, `testdb`, QA rows (`leads=210`, `operators=35`), mocked integrations, and migration head **120** remained untouched.
+- Focused Semgrep CLI (`p/owasp-top-ten`) on `leads/service.py`: **152 rules, 1 target, 0 findings**.
+
+### CI evidence
+
+- Pending final push.
+
 ## Phase 5F.1B.2 — Duplicate-Resolution Acquisition-Domain Authorization Correction
 
 Status: implemented and pushed to backend PR #120 (`feat/phase5f-organization-cleanup`); migration head remains **120**; no frontend changes; CI evidence recorded below.

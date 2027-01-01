@@ -2749,10 +2749,76 @@ class LeadService:
         organization_id comes from the authenticated API-key identity and is
         required; the retired legacy no-identity path can no longer fall back
         to a default organization.
+
+        Every ingestion-related business mutation (agent create/restore/enrich,
+        campaign-list and membership writes, acquisition evidence, stage
+        history, and lead insert) runs inside one transaction bound to a single
+        connection so a conflict authorization failure rolls all of them back
+        together. The best-effort in-app notification is emitted after commit.
         """
         org_id = str(organization_id or "").strip()
         if not org_id:
             raise ValueError("organization_id is required for ingest webhook leads")
+        async with transaction(self.db) as conn:
+            service = self if conn is self.db else LeadService(conn)
+            result = await service._ingest_webhook_lead_transactional(
+                data,
+                organization_id=org_id,
+                actor_operator_id=actor_operator_id,
+                ingest_identity=ingest_identity,
+            )
+
+        lead_id = result["lead_id"]
+        # In-app notification (best-effort): every active operator in the org
+        # learns a new inbound lead arrived from an external source (the
+        # bookmarklet / ingest webhook). Optional tier — each operator
+        # controls it for themselves; per-recipient dedupe key (lead id)
+        # keeps webhook retries silent. Batch imports do NOT emit here
+        # (bulk_import is a separate path), avoiding notification spam.
+        # Emitted after commit so a best-effort notification failure can never
+        # roll back the committed ingestion transaction.
+        if result["lead_created"]:
+            kanban_stage = (
+                data.kanban_stage
+                if data.kanban_stage == "Agent Listing"
+                else "Ingested"
+            )
+            source = (data.source or data.lead_source or "").strip()
+            if not source:
+                source = "Zillow" if kanban_stage == "Agent Listing" else None
+            lead_source = data.lead_source or source
+            try:
+                from notifications.service import NotificationService
+
+                await NotificationService(self.db).emit(
+                    event_type="lead.ingested",
+                    organization_id=org_id,
+                    title=f"New {lead_source or 'inbound'} lead",
+                    body=(
+                        f"{data.address or 'A new property'} was added from "
+                        f"{lead_source or 'an external source'}."
+                    ),
+                    entity_type="lead",
+                    entity_id=lead_id,
+                    link=f"/leads/{lead_id}",
+                )
+            except Exception:
+                logger.exception(
+                    "lead.ingested notification emit failed for lead %s (best-effort)",
+                    lead_id,
+                )
+
+        return result
+
+    async def _ingest_webhook_lead_transactional(
+        self,
+        data: WebhookIngestRequest,
+        *,
+        organization_id: str,
+        actor_operator_id: Optional[str],
+        ingest_identity: Optional[dict],
+    ) -> dict:
+        org_id = organization_id
         # Only pass kanban_stage if explicitly set to "Agent Listing";
         # otherwise let create_lead default to "Ingested"
         kanban_stage = data.kanban_stage if data.kanban_stage == "Agent Listing" else "Ingested"
@@ -2821,7 +2887,7 @@ class LeadService:
                 agent_license=data.agent_license,
                 address=data.address,
                 source=source or "Zillow",
-                organization_id=organization_id,
+                organization_id=org_id,
                 actor_operator_id=actor_operator_id,
             )
             lead_data["agent_id"] = agent_result["agent_id"]
@@ -2845,34 +2911,8 @@ class LeadService:
             ingest_identity=ingest_identity,
         )
 
-        # In-app notification (best-effort): every active operator in the org
-        # learns a new inbound lead arrived from an external source (the
-        # bookmarklet / ingest webhook). Optional tier — each operator
-        # controls it for themselves; per-recipient dedupe key (lead id)
-        # keeps webhook retries silent. Batch imports do NOT emit here
-        # (bulk_import is a separate path), avoiding notification spam.
-        if lead_created:
-            try:
-                from notifications.service import NotificationService
-
-                await NotificationService(self.db).emit(
-                    event_type="lead.ingested",
-                    organization_id=org_id,
-                    title=f"New {lead_source or 'inbound'} lead",
-                    body=(
-                        f"{data.address or 'A new property'} was added from "
-                        f"{lead_source or 'an external source'}."
-                    ),
-                    entity_type="lead",
-                    entity_id=lead_id,
-                    link=f"/leads/{lead_id}",
-                )
-            except Exception:
-                logger.exception(
-                    "lead.ingested notification emit failed for lead %s (best-effort)",
-                    lead_id,
-                )
-
+        # In-app notification (best-effort) is emitted by the caller after the
+        # transaction commits so notification failures never roll back ingest.
         return {
             "lead_id": lead_id,
             "lead_created": lead_created,
