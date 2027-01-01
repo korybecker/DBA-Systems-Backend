@@ -219,7 +219,14 @@ def make_request(db):
     )
 
 
-INGEST_IDENTITY = {"operator_id": "op-test", "username": "tester", "role": "employee", "organization_id": "org-test"}
+INGEST_IDENTITY = {
+    "operator_id": "op-test",
+    "username": "tester",
+    "role": "employee",
+    "organization_id": "org-test",
+    "agent_dialer_access": True,
+    "prospect_dialer_access": False,
+}
 
 
 def payload(address, name, email, phone):

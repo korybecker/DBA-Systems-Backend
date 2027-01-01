@@ -33,13 +33,21 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status, 
 from fastapi.responses import Response, StreamingResponse
 
 from apikeys.service import ApiKeysService, KEY_PREFIX
-from core.deps import get_db, get_current_user, get_scoped_operator_ids, require_prospect_access
+from core.deps import (
+    get_db,
+    get_current_user,
+    get_scoped_operator_ids,
+    has_agent_access,
+    has_prospect_access,
+    require_prospect_access,
+)
 from core.errors import problem as create_problem_detail
 from core.models import BulkActionRequest, resolve_inbound_organization_id
 from core.ratelimit import rate_limit
 from core.storage import KeyNotFoundError, get_ad_storage
 from facebook_leads.ad_creatives import resolve_ad_creative
 from facebook_leads.schemas import FACEBOOK_SOURCE
+from leads.constants import ACQUISITION_TRACK_AGENT
 from leads.schemas import (
     WebhookIngestRequest,
     WebhookIngestResponse,
@@ -60,7 +68,11 @@ from leads.schemas import (
     ImportStatusResponse,
     VALID_KANBAN_STAGES,
 )
-from leads.service import IngestAgentReferenceError, LeadService
+from leads.service import (
+    IngestAgentReferenceError,
+    LeadService,
+    ingest_webhook_acquisition_track,
+)
 from agents.schemas import (
     BulkOwnershipUpdateRequest as LeadBulkAssignmentRequest,
     BulkOwnershipUpdateResponse,
@@ -145,6 +157,38 @@ def _require_ingest_identity(request: Request, identity: object) -> tuple[str, O
     return organization_id, identity.get("operator_id")
 
 
+def _require_ingest_domain(
+    request: Request, identity: dict, acquisition_track: str
+) -> None:
+    """Enforce live departmental authorization for the payload's acquisition track.
+
+    Bookmarklet listing ingestion is agent-domain; seller-domain payloads
+    require live prospect-domain access so an agent-only credential cannot
+    create seller records. Runs before any service/business-data mutation.
+    """
+    if acquisition_track == ACQUISITION_TRACK_AGENT:
+        if has_agent_access(identity):
+            return
+        scope_label = "agent"
+    else:
+        if has_prospect_access(identity):
+            return
+        scope_label = "prospect"
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=create_problem_detail(
+            status_code=403,
+            error_type="https://dba-system.example.com/errors/forbidden",
+            title="Forbidden",
+            detail=(
+                f"You do not have {scope_label} dialer access. "
+                "Contact your administrator."
+            ),
+            instance=request.url.path,
+        ),
+    )
+
+
 # ==============================================================================
 # PUBLIC WEBHOOK ENDPOINT
 # ==============================================================================
@@ -181,6 +225,9 @@ async def ingest_lead(
     - Response 429 when the per-IP rate limit is exceeded
     """
     organization_id, actor_operator_id = _require_ingest_identity(request, identity)
+    _require_ingest_domain(
+        request, identity, ingest_webhook_acquisition_track(data)
+    )
 
     service = LeadService(get_db(request))
     try:

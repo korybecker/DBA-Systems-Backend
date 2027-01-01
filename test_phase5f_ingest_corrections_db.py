@@ -24,6 +24,14 @@ C. Explicit agent reference authorization
 - Missing, cross-organization, deleted, and empty references return the same
   opaque 400 before any lead/agent/evidence/membership/notification mutation.
 
+D. Ingestion acquisition-domain authorization
+- Agent-only credentials cannot create seller-domain records through the
+  lead ingestion API (canonical seller classification), with no mutations.
+- Valid agent listing ingestion remains functional for agent-only operators,
+  including listings without extracted agent contact details.
+- Seller-domain ingestion requires live prospect-domain authorization and is
+  linked to the real-time permission state.
+
 All denied paths assert a content fingerprint (not just row counts), and
 valid paths assert relationship integrity (organization, operator, agent,
 campaign-list, membership, and notification ownership).
@@ -923,6 +931,227 @@ def test_explicit_agent_reference_authorization():
                 "DELETE FROM agents WHERE id = ANY($1::TEXT[])",
                 [f"agent-ref1-{fx.tag}", f"agent-ref2-{fx.tag}"],
             )
+            if op_ids:
+                await conn.execute(
+                    "DELETE FROM operators WHERE id = ANY($1::TEXT[])", op_ids
+                )
+            await conn.close()
+
+    _run(run())
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# D. Ingestion acquisition-domain authorization
+# ══════════════════════════════════════════════════════════════════════════════
+
+CANONICAL_ACQUISITION_TRACK_SQL = """
+    SELECT CASE
+        WHEN COALESCE(l.buyer_intent, 0) = 1
+          OR COALESCE(cl.is_buyer_list, 0) = 1 THEN 'excluded'
+        WHEN l.kanban_stage = 'Agent Listing'
+          OR l.lead_source IN ('Zillow', 'Agent Listing')
+          OR l.agent_id IS NOT NULL THEN 'listing'
+        ELSE 'seller'
+    END
+    FROM leads l
+    LEFT JOIN campaign_lists cl ON cl.id = l.list_id
+    WHERE l.id = $1
+"""
+
+
+def test_ingestion_domain_authorization_blocks_seller_domain_payloads():
+    async def run():
+        conn = await _connect()
+        fx = await Fixture(conn).setup()
+        op_ids: list[str] = []
+        key_ids: list[str] = []
+        orgs = [fx.org_id, fx.org2_id]
+        try:
+            app = _make_app(_Pool(conn))
+            svc = ApiKeysService(conn)
+
+            accounts = {
+                "agent_only": dict(role="employee", prospect=0, agent=1),
+                "multi": dict(role="employee", prospect=1, agent=1),
+            }
+            ops: dict[str, str] = {}
+            keys: dict[str, str] = {}
+            for label, flags in accounts.items():
+                username = f"domain-{label}-{fx.tag}"
+                op_id = await _add_operator(
+                    conn, fx, username, org_id=fx.org_id,
+                    role=flags["role"], prospect=flags["prospect"], agent=flags["agent"],
+                )
+                op_ids.append(op_id)
+                ops[label] = op_id
+                minted = await _mint_key(svc, op_id, f"domain {label}")
+                key_ids.append(minted["id"])
+                keys[label] = minted["key"]
+
+            async with _client(app) as client:
+                def headers(label: str) -> dict:
+                    return {"Authorization": f"Bearer {keys[label]}"}
+
+                seller_payloads = [
+                    {
+                        "source_url": f"https://www.zillow.com/homedetails/seller-a-{fx.tag}",
+                        "address": f"900 SellerA {fx.tag} St, Saint Louis, MO 63111",
+                        "owner_name": "Seller One",
+                        "owner_phone": "314-555-0201",
+                    },
+                    {
+                        "source_url": f"https://www.zillow.com/homedetails/seller-b-{fx.tag}",
+                        "address": f"901 SellerB {fx.tag} St, Saint Louis, MO 63111",
+                        "kanban_stage": "Ingested",
+                        "lead_source": "Referral",
+                        "owner_name": "Seller Two",
+                        "owner_phone": "314-555-0202",
+                    },
+                    {
+                        "source_url": f"https://www.zillow.com/homedetails/seller-c-{fx.tag}",
+                        "address": f"902 SellerC {fx.tag} St, Saint Louis, MO 63111",
+                        "owner_name": "Seller Three",
+                        "owner_phone": "314-555-0203",
+                        "agent_name": f"Unusable Agent Name {fx.tag}",
+                    },
+                ]
+
+                # Agent-only credentials must not create seller-domain records.
+                # Every variant lands on the canonical seller track when it is
+                # not an Agent Listing / listing source / agent-associated row.
+                base = await _fingerprint(conn, orgs)
+                for payload in seller_payloads:
+                    reset_rate_limits()
+                    response = await client.post(
+                        "/api/webhook/ingest", json=payload, headers=headers("agent_only")
+                    )
+                    assert response.status_code == 403, (payload, response.text)
+                    problem = _problem_detail(response)
+                    assert problem["type"].endswith("/forbidden")
+                    assert problem["status"] == 403
+                    assert "prospect dialer access" in problem["detail"]
+                    assert await _fingerprint(conn, orgs) == base
+                    assert await conn.fetchval(
+                        "SELECT COUNT(*) FROM leads WHERE address = $1",
+                        payload["address"],
+                    ) == 0
+
+                # Valid agent listing ingestion remains functional for
+                # agent-only operators, including a legitimate property
+                # listing where no agent contact information was extracted.
+                reset_rate_limits()
+                listing_address = f"910 Listing {fx.tag} St, Saint Louis, MO 63111"
+                listing = await client.post(
+                    "/api/webhook/ingest",
+                    json={
+                        "source_url": (
+                            f"https://www.zillow.com/homedetails/listing-{fx.tag}"
+                        ),
+                        "address": listing_address,
+                        "listed_price": 250000.0,
+                        "kanban_stage": "Agent Listing",
+                        "source": "Zillow",
+                    },
+                    headers=headers("agent_only"),
+                )
+                assert listing.status_code == 201, listing.text
+                listing_body = listing.json()
+                assert listing_body["lead_created"] is True
+                assert listing_body["agent_id"] is None
+                listing_row = await conn.fetchrow(
+                    "SELECT organization_id, kanban_stage, lead_source, agent_id "
+                    "FROM leads WHERE id = $1",
+                    listing_body["lead_id"],
+                )
+                assert listing_row["organization_id"] == fx.org_id
+                assert listing_row["kanban_stage"] == "Agent Listing"
+                assert listing_row["lead_source"] == "Zillow"
+                assert listing_row["agent_id"] is None
+                assert await conn.fetchval(
+                    CANONICAL_ACQUISITION_TRACK_SQL, listing_body["lead_id"]
+                ) == "listing"
+
+                # Multi-responsibility operator with live prospect access may
+                # use seller-domain ingestion; the result is canonically a
+                # seller record attributed to the authenticated identity.
+                reset_rate_limits()
+                seller_payload = seller_payloads[0]
+                seller = await client.post(
+                    "/api/webhook/ingest",
+                    json=seller_payload,
+                    headers=headers("multi"),
+                )
+                assert seller.status_code == 201, seller.text
+                seller_body = seller.json()
+                assert seller_body["lead_created"] is True
+                seller_row = await conn.fetchrow(
+                    "SELECT organization_id, kanban_stage, lead_source, agent_id "
+                    "FROM leads WHERE id = $1",
+                    seller_body["lead_id"],
+                )
+                assert seller_row["organization_id"] == fx.org_id
+                assert seller_row["kanban_stage"] == "Ingested"
+                assert seller_row["lead_source"] is None
+                assert seller_row["agent_id"] is None
+                assert await conn.fetchval(
+                    CANONICAL_ACQUISITION_TRACK_SQL, seller_body["lead_id"]
+                ) == "seller"
+                seller_acq = await conn.fetchrow(
+                    "SELECT organization_id, acquired_by_operator_id "
+                    "FROM contact_acquisition_events "
+                    "WHERE entity_type = 'lead' AND entity_id = $1",
+                    seller_body["lead_id"],
+                )
+                assert seller_acq["organization_id"] == fx.org_id
+                assert seller_acq["acquired_by_operator_id"] == ops["multi"]
+
+                # Live revocation of prospect access blocks seller-domain
+                # ingestion even while agent access and the key remain valid.
+                await conn.execute(
+                    "UPDATE operators SET prospect_dialer_access = 0 WHERE id = $1",
+                    ops["multi"],
+                )
+                base = await _fingerprint(conn, orgs)
+                for payload in (
+                    seller_payloads[1],
+                    # Re-delivery of the existing seller row must not modify it.
+                    seller_payloads[0],
+                ):
+                    reset_rate_limits()
+                    denied = await client.post(
+                        "/api/webhook/ingest", json=payload, headers=headers("multi")
+                    )
+                    assert denied.status_code == 403, (payload, denied.text)
+                    problem = _problem_detail(denied)
+                    assert problem["type"].endswith("/forbidden")
+                    assert problem["status"] == 403
+                    assert "prospect dialer access" in problem["detail"]
+                    assert await _fingerprint(conn, orgs) == base
+
+                # Restoring prospect access allows seller-domain ingestion
+                # again, proving the check uses live departmental state.
+                await conn.execute(
+                    "UPDATE operators SET prospect_dialer_access = 1 WHERE id = $1",
+                    ops["multi"],
+                )
+                reset_rate_limits()
+                restored = await client.post(
+                    "/api/webhook/ingest",
+                    json=seller_payloads[1],
+                    headers=headers("multi"),
+                )
+                assert restored.status_code == 201, restored.text
+                restored_body = restored.json()
+                assert restored_body["lead_created"] is True
+                assert await conn.fetchval(
+                    CANONICAL_ACQUISITION_TRACK_SQL, restored_body["lead_id"]
+                ) == "seller"
+        finally:
+            if key_ids:
+                await conn.execute(
+                    "DELETE FROM operator_api_keys WHERE id = ANY($1::TEXT[])", key_ids
+                )
+            await _cleanup_org_data(conn, fx, orgs)
             if op_ids:
                 await conn.execute(
                     "DELETE FROM operators WHERE id = ANY($1::TEXT[])", op_ids

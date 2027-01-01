@@ -62,7 +62,11 @@ from lists.memberships import (
     prune_empty_auto_list as prune_empty_auto_list_central,
 )
 from core.lead_events import record_initial_stage
-from leads.constants import DRAFT_SENT_ADVANCEABLE_STAGES, STAGE_ORDER
+from leads.constants import (
+    DRAFT_SENT_ADVANCEABLE_STAGES,
+    STAGE_ORDER,
+    classify_acquisition_track,
+)
 from leads.schemas import (
     BOARD_KANBAN_STAGES,
     SORTABLE_LEAD_COLUMNS,
@@ -153,6 +157,37 @@ def _infer_lead_acquisition(
 def _normalize_address(value: Optional[str]) -> str:
     """Collapse case + whitespace so equivalent address strings share a key."""
     return " ".join(str(value or "").strip().lower().split())
+
+
+def ingest_webhook_acquisition_track(data: WebhookIngestRequest) -> str:
+    """Classify the acquisition track a webhook ingest payload will persist.
+
+    Mirrors `LeadService.ingest_webhook_lead` field projection so router-level
+    departmental authorization runs against the canonical track before any
+    business-data mutation. Agent-domain payloads include Agent Listing
+    listings (even when agent contact details could not be extracted),
+    listing-source scrapes, and agent-associated payloads (explicit agent
+    reference or scraped agent details that will resolve an agent).
+    """
+    kanban_stage = (
+        data.kanban_stage if data.kanban_stage == "Agent Listing" else "Ingested"
+    )
+    source = (data.source or data.lead_source or "").strip()
+    if not source:
+        source = "Zillow" if kanban_stage == "Agent Listing" else None
+    lead_source = (data.lead_source or source or "").strip() or None
+    will_resolve_agent = bool(data.agent_name) and bool(
+        data.agent_phone
+        or data.agent_broker_phone
+        or data.agent_email
+        or data.agent_license
+    )
+    has_agent_association = data.agent_id is not None or will_resolve_agent
+    return classify_acquisition_track(
+        kanban_stage=kanban_stage,
+        lead_source=lead_source,
+        has_agent_association=has_agent_association,
+    )
 
 
 def _real_email_or_none(value: Optional[str]) -> Optional[str]:

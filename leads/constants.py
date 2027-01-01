@@ -16,6 +16,8 @@ The DB CHECK constraint (migration 054) cannot import Python — a parity test
 
 from __future__ import annotations
 
+from typing import Optional
+
 # Kanban stage ordering for the one-way ratchet logic. Lower index = earlier.
 # Replaces the former leads/service.py STAGE_ORDER list.
 #
@@ -141,3 +143,34 @@ VALID_LEAD_SOURCES = frozenset({
     "Contractor License",
     "Other",
 })
+
+# Acquisition-track classification for leads. Direct-to-Agent (agent track)
+# covers on-market listing scrapes; Direct-to-Seller (seller track) covers
+# off-market/inbound seller records with no agent association. The listing
+# predicate mirrors the canonical population classifier in
+# analytics/service.py (get_sources) and the Phase 5E workspace tracks.
+ACQUISITION_TRACK_AGENT = "agent"
+ACQUISITION_TRACK_SELLER = "seller"
+LISTING_ACQUISITION_SOURCES = frozenset({"Zillow", "Agent Listing"})
+
+
+def classify_acquisition_track(
+    *,
+    kanban_stage: Optional[str] = None,
+    lead_source: Optional[str] = None,
+    has_agent_association: bool = False,
+) -> str:
+    """Classify a lead into the canonical agent or seller acquisition track.
+
+    A lead is agent-track when it is an 'Agent Listing', when its attribution
+    is a listing source ('Zillow' / 'Agent Listing'), or when it carries an
+    agent association (links an agent or carries scraped agent details).
+    Everything else is seller-track.
+    """
+    if kanban_stage == "Agent Listing":
+        return ACQUISITION_TRACK_AGENT
+    if (lead_source or "").strip() in LISTING_ACQUISITION_SOURCES:
+        return ACQUISITION_TRACK_AGENT
+    if has_agent_association:
+        return ACQUISITION_TRACK_AGENT
+    return ACQUISITION_TRACK_SELLER

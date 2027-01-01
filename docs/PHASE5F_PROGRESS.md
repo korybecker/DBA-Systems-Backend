@@ -1,5 +1,45 @@
 # Phase 5F — Progress
 
+## Phase 5F.1B.2 — Final Ingestion-Domain Authorization Correction
+
+Status: implemented and ready for independent review on backend PR #120 (`feat/phase5f-organization-cleanup`); migration head remains **120**; no frontend changes; CI evidence recorded below.
+
+### Finding and disposition
+
+**Confirmed: agent-only credentials could create seller-domain records through `POST /api/webhook/ingest`.**
+
+- **Reproduction (pre-fix, real PostgreSQL/ASGI):** an agent-only employee (`agent_dialer_access = 1`, `prospect_dialer_access = 0`) with a canonical ingest API key posted a non-agent payload (`owner_name`/`owner_phone`, no `Agent Listing` stage, no agent association). The ingestion service defaulted `kanban_stage` to `Ingested` and returned **201 Created**. The resulting row classifies as `seller` under the canonical acquisition-track classifier (the same predicate as `analytics/service.py::get_sources`: not `Agent Listing`, not a `Zillow`/`Agent Listing` source, and `agent_id IS NULL`). The new regression failed pre-fix with `201 != 403`, confirming the finding.
+- **Correction:** `leads/constants.py` now defines the canonical `ACQUISITION_TRACK_AGENT` / `ACQUISITION_TRACK_SELLER` tracks, `LISTING_ACQUISITION_SOURCES`, and `classify_acquisition_track()`, mirroring the analytics population classifier and the Phase 5E Direct-to-Agent / Direct-to-Seller workspace tracks. `leads/service.py::ingest_webhook_acquisition_track()` projects the fields the ingestion path will persist (stage, source/`lead_source`, explicit or resolvable agent association) and classifies the payload before any mutation. `leads/router.py::_require_ingest_domain()` enforces the payload's live departmental domain after identity resolution and before `LeadService` is invoked: agent-track payloads require live agent access (`has_agent_access`, admins bypass) and seller-track payloads require live prospect access (`has_prospect_access`), failing closed with the canonical RFC 7807 403 `forbidden` scope problem and zero business-data mutations.
+- **Preserved behavior:** valid bookmarklet ingestion remains functional, including `Agent Listing` property listings where agent contact information could not be extracted (the lead is created with `agent_id = NULL` and canonically classifies as `listing`); listing-source scrapes and explicit/scraped agent associations remain agent-domain; explicit agent-reference validation, organization-scoped deduplication, API-key revocation, training/demo/approval gates, and organization isolation are unchanged. A legitimate non-agent ingestion path remains available only to identities with the corresponding live prospect-domain authorization (for example multi-responsibility or administrator identities), rather than being silently permitted through agent access.
+- No migration was introduced; head remains **120**. No frontend changes, production access, merge, or deployment were performed.
+
+### Changed files
+
+Production:
+- `backend/leads/constants.py`
+- `backend/leads/service.py`
+- `backend/leads/router.py`
+
+Tests:
+- `backend/test_phase5f_ingest_corrections_db.py` (new section D regression)
+- `backend/test_ingest_dedup.py` (direct-handler fixture now includes the authenticated agent-domain scope flags)
+
+Docs:
+- `backend/docs/PHASE5F_PROGRESS.md` (this section)
+
+### Targeted verification
+
+- New regression `test_phase5f_ingest_corrections_db.py::test_ingestion_domain_authorization_blocks_seller_domain_payloads`: pre-fix failed with 201; post-fix **1 passed** against real PostgreSQL `testdb`. Covers three agent-only seller payload variants (bare owner name/phone, explicit `Ingested`/`Referral` with owner data, and non-resolvable agent-name-only) all denied 403 with unchanged content fingerprint and zero leads; valid agent-only `Agent Listing` ingestion with no extracted agent contact details accepted 201 and canonically `listing`; multi-responsibility seller ingestion accepted 201 with canonical `seller` classification and operator/org attribution; live prospect-access revocation blocks seller ingestion (including re-delivery against the existing seller row) with fingerprint unchanged; restoring access re-enables it.
+- Directly affected local suites (`test_phase5f_ingest_corrections_db.py`, `test_phase5f_ingest_auth_db.py`, `test_phase5f_authorization_db.py`, `test_phase5f_authorization.py`, `test_apikeys.py`, `test_ingest_dedup.py`, `test_agent_email_states.py`): **66 passed**.
+- Focused Semgrep CLI (`p/owasp-top-ten`) on the three modified production files: **152 rules, 3 targets, 0 findings**.
+- Local `testdb`, QA data, `.env.test`, mocked integrations, and running services were left untouched.
+
+### CI evidence
+
+- Backend branch `feat/phase5f-organization-cleanup`, existing draft PR: https://github.com/korybecker/DBA-Systems-Backend/pull/120 (stacked; not merged).
+- Implementation commit: `PENDING_CI`
+- CI run: `PENDING_CI`
+
 ## Phase 5F.1B.2 — Independent-Review Correction Pass
 
 Status: implemented and ready for independent review on backend PR #120 (`feat/phase5f-organization-cleanup`); CI green at correction commit `193966e8e875f6cbd9b3e5c08e29687596150aa8`; migration head is now **120**; frontend PR #121 unchanged (bookmarklet already sends canonical Bearer auth for both routes).
