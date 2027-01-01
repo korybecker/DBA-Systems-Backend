@@ -395,7 +395,7 @@ class MockDB:
                 "email": row.get("email"), "phone": row.get("phone"),
             }
         if q.startswith(
-            "SELECT id, created_at FROM communication_suppressions "
+            "SELECT id, created_at, source, reason FROM communication_suppressions "
             "WHERE channel = $1 AND address_key = $2 AND organization_scope = $3"
         ):
             channel, address_key, org_scope = params[0], params[1], params[2]
@@ -407,6 +407,8 @@ class MockDB:
             return None
         if q.startswith(
             "SELECT id, organization_id, revoked_at FROM communication_suppressions WHERE id = $1"
+        ) or (
+            "FROM communication_suppressions" in q and "WHERE id = $1" in q
         ):
             for row in self.communication_suppressions:
                 if row["id"] == str(params[0]):
@@ -1475,11 +1477,17 @@ class MockDB:
             for row in self.communication_suppressions:
                 if row["id"] == str(params[0]) and row.get("scope") != "all":
                     row["scope"] = "all"
-                    row["reason"] = params[1]
-                    row["source"] = params[2]
-                    row["created_by"] = params[3]
+                    if len(params) >= 4:
+                        row["reason"] = params[1]
+                        row["source"] = params[2]
+                        row["created_by"] = params[3]
                     return "UPDATE 1"
             return "UPDATE 0"
+        if q.startswith("INSERT INTO governance_audit_log"):
+            if not hasattr(self, "governance_audit"):
+                self.governance_audit = []
+            self.governance_audit.append(params)
+            return "INSERT 0 1"
         if q.startswith("INSERT INTO communication_suppressions"):
             row = {
                 "id": params[0], "organization_id": params[1],

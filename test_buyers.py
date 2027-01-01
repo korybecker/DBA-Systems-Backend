@@ -562,7 +562,7 @@ class FakeDB:
                 "email": row.get("owner_email"), "phone": row.get("owner_phone"),
             }
         if q.startswith(
-            "SELECT id, created_at FROM communication_suppressions "
+            "SELECT id, created_at, source, reason FROM communication_suppressions "
             "WHERE channel = $1 AND address_key = $2 AND organization_scope = $3"
         ):
             for row in self.communication_suppressions.values():
@@ -573,6 +573,8 @@ class FakeDB:
             return None
         if q.startswith(
             "SELECT id, organization_id, revoked_at FROM communication_suppressions WHERE id = $1"
+        ) or (
+            "FROM communication_suppressions" in q and "WHERE id = $1" in q
         ):
             row = self.communication_suppressions.get(params[0])
             return dict(row) if row else None
@@ -1086,9 +1088,10 @@ class FakeDB:
             row = self.communication_suppressions.get(params[0])
             if row and row.get("scope") != "all":
                 row["scope"] = "all"
-                row["reason"] = params[1]
-                row["source"] = params[2]
-                row["created_by"] = params[3]
+                if len(params) >= 4:
+                    row["reason"] = params[1]
+                    row["source"] = params[2]
+                    row["created_by"] = params[3]
                 return "UPDATE 1"
             return "UPDATE 0"
         if q.startswith("INSERT INTO communication_suppressions"):

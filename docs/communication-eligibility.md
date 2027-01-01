@@ -27,8 +27,27 @@ that need an explicit business decision rather than a hidden default.
     organization never affect eligibility and cannot be listed, revoked, or
     referenced (404) by an unrelated organization's admin.
   - A shared-pool buyer suppression is stored globally so every tenant using
-    the shared pool honors it; only a platform-scope admin
-    (`organization_id IS NULL`) may revoke a global suppression row.
+    the shared pool honors it. Global suppression rows require explicit
+    authorized global revocation (`scope="global"`): only an eligible designated
+    system owner or an active eligible delegated holder (granted/revoked by an
+    owner with audited reasons via migration 121 governance tables) may revoke
+    eligible global rows. Ordinary administrators retain organization-scoped
+    authority only; platform-wide bypass is not available.
+- **Protected suppression policy (Phase 5F.1B.3)**:
+  - Administrative revocation is allowlisted conservatively to manual
+    administrative restrictions (`source='admin_manual'`) whose stored reason
+    does not indicate opt-out/consent/do-not-contact semantics.
+  - Recipient email unsubscribes, SMS STOP/opt-outs, recipient-requested Do Not
+    Call restrictions, legacy/ambiguous backfill records, and unrecognized
+    provenance fail closed for every manual revocation path (organization and
+    global), even with an operator-supplied reason.
+  - Existing recipient-driven resubscription workflows (token-gated public
+    resubscribe and inbound SMS START) remain preserved and record verified
+    consent evidence; generic admin consent recording does not revoke protected
+    suppressions.
+  - Manual suppression revocations require a reason and atomically write an
+    append-only governance audit entry (owner-only governance audit access);
+    suppression rows remain soft-revoked and preserved.
 - **Purposes**: `promotional`, `transactional`, `internal`.
   - `promotional` enforces hard do-not-contact, all channel suppressions,
     email unsubscribes, `buyers.email_subscribed`, consent revocations and the
@@ -108,9 +127,12 @@ These are intentionally left at documented defaults and exposed in
 4. **Transactional after unsubscribe**: default allows transactional email
    after a marketing unsubscribe; confirm legal position and set the env flag
    if transactional must also be blocked.
-5. **Shared-pool suppression governance**: global/shared-pool suppression rows
-   can only be revoked by a platform-scope admin; confirm operating policy for
-   shared buyers across tenants.
+5. **Shared-pool suppression governance**: global suppression revocation is
+   implemented through explicit system-owner/delegated authority and protected
+   opt-out policy (migration 121, Phase 5F.1B.3). Remaining business approval:
+   complete the mandatory legacy operational data and ownership reconciliation
+   checkpoint before production rollout, and do not designate production owners
+   outside the documented out-of-band provisioning procedure.
 6. **Documenso official envelopes and inbound opt-out confirmations**: treated
    as legally required transactional workflows that are exempt from marketing
    suppression; confirm with counsel.

@@ -1,5 +1,62 @@
 # Phase 5F — Progress
 
+## Phase 5F.1B.3 — Global Suppression Governance
+
+Status: implemented on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120); migration head is now **121**; backend-only (frontend PR #121 unchanged at `4206646cafd43e5b1b7cf606daa19e7f7d7ea6ad`); no production owners designated; no production access, merge, deployment, legacy-data reconciliation, or 5F.1B.4 work.
+
+### Decisions and implementation
+
+- **System-owner authority (independent of administrator role):** Added `system_owner_designations` (immutable `operators.id` keyed, multiple active owners supported, default empty). Designation/removal exists only through the controlled out-of-band procedure `governance/authority.py::provision_system_owner` / `deprovision_system_owner`, exposed by `scripts/system_owners.py` with mandatory `--confirm`, immutable `--operator-id`, actor identity, reason and evidence reference. No HTTP endpoint, admin action, seed, or migration grants owner authority. Owner/delegate evaluation is live (`governance/authority.py`) and fails closed for inactive, deleted, unapproved, demo, training-restricted, training-organization and training-context identities; authority is bound to immutable operator id so username/identity changes, account creation, deactivation/reactivation and recovery paths cannot transfer or restore authority.
+- **Delegated global suppression authority:** Added `global_suppression_grants` with grant/revocation reasons, timestamps, actor identities, immutable delegate/grantor ids and identity snapshots, preserved history, and a unique partial index for active grants per delegate. Only eligible system owners can grant/revoke (owner-only governance APIs); delegates cannot grant to themselves or others. Grant/revoke/owner-procedure transactions acquire a PostgreSQL transaction advisory lock plus row locks, preventing concurrent duplicate-grant/revocation races. Active delegation requires the granting owner to remain an eligible active owner (removal/deactivation makes delegations ineffective immediately).
+- **Protected suppression policy:** Added `communications/suppression_policy.py` conservative allowlist: only `source='admin_manual'` records whose stored reason does not carry opt-out/consent/DNC/request semantics are administratively revocable. All actual consent/opt-out sources (`sms_inbound`, `email_unsubscribe`, `legacy_backfill`, `manual_dnc`, `phase2d_call_outcome`, backfill sources, etc.), `admin_manual` reasons carrying protected semantics, and unknown/ambiguous provenance fail closed on both organization-scoped and global manual revocation paths. Generic admin consent recording does not revoke protected suppressions. Existing token-verified public resubscribe and inbound SMS START/recipient-driven resubscription workflows are preserved and still record verified consent evidence. Existing protected suppression provenance is never rewritten into an administratively revocable record by later generic suppression writes (hard-scope promotion preserves provenance).
+- **Governance audit:** Added append-only `governance_audit_log` (database trigger rejects UPDATE/DELETE) with organization scope, action, immutable actor/target operator ids, identity snapshots, target, reason, previous/new JSON state, sanitized evidence references (masked address only, no raw recipient PII/secrets/unrestricted evidence), timestamp and sequence. Owner designation/removal, delegation grant/revoke, and manual suppression revocations write audit entries atomically in the same transaction as their state change. Governance audit APIs are system-owner-only; existing organization audit boundaries are unchanged.
+- **API/migration:** Additive migration `121_global_suppression_governance.py` (no historical migration modified, no automatic grants, no existing suppression rewrite, enforcement unchanged). Extended `POST /api/communications/suppressions/{id}/revoke` with required audited reason and explicit `scope="global"`; global rows require explicit scope plus live owner/delegate authority, org rows retain live organization-admin authority subject to protected policy. Added owner-only endpoints under `/api/governance`: `GET /owners`, `GET/POST /global-suppression-grants`, `POST /global-suppression-grants/{grant_id}/revoke`, `GET /audit`. `/api/auth/me` exposes live-derived `is_system_owner` and `can_manage_global_suppressions`. Errors use existing canonical RFC 7807 problem conventions.
+- **Provisioning/recovery documentation:** Added `docs/SYSTEM_OWNER_PROVISIONING.md` with designation, removal, listing, break-glass recovery, safety controls and the mandatory future legacy data/ownership reconciliation checkpoint; updated `docs/communication-eligibility.md` for governance/protected-policy behavior.
+
+### Changed files
+
+Production:
+- `backend/db/migrations/121_global_suppression_governance.py` (new, additive)
+- `backend/governance/__init__.py`, `errors.py`, `audit.py`, `authority.py`, `service.py`, `schemas.py`, `router.py` (new)
+- `backend/communications/suppression_policy.py` (new)
+- `backend/communications/service.py`, `router.py`, `schemas.py`, `eligibility.py`
+- `backend/auth/router.py`
+- `backend/scripts/system_owners.py` (new out-of-band procedure)
+- `backend/main.py`
+- `backend/scripts/ci_prepare_test_database.py` (migration head 121 guard/assertions/upgrade delta)
+
+Tests:
+- `backend/test_phase5f_global_governance.py` (new unit regressions)
+- `backend/test_phase5f_global_governance_db.py` (new real PostgreSQL/ASGI regressions)
+- `backend/test_phase5f_authorization.py`, `test_phase5f_authorization_db.py`, `test_communication_eligibility.py`, `test_buyers.py`, `test_marketing.py`, `sms_test_helpers.py` (directly affected fixtures/assertions updated for required reason/provenance policy; no assertions weakened)
+
+Docs:
+- `backend/docs/PHASE5F_PROGRESS.md` (this section)
+- `backend/docs/SYSTEM_OWNER_PROVISIONING.md` (new)
+- `backend/docs/communication-eligibility.md` (updated)
+
+### Targeted verification (local)
+
+- New unit suite `test_phase5f_global_governance.py`: **4 passed** (default-denied capabilities/allowlist, protected provenance allowlist/fail-closed, live owner/delegate evaluation incl. inactive/deleted/unapproved/demo/training/training-context/removed grantor/revoked grant, no HTTP owner-designation route, script confirmation guard).
+- New real PostgreSQL/ASGI suite `test_phase5f_global_governance_db.py`: **7 passed** against local `testdb` (head 121), covering default-denied owner/global authority; controlled provisioning of multiple owners; ordinary admin self-escalation/account-creation/reactivation/identity-change denial; delegation lifecycle, delegate non-delegation, live revocation, concurrent grant/revoke races, ineligible targets; protected opt-out/ambiguous-provenance denial via org/global paths, authorized administrative revocation, generic consent bypass denial, legitimate token-gated resubscription + enforcement before/after; cross-org/demo/training/unapproved/inactive/deleted isolation; atomic audit rollback on simulated audit failure, append-only trigger, historical identity/suppression preservation; fresh migration 121 and 120→121 upgrade with legacy suppression preserved and default-zero owners/grants.
+- Directly affected existing tests: `test_phase5f_authorization.py` + `test_phase5f_global_governance.py` **16 passed**; `test_phase5f_authorization_db.py` **8 passed**; unit/API batch (`test_phase5a_api.py`, `test_demo_account.py`, `test_phase5f_org_cleanup.py`, `test_communication_eligibility.py`, `test_buyers.py`, `test_marketing.py`) **188 passed**; PostgreSQL batch (`test_phase2d_post_call_db.py`, `test_phase2e_response_workflow_db.py`, `test_phase2e_sms_foundations_db.py`, `test_phase5f_org_cleanup_db.py`) **17 passed**; SMS suites (`test_sms_service.py`, `test_sms_webhook.py`, `test_sms_dnc_blocks_calls.py`, `test_sms_directory_agent_attribution.py`, `test_sms_media.py`, `test_twilio_mock.py`) **129 passed**; `test_call_recordings.py` + `test_live_coaching.py` **13 passed**.
+- Local `testdb` upgraded additively to migration head **121** with existing QA suppressions preserved (`communication_suppressions=1` before/after); `.env.test`, QA datasets, feature flags and mocked integrations untouched.
+- Focused Semgrep CLI (`p/owasp-top-ten`, 152 rules) on the 16 changed production files (`db/migrations/121_global_suppression_governance.py`, `governance/*`, `communications/suppression_policy.py`, `communications/service.py`, `communications/router.py`, `communications/schemas.py`, `communications/eligibility.py`, `auth/router.py`, `scripts/system_owners.py`, `main.py`, `scripts/ci_prepare_test_database.py`): **0 findings**.
+- CI-prep schema assertion helper was validated against local `testdb` (migration 121 head/tables/unique partial indexes/append-only trigger); new migration test also verified fresh migration and 120→121 upgrade on disposable databases, both dropped afterward.
+
+### Limitations and mandatory future checkpoint
+
+- Legacy/ambiguous suppression rows (including migration 077 backfills and `manual_dnc`/`phase2d_call_outcome`) fail closed by design and cannot be administratively revoked through generic revocation; legitimate recipient-driven resubscription remains the supported path where applicable. If an existing workflow cannot be safely classified, its restriction is preserved; no broader consent-system redesign was undertaken.
+- `admin_manual` remains the only allowlisted administrative revocation source; free-text reasons carrying opt-out/consent/DNC/request semantics are also denied conservatively.
+- No production owners were designated, and no actual production owners are hardcoded or seeded. The provisioning script is documented for controlled use under an approved change ticket; production writes retain the standard environment write guard.
+- **Mandatory future release checkpoint before production rollout:** complete the read-only legacy operational data and ownership reconciliation (identify the two business owners' immutable operator ids, reconcile legacy owner/NULL-organization operational records, document approved changes) before designating production owners or rolling out 5F.1B.3.
+- Frontend PR #121 was not modified; browser verification was therefore not performed/required.
+- CI results at the final pushed implementation SHA are recorded below after GitHub Actions completes.
+
+### Approximate elapsed time
+
+Approximately 75 minutes of implementation, local PostgreSQL/ASGI/unit verification, focused checks, and documentation.
+
 ## Phase 5F.1B.2 — Transaction-Integrity Concurrency Correction
 
 Status: implemented and pushed to backend PR #120 (`feat/phase5f-organization-cleanup`); migration head remains **120**; no frontend changes; CI evidence recorded below.

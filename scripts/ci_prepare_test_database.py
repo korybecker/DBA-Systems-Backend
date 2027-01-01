@@ -365,6 +365,58 @@ async def _assert_head_schema(dsn: str) -> None:
         )
         assert "UNIQUE INDEX" in ingest_index_def, ingest_index_def
         assert "(organization_id, ingest_key)" in ingest_index_def, ingest_index_def
+        # Migration 121 — Phase 5F.1B.3 global suppression governance.
+        governance_tables = {
+            row["table_name"]
+            for row in await conn.fetch(
+                """
+                SELECT table_name FROM information_schema.tables
+                WHERE table_schema = 'public'
+                  AND table_name IN (
+                    'system_owner_designations',
+                    'global_suppression_grants',
+                    'governance_audit_log'
+                  )
+                """
+            )
+        }
+        assert governance_tables == {
+            "system_owner_designations",
+            "global_suppression_grants",
+            "governance_audit_log",
+        }, governance_tables
+        governance_indexes = {
+            row["indexname"]
+            for row in await conn.fetch(
+                """
+                SELECT indexname FROM pg_indexes
+                WHERE tablename IN (
+                    'system_owner_designations', 'global_suppression_grants'
+                )
+                  AND indexname IN (
+                    'idx_system_owner_designations_active',
+                    'idx_global_suppression_grants_active'
+                  )
+                """
+            )
+        }
+        assert governance_indexes == {
+            "idx_system_owner_designations_active",
+            "idx_global_suppression_grants_active",
+        }, governance_indexes
+        for index_name in governance_indexes:
+            index_def = await conn.fetchval(
+                "SELECT indexdef FROM pg_indexes WHERE indexname = $1", index_name
+            )
+            assert "UNIQUE INDEX" in index_def, index_def
+            assert "WHERE (removed_at IS NULL)" in index_def or "WHERE (revoked_at IS NULL)" in index_def, index_def
+        audit_trigger = await conn.fetchval(
+            "SELECT tgname FROM pg_trigger "
+            "WHERE tgname = 'trg_governance_audit_log_append_only'"
+        )
+        assert audit_trigger == "trg_governance_audit_log_append_only", audit_trigger
+        assert await conn.fetchval("SELECT COUNT(*) FROM system_owner_designations") == 0
+        assert await conn.fetchval("SELECT COUNT(*) FROM global_suppression_grants") == 0
     finally:
         await conn.close()
 
@@ -427,7 +479,7 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
 
         await init_database(max_migration_version=110)
         applied_110 = await _applied_versions(upgrade_dsn)
-        if any(v in applied_110 for v in (111, 112, 113, 114, 115, 116, 117, 118, 119, 120)):
+        if any(v in applied_110 for v in (111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121)):
             raise SystemExit("Upgrade bootstrap applied post-110 migrations too early.")
         conn = await _connect(upgrade_dsn)
         try:
@@ -442,9 +494,9 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
 
         await init_database()  # upgrade 110 -> current head
         applied_head = await _verify_head(upgrade_dsn, expected, "upgrade database")
-        if applied_head - applied_110 != {111, 112, 113, 114, 115, 116, 117, 118, 119, 120}:
+        if applied_head - applied_110 != {111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121}:
             raise SystemExit(
-                f"Upgrade delta expected {{111, 112, 113, 114, 115, 116, 117, 118, 119, 120}}, got {sorted(applied_head - applied_110)}"
+                f"Upgrade delta expected {{111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121}}, got {sorted(applied_head - applied_110)}"
             )
     finally:
         if previous_dsn is None:
@@ -461,8 +513,8 @@ async def main() -> None:
     target_dsn = _require_ci_safety()
     expected = _expected_migration_versions()
     expected_head = max(expected)
-    if expected_head != 120:
-        raise SystemExit(f"Expected migration head 120, discovered {expected_head}.")
+    if expected_head != 121:
+        raise SystemExit(f"Expected migration head 121, discovered {expected_head}.")
     await _fresh_bootstrap(target_dsn, expected)
     await _upgrade_bootstrap(target_dsn, expected)
     print(f"CI test database bootstrap verified: migrations={len(expected)} head={expected_head}")

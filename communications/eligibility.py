@@ -997,7 +997,7 @@ class CommunicationEligibilityService:
             return None
 
         existing = await self.db.fetchrow(
-            "SELECT id, created_at FROM communication_suppressions "
+            "SELECT id, created_at, source, reason FROM communication_suppressions "
             "WHERE channel = $1 AND address_key = $2 AND organization_scope = $3 "
             "AND revoked_at IS NULL LIMIT 1",
             norm_channel, address_key, organization_id or "",
@@ -1005,13 +1005,26 @@ class CommunicationEligibilityService:
         if existing is not None:
             # Hard suppression is stricter than marketing-scope suppression for
             # the same address: promote the existing row instead of silently
-            # keeping a softer rule.
+            # keeping a softer rule. Protected/opt-out provenance is preserved
+            # and never rewritten into an administratively revocable record.
             if norm_scope == SCOPE_ALL:
-                await self.db.execute(
-                    "UPDATE communication_suppressions SET scope = 'all', reason = $2, "
-                    "source = $3, created_by = $4 WHERE id = $1 AND scope <> 'all'",
-                    existing.get("id"), reason, source, created_by,
+                from communications.suppression_policy import (
+                    classify_suppression_revocation,
                 )
+
+                existing_policy = classify_suppression_revocation(existing)
+                if existing_policy.allowed:
+                    await self.db.execute(
+                        "UPDATE communication_suppressions SET scope = 'all', reason = $2, "
+                        "source = $3, created_by = $4 WHERE id = $1 AND scope <> 'all'",
+                        existing.get("id"), reason, source, created_by,
+                    )
+                else:
+                    await self.db.execute(
+                        "UPDATE communication_suppressions SET scope = 'all' "
+                        "WHERE id = $1 AND scope <> 'all'",
+                        existing.get("id"),
+                    )
             return {
                 "id": existing.get("id"),
                 "already_existed": True,
@@ -1104,15 +1117,18 @@ class CommunicationEligibilityService:
         organization_id: Optional[str] = None,
         revoked_by: Optional[str] = None,
     ) -> bool:
-        """Revoke one suppression row, enforcing organization scope.
+        """Revoke one suppression row, enforcing scope and protected policy.
 
-        An organization-scoped caller may only revoke rows owned by its own
-        organization; a global (organization_id NULL) row is only revocable by
-        the platform scope (organization_id None). Returns False when the row
-        is not found or is outside the caller's scope.
+        Manual revocation by id fails closed for protected/opt-out/ambiguous
+        provenance. Recipient-driven resubscription uses
+        revoke_suppression_by_address instead. Returns False when the row is
+        not found, outside the caller's scope, or not administratively
+        revocable.
         """
+        from communications.suppression_policy import classify_suppression_revocation
+
         row = await self.db.fetchrow(
-            "SELECT id, organization_id FROM communication_suppressions "
+            "SELECT id, organization_id, source, reason FROM communication_suppressions "
             "WHERE id = $1 AND revoked_at IS NULL",
             suppression_id,
         )
@@ -1123,6 +1139,8 @@ class CommunicationEligibilityService:
             if row_org is not None:
                 return False
         elif row_org != organization_id:
+            return False
+        if not classify_suppression_revocation(row).allowed:
             return False
         result = await self.db.execute(
             "UPDATE communication_suppressions SET revoked_at = $1, revoked_by = $2 "

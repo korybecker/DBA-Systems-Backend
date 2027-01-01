@@ -82,6 +82,7 @@ class GovernanceDB:
         self.suppressions: dict[str, dict] = {}
         self.consents: list[dict] = []
         self.email_unsubscribes: set[str] = set()
+        self.governance_audit: list = []
 
     async def fetchrow(self, query, *params):
         q = " ".join(query.split())
@@ -112,7 +113,7 @@ class GovernanceDB:
                 "email": row.get("email"), "phone": row.get("phone"),
                 "is_active": row.get("is_active"),
             }
-        if q.startswith("SELECT id, created_at FROM communication_suppressions WHERE channel = $1"):
+        if q.startswith("SELECT id, created_at, source, reason FROM communication_suppressions WHERE channel = $1"):
             channel, address_key, org_scope = params[0], params[1], params[2]
             for row in self.suppressions.values():
                 if (row["channel"] == channel and row["address_key"] == address_key
@@ -120,10 +121,7 @@ class GovernanceDB:
                         and not row.get("revoked_at")):
                     return dict(row)
             return None
-        if (
-            q.startswith("SELECT id, organization_id, revoked_at FROM communication_suppressions WHERE id = $1")
-            or q.startswith("SELECT id, organization_id FROM communication_suppressions WHERE id = $1")
-        ):
+        if "FROM communication_suppressions" in q and "WHERE id = $1" in q:
             row = self.suppressions.get(str(params[0]))
             return dict(row) if row else None
         if "FROM communication_consents" in q and q.startswith("SELECT id, status"):
@@ -235,11 +233,15 @@ class GovernanceDB:
             row = self.suppressions.get(str(params[0]))
             if row and row.get("scope") != "all":
                 row["scope"] = "all"
-                row["reason"] = params[1]
-                row["source"] = params[2]
-                row["created_by"] = params[3]
+                if len(params) >= 4:
+                    row["reason"] = params[1]
+                    row["source"] = params[2]
+                    row["created_by"] = params[3]
                 return "UPDATE 1"
             return "UPDATE 0"
+        if q.startswith("INSERT INTO governance_audit_log"):
+            self.governance_audit.append(params)
+            return "INSERT 0 1"
         if q.startswith("INSERT INTO communication_suppressions"):
             row = {
                 "id": params[0], "organization_id": params[1],
@@ -544,7 +546,10 @@ def test_hard_suppression_upgrades_existing_marketing_suppression():
         assert second["already_existed"] is True
         assert second["id"] == first["id"]
         assert db.suppressions[first["id"]]["scope"] == "all"
-        assert db.suppressions[first["id"]]["reason"] == "manual_dnc"
+        # Protected opt-out provenance must never be rewritten into an
+        # administratively revocable category by a later generic write.
+        assert db.suppressions[first["id"]]["reason"] == "email_unsubscribe"
+        assert db.suppressions[first["id"]]["source"] == "email_unsubscribe"
 
         txn_after = await svc.evaluate(
             channel=CHANNEL_EMAIL, purpose=PURPOSE_TRANSACTIONAL,
@@ -676,7 +681,7 @@ def test_org_cannot_view_or_revoke_another_orgs_suppression():
     async def run():
         created = await svc.create_suppression(org1, {
             "channel": "email", "scope": "all", "email": "private@example.com",
-            "reason": "requested", "source": "phone_request",
+            "reason": "administrative cleanup", "source": "admin_manual",
         })
         assert created["masked_address"] == "p***@example.com"
 
@@ -687,7 +692,7 @@ def test_org_cannot_view_or_revoke_another_orgs_suppression():
 
         # Org 2 cannot revoke org 1's private suppression.
         with pytest.raises(CommunicationGovernanceError) as exc:
-            await svc.revoke_suppression(org2, created["id"])
+            await svc.revoke_suppression(org2, created["id"], reason="cleanup")
         assert exc.value.status_code == 404
         assert not db.suppressions[created["id"]].get("revoked_at")
 
@@ -700,7 +705,9 @@ def test_org_cannot_view_or_revoke_another_orgs_suppression():
         assert exc2.value.status_code == 404
 
         # Org 1 can revoke its own record; the row is preserved for audit.
-        revoked = await svc.revoke_suppression(org1, created["id"])
+        revoked = await svc.revoke_suppression(
+            org1, created["id"], reason="administrative cleanup"
+        )
         assert revoked == {"id": created["id"], "revoked": True}
         row = db.suppressions[created["id"]]
         assert row["revoked_at"] and row["revoked_by"] == "a1"
@@ -732,7 +739,7 @@ def test_shared_pool_suppression_is_global_and_platform_managed():
         # cannot revoke the global/shared record.
         assert any(r["id"] == created["id"] for r in await svc.list_suppressions("org-2"))
         with pytest.raises(CommunicationGovernanceError) as exc:
-            await svc.revoke_suppression(org2, created["id"])
+            await svc.revoke_suppression(org2, created["id"], reason="cleanup")
         assert exc.value.status_code == 403
 
         # Phase 5F.1A: a NULL-organization "platform" actor no longer carries
@@ -740,7 +747,7 @@ def test_shared_pool_suppression_is_global_and_platform_managed():
         # explicit capability is introduced (5F.1B). The global suppression
         # remains enforced and unrevoked.
         with pytest.raises(CommunicationGovernanceError) as platform_exc:
-            await svc.revoke_suppression(platform, created["id"])
+            await svc.revoke_suppression(platform, created["id"], reason="cleanup")
         assert platform_exc.value.status_code == 403
         assert db.suppressions[created["id"]]["revoked_at"] is None
         assert db.suppressions[created["id"]]["organization_id"] is None

@@ -12,11 +12,15 @@ Based on SYSTEM_DESIGN.md Section 3.7.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Optional
 
 import asyncpg
 
+from core.db import transaction
 from core.demo import DEMO_ORG_ID
+from governance.audit import AUDIT_ACTION_SUPPRESSION_REVOKED, insert_governance_audit
+from governance.authority import resolve_actor_global_authority
 from communications.eligibility import (
     CommunicationEligibilityService,
     get_policy,
@@ -26,6 +30,7 @@ from communications.eligibility import (
     normalize_scope,
     normalize_suppression_channel,
 )
+from communications.suppression_policy import classify_suppression_revocation
 from communications.templates import get_email_links, get_sms_links
 
 ERROR_BASE = "https://dba-system.example.com/errors"
@@ -81,8 +86,10 @@ OUTSTANDING_DECISIONS = [
             "Who may revoke a global/shared-pool suppression (organization_id NULL)?"
         ),
         "current_default": (
-            "Only platform-scope administrators (organization_id NULL) may revoke "
-            "global suppressions; organization admins manage their own scope."
+            "Only designated system owners or active eligible delegates may "
+            "revoke eligible global (organization_id NULL) suppressions through "
+            "explicit global revocation; organization admins manage their own "
+            "scope. Recipient opt-outs/consent restrictions fail closed."
         ),
     },
 ]
@@ -333,54 +340,142 @@ class CommunicationService:
             "expires_at": data.get("expires_at"),
         }
 
-    async def revoke_suppression(self, actor: dict, suppression_id: str) -> dict:
-        """Revoke a suppression row while enforcing organization ownership.
+    async def revoke_suppression(
+        self,
+        actor: dict,
+        suppression_id: str,
+        *,
+        reason: Optional[str] = None,
+        scope: str = "organization",
+    ) -> dict:
+        """Revoke an administratively revocable suppression with audit.
 
-        Phase 5F.1A: revoked records remain preserved for audit. Organization
-        admins may only revoke their own org's suppression; global/shared
-        suppressions fail closed until explicit global authority exists.
+        Organization admins keep existing organization-scoped authority; global
+        rows require explicit ``scope='global'`` plus live system-owner or
+        eligible delegated authority. Recipient opt-outs, consent-related
+        restrictions and unrecognized provenance fail closed for every manual
+        revocation path.
         """
-        row = await self.db.fetchrow(
-            "SELECT id, organization_id, revoked_at FROM communication_suppressions WHERE id = $1",
-            suppression_id,
-        )
-        if row is None:
+        revocation_reason = str(reason or "").strip()
+        if not revocation_reason:
             raise CommunicationGovernanceError(
-                404, f"{ERROR_BASE}/not-found", "Resource Not Found",
-                "Suppression not found.",
+                422, f"{ERROR_BASE}/validation", "Validation Error",
+                "A revocation reason is required.",
             )
-        row = dict(row)
-        actor_org = str(actor.get("organization_id") or "").strip()
-        row_org = row.get("organization_id")
-        if not actor_org:
+        norm_scope = str(scope or "organization").strip().lower()
+        if norm_scope not in ("organization", "global"):
             raise CommunicationGovernanceError(
-                403, f"{ERROR_BASE}/forbidden", "Forbidden",
-                "An organization-scoped administrator is required to revoke a suppression.",
+                422, f"{ERROR_BASE}/validation", "Validation Error",
+                "Unsupported revocation scope.",
             )
-        if row_org is None:
-            # Phase 5F.1A: global suppressions remain enforced but revoking a
-            # shared/global record requires explicit global authority that is
-            # not yet representable (deferred to 5F.1B capability schema).
-            raise CommunicationGovernanceError(
-                403, f"{ERROR_BASE}/forbidden", "Forbidden",
-                "Global suppressions require explicit global administration authority.",
+        async with transaction(self.db) as conn:
+            row = await conn.fetchrow(
+                "SELECT id, organization_id, organization_scope, channel, scope, "
+                "address_key, reason, source, source_entity_type, source_entity_id, "
+                "created_by, created_at, expires_at, revoked_at, revoked_by "
+                "FROM communication_suppressions WHERE id = $1 FOR UPDATE",
+                suppression_id,
             )
-        if actor_org != row_org:
-            raise CommunicationGovernanceError(
-                404, f"{ERROR_BASE}/not-found", "Resource Not Found",
-                "Suppression not found.",
+            if row is None:
+                raise CommunicationGovernanceError(
+                    404, f"{ERROR_BASE}/not-found", "Resource Not Found",
+                    "Suppression not found.",
+                )
+            row = dict(row)
+            row_org = row.get("organization_id")
+            authority = None
+            actor_username = str(actor.get("username") or actor.get("sub") or "").strip()
+            actor_operator_id = str(actor.get("operator_id") or "").strip() or None
+            if row_org is None:
+                if norm_scope != "global":
+                    raise CommunicationGovernanceError(
+                        403, f"{ERROR_BASE}/forbidden", "Forbidden",
+                        "Global suppressions require explicit global revocation authority.",
+                    )
+                authority = await resolve_actor_global_authority(conn, actor, lock=True)
+                if authority is None:
+                    raise CommunicationGovernanceError(
+                        403, f"{ERROR_BASE}/forbidden", "Forbidden",
+                        "Global suppression revocation requires system owner or delegated global authority.",
+                    )
+                actor_username = authority.operator_identity
+                actor_operator_id = authority.operator_id
+            else:
+                if norm_scope == "global":
+                    raise CommunicationGovernanceError(
+                        422, f"{ERROR_BASE}/validation", "Validation Error",
+                        "Global revocation scope does not apply to an organization-scoped suppression.",
+                    )
+                actor_org = str(actor.get("organization_id") or "").strip()
+                if not actor_org:
+                    raise CommunicationGovernanceError(
+                        403, f"{ERROR_BASE}/forbidden", "Forbidden",
+                        "An organization-scoped administrator is required to revoke a suppression.",
+                    )
+                if str(actor.get("role") or "").strip() != "admin":
+                    raise CommunicationGovernanceError(
+                        403, f"{ERROR_BASE}/forbidden", "Forbidden",
+                        "Administrator role required to revoke an organization suppression.",
+                    )
+                if actor_org != row_org:
+                    raise CommunicationGovernanceError(
+                        404, f"{ERROR_BASE}/not-found", "Resource Not Found",
+                        "Suppression not found.",
+                    )
+            policy = classify_suppression_revocation(row)
+            if not policy.allowed:
+                raise CommunicationGovernanceError(
+                    403, f"{ERROR_BASE}/forbidden", "Forbidden",
+                    policy.denial_detail,
+                )
+            if row.get("revoked_at"):
+                return {"id": suppression_id, "revoked": True}
+            now = datetime.now(timezone.utc).isoformat()
+            await conn.execute(
+                "UPDATE communication_suppressions "
+                "SET revoked_at = $1, revoked_by = $2 "
+                "WHERE id = $3 AND revoked_at IS NULL",
+                now, actor_username, suppression_id,
             )
-        if row.get("revoked_at"):
-            return {"id": suppression_id, "revoked": True}
-        revoked = await CommunicationEligibilityService(self.db).revoke_suppression_by_id(
-            suppression_id,
-            organization_id=row_org,
-            revoked_by=actor.get("username"),
-        )
-        if not revoked:
-            raise CommunicationGovernanceError(
-                404, f"{ERROR_BASE}/not-found", "Resource Not Found",
-                "Suppression not found.",
+            await insert_governance_audit(
+                conn,
+                action=AUDIT_ACTION_SUPPRESSION_REVOKED,
+                organization_id=row_org,
+                actor_operator_id=actor_operator_id,
+                actor_identity=actor_username or "unknown",
+                target_type="suppression",
+                target_id=suppression_id,
+                target_operator_id=None,
+                target_identity=mask_address(row.get("address_key")),
+                reason=revocation_reason,
+                previous_state={
+                    "revoked": False,
+                    "revoked_at": None,
+                    "organization_id": row_org,
+                    "channel": row.get("channel"),
+                    "scope": row.get("scope"),
+                    "source": row.get("source"),
+                    "reason": row.get("reason"),
+                },
+                new_state={
+                    "revoked": True,
+                    "revoked_at": now,
+                    "revoked_by": actor_username,
+                },
+                evidence={
+                    "suppression_id": suppression_id,
+                    "organization_id": row_org,
+                    "suppression_scope": "global" if row_org is None else "organization",
+                    "requested_scope": norm_scope,
+                    "channel": row.get("channel"),
+                    "channel_scope": row.get("scope"),
+                    "provenance_source": row.get("source"),
+                    "provenance_classification": policy.category,
+                    "provenance_code": policy.code,
+                    "actor_authority": authority.kind if authority else "organization_admin",
+                    "grant_id": authority.grant_id if authority else None,
+                    "masked_address": mask_address(row.get("address_key")),
+                },
             )
         return {"id": suppression_id, "revoked": True}
 

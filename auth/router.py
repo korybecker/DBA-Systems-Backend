@@ -342,6 +342,20 @@ async def get_me(
         except Exception:
             pass
 
+    governance_caps = {
+        "is_system_owner": False,
+        "can_manage_global_suppressions": False,
+    }
+    try:
+        from governance.authority import governance_capabilities
+
+        governance_caps = await governance_capabilities(
+            request.app.state.db,
+            {**profile, "training_restricted": training_restricted},
+        )
+    except Exception:
+        pass
+
     return {
         "username": profile["username"],
         "id": profile["id"],
@@ -387,6 +401,10 @@ async def get_me(
         "compliance_status_label": compliance_status_label,
         "ce_outstanding_lessons": ce_outstanding_lessons,
         "ce_overdue_lessons": ce_overdue_lessons,
+        "is_system_owner": bool(governance_caps.get("is_system_owner", False)),
+        "can_manage_global_suppressions": bool(
+            governance_caps.get("can_manage_global_suppressions", False)
+        ),
         "organization": {
             "id": profile.get("organization_id"),
             "name": profile.get("organization_name"),
