@@ -442,6 +442,16 @@ async def _assert_head_schema(dsn: str) -> None:
             "SELECT COUNT(*) FROM system_owner_designations"
         ) == 0
         assert await conn.fetchval("SELECT COUNT(*) FROM global_suppression_grants") == 0
+        # Migration 123 - billing snapshot coverage evidence.
+        for column_name in (
+            "provider", "scope_key", "period_start", "period_end",
+            "verified_at", "record_count",
+        ):
+            assert await conn.fetchval(
+                "SELECT COUNT(*) FROM information_schema.columns "
+                "WHERE table_name = 'billing_snapshot_coverage' AND column_name = $1",
+                column_name,
+            ) == 1, column_name
     finally:
         await conn.close()
 
@@ -504,7 +514,7 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
 
         await init_database(max_migration_version=110)
         applied_110 = await _applied_versions(upgrade_dsn)
-        if any(v in applied_110 for v in (111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122)):
+        if any(v in applied_110 for v in (111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123)):
             raise SystemExit("Upgrade bootstrap applied post-110 migrations too early.")
         conn = await _connect(upgrade_dsn)
         try:
@@ -519,9 +529,9 @@ async def _upgrade_bootstrap(target_dsn: str, expected: set[int]) -> None:
 
         await init_database()  # upgrade 110 -> current head
         applied_head = await _verify_head(upgrade_dsn, expected, "upgrade database")
-        if applied_head - applied_110 != {111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122}:
+        if applied_head - applied_110 != {111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123}:
             raise SystemExit(
-                f"Upgrade delta expected {{111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122}}, got {sorted(applied_head - applied_110)}"
+                f"Upgrade delta expected {{111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123}}, got {sorted(applied_head - applied_110)}"
             )
     finally:
         if previous_dsn is None:
@@ -538,8 +548,8 @@ async def main() -> None:
     target_dsn = _require_ci_safety()
     expected = _expected_migration_versions()
     expected_head = max(expected)
-    if expected_head != 122:
-        raise SystemExit(f"Expected migration head 122, discovered {expected_head}.")
+    if expected_head != 123:
+        raise SystemExit(f"Expected migration head 123, discovered {expected_head}.")
     await _fresh_bootstrap(target_dsn, expected)
     await _upgrade_bootstrap(target_dsn, expected)
     print(f"CI test database bootstrap verified: migrations={len(expected)} head={expected_head}")

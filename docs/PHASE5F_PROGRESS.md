@@ -33,6 +33,7 @@ Additional persistent metadata was necessary before introducing a migration: wit
 - `billing/schemas.py` (coverage status fields)
 - `billing/report.py` (accurate CSV status and total qualification labels)
 - `reports/tasks.py` (accurate monthly email labels and unconfigured-stale-missing qualification)
+- `scripts/ci_prepare_test_database.py` (expected migration head 123 and coverage-table schema gate)
 - `test_billing.py`, `test_reports.py` (focused regressions)
 - `docs/PHASE5F_PROGRESS.md`
 
