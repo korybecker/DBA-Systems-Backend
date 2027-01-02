@@ -31,6 +31,7 @@ from communications.schemas import (
     SuppressionCreateRequest,
     SuppressionItem,
     SuppressionListResponse,
+    SuppressionRevokeRequest,
     SuppressionRevokeResponse,
 )
 from communications.service import (
@@ -182,16 +183,22 @@ async def create_communication_suppression(
 @router.post(
     "/communications/suppressions/{suppression_id}/revoke",
     response_model=SuppressionRevokeResponse,
-    summary="Revoke a communication suppression (admin, org-scoped)",
+    summary="Revoke a communication suppression (org admin or explicit global authority)",
 )
 async def revoke_communication_suppression(
     suppression_id: str,
+    payload: SuppressionRevokeRequest,
     request: Request,
-    current_user: dict = Depends(require_admin),
+    current_user: dict = Depends(get_current_user),
 ) -> SuppressionRevokeResponse:
     service = CommunicationService(get_db(request))
     try:
-        result = await service.revoke_suppression(current_user, suppression_id)
+        result = await service.revoke_suppression(
+            current_user,
+            suppression_id,
+            reason=payload.reason,
+            scope=payload.scope,
+        )
     except CommunicationGovernanceError as exc:
         _raise_governance_error(exc, request.url.path)
     return SuppressionRevokeResponse(**result)

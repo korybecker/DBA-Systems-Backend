@@ -4,20 +4,21 @@ backend/reports/service.py
 ReportsService: all SQL and business rules for the per-organization email
 report subscription system.
 
-Model (mirrors the notification_preferences / contract_templates
-precedents):
-- report_subscriptions rows are per (organization, report_type). A row with
-  organization_id IS NULL is the global platform default for that type.
-- Reads merge: an org row shadows the global default; missing rows fall
-  back to the global default, then to catalog defaults.
-- Writes are org-scoped upserts (ON CONFLICT on the partial unique index
-  (organization_id, report_type) WHERE deleted_at IS NULL). Org-less legacy
-  admins (seeded/legacy platform accounts) map to DEFAULT_ORG_ID via
-  _settings_org(), the same fallback AdminService uses for the telephony
-  settings (admin/service.py).
-- get_subscribers() is the runner-facing query: enabled org rows for
-  approved organizations, plus the global default applied to approved orgs
-  without their own row — the dispatcher (reports/tasks.py) consumes it.
+Model (Phase 5F.1B.4):
+- report_subscriptions rows are per (organization, report_type).
+- Organization scope is explicit and mandatory for every settings, delivery
+  recording and per-organization subscriber resolution operation. There is no
+  implicit DEFAULT_ORG_ID fallback.
+- NULL-organization global report rows are retired from effective settings and
+  delivery resolution. Existing global/historical rows are preserved unchanged
+  for the mandatory pre-production reconciliation.
+- get_subscribers() is the runner-facing query: enabled explicit org rows for
+  approved, non-demo, non-training organizations. It never applies a global
+  default row. Optional organization_id targets one explicitly selected
+  organization for manual execution.
+- Schedules are fixed per catalog report type; incompatible historical stored
+  schedule values are surfaced (schedule_incompatible) and never rewritten on
+  read.
 
 Refs: AGENTS.md reporting design (per-org admin-configurable recipients,
 Resend delivery, RFC 7807 error shapes).
@@ -32,7 +33,14 @@ from typing import Optional
 
 import asyncpg
 
-from core.models import DEFAULT_ORG_ID
+from auth.service import (
+    OrganizationPendingError,
+    OrganizationRequiredError,
+    load_eligible_operator_organization,
+)
+from core.authorization import normalize_organization_id, require_organization_id
+from core.demo import DEMO_ORG_ID
+from core.training import TRAINING_ORG_PREFIX, is_training_org, is_training_restricted
 from reports.schemas import REPORT_CATALOG
 
 
@@ -56,6 +64,14 @@ class UnknownReportTypeError(Exception):
     """Raised when a report_type is not registered in REPORT_CATALOG."""
 
 
+class InvalidScheduleError(ValueError):
+    """Raised when a write requests a schedule other than the fixed one."""
+
+
+class SubscriptionValidationError(ValueError):
+    """Raised when a subscription configuration is invalid."""
+
+
 class ReportsService:
     """Service class for report-subscription operations."""
 
@@ -63,23 +79,17 @@ class ReportsService:
         self.db = db
 
     # ══════════════════════════════════════════════════════════════════════
-    # ORG RESOLUTION — org-less legacy admins read/write the default org
-    # ══════════════════════════════════════════════════════════════════════
-
-    @staticmethod
-    def _settings_org(organization_id: Optional[str]) -> str:
-        return organization_id or DEFAULT_ORG_ID
-
-    # ══════════════════════════════════════════════════════════════════════
-    # READS — merged view for the admin Reports panel
+    # READS — organization's explicit subscription view for the admin panel
     # ══════════════════════════════════════════════════════════════════════
 
     async def get_subscriptions(self, organization_id: Optional[str]) -> list[dict]:
         """
-        Return one resolved subscription per catalog report type: the org's
-        row when present, else the global default row, else catalog defaults.
+        Return one resolved subscription per catalog report type from the
+        organization's own rows only (no NULL-org global fallback). Missing
+        rows use catalog defaults with enabled=False. Incompatible historical
+        schedules are identified without rewriting the stored row.
         """
-        org_id = self._settings_org(organization_id)
+        org_id = require_organization_id(organization_id, context="report settings")
         report_types = list(REPORT_CATALOG.keys())
 
         org_rows = await self.db.fetch(
@@ -91,41 +101,28 @@ class ReportsService:
             """,
             org_id, report_types,
         )
-        global_rows = await self.db.fetch(
-            """
-            SELECT * FROM report_subscriptions
-            WHERE organization_id IS NULL
-              AND report_type = ANY($1::TEXT[])
-              AND deleted_at IS NULL
-            """,
-            report_types,
-        )
-
         org_by_type = {row["report_type"]: dict(row) for row in org_rows}
-        global_by_type = {row["report_type"]: dict(row) for row in global_rows}
 
         items = []
         for report_type in report_types:
             meta = REPORT_CATALOG[report_type]
+            fixed_schedule = str(meta["default_schedule"])
             org_row = org_by_type.get(report_type)
-            global_row = global_by_type.get(report_type)
 
             if org_row is not None:
                 recipients = _parse_recipients(org_row.get("recipients_json"))
-                schedule = org_row.get("schedule") or meta["default_schedule"]
+                stored_schedule = org_row.get("schedule")
+                schedule_incompatible = bool(
+                    stored_schedule and stored_schedule != fixed_schedule
+                )
                 enabled = bool(org_row.get("enabled"))
                 last_sent_at = org_row.get("last_sent_at")
                 is_org_override = True
-            elif global_row is not None:
-                recipients = _parse_recipients(global_row.get("recipients_json"))
-                schedule = global_row.get("schedule") or meta["default_schedule"]
-                enabled = bool(global_row.get("enabled"))
-                last_sent_at = global_row.get("last_sent_at")
-                is_org_override = False
             else:
                 recipients = []
-                schedule = meta["default_schedule"]
-                enabled = True
+                stored_schedule = None
+                schedule_incompatible = False
+                enabled = False
                 last_sent_at = None
                 is_org_override = False
 
@@ -133,10 +130,13 @@ class ReportsService:
                 "report_type": report_type,
                 "label": meta["label"],
                 "description": meta["description"],
-                "default_schedule": meta["default_schedule"],
+                "default_schedule": fixed_schedule,
                 "allowed_schedules": list(meta["allowed_schedules"]),
+                "schedule_description": str(meta.get("schedule_description", "")),
                 "recipients": recipients,
-                "schedule": schedule,
+                "schedule": fixed_schedule,
+                "stored_schedule": stored_schedule,
+                "schedule_incompatible": schedule_incompatible,
                 "enabled": enabled,
                 "is_org_override": is_org_override,
                 "last_sent_at": last_sent_at,
@@ -153,25 +153,39 @@ class ReportsService:
         organization_id: Optional[str],
         report_type: str,
         recipients: list[str],
-        schedule: str,
-        enabled: bool,
+        schedule: Optional[str] = None,
+        enabled: bool = True,
     ) -> dict:
         """
-        Insert or update the org's subscription row for report_type.
+        Insert or update the organization's explicit subscription row.
 
-        The conflict target matches the partial unique index
-        (organization_id, report_type) WHERE deleted_at IS NULL, so the
-        write is idempotent for any org row. The org row always exists after
-        this call (the default org is backfilled by migration 003, but a
-        fallback INSERT keeps the upsert safe in the impossible case it does
-        not — AdminService.update_org_settings precedent).
+        The schedule is fixed by the catalog: an omitted schedule resolves to
+        the fixed value and an incompatible explicit value is rejected. An
+        enabled subscription requires at least one recipient; a disabled
+        subscription may retain an empty recipient list.
         """
         if report_type not in REPORT_CATALOG:
             raise UnknownReportTypeError(report_type)
 
-        org_id = self._settings_org(organization_id)
+        org_id = require_organization_id(organization_id, context="report settings")
+        meta = REPORT_CATALOG[report_type]
+        fixed_schedule = str(meta["default_schedule"])
+        if schedule is not None and schedule != fixed_schedule:
+            raise InvalidScheduleError(
+                f"Report '{report_type}' has fixed schedule '{fixed_schedule}'; "
+                f"'{schedule}' is not supported."
+            )
+
+        cleaned = [str(e).strip().lower() for e in recipients if str(e).strip()]
+        if enabled and not cleaned:
+            raise SubscriptionValidationError(
+                "At least one recipient is required when the report is enabled."
+            )
+        if len(cleaned) > 50:
+            raise SubscriptionValidationError("A report may have at most 50 recipients.")
+
         now = datetime.now(timezone.utc).isoformat()
-        recipients_json = json.dumps([e.strip().lower() for e in recipients])
+        recipients_json = json.dumps(cleaned)
 
         await self.db.execute(
             """
@@ -188,7 +202,7 @@ class ReportsService:
                 updated_at = EXCLUDED.updated_at
             """,
             str(uuid.uuid4()), org_id, report_type, recipients_json,
-            schedule, 1 if enabled else 0, now,
+            fixed_schedule, 1 if enabled else 0, now,
         )
 
         row = await self.db.fetchrow(
@@ -206,87 +220,189 @@ class ReportsService:
     # RUNNER-FACING — used by reports/tasks.py dispatch
     # ══════════════════════════════════════════════════════════════════════
 
-    async def get_subscribers(self, report_type: str) -> list[dict]:
+    async def get_subscribers(
+        self,
+        report_type: str,
+        organization_id: Optional[str] = None,
+    ) -> list[dict]:
         """
-        Return [{"organization_id", "recipients"}] for the runner: enabled
-        org rows of approved organizations, plus the global default row
-        applied to approved orgs without their own row. Organizations with
-        no recipients are skipped.
+        Return [{"organization_id", "recipients", "last_sent_at"}] for the
+        runner: enabled explicit organization rows only. Organizations must be
+        non-empty, approved, non-demo and non-training. NULL-org global rows
+        never contribute subscribers. When organization_id is explicitly
+        provided, resolution is constrained to that organization.
         """
         if report_type not in REPORT_CATALOG:
             return []
 
-        org_rows = await self.db.fetch(
-            """
-            SELECT s.organization_id AS org_id, s.recipients_json
-            FROM report_subscriptions s
-            JOIN organizations o ON o.id = s.organization_id
-            WHERE s.report_type = $1
-              AND s.deleted_at IS NULL
-              AND s.enabled = 1
-              AND o.is_approved = 1
-            """,
-            report_type,
-        )
-
-        global_row = await self.db.fetchrow(
-            """
-            SELECT recipients_json FROM report_subscriptions
-            WHERE organization_id IS NULL AND report_type = $1
-              AND deleted_at IS NULL AND enabled = 1
-            LIMIT 1
-            """,
-            report_type,
-        )
-        global_recipients = _parse_recipients(
-            global_row["recipients_json"] if global_row else None
-        )
+        training_pattern = f"{TRAINING_ORG_PREFIX}%"
+        if organization_id is not None:
+            selected_org = require_organization_id(
+                organization_id, context="report delivery"
+            )
+            org_rows = await self.db.fetch(
+                """
+                SELECT s.organization_id AS org_id, s.recipients_json, s.last_sent_at
+                FROM report_subscriptions s
+                JOIN organizations o ON o.id = s.organization_id
+                WHERE s.report_type = $1
+                  AND s.deleted_at IS NULL
+                  AND s.enabled = 1
+                  AND s.organization_id IS NOT NULL
+                  AND btrim(s.organization_id) <> ''
+                  AND o.is_approved = 1
+                  AND COALESCE(o.is_demo, 0) = 0
+                  AND o.id <> $3
+                  AND o.id NOT LIKE $4
+                  AND s.organization_id = $2
+                """,
+                report_type, selected_org, DEMO_ORG_ID, training_pattern,
+            )
+        else:
+            org_rows = await self.db.fetch(
+                """
+                SELECT s.organization_id AS org_id, s.recipients_json, s.last_sent_at
+                FROM report_subscriptions s
+                JOIN organizations o ON o.id = s.organization_id
+                WHERE s.report_type = $1
+                  AND s.deleted_at IS NULL
+                  AND s.enabled = 1
+                  AND s.organization_id IS NOT NULL
+                  AND btrim(s.organization_id) <> ''
+                  AND o.is_approved = 1
+                  AND COALESCE(o.is_demo, 0) = 0
+                  AND o.id <> $2
+                  AND o.id NOT LIKE $3
+                """,
+                report_type, DEMO_ORG_ID, training_pattern,
+            )
 
         subscribers = []
-        orgs_with_rows = []
         for row in org_rows:
-            orgs_with_rows.append(row["org_id"])
+            org_id = normalize_organization_id(row["org_id"])
+            if org_id is None:
+                continue
             recipients = _parse_recipients(row["recipients_json"])
-            if recipients:
-                subscribers.append({
-                    "organization_id": row["org_id"],
-                    "recipients": recipients,
-                })
-
-        if global_recipients:
-            # An org with ANY row of its own (enabled or disabled) is exempt
-            # from the global default: a stored disabled row is an explicit
-            # opt-out, mirroring contract_templates shadow semantics — the
-            # org row always wins over the global row.
-            without_row = await self.db.fetch(
-                """
-                SELECT id AS org_id FROM organizations
-                WHERE is_approved = 1
-                  AND NOT EXISTS (
-                      SELECT 1 FROM report_subscriptions s
-                      WHERE s.organization_id = organizations.id
-                        AND s.report_type = $1
-                        AND s.deleted_at IS NULL
-                  )
-                """,
-                report_type,
-            )
-            for row in without_row:
-                if row["org_id"] not in orgs_with_rows:
-                    subscribers.append({
-                        "organization_id": row["org_id"],
-                        "recipients": list(global_recipients),
-                    })
+            if not recipients:
+                continue
+            subscribers.append({
+                "organization_id": org_id,
+                "recipients": recipients,
+                "last_sent_at": row.get("last_sent_at"),
+            })
 
         return subscribers
 
-    async def record_sent(self, organization_id: Optional[str], report_type: str) -> None:
+    async def resolve_delivery(
+        self,
+        organization_id: Optional[str],
+        report_type: str,
+    ) -> Optional[dict]:
         """
-        Stamp last_sent_at after a successful dispatch. Only the org's own
-        row is stamped (a global-default delivery has no org row to write).
+        Revalidate live organization eligibility and current explicit
+        subscription configuration for one organization immediately before
+        report generation and delivery. Returns None when ineligible,
+        unapproved, demo/training, missing its own subscription, disabled, or
+        configured without recipients.
         """
-        org_id = self._settings_org(organization_id)
-        now = datetime.now(timezone.utc).isoformat()
+        org_id = require_organization_id(organization_id, context="report delivery")
+        if report_type not in REPORT_CATALOG:
+            return None
+
+        row = await self.db.fetchrow(
+            """
+            SELECT s.organization_id AS org_id, s.recipients_json, s.last_sent_at
+            FROM report_subscriptions s
+            JOIN organizations o ON o.id = s.organization_id
+            WHERE s.organization_id = $1
+              AND s.report_type = $2
+              AND s.deleted_at IS NULL
+              AND s.enabled = 1
+              AND btrim(s.organization_id) <> ''
+              AND o.is_approved = 1
+              AND COALESCE(o.is_demo, 0) = 0
+              AND o.id <> $3
+              AND o.id NOT LIKE $4
+            LIMIT 1
+            """,
+            org_id, report_type, DEMO_ORG_ID, f"{TRAINING_ORG_PREFIX}%",
+        )
+        if row is None:
+            return None
+        recipients = _parse_recipients(row["recipients_json"])
+        if not recipients:
+            return None
+        return {
+            "organization_id": org_id,
+            "recipients": recipients,
+            "last_sent_at": row.get("last_sent_at"),
+        }
+
+    async def is_live_eligible_notification_recipient(
+        self,
+        organization_id: Optional[str],
+        operator_id: Optional[str],
+    ) -> bool:
+        """Canonical live org + operator eligibility check for notifications.
+
+        Reuses auth.service.load_eligible_operator_organization for the live
+        approved-organization requirement, then excludes demo/training
+        organizations and operators who are deleted, inactive, belong to a
+        different organization, or are training-restricted.
+        """
+        org_id = require_organization_id(
+            organization_id, context="notification recipient"
+        )
+        recipient_id = str(operator_id or "").strip()
+        if not recipient_id:
+            return False
+        if org_id == DEMO_ORG_ID or is_training_org(org_id):
+            return False
+        try:
+            org = await load_eligible_operator_organization(self.db, org_id)
+        except (OrganizationRequiredError, OrganizationPendingError):
+            return False
+        if bool(org.get("is_demo")) or org.get("id") == DEMO_ORG_ID:
+            return False
+
+        row = await self.db.fetchrow(
+            """
+            SELECT id, organization_id, role, is_active, deleted_at,
+                   training_required, training_qualified_at,
+                   training_requalification_required
+            FROM operators
+            WHERE id = $1
+            """,
+            recipient_id,
+        )
+        if row is None:
+            return False
+        if str(row.get("organization_id") or "").strip() != org_id:
+            return False
+        if row.get("deleted_at") is not None or not bool(row.get("is_active")):
+            return False
+        if is_training_restricted(
+            row.get("role"),
+            bool(row.get("training_required", 0)),
+            row.get("training_qualified_at"),
+            bool(row.get("training_requalification_required", 0)),
+        ):
+            return False
+        return True
+
+    async def record_sent(
+        self,
+        organization_id: Optional[str],
+        report_type: str,
+        *,
+        sent_at: Optional[str] = None,
+    ) -> None:
+        """
+        Stamp last_sent_at after a successful dispatch. Requires an explicit
+        organization and stamps only that organization's own row.
+        """
+        org_id = require_organization_id(organization_id, context="report delivery")
+        now = sent_at or datetime.now(timezone.utc).isoformat()
         await self.db.execute(
             """
             UPDATE report_subscriptions

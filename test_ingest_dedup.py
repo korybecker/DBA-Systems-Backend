@@ -96,19 +96,30 @@ class MockDB:
         # ingest-key idempotent lead insert (ON CONFLICT ... DO NOTHING)
         if "INSERT INTO leads" in query and "ingest_key" in query:
             ingest_key = params[-1]
+            organization_id = params[-2]
             for row in self.leads.values():
-                if row.get("ingest_key") == ingest_key:
+                if (row.get("ingest_key") == ingest_key
+                        and row.get("organization_id") == organization_id):
                     return None  # conflict -> no row returned
             self.leads[params[0]] = {
                 "id": params[0], "agent_id": params[8],
                 "address": params[2], "source_url": params[1],
+                "lead_source": params[7], "kanban_stage": params[17],
+                "organization_id": organization_id,
                 "ingest_key": ingest_key,
             }
             return {"id": params[0]}
-        if "SELECT id FROM leads WHERE ingest_key" in query:
+        if "FROM leads WHERE organization_id = $1 AND ingest_key = $2" in query:
+            organization_id, ingest_key = params[0], params[1]
             for row in self.leads.values():
-                if row.get("ingest_key") == params[0]:
-                    return {"id": row["id"]}
+                if (row.get("ingest_key") == ingest_key
+                        and row.get("organization_id") == organization_id):
+                    return {
+                        "id": row["id"],
+                        "kanban_stage": row.get("kanban_stage"),
+                        "lead_source": row.get("lead_source"),
+                        "agent_id": row.get("agent_id"),
+                    }
             return None
         # advisory-locked AGENT campaign-list lookup (live + revive-by-name)
         if "FROM campaign_lists" in query and "name = $1" in query:
@@ -214,6 +225,16 @@ def make_request(db):
     )
 
 
+INGEST_IDENTITY = {
+    "operator_id": "op-test",
+    "username": "tester",
+    "role": "employee",
+    "organization_id": "org-test",
+    "agent_dialer_access": True,
+    "prospect_dialer_access": False,
+}
+
+
 def payload(address, name, email, phone):
     return WebhookIngestRequest(
         source_url="https://www.zillow.com/homedetails/x",
@@ -245,7 +266,7 @@ def make_agent_row(agent_id, name, email, phone, deleted_at=None, created_at="20
 
 async def _first_scrape_creates_agent_and_links_lead():
     db = MockDB()
-    r = await ingest_lead(make_request(db), payload(
+    r = await ingest_lead(make_request(db), identity=INGEST_IDENTITY, data=payload(
         "123 Main St, Saint Louis, MO 63111", "Jane Agent",
         "jane.agent.3145551234@scraped.com", "314-555-1234"))
     assert len(db.inserted_agent_ids) == 1
@@ -257,10 +278,10 @@ async def _first_scrape_creates_agent_and_links_lead():
 
 async def _second_scrape_links_to_existing_agent_no_duplicate():
     db = MockDB()
-    r1 = await ingest_lead(make_request(db), payload(
+    r1 = await ingest_lead(make_request(db), identity=INGEST_IDENTITY, data=payload(
         "123 Main St, Saint Louis, MO 63111", "Jane Agent",
         "jane.agent.3145551234@scraped.com", "314-555-1234"))
-    r2 = await ingest_lead(make_request(db), payload(
+    r2 = await ingest_lead(make_request(db), identity=INGEST_IDENTITY, data=payload(
         "456 Oak Ave, Saint Louis, MO 63111", "Jane Agent",
         "jane.agent.3145551234@scraped.com", "(314) 555-1234"))
     assert len(db.inserted_agent_ids) == 1, "duplicate agent created"
@@ -275,7 +296,7 @@ async def _legacy_zpid_email_matched_by_phone():
     db = MockDB()
     db.agents["legacy-jane"] = make_agent_row(
         "legacy-jane", "Jane Agent", "jane.agent.111@scraped.com", "+1 314 555 1234")
-    r = await ingest_lead(make_request(db), payload(
+    r = await ingest_lead(make_request(db), identity=INGEST_IDENTITY, data=payload(
         "789 Pine Rd, Saint Louis, MO 63111", "Jane Agent",
         "jane.agent.3145551234@scraped.com", "314.555.1234"))
     assert len(db.inserted_agent_ids) == 0, "duplicate agent created"
@@ -286,7 +307,7 @@ async def _no_phone_scrape_matched_by_scraped_name():
     db = MockDB()
     db.agents["np-jane"] = make_agent_row(
         "np-jane", "  Jane Agent ", "jane.agent.99999@scraped.com", "N/A")
-    r = await ingest_lead(make_request(db), payload(
+    r = await ingest_lead(make_request(db), identity=INGEST_IDENTITY, data=payload(
         "321 Elm St, Saint Louis, MO 63111", "Jane Agent",
         "jane.agent@scraped.com", "N/A"))
     assert len(db.inserted_agent_ids) == 0, "duplicate agent created"
@@ -298,7 +319,7 @@ async def _trashed_agent_rescrape_restores_and_links():
     db.agents["trashed-jane"] = make_agent_row(
         "trashed-jane", "Jane Agent", "jane.agent.3145551234@scraped.com",
         "314-555-1234", deleted_at="2026-01-01T00:00:00")
-    r = await ingest_lead(make_request(db), payload(
+    r = await ingest_lead(make_request(db), identity=INGEST_IDENTITY, data=payload(
         "999 New St, Saint Louis, MO 63111", "Jane Agent",
         "jane.agent.3145551234@scraped.com", "314-555-1234"))
     assert len(db.inserted_agent_ids) == 0, "duplicate agent created (UNIQUE email crash path)"
@@ -308,12 +329,12 @@ async def _trashed_agent_rescrape_restores_and_links():
 
 async def _identical_post_twice_yields_one_lead():
     db = MockDB()
-    first = await ingest_lead(make_request(db), payload(
+    first = await ingest_lead(make_request(db), identity=INGEST_IDENTITY, data=payload(
         "123 Main St, Saint Louis, MO 63111", "Jane Agent",
         "jane.agent.3145551234@scraped.com", "314-555-1234"))
     # A re-delivered bookmarklet POST (same normalized address + source_url)
     # conflicts on the ingest_key partial unique index and echoes the original.
-    second = await ingest_lead(make_request(db), payload(
+    second = await ingest_lead(make_request(db), identity=INGEST_IDENTITY, data=payload(
         "123 Main St, Saint Louis, MO 63111", "Jane Agent",
         "jane.agent.3145551234@scraped.com", "314-555-1234"))
     assert len(db.leads) == 1, "duplicate lead created on re-delivered ingest"
@@ -359,7 +380,7 @@ async def _broker_only_phone_is_labelled_and_not_an_identity_key():
         agent_broker="Keller Williams Realty",
         agent_email="broker.phone.agent.6154253600@scraped.com",
     )
-    r1 = await ingest_lead(make_request(db), first)
+    r1 = await ingest_lead(make_request(db), first, identity=INGEST_IDENTITY)
     assert r1.agent_created is True
     assert r1.phone_type == "broker", "broker phone must be labelled, not called direct"
     created = db.agents[db.inserted_agent_ids[0]]
@@ -379,7 +400,7 @@ async def _broker_only_phone_is_labelled_and_not_an_identity_key():
         agent_broker="Keller Williams Realty",
         agent_email="second.broker.agent.6154253600@scraped.com",
     )
-    r2 = await ingest_lead(make_request(db), second)
+    r2 = await ingest_lead(make_request(db), second, identity=INGEST_IDENTITY)
     assert r2.agent_created is True
     assert len(db.inserted_agent_ids) == 2
 

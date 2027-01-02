@@ -11,6 +11,8 @@ from typing import Optional
 
 import asyncpg
 
+from core.demo import shared_org_visibility_sql
+
 
 class ProspectService:
     """Service class for prospect/campaign list database operations."""
@@ -45,7 +47,7 @@ class ProspectService:
             conditions.append(f"cl.list_type = ${len(params)}")
         if organization_id:
             params.append(organization_id)
-            conditions.append(f"(cl.organization_id = ${len(params)} OR cl.organization_id IS NULL)")
+            conditions.append(shared_org_visibility_sql(f"${len(params)}", "cl.organization_id"))
 
         where_sql = ""
         if conditions:

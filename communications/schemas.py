@@ -96,9 +96,18 @@ class SuppressionListResponse(BaseModel):
     total: int
 
 
+class SuppressionRevokeRequest(BaseModel):
+    """Manual suppression revocation with an audited reason."""
+
+    reason: str = Field(..., min_length=1, max_length=500)
+    scope: Literal["organization", "global"] = "organization"
+
+
 class SuppressionRevokeResponse(BaseModel):
     id: str
     revoked: bool
+    revoked_by_operator_id: Optional[str] = None
+    revocation_reason: Optional[str] = None
 
 
 class ConsentCreateRequest(BaseModel):

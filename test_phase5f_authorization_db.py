@@ -555,7 +555,7 @@ def test_shared_suppression_enforcement_audited_revoke_and_global_fail_closed():
                     INSERT INTO communication_suppressions (
                         id, organization_id, organization_scope, channel, scope,
                         address_key, reason, source, created_at
-                    ) VALUES ($1,$2,'',$3,'marketing',$4,'opt_out','test',$5)
+                    ) VALUES ($1,$2,'',$3,'marketing',$4,'administrative cleanup','admin_manual',$5)
                     """,
                     sid, org_id,
                     "all" if org_id is None else "email",
@@ -579,6 +579,7 @@ def test_shared_suppression_enforcement_audited_revoke_and_global_fail_closed():
                 # Cross-org mutation denied with no DB change.
                 cross = await client.post(
                     f"/api/communications/suppressions/{sup_org2}/revoke",
+                    json={"reason": "administrative cleanup"},
                     headers=_headers(admin_token),
                 )
                 assert cross.status_code == 404, cross.text
@@ -591,6 +592,7 @@ def test_shared_suppression_enforcement_audited_revoke_and_global_fail_closed():
                 # and the shared suppression remains active/enforced.
                 blocked_global = await client.post(
                     f"/api/communications/suppressions/{sup_global}/revoke",
+                    json={"reason": "administrative cleanup", "scope": "global"},
                     headers=_headers(admin_token),
                 )
                 assert blocked_global.status_code == 403, blocked_global.text
@@ -609,9 +611,10 @@ def test_shared_suppression_enforcement_audited_revoke_and_global_fail_closed():
                 assert result.eligible is False
                 assert result.reason == "suppressed"
 
-                # Own-org revocation succeeds and is audited on the row.
+                # Own-org revocation succeeds and is audited on the row + audit log.
                 revoked = await client.post(
                     f"/api/communications/suppressions/{sup_org1}/revoke",
+                    json={"reason": "administrative cleanup"},
                     headers=_headers(admin_token),
                 )
                 assert revoked.status_code == 200, revoked.text
@@ -622,6 +625,16 @@ def test_shared_suppression_enforcement_audited_revoke_and_global_fail_closed():
                 ))
                 assert row["revoked_at"] is not None
                 assert row["revoked_by"] == admin_user
+                audit_row = await conn.fetchrow(
+                    "SELECT action, actor_identity, reason, target_id, organization_id "
+                    "FROM governance_audit_log WHERE target_id = $1",
+                    sup_org1,
+                )
+                assert audit_row is not None
+                assert audit_row["action"] == "suppression.revoked"
+                assert audit_row["actor_identity"] == admin_user
+                assert audit_row["reason"] == "administrative cleanup"
+                assert audit_row["organization_id"] == fx.org_id
 
                 # Internal/global trusted scope still sees only global records
                 # (shared visibility, not unrestricted user access).
@@ -636,7 +649,9 @@ def test_shared_suppression_enforcement_audited_revoke_and_global_fail_closed():
 
                 # Direct service authorization is also fail closed.
                 with pytest.raises(CommunicationGovernanceError) as exc:
-                    await svc.revoke_suppression({"organization_id": None}, sup_global)
+                    await svc.revoke_suppression(
+                        {"organization_id": None}, sup_global, reason="cleanup"
+                    )
                 assert exc.value.status_code == 403
         finally:
             if suppression_ids:
@@ -644,6 +659,20 @@ def test_shared_suppression_enforcement_audited_revoke_and_global_fail_closed():
                     "DELETE FROM communication_suppressions WHERE id = ANY($1)",
                     suppression_ids,
                 )
+                await conn.execute(
+                    "ALTER TABLE governance_audit_log "
+                    "DISABLE TRIGGER trg_governance_audit_log_append_only"
+                )
+                try:
+                    await conn.execute(
+                        "DELETE FROM governance_audit_log WHERE target_id = ANY($1)",
+                        suppression_ids,
+                    )
+                finally:
+                    await conn.execute(
+                        "ALTER TABLE governance_audit_log "
+                        "ENABLE TRIGGER trg_governance_audit_log_append_only"
+                    )
             if extra_ops:
                 await conn.execute("DELETE FROM operators WHERE id = ANY($1)", extra_ops)
             await fx.cleanup()
@@ -1100,12 +1129,16 @@ def test_api_key_machine_identity_and_internal_system_scope():
             with pytest.raises(OrganizationScopeError):
                 await admin_svc.get_deactivation_impact(fx.operator_ids["rep-a"], None)
 
-            # Trusted scheduled-report global defaults path (organization_id
-            # None = platform-wide default subscriptions) still works for
-            # internal callers while user-facing org-less admin is denied.
+            # Phase 5F.1B.4: report settings require explicit organization
+            # scope (no NULL-org global defaults path), while the trusted
+            # scheduled runner's system-wide subscriber scan still works
+            # without widening into NULL-org global rows.
             report_svc = ReportsService(conn)
-            global_subs = await report_svc.get_subscriptions(None)
-            assert isinstance(global_subs, list)
+            with pytest.raises(OrganizationScopeError):
+                await report_svc.get_subscriptions(None)
+            scheduled_subs = await report_svc.get_subscribers("daily_briefing")
+            assert isinstance(scheduled_subs, list)
+            assert all(s.get("organization_id") for s in scheduled_subs)
         finally:
             if key_ids:
                 await conn.execute(

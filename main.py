@@ -35,6 +35,7 @@ from loi.router import router as loi_router
 from agents.router import router as agents_router
 from dashboard.router import router as dashboard_router
 from communications.router import router as communications_router
+from governance.router import router as governance_router
 from calls.router import router as calls_router
 from callbacks.router import router as callbacks_router
 from post_call.router import router as post_call_router
@@ -46,7 +47,6 @@ from twilio_integration.router import router as twilio_router
 from dialer.router import router as dialer_router
 from documenso.router import router as documenso_router
 from analytics.router import router as analytics_router
-from organizations.router import router as organizations_router
 from lists.router import router as lists_router
 from lists.membership_router import router as campaign_memberships_router
 from admin.router import router as admin_router
@@ -349,7 +349,7 @@ app.add_middleware(
     allow_origin_regex=r"https://(.*\.zillow\.com|.*\.realtor\.com|.*\.homes\.com|.*\.trulia\.com|.*\.redfin\.com|.*\.vercel\.app)",
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-Ingest-Secret"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 from fastapi.exceptions import RequestValidationError
@@ -381,6 +381,7 @@ app.include_router(loi_router)
 app.include_router(agents_router)
 app.include_router(dashboard_router)
 app.include_router(communications_router)
+app.include_router(governance_router)
 app.include_router(calls_router)
 app.include_router(callbacks_router)
 app.include_router(post_call_router)
@@ -392,7 +393,6 @@ app.include_router(twilio_router)
 app.include_router(dialer_router)
 app.include_router(documenso_router)
 app.include_router(analytics_router)
-app.include_router(organizations_router)
 app.include_router(lists_router)
 app.include_router(campaign_memberships_router)
 app.include_router(admin_router)

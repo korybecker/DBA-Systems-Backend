@@ -41,7 +41,8 @@ from core.acquisition import (
 )
 from core.address import parse_address_market
 from core.db import transaction
-from core.demo import DEMO_ORG_ID
+from core.demo import shared_org_visibility_sql
+from core.deps import has_agent_access, has_prospect_access
 from core.email import (
     AGENT_EMAIL_STATUS_UNKNOWN,
     AGENT_EMAIL_STATUS_UNVERIFIED,
@@ -62,7 +63,12 @@ from lists.memberships import (
     prune_empty_auto_list as prune_empty_auto_list_central,
 )
 from core.lead_events import record_initial_stage
-from leads.constants import DRAFT_SENT_ADVANCEABLE_STAGES, STAGE_ORDER
+from leads.constants import (
+    ACQUISITION_TRACK_AGENT,
+    DRAFT_SENT_ADVANCEABLE_STAGES,
+    STAGE_ORDER,
+    classify_acquisition_track,
+)
 from leads.schemas import (
     BOARD_KANBAN_STAGES,
     SORTABLE_LEAD_COLUMNS,
@@ -155,6 +161,66 @@ def _normalize_address(value: Optional[str]) -> str:
     return " ".join(str(value or "").strip().lower().split())
 
 
+def ingest_track_authorized(identity: object, acquisition_track: str) -> bool:
+    """Return True when the ingest identity may act in the acquisition track."""
+    if not isinstance(identity, dict):
+        return False
+    if acquisition_track == ACQUISITION_TRACK_AGENT:
+        return has_agent_access(identity)
+    return has_prospect_access(identity)
+
+
+class IngestExistingDomainError(Exception):
+    """Raised when an ingest-key conflict resolves outside the caller's domain."""
+
+    def __init__(self, acquisition_track: str):
+        self.acquisition_track = acquisition_track
+        super().__init__(
+            "Ingest conflict resolved to an unauthorized acquisition domain."
+        )
+
+
+def _ensure_existing_ingest_authorized(existing, identity: object) -> None:
+    existing_track = classify_acquisition_track(
+        kanban_stage=existing.get("kanban_stage"),
+        lead_source=existing.get("lead_source"),
+        has_agent_association=existing.get("agent_id") is not None,
+    )
+    if not ingest_track_authorized(identity, existing_track):
+        raise IngestExistingDomainError(existing_track)
+
+
+def ingest_webhook_acquisition_track(data: WebhookIngestRequest) -> str:
+    """Classify the acquisition track a webhook ingest payload will persist.
+
+    Mirrors `LeadService.ingest_webhook_lead` field projection so router-level
+    departmental authorization runs against the canonical track before any
+    business-data mutation. Agent-domain payloads include Agent Listing
+    listings (even when agent contact details could not be extracted),
+    listing-source scrapes, and agent-associated payloads (explicit agent
+    reference or scraped agent details that will resolve an agent).
+    """
+    kanban_stage = (
+        data.kanban_stage if data.kanban_stage == "Agent Listing" else "Ingested"
+    )
+    source = (data.source or data.lead_source or "").strip()
+    if not source:
+        source = "Zillow" if kanban_stage == "Agent Listing" else None
+    lead_source = (data.lead_source or source or "").strip() or None
+    will_resolve_agent = bool(data.agent_name) and bool(
+        data.agent_phone
+        or data.agent_broker_phone
+        or data.agent_email
+        or data.agent_license
+    )
+    has_agent_association = data.agent_id is not None or will_resolve_agent
+    return classify_acquisition_track(
+        kanban_stage=kanban_stage,
+        lead_source=lead_source,
+        has_agent_association=has_agent_association,
+    )
+
+
 def _real_email_or_none(value: Optional[str]) -> Optional[str]:
     """Normalize an incoming email, treating legacy @scraped.com placeholders as absent.
 
@@ -226,11 +292,11 @@ async def insert_leads_into_list(
     campaign_row = None
     if target_campaign_list_id:
         campaign_row = await conn.fetchrow(
-            """
+            f"""
             SELECT id, name, campaign_role, archived_at, list_type
             FROM campaign_lists
             WHERE id = $1 AND deleted_at IS NULL
-              AND ($2::TEXT IS NULL OR organization_id = $2 OR organization_id IS NULL)
+              AND ($2::TEXT IS NULL OR {shared_org_visibility_sql('$2')})
             """,
             target_campaign_list_id, organization_id,
         )
@@ -616,12 +682,34 @@ async def insert_leads_into_list(
     return list_id, lead_ids
 
 
+class IngestAgentReferenceError(Exception):
+    """Raised when an explicit ingest agent_id is missing or out of scope."""
+
+
 class LeadService:
     def __init__(self, db: asyncpg.Connection):
         self.db = db
         # §4: reuse the shared TwilioService singleton instead of constructing
         # a new SDK Client per request (round-robin caller-ID state is shared).
         self.twilio_svc = get_twilio_service()
+
+    async def _get_ingest_conflict_lead(
+        self,
+        organization_id: Optional[str],
+        ingest_key: str,
+        *,
+        lock: bool = False,
+        db=None,
+    ):
+        query = (
+            "SELECT id, kanban_stage, lead_source, agent_id FROM leads "
+            "WHERE organization_id = $1 AND ingest_key = $2"
+        )
+        if lock:
+            query += " FOR UPDATE"
+        return await (db or self.db).fetchrow(
+            query, organization_id, ingest_key
+        )
 
     async def create_lead(
         self,
@@ -636,6 +724,7 @@ class LeadService:
         referring_operator_id: Optional[str] = None,
         referring_external: Optional[str] = None,
         acquisition_metadata: Optional[dict] = None,
+        ingest_identity: Optional[dict] = None,
     ) -> tuple[str, bool]:
         lead_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
@@ -687,7 +776,8 @@ class LeadService:
                     raw_description, kanban_stage, created_at, updated_at,
                     organization_id, ingest_key
                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
-                ON CONFLICT (ingest_key) WHERE ingest_key IS NOT NULL DO NOTHING
+                ON CONFLICT (organization_id, ingest_key)
+                WHERE ingest_key IS NOT NULL DO NOTHING
                 RETURNING id
             """,
                 lead_id,
@@ -713,14 +803,24 @@ class LeadService:
                 ingest_key,
             )
             if row is None:
-                existing = await self.db.fetchrow(
-                    "SELECT id FROM leads WHERE ingest_key = $1", ingest_key
-                )
-                if existing:
+                # Idempotency is organization-scoped (migration 120): never
+                # resolve or echo a lead belonging to another organization.
+                # Re-read the committed conflict row under a row lock and
+                # re-check its acquisition domain before mutating evidence, so
+                # concurrent conflict resolution cannot bypass authorization.
+                async with transaction(self.db) as conn:
+                    existing = await self._get_ingest_conflict_lead(
+                        organization_id, ingest_key, lock=True, db=conn
+                    )
+                    if not existing:
+                        raise RuntimeError(
+                            "ingest conflict could not be resolved within organization"
+                        )
+                    _ensure_existing_ingest_authorized(existing, ingest_identity)
                     # Rediscovery of an existing listing: preserve original
                     # acquisition and append idempotent supplementary evidence.
                     await record_original_acquisition(
-                        self.db,
+                        conn,
                         entity_type=ENTITY_LEAD,
                         entity_id=existing["id"],
                         organization_id=organization_id,
@@ -732,7 +832,6 @@ class LeadService:
                         evidence_key=ingest_key,
                     )
                     return existing["id"], False
-                return lead_id, False
             await _record_acquisition(str(row["id"]))
             # Fresh ingest: seed the lane entry (Ingested, or Agent Listing for
             # the bookmarklet's pocket-listing mode) as the funnel base.
@@ -1764,8 +1863,7 @@ class LeadService:
         params: list = [clean_id]
         if organization_id:
             org_clause = (
-                " AND (organization_id = $2 OR (organization_id IS NULL AND "
-                f"$2 <> '{DEMO_ORG_ID}'))"
+                " AND " + shared_org_visibility_sql("$2")
             )
             params.append(organization_id)
         row = await self.db.fetchrow(
@@ -2003,7 +2101,9 @@ class LeadService:
         auto-prune lifecycle (its flag is upgraded), so a market list that
         predates migration 058 cannot stay permanently exempt from pruning.
         """
-        org_id = organization_id or DEFAULT_ORG_ID
+        org_id = str(organization_id or "").strip()
+        if not org_id:
+            raise ValueError("organization_id is required for agent campaign lists")
         async with transaction(self.db) as conn:
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext($1))",
@@ -2054,9 +2154,8 @@ class LeadService:
             list_id = str(uuid.uuid4())
             now = datetime.now(timezone.utc).isoformat()
             # Ingest-created lists belong to the scraping operator's
-            # organization (API-key identity); the legacy no-identity path
-            # falls back to the default organization. auto_prune=1 marks the
-            # list as silently removable once it falls empty.
+            # organization (API-key identity). auto_prune=1 marks the list as
+            # silently removable once it falls empty.
             await conn.execute(
                 """
                 INSERT INTO campaign_lists
@@ -2078,7 +2177,9 @@ class LeadService:
         their own section. A market can therefore have both an active-agent
         list and a directory list with the same "City, ST" name.
         """
-        org_id = organization_id or DEFAULT_ORG_ID
+        org_id = str(organization_id or "").strip()
+        if not org_id:
+            raise ValueError("organization_id is required for agent directory lists")
         async with transaction(self.db) as conn:
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext($1))",
@@ -2159,7 +2260,9 @@ class LeadService:
         not create a listing lead per card or hit the 30/min listing limit.
         """
         agent_service = AgentService(self.db)
-        org_id = organization_id or DEFAULT_ORG_ID
+        org_id = str(organization_id or "").strip()
+        if not org_id:
+            raise ValueError("organization_id is required for directory agent ingestion")
         source = (data.source or "Homes.com").strip()
         market_city = " ".join((data.market_city or "").split())
         market_state = (data.market_state or "").strip().upper()
@@ -2355,6 +2458,9 @@ class LeadService:
         New scraped agents without a real email are stored with email=NULL and
         email_status='unknown' — no synthetic placeholder is fabricated.
         """
+        org_id = str(organization_id or "").strip()
+        if not org_id:
+            raise ValueError("organization_id is required for scraped agent resolution")
         agent_service = AgentService(self.db)
         direct_key = phone_key(agent_phone)
         broker_key = phone_key(agent_broker_phone)
@@ -2364,34 +2470,34 @@ class LeadService:
         matched_by = None
         if incoming_email:
             existing_agent = await agent_service.get_agent_by_email(
-                incoming_email, include_deleted=True, organization_id=organization_id
+                incoming_email, include_deleted=True, organization_id=org_id
             )
             matched_by = "email" if existing_agent else None
 
         if existing_agent is None and agent_license:
             existing_agent = await agent_service.get_agent_by_license(
-                agent_license, organization_id=organization_id
+                agent_license, organization_id=org_id
             )
             if existing_agent:
                 matched_by = "license"
 
         if existing_agent is None and direct_key:
             existing_agent = await agent_service.get_agent_by_phone(
-                agent_phone or "", organization_id=organization_id
+                agent_phone or "", organization_id=org_id
             )
             if existing_agent:
                 matched_by = "phone"
 
         if existing_agent is None:
             existing_agent = await agent_service.get_scraped_agent_by_name_and_brokerage(
-                agent_name, agent_broker, organization_id=organization_id
+                agent_name, agent_broker, organization_id=org_id
             )
             if existing_agent:
                 matched_by = "name_brokerage"
 
         if existing_agent is None:
             existing_agent = await agent_service.get_scraped_agent_by_name(
-                agent_name, organization_id=organization_id
+                agent_name, organization_id=org_id
             )
             if existing_agent:
                 matched_by = "name"
@@ -2402,19 +2508,19 @@ class LeadService:
         # instead of creating a duplicate.
         if existing_agent is None and agent_license:
             existing_agent = await agent_service.get_agent_by_license(
-                agent_license, include_deleted=True, organization_id=organization_id
+                agent_license, include_deleted=True, organization_id=org_id
             )
             if existing_agent:
                 matched_by = "license_restore"
         if existing_agent is None and direct_key:
             existing_agent = await agent_service.get_agent_by_phone(
-                agent_phone or "", include_deleted=True, organization_id=organization_id
+                agent_phone or "", include_deleted=True, organization_id=org_id
             )
             if existing_agent:
                 matched_by = "phone_restore"
         if existing_agent is None:
             existing_agent = await agent_service.get_scraped_agent_by_name_and_brokerage(
-                agent_name, agent_broker, include_deleted=True, organization_id=organization_id
+                agent_name, agent_broker, include_deleted=True, organization_id=org_id
             )
             if existing_agent:
                 matched_by = "name_brokerage_restore"
@@ -2498,7 +2604,7 @@ class LeadService:
             if updates:
                 try:
                     await agent_service.update_agent(
-                        existing_agent["id"], updates, organization_id=organization_id
+                        existing_agent["id"], updates, organization_id=org_id
                     )
                 except ValueError:
                     # Real email already belongs to another row; keep the
@@ -2508,7 +2614,7 @@ class LeadService:
                     email_filled = False
                     if updates:
                         await agent_service.update_agent(
-                            existing_agent["id"], updates, organization_id=organization_id
+                            existing_agent["id"], updates, organization_id=org_id
                         )
 
             # Directory rediscovery / listing association: never overwrite
@@ -2520,8 +2626,7 @@ class LeadService:
                     self.db,
                     entity_type="agent",
                     entity_id=existing_agent["id"],
-                    organization_id=organization_id
-                    or existing_agent.get("organization_id"),
+                    organization_id=org_id,
                     method=ACQUISITION_LISTING_SCRAPE,
                     source=source or "Zillow",
                     acquired_by_operator_id=actor_operator_id,
@@ -2536,8 +2641,7 @@ class LeadService:
                     entity_type="agent",
                     entity_id=existing_agent["id"],
                     list_id=listing_list_id,
-                    organization_id=organization_id
-                    or existing_agent.get("organization_id"),
+                    organization_id=org_id,
                     actor_operator_id=actor_operator_id,
                     origin="listing_rediscovery",
                 )
@@ -2590,7 +2694,7 @@ class LeadService:
                 "source": source or "Zillow",
                 "is_scraped": 1,
             },
-            organization_id=organization_id or DEFAULT_ORG_ID,
+            organization_id=org_id,
             acquisition_method=ACQUISITION_LISTING_SCRAPE,
             acquisition_source=source or "Zillow",
             acquired_by_operator_id=actor_operator_id,
@@ -2631,6 +2735,7 @@ class LeadService:
         data: WebhookIngestRequest,
         organization_id: Optional[str] = None,
         actor_operator_id: Optional[str] = None,
+        ingest_identity: Optional[dict] = None,
     ) -> dict:
         """
         Ingest a new lead from the bookmarklet webhook.
@@ -2640,10 +2745,79 @@ class LeadService:
         the lead. Returns the lead id plus the agent/lead status flags the
         bookmarklet uses for its "already in database" message.
 
-        organization_id comes from the operator's API-key identity; the
-        legacy no-identity path (deprecated shared secret) passes None and
-        falls back to the default organization.
+        organization_id comes from the authenticated API-key identity and is
+        required; the retired legacy no-identity path can no longer fall back
+        to a default organization.
+
+        Every ingestion-related business mutation (agent create/restore/enrich,
+        campaign-list and membership writes, acquisition evidence, stage
+        history, and lead insert) runs inside one transaction bound to a single
+        connection so a conflict authorization failure rolls all of them back
+        together. The best-effort in-app notification is emitted after commit.
         """
+        org_id = str(organization_id or "").strip()
+        if not org_id:
+            raise ValueError("organization_id is required for ingest webhook leads")
+        async with transaction(self.db) as conn:
+            service = self if conn is self.db else LeadService(conn)
+            result = await service._ingest_webhook_lead_transactional(
+                data,
+                organization_id=org_id,
+                actor_operator_id=actor_operator_id,
+                ingest_identity=ingest_identity,
+            )
+
+        lead_id = result["lead_id"]
+        # In-app notification (best-effort): every active operator in the org
+        # learns a new inbound lead arrived from an external source (the
+        # bookmarklet / ingest webhook). Optional tier — each operator
+        # controls it for themselves; per-recipient dedupe key (lead id)
+        # keeps webhook retries silent. Batch imports do NOT emit here
+        # (bulk_import is a separate path), avoiding notification spam.
+        # Emitted after commit so a best-effort notification failure can never
+        # roll back the committed ingestion transaction.
+        if result["lead_created"]:
+            kanban_stage = (
+                data.kanban_stage
+                if data.kanban_stage == "Agent Listing"
+                else "Ingested"
+            )
+            source = (data.source or data.lead_source or "").strip()
+            if not source:
+                source = "Zillow" if kanban_stage == "Agent Listing" else None
+            lead_source = data.lead_source or source
+            try:
+                from notifications.service import NotificationService
+
+                await NotificationService(self.db).emit(
+                    event_type="lead.ingested",
+                    organization_id=org_id,
+                    title=f"New {lead_source or 'inbound'} lead",
+                    body=(
+                        f"{data.address or 'A new property'} was added from "
+                        f"{lead_source or 'an external source'}."
+                    ),
+                    entity_type="lead",
+                    entity_id=lead_id,
+                    link=f"/leads/{lead_id}",
+                )
+            except Exception:
+                logger.exception(
+                    "lead.ingested notification emit failed for lead %s (best-effort)",
+                    lead_id,
+                )
+
+        return result
+
+    async def _ingest_webhook_lead_transactional(
+        self,
+        data: WebhookIngestRequest,
+        *,
+        organization_id: str,
+        actor_operator_id: Optional[str],
+        ingest_identity: Optional[dict],
+    ) -> dict:
+        org_id = organization_id
         # Only pass kanban_stage if explicitly set to "Agent Listing";
         # otherwise let create_lead default to "Ingested"
         kanban_stage = data.kanban_stage if data.kanban_stage == "Agent Listing" else "Ingested"
@@ -2674,6 +2848,28 @@ class LeadService:
             "kanban_stage": kanban_stage,
         }
 
+        ingest_key = hashlib.sha256(
+            f"{_normalize_address(data.address)}|{data.source_url or ''}".encode()
+        ).hexdigest()
+        existing_ingest = await self._get_ingest_conflict_lead(org_id, ingest_key)
+        if existing_ingest is not None:
+            _ensure_existing_ingest_authorized(existing_ingest, ingest_identity)
+
+        if data.agent_id is not None:
+            # Explicit agent references must resolve to a live, same-org
+            # agent before any ingestion-related mutation. Missing, deleted,
+            # and cross-organization ids share one opaque rejection so another
+            # organization's records are never disclosed.
+            agent_ref = str(data.agent_id).strip()
+            if not agent_ref:
+                raise IngestAgentReferenceError("Invalid agent reference.")
+            referenced_agent = await AgentService(self.db).get_agent_by_id(
+                agent_ref, organization_id=org_id
+            )
+            if referenced_agent is None:
+                raise IngestAgentReferenceError("Invalid agent reference.")
+            lead_data["agent_id"] = referenced_agent["id"]
+
         agent_result = None
         if data.agent_id is None and data.agent_name and (
             data.agent_phone
@@ -2690,22 +2886,18 @@ class LeadService:
                 agent_license=data.agent_license,
                 address=data.address,
                 source=source or "Zillow",
-                organization_id=organization_id,
+                organization_id=org_id,
                 actor_operator_id=actor_operator_id,
             )
             lead_data["agent_id"] = agent_result["agent_id"]
 
         # API-key-authenticated scrapes attribute rows to the operator's
-        # organization; the legacy no-identity path (P1-5) falls back to the
-        # default organization. The ingest key (normalized address + source_url)
+        # organization. The ingest key (normalized address + source_url)
         # makes a re-delivered POST idempotent: it conflicts on the partial
         # unique index and create_lead echoes the existing lead.
-        ingest_key = hashlib.sha256(
-            f"{_normalize_address(data.address)}|{data.source_url or ''}".encode()
-        ).hexdigest()
         lead_id, lead_created = await self.create_lead(
             lead_data,
-            organization_id=organization_id or DEFAULT_ORG_ID,
+            organization_id=org_id,
             ingest_key=ingest_key,
             acquisition_method=ACQUISITION_LISTING_SCRAPE,
             acquisition_source=source or "Zillow",
@@ -2715,40 +2907,15 @@ class LeadService:
                 "source_url": data.source_url,
                 "ingest_key": ingest_key,
             },
+            ingest_identity=ingest_identity,
         )
 
-        # In-app notification (best-effort): every active operator in the org
-        # learns a new inbound lead arrived from an external source (the
-        # bookmarklet / ingest webhook). Optional tier — each operator
-        # controls it for themselves; per-recipient dedupe key (lead id)
-        # keeps webhook retries silent. Batch imports do NOT emit here
-        # (bulk_import is a separate path), avoiding notification spam.
-        if lead_created:
-            try:
-                from notifications.service import NotificationService
-
-                await NotificationService(self.db).emit(
-                    event_type="lead.ingested",
-                    organization_id=organization_id or DEFAULT_ORG_ID,
-                    title=f"New {lead_source or 'inbound'} lead",
-                    body=(
-                        f"{data.address or 'A new property'} was added from "
-                        f"{lead_source or 'an external source'}."
-                    ),
-                    entity_type="lead",
-                    entity_id=lead_id,
-                    link=f"/leads/{lead_id}",
-                )
-            except Exception:
-                logger.exception(
-                    "lead.ingested notification emit failed for lead %s (best-effort)",
-                    lead_id,
-                )
-
+        # In-app notification (best-effort) is emitted by the caller after the
+        # transaction commits so notification failures never roll back ingest.
         return {
             "lead_id": lead_id,
             "lead_created": lead_created,
-            "agent_id": agent_result["agent_id"] if agent_result else data.agent_id,
+            "agent_id": agent_result["agent_id"] if agent_result else lead_data.get("agent_id"),
             "agent_created": bool(agent_result and agent_result["created"]),
             "agent_restored": bool(agent_result and agent_result["restored"]),
             "agent_name": agent_result["agent_name"] if agent_result else None,

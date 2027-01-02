@@ -10,11 +10,20 @@ One content builder per REPORT_CATALOG entry (reports/schemas.py):
                            (ported verbatim from scripts/daily_briefing.py,
                            including the best-effort followup.due in-app
                            notification emission).
-- monthly_financial_summary: month-to-date infrastructure costs (BillingService),
-                           canonical deal activity and actual disposition financials
-                           (PerformanceAnalyticsService), all org-scoped.
+- monthly_financial_summary: previous calendar month's infrastructure costs
+                           (BillingService), canonical deal activity and actual
+                           disposition financials (PerformanceAnalyticsService),
+                           all org-scoped.
 - weekly_team_performance: per-employee canonical activity/results over the
                            trailing 7 days (PerformanceAnalyticsService).
+
+Organization isolation (Phase 5F.1B.4):
+- Report content builders require an explicit, non-empty organization id and
+  constrain every linked lead/agent/buyer/operator to that organization.
+- Live organization eligibility and current explicit subscription settings are
+  revalidated before generation and immediately before delivery.
+- Dry-run performs no provider sends, notifications, delivery timestamp
+  updates or snapshot refreshes.
 
 Delivery is unified on ResendService (mock/log-only mode without an API
 key). Every recipient of an org's subscription gets one email; delivery
@@ -28,17 +37,18 @@ from __future__ import annotations
 
 import html
 import logging
-from datetime import date, datetime, timezone
-from typing import Awaitable, Callable
+from datetime import datetime, timezone
+from typing import Awaitable, Callable, Optional
 
 import asyncpg
 
-from billing.service import BillingService
 from analytics.performance import PerformanceAnalyticsService
-from analytics.periods import resolve_period, safe_timezone
 from analytics.settings import get_analytics_settings
+from billing.service import BillingService
+from core.authorization import require_organization_id
 from notifications.service import NotificationService
 from resend.service import ResendService
+from reports.schedule import delivery_already_recorded, resolve_report_period
 from reports.service import ReportsService
 
 logger = logging.getLogger(__name__)
@@ -60,22 +70,69 @@ async def _get_org_name(db: asyncpg.Connection, org_id: str) -> str:
     return (row["name"] if row and row.get("name") else None) or "Driven By Assets"
 
 
+def _followup_event_subject_and_link(event: dict) -> tuple[str, str]:
+    if event.get("buyer_id"):
+        subject = event.get("buyer_name") or "a buyer"
+        link = f"/buyers?buyer={event.get('buyer_id')}"
+    elif event.get("lead_id"):
+        subject = event.get("lead_address") or event.get("lead_owner") or "a lead"
+        link = "/calendar"
+    else:
+        subject = event.get("agent_name") or "an agent"
+        link = "/calendar"
+    return subject, link
+
+
+def _followup_notification_payload(org_id: str, event: dict, recipient_id: str) -> dict:
+    subject, link = _followup_event_subject_and_link(event)
+    return {
+        "event_type": "followup.due",
+        "organization_id": org_id,
+        "title": "Follow-up due today",
+        "body": (
+            f"A scheduled follow-up with {subject} is due at "
+            f"{str(event.get('event_time') or '')[:16].replace('T', ' ')}."
+        ),
+        "entity_type": "event",
+        "entity_id": event["id"],
+        "recipient_operator_ids": [recipient_id],
+        "link": link,
+    }
+
+
+async def _emit_followup_notification(
+    db: asyncpg.Connection, org_id: str, event: dict, recipient_id: str
+) -> None:
+    try:
+        await NotificationService(db).emit(
+            **_followup_notification_payload(org_id, event, recipient_id)
+        )
+    except Exception as exc:
+        logger.warning(
+            "followup.due emit failed for event %s: %s", event["id"], exc
+        )
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # CONTENT BUILDERS — each returns (subject, html_body)
 # ══════════════════════════════════════════════════════════════════════════════
 
 async def _build_daily_briefing(
-    db: asyncpg.Connection, org_id: str, org_name: str
+    db: asyncpg.Connection,
+    org_id: str,
+    org_name: str,
+    *,
+    now: Optional[datetime] = None,
+    dry_run: bool = False,
+    pending_notifications: Optional[list[dict]] = None,
 ) -> tuple[str, str]:
-    """Today's events table — content-identical to the legacy briefing script."""
-    # UTC "today": persisted event_time is ISO-8601 UTC, so a server-local
-    # date.today() selects the wrong day near the UTC boundary.
-    today_str = datetime.now(timezone.utc).date().isoformat()
-    # Params-list idiom (dashboard/service.py precedent): the semgrep
-    # asyncpg-sqli audit rule taints any method-call-derived value passed as
-    # a bare argument, so the LIKE bound (trusted local date, never user
-    # input) rides inside *params like every other scan-clean query here.
-    params = [today_str + "%", org_id]
+    """Today's events table for one organization in its business timezone."""
+    scoped_org_id = require_organization_id(org_id, context="daily briefing")
+    settings = await get_analytics_settings(db, scoped_org_id)
+    period = resolve_report_period(
+        "daily_briefing", settings.get("timezone"), now=now
+    )
+
     events = await db.fetch(
         """
         SELECT
@@ -90,12 +147,9 @@ async def _build_daily_briefing(
             e.assigned_operator_id,
             -- events.operator_id stores the creator's USERNAME; the
             -- notifications feed keys on operators.id. Resolve the pk so
-            -- followup.due actually delivers — a username in
-            -- recipient_operator_id matched no operator and the notification
-            -- was silently written to nobody.
+            -- followup.due actually delivers, constrained to live eligible
+            -- operators in the same organization.
             op.id AS operator_pk,
-            -- Assignee pk (migration 086): notifications go to the operator
-            -- the appointment is for; creator pk above is the legacy fallback.
             ao.id AS assignee_pk,
             l.address AS lead_address,
             l.owner_name AS lead_owner,
@@ -106,63 +160,66 @@ async def _build_daily_briefing(
             b.phone AS buyer_phone,
             b.email AS buyer_email
         FROM events e
-        LEFT JOIN leads l ON e.lead_id = l.id
-        LEFT JOIN agents a ON e.agent_id = a.id
-        LEFT JOIN buyers b ON e.buyer_id = b.id
-        LEFT JOIN operators op ON op.username = e.operator_id AND op.deleted_at IS NULL
-        LEFT JOIN operators ao ON ao.id = e.assigned_operator_id AND ao.deleted_at IS NULL
-        WHERE e.event_time LIKE $1
+        LEFT JOIN leads l ON e.lead_id = l.id AND l.organization_id = $1
+        LEFT JOIN agents a ON e.agent_id = a.id AND a.organization_id = $1
+        LEFT JOIN buyers b ON e.buyer_id = b.id AND b.organization_id = $1
+        LEFT JOIN operators op ON op.username = e.operator_id
+            AND op.deleted_at IS NULL
+            AND op.organization_id = $1
+            AND op.is_active = 1
+            AND (
+                op.role = 'admin'
+                OR COALESCE(op.training_required, 0) = 0
+                OR (
+                    op.training_qualified_at IS NOT NULL
+                    AND btrim(op.training_qualified_at) <> ''
+                    AND COALESCE(op.training_requalification_required, 0) = 0
+                )
+            )
+        LEFT JOIN operators ao ON ao.id = e.assigned_operator_id
+            AND ao.deleted_at IS NULL
+            AND ao.organization_id = $1
+            AND ao.is_active = 1
+            AND (
+                ao.role = 'admin'
+                OR COALESCE(ao.training_required, 0) = 0
+                OR (
+                    ao.training_qualified_at IS NOT NULL
+                    AND btrim(ao.training_qualified_at) <> ''
+                    AND COALESCE(ao.training_requalification_required, 0) = 0
+                )
+            )
+        WHERE e.organization_id = $1
           AND e.deleted_at IS NULL
+          AND CAST(e.event_time AS TIMESTAMPTZ) >= CAST($2 AS TIMESTAMPTZ)
+          AND CAST(e.event_time AS TIMESTAMPTZ) < CAST($3 AS TIMESTAMPTZ)
+          -- Cross-organization / corrupted entity references are omitted so
+          -- no mismatched linked record can leak into this organization's mail.
+          AND (e.lead_id IS NULL OR l.id IS NOT NULL)
+          AND (e.agent_id IS NULL OR a.id IS NOT NULL)
           -- Soft-deleted buyers are unavailable: their follow-ups stay stored
           -- but are hidden from reminders until the buyer is restored.
-          AND (e.buyer_id IS NULL OR b.deleted_at IS NULL)
-          -- Scoped directly on events.organization_id (the canonical column —
-          -- events/service.py filters it the same way).
-          AND (e.organization_id = $2 OR $2 IS NULL)
+          AND (e.buyer_id IS NULL OR (b.id IS NOT NULL AND b.deleted_at IS NULL))
         ORDER BY e.event_time ASC
         """,
-        *params,
+        scoped_org_id,
+        datetime.fromisoformat(period.start_utc),
+        datetime.fromisoformat(period.end_utc),
     )
 
-    # In-app notifications (best-effort — NotificationService.emit never
-    # raises): each operator with a follow-up or meeting scheduled today gets
-    # a followup.due feed row; per-event dedupe keys keep repeated cron runs
-    # from double-notifying.
-    notifier = NotificationService(db)
+    # In-app notifications for live-eligible same-organization recipients.
     for event in events:
-        # recipient must be operators.id, never the stored username in
-        # e.operator_id. The appointment assignee gets the notification; legacy
-        # unassigned rows (or a deleted assignee) fall back to the creator.
         recipient_id = event.get("assignee_pk") or event.get("operator_pk")
         if not recipient_id or event.get("status") == "Canceled":
             continue
-        if event.get("buyer_id"):
-            subject = event.get("buyer_name") or "a buyer"
-            link = f"/buyers?buyer={event.get('buyer_id')}"
-        elif event.get("lead_id"):
-            subject = event.get("lead_address") or event.get("lead_owner") or "a lead"
-            link = "/calendar"
+        if dry_run:
+            continue
+        if pending_notifications is not None:
+            pending_notifications.append(
+                _followup_notification_payload(scoped_org_id, event, recipient_id)
+            )
         else:
-            subject = event.get("agent_name") or "an agent"
-            link = "/calendar"
-        try:
-            await notifier.emit(
-                event_type="followup.due",
-                organization_id=org_id,
-                title="Follow-up due today",
-                body=(
-                    f"A scheduled follow-up with {subject} is due at "
-                    f"{str(event.get('event_time') or '')[:16].replace('T', ' ')}."
-                ),
-                entity_type="event",
-                entity_id=event["id"],
-                recipient_operator_ids=[recipient_id],
-                link=link,
-            )
-        except Exception as exc:
-            logger.warning(
-                "followup.due emit failed for event %s: %s", event["id"], exc
-            )
+            await _emit_followup_notification(db, scoped_org_id, event, recipient_id)
 
     if events:
         rows_html = ""
@@ -223,7 +280,7 @@ async def _build_daily_briefing(
         </div>
         """
 
-    briefing_date = datetime.now(timezone.utc).date()
+    briefing_date = datetime.fromisoformat(period.start_date).date()
     subject = f"{org_name} Follow-up Briefings: Schedule for {briefing_date.strftime('%b %d, %Y')}"
     html_body = f"""\
 <html>
@@ -238,23 +295,42 @@ async def _build_daily_briefing(
 
 
 async def _build_monthly_financial_summary(
-    db: asyncpg.Connection, org_id: str, org_name: str
+    db: asyncpg.Connection,
+    org_id: str,
+    org_name: str,
+    *,
+    now: Optional[datetime] = None,
+    dry_run: bool = False,
 ) -> tuple[str, str]:
     """
-    Month-to-date financial summary: static + Twilio infrastructure costs
-    (BillingService), canonical acquisition/assignment activity and actual
-    disposition financials for the organization. Purchase price is reported as
+    Previous-calendar-month financial summary: static + (primary organization
+    only) platform Twilio/Meta infrastructure costs (BillingService), plus
+    canonical acquisition/assignment activity and actual disposition
+    financials for the organization. Purchase price is reported as
     acquisition contract value, never as revenue; unknown financial values stay
     unknown. ROI/ROAS is deferred until authoritative campaign costs exist.
     """
-    billing = await BillingService(db).get_summary(org_id)
+    scoped_org_id = require_organization_id(org_id, context="monthly financial summary")
+    settings = await get_analytics_settings(db, scoped_org_id)
+    period = resolve_report_period(
+        "monthly_financial_summary", settings.get("timezone"), now=now
+    )
+
+    billing = await BillingService(db).get_summary(
+        scoped_org_id,
+        period_start=period.start_date,
+        period_end=period.end_date,
+        refresh_snapshots=not dry_run,
+    )
     perf = await PerformanceAnalyticsService(db).get_performance(
-        organization_id=org_id,
+        organization_id=scoped_org_id,
         visible_operator_ids=None,
         selected_operator_id=None,
         is_admin=True,
         is_manager=False,
-        period="this_month",
+        period="custom",
+        start_date=period.start_date,
+        end_date=period.end_date,
         view="company",
         sections={"scorecards"},
     )
@@ -281,15 +357,70 @@ async def _build_monthly_financial_summary(
     assignments_monthly = int(raw.get("assignments_secured") or 0)
     closed_monthly = int(raw.get("deals_closed") or 0)
 
+    def provider_state(prefix: str) -> str:
+        status = billing.get(f"{prefix}_coverage_status")
+        if status:
+            return str(status)
+        configured = bool(billing.get(f"{prefix}_configured", False))
+        if not configured:
+            return "unconfigured"
+        if not bool(billing.get(f"{prefix}_complete", True)):
+            return "missing"
+        if bool(billing.get(f"{prefix}_stale", False)):
+            return "stale"
+        return "complete"
+
+    def platform_cost_display(prefix: str, amount_cents: int) -> str:
+        status = provider_state(prefix)
+        if status == "complete":
+            return _fmt_dollars(amount_cents)
+        if status == "verified_zero":
+            return f"{_fmt_dollars(amount_cents)} (verified zero activity)"
+        if status == "stale":
+            return f"{_fmt_dollars(amount_cents)} (stale - refresh failed)"
+        if status == "missing":
+            return "Unavailable (missing verified coverage)"
+        if status == "unconfigured":
+            if amount_cents != 0:
+                return (
+                    f"{_fmt_dollars(amount_cents)} "
+                    "(unverified cached cost - provider not configured)"
+                )
+            return "Not configured"
+        if status == "not_applicable":
+            return "Not included for this organization"
+        return "Unavailable (missing verified coverage)"
+
+    cost_issues: list[str] = []
+    for prefix, label in (("twilio", "Twilio"), ("meta", "Meta")):
+        status = provider_state(prefix)
+        amount = int(billing.get(f"mtd_{prefix}") or 0)
+        if status in ("complete", "verified_zero", "not_applicable"):
+            continue
+        if status == "stale":
+            cost_issues.append(f"{label} stale")
+        elif status == "missing":
+            cost_issues.append(f"{label} unavailable/missing verified coverage")
+        elif status == "unconfigured":
+            if amount != 0:
+                cost_issues.append(
+                    f"{label} unverified cached cost (provider not configured)"
+                )
+        else:
+            cost_issues.append(f"{label} unavailable")
+    total_display = _fmt_dollars(billing["mtd_total"])
+    if cost_issues:
+        total_display = f"{total_display} ({'; '.join(cost_issues)})"
+
     rows_html = f"""
     <tr style="background: #f5f5f5;"><td><strong>Monthly run rate (projected)</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(billing['monthly_run_rate']))}</td></tr>
-    <tr><td><strong>Month-to-date static costs</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(billing['mtd_static']))}</td></tr>
-    <tr style="background: #f5f5f5;"><td><strong>Month-to-date Twilio usage</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(billing['mtd_twilio']))}</td></tr>
-    <tr><td><strong>Month-to-date Meta ad spend</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(billing['mtd_meta']))}</td></tr>
-    <tr style="background: #f5f5f5;"><td><strong>Month-to-date total costs</strong></td><td style="text-align:right; font-weight:bold;">{html.escape(_fmt_dollars(billing['mtd_total']))}</td></tr>
+    <tr><td><strong>Previous month static costs</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(billing['mtd_static']))}</td></tr>
+    <tr style="background: #f5f5f5;"><td><strong>Previous month Twilio usage</strong></td><td style="text-align:right;">{html.escape(platform_cost_display('twilio', billing['mtd_twilio']))}</td></tr>
+    <tr><td><strong>Previous month Meta ad spend</strong></td><td style="text-align:right;">{html.escape(platform_cost_display('meta', billing['mtd_meta']))}</td></tr>
+    <tr style="background: #f5f5f5;"><td><strong>Previous month total costs</strong></td><td style="text-align:right; font-weight:bold;">{html.escape(total_display)}</td></tr>
     <tr><td><strong>Active expense items</strong></td><td style="text-align:right;">{billing['active_expense_count']}</td></tr>
-    <tr style="background: #f5f5f5;"><td><strong>Offers submitted this month</strong></td><td style="text-align:right;">{offers_monthly}</td></tr>
-    <tr><td><strong>Acquisition contracts secured this month</strong></td><td style="text-align:right;">{contracts_monthly}</td></tr>
+    <tr style="background: #f5f5f5;"><td><strong>Offers submitted last month</strong></td><td style="text-align:right;">{offers_monthly}</td></tr>
+    <tr><td><strong>Acquisition contracts secured last month</strong></td><td style="text-align:right;">{contracts_monthly}</td></tr>
     <tr style="background: #f5f5f5;"><td><strong>Acquisition contract value (purchase price)</strong></td><td style="text-align:right;">{html.escape(_fmt_dollars(acq_value_cents))}</td></tr>
     <tr><td><strong>Assignment agreements secured</strong></td><td style="text-align:right;">{assignments_monthly}</td></tr>
     <tr style="background: #f5f5f5;"><td><strong>Deals closed</strong></td><td style="text-align:right;">{closed_monthly}</td></tr>
@@ -299,21 +430,21 @@ async def _build_monthly_financial_summary(
     <tr style="background: #f5f5f5;"><td><strong>Gross profit (when actual revenue and costs known)</strong></td><td style="text-align:right;">{html.escape(money("deal_gross_profit_cents", "gross_profit_known_count", "gross_profit_unknown_count"))}</td></tr>
     """
 
-    month_label = datetime.now(timezone.utc).strftime("%B %Y")
+    month_label = period.label
     subject = f"{org_name} Financial Summary: {month_label}"
     html_body = f"""\
 <html>
 <head><meta charset="utf-8"></head>
 <body style="font-family: Arial, sans-serif; color: #333; line-height: 1.6;">
 <h2>{html.escape(org_name)} — Financial Summary</h2>
-<p>Your organization's activity and costs for <strong>{month_label}</strong>:</p>
+<p>Your organization's activity and costs for <strong>{html.escape(month_label)}</strong> (previous calendar month):</p>
 <table cellpadding="8" style="border-collapse: collapse; border: 1px solid #ddd; width: 100%; max-width: 600px;">
 <tbody>
 {rows_html}
 </tbody>
 </table>
 <p style="color: #888; font-size: 12px; margin-top: 16px;">
-Acquisition contract value is purchase price, not revenue. Actual assignment fees, funds received, outstanding fees and gross profit are shown only where recorded; unknown values are not coerced to zero. ROI/ROAS is not calculated until authoritative campaign-level costs are available. Twilio and Meta figures come from the last synced usage snapshot.
+Acquisition contract value is purchase price, not revenue. Actual assignment fees, funds received, outstanding fees and gross profit are shown only where recorded; unknown values are not coerced to zero. ROI/ROAS is not calculated until authoritative campaign-level costs are available. Twilio and Meta figures are synchronized for the complete previous calendar month and appear only in the primary Driven By Assets organization's report; verified zero activity, missing coverage, stale refresh failures and unconfigured cached costs are labeled explicitly and totals containing unverified, incomplete or stale provider components are not authoritative for those components.
 </p>
 </body>
 </html>"""
@@ -321,7 +452,12 @@ Acquisition contract value is purchase price, not revenue. Actual assignment fee
 
 
 async def _build_weekly_team_performance(
-    db: asyncpg.Connection, org_id: str, org_name: str
+    db: asyncpg.Connection,
+    org_id: str,
+    org_name: str,
+    *,
+    now: Optional[datetime] = None,
+    dry_run: bool = False,
 ) -> tuple[str, str]:
     """Per-employee canonical activity/results over the trailing 7 days.
 
@@ -329,20 +465,20 @@ async def _build_weekly_team_performance(
     Analytics/Dashboard so equivalent filters reconcile. Employees with
     historical activity remain visible even when inactive.
     """
-    settings = await get_analytics_settings(db, org_id)
-    now_local_period = resolve_period("today", settings.get("timezone"))
-    from datetime import date, timedelta
-    end_day = date.fromisoformat(now_local_period.end_date)
-    start_day = end_day - timedelta(days=6)
+    scoped_org_id = require_organization_id(org_id, context="weekly team performance")
+    settings = await get_analytics_settings(db, scoped_org_id)
+    period = resolve_report_period(
+        "weekly_team_performance", settings.get("timezone"), now=now
+    )
     perf = await PerformanceAnalyticsService(db).get_performance(
-        organization_id=org_id,
+        organization_id=scoped_org_id,
         visible_operator_ids=None,
         selected_operator_id=None,
         is_admin=True,
         is_manager=False,
         period="custom",
-        start_date=start_day.isoformat(),
-        end_date=end_day.isoformat(),
+        start_date=period.start_date,
+        end_date=period.end_date,
         view="team",
         sections={"scorecards"},
     )
@@ -411,14 +547,17 @@ async def _build_weekly_team_performance(
         </div>
         """
 
-    period = perf["period"]
-    subject = f"{org_name} Team Performance: {period['start_date']} – {period['end_date']}"
+    display_period = perf.get("period") or {
+        "start_date": period.start_date,
+        "end_date": period.end_date,
+    }
+    subject = f"{org_name} Team Performance: {display_period['start_date']} – {display_period['end_date']}"
     html_body = f"""\
 <html>
 <head><meta charset="utf-8"></head>
 <body style="font-family: Arial, sans-serif; color: #333; line-height: 1.5;">
 <h2>{html.escape(org_name)} — Team Performance</h2>
-<p>Per-employee activity for the last 7 days ({html.escape(period['start_date'])} to {html.escape(period['end_date'])}, {html.escape(settings.get('timezone', 'America/New_York'))}):</p>
+<p>Per-employee activity for the last 7 days ({html.escape(display_period['start_date'])} to {html.escape(display_period['end_date'])}, {html.escape(settings.get('timezone', 'America/New_York'))}):</p>
 {content_html}
 <p style="color: #888; font-size: 12px; margin-top: 12px;">Definitions match the canonical Performance metric registry; technical failures and uncertain dispatches are excluded from valid attempts.</p>
 </body>
@@ -437,46 +576,165 @@ _CONTENT_BUILDERS: dict[str, Callable[..., Awaitable[tuple[str, str]]]] = {
 # DISPATCH
 # ══════════════════════════════════════════════════════════════════════════════
 
-async def dispatch_report(report_type: str, db: asyncpg.Connection) -> dict:
+async def dispatch_report(
+    report_type: str,
+    db: asyncpg.Connection,
+    *,
+    organization_id: Optional[str] = None,
+    dry_run: bool = False,
+    now: Optional[datetime] = None,
+) -> dict:
     """
-    Fan out one report type to every enabled subscription.
+    Fan out one report type to enabled explicit organization subscriptions.
 
     Runs inside a caller-provided connection (scripts/run_report.py opens it
-    via get_db_context). Per org: build content once, send one email per
-    recipient via ResendService, then stamp last_sent_at when at least one
-    send succeeded. Failures are logged and never abort other recipients or
-    orgs — the cron must be resilient to individual delivery errors.
+    via get_db_context). `organization_id=None` is the scheduled system-wide
+    fan-out across all eligible organizations; an explicit organization_id
+    targets one organization (manual runner requirement). Per org: revalidate
+    live eligibility and current subscription before generation, suppress an
+    already-delivered reporting period, build content, revalidate again
+    immediately before delivery, send one email per recipient, then stamp
+    last_sent_at when at least one send succeeded. Dry-run performs no sends,
+    notifications, timestamp updates or snapshot refreshes.
 
     Returns a per-run summary dict for logging.
     """
-    builder = _CONTENT_BUILDERS.get(report_type)
-    if builder is None:
-        logger.warning("dispatch_report: unregistered report_type %r", report_type)
-        return {"report_type": report_type, "orgs_processed": 0, "emails_sent": 0, "failures": []}
-
-    service = ReportsService(db)
-    subscribers = await service.get_subscribers(report_type)
-
     summary = {
         "report_type": report_type,
         "orgs_processed": 0,
+        "orgs_skipped": 0,
         "emails_sent": 0,
+        "emails_would_send": 0,
+        "emails_skipped_unauthorized": 0,
+        "notifications_skipped_unauthorized": 0,
         "failures": [],
+        "dry_run": dry_run,
     }
-    resend = ResendService()
+    builder = _CONTENT_BUILDERS.get(report_type)
+    if builder is None:
+        logger.warning("dispatch_report: unregistered report_type %r", report_type)
+        return summary
+
+    if organization_id is not None:
+        organization_id = require_organization_id(
+            organization_id, context="manual report execution"
+        )
+
+    service = ReportsService(db)
+    subscribers = await service.get_subscribers(
+        report_type, organization_id=organization_id
+    )
+    resend = None
 
     for sub in subscribers:
-        org_id = sub["organization_id"]
+        org_id = require_organization_id(
+            sub.get("organization_id"), context="report delivery"
+        )
         try:
+            # Revalidate live eligibility and current explicit subscription
+            # before generation.
+            initial = await service.resolve_delivery(org_id, report_type)
+            if initial is None:
+                summary["orgs_skipped"] += 1
+                continue
+
+            settings = await get_analytics_settings(db, org_id)
+            if delivery_already_recorded(
+                initial.get("last_sent_at"),
+                report_type,
+                settings.get("timezone"),
+                now=now,
+            ):
+                summary["orgs_skipped"] += 1
+                continue
+
             org_name = await _get_org_name(db, org_id)
-            subject, html_body = await builder(db, org_id, org_name)
+            pending_notifications: Optional[list[dict]] = [] if report_type == "daily_briefing" else None
+            if report_type == "daily_briefing":
+                subject, html_body = await builder(
+                    db, org_id, org_name,
+                    now=now, dry_run=dry_run,
+                    pending_notifications=pending_notifications,
+                )
+            else:
+                subject, html_body = await builder(
+                    db, org_id, org_name, now=now, dry_run=dry_run
+                )
         except Exception as exc:
             logger.exception("Report %s: content build failed for org %s", report_type, org_id)
             summary["failures"].append({"organization_id": org_id, "error": str(exc)})
             continue
 
+        # Revalidate organization eligibility and current subscription
+        # immediately before delivery; delivery uses the fresh recipient list.
+        delivery = await service.resolve_delivery(org_id, report_type)
+        if delivery is None:
+            summary["orgs_skipped"] += 1
+            continue
+        if delivery_already_recorded(
+            delivery.get("last_sent_at"),
+            report_type,
+            settings.get("timezone"),
+            now=now,
+        ):
+            summary["orgs_skipped"] += 1
+            continue
+
+        recipients = delivery["recipients"]
+
+        if dry_run:
+            summary["emails_would_send"] += len(recipients)
+            summary["orgs_processed"] += 1
+            continue
+
+        if pending_notifications:
+            for payload in pending_notifications:
+                live_subscription = await service.resolve_delivery(org_id, report_type)
+                if live_subscription is None or set(live_subscription.get("recipients") or []) != set(recipients):
+                    summary["notifications_skipped_unauthorized"] += 1
+                    break
+                payload_org = payload.get("organization_id")
+                if payload_org != org_id:
+                    summary["notifications_skipped_unauthorized"] += 1
+                    continue
+                eligible_ids = []
+                for recipient_id in payload.get("recipient_operator_ids") or []:
+                    if await service.is_live_eligible_notification_recipient(
+                        org_id, recipient_id
+                    ):
+                        eligible_ids.append(recipient_id)
+                if not eligible_ids:
+                    summary["notifications_skipped_unauthorized"] += 1
+                    continue
+                validated_payload = {
+                    **payload,
+                    "recipient_operator_ids": eligible_ids,
+                }
+                try:
+                    await NotificationService(db).emit(**validated_payload)
+                except Exception as exc:
+                    logger.warning(
+                        "followup.due emit failed for event %s: %s",
+                        payload.get("entity_id"), exc,
+                    )
+
+        if resend is None:
+            resend = ResendService()
+
         sent = 0
-        for email in sub["recipients"]:
+        planned_recipients = list(recipients)
+        planned_set = set(planned_recipients)
+        for email in planned_recipients:
+            # Revalidate live organization eligibility and current
+            # subscription/recipient membership immediately before each send.
+            fresh_delivery = await service.resolve_delivery(org_id, report_type)
+            if fresh_delivery is None:
+                summary["emails_skipped_unauthorized"] += 1
+                break
+            fresh_recipients = fresh_delivery.get("recipients") or []
+            if set(fresh_recipients) != planned_set or email not in fresh_recipients:
+                summary["emails_skipped_unauthorized"] += 1
+                break
             # Internal report mail: validate the internal address only; it is
             # not marketing outreach to a lead/buyer and is not subject to
             # recipient marketing suppression.
@@ -499,6 +757,16 @@ async def dispatch_report(report_type: str, db: asyncpg.Connection) -> dict:
                     "error": decision.detail,
                 })
                 continue
+            # Revalidate one last time immediately before the provider call
+            # (eligibility evaluation may itself yield).
+            final_delivery = await service.resolve_delivery(org_id, report_type)
+            if (
+                final_delivery is None
+                or set(final_delivery.get("recipients") or []) != planned_set
+                or email not in (final_delivery.get("recipients") or [])
+            ):
+                summary["emails_skipped_unauthorized"] += 1
+                break
             try:
                 await resend.send_html(
                     to_email=email,
@@ -514,7 +782,8 @@ async def dispatch_report(report_type: str, db: asyncpg.Connection) -> dict:
 
         if sent > 0:
             try:
-                await service.record_sent(org_id, report_type)
+                recorded_at = (now or datetime.now(timezone.utc)).isoformat()
+                await service.record_sent(org_id, report_type, sent_at=recorded_at)
             except Exception as exc:
                 logger.exception("Report %s: record_sent failed for org %s", report_type, org_id)
 

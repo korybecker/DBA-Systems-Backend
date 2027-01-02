@@ -9,7 +9,7 @@ responses. All SQL, external API calls, and data transformations live in
 leads/service.py. Shared dependencies come from core/.
 
 Based on SYSTEM_DESIGN.md contracts:
-- POST /api/webhook/ingest (API-key authenticated; legacy shared-secret deprecated)
+- POST /api/webhook/ingest (API-key authenticated, required)
 - POST /api/leads/import (Protected, bulk CSV import)
 - GET /api/leads (Protected)
 - GET /api/leads/{id} (Protected)
@@ -25,23 +25,27 @@ Updated for Off-Market & Campaign List architecture.
 
 from __future__ import annotations
 
-import hmac
 import logging
 import math
-import os
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status, Request, Query
 from fastapi.responses import Response, StreamingResponse
 
-from apikeys.service import ApiKeysService
-from core.deps import get_db, get_current_user, get_scoped_operator_ids, require_prospect_access
+from apikeys.service import ApiKeysService, KEY_PREFIX
+from core.deps import (
+    get_db,
+    get_current_user,
+    get_scoped_operator_ids,
+    require_prospect_access,
+)
 from core.errors import problem as create_problem_detail
-from core.models import BulkActionRequest, DEFAULT_ORG_ID, resolve_inbound_organization_id
+from core.models import BulkActionRequest, resolve_inbound_organization_id
 from core.ratelimit import rate_limit
 from core.storage import KeyNotFoundError, get_ad_storage
 from facebook_leads.ad_creatives import resolve_ad_creative
 from facebook_leads.schemas import FACEBOOK_SOURCE
+from leads.constants import ACQUISITION_TRACK_AGENT
 from leads.schemas import (
     WebhookIngestRequest,
     WebhookIngestResponse,
@@ -62,7 +66,13 @@ from leads.schemas import (
     ImportStatusResponse,
     VALID_KANBAN_STAGES,
 )
-from leads.service import LeadService
+from leads.service import (
+    IngestAgentReferenceError,
+    IngestExistingDomainError,
+    LeadService,
+    ingest_track_authorized,
+    ingest_webhook_acquisition_track,
+)
 from agents.schemas import (
     BulkOwnershipUpdateRequest as LeadBulkAssignmentRequest,
     BulkOwnershipUpdateResponse,
@@ -90,80 +100,95 @@ logger = logging.getLogger(__name__)
 # The public ingest webhook keeps its own API-key gate (ingest_identity).
 
 
-async def verify_ingest_secret(request: Request) -> None:
-    """
-    P1-3: shared-secret gate for the public ingest webhook.
-
-    DEPRECATED: superseded by per-operator API keys (see ingest_identity).
-    Retained for one release so legacy bookmarklets keep working during the
-    transition. When INGEST_WEBHOOK_SECRET is configured, requests must carry
-    it in the X-Ingest-Secret header. When the env var is not configured, the
-    check is skipped with a warning.
-    """
-    expected = os.getenv("INGEST_WEBHOOK_SECRET")
-    if not expected:
-        logger.warning(
-            "INGEST_WEBHOOK_SECRET not set — ingest webhook is unauthenticated. "
-            "Configure it and update the bookmarklet."
-        )
-        return
-
-    provided = request.headers.get("x-ingest-secret", "")
-    if not hmac.compare_digest(provided, expected):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=create_problem_detail(
-                status_code=403,
-                error_type="https://dba-system.example.com/errors/forbidden",
-                title="Forbidden",
-                detail="Invalid ingest webhook secret.",
-                instance=request.url.path,
-            ),
-        )
-
-
-async def ingest_identity(request: Request) -> Optional[dict]:
-    """
-    Authentication gate for the ingest webhook.
-
-    Primary path: a per-operator API key in `Authorization: Bearer dba_...`
-    (created in Settings → API Keys). The key authenticates the operator and
-    scopes the request to ingest only; the returned identity lets the service
-    attribute scraped rows to the operator's organization.
-
-    Legacy path (deprecated): the X-Ingest-Secret shared secret, or — while
-    INGEST_WEBHOOK_SECRET is unset — no credential at all. Both legacy forms
-    return None (no operator identity) so rows fall back to the default
-    organization. A `dba_`-prefixed bearer token that fails validation is a
-    hard 401, never a silent downgrade to the legacy path.
-    """
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer dba_"):
-        raw_key = auth_header.removeprefix("Bearer ").strip()
-        service = ApiKeysService(get_db(request))
-        identity = await service.authenticate_ingest_key(raw_key)
-        if identity is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=create_problem_detail(
-                    status_code=401,
-                    error_type="https://dba-system.example.com/errors/auth-failed",
-                    title="Authentication Failed",
-                    detail="Invalid, revoked, or expired API key.",
-                    instance=request.url.path,
-                ),
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-        return identity
-
-    # Legacy path — no operator identity available.
-    await verify_ingest_secret(request)
-    logger.warning(
-        "Ingest webhook called without an operator API key (legacy path) — "
-        "rows will be attributed to the default organization. Create a key in "
-        "Settings → API Keys and update the bookmarklet."
+def _ingest_auth_failed(request: Request) -> HTTPException:
+    """Single generic 401 for every ingest authentication failure (no oracle)."""
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=create_problem_detail(
+            status_code=401,
+            error_type="https://dba-system.example.com/errors/auth-failed",
+            title="Authentication Failed",
+            detail="Invalid, revoked, or expired API key.",
+            instance=request.url.path,
+        ),
+        headers={"WWW-Authenticate": "Bearer"},
     )
-    return None
+
+
+async def ingest_identity(request: Request) -> dict:
+    """
+    Authentication gate for the ingest webhook (Phase 5F.1B.2).
+
+    Requires a per-operator API key in `Authorization: Bearer dba_...`
+    (created in Settings → API Keys). The key authenticates the operator and
+    scopes the request to ingest only; the returned identity supplies the
+    server-side organization and operator attribution.
+
+    Legacy unauthenticated and X-Ingest-Secret shared-secret requests are
+    retired: missing, malformed, invalid, revoked, deactivated, wrong-scope,
+    demo, or training-restricted credentials all fail closed with the same
+    generic 401 before any database mutation.
+    """
+    auth_header = request.headers.get("Authorization", "") or ""
+    scheme, _, raw_key = auth_header.partition(" ")
+    raw_key = raw_key.strip()
+    if scheme.lower() != "bearer" or not raw_key.startswith(KEY_PREFIX):
+        raise _ingest_auth_failed(request)
+
+    service = ApiKeysService(get_db(request))
+    identity = await service.authenticate_ingest_key(raw_key)
+    if identity is None:
+        raise _ingest_auth_failed(request)
+    return identity
+
+
+def _require_ingest_identity(request: Request, identity: object) -> tuple[str, Optional[str]]:
+    """
+    Resolve server-side organization/operator attribution for an ingest
+    request. Direct handler calls that bypass FastAPI DI receive the
+    `Depends` sentinel instead of an identity dict; reject those rather than
+    falling back to a default organization.
+    """
+    if not isinstance(identity, dict):
+        raise _ingest_auth_failed(request)
+    organization_id = str(identity.get("organization_id") or "").strip()
+    if not organization_id:
+        raise _ingest_auth_failed(request)
+    return organization_id, identity.get("operator_id")
+
+
+def _raise_ingest_domain_forbidden(
+    request: Request, acquisition_track: str
+) -> None:
+    scope_label = (
+        "agent" if acquisition_track == ACQUISITION_TRACK_AGENT else "prospect"
+    )
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=create_problem_detail(
+            status_code=403,
+            error_type="https://dba-system.example.com/errors/forbidden",
+            title="Forbidden",
+            detail=(
+                f"You do not have {scope_label} dialer access. "
+                "Contact your administrator."
+            ),
+            instance=request.url.path,
+        ),
+    )
+
+
+def _require_ingest_domain(
+    request: Request, identity: dict, acquisition_track: str
+) -> None:
+    """Enforce live departmental authorization for the payload's acquisition track.
+
+    Bookmarklet listing ingestion is agent-domain; seller-domain payloads
+    require live prospect-domain access so an agent-only credential cannot
+    create seller records. Runs before any service/business-data mutation.
+    """
+    if not ingest_track_authorized(identity, acquisition_track):
+        _raise_ingest_domain_forbidden(request, acquisition_track)
 
 
 # ==============================================================================
@@ -180,41 +205,53 @@ async def ingest_identity(request: Request) -> Optional[dict]:
 async def ingest_lead(
     request: Request,
     data: WebhookIngestRequest,
-    # Operator API key (primary) or legacy shared secret (deprecated) +
-    # P1-7 flood throttle.
-    identity: Optional[dict] = Depends(ingest_identity),
+    # Operator API key (canonical, required) + P1-7 flood throttle.
+    identity: dict = Depends(ingest_identity),
     _limited: None = Depends(rate_limit("webhook-ingest", 30, 60)),
 ):
     """
     POST /api/webhook/ingest
 
     Ingests a new lead from the listing-scraper bookmarklet (Zillow,
-    Realtor.com, Homes.com, Trulia). Authenticated by a per-operator API key
-    (`Authorization: Bearer dba_...`); the legacy X-Ingest-Secret shared-secret
-    path is deprecated but still accepted during the transition. The lead is
+    Realtor.com, Homes.com, Trulia). Authenticated only by a per-operator
+    API key (`Authorization: Bearer dba_...`); the legacy X-Ingest-Secret
+    shared-secret and unauthenticated paths are retired. The lead is
     placed in 'Ingested' stage by default; scraped listings arrive as
     'Agent Listing'.
 
     Per SYSTEM_DESIGN.md Section 3.2:
     - Request: WebhookIngestRequest with source_url (nullable), address, listed_price (nullable), etc.
     - Response 201 Created with lead_id + agent/lead status flags
-    - Response 401 when a `dba_` API key is presented but invalid/revoked
-    - Response 403 when the legacy ingest secret is configured but missing/invalid
+    - Response 401 for missing, malformed, invalid, revoked, or insufficiently scoped API keys
     - Response 422 for validation errors
     - Response 429 when the per-IP rate limit is exceeded
     """
-    # Direct handler calls in tests bypass FastAPI DI, so the dependency
-    # sentinel arrives instead of an identity dict — normalize to None.
-    if not isinstance(identity, dict):
-        identity = None
-    organization_id = identity.get("organization_id") if identity else None
+    organization_id, actor_operator_id = _require_ingest_identity(request, identity)
+    _require_ingest_domain(
+        request, identity, ingest_webhook_acquisition_track(data)
+    )
 
     service = LeadService(get_db(request))
-    result = await service.ingest_webhook_lead(
-        data,
-        organization_id=organization_id,
-        actor_operator_id=identity.get("operator_id") if identity else None,
-    )
+    try:
+        result = await service.ingest_webhook_lead(
+            data,
+            organization_id=organization_id,
+            actor_operator_id=actor_operator_id,
+            ingest_identity=identity,
+        )
+    except IngestExistingDomainError as exc:
+        _raise_ingest_domain_forbidden(request, exc.acquisition_track)
+    except IngestAgentReferenceError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=create_problem_detail(
+                status_code=400,
+                error_type="https://dba-system.example.com/errors/invalid-agent-reference",
+                title="Invalid Agent Reference",
+                detail="The referenced agent is not available in this organization.",
+                instance=request.url.path,
+            ),
+        )
     return WebhookIngestResponse(**result)
 
 
@@ -232,17 +269,15 @@ async def ingest_lead(
 async def ingest_directory_agents(
     request: Request,
     data: DirectoryAgentsIngestRequest,
-    identity: Optional[dict] = Depends(ingest_identity),
+    identity: dict = Depends(ingest_identity),
     _limited: None = Depends(rate_limit("directory-agent-ingest", 20, 60)),
 ):
-    if not isinstance(identity, dict):
-        identity = None
-    organization_id = identity.get("organization_id") if identity else None
+    organization_id, actor_operator_id = _require_ingest_identity(request, identity)
     service = LeadService(get_db(request))
     result = await service.ingest_directory_agents(
         data,
         organization_id=organization_id,
-        actor_operator_id=identity.get("operator_id") if identity else None,
+        actor_operator_id=actor_operator_id,
     )
     return DirectoryAgentsIngestResponse(**result)
 

@@ -1,11 +1,11 @@
 """
 End-to-end HTTP tests for the Phase 5A multi-tenant + list-claiming surface.
 
-Mounts the real routers (auth, organizations, lists, admin, prospects) on a
-minimal FastAPI app backed by an in-memory asyncpg stand-in, then exercises
-the full request/response contracts with FastAPI's TestClient:
+Mounts the real routers (auth, lists, admin, prospects) on a minimal FastAPI
+app backed by an in-memory asyncpg stand-in, then exercises the full
+request/response contracts with FastAPI's TestClient:
 
-  1. Public org signup -> 201 with is_approved = False (PoC global lock)
+  1. Public org signup endpoint is absent -> 404 with no records created
   2. Login into an unapproved org -> 403 "Organization pending activation"
   3. Login with valid credentials into an approved org -> 200 JWT
   4. Cold caller claims two lists -> 200; third claim -> 409 limit message
@@ -43,7 +43,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from auth.router import router as auth_router
-from organizations.router import router as org_router
 from lists.router import router as lists_router
 from admin.router import router as admin_router
 from prospects.router import router as prospects_router
@@ -246,11 +245,6 @@ class MockDB:
         q = " ".join(query.split())
         if "SELECT COUNT(*) FROM campaign_lists WHERE claimed_by_user_id" in q:
             return sum(1 for l in self.lists.values() if l.get("claimed_by_user_id") == params[0])
-        if "SELECT id FROM organizations WHERE LOWER(name)" in q:
-            for org in self.organizations.values():
-                if org["name"].lower() == (params[0] or "").lower():
-                    return org["id"]
-            return None
         if "SELECT id FROM operators" in q and "LOWER(username)" in q:
             for op in self.operators.values():
                 if op["deleted_at"] is None and (
@@ -342,40 +336,20 @@ class MockDB:
 
     async def execute(self, query, *params):
         q = " ".join(query.split())
-        if q.startswith("INSERT INTO organizations"):
-            # Service SQL inlines is_approved = 0: params are (id, name, created_at)
-            self.organizations[params[0]] = {
-                "id": params[0], "name": params[1], "is_approved": 0,
-                "created_at": str(params[2]),
-            }
-            return "INSERT 0 1"
         if q.startswith("INSERT INTO operators"):
-            if len(params) == 8:
-                # organizations.service: role/is_active/scopes inlined in SQL
-                # params: id, username, password_hash, created_at, email, first, last, org_id
-                self.operators[params[0]] = {
-                    "id": params[0], "username": params[1], "password_hash": params[2],
-                    "created_at": str(params[3]), "deleted_at": None,
-                    "email": params[4], "first_name": params[5], "last_name": params[6],
-                    "role": "admin", "organization_id": params[7], "is_active": 1,
-                    "prospect_dialer_access": 1, "agent_dialer_access": 1,
-                    "buyer_dialer_access": 1,
-                    "receives_inbound_calls": 1,
-                }
-            else:
-                # admin.service: params id, username, password_hash, created_at,
-                # email, first, last, role, org_id, prospect_access, agent_access,
-                # manager_id, buyer_access
-                self.operators[params[0]] = {
-                    "id": params[0], "username": params[1], "password_hash": params[2],
-                    "created_at": str(params[3]), "deleted_at": None,
-                    "email": params[4], "first_name": params[5], "last_name": params[6],
-                    "role": params[7], "organization_id": params[8], "is_active": 1,
-                    "prospect_dialer_access": params[9], "agent_dialer_access": params[10],
-                    "receives_inbound_calls": 1,
-                    "manager_id": params[11] if len(params) > 11 else None,
-                    "buyer_dialer_access": params[12] if len(params) > 12 else 0,
-                }
+            # admin.service: params id, username, password_hash, created_at,
+            # email, first, last, role, org_id, prospect_access, agent_access,
+            # manager_id, buyer_access
+            self.operators[params[0]] = {
+                "id": params[0], "username": params[1], "password_hash": params[2],
+                "created_at": str(params[3]), "deleted_at": None,
+                "email": params[4], "first_name": params[5], "last_name": params[6],
+                "role": params[7], "organization_id": params[8], "is_active": 1,
+                "prospect_dialer_access": params[9], "agent_dialer_access": params[10],
+                "receives_inbound_calls": 1,
+                "manager_id": params[11] if len(params) > 11 else None,
+                "buyer_dialer_access": params[12] if len(params) > 12 else 0,
+            }
             return "INSERT 0 1"
         if q.startswith("INSERT INTO admin_audit_log"):
             # params: id, org_id, actor_id, actor_username, target_id,
@@ -459,7 +433,6 @@ class MockDB:
 def make_client(db: MockDB) -> TestClient:
     app = FastAPI()
     app.include_router(auth_router)
-    app.include_router(org_router)
     app.include_router(lists_router)
     app.include_router(admin_router)
     app.include_router(prospects_router)
@@ -475,18 +448,25 @@ def _scenario():
     db = MockDB()
     client = make_client(db)
 
-    # 1. Public org signup -> PoC-locked
+    # 1. Public org signup endpoint is removed -> 404 with no records created.
+    org_count = len(db.organizations)
+    operator_count = len(db.operators)
     r = client.post("/api/organizations/signup", json={
         "organization_name": "Example Organization",
         "first_name": "New", "last_name": "Admin",
         "email": "new@example.com", "password": "Password123!",
     })
-    assert r.status_code == 201, r.text
-    body = r.json()
-    assert body["is_approved"] is False
-    assert body["organization_name"] == "Example Organization"
+    assert r.status_code == 404, r.text
+    assert len(db.organizations) == org_count
+    assert len(db.operators) == operator_count
 
-    # 2. Login into the unapproved org -> 403 org-pending
+    # 2. Login into an unapproved org -> 403 org-pending (PoC global lock)
+    db.add_org("org-pending-example", "Example Organization", approved=0)
+    db.add_operator(
+        "pending-admin", "new@example.com", "Password123!", role="admin",
+        org_id="org-pending-example", first_name="New", last_name="Admin",
+        email="new@example.com",
+    )
     r = client.post("/api/auth/login", json={"username": "new@example.com", "password": "Password123!"})
     assert r.status_code == 403, r.text
     assert r.json()["detail"]["code"] == "ORG_PENDING"

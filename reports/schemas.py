@@ -11,11 +11,16 @@ here (plus a content builder in reports/tasks.py) — no schema migration
 required (documents/router.py VALID_TEMPLATE_KEYS precedent; the
 report_subscriptions table deliberately has no CHECK constraint).
 
+Schedules are fixed per report type (Phase 5F.1B.4): administrators manage
+recipients and enable/disable, not cadence. Existing historical rows with a
+different stored schedule are reported as incompatible for reconciliation and
+are never silently rewritten on read.
+
 Vocabulary rule: every report_type dispatched anywhere (cron runner,
 manual dispatch) must exist here or ReportsService rejects it.
 
 Refs: AGENTS.md reporting design (per-org admin-configurable recipients,
-global-default-shadowed-by-org-overlay rows, Resend delivery).
+explicit per-organization subscriptions, Resend delivery).
 """
 
 from __future__ import annotations
@@ -23,38 +28,40 @@ from __future__ import annotations
 import re
 from typing import Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
-# Schedule vocabulary — validated app-layer (no DB CHECK), mirrors the
-# report_subscriptions.schedule column values.
+# Fixed schedule vocabulary — validated app-layer (no DB CHECK), mirrors the
+# report_subscriptions.schedule column values. Each catalog entry allows
+# exactly one fixed schedule.
 VALID_SCHEDULES = ("daily", "weekly", "monthly")
 
 # Report-type registry: report_type -> {label, description,
-# default_schedule, allowed_schedules}. Keep in sync with the content
-# builders in reports/tasks.py and the frontend constants in
-# frontend/src/hooks/useReportSettings.ts.
+# default_schedule (fixed), allowed_schedules, schedule_description}. Keep in
+# sync with the content builders in reports/tasks.py and the frontend report
+# settings presenter.
 REPORT_CATALOG: dict[str, dict[str, object]] = {
     "daily_briefing": {
-        # Frequency-neutral name: the delivery schedule is a per-org setting
-        # independent of the type name (a briefing can run weekly/monthly).
         "label": "Follow-up Briefings",
         "description": "Today's scheduled follow-ups and agent meetings.",
         "default_schedule": "daily",
-        "allowed_schedules": ("daily", "weekly", "monthly"),
+        "allowed_schedules": ("daily",),
+        "schedule_description": "Every morning",
     },
     "monthly_financial_summary": {
         "label": "Financial Summary",
-        "description": "Month-to-date infrastructure costs, Twilio and Meta ad spend, and deal activity.",
+        "description": "Previous calendar month's infrastructure costs, Twilio and Meta spend, and deal activity.",
         "default_schedule": "monthly",
         "allowed_schedules": ("monthly",),
+        "schedule_description": "First day of each month (covers the previous calendar month)",
     },
     "weekly_team_performance": {
         "label": "Team Performance",
         "description": "Per-operator dials (including buyer-dial breakdown), talk time, leads claimed, and conversions.",
         "default_schedule": "weekly",
-        "allowed_schedules": ("weekly", "monthly"),
+        "allowed_schedules": ("weekly",),
+        "schedule_description": "Every Monday",
     },
 }
 
@@ -63,12 +70,11 @@ class ReportSubscriptionUpdateRequest(BaseModel):
     """Request body for PATCH /api/admin/report-settings/{report_type}."""
     recipients: list[str] = Field(
         ...,
-        min_length=1,
-        description="Recipient email addresses for this report (1–50)",
+        description="Recipient email addresses for this report (0–50). Empty is allowed only while disabled.",
     )
-    schedule: str = Field(
-        "daily",
-        description="Delivery cadence: daily, weekly, or monthly",
+    schedule: Optional[str] = Field(
+        None,
+        description="Optional fixed schedule confirmation; must match the report type's fixed schedule.",
     )
     enabled: bool = Field(True, description="Whether dispatch is active")
 
@@ -88,23 +94,36 @@ class ReportSubscriptionUpdateRequest(BaseModel):
 
     @field_validator("schedule")
     @classmethod
-    def _validate_schedule(cls, v: str) -> str:
+    def _validate_schedule(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
         if v not in VALID_SCHEDULES:
             raise ValueError(
                 f"Invalid schedule '{v}' — must be one of {', '.join(VALID_SCHEDULES)}."
             )
         return v
 
+    @model_validator(mode="after")
+    def _require_recipients_when_enabled(self):
+        if self.enabled and not self.recipients:
+            raise ValueError(
+                "At least one recipient is required when the report is enabled."
+            )
+        return self
+
 
 class ReportSubscriptionResponse(BaseModel):
-    """One report-type row: resolved org subscription merged with the global default."""
+    """One report-type row: the organization's explicit subscription (if any)."""
     report_type: str
     label: str
     description: str
     default_schedule: str
     allowed_schedules: list[str]
+    schedule_description: str = ""
     recipients: list[str]
     schedule: str
+    stored_schedule: Optional[str] = None
+    schedule_incompatible: bool = False
     enabled: bool
     is_org_override: bool = False
     last_sent_at: Optional[str] = None

@@ -1064,9 +1064,12 @@ def test_daily_briefing_includes_buyer_followups(monkeypatch):
     from reports import tasks as report_tasks
 
     class BriefingFakeDB:
+        async def fetchrow(self, query, *params):
+            return None
+
         async def fetch(self, query, *params):
             assert "LEFT JOIN buyers b" in query
-            assert "(e.buyer_id IS NULL OR b.deleted_at IS NULL)" in query
+            assert "(e.buyer_id IS NULL OR (b.id IS NOT NULL AND b.deleted_at IS NULL))" in query
             assert "b.full_name AS buyer_name" in query
             return [{
                 "id": "evt-buyer",

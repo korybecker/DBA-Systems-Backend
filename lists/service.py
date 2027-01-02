@@ -30,6 +30,7 @@ from typing import Optional
 import asyncpg
 
 from core.deps import ROLE_ADMIN
+from core.demo import shared_org_visible
 from core.feature_flags import inventory_allocation_enabled
 from core.models import DEFAULT_ORG_ID
 from db.system_lists import SYSTEM_LIST_IDS_SET
@@ -124,11 +125,14 @@ class ListClaimService:
         """
         P1-5: a list owned by another organization is invisible (reported as
         not-found so its existence never leaks). Lists with no owner
-        organization are seeded system lists — shared across all orgs.
+        organization are seeded system lists — shared across real
+        organizations, but never visible to demo or training identities.
         """
         list_org = lst.get("organization_id")
         user_org = user.get("organization_id")
         if list_org and user_org and list_org != user_org:
+            raise ListNotFoundError(lst.get("id"))
+        if list_org is None and user_org and not shared_org_visible(user_org):
             raise ListNotFoundError(lst.get("id"))
 
     @staticmethod

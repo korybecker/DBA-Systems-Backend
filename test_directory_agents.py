@@ -68,7 +68,7 @@ def test_directory_import_creates_agents_without_leads(monkeypatch):
         ],
     )
 
-    result = asyncio.run(service.ingest_directory_agents(data))
+    result = asyncio.run(service.ingest_directory_agents(data, organization_id="org-test"))
 
     assert result["created"] == 1
     assert result["existing"] == 0
@@ -108,7 +108,7 @@ def test_directory_import_supports_missing_email_and_ignores_placeholders(monkey
         ],
     )
 
-    result = asyncio.run(service.ingest_directory_agents(data))
+    result = asyncio.run(service.ingest_directory_agents(data, organization_id="org-test"))
 
     assert result["created"] == 3
     no_email, placeholder, real = _FakeAgentService.created_data
@@ -119,3 +119,21 @@ def test_directory_import_supports_missing_email_and_ignores_placeholders(monkey
     assert placeholder["email_status"] == "unknown"
     assert real["email"] == "real.agent@example.com"
     assert real["email_status"] == "unverified"
+
+
+def test_directory_import_requires_organization(monkeypatch):
+    monkeypatch.setattr(leads_service, "AgentService", _FakeAgentService)
+    service = _FakeLeadService()
+    data = DirectoryAgentsIngestRequest(
+        source="Homes.com",
+        source_url="https://www.homes.com/real-estate-agents/saint-louis-mo/",
+        market_city="Saint Louis",
+        market_state="MO",
+        agents=[{"name": "No Org Agent", "phone": "(314) 555-0199"}],
+    )
+    try:
+        asyncio.run(service.ingest_directory_agents(data))
+    except ValueError as exc:
+        assert "organization_id" in str(exc)
+        return
+    raise AssertionError("directory ingest must require a server-side organization")

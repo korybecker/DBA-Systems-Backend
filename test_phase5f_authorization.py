@@ -68,6 +68,7 @@ class AuthDB:
         }
         self.operators: dict[str, dict] = {}
         self.queries: list[str] = []
+        self.governance_audit: list = []
 
     def add_operator(self, op_id: str, username: str, *, role: str = "employee",
                      org_id: str | None = "org-1", active: int = 1,
@@ -129,6 +130,8 @@ class AuthDB:
                         "operator_id": op["id"], "username": op["username"],
                         "role": op["role"], "organization_id": op["organization_id"],
                         "is_active": op["is_active"],
+                        "prospect_dialer_access": op.get("prospect_dialer_access", 1),
+                        "agent_dialer_access": op.get("agent_dialer_access", 1),
                         "training_required": op.get("training_required", 0),
                         "training_qualified_at": op.get("training_qualified_at"),
                         "training_requalification_required": op.get(
@@ -139,16 +142,37 @@ class AuthDB:
                         "organization_is_demo": org.get("is_demo", 0) if org else None,
                     }
             return None
+        if "FROM operators o" in q and "LEFT JOIN organizations org" in q and "WHERE o.id = $1" in q:
+            op = self.operators.get(str(params[0]))
+            if op is None:
+                return None
+            org = self.organizations.get(op.get("organization_id")) if op.get("organization_id") else None
+            row = self._with_org(op)
+            row["organization_exists_id"] = org["id"] if org else None
+            return row
         if "LEFT JOIN organizations org" in q:
             op = self._operator_by_username(params[0])
             if op is None:
                 return None
             return self._with_org(op, include_manager="LEFT JOIN operators m" in q)
+        if "SELECT id FROM organizations WHERE id = $1 FOR SHARE" in q:
+            org = self.organizations.get(params[0])
+            return {"id": org["id"]} if org else None
         if "COALESCE(is_demo, 0) AS is_demo FROM organizations WHERE id = $1" in q:
             org = self.organizations.get(params[0])
             return dict(org) if org else None
-        if "SELECT id, organization_id, revoked_at FROM communication_suppressions WHERE id = $1" in q:
-            return self.suppressions.get(params[0])
+        if "FROM communication_suppressions" in q and "WHERE id = $1" in q:
+            row = self.suppressions.get(params[0])
+            return dict(row) if row else None
+        if "FROM system_owner_designations" in q:
+            if "WHERE id = $1" in q:
+                designation_id, op_id = str(params[0]), str(params[1])
+                return {"id": designation_id} if hasattr(self, "owners") and self.owners.get(op_id) == designation_id else None
+            op_id = str(params[0])
+            return {"id": self.owners[op_id]} if hasattr(self, "owners") and op_id in self.owners else None
+        if "FROM global_suppression_grants" in q:
+            op_id = str(params[0])
+            return self.grants.get(op_id) if hasattr(self, "grants") else None
         if "FROM operators" in q and "LOWER(username)" in q:
             op = self._operator_by_username(params[0])
             return dict(op) if op else None
@@ -177,6 +201,20 @@ class AuthDB:
         return None
 
     async def execute(self, query, *params):
+        q = " ".join(query.split())
+        if q.startswith("UPDATE communication_suppressions"):
+            row = self.suppressions.get(str(params[2] if "$3" in q else params[0]))
+            if row is not None:
+                row["revoked_at"] = params[0]
+                row["revoked_by"] = params[1]
+                if "revoked_by_operator_id" in q:
+                    row["revoked_by_operator_id"] = params[3]
+                    row["revocation_reason"] = params[4]
+                return "UPDATE 1"
+            return "UPDATE 0"
+        if q.startswith("INSERT INTO governance_audit_log"):
+            self.governance_audit.append(params)
+            return "INSERT 0 1"
         return "UPDATE 0"
 
     suppressions: dict = {}
@@ -546,41 +584,69 @@ def test_admin_service_requires_org_scope_on_direct_calls():
 def test_global_suppression_revocation_fails_closed_and_org_revoke_preserved():
     async def run():
         db = AuthDB()
-        db.suppressions = {
-            "sup-global": {"id": "sup-global", "organization_id": None, "revoked_at": None},
-            "sup-org2": {"id": "sup-org2", "organization_id": "org-2", "revoked_at": None},
+        db.add_operator("op-adm1", "adm", role="admin", org_id="org-1")
+        db.add_operator("op-adm2", "adm2", role="admin", org_id="org-2")
+        base_row = {
+            "organization_scope": "org-2",
+            "channel": "email",
+            "scope": "all",
+            "address_key": "private@example.com",
+            "reason": "administrative cleanup",
+            "source": "admin_manual",
+            "source_entity_type": None,
+            "source_entity_id": None,
+            "created_by": "adm2",
+            "created_at": _now(),
+            "expires_at": None,
+            "revoked_at": None,
+            "revoked_by": None,
         }
-        calls = []
+        db.suppressions = {
+            "sup-global": {**base_row, "id": "sup-global", "organization_id": None},
+            "sup-org2": {**base_row, "id": "sup-org2", "organization_id": "org-2"},
+        }
         svc = CommunicationService(db)
 
-        class _Eligibility:
-            def __init__(self, db):
-                self.db = db
-
-            async def revoke_suppression_by_id(self, suppression_id, *, organization_id=None, revoked_by=None):
-                calls.append((suppression_id, organization_id, revoked_by))
-                return True
-
-        import communications.service as mod
-        original = mod.CommunicationEligibilityService
-        mod.CommunicationEligibilityService = _Eligibility
-        try:
-            with pytest.raises(CommunicationGovernanceError) as exc:
-                await svc.revoke_suppression({"organization_id": None, "username": "plat"}, "sup-global")
-            assert exc.value.status_code == 403
-            with pytest.raises(CommunicationGovernanceError) as exc:
-                await svc.revoke_suppression({"organization_id": "org-1", "username": "adm"}, "sup-global")
-            assert exc.value.status_code == 403
-            with pytest.raises(CommunicationGovernanceError) as exc:
-                await svc.revoke_suppression({"organization_id": "org-1", "username": "adm"}, "sup-org2")
-            assert exc.value.status_code == 404
-            result = await svc.revoke_suppression(
-                {"organization_id": "org-2", "username": "adm2"}, "sup-org2"
+        with pytest.raises(CommunicationGovernanceError) as exc:
+            await svc.revoke_suppression(
+                {"organization_id": None, "username": "plat"},
+                "sup-global",
+                reason="cleanup",
             )
-            assert result == {"id": "sup-org2", "revoked": True}
-            assert calls == [("sup-org2", "org-2", "adm2")]
-        finally:
-            mod.CommunicationEligibilityService = original
+        assert exc.value.status_code == 403
+        with pytest.raises(CommunicationGovernanceError) as exc:
+            await svc.revoke_suppression(
+                {"organization_id": "org-1", "username": "adm", "role": "admin"},
+                "sup-global",
+                reason="cleanup",
+                scope="global",
+            )
+        assert exc.value.status_code == 403
+        with pytest.raises(CommunicationGovernanceError) as exc:
+            await svc.revoke_suppression(
+                {"organization_id": "org-1", "username": "adm", "role": "admin",
+                 "operator_id": "op-adm1"},
+                "sup-org2",
+                reason="cleanup",
+            )
+        assert exc.value.status_code == 404
+        result = await svc.revoke_suppression(
+            {"organization_id": "org-2", "username": "adm2", "role": "admin",
+             "operator_id": "op-adm2"},
+            "sup-org2",
+            reason="administrative cleanup",
+        )
+        assert result == {
+            "id": "sup-org2",
+            "revoked": True,
+            "revoked_by_operator_id": "op-adm2",
+            "revocation_reason": "administrative cleanup",
+        }
+        assert db.suppressions["sup-org2"]["revoked_by_operator_id"] == "op-adm2"
+        assert db.suppressions["sup-org2"]["revocation_reason"] == "administrative cleanup"
+        assert db.suppressions["sup-org2"]["revoked_at"]
+        assert db.suppressions["sup-org2"]["revoked_by"] == "adm2"
+        assert len(db.governance_audit) == 1
 
     asyncio.run(run())
 

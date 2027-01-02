@@ -17,6 +17,8 @@ authoritative signal used by `require_not_demo` to block outbound actions.
 
 from __future__ import annotations
 
+from core.training import is_training_org
+
 DEMO_ORG_ID = "org-demo-sandbox"
 DEMO_ORG_NAME = "Demo Sandbox"
 DEMO_USERNAME = "demo"
@@ -33,19 +35,22 @@ def shared_org_visible(organization_id: str | None) -> bool:
     """Whether shared (organization_id IS NULL) rows are visible to this org.
 
     Real organizations intentionally see shared pool rows (e.g. public buyer
-    signups); the demo organization must only ever see its own fixtures.
+    signups); the demo organization and per-employee training sandboxes must
+    only ever see their own fixtures and never production/shared records.
     """
-    return organization_id != DEMO_ORG_ID
+    return not is_demo_org(organization_id) and not is_training_org(organization_id)
 
 
 def shared_org_visibility_sql(org_param: str, column: str = "organization_id") -> str:
     """SQL predicate for "belongs to caller org, or is shared".
 
     Shared (NULL-org) rows are visible to every organization EXCEPT the demo
-    organization. `org_param` is a positional parameter placeholder (e.g.
-    "$2") or a literal column expression that evaluates to the caller org id.
+    organization and training sandbox organizations. `org_param` is a
+    positional parameter placeholder (e.g. "$2") or a literal column expression
+    that evaluates to the caller org id.
     """
     return (
         f"({column} = {org_param} OR "
-        f"({column} IS NULL AND {org_param} <> '{DEMO_ORG_ID}'))"
+        f"({column} IS NULL AND {org_param} <> '{DEMO_ORG_ID}' "
+        f"AND {org_param} NOT LIKE 'training-sandbox-%'))"
     )

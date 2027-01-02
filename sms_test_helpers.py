@@ -395,7 +395,7 @@ class MockDB:
                 "email": row.get("email"), "phone": row.get("phone"),
             }
         if q.startswith(
-            "SELECT id, created_at FROM communication_suppressions "
+            "SELECT id, created_at, source, reason, scope, expires_at, created_by FROM communication_suppressions "
             "WHERE channel = $1 AND address_key = $2 AND organization_scope = $3"
         ):
             channel, address_key, org_scope = params[0], params[1], params[2]
@@ -407,6 +407,8 @@ class MockDB:
             return None
         if q.startswith(
             "SELECT id, organization_id, revoked_at FROM communication_suppressions WHERE id = $1"
+        ) or (
+            "FROM communication_suppressions" in q and "WHERE id = $1" in q
         ):
             for row in self.communication_suppressions:
                 if row["id"] == str(params[0]):
@@ -1471,15 +1473,40 @@ class MockDB:
             return "UPDATE 1"
         # ── Phase 2E additive tables (audit/status/batch/identity) end ────
         # ── conversations ────────────────────────────────────────────────
+        if q.startswith("UPDATE communication_suppressions SET scope = $2, reason = $3, source = $4, created_by = $5, expires_at = $6"):
+            for row in self.communication_suppressions:
+                if row["id"] == str(params[0]):
+                    row["scope"] = params[1]
+                    row["reason"] = params[2]
+                    row["source"] = params[3]
+                    row["created_by"] = params[4]
+                    row["expires_at"] = params[5]
+                    return "UPDATE 1"
+            return "UPDATE 0"
+        if q.startswith("UPDATE communication_suppressions SET revoked_at = $1, revoked_by = $2, revoked_by_operator_id = $4, revocation_reason = $5 WHERE id = $3"):
+            for row in self.communication_suppressions:
+                if row["id"] == str(params[2]) and not row.get("revoked_at"):
+                    row["revoked_at"] = params[0]
+                    row["revoked_by"] = params[1]
+                    row["revoked_by_operator_id"] = params[3]
+                    row["revocation_reason"] = params[4]
+                    return "UPDATE 1"
+            return "UPDATE 0"
         if q.startswith("UPDATE communication_suppressions SET scope = 'all'"):
             for row in self.communication_suppressions:
                 if row["id"] == str(params[0]) and row.get("scope") != "all":
                     row["scope"] = "all"
-                    row["reason"] = params[1]
-                    row["source"] = params[2]
-                    row["created_by"] = params[3]
+                    if len(params) >= 4:
+                        row["reason"] = params[1]
+                        row["source"] = params[2]
+                        row["created_by"] = params[3]
                     return "UPDATE 1"
             return "UPDATE 0"
+        if q.startswith("INSERT INTO governance_audit_log"):
+            if not hasattr(self, "governance_audit"):
+                self.governance_audit = []
+            self.governance_audit.append(params)
+            return "INSERT 0 1"
         if q.startswith("INSERT INTO communication_suppressions"):
             row = {
                 "id": params[0], "organization_id": params[1],

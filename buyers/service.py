@@ -120,7 +120,7 @@ from core.acquisition import (
     record_original_acquisition_many,
 )
 from core.db import transaction
-from core.demo import DEMO_ORG_ID, shared_org_visibility_sql
+from core.demo import shared_org_visibility_sql
 from core.money import cents_to_dollars, dollars_to_cents
 from core.meaningful_interactions import (
     SOURCE_CALL,
@@ -2048,8 +2048,7 @@ class BuyerService:
 
         if organization_id:
             where_clauses.append(
-                f"(${param_idx}::TEXT IS NULL OR organization_id = ${param_idx} "
-                f"OR (organization_id IS NULL AND ${param_idx} <> '{DEMO_ORG_ID}'))"
+                f"(${param_idx}::TEXT IS NULL OR {shared_org_visibility_sql(f'${param_idx}')})"
             )
             org_param_idx = param_idx
             params.append(organization_id)
@@ -2221,8 +2220,7 @@ class BuyerService:
             )
             if org_param_idx is not None:
                 floor += (
-                    f" AND (b2.organization_id = ${org_param_idx} "
-                    f"OR (b2.organization_id IS NULL AND ${org_param_idx} <> '{DEMO_ORG_ID}'))"
+                    f" AND {shared_org_visibility_sql(f'${org_param_idx}', 'b2.organization_id')}"
                 )
             if market_city_idx is not None and market_state_idx is not None:
                 floor += " AND " + buyer_market_exists_condition(
@@ -2874,7 +2872,22 @@ class BuyerService:
         prev_list_id = None
         prev_org = organization_id
         if phase3_work:
-            prev = await self.db.fetchrow("SELECT list_id, organization_id FROM buyers WHERE id = $1", buyer_id)
+            prev = None
+            if organization_id:
+                prev = await self.db.fetchrow(
+                    f"""
+                    SELECT list_id, organization_id FROM buyers
+                    WHERE id = $1 AND deleted_at IS NULL
+                      AND {shared_org_visibility_sql('$2')}
+                    """,
+                    buyer_id,
+                    organization_id,
+                )
+            else:
+                prev = await self.db.fetchrow(
+                    "SELECT list_id, organization_id FROM buyers WHERE id = $1",
+                    buyer_id,
+                )
             if prev:
                 prev_list_id = prev["list_id"]
                 prev_org = prev["organization_id"] or organization_id
@@ -3080,11 +3093,11 @@ class BuyerService:
 
         if target_campaign_list_id:
             campaign_row = await conn.fetchrow(
-                """
+                f"""
                 SELECT id, name, campaign_role, archived_at
                 FROM campaign_lists
                 WHERE id = $1 AND deleted_at IS NULL AND list_type = 'BUYER'
-                  AND ($2::TEXT IS NULL OR organization_id = $2 OR organization_id IS NULL)
+                  AND ($2::TEXT IS NULL OR {shared_org_visibility_sql('$2')})
                 """,
                 target_campaign_list_id, organization_id,
             )

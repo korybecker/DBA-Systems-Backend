@@ -18,7 +18,7 @@ API-key-authenticated ingest webhook:
   Ingest webhook (leads/router.py):
   7. valid API key -> identity resolved, lead attributed to operator's org
   8. invalid API key -> 401 RFC 7807 (never a silent legacy downgrade)
-  9. legacy no-credential path -> lead attributed to the default org
+  9. missing/malformed key and retired X-Ingest-Secret -> 401 RFC 7807
 
 Exercises real handlers/services with a mocked asyncpg connection, per the
 in-memory fake DB convention (see test_ingest_dedup.py).
@@ -37,16 +37,12 @@ from dotenv import load_dotenv
 load_dotenv()
 os.environ.setdefault("TWILIO_ACCOUNT_SID", "ACdummy")
 os.environ.setdefault("TWILIO_AUTH_TOKEN", "dummy")
-# The legacy shared-secret gate must be OPEN for these tests so the
-# no-credential path exercises the fallback rather than a 403.
-os.environ.pop("INGEST_WEBHOOK_SECRET", None)
 
 from fastapi import HTTPException
 
 from apikeys.router import create_api_key, list_api_keys, revoke_api_key
 from apikeys.schemas import ApiKeyCreateRequest
 from apikeys.service import ApiKeysService, KeyLimitExceededError, MAX_ACTIVE_KEYS
-from core.models import DEFAULT_ORG_ID
 from leads.router import ingest_identity, ingest_lead
 from leads.schemas import WebhookIngestRequest
 
@@ -63,23 +59,36 @@ class MockDB:
         self.operators[operator_id] = {
             "id": operator_id, "username": username, "role": "admin",
             "organization_id": org, "is_active": is_active, "deleted_at": deleted_at,
+            "prospect_dialer_access": 1, "agent_dialer_access": 1,
         }
 
     async def fetchrow(self, query, *params):
         if "INSERT INTO leads" in query and "ingest_key" in query:
             # create_lead ingest path: organization_id = $20, ingest_key = $21
             ingest_key = params[20]
+            organization_id = params[19]
             for row in self.leads.values():
-                if row.get("ingest_key") == ingest_key:
+                if (row.get("ingest_key") == ingest_key
+                        and row.get("organization_id") == organization_id):
                     return None
             self.leads[params[0]] = {
-                "id": params[0], "organization_id": params[19], "ingest_key": ingest_key,
+                "id": params[0], "organization_id": organization_id,
+                "ingest_key": ingest_key,
+                "lead_source": params[7], "agent_id": params[8],
+                "kanban_stage": params[17],
             }
             return {"id": params[0]}
-        if "SELECT id FROM leads WHERE ingest_key" in query:
+        if "FROM leads WHERE organization_id = $1 AND ingest_key = $2" in query:
+            organization_id, ingest_key = params[0], params[1]
             for row in self.leads.values():
-                if row.get("ingest_key") == params[0]:
-                    return {"id": row["id"]}
+                if (row.get("ingest_key") == ingest_key
+                        and row.get("organization_id") == organization_id):
+                    return {
+                        "id": row["id"],
+                        "kanban_stage": row.get("kanban_stage"),
+                        "lead_source": row.get("lead_source"),
+                        "agent_id": row.get("agent_id"),
+                    }
             return None
         if "FROM operator_api_keys k" in query:
             key_hash = params[0]
@@ -92,6 +101,8 @@ class MockDB:
                             "operator_id": op["id"], "username": op["username"],
                             "role": op["role"], "organization_id": op["organization_id"],
                             "is_active": op["is_active"],
+                            "prospect_dialer_access": op.get("prospect_dialer_access", 1),
+                            "agent_dialer_access": op.get("agent_dialer_access", 1),
                             "organization_exists_id": (
                                 op["organization_id"] if op["organization_id"] else None
                             ),
@@ -339,18 +350,38 @@ async def _ingest_with_invalid_key_is_401_never_legacy_downgrade():
     raise AssertionError("expected 401 for a forged dba_ key")
 
 
-async def _ingest_legacy_path_falls_back_to_default_org():
+async def _ingest_legacy_and_malformed_paths_are_401():
     db = MockDB()
-    request = make_request(db)  # no credentials at all
-    identity = await ingest_identity(request)
-    assert identity is None
+    db.add_operator("op-1", "alice")
+    legacy_requests = [
+        make_request(db),  # no credentials at all
+        make_request(db, headers={"X-Ingest-Secret": "legacy-secret"}),
+        make_request(db, headers={"Authorization": "Bearer not-a-dba-key"}),
+        make_request(db, headers={"Authorization": "Basic dXNlcjpwYXNz"}),
+        make_request(db, headers={"Authorization": "Bearer "}),
+    ]
+    for request in legacy_requests:
+        try:
+            await ingest_identity(request)
+        except HTTPException as exc:
+            assert exc.status_code == 401, request.headers
+            assert exc.detail["type"] == "https://dba-system.example.com/errors/auth-failed"
+            continue
+        raise AssertionError(f"expected 401 for {request.headers!r}")
 
-    result = await ingest_lead(
-        request,
-        WebhookIngestRequest(address="456 Oak Ave, Saint Louis, MO 63111"),
-        identity=identity,
-    )
-    assert db.leads[result.lead_id]["organization_id"] == DEFAULT_ORG_ID
+    # Direct handler calls without a resolved identity also fail closed rather
+    # than falling back to a default organization.
+    request = make_request(db)
+    try:
+        await ingest_lead(
+            request,
+            WebhookIngestRequest(address="456 Oak Ave, Saint Louis, MO 63111"),
+        )
+    except HTTPException as exc:
+        assert exc.status_code == 401
+        assert db.leads == {}
+        return
+    raise AssertionError("expected 401 when identity is the Depends sentinel")
 
 
 # ─── Sync wrappers (plain pytest, no pytest-asyncio dependency) ──────────────
@@ -399,8 +430,8 @@ def test_ingest_with_invalid_key_is_401_never_legacy_downgrade():
     asyncio.run(_ingest_with_invalid_key_is_401_never_legacy_downgrade())
 
 
-def test_ingest_legacy_path_falls_back_to_default_org():
-    asyncio.run(_ingest_legacy_path_falls_back_to_default_org())
+def test_ingest_legacy_and_malformed_paths_are_401():
+    asyncio.run(_ingest_legacy_and_malformed_paths_are_401())
 
 
 if __name__ == "__main__":
