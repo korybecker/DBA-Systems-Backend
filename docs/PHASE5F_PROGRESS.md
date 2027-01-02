@@ -1,5 +1,53 @@
 # Phase 5F - Progress
 
+## Phase 5F.1B.5 — Reconciliation Audit Integrity Correction Pass
+
+Status: bounded correction on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120) from approved baseline `0d8f9869952ca6745fe08798ee3ff647ae216eba`; frontend PR #121 unchanged at `262a4b7d9ae3b8e96d28142469d4bffefdec1c48`; migration head remains **123** (no migrations added); both PRs open/unmerged; no production access, reconciliation writes, owner assignments, new UI, merges, deploys, or subsequent-phase implementation.
+
+### Confirmed findings and dispositions
+
+1. **Authoritative ownership evidence (corrected).**
+   - Relationship, opportunity, departmental and calendar restoration now evaluate only the latest authoritative ledger outcome. Same-timestamp ledger conflicts, ledger/contact organization mismatches, release/return/removal/invalidation/reassignment-required outcomes, pending handoffs, and current-vs-latest-ledger contradictions require management review instead of generating deterministic proposals. Backward history search (deal responsibility restoration) was removed.
+   - Ledger candidates now require domain-specific live eligibility: relationship owner active/non-deleted/same-org; opportunity role/prospect dialer access/training restriction; dispositions and transaction-coordination capability/training restriction; event active/non-deleted/same-org. Explicit opportunity ownership on agent-linked opportunities is validated without substituting agent relationship ownership or acquisition credit.
+2. **Obligation and inventory classification (corrected).**
+   - Outstanding callbacks, Texted Back legacy lists and SMS commitments now take precedence over No Answer and ordinary inventory classification; their contacts stay excluded from cold inventory.
+   - Effective obligation/commitment responsibility follows canonical semantics (callback: assigned → scheduled event assignee → contact relationship owner; message/SMS: conversation assignee → contact relationship owner). Missing, inactive, deleted, cross-organization and ineligible operators produce management-review ambiguities; recording/creating actors are no longer treated as responsible merely because an ID exists. Deadlines, attempt counts, scheduling and retry/state evidence are preserved unchanged.
+   - Cold-inventory counts are explicitly labeled `preservation_classification_counts_not_dial_eligible` with `dial_eligible_inventory=false`; the previous misleading `eligible_counts` key was replaced by `classification_counts` because canonical dial eligibility is not evaluated in this checkpoint.
+3. **Organization reconciliation evidence (corrected).**
+   - Existing organizations are distinguished from approved, non-demo, non-training organizations eligible for restoration proposals. Unapproved targets withhold deterministic proposals and become management-review ambiguities.
+   - Event, membership, generic contact-linked, deal/dependent and handoff derivations require consistent linked contact, explicit operator and parent references; missing, unresolved, contradictory, cross-sandbox or unapproved references withhold proposals and route to review. Collector conflict suppression also removes any proposal that conflicts with an ambiguity for the same record/field.
+   - SMS conversation `prospect` references are normalized to the `lead` contact vocabulary for both NULL derivation and cross-organization detection. NULL-organization deals, deal dependents, responsibility history and opportunity handoffs are reported (with defensive derivation/ambiguity handling) instead of silently skipped.
+   - Legitimate shared/public buyer provenance preservation remains intact and now also requires absence of `origin_lead_id`, matching confirmed public-buyer semantics.
+4. **Reproduction evidence.** Three new real-PostgreSQL regression tests were run against baseline `0d8f986...` production script and failed on the confirmed defects (unexpected deal restoration past a returned ledger entry; legacy callback/Texted Back classified as No Answer/not excluded; proposal targeting an unapproved organization). The same tests pass after correction.
+
+### Changed files
+
+Production:
+- `backend/scripts/phase5f_reconciliation_audit.py`
+
+Tests:
+- `backend/test_phase5f_reconciliation_audit.py`
+
+Docs:
+- `backend/docs/PHASE5F_PROGRESS.md`
+
+### Targeted verification
+
+- `pytest test_phase5f_reconciliation_audit.py -q`: **6 passed** (3 existing + 3 new real-PostgreSQL correction regressions), including deterministic manifest checksums, unchanged database fingerprints across synthetic fixtures, unchanged database-fingerprint checks in every new regression, and the existing database-enforced read-only (`SQLSTATE 25006`) test.
+- New regressions cover: deal returned/release history, same-timestamp deal/disposition conflict, capability rejection, pending handoff precedence, opportunity same-timestamp/cross-org ledger conflict, agent-linked explicit owner validation, prospect dialer/training eligibility, assigned-representative vs ledger conflict, 3-row relationship same-timestamp conflict, relationship ledger org mismatch/current-vs-release conflict, calendar same-timestamp/current-vs-release conflicts, legacy callback/Texted Back precedence, canonical responsibility validation for creators/inactive/cross-org/missing and valid contact-owner fallback, SMS commitment responsibility, cold-inventory labeling, unapproved/missing/unresolved/operator/parent organization evidence withholding, SMS prospect→lead derivation/cross-org, NULL-deal/dependent defensive handling, and public-provenance preservation with origin-lead exclusion.
+- Focused Semgrep scan on `scripts/phase5f_reconciliation_audit.py`: **0 findings**.
+- No other production code changed, so no ownership/commitment/isolation suites outside reconciliation audit tests were required; no full local suites, migrations, frontend changes, production access, reconciliation writes, merges, or deploys performed.
+
+### Remaining material limitations
+
+- `deals.organization_id` (and current deal dependent tables) are `NOT NULL` in migration head 123, so a real-PostgreSQL fixture row with NULL organization could not be inserted without schema DDL; the NULL-deal/dependent reporting paths are implemented defensively and covered by the synthetic code paths for related records, but not by a real NULL-deal row fixture.
+- Cold-inventory counts remain preservation/classification counts, not canonical dial-eligible inventory; this is explicitly labeled in the manifest.
+- Production read-only audit execution, signed management decisions, apply/revert tooling, and backup/PITR rehearsal remain outstanding pre-production requirements; this correction pass made no production access or reconciliation writes.
+
+### Delivery verification
+
+Final implementation commit SHA, exact CI check results, and required-check verification are reported in the delivery report for this push; GitHub CI handles the full suite.
+
 ## Phase 5F.1B.5 - Training Isolation and Legacy Data Reconciliation Audit Tooling
 
 Status: implemented and ready for independent review on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120; approved backend baseline `6ed19ec9cec0bee309bee2a10a1797bdf8d184fa`, frontend PR #121 unchanged at `262a4b7d9ae3b8e96d28142469d4bffefdec1c48`); migration head remains **123** (no migrations added); both PRs open/unmerged; no production access, reconciliation writes, ownership assignments, system-owner designations, merges, redeploys, or subsequent-phase work.

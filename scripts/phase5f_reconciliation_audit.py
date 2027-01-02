@@ -58,7 +58,7 @@ else:
     load_dotenv(BACKEND_DIR / ".env")
 
 from core.demo import DEMO_ORG_ID  # noqa: E402
-from core.training import is_training_org  # noqa: E402
+from core.training import is_training_org, is_training_restricted  # noqa: E402
 from db.connection import get_db_context  # noqa: E402
 from db.environment import assert_safe_database_environment, resolve_app_env  # noqa: E402
 from db.system_lists import SYSTEM_LIST_IDS_SET  # noqa: E402
@@ -263,6 +263,24 @@ def _display_name(record: dict[str, Any]) -> str:
     return str(record.get("id") or "")
 
 
+def _proposal_conflicts_with_ambiguity(
+    proposal: dict[str, Any], ambiguity: dict[str, Any]
+) -> bool:
+    if proposal["record_type"] != ambiguity["record_type"]:
+        return False
+    if proposal["record_id"] != ambiguity["record_id"]:
+        return False
+    if proposal["field"] == "organization_id":
+        return ambiguity["category"] == "G"
+    if proposal["category"] != ambiguity["category"]:
+        return False
+    if proposal["record_type"] == "deal":
+        field = str(proposal.get("field") or "")
+        dept = field.split(".")[1] if field.startswith("deal_responsibilities.") else ""
+        return bool(dept and dept in ambiguity["issue_code"])
+    return True
+
+
 class Collector:
     """Deterministic accumulator for counts, proposals and ambiguities."""
 
@@ -283,7 +301,7 @@ class Collector:
         }
         self.dialing_provenance: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         self.cold_inventory: dict[str, Any] = {
-            "eligible_counts": defaultdict(int),
+            "classification_counts": defaultdict(int),
             "excluded_obligation_contact_ids": [],
             "preserved_fields": [
                 "list_id",
@@ -310,6 +328,17 @@ class Collector:
         self.preserved[discrepancy] += n
         self.count(category, record_type, discrepancy, n)
 
+    def _decrement(
+        self, category: str, record_type: str, discrepancy: str, n: int = 1
+    ) -> None:
+        if n <= 0:
+            return
+        self.by_record_type[record_type] = max(0, self.by_record_type[record_type] - n)
+        self.by_category[category][record_type] = max(
+            0, self.by_category[category][record_type] - n
+        )
+        self.by_discrepancy[discrepancy] = max(0, self.by_discrepancy[discrepancy] - n)
+
     def add_proposal(
         self,
         *,
@@ -329,6 +358,17 @@ class Collector:
     ) -> None:
         key = (record_type, record_id, field)
         if key in self._proposals:
+            return
+        candidate_view = {
+            "category": category,
+            "record_type": record_type,
+            "record_id": record_id,
+            "field": field,
+        }
+        if any(
+            _proposal_conflicts_with_ambiguity(candidate_view, ambiguity)
+            for ambiguity in self._ambiguities.values()
+        ):
             return
         evidence_sorted = sorted(
             evidence,
@@ -394,7 +434,7 @@ class Collector:
                 }
             )
         )[:16]
-        self._ambiguities[key] = {
+        self._ambiguities[key] = ambiguity = {
             "ambiguity_id": ambiguity_id,
             "category": category,
             "record_type": record_type,
@@ -410,6 +450,15 @@ class Collector:
             "suggested_action": suggested_action,
         }
         self.count(category, record_type, issue_code, 1)
+        for proposal_key, proposal in list(self._proposals.items()):
+            if _proposal_conflicts_with_ambiguity(proposal, ambiguity):
+                del self._proposals[proposal_key]
+                self._decrement(
+                    proposal["category"],
+                    proposal["record_type"],
+                    proposal["discrepancy"],
+                    1,
+                )
 
     @property
     def proposals(self) -> list[dict[str, Any]]:
@@ -484,7 +533,12 @@ async def compute_database_fingerprint(conn: asyncpg.Connection) -> dict[str, An
     return {"tables": table_entries, "combined_sha256": combined}
 
 
-def _op_review(op: dict[str, Any] | None, organization_id: str | None) -> tuple[bool, str | None]:
+def _op_review(
+    op: dict[str, Any] | None,
+    organization_id: str | None,
+    *,
+    domain: str = "base",
+) -> tuple[bool, str | None]:
     if not op:
         return False, "operator_missing"
     if op.get("deleted_at"):
@@ -495,6 +549,25 @@ def _op_review(op: dict[str, Any] | None, organization_id: str | None) -> tuple[
         return False, "operator_belongs_to_other_organization"
     if is_training_org(op.get("organization_id")) or op.get("organization_id") == DEMO_ORG_ID:
         return False, "operator_in_excluded_scope"
+    if domain in ("opportunity", "dispositions", "transaction_coordination"):
+        if is_training_restricted(
+            op.get("role"),
+            bool(op.get("training_required")),
+            op.get("training_qualified_at"),
+            bool(op.get("training_requalification_required")),
+        ):
+            return False, "operator_training_restricted"
+    if domain == "opportunity":
+        if op.get("role") not in ("admin", "manager", "employee"):
+            return False, "operator_ineligible_role"
+        if op.get("role") != "admin" and not op.get("prospect_dialer_access"):
+            return False, "operator_missing_prospect_dialer_access"
+    elif domain == "dispositions":
+        if op.get("role") != "admin" and not op.get("can_manage_dispositions"):
+            return False, "operator_missing_dispositions_capability"
+    elif domain == "transaction_coordination":
+        if op.get("role") != "admin" and not op.get("can_coordinate_transactions"):
+            return False, "operator_missing_transaction_coordination_capability"
     return True, None
 
 
@@ -524,12 +597,18 @@ async def build_reconciliation_manifest(
             if is_training_org(oid) or oid == DEMO_ORG_ID or bool(row.get("is_demo"))
         }
         valid_orgs = set(orgs) - excluded_orgs
+        proposal_orgs = {
+            oid for oid in valid_orgs if bool(orgs[oid].get("is_approved"))
+        }
         collector.excluded_scopes["organization_ids"] = sorted(excluded_orgs)
 
         op_rows = await conn.fetch(
             """
             SELECT id, username, first_name, last_name, role, organization_id,
-                   is_active, deleted_at
+                   is_active, deleted_at, prospect_dialer_access,
+                   agent_dialer_access, buyer_dialer_access, training_required,
+                   training_qualified_at, training_requalification_required,
+                   can_manage_dispositions, can_coordinate_transactions
             FROM operators
             """
         )
@@ -551,6 +630,17 @@ async def build_reconciliation_manifest(
 
         def in_scope_org(org_id: str | None) -> bool:
             return bool(org_id) and org_id in valid_orgs
+
+        def proposal_org_issue(org_id: str | None) -> str | None:
+            if org_id is None:
+                return "organization_missing"
+            if org_id in excluded_orgs:
+                return "organization_in_excluded_scope"
+            if org_id not in orgs:
+                return "organization_record_missing"
+            if org_id not in proposal_orgs:
+                return "organization_not_approved_for_restoration_proposal"
+            return None
 
         scope_contacts_by_type: dict[str, dict[str, dict[str, Any]]] = {
             "buyer": {
@@ -581,9 +671,29 @@ async def build_reconciliation_manifest(
             f"""
             SELECT o.*, c.assigned_operator_id AS conversation_assigned_operator_id,
                    c.entity_kind AS conversation_entity_kind,
-                   c.entity_id AS conversation_entity_id
+                   c.entity_id AS conversation_entity_id,
+                   se.assigned_operator_id AS scheduled_event_assigned_operator_id,
+                   COALESCE(
+                       ca.owner_operator_id,
+                       cb.assigned_representative_id,
+                       cl.assigned_representative_id
+                   ) AS contact_relationship_operator_id
             FROM communication_obligations o
             LEFT JOIN sms_conversations c ON c.id = o.conversation_id
+            LEFT JOIN events se ON se.id = o.scheduled_event_id
+                AND se.deleted_at IS NULL
+            LEFT JOIN agents ca ON o.contact_type = 'agent'
+                AND ca.id = o.contact_id
+                AND ca.organization_id = o.organization_id
+                AND ca.deleted_at IS NULL
+            LEFT JOIN buyers cb ON o.contact_type = 'buyer'
+                AND cb.id = o.contact_id
+                AND cb.organization_id = o.organization_id
+                AND cb.deleted_at IS NULL
+            LEFT JOIN leads cl ON o.contact_type = 'lead'
+                AND cl.id = o.contact_id
+                AND cl.organization_id = o.organization_id
+                AND cl.deleted_at IS NULL
             WHERE o.resolved_at IS NULL
               AND o.dismissed_at IS NULL
               AND o.merged_into_obligation_id IS NULL
@@ -610,9 +720,26 @@ async def build_reconciliation_manifest(
             f"""
             SELECT sc.*, c.entity_kind AS conversation_entity_kind,
                    c.entity_id AS conversation_entity_id,
-                   c.assigned_operator_id AS conversation_assigned_operator_id
+                   c.assigned_operator_id AS conversation_assigned_operator_id,
+                   COALESCE(
+                       ca.owner_operator_id,
+                       cb.assigned_representative_id,
+                       cl.assigned_representative_id
+                   ) AS contact_relationship_operator_id
             FROM sms_conversation_commitments sc
             LEFT JOIN sms_conversations c ON c.id = sc.conversation_id
+            LEFT JOIN agents ca ON c.entity_kind = 'agent'
+                AND ca.id = c.entity_id
+                AND ca.organization_id = sc.organization_id
+                AND ca.deleted_at IS NULL
+            LEFT JOIN buyers cb ON c.entity_kind = 'buyer'
+                AND cb.id = c.entity_id
+                AND cb.organization_id = sc.organization_id
+                AND cb.deleted_at IS NULL
+            LEFT JOIN leads cl ON c.entity_kind IN ('prospect', 'lead')
+                AND cl.id = c.entity_id
+                AND cl.organization_id = sc.organization_id
+                AND cl.deleted_at IS NULL
             WHERE sc.status = ANY($1::TEXT[])
             ORDER BY sc.id
             """,
@@ -724,15 +851,55 @@ async def build_reconciliation_manifest(
             "buyer": "assigned_representative_id",
         }
 
-        def latest_ledger_owner(entity_type: str, entity_id: str) -> tuple[dict[str, Any] | None, list[str]]:
+        _RELATIONSHIP_RELEASE_ACTIONS = frozenset(
+            {
+                "removed",
+                "unassigned",
+                "released",
+                "invalidated",
+                "reassignment_required",
+            }
+        )
+
+        def _relationship_ledger_outcome(row: dict[str, Any]) -> tuple[str, str | None]:
+            action = (row.get("action") or "").lower()
+            candidate = row.get("new_owner_operator_id")
+            if action in _RELATIONSHIP_RELEASE_ACTIONS or not candidate:
+                return ("release", None)
+            return ("assign", candidate)
+
+        def latest_ledger_owner(
+            entity_type: str, entity_id: str, organization_id: str | None
+        ) -> tuple[dict[str, Any] | None, list[str]]:
             rows = ownership_history.get((entity_type, entity_id), [])
             if not rows:
                 return None, ["no_explicit_ownership_ledger_entry"]
             latest = rows[0]
-            if len(rows) > 1 and rows[1].get("created_at") == latest.get("created_at"):
-                if rows[1].get("new_owner_operator_id") != latest.get("new_owner_operator_id"):
-                    return None, ["conflicting_ownership_ledger_entries_at_same_timestamp"]
-            return latest, []
+            issues: list[str] = []
+            if latest.get("organization_id") != organization_id or latest.get(
+                "organization_id"
+            ) not in valid_orgs:
+                issues.append(
+                    "ownership_ledger_organization_does_not_match_contact_or_is_ineligible"
+                )
+            same_timestamp = [
+                row
+                for row in rows
+                if row.get("created_at") == latest.get("created_at")
+            ]
+            outcomes = {_relationship_ledger_outcome(row) for row in same_timestamp}
+            if len(outcomes) > 1:
+                issues.append(
+                    "conflicting_ownership_ledger_entries_at_same_timestamp"
+                )
+            if any(
+                row.get("organization_id") != organization_id
+                for row in same_timestamp
+            ):
+                issues.append(
+                    "ownership_ledger_same_timestamp_organization_mismatch"
+                )
+            return latest, sorted(set(issues))
 
         # ── Category B/D/C/A classification for contacts ────────────────────
         for entity_type in ("buyer", "agent", "lead"):
@@ -745,20 +912,21 @@ async def build_reconciliation_manifest(
                     )
                     collector.cold_inventory["excluded_obligation_contact_ids"].append(cid)
                     continue
+                if row.get("list_id") in CALLBACK_LISTS or row.get("list_id") in TEXTED_BACK_LISTS:
+                    # Outstanding legacy callback/texted-back work states remain
+                    # obligations; they take precedence over No Answer and are
+                    # never ordinary cold inventory.
+                    collector.preserve(
+                        "D", entity_type, "D_PRESERVE_LEGACY_OBLIGATION_LIST", 1
+                    )
+                    collector.cold_inventory["excluded_obligation_contact_ids"].append(cid)
+                    continue
                 if relationship_record(entity_type, row):
                     continue
                 if entity_type == "lead" and row.get("kanban_stage") in ACTIVE_OPPORTUNITY_STAGES:
                     continue
                 if no_answer_evidence(entity_type, row):
                     collector.preserve("B", entity_type, "B_PRESERVE_NO_ANSWER", 1)
-                    continue
-                if row.get("list_id") in CALLBACK_LISTS or row.get("list_id") in TEXTED_BACK_LISTS:
-                    # Outstanding legacy callback/texted-back work states remain
-                    # obligations; they are never ordinary cold inventory.
-                    collector.preserve(
-                        "D", entity_type, "D_PRESERVE_LEGACY_OBLIGATION_LIST", 1
-                    )
-                    collector.cold_inventory["excluded_obligation_contact_ids"].append(cid)
                     continue
                 # Category A: untouched contacts and ordinary dialing inventory
                 ws = work_states.get((entity_type, cid))
@@ -782,7 +950,7 @@ async def build_reconciliation_manifest(
                     collector.preserve(
                         "A", entity_type, "A_PRESERVE_DIALING_INVENTORY", 1
                     )
-                collector.cold_inventory["eligible_counts"][entity_type] += 1
+                collector.cold_inventory["classification_counts"][entity_type] += 1
 
         # ── Category B evidence counts ──────────────────────────────────────
         no_answer_counts = {
@@ -842,12 +1010,41 @@ async def build_reconciliation_manifest(
                     "C", entity_type, "C_RELATIONSHIP_IN_SCOPE", 1
                 )
                 if not current_owner:
-                    latest, ledger_issues = latest_ledger_owner(entity_type, cid)
-                    if latest is not None:
+                    latest, ledger_issues = latest_ledger_owner(entity_type, cid, org_id)
+                    if latest is not None and ledger_issues:
+                        collector.add_ambiguity(
+                            category="C",
+                            record_type=entity_type,
+                            record_id=cid,
+                            display_name=display,
+                            organization_id=org_id,
+                            issue_code="missing_relationship_ownership",
+                            reasons=[
+                                "relationship_status_in_scope_requires_owner",
+                                *ledger_issues,
+                            ],
+                            evidence={
+                                "relationship_status": row.get("relationship_status")
+                                or row.get("connection_status"),
+                                "list_id": row.get("list_id"),
+                                "latest_ledger": latest,
+                            },
+                            suggested_action=(
+                                "Management must review the conflicting or "
+                                "cross-organization ownership ledger evidence; no "
+                                "deterministic owner restoration is proposed."
+                            ),
+                            priority="high",
+                        )
+                    elif latest is not None:
                         action = (latest.get("action") or "").lower()
                         candidate = latest.get("new_owner_operator_id")
-                        valid, op_issue = _op_review(operators.get(candidate), org_id)
-                        if action in ("removed", "unassigned", "released") or not candidate:
+                        valid, op_issue = _op_review(
+                            operators.get(candidate),
+                            org_id,
+                            domain="relationship",
+                        )
+                        if action in _RELATIONSHIP_RELEASE_ACTIONS or not candidate:
                             collector.add_ambiguity(
                                 category="C",
                                 record_type=entity_type,
@@ -891,6 +1088,7 @@ async def build_reconciliation_manifest(
                                         "action": latest.get("action"),
                                         "new_owner_operator_id": candidate,
                                         "created_at": latest.get("created_at"),
+                                        "organization_id": latest.get("organization_id"),
                                     },
                                     {
                                         "source_table": entity_type + "s",
@@ -961,7 +1159,11 @@ async def build_reconciliation_manifest(
                             priority="high",
                         )
                 else:
-                    valid, op_issue = _op_review(operators.get(current_owner), org_id)
+                    valid, op_issue = _op_review(
+                        operators.get(current_owner),
+                        org_id,
+                        domain="relationship",
+                    )
                     if not valid:
                         collector.add_ambiguity(
                             category="C",
@@ -987,14 +1189,10 @@ async def build_reconciliation_manifest(
                         )
                     latest_rows = ownership_history.get((entity_type, cid), [])
                     if latest_rows:
-                        latest = latest_rows[0]
-                        ledger_candidate = latest.get("new_owner_operator_id")
-                        if (
-                            ledger_candidate
-                            and ledger_candidate != current_owner
-                            and (latest.get("action") or "").lower()
-                            in ("assigned", "reassigned", "auto_assigned")
-                        ):
+                        latest, ledger_issues = latest_ledger_owner(
+                            entity_type, cid, org_id
+                        )
+                        if latest is not None and ledger_issues:
                             collector.add_ambiguity(
                                 category="C",
                                 record_type=entity_type,
@@ -1002,34 +1200,132 @@ async def build_reconciliation_manifest(
                                 display_name=display,
                                 organization_id=org_id,
                                 issue_code="conflicting_ownership_attribution",
-                                reasons=[
-                                    "current_owner_differs_from_latest_explicit_ownership_ledger"
-                                ],
+                                reasons=ledger_issues,
                                 evidence={
                                     "current_owner_operator_id": current_owner,
-                                    "latest_ledger_new_owner_operator_id": ledger_candidate,
-                                    "latest_ledger_id": latest.get("id"),
-                                    "latest_ledger_created_at": latest.get("created_at"),
+                                    "latest_ledger": latest,
                                 },
                                 suggested_action=(
-                                    "Confirm which owner is authoritative; do not infer "
-                                    "from activity or acquisition credit."
+                                    "Management must resolve the conflicting or "
+                                    "cross-organization ownership ledger evidence before "
+                                    "any reconciliation."
                                 ),
                                 priority="high",
                             )
+                        elif latest is not None:
+                            ledger_candidate = latest.get("new_owner_operator_id")
+                            outcome = _relationship_ledger_outcome(latest)
+                            if outcome[0] == "release":
+                                collector.add_ambiguity(
+                                    category="C",
+                                    record_type=entity_type,
+                                    record_id=cid,
+                                    display_name=display,
+                                    organization_id=org_id,
+                                    issue_code="conflicting_ownership_attribution",
+                                    reasons=[
+                                        "current_owner_contradicts_latest_release_ledger_entry"
+                                    ],
+                                    evidence={
+                                        "current_owner_operator_id": current_owner,
+                                        "latest_ledger_new_owner_operator_id": ledger_candidate,
+                                        "latest_ledger_action": latest.get("action"),
+                                        "latest_ledger_id": latest.get("id"),
+                                        "latest_ledger_created_at": latest.get("created_at"),
+                                    },
+                                    suggested_action=(
+                                        "Confirm which owner is authoritative; the explicit "
+                                        "ledger's latest action released ownership."
+                                    ),
+                                    priority="high",
+                                )
+                            elif ledger_candidate != current_owner:
+                                collector.add_ambiguity(
+                                    category="C",
+                                    record_type=entity_type,
+                                    record_id=cid,
+                                    display_name=display,
+                                    organization_id=org_id,
+                                    issue_code="conflicting_ownership_attribution",
+                                    reasons=[
+                                        "current_owner_differs_from_latest_explicit_ownership_ledger"
+                                    ],
+                                    evidence={
+                                        "current_owner_operator_id": current_owner,
+                                        "latest_ledger_new_owner_operator_id": ledger_candidate,
+                                        "latest_ledger_id": latest.get("id"),
+                                        "latest_ledger_created_at": latest.get("created_at"),
+                                    },
+                                    suggested_action=(
+                                        "Confirm which owner is authoritative; do not infer "
+                                        "from activity or acquisition credit."
+                                    ),
+                                    priority="high",
+                                )
 
         # ── Category D: outstanding obligations ─────────────────────────────
+        def evaluate_effective_responsibility(
+            candidates: list[tuple[str, str | None]],
+            organization_id: str | None,
+            *,
+            domain: str,
+        ) -> tuple[bool, str | None, str | None, str | None]:
+            present = [(source, value) for source, value in candidates if value]
+            if not present:
+                return (
+                    False,
+                    None,
+                    None,
+                    "no_canonical_responsibility_operator_reference",
+                )
+            source, value = present[0]
+            valid, issue = _op_review(
+                operators.get(value),
+                organization_id,
+                domain=domain,
+            )
+            return valid, source, value, issue
+
         for ob in sorted(open_obligations, key=lambda r: r["id"]):
-            kinds = "callback" if ob.get("kind") == "callback" else "message_response"
             collector.preserve("D", "communication_obligation", "D_PRESERVE_OUTSTANDING_OBLIGATION", 1)
-            responsibility_ids = [
-                ob.get("assigned_operator_id"),
-                ob.get("relationship_owner_id"),
-                ob.get("scheduled_by_operator_id"),
-                ob.get("created_by_operator_id"),
-                ob.get("conversation_assigned_operator_id"),
-            ]
-            if not any(responsibility_ids):
+            if ob.get("kind") == "callback":
+                candidates = [
+                    ("assigned_operator_id", ob.get("assigned_operator_id")),
+                    (
+                        "scheduled_event_assigned_operator_id",
+                        ob.get("scheduled_event_assigned_operator_id"),
+                    ),
+                    (
+                        "contact_relationship_operator_id",
+                        ob.get("contact_relationship_operator_id"),
+                    ),
+                ]
+            else:
+                candidates = [
+                    (
+                        "conversation_assigned_operator_id",
+                        ob.get("conversation_assigned_operator_id"),
+                    ),
+                    (
+                        "contact_relationship_operator_id",
+                        ob.get("contact_relationship_operator_id"),
+                    ),
+                ]
+            valid, resp_source, resp_operator, resp_issue = (
+                evaluate_effective_responsibility(
+                    candidates, ob.get("organization_id"), domain="obligation"
+                )
+            )
+            non_responsible_actors = {
+                "created_by_operator_id": ob.get("created_by_operator_id"),
+                "scheduled_by_operator_id": ob.get("scheduled_by_operator_id"),
+                "assigned_by_operator_id": ob.get("assigned_by_operator_id"),
+                "relationship_owner_snapshot_operator_id": ob.get(
+                    "relationship_owner_id"
+                ),
+                "last_attempt_by_operator_id": ob.get("last_attempt_by_operator_id"),
+            }
+            if not valid:
                 collector.add_ambiguity(
                     category="D",
                     record_type="communication_obligation",
@@ -1040,20 +1336,45 @@ async def build_reconciliation_manifest(
                     organization_id=ob.get("organization_id"),
                     issue_code="outstanding_obligation_missing_responsibility",
                     reasons=[
-                        "unresolved_obligation_has_no_assigned_relationship_or_creating_responsibility",
+                        "unresolved_obligation_has_no_valid_effective_responsible_operator",
+                        resp_issue or "effective_responsibility_unresolved",
+                        *(
+                            [f"effective_responsibility_source:{resp_source}"]
+                            if resp_source
+                            else []
+                        ),
+                        "recording_or_creating_actors_are_not_responsible",
                     ],
                     evidence={
                         "kind": ob.get("kind"),
                         "state": ob.get("state"),
                         "scheduled_for": ob.get("scheduled_for"),
                         "scheduled_event_id": ob.get("scheduled_event_id"),
+                        "attempt_count": ob.get("attempt_count"),
+                        "last_attempt_at": ob.get("last_attempt_at"),
+                        "last_attempt_scheduled_for": ob.get(
+                            "last_attempt_scheduled_for"
+                        ),
+                        "reopened_count": ob.get("reopened_count"),
+                        "first_required_attention_at": ob.get(
+                            "first_required_attention_at"
+                        ),
+                        "source_count": ob.get("source_count"),
                         "contact_type": ob.get("contact_type"),
                         "contact_id": ob.get("contact_id"),
+                        "effective_responsibility": {
+                            "source": resp_source,
+                            "operator_id": resp_operator,
+                            "operator_issue": resp_issue,
+                        },
+                        "non_responsible_actor_references": non_responsible_actors,
                         "deadline_or_state_preserved": True,
                     },
                     suggested_action=(
-                        "Preserve the obligation and deadline, then assign responsibility "
-                        "as part of management review. Do not move the contact to cold inventory."
+                        "Preserve the obligation, deadline, attempts and retry state, "
+                        "then assign a valid effective responsible operator as part of "
+                        "management review. Recording/creating actors are not treated "
+                        "as responsible, and the contact is not moved to cold inventory."
                     ),
                     priority="high",
                 )
@@ -1064,13 +1385,24 @@ async def build_reconciliation_manifest(
 
         for commitment in sorted(open_commitments, key=lambda r: r["id"]):
             collector.preserve("D", "sms_conversation_commitment", "D_PRESERVE_OUTSTANDING_OBLIGATION", 1)
-            if not any(
-                [
-                    commitment.get("assigned_operator_id"),
-                    commitment.get("created_by_operator_id"),
-                    commitment.get("conversation_assigned_operator_id"),
-                ]
-            ):
+            valid, resp_source, resp_operator, resp_issue = (
+                evaluate_effective_responsibility(
+                    [
+                        ("assigned_operator_id", commitment.get("assigned_operator_id")),
+                        (
+                            "conversation_assigned_operator_id",
+                            commitment.get("conversation_assigned_operator_id"),
+                        ),
+                        (
+                            "contact_relationship_operator_id",
+                            commitment.get("contact_relationship_operator_id"),
+                        ),
+                    ],
+                    commitment.get("organization_id"),
+                    domain="obligation",
+                )
+            )
+            if not valid:
                 collector.add_ambiguity(
                     category="D",
                     record_type="sms_conversation_commitment",
@@ -1078,17 +1410,45 @@ async def build_reconciliation_manifest(
                     display_name=str(commitment.get("commitment_type") or commitment["id"]),
                     organization_id=commitment.get("organization_id"),
                     issue_code="outstanding_obligation_missing_responsibility",
-                    reasons=["sms_commitment_has_no_assignee_or_creator_responsibility"],
+                    reasons=[
+                        "sms_commitment_has_no_valid_effective_responsible_operator",
+                        resp_issue or "effective_responsibility_unresolved",
+                        *(
+                            [f"effective_responsibility_source:{resp_source}"]
+                            if resp_source
+                            else []
+                        ),
+                        "recording_or_creating_actors_are_not_responsible",
+                    ],
                     evidence={
                         "commitment_type": commitment.get("commitment_type"),
                         "status": commitment.get("status"),
                         "scheduled_for": commitment.get("scheduled_for"),
                         "conversation_id": commitment.get("conversation_id"),
+                        "obligation_id": commitment.get("obligation_id"),
+                        "event_id": commitment.get("event_id"),
+                        "callback_obligation_id": commitment.get(
+                            "callback_obligation_id"
+                        ),
+                        "created_by_operator_id": commitment.get(
+                            "created_by_operator_id"
+                        ),
+                        "effective_responsibility": {
+                            "source": resp_source,
+                            "operator_id": resp_operator,
+                            "operator_issue": resp_issue,
+                        },
+                        "non_responsible_actor_references": {
+                            "created_by_operator_id": commitment.get(
+                                "created_by_operator_id"
+                            )
+                        },
                         "deadline_or_state_preserved": True,
                     },
                     suggested_action=(
-                        "Keep the scheduled commitment intact and assign ownership during "
-                        "management review."
+                        "Keep the scheduled commitment, deadline and retry state intact "
+                        "and assign a valid effective responsible operator during "
+                        "management review. Creating actors are not treated as responsible."
                     ),
                     priority="high",
                 )
@@ -1148,22 +1508,121 @@ async def build_reconciliation_manifest(
             pending_opp_handoffs[r["lead_id"]].append(dict(r))
 
         active_seller_leads: set[str] = set()
+        audited_acquisition_leads: set[str] = set()
+        _OPPORTUNITY_RELEASE_SOURCES = frozenset({"responsibility_removed"})
+
+        def evaluate_opportunity_history(
+            lead_id: str, organization_id: str | None
+        ) -> tuple[dict[str, Any] | None, list[str]]:
+            history = lead_opp_history.get(lead_id, [])
+            if not history:
+                return None, ["no_explicit_responsibility_ledger_entry"]
+            latest = history[0]
+            issues: list[str] = []
+            if latest.get("organization_id") != organization_id or latest.get(
+                "organization_id"
+            ) not in valid_orgs:
+                issues.append(
+                    "opportunity_ledger_organization_does_not_match_lead_or_is_ineligible"
+                )
+            same_timestamp = [
+                row
+                for row in history
+                if row.get("created_at") == latest.get("created_at")
+            ]
+            outcomes: set[tuple[str, str | None]] = set()
+            for row in same_timestamp:
+                source = (row.get("change_source") or "").lower()
+                candidate = row.get("new_operator_id")
+                if source in _OPPORTUNITY_RELEASE_SOURCES or not candidate:
+                    outcomes.add(("release", None))
+                else:
+                    outcomes.add(("assign", candidate))
+                if row.get("organization_id") != organization_id:
+                    issues.append(
+                        "opportunity_ledger_same_timestamp_organization_mismatch"
+                    )
+            if len(outcomes) > 1:
+                issues.append(
+                    "conflicting_opportunity_ledger_entries_at_same_timestamp"
+                )
+            return latest, sorted(set(issues))
 
         def audit_acquisition_responsibility(lead: dict[str, Any]) -> None:
             lead_id = lead["id"]
             org_id = lead.get("organization_id")
             if not in_scope_org(org_id) or lead.get("deleted_at"):
                 return
+            if lead_id in audited_acquisition_leads:
+                return
+            audited_acquisition_leads.add(lead_id)
             if lead.get("agent_id"):
                 collector.preserve(
                     "E", "lead_opportunity", "E_PRESERVE_AGENT_LINKED_OPPORTUNITY", 1
                 )
+                explicit_owner = lead.get("opportunity_owner_operator_id")
+                if explicit_owner:
+                    valid, op_issue = _op_review(
+                        operators.get(explicit_owner), org_id, domain="opportunity"
+                    )
+                    if not valid:
+                        collector.add_ambiguity(
+                            category="E",
+                            record_type="lead_opportunity",
+                            record_id=lead_id,
+                            display_name=contact_display["lead"](lead),
+                            organization_id=org_id,
+                            issue_code="acquisition_responsibility_conflict",
+                            reasons=[
+                                "agent_linked_explicit_opportunity_owner_invalid_or_cross_org",
+                                op_issue or "invalid",
+                            ],
+                            evidence={
+                                "agent_id": lead.get("agent_id"),
+                                "opportunity_owner_operator_id": explicit_owner,
+                                "kanban_stage": lead.get("kanban_stage"),
+                                "agent_relationship_owner_not_substituted": True,
+                                "acquisition_credit_operator_id": lead.get(
+                                    "acquired_by_operator_id"
+                                ),
+                            },
+                            suggested_action=(
+                                "Validate the explicit opportunity owner on this "
+                                "agent-linked opportunity during management review; "
+                                "agent relationship ownership and acquisition credit "
+                                "must not be substituted for it."
+                            ),
+                            priority="high",
+                        )
+                    if lead.get("opportunity_reassignment_required"):
+                        collector.add_ambiguity(
+                            category="E",
+                            record_type="lead_opportunity",
+                            record_id=lead_id,
+                            display_name=contact_display["lead"](lead),
+                            organization_id=org_id,
+                            issue_code="acquisition_responsibility_conflict",
+                            reasons=[
+                                "opportunity_reassignment_required_contradicts_explicit_owner"
+                            ],
+                            evidence={
+                                "opportunity_owner_operator_id": explicit_owner,
+                                "opportunity_reassignment_required": True,
+                            },
+                            suggested_action=(
+                                "Resolve the contradictory reassignment-required state "
+                                "before reconciliation."
+                            ),
+                            priority="high",
+                        )
                 return
             collector.count("E", "lead_opportunity", "E_SELLER_OPPORTUNITY_IN_SCOPE", 1)
             active_seller_leads.add(lead_id)
             current_owner = lead.get("opportunity_owner_operator_id")
             if current_owner:
-                valid, op_issue = _op_review(operators.get(current_owner), org_id)
+                valid, op_issue = _op_review(
+                    operators.get(current_owner), org_id, domain="opportunity"
+                )
                 if not valid:
                     collector.add_ambiguity(
                         category="E",
@@ -1183,6 +1642,94 @@ async def build_reconciliation_manifest(
                         ),
                         priority="high",
                     )
+                    return
+                if lead.get("opportunity_reassignment_required"):
+                    collector.add_ambiguity(
+                        category="E",
+                        record_type="lead_opportunity",
+                        record_id=lead_id,
+                        display_name=contact_display["lead"](lead),
+                        organization_id=org_id,
+                        issue_code="acquisition_responsibility_conflict",
+                        reasons=[
+                            "opportunity_reassignment_required_contradicts_explicit_owner"
+                        ],
+                        evidence={
+                            "opportunity_owner_operator_id": current_owner,
+                            "opportunity_reassignment_required": True,
+                        },
+                        suggested_action=(
+                            "Resolve the contradictory reassignment-required state "
+                            "before reconciliation."
+                        ),
+                        priority="high",
+                    )
+                latest, ledger_issues = evaluate_opportunity_history(lead_id, org_id)
+                if latest is not None:
+                    if ledger_issues:
+                        collector.add_ambiguity(
+                            category="E",
+                            record_type="lead_opportunity",
+                            record_id=lead_id,
+                            display_name=contact_display["lead"](lead),
+                            organization_id=org_id,
+                            issue_code="acquisition_responsibility_conflict",
+                            reasons=ledger_issues,
+                            evidence={
+                                "opportunity_owner_operator_id": current_owner,
+                                "latest_ledger": latest,
+                            },
+                            suggested_action=(
+                                "Resolve the conflicting ownership ledger evidence "
+                                "before reconciliation."
+                            ),
+                            priority="high",
+                        )
+                    else:
+                        candidate = latest.get("new_operator_id")
+                        source = (latest.get("change_source") or "").lower()
+                        if source in _OPPORTUNITY_RELEASE_SOURCES or not candidate:
+                            collector.add_ambiguity(
+                                category="E",
+                                record_type="lead_opportunity",
+                                record_id=lead_id,
+                                display_name=contact_display["lead"](lead),
+                                organization_id=org_id,
+                                issue_code="acquisition_responsibility_conflict",
+                                reasons=[
+                                    "current_owner_contradicts_latest_release_ledger_entry"
+                                ],
+                                evidence={
+                                    "opportunity_owner_operator_id": current_owner,
+                                    "latest_ledger": latest,
+                                },
+                                suggested_action=(
+                                    "Confirm which owner is authoritative; the latest "
+                                    "explicit ledger entry released responsibility."
+                                ),
+                                priority="high",
+                            )
+                        elif candidate != current_owner:
+                            collector.add_ambiguity(
+                                category="E",
+                                record_type="lead_opportunity",
+                                record_id=lead_id,
+                                display_name=contact_display["lead"](lead),
+                                organization_id=org_id,
+                                issue_code="acquisition_responsibility_conflict",
+                                reasons=[
+                                    "current_owner_differs_from_latest_explicit_opportunity_ledger"
+                                ],
+                                evidence={
+                                    "opportunity_owner_operator_id": current_owner,
+                                    "latest_ledger": latest,
+                                },
+                                suggested_action=(
+                                    "Confirm which owner is authoritative before "
+                                    "reconciliation."
+                                ),
+                                priority="high",
+                            )
                 return
             if lead.get("opportunity_reassignment_required"):
                 collector.add_ambiguity(
@@ -1205,10 +1752,89 @@ async def build_reconciliation_manifest(
                     priority="high",
                 )
                 return
+            if lead_id in pending_opp_handoffs:
+                collector.add_ambiguity(
+                    category="E",
+                    record_type="lead_opportunity",
+                    record_id=lead_id,
+                    display_name=contact_display["lead"](lead),
+                    organization_id=org_id,
+                    issue_code="acquisition_responsibility_pending_handoff",
+                    reasons=[
+                        "pending_opportunity_handoff_preserved",
+                        "pending_handoff_requires_management_review_not_deterministic_proposal",
+                    ],
+                    evidence={"pending_handoffs": pending_opp_handoffs[lead_id]},
+                    suggested_action=(
+                        "Preserve the pending opportunity handoff and follow up on "
+                        "acceptance; do not discard the existing handoff responsibility "
+                        "or generate a deterministic restoration proposal."
+                    ),
+                    priority="high",
+                )
+                return
             assigned_rep = lead.get("assigned_representative_id")
             if assigned_rep:
-                valid, op_issue = _op_review(operators.get(assigned_rep), org_id)
+                valid, op_issue = _op_review(
+                    operators.get(assigned_rep), org_id, domain="opportunity"
+                )
                 if valid:
+                    latest, ledger_issues = evaluate_opportunity_history(
+                        lead_id, org_id
+                    )
+                    if latest is not None:
+                        if ledger_issues:
+                            collector.add_ambiguity(
+                                category="E",
+                                record_type="lead_opportunity",
+                                record_id=lead_id,
+                                display_name=contact_display["lead"](lead),
+                                organization_id=org_id,
+                                issue_code="acquisition_responsibility_conflict",
+                                reasons=[
+                                    "assigned_representative_contradicts_conflicting_opportunity_ledger",
+                                    *ledger_issues,
+                                ],
+                                evidence={
+                                    "assigned_representative_id": assigned_rep,
+                                    "latest_ledger": latest,
+                                },
+                                suggested_action=(
+                                    "Resolve the conflicting opportunity responsibility "
+                                    "ledger evidence before reconciliation."
+                                ),
+                                priority="high",
+                            )
+                            return
+                        candidate = latest.get("new_operator_id")
+                        source = (latest.get("change_source") or "").lower()
+                        if (
+                            source in _OPPORTUNITY_RELEASE_SOURCES
+                            or not candidate
+                            or candidate != assigned_rep
+                        ):
+                            collector.add_ambiguity(
+                                category="E",
+                                record_type="lead_opportunity",
+                                record_id=lead_id,
+                                display_name=contact_display["lead"](lead),
+                                organization_id=org_id,
+                                issue_code="acquisition_responsibility_conflict",
+                                reasons=[
+                                    "assigned_representative_contradicts_latest_opportunity_ledger"
+                                ],
+                                evidence={
+                                    "assigned_representative_id": assigned_rep,
+                                    "latest_ledger": latest,
+                                },
+                                suggested_action=(
+                                    "Confirm whether the assigned representative or the "
+                                    "latest explicit responsibility ledger entry is "
+                                    "authoritative before reconciliation."
+                                ),
+                                priority="high",
+                            )
+                            return
                     collector.add_proposal(
                         category="E",
                         record_type="lead_opportunity",
@@ -1235,13 +1861,74 @@ async def build_reconciliation_manifest(
                             "assignment as current responsibility for seller-track leads."
                         ),
                     )
-                    return
+                else:
+                    collector.add_ambiguity(
+                        category="E",
+                        record_type="lead_opportunity",
+                        record_id=lead_id,
+                        display_name=contact_display["lead"](lead),
+                        organization_id=org_id,
+                        issue_code="acquisition_responsibility_conflict",
+                        reasons=[
+                            "assigned_representative_invalid_or_ineligible",
+                            op_issue or "invalid",
+                        ],
+                        evidence={
+                            "assigned_representative_id": assigned_rep,
+                            "kanban_stage": lead.get("kanban_stage"),
+                        },
+                        suggested_action=(
+                            "Resolve the assigned representative reference before "
+                            "reconciliation; it is not a live eligible opportunity owner."
+                        ),
+                        priority="high",
+                    )
+                return
             history = lead_opp_history.get(lead_id, [])
             if history:
+                latest, ledger_issues = evaluate_opportunity_history(lead_id, org_id)
+                if latest is not None and ledger_issues:
+                    collector.add_ambiguity(
+                        category="E",
+                        record_type="lead_opportunity",
+                        record_id=lead_id,
+                        display_name=contact_display["lead"](lead),
+                        organization_id=org_id,
+                        issue_code="missing_acquisition_responsibility",
+                        reasons=["opportunity_ledger_evidence_conflict", *ledger_issues],
+                        evidence={"latest_ledger": latest},
+                        suggested_action=(
+                            "Assign acquisition responsibility after management review; "
+                            "the ledger evidence conflicts or does not match the lead organization."
+                        ),
+                        priority="high",
+                    )
+                    return
                 latest = history[0]
                 candidate = latest.get("new_operator_id")
-                valid, op_issue = _op_review(operators.get(candidate), org_id)
-                if candidate and valid:
+                source = (latest.get("change_source") or "").lower()
+                if source in _OPPORTUNITY_RELEASE_SOURCES or not candidate:
+                    collector.add_ambiguity(
+                        category="E",
+                        record_type="lead_opportunity",
+                        record_id=lead_id,
+                        display_name=contact_display["lead"](lead),
+                        organization_id=org_id,
+                        issue_code="missing_acquisition_responsibility",
+                        reasons=["latest_opportunity_ledger_entry_is_release_or_empty"],
+                        evidence={"latest_ledger": latest},
+                        suggested_action=(
+                            "Assign acquisition responsibility after management review; "
+                            "the latest ledger entry released responsibility and earlier "
+                            "entries must not be resurrected."
+                        ),
+                        priority="high",
+                    )
+                    return
+                valid, op_issue = _op_review(
+                    operators.get(candidate), org_id, domain="opportunity"
+                )
+                if valid:
                     collector.add_proposal(
                         category="E",
                         record_type="lead_opportunity",
@@ -1259,12 +1946,13 @@ async def build_reconciliation_manifest(
                                 "source_id": latest.get("id"),
                                 "change_source": latest.get("change_source"),
                                 "new_operator_id": candidate,
+                                "organization_id": latest.get("organization_id"),
                                 "created_at": latest.get("created_at"),
                             }
                         ],
                         reason=(
                             "Latest explicit opportunity-responsibility ledger entry "
-                            "names a valid active same-organization operator."
+                            "names a valid active same-organization eligible operator."
                         ),
                     )
                 else:
@@ -1283,23 +1971,6 @@ async def build_reconciliation_manifest(
                         ),
                         priority="high",
                     )
-                return
-            if lead_id in pending_opp_handoffs:
-                collector.add_ambiguity(
-                    category="E",
-                    record_type="lead_opportunity",
-                    record_id=lead_id,
-                    display_name=contact_display["lead"](lead),
-                    organization_id=org_id,
-                    issue_code="acquisition_responsibility_pending_handoff",
-                    reasons=["pending_opportunity_handoff_preserved"],
-                    evidence={"pending_handoffs": pending_opp_handoffs[lead_id]},
-                    suggested_action=(
-                        "Preserve the pending opportunity handoff and follow up on "
-                        "acceptance; do not discard the existing handoff responsibility."
-                    ),
-                    priority="high",
-                )
                 return
             collector.add_ambiguity(
                 category="E",
@@ -1329,16 +2000,70 @@ async def build_reconciliation_manifest(
                 continue
             if lead.get("kanban_stage") in ACTIVE_OPPORTUNITY_STAGES:
                 audit_acquisition_responsibility(lead)
-            elif lead.get("agent_id") and lead.get("kanban_stage") == "Agent Listing":
-                collector.preserve(
-                    "E", "lead_opportunity", "E_PRESERVE_AGENT_LINKED_OPPORTUNITY", 1
-                )
+            elif (
+                lead.get("agent_id")
+                and lead.get("kanban_stage") == "Agent Listing"
+                and not lead.get("opportunity_owner_operator_id")
+            ):
+                auditor_id = lead["id"]
+                if auditor_id not in audited_acquisition_leads:
+                    audited_acquisition_leads.add(auditor_id)
+                    collector.preserve(
+                        "E", "lead_opportunity", "E_PRESERVE_AGENT_LINKED_OPPORTUNITY", 1
+                    )
             if lead.get("opportunity_owner_operator_id"):
                 # A deal may exist on a lead whose stage moved out of the board
-                # stage set; still audit explicit opportunity ownership validity.
-                if lead["id"] not in active_seller_leads and not lead.get("agent_id"):
-                    active_seller_leads.add(lead["id"])
-                    audit_acquisition_responsibility(lead)
+                # stage set; still audit explicit opportunity ownership validity,
+                # including explicit ownership on agent-linked opportunities.
+                audit_acquisition_responsibility(lead)
+
+        _DEAL_RELEASE_ACTIONS = frozenset(
+            {
+                "returned",
+                "unassigned",
+                "removed",
+                "released",
+                "invalidated",
+                "reassignment_required",
+            }
+        )
+
+        def evaluate_deal_history(
+            deal_id: str, department: str, organization_id: str | None
+        ) -> tuple[dict[str, Any] | None, list[str]]:
+            history = deal_resp_history.get((deal_id, department), [])
+            if not history:
+                return None, ["no_explicit_responsibility_ledger_entry"]
+            latest = history[0]
+            issues: list[str] = []
+            if latest.get("organization_id") != organization_id or latest.get(
+                "organization_id"
+            ) not in valid_orgs:
+                issues.append(
+                    "responsibility_ledger_organization_does_not_match_deal_or_is_ineligible"
+                )
+            same_timestamp = [
+                row
+                for row in history
+                if row.get("created_at") == latest.get("created_at")
+            ]
+            outcomes: set[tuple[str, str | None]] = set()
+            for row in same_timestamp:
+                action = (row.get("action") or "").lower()
+                candidate = row.get("new_operator_id")
+                if action in _DEAL_RELEASE_ACTIONS or not candidate:
+                    outcomes.add(("release", None))
+                else:
+                    outcomes.add(("assign", candidate))
+                if row.get("organization_id") != organization_id:
+                    issues.append(
+                        "responsibility_ledger_same_timestamp_organization_mismatch"
+                    )
+            if len(outcomes) > 1:
+                issues.append(
+                    "conflicting_responsibility_ledger_entries_at_same_timestamp"
+                )
+            return latest, sorted(set(issues))
 
         def audit_department_responsibility(
             deal: dict[str, Any], department: str, *, require: bool
@@ -1350,7 +2075,9 @@ async def build_reconciliation_manifest(
             current = deal_responsibilities.get((deal_id, department))
             operator_id = current.get("operator_id") if current else None
             if operator_id:
-                valid, op_issue = _op_review(operators.get(operator_id), org_id)
+                valid, op_issue = _op_review(
+                    operators.get(operator_id), org_id, domain=department
+                )
                 if not valid:
                     collector.add_ambiguity(
                         category="E",
@@ -1374,6 +2101,77 @@ async def build_reconciliation_manifest(
                         ),
                         priority="high",
                     )
+                latest, ledger_issues = evaluate_deal_history(
+                    deal_id, department, org_id
+                )
+                if latest is not None:
+                    if ledger_issues:
+                        collector.add_ambiguity(
+                            category="E",
+                            record_type="deal",
+                            record_id=deal_id,
+                            display_name=str(deal.get("id")),
+                            organization_id=org_id,
+                            issue_code=f"conflicting_{department}_responsibility",
+                            reasons=ledger_issues,
+                            evidence={
+                                "department": department,
+                                "operator_id": operator_id,
+                                "latest_ledger": latest,
+                            },
+                            suggested_action=(
+                                f"Resolve conflicting {department} responsibility ledger "
+                                "evidence before reconciliation."
+                            ),
+                            priority="high",
+                        )
+                    else:
+                        candidate = latest.get("new_operator_id")
+                        action = (latest.get("action") or "").lower()
+                        if action in _DEAL_RELEASE_ACTIONS or not candidate:
+                            collector.add_ambiguity(
+                                category="E",
+                                record_type="deal",
+                                record_id=deal_id,
+                                display_name=str(deal.get("id")),
+                                organization_id=org_id,
+                                issue_code=f"conflicting_{department}_responsibility",
+                                reasons=[
+                                    "current_responsibility_contradicts_latest_release_ledger_entry"
+                                ],
+                                evidence={
+                                    "department": department,
+                                    "operator_id": operator_id,
+                                    "latest_ledger": latest,
+                                },
+                                suggested_action=(
+                                    f"Confirm {department} responsibility; the latest "
+                                    "explicit ledger entry returned or removed responsibility."
+                                ),
+                                priority="high",
+                            )
+                        elif candidate != operator_id:
+                            collector.add_ambiguity(
+                                category="E",
+                                record_type="deal",
+                                record_id=deal_id,
+                                display_name=str(deal.get("id")),
+                                organization_id=org_id,
+                                issue_code=f"conflicting_{department}_responsibility",
+                                reasons=[
+                                    "current_responsibility_differs_from_latest_explicit_ledger"
+                                ],
+                                evidence={
+                                    "department": department,
+                                    "operator_id": operator_id,
+                                    "latest_ledger": latest,
+                                },
+                                suggested_action=(
+                                    f"Confirm which {department} responsible operator "
+                                    "is authoritative before reconciliation."
+                                ),
+                                priority="high",
+                            )
                 return
             pending = pending_deal_handoffs.get((deal_id, department), [])
             if pending:
@@ -1398,45 +2196,118 @@ async def build_reconciliation_manifest(
                 )
                 return
             history = deal_resp_history.get((deal_id, department), [])
-            for entry in history:
-                candidate = entry.get("new_operator_id")
-                if entry.get("action") in ("assigned", "reassigned", "auto_assigned") and candidate:
-                    valid, _ = _op_review(operators.get(candidate), org_id)
-                    if valid:
-                        collector.add_proposal(
-                            category="E",
-                            record_type="deal",
-                            record_id=deal_id,
-                            display_name=str(deal.get("id")),
-                            organization_id=org_id,
-                            rule=f"restore_{department}_responsibility_from_explicit_ledger",
-                            discrepancy=f"missing_{department}_responsibility_restorable_from_ledger",
-                            field=f"deal_responsibilities.{department}.operator_id",
-                            current_value=None,
-                            proposed_value=candidate,
-                            evidence=[
-                                {
-                                    "source_table": "deal_responsibility_history",
-                                    "source_id": entry.get("id"),
-                                    "department": department,
-                                    "action": entry.get("action"),
-                                    "new_operator_id": candidate,
-                                    "created_at": entry.get("created_at"),
-                                },
-                                {
-                                    "source_table": "deals",
-                                    "source_id": deal_id,
-                                    "stage": deal.get("stage"),
-                                },
-                            ],
-                            reason=(
-                                f"Active deal is missing {department} responsibility; the "
-                                "latest explicit responsibility ledger entry names a valid "
-                                "active same-organization operator."
-                            ),
-                        )
-                        return
-                    break
+            if history:
+                latest, ledger_issues = evaluate_deal_history(
+                    deal_id, department, org_id
+                )
+                if latest is not None and ledger_issues:
+                    collector.add_ambiguity(
+                        category="E",
+                        record_type="deal",
+                        record_id=deal_id,
+                        display_name=str(deal.get("id")),
+                        organization_id=org_id,
+                        issue_code=f"missing_{department}_responsibility",
+                        reasons=["responsibility_ledger_evidence_conflict", *ledger_issues],
+                        evidence={
+                            "department": department,
+                            "latest_ledger": latest,
+                        },
+                        suggested_action=(
+                            f"Assign {department} responsibility during management "
+                            "review; the ledger evidence conflicts or does not match "
+                            "the deal organization."
+                        ),
+                        priority="high",
+                    )
+                    return
+                latest = history[0]
+                candidate = latest.get("new_operator_id")
+                action = (latest.get("action") or "").lower()
+                if action in _DEAL_RELEASE_ACTIONS or not candidate:
+                    collector.add_ambiguity(
+                        category="E",
+                        record_type="deal",
+                        record_id=deal_id,
+                        display_name=str(deal.get("id")),
+                        organization_id=org_id,
+                        issue_code=f"missing_{department}_responsibility",
+                        reasons=[
+                            "latest_explicit_responsibility_ledger_entry_is_release_or_empty"
+                        ],
+                        evidence={
+                            "department": department,
+                            "latest_ledger": latest,
+                        },
+                        suggested_action=(
+                            f"Assign {department} responsibility during management "
+                            "review; the latest ledger entry returned or removed "
+                            "responsibility and earlier entries must not be resurrected."
+                        ),
+                        priority="high",
+                    )
+                    return
+                valid, op_issue = _op_review(
+                    operators.get(candidate), org_id, domain=department
+                )
+                if valid:
+                    collector.add_proposal(
+                        category="E",
+                        record_type="deal",
+                        record_id=deal_id,
+                        display_name=str(deal.get("id")),
+                        organization_id=org_id,
+                        rule=f"restore_{department}_responsibility_from_explicit_ledger",
+                        discrepancy=f"missing_{department}_responsibility_restorable_from_ledger",
+                        field=f"deal_responsibilities.{department}.operator_id",
+                        current_value=None,
+                        proposed_value=candidate,
+                        evidence=[
+                            {
+                                "source_table": "deal_responsibility_history",
+                                "source_id": latest.get("id"),
+                                "department": department,
+                                "action": latest.get("action"),
+                                "new_operator_id": candidate,
+                                "organization_id": latest.get("organization_id"),
+                                "created_at": latest.get("created_at"),
+                            },
+                            {
+                                "source_table": "deals",
+                                "source_id": deal_id,
+                                "stage": deal.get("stage"),
+                            },
+                        ],
+                        reason=(
+                            f"Active deal is missing {department} responsibility; the "
+                            "latest explicit responsibility ledger entry names a valid "
+                            "active same-organization eligible operator."
+                        ),
+                    )
+                else:
+                    collector.add_ambiguity(
+                        category="E",
+                        record_type="deal",
+                        record_id=deal_id,
+                        display_name=str(deal.get("id")),
+                        organization_id=org_id,
+                        issue_code=f"missing_{department}_responsibility",
+                        reasons=[
+                            f"active_deal_missing_{department}_responsibility",
+                            f"ledger_candidate_rejected:{op_issue or 'invalid'}",
+                        ],
+                        evidence={
+                            "department": department,
+                            "latest_ledger": latest,
+                        },
+                        suggested_action=(
+                            f"Assign {department} responsibility during management "
+                            "review; the ledger candidate is not a live eligible "
+                            "operator for this department."
+                        ),
+                        priority="high",
+                    )
+                return
             collector.add_ambiguity(
                 category="E",
                 record_type="deal",
@@ -1496,6 +2367,32 @@ async def build_reconciliation_manifest(
         for r in event_history_rows:
             event_history[r["event_id"]].append(dict(r))
 
+        def evaluate_event_history(
+            event_id: str,
+        ) -> tuple[dict[str, Any] | None, list[str]]:
+            history = event_history.get(event_id, [])
+            if not history:
+                return None, ["no_event_assignment_history_entry"]
+            latest = history[0]
+            issues: list[str] = []
+            same_timestamp = [
+                row
+                for row in history
+                if row.get("assigned_at") == latest.get("assigned_at")
+            ]
+            outcomes: set[tuple[str, str | None]] = set()
+            for row in same_timestamp:
+                candidate = row.get("new_assignee_operator_id")
+                if candidate:
+                    outcomes.add(("assign", candidate))
+                else:
+                    outcomes.add(("release", None))
+            if len(outcomes) > 1:
+                issues.append(
+                    "conflicting_event_assignment_history_entries_at_same_timestamp"
+                )
+            return latest, sorted(issues)
+
         event_status_counts: dict[str, int] = defaultdict(int)
         for event_id, event in sorted(events.items()):
             org_id = event.get("organization_id")
@@ -1511,7 +2408,9 @@ async def build_reconciliation_manifest(
             collector.count("F", "event", "F_PENDING_EVENT_IN_SCOPE", 1)
             assignee = event.get("assigned_operator_id")
             if assignee:
-                valid, op_issue = _op_review(operators.get(assignee), org_id)
+                valid, op_issue = _op_review(
+                    operators.get(assignee), org_id, domain="event"
+                )
                 if not valid:
                     collector.add_ambiguity(
                         category="F",
@@ -1532,69 +2431,203 @@ async def build_reconciliation_manifest(
                         ),
                         priority="high",
                     )
+                latest, ledger_issues = evaluate_event_history(event_id)
+                if latest is not None:
+                    if ledger_issues:
+                        collector.add_ambiguity(
+                            category="F",
+                            record_type="event",
+                            record_id=event_id,
+                            display_name=str(event.get("event_time") or event_id),
+                            organization_id=org_id,
+                            issue_code="conflicting_event_assignee",
+                            reasons=ledger_issues,
+                            evidence={
+                                "assigned_operator_id": assignee,
+                                "latest_assignment_history": latest,
+                            },
+                            suggested_action=(
+                                "Resolve conflicting event assignment history before "
+                                "reconciliation."
+                            ),
+                            priority="high",
+                        )
+                    else:
+                        candidate = latest.get("new_assignee_operator_id")
+                        if not candidate:
+                            collector.add_ambiguity(
+                                category="F",
+                                record_type="event",
+                                record_id=event_id,
+                                display_name=str(event.get("event_time") or event_id),
+                                organization_id=org_id,
+                                issue_code="conflicting_event_assignee",
+                                reasons=[
+                                    "current_assignee_contradicts_latest_release_history_entry"
+                                ],
+                                evidence={
+                                    "assigned_operator_id": assignee,
+                                    "latest_assignment_history": latest,
+                                },
+                                suggested_action=(
+                                    "Confirm the authoritative event assignee; the latest "
+                                    "assignment history entry released the assignee."
+                                ),
+                                priority="high",
+                            )
+                        elif candidate != assignee:
+                            collector.add_ambiguity(
+                                category="F",
+                                record_type="event",
+                                record_id=event_id,
+                                display_name=str(event.get("event_time") or event_id),
+                                organization_id=org_id,
+                                issue_code="conflicting_event_assignee",
+                                reasons=[
+                                    "current_assignee_differs_from_latest_assignment_history"
+                                ],
+                                evidence={
+                                    "assigned_operator_id": assignee,
+                                    "latest_assignment_history": latest,
+                                },
+                                suggested_action=(
+                                    "Confirm which event assignee is authoritative before "
+                                    "reconciliation."
+                                ),
+                                priority="high",
+                            )
                 continue
-            history = event_history.get(event_id, [])
-            latest = history[0] if history else None
-            candidate = latest.get("new_assignee_operator_id") if latest else None
-            valid, _ = _op_review(operators.get(candidate), org_id)
-            if latest and candidate and valid:
-                collector.add_proposal(
-                    category="F",
-                    record_type="event",
-                    record_id=event_id,
-                    display_name=str(event.get("event_time") or event_id),
-                    organization_id=org_id,
-                    rule="restore_event_assignee_from_assignment_history",
-                    discrepancy="missing_event_responsibility_restorable_from_history",
-                    field="assigned_operator_id",
-                    current_value=None,
-                    proposed_value=candidate,
-                    evidence=[
-                        {
-                            "source_table": "event_assignment_history",
-                            "source_id": latest.get("id"),
-                            "new_assignee_operator_id": candidate,
-                            "assigned_at": latest.get("assigned_at"),
-                        },
-                        {
-                            "source_table": "events",
-                            "source_id": event_id,
+            latest, ledger_issues = evaluate_event_history(event_id)
+            if latest is not None:
+                if ledger_issues:
+                    collector.add_ambiguity(
+                        category="F",
+                        record_type="event",
+                        record_id=event_id,
+                        display_name=str(event.get("event_time") or event_id),
+                        organization_id=org_id,
+                        issue_code="missing_event_responsibility",
+                        reasons=["event_assignment_history_conflict", *ledger_issues],
+                        evidence={
                             "event_time": event.get("event_time"),
-                            "status": status,
+                            "latest_assignment_history": latest,
                         },
-                    ],
-                    reason=(
-                        "Pending event has no assignee; the latest explicit assignment "
-                        "history entry names a valid active same-organization operator."
-                    ),
+                        suggested_action=(
+                            "Preserve the event and schedule; resolve the conflicting "
+                            "assignment history during management review."
+                        ),
+                        priority="high",
+                    )
+                    continue
+                latest = event_history[event_id][0]
+                candidate = latest.get("new_assignee_operator_id")
+                if not candidate:
+                    collector.add_ambiguity(
+                        category="F",
+                        record_type="event",
+                        record_id=event_id,
+                        display_name=str(event.get("event_time") or event_id),
+                        organization_id=org_id,
+                        issue_code="missing_event_responsibility",
+                        reasons=[
+                            "latest_explicit_event_assignment_history_is_release_or_empty"
+                        ],
+                        evidence={
+                            "event_time": event.get("event_time"),
+                            "latest_assignment_history": latest,
+                        },
+                        suggested_action=(
+                            "Assign an event responsible operator during management "
+                            "review; do not resurrect an earlier assignee past the "
+                            "authoritative release."
+                        ),
+                        priority="high",
+                    )
+                    continue
+                valid, op_issue = _op_review(
+                    operators.get(candidate), org_id, domain="event"
                 )
-            else:
-                collector.add_ambiguity(
-                    category="F",
-                    record_type="event",
-                    record_id=event_id,
-                    display_name=str(event.get("event_time") or event_id),
-                    organization_id=org_id,
-                    issue_code="missing_event_responsibility",
-                    reasons=[
-                        "pending_event_has_no_assigned_operator",
-                        "no_explicit_valid_assignment_history",
-                    ],
-                    evidence={
-                        "event_time": event.get("event_time"),
-                        "event_purpose": event.get("event_purpose"),
-                        "lead_id": event.get("lead_id"),
-                        "agent_id": event.get("agent_id"),
-                        "buyer_id": event.get("buyer_id"),
-                        "created_by_username": event.get("operator_id"),
-                        "assigned_by_operator_id": event.get("assigned_by_operator_id"),
-                    },
-                    suggested_action=(
-                        "Assign a responsible operator for this scheduled event. "
-                        "Preserve event_time, assignment history, and completion evidence."
-                    ),
-                    priority="high",
-                )
+                if valid:
+                    collector.add_proposal(
+                        category="F",
+                        record_type="event",
+                        record_id=event_id,
+                        display_name=str(event.get("event_time") or event_id),
+                        organization_id=org_id,
+                        rule="restore_event_assignee_from_assignment_history",
+                        discrepancy="missing_event_responsibility_restorable_from_history",
+                        field="assigned_operator_id",
+                        current_value=None,
+                        proposed_value=candidate,
+                        evidence=[
+                            {
+                                "source_table": "event_assignment_history",
+                                "source_id": latest.get("id"),
+                                "new_assignee_operator_id": candidate,
+                                "assigned_at": latest.get("assigned_at"),
+                            },
+                            {
+                                "source_table": "events",
+                                "source_id": event_id,
+                                "event_time": event.get("event_time"),
+                                "status": status,
+                            },
+                        ],
+                        reason=(
+                            "Pending event has no assignee; the latest explicit assignment "
+                            "history entry names a valid active same-organization operator."
+                        ),
+                    )
+                else:
+                    collector.add_ambiguity(
+                        category="F",
+                        record_type="event",
+                        record_id=event_id,
+                        display_name=str(event.get("event_time") or event_id),
+                        organization_id=org_id,
+                        issue_code="missing_event_responsibility",
+                        reasons=[
+                            "pending_event_has_no_assigned_operator",
+                            f"assignment_history_candidate_rejected:{op_issue or 'invalid'}",
+                        ],
+                        evidence={
+                            "event_time": event.get("event_time"),
+                            "event_purpose": event.get("event_purpose"),
+                            "latest_assignment_history": latest,
+                        },
+                        suggested_action=(
+                            "Assign a responsible operator for this scheduled event. "
+                            "Preserve event_time, assignment history, and completion evidence."
+                        ),
+                        priority="high",
+                    )
+                continue
+            collector.add_ambiguity(
+                category="F",
+                record_type="event",
+                record_id=event_id,
+                display_name=str(event.get("event_time") or event_id),
+                organization_id=org_id,
+                issue_code="missing_event_responsibility",
+                reasons=[
+                    "pending_event_has_no_assigned_operator",
+                    "no_explicit_valid_assignment_history",
+                ],
+                evidence={
+                    "event_time": event.get("event_time"),
+                    "event_purpose": event.get("event_purpose"),
+                    "lead_id": event.get("lead_id"),
+                    "agent_id": event.get("agent_id"),
+                    "buyer_id": event.get("buyer_id"),
+                    "created_by_username": event.get("operator_id"),
+                    "assigned_by_operator_id": event.get("assigned_by_operator_id"),
+                },
+                suggested_action=(
+                    "Assign a responsible operator for this scheduled event. "
+                    "Preserve event_time, assignment history, and completion evidence."
+                ),
+                priority="high",
+            )
         collector.preserved["F_event_status_counts"] = dict(sorted(event_status_counts.items()))
         collector.preserved["F_assignment_history_rows"] = len(event_history_rows)
         collector.preserved["F_completion_evidence_rows"] = sum(
@@ -1629,6 +2662,96 @@ async def build_reconciliation_manifest(
                 ),
                 priority=priority,
             )
+
+        call_log_org_map = {
+            r["id"]: {"id": r["id"], "organization_id": r["organization_id"]}
+            for r in await conn.fetch("SELECT id, organization_id FROM call_logs")
+        }
+        sms_conversation_org_map = {
+            r["id"]: {"id": r["id"], "organization_id": r["organization_id"]}
+            for r in await conn.fetch(
+                "SELECT id, organization_id FROM sms_conversations"
+            )
+        }
+        work_allocation_org_map = {
+            r["id"]: {"id": r["id"], "organization_id": r["organization_id"]}
+            for r in await conn.fetch(
+                "SELECT id, organization_id FROM work_allocations"
+            )
+        }
+        obligation_org_map = {
+            r["id"]: {"id": r["id"], "organization_id": r["organization_id"]}
+            for r in await conn.fetch(
+                "SELECT id, organization_id FROM communication_obligations"
+            )
+        }
+
+        def operator_reference_issues(
+            refs: dict[str, str | None], target_org: str | None = None
+        ) -> tuple[list[str], dict[str, str | None]]:
+            issues: list[str] = []
+            resolved: dict[str, str | None] = {}
+            for label, op_id in refs.items():
+                if not op_id:
+                    continue
+                op = operators.get(op_id)
+                if op is None:
+                    issues.append(f"{label}_operator_record_missing")
+                    resolved[label] = None
+                    continue
+                op_org = op.get("organization_id")
+                resolved[label] = op_org
+                if not op_org:
+                    issues.append(f"{label}_operator_organization_unresolved")
+                    continue
+                if op_org in excluded_orgs:
+                    issues.append(f"{label}_operator_in_excluded_scope")
+                    continue
+                if op_org not in orgs:
+                    issues.append(f"{label}_operator_organization_record_missing")
+                    continue
+                if op_org not in proposal_orgs:
+                    issues.append(
+                        f"{label}_operator_organization_not_approved_for_restoration_proposal"
+                    )
+                    continue
+                if target_org is not None and op_org != target_org:
+                    issues.append(f"{label}_operator_belongs_to_other_organization")
+            return sorted(set(issues)), resolved
+
+        def parent_reference_issues(
+            links: list[tuple[str, str | None, dict[str, dict[str, Any]]]],
+            target_org: str | None = None,
+        ) -> tuple[list[str], dict[str, str | None]]:
+            issues: list[str] = []
+            resolved: dict[str, str | None] = {}
+            for label, parent_id, parent_map in links:
+                if not parent_id:
+                    continue
+                parent = parent_map.get(parent_id)
+                if parent is None:
+                    issues.append(f"{label}_record_missing")
+                    resolved[label] = None
+                    continue
+                parent_org = parent.get("organization_id")
+                resolved[label] = parent_org
+                if not parent_org:
+                    issues.append(f"{label}_organization_unresolved")
+                    continue
+                if parent_org in excluded_orgs:
+                    issues.append(f"{label}_in_excluded_scope")
+                    continue
+                if parent_org not in orgs:
+                    issues.append(f"{label}_organization_record_missing")
+                    continue
+                if parent_org not in proposal_orgs:
+                    issues.append(
+                        f"{label}_organization_not_approved_for_restoration_proposal"
+                    )
+                    continue
+                if target_org is not None and parent_org != target_org:
+                    issues.append(f"{label}_belongs_to_other_organization")
+            return sorted(set(issues)), resolved
 
         # Orphan organization references on core tables.
         for table in (
@@ -1892,41 +3015,192 @@ async def build_reconciliation_manifest(
                 priority="high" if row.get("role") == "admin" else "medium",
             )
 
-        # Events: deterministic org derivation only from consistent linked contacts.
+        # Events: deterministic org derivation only from consistent,
+        # organization-matched, eligible references.
+        _EVENT_OPERATOR_REF_COLUMNS = (
+            "assigned_operator_id",
+            "assigned_by_operator_id",
+            "completed_by_operator_id",
+            "booked_by_operator_id",
+            "conducted_by_operator_id",
+            "no_show_by_operator_id",
+        )
         for event_id, event in sorted(events.items()):
             org_id = event.get("organization_id")
-            linked_orgs: dict[str, str] = {}
-            for kind, table in (("lead", leads), ("agent", agents), ("buyer", buyers)):
-                linked_id = event.get(f"{kind}_id") if kind != "agent" else event.get("agent_id")
-                if linked_id and linked_id in table:
-                    linked_orgs[kind] = table[linked_id].get("organization_id")
-            non_null_linked = {k: v for k, v in linked_orgs.items() if v}
             if org_id in excluded_orgs:
                 continue
-            if org_id is None:
-                if not linked_orgs:
+            linked_orgs: dict[str, str | None] = {}
+            missing_linked: list[str] = []
+            for kind, table in (("lead", leads), ("agent", agents), ("buyer", buyers)):
+                linked_id = event.get(f"{kind}_id") if kind != "agent" else event.get("agent_id")
+                if not linked_id:
+                    continue
+                linked_row = table.get(linked_id)
+                if linked_row is None:
+                    linked_orgs[kind] = None
+                    missing_linked.append(f"event_linked_{kind}_record_missing")
+                else:
+                    linked_orgs[kind] = linked_row.get("organization_id")
+            non_null_linked = {
+                kind: value
+                for kind, value in linked_orgs.items()
+                if value is not None
+            }
+            if org_id is not None:
+                if org_id not in valid_orgs:
+                    continue
+                if missing_linked:
+                    collector.add_ambiguity(
+                        category="G",
+                        record_type="event",
+                        record_id=event_id,
+                        display_name=str(event.get("event_time") or event_id),
+                        organization_id=org_id,
+                        issue_code="orphaned_record_reference",
+                        reasons=missing_linked,
+                        evidence={
+                            "event_organization_id": org_id,
+                            "linked_contacts": linked_orgs,
+                        },
+                        suggested_action=(
+                            "Preserve the event; resolve the missing linked contact "
+                            "reference during management review."
+                        ),
+                        priority="medium",
+                    )
+                for kind, linked_org in sorted(non_null_linked.items()):
+                    if linked_org in excluded_orgs or (
+                        linked_org in valid_orgs and linked_org != org_id
+                    ):
+                        await add_cross_org_ambiguity(
+                            record_type="event",
+                            record_id=event_id,
+                            display_name=str(event.get("event_time") or event_id),
+                            organization_id=org_id,
+                            reasons=[
+                                f"event_organization_differs_from_linked_{kind}_organization",
+                                *(
+                                    [f"event_linked_{kind}_in_excluded_scope"]
+                                    if linked_org in excluded_orgs
+                                    else []
+                                ),
+                            ],
+                            evidence={
+                                "event_organization_id": org_id,
+                                "linked_contact_type": kind,
+                                "linked_contact_organization_id": linked_org,
+                            },
+                        )
+                        break
+                continue
+
+            linked_issue_reasons: list[str] = list(missing_linked)
+            for kind, linked_org in sorted(linked_orgs.items()):
+                if linked_org is None:
+                    if not any(reason.endswith(f"linked_{kind}_record_missing") for reason in linked_issue_reasons):
+                        linked_issue_reasons.append(
+                            f"event_linked_{kind}_organization_unresolved"
+                        )
+                elif linked_org in excluded_orgs:
+                    linked_issue_reasons.append(
+                        f"event_linked_{kind}_in_excluded_scope"
+                    )
+                elif linked_org not in orgs:
+                    linked_issue_reasons.append(
+                        f"event_linked_{kind}_organization_record_missing"
+                    )
+                elif linked_org not in proposal_orgs:
+                    linked_issue_reasons.append(
+                        f"event_linked_{kind}_organization_not_approved_for_restoration_proposal"
+                    )
+            existing_linked_orgs = {
+                value
+                for value in linked_orgs.values()
+                if value in orgs and value in valid_orgs
+            }
+            operator_refs = {
+                column: event.get(column)
+                for column in _EVENT_OPERATOR_REF_COLUMNS
+                if event.get(column)
+            }
+            parent_links = [
+                (
+                    "event_source_call_log",
+                    event.get("source_call_log_id"),
+                    call_log_org_map,
+                )
+            ]
+            if not linked_orgs and not missing_linked:
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="event",
+                    record_id=event_id,
+                    display_name=str(event.get("event_time") or event_id),
+                    organization_id=None,
+                    issue_code="unexplained_null_organization",
+                    reasons=["event_has_null_organization_and_no_linked_contact"],
+                    evidence={
+                        "event_time": event.get("event_time"),
+                        "status": event.get("status"),
+                    },
+                    suggested_action=(
+                        "Identify the organization from source calendar/scheduling "
+                        "records; do not infer from activity notes."
+                    ),
+                    priority="medium",
+                )
+            elif len(existing_linked_orgs) > 1:
+                await add_cross_org_ambiguity(
+                    record_type="event",
+                    record_id=event_id,
+                    display_name=str(event.get("event_time") or event_id),
+                    organization_id=None,
+                    reasons=[
+                        "event_linked_contacts_do_not_consistently_identify_organization",
+                        *linked_issue_reasons,
+                    ],
+                    evidence={
+                        "linked_contacts": linked_orgs,
+                        "event_time": event.get("event_time"),
+                    },
+                    priority="medium",
+                )
+            elif len(existing_linked_orgs) == 1 and not linked_issue_reasons:
+                target_org = next(iter(existing_linked_orgs))
+                op_issues, resolved_operators = operator_reference_issues(
+                    operator_refs, target_org
+                )
+                parent_issues, resolved_parents = parent_reference_issues(
+                    parent_links, target_org
+                )
+                if op_issues or parent_issues:
                     collector.add_ambiguity(
                         category="G",
                         record_type="event",
                         record_id=event_id,
                         display_name=str(event.get("event_time") or event_id),
                         organization_id=None,
-                        issue_code="unexplained_null_organization",
-                        reasons=["event_has_null_organization_and_no_linked_contact"],
+                        issue_code="ambiguous_null_organization",
+                        reasons=[
+                            "event_explicit_reference_conflicts_with_linked_contact_organization",
+                            *op_issues,
+                            *parent_issues,
+                        ],
                         evidence={
+                            "linked_contacts": linked_orgs,
+                            "operator_references": operator_refs,
+                            "operator_reference_organizations": resolved_operators,
+                            "parent_references": resolved_parents,
                             "event_time": event.get("event_time"),
-                            "status": event.get("status"),
                         },
                         suggested_action=(
-                            "Identify the organization from source calendar/scheduling "
-                            "records; do not infer from activity notes."
+                            "Resolve the event's explicit operator, parent and linked "
+                            "contact references during management review; no "
+                            "deterministic organization derivation is safe."
                         ),
                         priority="medium",
                     )
-                elif len(set(non_null_linked.values())) == 1 and all(
-                    v in valid_orgs for v in non_null_linked.values()
-                ):
-                    target_org = next(iter(set(non_null_linked.values())))
+                else:
                     collector.add_proposal(
                         category="G",
                         record_type="event",
@@ -1941,54 +3215,41 @@ async def build_reconciliation_manifest(
                         evidence=[
                             {
                                 "linked_contacts": linked_orgs,
+                                "operator_references": operator_refs,
+                                "operator_reference_organizations": resolved_operators,
+                                "parent_references": resolved_parents,
                                 "event_time": event.get("event_time"),
                                 "status": event.get("status"),
                             }
                         ],
                         reason=(
-                            "Event has NULL organization but every linked contact "
-                            "belongs to the same authoritative organization."
+                            "Event has NULL organization but every linked contact, "
+                            "explicit operator reference and parent reference is "
+                            "consistent with the same approved organization."
                         ),
-                    )
-                else:
-                    collector.add_ambiguity(
-                        category="G",
-                        record_type="event",
-                        record_id=event_id,
-                        display_name=str(event.get("event_time") or event_id),
-                        organization_id=None,
-                        issue_code="ambiguous_null_organization",
-                        reasons=[
-                            "event_linked_contacts_do_not_consistently_identify_organization"
-                        ],
-                        evidence={
-                            "linked_contacts": linked_orgs,
-                            "event_time": event.get("event_time"),
-                        },
-                        suggested_action=(
-                            "Resolve the event's organization by checking the linked "
-                            "contacts and calendar; no deterministic derivation is safe."
-                        ),
-                        priority="medium",
                     )
             else:
-                for kind, linked_org in sorted(non_null_linked.items()):
-                    if linked_org in valid_orgs and linked_org != org_id:
-                        await add_cross_org_ambiguity(
-                            record_type="event",
-                            record_id=event_id,
-                            display_name=str(event.get("event_time") or event_id),
-                            organization_id=org_id,
-                            reasons=[
-                                f"event_organization_differs_from_linked_{kind}_organization"
-                            ],
-                            evidence={
-                                "event_organization_id": org_id,
-                                "linked_contact_type": kind,
-                                "linked_contact_organization_id": linked_org,
-                            },
-                        )
-                        break
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="event",
+                    record_id=event_id,
+                    display_name=str(event.get("event_time") or event_id),
+                    organization_id=None,
+                    issue_code="ambiguous_null_organization",
+                    reasons=[
+                        "event_linked_contacts_do_not_consistently_identify_organization",
+                        *linked_issue_reasons,
+                    ],
+                    evidence={
+                        "linked_contacts": linked_orgs,
+                        "event_time": event.get("event_time"),
+                    },
+                    suggested_action=(
+                        "Resolve the event's organization by checking the linked "
+                        "contacts and calendar; no deterministic derivation is safe."
+                    ),
+                    priority="medium",
+                )
 
         # Campaign memberships: org consistency and deterministic NULL derivation.
         def entity_org(entity_type: str, entity_id: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -2008,11 +3269,11 @@ async def build_reconciliation_manifest(
         for r in membership_rows_all:
             m = dict(r)
             cm_org = m.get("organization_id")
+            if cm_org in excluded_orgs:
+                continue
             list_row = campaign_lists_map.get(m.get("campaign_list_id"))
             list_org = list_row.get("organization_id") if list_row else None
             entity_row, ent_org = entity_org(m.get("entity_type"), m.get("entity_id"))
-            if cm_org in excluded_orgs or list_org in excluded_orgs or ent_org in excluded_orgs:
-                continue
             if list_row is None:
                 collector.add_ambiguity(
                     category="G",
@@ -2055,93 +3316,197 @@ async def build_reconciliation_manifest(
                     priority="medium",
                 )
                 continue
-            non_null_orgs = {
-                k: v
-                for k, v in (
-                    ("membership", cm_org),
-                    ("campaign_list", list_org),
-                    ("contact", ent_org),
-                )
-                if v
+            membership_operator_refs = {
+                "added_by_operator_id": m.get("added_by_operator_id"),
+                "removed_by_operator_id": m.get("removed_by_operator_id"),
             }
-            if len(set(non_null_orgs.values())) > 1:
+            op_issues, resolved_ops = operator_reference_issues(
+                membership_operator_refs, cm_org or ent_org or list_org
+            )
+            if cm_org is not None:
+                if cm_org not in valid_orgs:
+                    continue
+                non_null_orgs = {
+                    k: v
+                    for k, v in (
+                        ("membership", cm_org),
+                        ("campaign_list", list_org),
+                        ("contact", ent_org),
+                    )
+                    if v
+                }
+                for label, op_org in resolved_ops.items():
+                    if op_org:
+                        non_null_orgs[label] = op_org
+                if (
+                    len(set(non_null_orgs.values())) > 1
+                    or any(v in excluded_orgs for v in non_null_orgs.values())
+                ):
+                    await add_cross_org_ambiguity(
+                        record_type="campaign_membership",
+                        record_id=m["id"],
+                        display_name=m["id"],
+                        organization_id=cm_org,
+                        reasons=[
+                            "campaign_membership_organization_references_disagree",
+                            *(
+                                ["campaign_membership_cross_sandbox_reference"]
+                                if any(
+                                    v in excluded_orgs
+                                    for v in non_null_orgs.values()
+                                )
+                                else []
+                            ),
+                            *[f"{k}_org={v}" for k, v in sorted(non_null_orgs.items())],
+                        ],
+                        evidence={
+                            "membership_id": m["id"],
+                            "organization_references": non_null_orgs,
+                            "campaign_list_id": m.get("campaign_list_id"),
+                            "entity_type": m.get("entity_type"),
+                            "entity_id": m.get("entity_id"),
+                            "operator_references": membership_operator_refs,
+                            "operator_reference_organizations": resolved_ops,
+                        },
+                    )
+                    continue
+                continue
+            # NULL organization membership
+            null_issue_reasons: list[str] = []
+            for label, ref_org in (
+                ("campaign_list", list_org),
+                ("contact", ent_org),
+            ):
+                if ref_org is None:
+                    null_issue_reasons.append(
+                        f"campaign_membership_{label}_organization_unresolved"
+                    )
+                elif ref_org in excluded_orgs:
+                    null_issue_reasons.append(
+                        f"campaign_membership_{label}_in_excluded_scope"
+                    )
+                elif ref_org not in orgs:
+                    null_issue_reasons.append(
+                        f"campaign_membership_{label}_organization_record_missing"
+                    )
+                elif ref_org not in proposal_orgs:
+                    null_issue_reasons.append(
+                        f"campaign_membership_{label}_organization_not_approved_for_restoration_proposal"
+                    )
+            reference_orgs = {
+                v for v in (list_org, ent_org) if v in orgs and v in valid_orgs
+            }
+            reference_orgs.update(
+                v for v in resolved_ops.values() if v in orgs and v in valid_orgs
+            )
+            if len(reference_orgs) > 1:
                 await add_cross_org_ambiguity(
                     record_type="campaign_membership",
                     record_id=m["id"],
                     display_name=m["id"],
-                    organization_id=cm_org or ent_org or list_org,
+                    organization_id=None,
                     reasons=[
                         "campaign_membership_organization_references_disagree",
-                        *[f"{k}_org={v}" for k, v in sorted(non_null_orgs.items())],
+                        *null_issue_reasons,
+                        *op_issues,
                     ],
                     evidence={
                         "membership_id": m["id"],
-                        "organization_references": non_null_orgs,
                         "campaign_list_id": m.get("campaign_list_id"),
                         "entity_type": m.get("entity_type"),
                         "entity_id": m.get("entity_id"),
+                        "contact_organization_id": ent_org,
+                        "campaign_list_organization_id": list_org,
+                        "operator_references": membership_operator_refs,
+                        "operator_reference_organizations": resolved_ops,
                     },
                 )
-                continue
-            if cm_org is None:
-                if ent_org and list_org and ent_org == list_org and ent_org in valid_orgs:
-                    collector.add_proposal(
-                        category="G",
-                        record_type="campaign_membership",
-                        record_id=m["id"],
-                        display_name=m["id"],
-                        organization_id=ent_org,
-                        rule="derive_membership_organization_from_contact_and_list",
-                        discrepancy="unexplained_null_organization_derivable",
-                        field="organization_id",
-                        current_value=None,
-                        proposed_value=ent_org,
-                        evidence=[
-                            {
-                                "source_table": "campaign_memberships",
-                                "source_id": m["id"],
-                                "contact_organization_id": ent_org,
-                                "campaign_list_id": m.get("campaign_list_id"),
-                                "campaign_list_organization_id": list_org,
-                            }
-                        ],
-                        reason=(
-                            "Membership has NULL organization; both the linked contact "
-                            "and campaign list belong to the same authoritative organization."
-                        ),
-                    )
-                else:
-                    collector.add_ambiguity(
-                        category="G",
-                        record_type="campaign_membership",
-                        record_id=m["id"],
-                        display_name=m["id"],
-                        organization_id=None,
-                        issue_code="ambiguous_null_organization",
-                        reasons=[
-                            "campaign_membership_has_null_organization_without_consistent_contact_and_list_org"
-                        ],
-                        evidence={
-                            "contact_type": m.get("entity_type"),
-                            "contact_id": m.get("entity_id"),
+            elif (
+                ent_org
+                and list_org
+                and ent_org == list_org
+                and ent_org in proposal_orgs
+                and not null_issue_reasons
+                and not op_issues
+            ):
+                collector.add_proposal(
+                    category="G",
+                    record_type="campaign_membership",
+                    record_id=m["id"],
+                    display_name=m["id"],
+                    organization_id=ent_org,
+                    rule="derive_membership_organization_from_contact_and_list",
+                    discrepancy="unexplained_null_organization_derivable",
+                    field="organization_id",
+                    current_value=None,
+                    proposed_value=ent_org,
+                    evidence=[
+                        {
+                            "source_table": "campaign_memberships",
+                            "source_id": m["id"],
                             "contact_organization_id": ent_org,
                             "campaign_list_id": m.get("campaign_list_id"),
                             "campaign_list_organization_id": list_org,
-                        },
-                        suggested_action=(
-                            "Management must confirm the membership organization from "
-                            "source campaign evidence; no blanket assignment proposed."
-                        ),
-                        priority="medium",
-                    )
+                            "operator_references": membership_operator_refs,
+                            "operator_reference_organizations": resolved_ops,
+                        }
+                    ],
+                    reason=(
+                        "Membership has NULL organization; the linked contact, campaign "
+                        "list and explicit operator references consistently belong to "
+                        "one approved organization."
+                    ),
+                )
+            else:
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="campaign_membership",
+                    record_id=m["id"],
+                    display_name=m["id"],
+                    organization_id=None,
+                    issue_code="ambiguous_null_organization",
+                    reasons=sorted(
+                        {
+                            "campaign_membership_has_null_organization_without_consistent_contact_and_list_org",
+                            *null_issue_reasons,
+                            *op_issues,
+                        }
+                    ),
+                    evidence={
+                        "contact_type": m.get("entity_type"),
+                        "contact_id": m.get("entity_id"),
+                        "contact_organization_id": ent_org,
+                        "campaign_list_id": m.get("campaign_list_id"),
+                        "campaign_list_organization_id": list_org,
+                        "operator_references": membership_operator_refs,
+                        "operator_reference_organizations": resolved_ops,
+                    },
+                    suggested_action=(
+                        "Management must confirm the membership organization from "
+                        "source campaign evidence; no blanket assignment proposed."
+                    ),
+                    priority="medium",
+                )
 
         # Generic contact-linked legacy records: NULL derivation / cross-org / orphan.
+        parent_reference_maps = {
+            "campaign_list": campaign_lists_map,
+            "call_log": call_log_org_map,
+            "event": events,
+            "sms_conversation": sms_conversation_org_map,
+            "work_allocation": work_allocation_org_map,
+            "communication_obligation": obligation_org_map,
+        }
+
         async def audit_contact_linked_table(
             *,
             table: str,
             entity_type_column: str | None = None,
             entity_id_column: str | None = None,
+            entity_type_aliases: dict[str, str] | None = None,
             contact_links: tuple[tuple[str, str], ...] = (),
+            operator_links: tuple[str, ...] = (),
+            parent_links: tuple[tuple[str, str, str], ...] = (),
             intentional_shared_child: bool = False,
         ) -> None:
             # nosemgrep: python.lang.security.audit.sqli.asyncpg-sqli.asyncpg-sqli
@@ -2155,8 +3520,15 @@ async def build_reconciliation_manifest(
                 if org_id in excluded_orgs:
                     continue
                 related: list[tuple[str, str, dict[str, Any]]] = []
+                missing_link_reasons: list[str] = []
+                raw_entity_type: str | None = None
                 if entity_type_column and entity_id_column:
-                    etype = row.get(entity_type_column)
+                    raw_entity_type = row.get(entity_type_column)
+                    etype = (
+                        (entity_type_aliases or {}).get(raw_entity_type, raw_entity_type)
+                        if raw_entity_type
+                        else raw_entity_type
+                    )
                     eid = row.get(entity_id_column)
                     if etype in contacts_by_type and eid:
                         contact = contacts_by_type[etype].get(eid)
@@ -2171,6 +3543,7 @@ async def build_reconciliation_manifest(
                                 reasons=["record_references_missing_contact"],
                                 evidence={
                                     "contact_type": etype,
+                                    "contact_type_raw": raw_entity_type,
                                     "contact_id": eid,
                                 },
                                 suggested_action=(
@@ -2183,10 +3556,15 @@ async def build_reconciliation_manifest(
                         related.append((etype, eid, contact))
                 for kind, col in contact_links:
                     eid = row.get(col)
-                    if eid and eid in contacts_by_type.get(kind, {}):
-                        related.append((kind, eid, contacts_by_type[kind][eid]))
-                if any(c.get("organization_id") in excluded_orgs for _, _, c in related):
-                    continue
+                    if not eid:
+                        continue
+                    contact = contacts_by_type.get(kind, {}).get(eid)
+                    if contact is None:
+                        missing_link_reasons.append(
+                            f"{table}_linked_{kind}_contact_record_missing"
+                        )
+                    else:
+                        related.append((kind, eid, contact))
                 related_orgs = {
                     kind: c.get("organization_id")
                     for kind, _, c in related
@@ -2195,6 +3573,25 @@ async def build_reconciliation_manifest(
                 if org_id is not None:
                     if org_id not in valid_orgs:
                         continue
+                    if missing_link_reasons:
+                        collector.add_ambiguity(
+                            category="G",
+                            record_type=table,
+                            record_id=str(record_id),
+                            display_name=_display_name(row),
+                            organization_id=org_id,
+                            issue_code="orphaned_record_reference",
+                            reasons=missing_link_reasons,
+                            evidence={
+                                "record_organization_id": org_id,
+                                "linked_contact_organizations": related_orgs,
+                            },
+                            suggested_action=(
+                                "Preserve the record; resolve the missing linked "
+                                "contact reference during management review."
+                            ),
+                            priority="low",
+                        )
                     mismatches = {
                         k: v for k, v in related_orgs.items() if v != org_id
                     }
@@ -2207,6 +3604,11 @@ async def build_reconciliation_manifest(
                             reasons=[
                                 f"{table}_organization_differs_from_linked_{kind}_organization"
                                 for kind in sorted(mismatches)
+                            ]
+                            + [
+                                f"{table}_linked_{kind}_in_excluded_scope"
+                                for kind, v in sorted(mismatches.items())
+                                if v in excluded_orgs
                             ],
                             evidence={
                                 "record_organization_id": org_id,
@@ -2216,21 +3618,134 @@ async def build_reconciliation_manifest(
                         )
                     continue
                 # NULL organization row
-                if intentional_shared_child and related:
-                    if all(
+                if (
+                    intentional_shared_child
+                    and related
+                    and not missing_link_reasons
+                    and all(
                         c.get("organization_id") is None
                         and c.get("source") == "public_form"
                         and c.get("acquisition_method") == "website_registration"
                         and not c.get("acquired_by_operator_id")
+                        and not c.get("origin_lead_id")
                         for _, _, c in related
-                    ) and all(kind == "buyer" for kind, _, _ in related):
-                        collector.preserve(
-                            "G", table, "G_PRESERVE_SHARED_PUBLIC_PROVENANCE", 1
+                    )
+                    and all(kind == "buyer" for kind, _, _ in related)
+                ):
+                    collector.preserve(
+                        "G", table, "G_PRESERVE_SHARED_PUBLIC_PROVENANCE", 1
+                    )
+                    continue
+                issue_reasons: list[str] = list(missing_link_reasons)
+                reference_orgs: set[str] = set()
+                for kind, _, contact in related:
+                    contact_org = contact.get("organization_id")
+                    if contact_org is None:
+                        issue_reasons.append(
+                            f"{table}_linked_{kind}_organization_unresolved"
                         )
-                        continue
-                distinct = set(related_orgs.values())
-                if len(distinct) == 1 and related_orgs and all(v in valid_orgs for v in distinct):
-                    target_org = next(iter(distinct))
+                    elif contact_org in excluded_orgs:
+                        issue_reasons.append(
+                            f"{table}_linked_{kind}_in_excluded_scope"
+                        )
+                    elif contact_org not in orgs:
+                        issue_reasons.append(
+                            f"{table}_linked_{kind}_organization_record_missing"
+                        )
+                    elif contact_org not in proposal_orgs:
+                        issue_reasons.append(
+                            f"{table}_linked_{kind}_organization_not_approved_for_restoration_proposal"
+                        )
+                    else:
+                        reference_orgs.add(contact_org)
+                operator_refs = {
+                    column: row.get(column)
+                    for column in operator_links
+                    if row.get(column)
+                }
+                op_issues, resolved_operators = operator_reference_issues(
+                    operator_refs, None
+                )
+                issue_reasons.extend(op_issues)
+                for op_org in resolved_operators.values():
+                    if op_org in orgs and op_org in valid_orgs and op_org not in excluded_orgs:
+                        if op_org in proposal_orgs:
+                            reference_orgs.add(op_org)
+                        else:
+                            issue_reasons.append(
+                                f"{table}_operator_organization_not_approved_for_restoration_proposal"
+                            )
+                parent_links_resolved = [
+                    (label, row.get(column), parent_reference_maps.get(parent_key, {}))
+                    for label, column, parent_key in parent_links
+                ]
+                parent_issues, resolved_parents = parent_reference_issues(
+                    parent_links_resolved, None
+                )
+                issue_reasons.extend(parent_issues)
+                for parent_org in resolved_parents.values():
+                    if (
+                        parent_org in orgs
+                        and parent_org in valid_orgs
+                        and parent_org not in excluded_orgs
+                    ):
+                        if parent_org in proposal_orgs:
+                            reference_orgs.add(parent_org)
+                        else:
+                            issue_reasons.append(
+                                f"{table}_parent_organization_not_approved_for_restoration_proposal"
+                            )
+                evidence_payload = {
+                    "linked_contact_organizations": related_orgs,
+                    "linked_contacts": [
+                        {
+                            "type": k,
+                            "id": i,
+                            "organization_id": c.get("organization_id"),
+                        }
+                        for k, i, c in related
+                    ],
+                    "operator_references": operator_refs,
+                    "operator_reference_organizations": resolved_operators,
+                    "parent_references": resolved_parents,
+                    "list_id": row.get("list_id") or row.get("context_list_id"),
+                }
+                if len(reference_orgs) > 1:
+                    await add_cross_org_ambiguity(
+                        record_type=table,
+                        record_id=str(record_id),
+                        display_name=_display_name(row),
+                        organization_id=None,
+                        reasons=[
+                            f"{table}_null_organization_with_conflicting_reference_organizations",
+                            *sorted(set(issue_reasons)),
+                        ],
+                        evidence={**evidence_payload, "reference_organizations": sorted(reference_orgs)},
+                        priority="medium",
+                    )
+                elif issue_reasons:
+                    collector.add_ambiguity(
+                        category="G",
+                        record_type=table,
+                        record_id=str(record_id),
+                        display_name=_display_name(row),
+                        organization_id=None,
+                        issue_code="ambiguous_null_organization",
+                        reasons=sorted(set(issue_reasons)),
+                        evidence={
+                            **evidence_payload,
+                            "reference_organizations": sorted(reference_orgs),
+                        },
+                        suggested_action=(
+                            "Management must establish the record's organization from "
+                            "source evidence; missing, contradictory, unresolved, "
+                            "cross-sandbox or unapproved references prevent a "
+                            "deterministic organization proposal."
+                        ),
+                        priority="medium",
+                    )
+                elif len(reference_orgs) == 1:
+                    target_org = next(iter(reference_orgs))
                     collector.add_proposal(
                         category="G",
                         record_type=table,
@@ -2242,32 +3757,12 @@ async def build_reconciliation_manifest(
                         field="organization_id",
                         current_value=None,
                         proposed_value=target_org,
-                        evidence=[
-                            {
-                                "source_table": table,
-                                "source_id": record_id,
-                                "linked_contacts": {
-                                    kind: {"id": eid, "organization_id": c.get("organization_id")}
-                                    for kind, eid, c in related
-                                },
-                            }
-                        ],
+                        evidence=[{"source_table": table, "source_id": record_id, **evidence_payload}],
                         reason=(
-                            "Record has NULL organization but all linked contacts "
-                            "consistently belong to one authoritative organization."
+                            "Record has NULL organization but all linked contacts, "
+                            "explicit operator references and parent references "
+                            "consistently belong to one approved organization."
                         ),
-                    )
-                elif len(distinct) > 1:
-                    await add_cross_org_ambiguity(
-                        record_type=table,
-                        record_id=str(record_id),
-                        display_name=_display_name(row),
-                        organization_id=None,
-                        reasons=[
-                            f"{table}_null_organization_with_conflicting_linked_contact_organizations"
-                        ],
-                        evidence={"linked_contact_organizations": related_orgs},
-                        priority="medium",
                     )
                 else:
                     collector.add_ambiguity(
@@ -2280,14 +3775,7 @@ async def build_reconciliation_manifest(
                         reasons=[
                             f"{table}_has_null_organization_with_no_consistent_authoritative_parent"
                         ],
-                        evidence={
-                            "linked_contact_organizations": related_orgs,
-                            "linked_contacts": [
-                                {"type": k, "id": i, "organization_id": c.get("organization_id")}
-                                for k, i, c in related
-                            ],
-                            "list_id": row.get("list_id") or row.get("context_list_id"),
-                        },
+                        evidence=evidence_payload,
                         suggested_action=(
                             "Management must establish the record's organization from "
                             "source evidence; activity, notes, and list membership are "
@@ -2300,11 +3788,22 @@ async def build_reconciliation_manifest(
             table="relationship_ownership_history",
             entity_type_column="entity_type",
             entity_id_column="entity_id",
+            operator_links=(
+                "previous_owner_operator_id",
+                "new_owner_operator_id",
+                "changed_by_operator_id",
+            ),
+            parent_links=(
+                ("source_campaign_list", "source_campaign_list_id", "campaign_list"),
+                ("work_allocation", "work_allocation_id", "work_allocation"),
+            ),
         )
         await audit_contact_linked_table(
             table="relationship_status_history",
             entity_type_column="entity_type",
             entity_id_column="entity_id",
+            operator_links=("changed_by_operator_id",),
+            parent_links=(("source_call_log", "source_call_log_id", "call_log"),),
         )
         await audit_contact_linked_table(
             table="contact_work_state",
@@ -2315,26 +3814,48 @@ async def build_reconciliation_manifest(
             table="relationship_contributions",
             entity_type_column="entity_type",
             entity_id_column="entity_id",
+            contact_links=(("lead", "lead_id"),),
+            operator_links=("operator_id",),
         )
         await audit_contact_linked_table(
             table="contact_meaningful_interactions",
             entity_type_column="entity_type",
             entity_id_column="entity_id",
+            operator_links=("logged_by_operator_id",),
         )
         await audit_contact_linked_table(
             table="contact_reservations",
             entity_type_column="entity_type",
             entity_id_column="entity_id",
+            operator_links=("operator_id", "released_by_operator_id"),
+            parent_links=(
+                ("campaign_list", "list_id", "campaign_list"),
+                (
+                    "communication_obligation",
+                    "obligation_id",
+                    "communication_obligation",
+                ),
+            ),
         )
         await audit_contact_linked_table(
             table="contact_acquisition_events",
             entity_type_column="entity_type",
             entity_id_column="entity_id",
+            operator_links=("acquired_by_operator_id", "referring_operator_id"),
             intentional_shared_child=True,
         )
         await audit_contact_linked_table(
             table="call_logs",
             contact_links=(("lead", "lead_id"), ("agent", "agent_id"), ("buyer", "buyer_id")),
+            operator_links=(
+                "initiated_by_operator_id",
+                "answered_by_operator_id",
+                "outcome_recorded_by_operator_id",
+                "forward_reviewed_by_operator_id",
+                "outbound_dispatch_resolved_by_operator_id",
+                "relationship_owner_operator_id_at_call",
+            ),
+            parent_links=(("campaign_list", "context_list_id", "campaign_list"),),
         )
         await audit_contact_linked_table(
             table="documents",
@@ -2343,28 +3864,235 @@ async def build_reconciliation_manifest(
         await audit_contact_linked_table(
             table="buyer_qualification_history",
             contact_links=(("buyer", "buyer_id"),),
+            operator_links=("actor_operator_id",),
         )
         await audit_contact_linked_table(
             table="sms_conversations",
             entity_type_column="entity_kind",
             entity_id_column="entity_id",
+            entity_type_aliases={"prospect": "lead"},
+            operator_links=("assigned_operator_id", "assigned_by_operator_id"),
         )
         # contact_type vocabulary uses lead/buyer/agent directly.
         await audit_contact_linked_table(
             table="communication_obligations",
             entity_type_column="contact_type",
             entity_id_column="contact_id",
+            operator_links=(
+                "assigned_operator_id",
+                "assigned_by_operator_id",
+                "created_by_operator_id",
+                "scheduled_by_operator_id",
+                "relationship_owner_id",
+                "last_attempt_by_operator_id",
+                "acknowledged_by_operator_id",
+                "resolved_by_operator_id",
+                "dismissed_by_operator_id",
+                "first_addressed_by_operator_id",
+                "first_successful_contact_by_operator_id",
+            ),
+            parent_links=(
+                ("sms_conversation", "conversation_id", "sms_conversation"),
+                ("legacy_source_list", "legacy_source_list_id", "campaign_list"),
+                ("scheduled_event", "scheduled_event_id", "event"),
+                (
+                    "merged_into_obligation",
+                    "merged_into_obligation_id",
+                    "communication_obligation",
+                ),
+            ),
         )
         await audit_contact_linked_table(
             table="work_allocations",
             entity_type_column="entity_type",
             entity_id_column="entity_id",
+            operator_links=(
+                "allocated_to_operator_id",
+                "allocated_by_operator_id",
+                "closed_by_operator_id",
+            ),
+            parent_links=(
+                ("campaign_list", "campaign_list_id", "campaign_list"),
+            ),
         )
 
-        # Deals and deal coordination tables: cross-org / orphan checks.
+        # Deals and deal coordination tables: cross-org / orphan / NULL-org reporting.
+        _DEAL_OPERATOR_REF_COLUMNS = (
+            "closing_coordinator_operator_id",
+            "created_by_operator_id",
+            "updated_by_operator_id",
+            "ready_for_dispositions_by_operator_id",
+            "ready_for_marketing_by_operator_id",
+            "contract_evidence_recorded_by_operator_id",
+            "stalled_by_operator_id",
+            "closing_responsibility_exception_by_operator_id",
+            "assignment_execution_evidence_recorded_by_operator_id",
+            "assignment_failed_by_operator_id",
+            "closing_failed_by_operator_id",
+            "closing_delayed_by_operator_id",
+            "reopened_by_operator_id",
+        )
+
+        def _resolve_contact_parent_issue(
+            table_label: str,
+            parent: dict[str, Any] | None,
+            *,
+            record_label: str,
+        ) -> tuple[list[str], str | None]:
+            if parent is None:
+                return [f"{table_label}_{record_label}_record_missing"], None
+            parent_org = parent.get("organization_id")
+            if parent_org is None:
+                return [f"{table_label}_{record_label}_organization_unresolved"], None
+            if parent_org in excluded_orgs:
+                return [f"{table_label}_{record_label}_in_excluded_scope"], None
+            if parent_org not in orgs:
+                return [f"{table_label}_{record_label}_organization_record_missing"], None
+            if parent_org not in proposal_orgs:
+                return [
+                    f"{table_label}_{record_label}_organization_not_approved_for_restoration_proposal"
+                ], None
+            return [], parent_org
+
         for deal_id, deal in sorted(deals.items()):
             org_id = deal.get("organization_id")
-            if org_id in excluded_orgs or not org_id:
+            if org_id in excluded_orgs:
+                continue
+            if org_id is None:
+                issue_reasons: list[str] = []
+                reference_orgs: set[str] = set()
+                lead = leads.get(deal.get("lead_id"))
+                if deal.get("lead_id"):
+                    issues, parent_org = _resolve_contact_parent_issue(
+                        "deal", lead, record_label="linked_lead_record"
+                    )
+                    issue_reasons.extend(issues)
+                    if parent_org:
+                        reference_orgs.add(parent_org)
+                for label, field in (
+                    ("linked_assignment_buyer", "assignment_buyer_id"),
+                    (
+                        "linked_assignment_execution_evidence_buyer",
+                        "assignment_execution_evidence_buyer_id",
+                    ),
+                ):
+                    buyer_id = deal.get(field)
+                    if not buyer_id:
+                        continue
+                    buyer_row = buyers.get(buyer_id)
+                    issues, buyer_org = _resolve_contact_parent_issue(
+                        "deal", buyer_row, record_label=label
+                    )
+                    issue_reasons.extend(issues)
+                    if buyer_org:
+                        reference_orgs.add(buyer_org)
+                deal_operator_refs = {
+                    column: deal.get(column)
+                    for column in _DEAL_OPERATOR_REF_COLUMNS
+                    if deal.get(column)
+                }
+                op_issues, resolved_ops = operator_reference_issues(
+                    deal_operator_refs, None
+                )
+                issue_reasons.extend(op_issues)
+                for op_org in resolved_ops.values():
+                    if (
+                        op_org in orgs
+                        and op_org in valid_orgs
+                        and op_org not in excluded_orgs
+                    ):
+                        if op_org in proposal_orgs:
+                            reference_orgs.add(op_org)
+                        else:
+                            issue_reasons.append(
+                                "deal_operator_organization_not_approved_for_restoration_proposal"
+                            )
+                if len(reference_orgs) > 1:
+                    await add_cross_org_ambiguity(
+                        record_type="deal",
+                        record_id=deal_id,
+                        display_name=deal_id,
+                        organization_id=None,
+                        reasons=[
+                            "deal_null_organization_with_conflicting_reference_organizations",
+                            *sorted(set(issue_reasons)),
+                        ],
+                        evidence={
+                            "reference_organizations": sorted(reference_orgs),
+                            "operator_references": deal_operator_refs,
+                            "operator_reference_organizations": resolved_ops,
+                            "lead_id": deal.get("lead_id"),
+                            "assignment_buyer_id": deal.get("assignment_buyer_id"),
+                        },
+                        priority="medium",
+                    )
+                elif issue_reasons:
+                    collector.add_ambiguity(
+                        category="G",
+                        record_type="deal",
+                        record_id=deal_id,
+                        display_name=deal_id,
+                        organization_id=None,
+                        issue_code="ambiguous_null_organization",
+                        reasons=sorted(set(issue_reasons)),
+                        evidence={
+                            "reference_organizations": sorted(reference_orgs),
+                            "operator_references": deal_operator_refs,
+                            "operator_reference_organizations": resolved_ops,
+                        },
+                        suggested_action=(
+                            "Management must resolve the NULL-organization deal from "
+                            "its lead, buyer, parent and explicit operator references; "
+                            "no deterministic organization proposal is safe."
+                        ),
+                        priority="high",
+                    )
+                elif len(reference_orgs) == 1:
+                    target_org = next(iter(reference_orgs))
+                    collector.add_proposal(
+                        category="G",
+                        record_type="deal",
+                        record_id=deal_id,
+                        display_name=deal_id,
+                        organization_id=None,
+                        rule="derive_deal_organization_from_consistent_references",
+                        discrepancy="unexplained_null_organization_derivable",
+                        field="organization_id",
+                        current_value=None,
+                        proposed_value=target_org,
+                        evidence=[
+                            {
+                                "source_table": "deals",
+                                "source_id": deal_id,
+                                "reference_organizations": sorted(reference_orgs),
+                                "operator_references": deal_operator_refs,
+                                "operator_reference_organizations": resolved_ops,
+                            }
+                        ],
+                        reason=(
+                            "NULL-organization deal has consistent parent, contact and "
+                            "explicit operator references to one approved organization."
+                        ),
+                    )
+                else:
+                    collector.add_ambiguity(
+                        category="G",
+                        record_type="deal",
+                        record_id=deal_id,
+                        display_name=deal_id,
+                        organization_id=None,
+                        issue_code="unexplained_null_organization",
+                        reasons=["deal_has_null_organization_with_no_authoritative_reference"],
+                        evidence={
+                            "lead_id": deal.get("lead_id"),
+                            "assignment_buyer_id": deal.get("assignment_buyer_id"),
+                        },
+                        suggested_action=(
+                            "Management must establish the organization for this "
+                            "NULL-organization deal; no deterministic derivation is safe."
+                        ),
+                        priority="high",
+                    )
                 continue
             lead = leads.get(deal.get("lead_id"))
             if deal.get("lead_id") and lead is None:
@@ -2383,54 +4111,88 @@ async def build_reconciliation_manifest(
                     ),
                     priority="medium",
                 )
-            elif lead and lead.get("organization_id") and lead.get("organization_id") != org_id:
-                await add_cross_org_ambiguity(
-                    record_type="deal",
-                    record_id=deal_id,
-                    display_name=deal_id,
-                    organization_id=org_id,
-                    reasons=["deal_organization_differs_from_lead_organization"],
-                    evidence={
-                        "deal_organization_id": org_id,
-                        "lead_id": deal.get("lead_id"),
-                        "lead_organization_id": lead.get("organization_id"),
-                    },
-                )
-            buyer = buyers.get(deal.get("assignment_buyer_id"))
-            if deal.get("assignment_buyer_id") and buyer is None:
-                collector.add_ambiguity(
-                    category="G",
-                    record_type="deal",
-                    record_id=deal_id,
-                    display_name=deal_id,
-                    organization_id=org_id,
-                    issue_code="orphaned_deal_reference",
-                    reasons=["deal_references_missing_assignment_buyer"],
-                    evidence={"assignment_buyer_id": deal.get("assignment_buyer_id")},
-                    suggested_action=(
-                        "Confirm whether the buyer was permanently deleted; preserve "
-                        "deal history until reviewed."
-                    ),
-                    priority="medium",
-                )
             elif (
-                buyer
-                and buyer.get("organization_id")
-                and buyer.get("organization_id") in valid_orgs
-                and buyer.get("organization_id") != org_id
+                lead
+                and lead.get("organization_id")
+                and (
+                    lead.get("organization_id") in valid_orgs
+                    or lead.get("organization_id") in excluded_orgs
+                )
+                and lead.get("organization_id") != org_id
             ):
                 await add_cross_org_ambiguity(
                     record_type="deal",
                     record_id=deal_id,
                     display_name=deal_id,
                     organization_id=org_id,
-                    reasons=["deal_organization_differs_from_assignment_buyer_organization"],
+                    reasons=[
+                        "deal_organization_differs_from_lead_organization",
+                        *(
+                            ["deal_linked_lead_in_excluded_scope"]
+                            if lead.get("organization_id") in excluded_orgs
+                            else []
+                        ),
+                    ],
                     evidence={
                         "deal_organization_id": org_id,
-                        "assignment_buyer_id": deal.get("assignment_buyer_id"),
-                        "buyer_organization_id": buyer.get("organization_id"),
+                        "lead_id": deal.get("lead_id"),
+                        "lead_organization_id": lead.get("organization_id"),
                     },
                 )
+            for label, field in (
+                ("assignment_buyer", "assignment_buyer_id"),
+                (
+                    "assignment_execution_evidence_buyer",
+                    "assignment_execution_evidence_buyer_id",
+                ),
+            ):
+                buyer_id = deal.get(field)
+                if not buyer_id:
+                    continue
+                buyer = buyers.get(buyer_id)
+                if buyer is None:
+                    collector.add_ambiguity(
+                        category="G",
+                        record_type="deal",
+                        record_id=deal_id,
+                        display_name=deal_id,
+                        organization_id=org_id,
+                        issue_code="orphaned_deal_reference",
+                        reasons=[f"deal_references_missing_{label}"],
+                        evidence={field: buyer_id},
+                        suggested_action=(
+                            "Confirm whether the buyer was permanently deleted; preserve "
+                            "deal history until reviewed."
+                        ),
+                        priority="medium",
+                    )
+                elif (
+                    buyer.get("organization_id")
+                    and (
+                        buyer.get("organization_id") in valid_orgs
+                        or buyer.get("organization_id") in excluded_orgs
+                    )
+                    and buyer.get("organization_id") != org_id
+                ):
+                    await add_cross_org_ambiguity(
+                        record_type="deal",
+                        record_id=deal_id,
+                        display_name=deal_id,
+                        organization_id=org_id,
+                        reasons=[
+                            f"deal_organization_differs_from_{label}_organization",
+                            *(
+                                [f"deal_{label}_in_excluded_scope"]
+                                if buyer.get("organization_id") in excluded_orgs
+                                else []
+                            ),
+                        ],
+                        evidence={
+                            "deal_organization_id": org_id,
+                            field: buyer_id,
+                            "buyer_organization_id": buyer.get("organization_id"),
+                        },
+                    )
 
         for table, parent_key in (
             ("deal_responsibilities", "deal_id"),
@@ -2461,7 +4223,142 @@ async def build_reconciliation_manifest(
                         ),
                         priority="medium",
                     )
-                elif org_id and deal.get("organization_id") in valid_orgs and org_id != deal.get("organization_id"):
+                    continue
+                if org_id is None:
+                    issue_reasons: list[str] = []
+                    reference_orgs: set[str] = set()
+                    issues, parent_org = _resolve_contact_parent_issue(
+                        table, deal, record_label="linked_deal"
+                    )
+                    issue_reasons.extend(issues)
+                    if parent_org:
+                        reference_orgs.add(parent_org)
+                    if table == "deal_responsibilities":
+                        op_columns = ("operator_id", "assigned_by_operator_id")
+                    elif table == "deal_handoffs":
+                        op_columns = (
+                            "from_operator_id",
+                            "to_operator_id",
+                            "initiated_by_operator_id",
+                            "expected_operator_id",
+                            "claimed_by_operator_id",
+                        )
+                    else:
+                        op_columns = (
+                            "responsible_operator_id",
+                            "completed_by_operator_id",
+                            "created_by_operator_id",
+                            "updated_by_operator_id",
+                        )
+                    op_refs = {
+                        column: row.get(column)
+                        for column in op_columns
+                        if row.get(column)
+                    }
+                    op_issues, resolved_ops = operator_reference_issues(op_refs, None)
+                    issue_reasons.extend(op_issues)
+                    for op_org in resolved_ops.values():
+                        if (
+                            op_org in orgs
+                            and op_org in valid_orgs
+                            and op_org not in excluded_orgs
+                        ):
+                            if op_org in proposal_orgs:
+                                reference_orgs.add(op_org)
+                            else:
+                                issue_reasons.append(
+                                    f"{table}_operator_organization_not_approved_for_restoration_proposal"
+                                )
+                    if len(reference_orgs) > 1:
+                        await add_cross_org_ambiguity(
+                            record_type=table,
+                            record_id=row["id"],
+                            display_name=_display_name(row),
+                            organization_id=None,
+                            reasons=[
+                                f"{table}_null_organization_with_conflicting_reference_organizations",
+                                *sorted(set(issue_reasons)),
+                            ],
+                            evidence={
+                                "reference_organizations": sorted(reference_orgs),
+                                "operator_references": op_refs,
+                                "operator_reference_organizations": resolved_ops,
+                                "deal_organization_id": deal.get("organization_id"),
+                            },
+                            priority="medium",
+                        )
+                    elif issue_reasons:
+                        collector.add_ambiguity(
+                            category="G",
+                            record_type=table,
+                            record_id=row["id"],
+                            display_name=_display_name(row),
+                            organization_id=None,
+                            issue_code="ambiguous_null_organization",
+                            reasons=sorted(set(issue_reasons)),
+                            evidence={
+                                "reference_organizations": sorted(reference_orgs),
+                                "operator_references": op_refs,
+                                "operator_reference_organizations": resolved_ops,
+                            },
+                            suggested_action=(
+                                "Management must resolve the NULL-organization dependent "
+                                "record from its parent deal and explicit operator "
+                                "references; no deterministic proposal is safe."
+                            ),
+                            priority="medium",
+                        )
+                    elif len(reference_orgs) == 1:
+                        target_org = next(iter(reference_orgs))
+                        collector.add_proposal(
+                            category="G",
+                            record_type=table,
+                            record_id=row["id"],
+                            display_name=_display_name(row),
+                            organization_id=None,
+                            rule=f"derive_{table}_organization_from_parent_deal",
+                            discrepancy="unexplained_null_organization_derivable",
+                            field="organization_id",
+                            current_value=None,
+                            proposed_value=target_org,
+                            evidence=[
+                                {
+                                    "source_table": table,
+                                    "source_id": row["id"],
+                                    "parent_deal_id": deal.get("id"),
+                                    "parent_deal_organization_id": deal.get(
+                                        "organization_id"
+                                    ),
+                                    "operator_references": op_refs,
+                                    "operator_reference_organizations": resolved_ops,
+                                }
+                            ],
+                            reason=(
+                                "Dependent record has NULL organization but its parent "
+                                "deal and explicit operator references consistently "
+                                "belong to one approved organization."
+                            ),
+                        )
+                    else:
+                        collector.add_ambiguity(
+                            category="G",
+                            record_type=table,
+                            record_id=row["id"],
+                            display_name=_display_name(row),
+                            organization_id=None,
+                            issue_code="unexplained_null_organization",
+                            reasons=[
+                                f"{table}_has_null_organization_with_no_authoritative_reference"
+                            ],
+                            evidence={"deal_id": row.get(parent_key)},
+                            suggested_action=(
+                                "Management must establish the organization for this "
+                                "dependent deal record; no deterministic derivation is safe."
+                            ),
+                            priority="medium",
+                        )
+                    continue
+                if deal.get("organization_id") in valid_orgs and org_id != deal.get("organization_id"):
                     await add_cross_org_ambiguity(
                         record_type=table,
                         record_id=row["id"],
@@ -2477,13 +4374,22 @@ async def build_reconciliation_manifest(
                 responsible = row.get("operator_id") or row.get("responsible_operator_id")
                 if responsible and org_id and responsible in operators:
                     op_org = operators[responsible].get("organization_id")
-                    if op_org in valid_orgs and op_org != org_id:
+                    if (
+                        op_org in valid_orgs or op_org in excluded_orgs
+                    ) and op_org != org_id:
                         await add_cross_org_ambiguity(
                             record_type=table,
                             record_id=row["id"],
                             display_name=_display_name(row),
                             organization_id=org_id,
-                            reasons=[f"{table}_operator_belongs_to_other_organization"],
+                            reasons=[
+                                f"{table}_operator_belongs_to_other_organization",
+                                *(
+                                    [f"{table}_operator_in_excluded_scope"]
+                                    if op_org in excluded_orgs
+                                    else []
+                                ),
+                            ],
                             evidence={
                                 "responsible_operator_id": responsible,
                                 "operator_organization_id": op_org,
@@ -2527,7 +4433,126 @@ async def build_reconciliation_manifest(
                         ),
                         priority="medium",
                     )
-                elif org_id and parent_org in valid_orgs and org_id != parent_org:
+                elif org_id is None:
+                    issue_reasons: list[str] = []
+                    reference_orgs: set[str] = set()
+                    issues, parent_org = _resolve_contact_parent_issue(
+                        table, parent, record_label="linked_parent"
+                    )
+                    issue_reasons.extend(issues)
+                    if parent_org:
+                        reference_orgs.add(parent_org)
+                    op_refs = {
+                        column: row.get(column)
+                        for column in (
+                            "previous_operator_id",
+                            "new_operator_id",
+                            "changed_by_operator_id",
+                        )
+                        if row.get(column)
+                    }
+                    op_issues, resolved_ops = operator_reference_issues(op_refs, None)
+                    issue_reasons.extend(op_issues)
+                    for op_org in resolved_ops.values():
+                        if (
+                            op_org in orgs
+                            and op_org in valid_orgs
+                            and op_org not in excluded_orgs
+                        ):
+                            if op_org in proposal_orgs:
+                                reference_orgs.add(op_org)
+                            else:
+                                issue_reasons.append(
+                                    f"{table}_operator_organization_not_approved_for_restoration_proposal"
+                                )
+                    if len(reference_orgs) > 1:
+                        await add_cross_org_ambiguity(
+                            record_type=table,
+                            record_id=row["id"],
+                            display_name=row["id"],
+                            organization_id=None,
+                            reasons=[
+                                f"{table}_null_organization_with_conflicting_reference_organizations",
+                                *sorted(set(issue_reasons)),
+                            ],
+                            evidence={
+                                "reference_organizations": sorted(reference_orgs),
+                                "operator_references": op_refs,
+                                "operator_reference_organizations": resolved_ops,
+                            },
+                            priority="medium",
+                        )
+                    elif issue_reasons:
+                        collector.add_ambiguity(
+                            category="G",
+                            record_type=table,
+                            record_id=row["id"],
+                            display_name=row["id"],
+                            organization_id=None,
+                            issue_code="ambiguous_null_organization",
+                            reasons=sorted(set(issue_reasons)),
+                            evidence={
+                                "reference_organizations": sorted(reference_orgs),
+                                "operator_references": op_refs,
+                                "operator_reference_organizations": resolved_ops,
+                            },
+                            suggested_action=(
+                                "Management must resolve the NULL-organization "
+                                "responsibility history row from its parent and explicit "
+                                "operator references; preserve append-only history."
+                            ),
+                            priority="medium",
+                        )
+                    elif len(reference_orgs) == 1:
+                        target_org = next(iter(reference_orgs))
+                        collector.add_proposal(
+                            category="G",
+                            record_type=table,
+                            record_id=row["id"],
+                            display_name=row["id"],
+                            organization_id=None,
+                            rule=f"derive_{table}_organization_from_parent",
+                            discrepancy="unexplained_null_organization_derivable",
+                            field="organization_id",
+                            current_value=None,
+                            proposed_value=target_org,
+                            evidence=[
+                                {
+                                    "source_table": table,
+                                    "source_id": row["id"],
+                                    "parent_organization_id": parent_org,
+                                    "operator_references": op_refs,
+                                    "operator_reference_organizations": resolved_ops,
+                                }
+                            ],
+                            reason=(
+                                "Responsibility history row has NULL organization but "
+                                "its parent and explicit operator references consistently "
+                                "belong to one approved organization."
+                            ),
+                        )
+                    else:
+                        collector.add_ambiguity(
+                            category="G",
+                            record_type=table,
+                            record_id=row["id"],
+                            display_name=row["id"],
+                            organization_id=None,
+                            issue_code="unexplained_null_organization",
+                            reasons=[
+                                f"{table}_has_null_organization_with_no_authoritative_reference"
+                            ],
+                            evidence={
+                                "deal_id": row.get("deal_id"),
+                                "lead_id": row.get("lead_id"),
+                            },
+                            suggested_action=(
+                                "Management must establish the organization for this "
+                                "responsibility history row; preserve append-only history."
+                            ),
+                            priority="medium",
+                        )
+                elif parent_org in valid_orgs and org_id != parent_org:
                     await add_cross_org_ambiguity(
                         record_type=table,
                         record_id=row["id"],
@@ -2563,7 +4588,128 @@ async def build_reconciliation_manifest(
                     ),
                     priority="medium",
                 )
-            elif org_id and lead.get("organization_id") in valid_orgs and org_id != lead.get("organization_id"):
+            elif org_id is None:
+                issue_reasons: list[str] = []
+                reference_orgs: set[str] = set()
+                issues, lead_org = _resolve_contact_parent_issue(
+                    "opportunity_handoff", lead, record_label="linked_lead_record"
+                )
+                issue_reasons.extend(issues)
+                if lead_org:
+                    reference_orgs.add(lead_org)
+                op_refs = {
+                    column: row.get(column)
+                    for column in (
+                        "from_operator_id",
+                        "to_operator_id",
+                        "initiated_by_operator_id",
+                        "offered_to_operator_id",
+                        "accepted_by_operator_id",
+                        "returned_by_operator_id",
+                        "resolved_by_operator_id",
+                    )
+                    if row.get(column)
+                }
+                op_issues, resolved_ops = operator_reference_issues(op_refs, None)
+                issue_reasons.extend(op_issues)
+                for op_org in resolved_ops.values():
+                    if (
+                        op_org in orgs
+                        and op_org in valid_orgs
+                        and op_org not in excluded_orgs
+                    ):
+                        if op_org in proposal_orgs:
+                            reference_orgs.add(op_org)
+                        else:
+                            issue_reasons.append(
+                                "opportunity_handoff_operator_organization_not_approved_for_restoration_proposal"
+                            )
+                if len(reference_orgs) > 1:
+                    await add_cross_org_ambiguity(
+                        record_type="opportunity_handoff",
+                        record_id=row["id"],
+                        display_name=row["id"],
+                        organization_id=None,
+                        reasons=[
+                            "opportunity_handoff_null_organization_with_conflicting_reference_organizations",
+                            *sorted(set(issue_reasons)),
+                        ],
+                        evidence={
+                            "reference_organizations": sorted(reference_orgs),
+                            "operator_references": op_refs,
+                            "operator_reference_organizations": resolved_ops,
+                        },
+                        priority="medium",
+                    )
+                elif issue_reasons:
+                    collector.add_ambiguity(
+                        category="G",
+                        record_type="opportunity_handoff",
+                        record_id=row["id"],
+                        display_name=row["id"],
+                        organization_id=None,
+                        issue_code="ambiguous_null_organization",
+                        reasons=sorted(set(issue_reasons)),
+                        evidence={
+                            "reference_organizations": sorted(reference_orgs),
+                            "operator_references": op_refs,
+                            "operator_reference_organizations": resolved_ops,
+                        },
+                        suggested_action=(
+                            "Management must resolve this NULL-organization handoff "
+                            "from its lead and explicit operator references."
+                        ),
+                        priority="medium",
+                    )
+                elif len(reference_orgs) == 1:
+                    target_org = next(iter(reference_orgs))
+                    collector.add_proposal(
+                        category="G",
+                        record_type="opportunity_handoff",
+                        record_id=row["id"],
+                        display_name=row["id"],
+                        organization_id=None,
+                        rule="derive_opportunity_handoff_organization_from_lead",
+                        discrepancy="unexplained_null_organization_derivable",
+                        field="organization_id",
+                        current_value=None,
+                        proposed_value=target_org,
+                        evidence=[
+                            {
+                                "source_table": "opportunity_handoffs",
+                                "source_id": row["id"],
+                                "lead_organization_id": lead_org,
+                                "operator_references": op_refs,
+                                "operator_reference_organizations": resolved_ops,
+                            }
+                        ],
+                        reason=(
+                            "Opportunity handoff has NULL organization but its lead "
+                            "and explicit operator references consistently belong to "
+                            "one approved organization."
+                        ),
+                    )
+                else:
+                    collector.add_ambiguity(
+                        category="G",
+                        record_type="opportunity_handoff",
+                        record_id=row["id"],
+                        display_name=row["id"],
+                        organization_id=None,
+                        issue_code="unexplained_null_organization",
+                        reasons=[
+                            "opportunity_handoff_has_null_organization_with_no_authoritative_reference"
+                        ],
+                        evidence={"lead_id": row.get("lead_id")},
+                        suggested_action=(
+                            "Management must establish the organization for this handoff."
+                        ),
+                        priority="medium",
+                    )
+            elif (
+                lead.get("organization_id") in valid_orgs
+                and org_id != lead.get("organization_id")
+            ):
                 await add_cross_org_ambiguity(
                     record_type="opportunity_handoff",
                     record_id=row["id"],
@@ -2655,7 +4801,16 @@ async def build_reconciliation_manifest(
                 for k, v in sorted(collector.dialing_provenance.items())
             },
             "cold_inventory": {
-                "eligible_counts": dict(sorted(collector.cold_inventory["eligible_counts"].items())),
+                "measurement": "preservation_classification_counts_not_dial_eligible",
+                "dial_eligible_inventory": False,
+                "counts_semantics": (
+                    "Category A preservation/classification counts only. These are "
+                    "not canonical dial-eligible inventory counts; list eligibility, "
+                    "contactability, suppression and dialing policy are not evaluated."
+                ),
+                "classification_counts": dict(
+                    sorted(collector.cold_inventory["classification_counts"].items())
+                ),
                 "excluded_obligation_contact_ids": collector.cold_inventory[
                     "excluded_obligation_contact_ids"
                 ],

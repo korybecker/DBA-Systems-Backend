@@ -69,21 +69,45 @@ async def _insert_org(conn, org_id: str, *, approved: int = 1) -> None:
 
 
 async def _insert_operator(
-    conn, op_id: str, username: str, org_id: str, *, is_active: int = 1
+    conn,
+    op_id: str,
+    username: str,
+    org_id: str,
+    *,
+    is_active: int = 1,
+    role: str = "employee",
+    prospect_dialer_access: int = 1,
+    can_manage_dispositions: int = 0,
+    can_coordinate_transactions: int = 0,
+    training_required: int = 0,
+    training_qualified_at: str | None = None,
+    training_requalification_required: int = 0,
+    deleted_at: str | None = None,
 ) -> None:
     await conn.execute(
         """
         INSERT INTO operators (
             id, username, password_hash, created_at, first_name, last_name,
             role, organization_id, is_active, prospect_dialer_access,
-            agent_dialer_access, buyer_dialer_access, receives_inbound_calls
-        ) VALUES ($1,$2,'x',$3,'Recon','Tester','employee',$4,$5,1,1,1,0)
+            agent_dialer_access, buyer_dialer_access, receives_inbound_calls,
+            can_manage_dispositions, can_coordinate_transactions,
+            training_required, training_qualified_at,
+            training_requalification_required, deleted_at
+        ) VALUES ($1,$2,'x',$3,'Recon','Tester',$4,$5,$6,$7,1,1,1,$8,$9,$10,$11,$12,$13)
         """,
         op_id,
         username,
         NOW,
+        role,
         org_id,
         is_active,
+        prospect_dialer_access,
+        can_manage_dispositions,
+        can_coordinate_transactions,
+        training_required,
+        training_qualified_at,
+        training_requalification_required,
+        deleted_at,
     )
 
 
@@ -100,6 +124,7 @@ async def _insert_buyer(
     relationship_status: str = "Cold",
     list_id: str | None = None,
     no_answer_count: int = 0,
+    assigned_representative_id: str | None = None,
 ) -> None:
     await conn.execute(
         """
@@ -107,8 +132,8 @@ async def _insert_buyer(
             id, organization_id, full_name, phone, email, source, created_at,
             updated_at, list_id, relationship_status, do_not_contact,
             acquisition_method, acquired_by_operator_id, origin_lead_id,
-            no_answer_count
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,0,$10,$11,$12,$13)
+            no_answer_count, assigned_representative_id
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,0,$10,$11,$12,$13,$14)
         """,
         buyer_id,
         org_id,
@@ -123,6 +148,7 @@ async def _insert_buyer(
         acquired_by_operator_id,
         origin_lead_id,
         no_answer_count,
+        assigned_representative_id,
     )
 
 
@@ -130,7 +156,7 @@ async def _insert_agent(
     conn,
     agent_id: str,
     *,
-    org_id: str,
+    org_id: str | None,
     full_name: str,
     connection_status: str = "Cold",
     owner_operator_id: str | None = None,
@@ -163,7 +189,7 @@ async def _insert_lead(
     conn,
     lead_id: str,
     *,
-    org_id: str,
+    org_id: str | None,
     address: str,
     kanban_stage: str = "Prospect",
     agent_id: str | None = None,
@@ -171,6 +197,7 @@ async def _insert_lead(
     opportunity_owner_operator_id: str | None = None,
     acquired_by_operator_id: str | None = None,
     list_id: str | None = None,
+    opportunity_reassignment_required: int = 0,
 ) -> None:
     await conn.execute(
         """
@@ -179,9 +206,9 @@ async def _insert_lead(
             created_at, updated_at, organization_id, list_id, buyer_intent,
             do_not_contact, agent_id, assigned_representative_id,
             opportunity_owner_operator_id, acquired_by_operator_id,
-            city, state
+            city, state, opportunity_reassignment_required
         ) VALUES ($1,'https://example.test/listing',$2,'Owner','6155550100',$3,
-                  $4,$4,$5,$6,0,0,$7,$8,$9,$10,'Nashville','TN')
+                  $4,$4,$5,$6,0,0,$7,$8,$9,$10,'Nashville','TN',$11)
         """,
         lead_id,
         address,
@@ -193,6 +220,7 @@ async def _insert_lead(
         assigned_representative_id,
         opportunity_owner_operator_id,
         acquired_by_operator_id,
+        opportunity_reassignment_required,
     )
 
 
@@ -220,26 +248,35 @@ async def _insert_event(
     conn,
     event_id: str,
     *,
-    org_id: str,
+    org_id: str | None,
     buyer_id: str | None = None,
+    lead_id: str | None = None,
+    agent_id: str | None = None,
     assigned_operator_id: str | None = None,
+    assigned_by_operator_id: str | None = None,
+    source_call_log_id: str | None = None,
     creator_username: str = "recon-creator",
     status: str = "Pending",
 ) -> None:
     await conn.execute(
         """
         INSERT INTO events (
-            id, buyer_id, event_time, status, created_at, updated_at,
-            operator_id, organization_id, assigned_operator_id, event_purpose
-        ) VALUES ($1,$2,$3,$4,$3,$3,$5,$6,$7,'follow_up')
+            id, buyer_id, lead_id, agent_id, event_time, status, created_at,
+            updated_at, operator_id, organization_id, assigned_operator_id,
+            assigned_by_operator_id, source_call_log_id, event_purpose
+        ) VALUES ($1,$2,$3,$4,$5,$6,$5,$5,$7,$8,$9,$10,$11,'follow_up')
         """,
         event_id,
         buyer_id,
+        lead_id,
+        agent_id,
         NOW,
         status,
         creator_username,
         org_id,
         assigned_operator_id,
+        assigned_by_operator_id,
+        source_call_log_id,
     )
 
 
@@ -805,6 +842,1099 @@ def test_reconciliation_classification_fixtures_and_worklist():
                 conn, mode="audit", target_metadata=TARGET
             )
             assert second["manifest_checksum"] == manifest["manifest_checksum"]
+        finally:
+            await fixture.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+class _CorrectionFixture:
+    def __init__(self, conn, tag: str):
+        self.conn = conn
+        self.tag = tag
+        self.org_id = f"org-corr-{tag}"
+        self.org2_id = f"org-corr2-{tag}"
+        self.unapproved_org_id = f"org-corru-{tag}"
+        self.training_org_id = f"training-sandbox-corr-{tag}"
+        self.op_id = f"op-corr-{tag}"
+        self.op_b = f"op-corr-b-{tag}"
+        self.op_disp = f"op-corr-disp-{tag}"
+        self.op_disp2 = f"op-corr-disp2-{tag}"
+        self.op_nodisp = f"op-corr-nodisp-{tag}"
+        self.op_no_prospect = f"op-corr-nopros-{tag}"
+        self.op_training = f"op-corr-training-{tag}"
+        self.op_inactive = f"op-corr-inactive-{tag}"
+        self.op2 = f"op-corr-org2-{tag}"
+        self.ids: dict[str, str] = {}
+
+    def _id(self, name: str) -> str:
+        value = f"{name}-{self.tag}"
+        self.ids[name] = value
+        return value
+
+    async def setup_base(self) -> None:
+        conn = self.conn
+        await _insert_org(conn, self.org_id)
+        await _insert_org(conn, self.org2_id)
+        await _insert_org(conn, self.unapproved_org_id, approved=0)
+        await conn.execute(
+            "INSERT INTO organizations (id, name, created_at, is_approved, is_demo) "
+            "VALUES ($1,$2,$3,1,0) ON CONFLICT (id) DO NOTHING",
+            self.training_org_id,
+            f"Training Org {self.training_org_id}",
+            NOW,
+        )
+        await _insert_operator(conn, self.op_id, f"corr-{self.tag}", self.org_id)
+        await _insert_operator(conn, self.op_b, f"corr-b-{self.tag}", self.org_id)
+        await _insert_operator(
+            conn, self.op_disp, f"corr-disp-{self.tag}", self.org_id,
+            can_manage_dispositions=1, can_coordinate_transactions=1,
+        )
+        await _insert_operator(
+            conn, self.op_disp2, f"corr-disp2-{self.tag}", self.org_id,
+            can_manage_dispositions=1, can_coordinate_transactions=1,
+        )
+        await _insert_operator(conn, self.op_nodisp, f"corr-nodisp-{self.tag}", self.org_id)
+        await _insert_operator(
+            conn, self.op_no_prospect, f"corr-nopros-{self.tag}", self.org_id,
+            prospect_dialer_access=0,
+        )
+        await _insert_operator(
+            conn, self.op_training, f"corr-training-{self.tag}", self.org_id,
+            training_required=1,
+        )
+        await _insert_operator(
+            conn, self.op_inactive, f"corr-inactive-{self.tag}", self.org_id,
+            is_active=0,
+        )
+        await _insert_operator(conn, self.op2, f"corr-org2-{self.tag}", self.org2_id)
+
+    async def setup_ownership(self) -> None:
+        conn = self.conn
+        await self.setup_base()
+        lead_deal = self._id("lead-deal")
+        await _insert_lead(
+            conn, lead_deal, org_id=self.org_id,
+            address="1 Deal Way", kanban_stage="Under Contract",
+            opportunity_owner_operator_id=self.op_id,
+        )
+        listing_agent = self._id("agent-listing")
+        await _insert_agent(
+            conn, listing_agent, org_id=self.org_id, full_name="Listing Agent"
+        )
+
+        deal_leads: dict[str, str] = {}
+
+        async def insert_deal(name: str) -> str:
+            deal_id = self._id(name)
+            deal_lead = f"{deal_id}-lead"
+            deal_leads[deal_id] = deal_lead
+            await _insert_lead(
+                conn, deal_lead, org_id=self.org_id,
+                address=f"{deal_id} Way", kanban_stage="Under Contract",
+                opportunity_owner_operator_id=self.op_id,
+            )
+            await conn.execute(
+                """
+                INSERT INTO deals (
+                    id, organization_id, lead_id, stage, created_by_operator_id,
+                    updated_by_operator_id, acquisition_purchase_price_cents,
+                    buyer_assignment_price_cents, assignment_buyer_id,
+                    created_at, updated_at
+                ) VALUES ($1,$2,$3,'assignment_pending',$4,$4,5000000,7000000,
+                          NULL,$5,$5)
+                """,
+                deal_id,
+                self.org_id,
+                deal_lead,
+                self.op_id,
+                NOW,
+            )
+            return deal_id
+
+        async def insert_deal_history(
+            history_id: str, deal_id: str, *, action: str,
+            previous: str | None, new: str | None, created_at: str,
+        ) -> None:
+            await conn.execute(
+                """
+                INSERT INTO deal_responsibility_history (
+                    id, organization_id, deal_id, lead_id, department, action,
+                    previous_operator_id, new_operator_id, assignment_source,
+                    created_at
+                ) VALUES ($1,$2,$3,$4,'dispositions',$5,$6,$7,'manager',$8)
+                """,
+                history_id, self.org_id, deal_id, deal_leads[deal_id],
+                action, previous, new, created_at,
+            )
+
+        deal_release = await insert_deal("deal-release")
+        await insert_deal_history(
+            self._id("deal-hist-old"), deal_release, action="assigned",
+            previous=None, new=self.op_disp,
+            created_at="2026-01-01T00:00:00+00:00",
+        )
+        await insert_deal_history(
+            self._id("deal-hist-release"), deal_release, action="returned",
+            previous=self.op_disp, new=None, created_at=NOW,
+        )
+
+        deal_conflict = await insert_deal("deal-conflict")
+        await insert_deal_history(
+            self._id("deal-hist-c1"), deal_conflict, action="assigned",
+            previous=None, new=self.op_disp, created_at=NOW,
+        )
+        await insert_deal_history(
+            self._id("deal-hist-c2"), deal_conflict, action="assigned",
+            previous=None, new=self.op_disp2, created_at=NOW,
+        )
+
+        deal_nocap = await insert_deal("deal-nocap")
+        await insert_deal_history(
+            self._id("deal-hist-nocap"), deal_nocap, action="assigned",
+            previous=None, new=self.op_nodisp, created_at=NOW,
+        )
+
+        lead_pending = self._id("lead-pending")
+        await _insert_lead(
+            conn, lead_pending, org_id=self.org_id,
+            address="2 Pending Way", kanban_stage="Offer Submitted",
+            assigned_representative_id=self.op_id,
+        )
+        await conn.execute(
+            """
+            INSERT INTO opportunity_handoffs (
+                id, organization_id, lead_id, status, from_operator_id,
+                to_operator_id, created_at, updated_at
+            ) VALUES ($1,$2,$3,'pending',$4,$5,$6,$6)
+            """,
+            self._id("opp-handoff"), self.org_id, lead_pending,
+            self.op_id, self.op_b, NOW,
+        )
+
+        lead_opp_conflict = self._id("lead-opp-conflict")
+        await _insert_lead(
+            conn, lead_opp_conflict, org_id=self.org_id,
+            address="3 Conflict Way", kanban_stage="Offer Submitted",
+        )
+        for suffix, candidate in (("a", self.op_id), ("b", self.op_b)):
+            await conn.execute(
+                """
+                INSERT INTO lead_opportunity_responsibility_history (
+                    id, organization_id, lead_id, new_operator_id,
+                    change_source, created_at
+                ) VALUES ($1,$2,$3,$4,'handoff_accepted',$5)
+                """,
+                self._id(f"opp-hist-{suffix}"), self.org_id,
+                lead_opp_conflict, candidate, NOW,
+            )
+
+        lead_opp_org = self._id("lead-opp-org")
+        await _insert_lead(
+            conn, lead_opp_org, org_id=self.org_id,
+            address="4 Org Way", kanban_stage="Offer Submitted",
+        )
+        await conn.execute(
+            """
+            INSERT INTO lead_opportunity_responsibility_history (
+                id, organization_id, lead_id, new_operator_id,
+                change_source, created_at
+            ) VALUES ($1,$2,$3,$4,'handoff_accepted',$5)
+            """,
+            self._id("opp-hist-org"), self.org2_id, lead_opp_org,
+            self.op_id, NOW,
+        )
+
+        lead_agent_invalid = self._id("lead-agent-invalid")
+        await _insert_lead(
+            conn, lead_agent_invalid, org_id=self.org_id,
+            address="5 Agent Way", kanban_stage="Offer Submitted",
+            agent_id=listing_agent,
+            opportunity_owner_operator_id=self.op2,
+        )
+
+        lead_ineligible = self._id("lead-ineligible")
+        await _insert_lead(
+            conn, lead_ineligible, org_id=self.org_id,
+            address="6 Ineligible Way", kanban_stage="Offer Submitted",
+            assigned_representative_id=self.op_no_prospect,
+        )
+
+        lead_training = self._id("lead-training")
+        await _insert_lead(
+            conn, lead_training, org_id=self.org_id,
+            address="7 Training Way", kanban_stage="Offer Submitted",
+            assigned_representative_id=self.op_training,
+        )
+
+        lead_rep_conflict = self._id("lead-rep-conflict")
+        await _insert_lead(
+            conn, lead_rep_conflict, org_id=self.org_id,
+            address="7b Rep Conflict Way", kanban_stage="Offer Submitted",
+            assigned_representative_id=self.op_id,
+        )
+        await conn.execute(
+            """
+            INSERT INTO lead_opportunity_responsibility_history (
+                id, organization_id, lead_id, previous_operator_id,
+                new_operator_id, change_source, created_at
+            ) VALUES ($1,$2,$3,$4,$5,'manager_reassignment',$6)
+            """,
+            self._id("opp-hist-rep"), self.org_id, lead_rep_conflict,
+            self.op_id, self.op_b, NOW,
+        )
+
+        buyer_rel_conflict = self._id("buyer-rel-conflict")
+        await _insert_buyer(
+            conn, buyer_rel_conflict, org_id=self.org_id,
+            full_name="Rel Conflict", relationship_status="Active",
+        )
+        for suffix, candidate in (
+            ("a", self.op_b), ("z1", self.op_id), ("z2", self.op_id)
+        ):
+            await conn.execute(
+                """
+                INSERT INTO relationship_ownership_history (
+                    id, organization_id, entity_type, entity_id,
+                    new_owner_operator_id, changed_by_operator_id, action,
+                    created_at
+                ) VALUES ($1,$2,'buyer',$3,$4,$5,'assigned',$6)
+                """,
+                self._id(f"rel-hist-{suffix}"), self.org_id,
+                buyer_rel_conflict, candidate, self.op_id, NOW,
+            )
+
+        buyer_rel_org = self._id("buyer-rel-org")
+        await _insert_buyer(
+            conn, buyer_rel_org, org_id=self.org_id,
+            full_name="Rel Org Mismatch", relationship_status="Active",
+        )
+        await conn.execute(
+            """
+            INSERT INTO relationship_ownership_history (
+                id, organization_id, entity_type, entity_id,
+                new_owner_operator_id, changed_by_operator_id, action,
+                created_at
+            ) VALUES ($1,$2,'buyer',$3,$4,$5,'assigned',$6)
+            """,
+            self._id("rel-hist-orgmismatch"), self.org2_id,
+            buyer_rel_org, self.op_id, self.op_id, NOW,
+        )
+
+        buyer_rel_release = self._id("buyer-rel-release")
+        await _insert_buyer(
+            conn, buyer_rel_release, org_id=self.org_id,
+            full_name="Rel Release", relationship_status="Active",
+            assigned_representative_id=self.op_id,
+        )
+        await conn.execute(
+            """
+            INSERT INTO relationship_ownership_history (
+                id, organization_id, entity_type, entity_id,
+                previous_owner_operator_id, new_owner_operator_id,
+                changed_by_operator_id, action, created_at
+            ) VALUES ($1,$2,'buyer',$3,$4,NULL,$5,'removed',$6)
+            """,
+            self._id("rel-hist-release"), self.org_id, buyer_rel_release,
+            self.op_id, self.op_id, NOW,
+        )
+
+        event_source_buyer = self._id("buyer-event-source")
+        await _insert_buyer(
+            conn, event_source_buyer, org_id=self.org_id,
+            full_name="Event Source Buyer",
+        )
+        event_ts = self._id("event-ts-conflict")
+        await _insert_event(
+            conn, event_ts, org_id=self.org_id, buyer_id=event_source_buyer
+        )
+        for suffix, candidate in (("a", self.op_id), ("b", self.op_b)):
+            await conn.execute(
+                """
+                INSERT INTO event_assignment_history (
+                    id, event_id, previous_assignee_operator_id,
+                    new_assignee_operator_id, assigned_by_operator_id, assigned_at
+                ) VALUES ($1,$2,NULL,$3,$3,$4)
+                """,
+                self._id(f"evhist-c-{suffix}"), event_ts, candidate, NOW,
+            )
+        event_current = self._id("event-current-conflict")
+        await _insert_event(
+            conn, event_current, org_id=self.org_id,
+            buyer_id=event_source_buyer,
+            assigned_operator_id=self.op_id,
+        )
+        await conn.execute(
+            """
+            INSERT INTO event_assignment_history (
+                id, event_id, previous_assignee_operator_id,
+                new_assignee_operator_id, assigned_by_operator_id, assigned_at
+            ) VALUES ($1,$2,$3,NULL,$3,$4)
+            """,
+            self._id("evhist-release"), event_current, self.op_id, NOW,
+        )
+
+    async def setup_obligations(self) -> None:
+        conn = self.conn
+        await self.setup_base()
+        buyer_texted = self._id("buyer-texted")
+        await _insert_buyer(
+            conn, buyer_texted, org_id=self.org_id, full_name="Texted Back",
+            list_id="buyer-texted-back-list", no_answer_count=2,
+        )
+        buyer_callback = self._id("buyer-callback")
+        await _insert_buyer(
+            conn, buyer_callback, org_id=self.org_id, full_name="Callback List",
+            list_id="buyer-callbacks-list", no_answer_count=1,
+        )
+
+        async def buyer_and_obligation(
+            name: str,
+            *,
+            assigned_operator_id: str | None = None,
+            created_by_operator_id: str | None = None,
+            scheduled_by_operator_id: str | None = None,
+            contact_owner: str | None = None,
+            attempt_count: int = 0,
+        ) -> tuple[str, str]:
+            buyer_id = self._id(f"buyer-{name}")
+            await _insert_buyer(
+                conn, buyer_id, org_id=self.org_id, full_name=name,
+                assigned_representative_id=contact_owner,
+            )
+            obligation_id = self._id(f"ob-{name}")
+            await conn.execute(
+                """
+                INSERT INTO communication_obligations (
+                    id, organization_id, kind, channel, state, phone_key,
+                    context_key, contact_type, contact_id, origin,
+                    first_required_attention_at, source_count, attempt_count,
+                    last_attempt_at, scheduled_for, created_by_operator_id,
+                    scheduled_by_operator_id, assigned_operator_id,
+                    created_at, updated_at
+                ) VALUES ($1,$2,'callback','call','needs_callback',$3,'',
+                          'buyer',$4,'employee_created',$5,1,$6,$5,$5,$7,
+                          $8,$9,$5,$5)
+                """,
+                obligation_id, self.org_id, f"phone-{obligation_id}",
+                buyer_id, NOW, attempt_count, created_by_operator_id,
+                scheduled_by_operator_id, assigned_operator_id,
+            )
+            return buyer_id, obligation_id
+
+        await buyer_and_obligation(
+            "created-only", created_by_operator_id=self.op_id,
+            scheduled_by_operator_id=self.op_id, attempt_count=2,
+        )
+        await buyer_and_obligation(
+            "inactive-assigned", assigned_operator_id=self.op_inactive,
+            created_by_operator_id=self.op_id,
+        )
+        await buyer_and_obligation(
+            "cross-assigned", assigned_operator_id=self.op2,
+            created_by_operator_id=self.op_id,
+        )
+        await buyer_and_obligation("contact-owner", contact_owner=self.op_id)
+        await buyer_and_obligation(
+            "valid-assigned", assigned_operator_id=self.op_id
+        )
+
+        async def buyer_conversation_commitment(
+            name: str,
+            *,
+            contact_owner: str | None = None,
+            assigned_operator_id: str | None = None,
+            created_by_operator_id: str | None = None,
+        ) -> str:
+            buyer_id = self._id(f"buyer-commit-{name}")
+            await _insert_buyer(
+                conn, buyer_id, org_id=self.org_id, full_name=f"Commit {name}",
+                assigned_representative_id=contact_owner,
+            )
+            conversation_id = self._id(f"conv-{name}")
+            await conn.execute(
+                """
+                INSERT INTO sms_conversations (
+                    id, organization_id, entity_kind, entity_id, contact_phone,
+                    status, last_message_at, created_at
+                ) VALUES ($1,$2,'buyer',$3,$4,'open',$5,$5)
+                """,
+                conversation_id, self.org_id, buyer_id,
+                f"+1615555{abs(hash(conversation_id)) % 10000:04d}", NOW,
+            )
+            commitment_id = self._id(f"commit-{name}")
+            await conn.execute(
+                """
+                INSERT INTO sms_conversation_commitments (
+                    id, organization_id, conversation_id, commitment_type,
+                    scheduled_for, status, created_by_operator_id,
+                    assigned_operator_id, created_at, updated_at
+                ) VALUES ($1,$2,$3,'follow_up',$4,'pending',$5,$6,$4,$4)
+                """,
+                commitment_id, self.org_id, conversation_id, NOW,
+                created_by_operator_id, assigned_operator_id,
+            )
+            return commitment_id
+
+        await buyer_conversation_commitment(
+            "creator-only", created_by_operator_id=self.op_id
+        )
+        await buyer_conversation_commitment(
+            "invalid-assigned", assigned_operator_id=self.op2
+        )
+        await buyer_conversation_commitment(
+            "contact-owner", contact_owner=self.op_id
+        )
+
+        lead_commit = self._id("lead-sms-commit")
+        await _insert_lead(
+            conn, lead_commit, org_id=self.org_id, address="8 SMS Way",
+            kanban_stage="Prospect", list_id="prospect-no-answer-list",
+        )
+        lead_conv = self._id("conv-lead")
+        await conn.execute(
+            """
+            INSERT INTO sms_conversations (
+                id, organization_id, entity_kind, entity_id, contact_phone,
+                status, last_message_at, created_at
+            ) VALUES ($1,$2,'prospect',$3,$4,'open',$5,$5)
+            """,
+            lead_conv, self.org_id, lead_commit,
+            f"+1615556{abs(hash(lead_conv)) % 10000:04d}", NOW,
+        )
+        await conn.execute(
+            """
+            INSERT INTO sms_conversation_commitments (
+                id, organization_id, conversation_id, commitment_type,
+                scheduled_for, status, created_at, updated_at
+            ) VALUES ($1,$2,$3,'follow_up',$4,'pending',$4,$4)
+            """,
+            self._id("commit-lead"), self.org_id, lead_conv, NOW,
+        )
+
+    async def setup_organization(self) -> None:
+        conn = self.conn
+        await self.setup_base()
+        buyer_org1 = self._id("buyer-org1")
+        await _insert_buyer(conn, buyer_org1, org_id=self.org_id, full_name="Org1 Buyer")
+        lead_org1 = self._id("lead-org1")
+        await _insert_lead(
+            conn, lead_org1, org_id=self.org_id, address="9 Org1 Way"
+        )
+        lead_org2 = self._id("lead-org2")
+        await _insert_lead(
+            conn, lead_org2, org_id=self.org2_id, address="10 Org2 Way"
+        )
+        buyer_unapproved = self._id("buyer-unapproved")
+        await _insert_buyer(
+            conn, buyer_unapproved, org_id=self.unapproved_org_id,
+            full_name="Unapproved Buyer",
+        )
+        buyer_training = self._id("buyer-training")
+        await _insert_buyer(
+            conn, buyer_training, org_id=self.training_org_id,
+            full_name="Training Buyer",
+        )
+        agent_null_org = self._id("agent-null-org")
+        await _insert_agent(
+            conn, agent_null_org, org_id=None, full_name="Null Org Agent"
+        )
+
+        async def insert_list(name: str, org_id: str | None) -> str:
+            list_id = self._id(name)
+            await conn.execute(
+                "INSERT INTO campaign_lists (id, name, created_at, organization_id, list_type) "
+                "VALUES ($1,$2,$3,$4,'BUYER')",
+                list_id, name, NOW, org_id,
+            )
+            return list_id
+
+        list_org1 = await insert_list("list-org1", self.org_id)
+        list_org2 = await insert_list("list-org2", self.org2_id)
+        list_unapproved = await insert_list("list-unapproved", self.unapproved_org_id)
+
+        async def insert_membership(
+            name: str, *, list_id: str, entity_id: str,
+            added_by: str | None = None,
+        ) -> str:
+            membership_id = self._id(name)
+            await conn.execute(
+                """
+                INSERT INTO campaign_memberships (
+                    id, organization_id, entity_type, entity_id,
+                    campaign_list_id, added_at, added_by_operator_id
+                ) VALUES ($1,NULL,'buyer',$2,$3,$4,$5)
+                """,
+                membership_id, entity_id, list_id, NOW, added_by,
+            )
+            return membership_id
+
+        await insert_membership(
+            "mem-unapproved", list_id=list_unapproved,
+            entity_id=buyer_unapproved, added_by=self.op_id,
+        )
+        await insert_membership(
+            "mem-op-conflict", list_id=list_org1, entity_id=buyer_org1,
+            added_by=self.op2,
+        )
+
+        await _insert_event(
+            conn, self._id("event-op-conflict"), org_id=None,
+            buyer_id=buyer_org1, assigned_operator_id=self.op2,
+        )
+        await _insert_event(
+            conn, self._id("event-null-link"), org_id=None,
+            agent_id=agent_null_org,
+        )
+        await _insert_event(
+            conn, self._id("event-unapproved"), org_id=None,
+            buyer_id=buyer_unapproved,
+        )
+        await _insert_event(
+            conn, self._id("event-training"), org_id=None,
+            buyer_id=buyer_training,
+        )
+
+        allocation_parent = self._id("alloc-parent-conflict")
+        buyer_alloc_parent = self._id("buyer-alloc-parent")
+        await _insert_buyer(
+            conn, buyer_alloc_parent, org_id=self.org_id, full_name="Alloc Parent"
+        )
+        await conn.execute(
+            """
+            INSERT INTO work_allocations (
+                id, organization_id, entity_type, entity_id, campaign_list_id,
+                allocated_to_operator_id, allocated_at
+            ) VALUES ($1,NULL,'buyer',$2,$3,$4,$5)
+            """,
+            allocation_parent, buyer_alloc_parent, list_org2, self.op_id, NOW,
+        )
+        allocation_operator = self._id("alloc-op-conflict")
+        buyer_alloc_op = self._id("buyer-alloc-op")
+        await _insert_buyer(
+            conn, buyer_alloc_op, org_id=self.org_id, full_name="Alloc Op"
+        )
+        await conn.execute(
+            """
+            INSERT INTO work_allocations (
+                id, organization_id, entity_type, entity_id,
+                allocated_to_operator_id, allocated_at
+            ) VALUES ($1,NULL,'buyer',$2,$3,$4)
+            """,
+            allocation_operator, buyer_alloc_op, self.op2, NOW,
+        )
+        allocation_valid = self._id("alloc-valid")
+        buyer_alloc_valid = self._id("buyer-alloc-valid")
+        await _insert_buyer(
+            conn, buyer_alloc_valid, org_id=self.org_id, full_name="Alloc Valid"
+        )
+        await conn.execute(
+            """
+            INSERT INTO work_allocations (
+                id, organization_id, entity_type, entity_id,
+                allocated_to_operator_id, allocated_at
+            ) VALUES ($1,NULL,'buyer',$2,$3,$4)
+            """,
+            allocation_valid, buyer_alloc_valid, self.op_id, NOW,
+        )
+
+        sms_null = self._id("sms-prospect-null")
+        await conn.execute(
+            """
+            INSERT INTO sms_conversations (
+                id, organization_id, entity_kind, entity_id, contact_phone,
+                status, last_message_at, created_at
+            ) VALUES ($1,NULL,'prospect',$2,$3,'open',$4,$4)
+            """,
+            sms_null, lead_org1,
+            f"+1615557{abs(hash(sms_null)) % 10000:04d}", NOW,
+        )
+        sms_cross = self._id("sms-prospect-cross")
+        await conn.execute(
+            """
+            INSERT INTO sms_conversations (
+                id, organization_id, entity_kind, entity_id, contact_phone,
+                status, last_message_at, created_at
+            ) VALUES ($1,$2,'prospect',$3,$4,'open',$5,$5)
+            """,
+            sms_cross, self.org_id, lead_org2,
+            f"+1615558{abs(hash(sms_cross)) % 10000:04d}", NOW,
+        )
+
+        public_buyer = self._id("buyer-public-legit")
+        await _insert_buyer(
+            conn, public_buyer, org_id=None, full_name="Public Legit",
+            source="public_form", acquisition_method="website_registration",
+        )
+        await conn.execute(
+            """
+            INSERT INTO contact_acquisition_events (
+                id, organization_id, entity_type, entity_id,
+                acquisition_method, acquisition_source, created_at
+            ) VALUES ($1,NULL,'buyer',$2,'website_registration','public_form',$3)
+            """,
+            self._id("acq-legit"), public_buyer, NOW,
+        )
+        public_buyer_origin = self._id("buyer-public-origin")
+        await _insert_buyer(
+            conn, public_buyer_origin, org_id=None,
+            full_name="Public With Origin", source="public_form",
+            acquisition_method="website_registration",
+            origin_lead_id=lead_org1,
+        )
+        await conn.execute(
+            """
+            INSERT INTO contact_acquisition_events (
+                id, organization_id, entity_type, entity_id,
+                acquisition_method, acquisition_source, created_at
+            ) VALUES ($1,NULL,'buyer',$2,'website_registration','public_form',$3)
+            """,
+            self._id("acq-origin"), public_buyer_origin, NOW,
+        )
+
+    async def cleanup(self) -> None:
+        conn = self.conn
+        orgs = [
+            self.org_id,
+            self.org2_id,
+            self.unapproved_org_id,
+            self.training_org_id,
+        ]
+        pattern = f"%{self.tag}%"
+        for table in (
+            "sms_conversation_commitments",
+            "communication_obligations",
+            "sms_conversations",
+            "deal_responsibility_history",
+            "deal_responsibilities",
+            "deal_handoffs",
+            "deal_tasks",
+            "deals",
+            "lead_opportunity_responsibility_history",
+            "opportunity_handoffs",
+            "relationship_ownership_history",
+            "relationship_status_history",
+            "contact_acquisition_events",
+            "work_allocations",
+            "call_logs",
+            "campaign_memberships",
+        ):
+            await conn.execute(
+                f'DELETE FROM "{table}" WHERE organization_id = ANY($1::TEXT[]) '
+                "OR id LIKE $2",
+                orgs,
+                pattern,
+            )
+        await conn.execute(
+            "DELETE FROM event_assignment_history WHERE event_id IN ("
+            "SELECT id FROM events WHERE organization_id = ANY($1::TEXT[]) "
+            "OR id LIKE $2) OR id LIKE $2",
+            orgs,
+            pattern,
+        )
+        await conn.execute(
+            "DELETE FROM events WHERE organization_id = ANY($1::TEXT[]) "
+            "OR id LIKE $2",
+            orgs,
+            pattern,
+        )
+        for table in ("buyers", "leads", "agents", "campaign_lists"):
+            await conn.execute(
+                f'DELETE FROM "{table}" WHERE organization_id = ANY($1::TEXT[]) '
+                "OR id LIKE $2",
+                orgs,
+                pattern,
+            )
+        await conn.execute(
+            "DELETE FROM operators WHERE organization_id = ANY($1::TEXT[]) "
+            "OR id LIKE $2 OR username LIKE $2",
+            orgs,
+            pattern,
+        )
+        await conn.execute(
+            "DELETE FROM organizations WHERE id = ANY($1::TEXT[]) OR id LIKE $2",
+            orgs,
+            pattern,
+        )
+
+
+def _index_manifest(manifest: dict):
+    proposals = {
+        (p["record_type"], p["record_id"], p["field"]): p
+        for p in manifest["proposals"]
+    }
+    ambiguities: dict[tuple[str, str], list[dict]] = {}
+    for item in manifest["ambiguities"]:
+        ambiguities.setdefault((item["record_type"], item["record_id"]), []).append(item)
+    return proposals, ambiguities
+
+
+def test_ownership_reconciliation_uses_authoritative_evidence_only():
+    async def run():
+        conn = await _connect()
+        tag = uuid.uuid4().hex[:8]
+        fixture = _CorrectionFixture(conn, tag)
+        try:
+            await fixture.setup_ownership()
+            before = await compute_database_fingerprint(conn)
+            manifest = await build_reconciliation_manifest(
+                conn, mode="audit", target_metadata=TARGET
+            )
+            after = await compute_database_fingerprint(conn)
+            assert after["combined_sha256"] == before["combined_sha256"]
+            assert manifest["manifest_checksum"] == _checksum(manifest)
+            proposals, ambiguities = _index_manifest(manifest)
+
+            def assert_no_proposal(record_type: str, record_id: str) -> None:
+                assert not any(
+                    p["record_type"] == record_type and p["record_id"] == record_id
+                    for p in proposals.values()
+                ), f"unexpected proposal for {record_type}:{record_id}"
+
+            def issues(record_type: str, record_id: str) -> set[str]:
+                rows = ambiguities.get((record_type, record_id), [])
+                return {a["issue_code"] for a in rows}
+
+            def reasons(record_type: str, record_id: str) -> set[str]:
+                rows = ambiguities.get((record_type, record_id), [])
+                return {r for a in rows for r in a["reasons"]}
+
+            # Backward history resurrection past latest returned/removed entries.
+            assert_no_proposal("deal", fixture.ids["deal-release"])
+            assert "missing_dispositions_responsibility" in issues(
+                "deal", fixture.ids["deal-release"]
+            )
+            assert any(
+                "release_or_empty" in reason
+                for reason in reasons("deal", fixture.ids["deal-release"])
+            )
+            assert_no_proposal("deal", fixture.ids["deal-conflict"])
+            assert any(
+                "same_timestamp" in reason
+                for reason in reasons("deal", fixture.ids["deal-conflict"])
+            )
+            assert_no_proposal("deal", fixture.ids["deal-nocap"])
+            assert any(
+                "dispositions_capability" in reason
+                for reason in reasons("deal", fixture.ids["deal-nocap"])
+            )
+
+            # Pending handoff blocks deterministic assigned-representative proposal.
+            assert_no_proposal("lead_opportunity", fixture.ids["lead-pending"])
+            assert "acquisition_responsibility_pending_handoff" in issues(
+                "lead_opportunity", fixture.ids["lead-pending"]
+            )
+
+            # Same-timestamp and cross-organization opportunity ledger conflicts.
+            assert_no_proposal("lead_opportunity", fixture.ids["lead-opp-conflict"])
+            assert any(
+                "same_timestamp" in reason
+                for reason in reasons("lead_opportunity", fixture.ids["lead-opp-conflict"])
+            )
+            assert_no_proposal("lead_opportunity", fixture.ids["lead-opp-org"])
+            assert any(
+                "ledger_organization" in reason
+                for reason in reasons("lead_opportunity", fixture.ids["lead-opp-org"])
+            )
+
+            # Agent-linked explicit opportunity ownership is validated, not substituted.
+            assert_no_proposal("lead_opportunity", fixture.ids["lead-agent-invalid"])
+            assert "acquisition_responsibility_conflict" in issues(
+                "lead_opportunity", fixture.ids["lead-agent-invalid"]
+            )
+            explicit_amb = [
+                a for a in ambiguities[("lead_opportunity", fixture.ids["lead-agent-invalid"])]
+                if a["issue_code"] == "acquisition_responsibility_conflict"
+            ]
+            assert any(
+                a["evidence"].get("agent_relationship_owner_not_substituted") is True
+                for a in explicit_amb
+            )
+
+            # Domain eligibility for assigned representative and training restriction.
+            assert_no_proposal("lead_opportunity", fixture.ids["lead-ineligible"])
+            assert any(
+                "prospect_dialer_access" in reason
+                for reason in reasons("lead_opportunity", fixture.ids["lead-ineligible"])
+            )
+            assert_no_proposal("lead_opportunity", fixture.ids["lead-training"])
+            assert any(
+                "training_restricted" in reason
+                for reason in reasons("lead_opportunity", fixture.ids["lead-training"])
+            )
+            assert_no_proposal("lead_opportunity", fixture.ids["lead-rep-conflict"])
+            assert any(
+                "assigned_representative_contradicts_latest" in reason
+                for reason in reasons(
+                    "lead_opportunity", fixture.ids["lead-rep-conflict"]
+                )
+            )
+
+            # Relationship 3-row same-timestamp conflict, ledger org mismatch,
+            # and current owner contradicting latest release.
+            assert_no_proposal("buyer", fixture.ids["buyer-rel-conflict"])
+            assert any(
+                "same_timestamp" in reason
+                for reason in reasons("buyer", fixture.ids["buyer-rel-conflict"])
+            )
+            assert_no_proposal("buyer", fixture.ids["buyer-rel-org"])
+            assert any(
+                "ledger_organization" in reason
+                for reason in reasons("buyer", fixture.ids["buyer-rel-org"])
+            )
+            assert_no_proposal("buyer", fixture.ids["buyer-rel-release"])
+            assert "conflicting_ownership_attribution" in issues(
+                "buyer", fixture.ids["buyer-rel-release"]
+            )
+            assert any(
+                "release_ledger" in reason
+                for reason in reasons("buyer", fixture.ids["buyer-rel-release"])
+            )
+
+            # Calendar assignment same-timestamp conflict and current-vs-ledger conflict.
+            assert_no_proposal("event", fixture.ids["event-ts-conflict"])
+            assert any(
+                "same_timestamp" in reason
+                for reason in reasons("event", fixture.ids["event-ts-conflict"])
+            )
+            assert_no_proposal("event", fixture.ids["event-current-conflict"])
+            assert "conflicting_event_assignee" in issues(
+                "event", fixture.ids["event-current-conflict"]
+            )
+        finally:
+            await fixture.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_obligation_responsibility_and_inventory_priority_corrections():
+    async def run():
+        conn = await _connect()
+        tag = uuid.uuid4().hex[:8]
+        fixture = _CorrectionFixture(conn, tag)
+        try:
+            baseline = await build_reconciliation_manifest(
+                conn, mode="audit", target_metadata=TARGET
+            )
+            await fixture.setup_obligations()
+            before = await compute_database_fingerprint(conn)
+            manifest = await build_reconciliation_manifest(
+                conn, mode="audit", target_metadata=TARGET
+            )
+            after = await compute_database_fingerprint(conn)
+            assert after["combined_sha256"] == before["combined_sha256"]
+            assert manifest["manifest_checksum"] == _checksum(manifest)
+            proposals, ambiguities = _index_manifest(manifest)
+
+            # Callback/texted-back work states take precedence over No Answer.
+            excluded = set(
+                manifest["cold_inventory"]["excluded_obligation_contact_ids"]
+            )
+            assert fixture.ids["buyer-texted"] in excluded
+            assert fixture.ids["buyer-callback"] in excluded
+            assert fixture.ids["lead-sms-commit"] in excluded
+            delta_discrepancies = {
+                code: manifest["counts"]["by_discrepancy"].get(code, 0)
+                - baseline["counts"]["by_discrepancy"].get(code, 0)
+                for code in (
+                    "D_PRESERVE_LEGACY_OBLIGATION_LIST",
+                    "B_PRESERVE_NO_ANSWER",
+                    "D_PRESERVE_OUTSTANDING_OBLIGATION",
+                )
+            }
+            assert delta_discrepancies["D_PRESERVE_LEGACY_OBLIGATION_LIST"] == 2
+            assert delta_discrepancies["B_PRESERVE_NO_ANSWER"] == 0
+            assert delta_discrepancies["D_PRESERVE_OUTSTANDING_OBLIGATION"] >= 10
+
+            # Cold inventory counts are explicitly labeled classification counts.
+            cold = manifest["cold_inventory"]
+            assert cold["dial_eligible_inventory"] is False
+            assert cold["measurement"] == (
+                "preservation_classification_counts_not_dial_eligible"
+            )
+            assert "classification_counts" in cold
+            assert "eligible_counts" not in cold
+
+            def ambiguity_issues(record_type: str, record_id: str) -> set[str]:
+                return {
+                    a["issue_code"]
+                    for a in ambiguities.get((record_type, record_id), [])
+                }
+
+            def ambiguity_reasons(record_type: str, record_id: str) -> set[str]:
+                return {
+                    r
+                    for a in ambiguities.get((record_type, record_id), [])
+                    for r in a["reasons"]
+                }
+
+            # Creating/recording actors are not responsible.
+            created_only = fixture.ids["ob-created-only"]
+            assert (
+                "outstanding_obligation_missing_responsibility"
+                in ambiguity_issues("communication_obligation", created_only)
+            )
+            created_reasons = ambiguity_reasons(
+                "communication_obligation", created_only
+            )
+            assert "recording_or_creating_actors_are_not_responsible" in created_reasons
+            created_amb = [
+                a
+                for a in ambiguities[("communication_obligation", created_only)]
+                if a["issue_code"] == "outstanding_obligation_missing_responsibility"
+            ][0]
+            assert created_amb["evidence"]["attempt_count"] == 2
+            assert created_amb["evidence"]["scheduled_for"] is not None
+            assert created_amb["evidence"]["last_attempt_at"] is not None
+            assert created_amb["evidence"]["deadline_or_state_preserved"] is True
+
+            # Inactive and cross-org explicit assignments are not effective responsibility.
+            for name in ("ob-inactive-assigned", "ob-cross-assigned"):
+                assert (
+                    "outstanding_obligation_missing_responsibility"
+                    in ambiguity_issues("communication_obligation", fixture.ids[name])
+                )
+            # Canonical contact-owner fallback and valid explicit assignment pass.
+            for name in ("ob-contact-owner", "ob-valid-assigned"):
+                assert not any(
+                    p["record_type"] == "communication_obligation"
+                    and p["record_id"] == fixture.ids[name]
+                    for p in proposals.values()
+                )
+                assert "communication_obligation" not in {
+                    k[0] for k in ambiguities if k[1] == fixture.ids[name]
+                }
+
+            # SMS commitment effective responsibility (not creator-only).
+            assert "outstanding_obligation_missing_responsibility" in ambiguity_issues(
+                "sms_conversation_commitment", fixture.ids["commit-creator-only"]
+            )
+            assert "outstanding_obligation_missing_responsibility" in ambiguity_issues(
+                "sms_conversation_commitment", fixture.ids["commit-invalid-assigned"]
+            )
+            assert not any(
+                k == ("sms_conversation_commitment", fixture.ids["commit-contact-owner"])
+                for k in ambiguities
+            )
+            assert not any(
+                p["record_id"] == fixture.ids["commit-contact-owner"]
+                for p in proposals.values()
+            )
+            assert not any(
+                p["record_id"] in {fixture.ids["ob-created-only"], fixture.ids["buyer-created-only"]}
+                for p in proposals.values()
+            )
+        finally:
+            await fixture.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_organization_reconciliation_evidence_and_sms_prospect_vocabulary():
+    async def run():
+        conn = await _connect()
+        tag = uuid.uuid4().hex[:8]
+        fixture = _CorrectionFixture(conn, tag)
+        try:
+            baseline = await build_reconciliation_manifest(
+                conn, mode="audit", target_metadata=TARGET
+            )
+            await fixture.setup_organization()
+            before = await compute_database_fingerprint(conn)
+            manifest = await build_reconciliation_manifest(
+                conn, mode="audit", target_metadata=TARGET
+            )
+            after = await compute_database_fingerprint(conn)
+            assert after["combined_sha256"] == before["combined_sha256"]
+            assert manifest["manifest_checksum"] == _checksum(manifest)
+            proposals, ambiguities = _index_manifest(manifest)
+
+            def record_proposals(record_type: str, record_id: str) -> list[dict]:
+                return [
+                    p
+                    for p in proposals.values()
+                    if p["record_type"] == record_type and p["record_id"] == record_id
+                ]
+
+            def issues(record_type: str, record_id: str) -> set[str]:
+                return {
+                    a["issue_code"]
+                    for a in ambiguities.get((record_type, record_id), [])
+                }
+
+            def reasons(record_type: str, record_id: str) -> set[str]:
+                return {
+                    r
+                    for a in ambiguities.get((record_type, record_id), [])
+                    for r in a["reasons"]
+                }
+
+            # Existing unapproved organization is not proposal-eligible.
+            assert record_proposals(
+                "campaign_membership", fixture.ids["mem-unapproved"]
+            ) == []
+            assert issues("campaign_membership", fixture.ids["mem-unapproved"])
+            assert any(
+                "not_approved" in reason
+                for reason in reasons("campaign_membership", fixture.ids["mem-unapproved"])
+            )
+
+            # Explicit operator, parent, missing and unresolved references withhold proposals.
+            for name in (
+                "mem-op-conflict",
+            ):
+                assert record_proposals("campaign_membership", fixture.ids[name]) == []
+                assert issues("campaign_membership", fixture.ids[name])
+            for name in (
+                "event-op-conflict",
+                "event-null-link",
+                "event-unapproved",
+                "event-training",
+            ):
+                assert record_proposals("event", fixture.ids[name]) == []
+                assert issues("event", fixture.ids[name])
+            assert any(
+                "operator_belongs_to_other_organization" in reason
+                for reason in reasons("event", fixture.ids["event-op-conflict"])
+            )
+            assert any(
+                "unresolved" in reason
+                for reason in reasons("event", fixture.ids["event-null-link"])
+            )
+            for name in ("alloc-parent-conflict", "alloc-op-conflict"):
+                assert record_proposals("work_allocations", fixture.ids[name]) == []
+                assert issues("work_allocations", fixture.ids[name])
+            valid_alloc = record_proposals(
+                "work_allocations", fixture.ids["alloc-valid"]
+            )
+            assert len(valid_alloc) == 1
+            assert valid_alloc[0]["proposed_value"] == fixture.org_id
+
+            # SMS prospect -> lead vocabulary is normalized for both derivation and cross-org.
+            sms_props = record_proposals(
+                "sms_conversations", fixture.ids["sms-prospect-null"]
+            )
+            assert len(sms_props) == 1
+            assert sms_props[0]["proposed_value"] == fixture.org_id
+            assert "cross_organization_inconsistency" in issues(
+                "sms_conversations", fixture.ids["sms-prospect-cross"]
+            )
+
+            # Legitimate public buyer provenance preserved; origin-lead variant is not.
+            public_delta = (
+                manifest["preserved"].get("G_PRESERVE_SHARED_PUBLIC_PROVENANCE", 0)
+                - baseline["preserved"].get("G_PRESERVE_SHARED_PUBLIC_PROVENANCE", 0)
+            )
+            assert public_delta == 1
+            assert issues(
+                "contact_acquisition_events", fixture.ids["acq-origin"]
+            )
+            assert record_proposals(
+                "contact_acquisition_events", fixture.ids["acq-origin"]
+            ) == []
         finally:
             await fixture.cleanup()
             await conn.close()
