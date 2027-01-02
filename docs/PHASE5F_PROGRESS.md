@@ -1,5 +1,219 @@
 # Phase 5F - Progress
 
+## Phase 5F.1B.7 - Approved Temporary Unencrypted Local-Storage Exception
+
+Status: bounded change on backend draft PR #121 (`feat/phase5f-reconciliation-audit-readiness`, baseline `2611da208b4e585154a97bce62ad25806ad82528`); migration head remains **123** (no migrations added); no production access/data/credentials, QA changes, merges, or deployments. Draft PR remains open for review.
+
+### Changes
+
+- Added explicit mutually exclusive operator acknowledgements for the approved temporary unencrypted local-storage exception for production backup/rehearsal on the home PC:
+  - PowerShell restore: `-ConfirmEncryptedStorage` OR `-ConfirmUnencryptedStorageException` (both refused; production-copy restore requires exactly one).
+  - Python migration runner: `--confirm-encrypted-storage` OR `--confirm-unencrypted-storage-exception` (argparse mutually exclusive group plus runner guard; production-copy migration requires exactly one).
+- Restore reports (`restore_report.json`) and migration rehearsal reports (`migration_rehearsal_report.json`, schema version 3) now record `storage_encryption_confirmed_by_operator`, `unencrypted_storage_exception_acknowledged_by_operator`, and `storage_encryption_status` (`encrypted_confirmed`, `temporary_unencrypted_exception_approved`, or `not_attested_non_production_copy` for synthetic-only runs).
+- All existing safeguards remain unchanged: restricted file permissions/ACL, explicit external restricted output directories outside Git/workspace/cloud sync, loopback-only proxy and internal Docker network isolation, Docker context/container/volume/network identity verification, credential protection/scrub, mandatory SHA-256 and expected migration head, source/restore and before/after migration aggregate preservation checks, safe error diagnostics, and failed-report overwrite semantics.
+- Updated backup/rehearsal documentation to use `C:\DBA-Backups\phase5f` and `C:\DBA-Rehearsal\outputs`, explain the mutually exclusive acknowledgements, and document post-reconciliation cleanup of the temporary production copy (`teardown -PurgeVolume`, removal of working dumps/artifacts) plus secure retention of any required recovery backup (encrypted external/removable media or approved encrypted archive, restricted ACL, recorded hash/location/retention, no indefinite unencrypted retention).
+
+### Verification (targeted synthetic only)
+
+- `pytest test_phase5f_rehearsal_migrate.py -q`: **38 passed** (adds mutually exclusive storage acknowledgement guard and CLI tests).
+- Synthetic migration runner with `--confirm-unencrypted-storage-exception`: status passed; report schema v3 records exception true, encrypted false, status `temporary_unencrypted_exception_approved`.
+- Synthetic restore with `-ConfirmUnencryptedStorageException`: status passed, migration head verified, preservation verified on 41 material tables; restore report records exception true and status `temporary_unencrypted_exception_approved`.
+- Passing both acknowledgement options is refused before any database work by both scripts (tested).
+- Disposable synthetic databases/dumps removed; `prod_rehearsal_test` left empty; `dba_postgres_test` untouched. No full local suite, Playwright, or broad scans run.
+
+### Changed files
+
+- `backend/scripts/phase5f_rehearsal_migrate.py`
+- `backend/scripts/phase5f_rehearsal.ps1`
+- `backend/test_phase5f_rehearsal_migrate.py`
+- `backend/docs/PHASE5F_BACKUP_AND_REHEARSAL.md`
+- `backend/docs/PHASE5F_PROGRESS.md`
+
+## Phase 5F.1B.7 - Production-Data Safety Correction Pass
+
+Status: bounded safety correction on backend draft PR #121 (`feat/phase5f-reconciliation-audit-readiness`, baseline `d87b7fc0defe0a63fc2fbc853669997c0a984871`); migration head remains **123** (no migrations added); no production access/data/credentials, QA database changes, frontend changes, merges, or deployments. Draft PR remains open for review.
+
+### Corrections
+
+1. **Sensitive error disclosure eliminated.**
+   - `phase5f_rehearsal_migrate.py` now produces structured safe diagnostics only: guard messages (credential-redacted), PostgreSQL exception type/SQLSTATE/reason plus validated schema identifiers (`schema_name`/`table_name`/`column_name`/`constraint_name`) or generic operation/connection/io categories. Raw exception messages, detail/context values (emails/phones/row values), SQL parameters, SQL statements, and subprocess stderr are never written to console or reports. Audit subprocess failures record exit code/failure reason only.
+   - `phase5f_reconciliation_audit.py` CLI failures print safe type/SQLSTATE summaries instead of raw database text.
+   - `phase5f_rehearsal.ps1` suppresses raw Docker/psql/pg_restore output in errors and reports; restore/verify failures write safe stage-based `status: failed` reports that overwrite any previous success report.
+2. **Storage security and artifact handling.**
+   - Documented exact Windows verification that the Docker Desktop/WSL VHDX backing storage is encrypted (disk image location discovery, elevated `manage-bde -status`/`Get-BitLockerVolume`, enable/move requirement), plus new `-Action storage-check` reporting VHDX paths and required verification commands.
+   - Docker setup no longer writes a password temp file (uses inherited `POSTGRES_PASSWORD` env cleared in `finally`). Python temporary empty `DOTENV_FILE` contains no secrets and is removed in `finally`.
+   - Output directories must be explicit and outside Git/workspace/cloud-synced folders, are created with restricted permissions, and production-copy restore/migration require operator encrypted-storage attestation (`-ConfirmEncryptedStorage` / `--confirm-encrypted-storage`). Audit artifacts/reports live only in that restricted output directory.
+3. **Fail-closed restore and environment safety.**
+   - Restore requires valid SHA-256 and expected source migration head; production-copy restore additionally requires encrypted-storage attestation and both source aggregate captures.
+   - Env-file path guard rejects everything except `backend\.env.rehearsal[.suffix]` (rejects `.env`, `.env.test`, arbitrary paths, including teardown deletion paths).
+   - Both PowerShell and Python verify local Docker context (`npipe://`/`unix:///var/run/docker.sock`, rejecting remote TCP/SSH), container identity labels, running state, exact internal-only network attachment, dedicated volume mount, proxy labels/loopback-only port, and target database before restore/migration; runner also verifies connected database identity.
+   - Failed/short-circuit restores cannot leave a prior success report: restore writes `status: started` first and overwrites with `status: failed` + safe `error.stage` on any failure; passed report only after checksum, environment, restore, migration-head, and preservation checks.
+4. **Production backup instructions corrected.**
+   - Uses Supabase-documented `sslmode=verify-full` with downloaded server root certificate mounted read-only (`PGSSLMODE=verify-full`, `PGSSLROOTCERT=/certs/<cert>`), Session pooler/direct connection, and hostname matching.
+   - Password handling wrapped in nested `try/finally` guarantees `PGPASSWORD` cleanup and `ZeroFreeBSTR` even on failed exports.
+   - Removed instructions to reset production passwords or change network restrictions; these require separate approval/coordination.
+   - Added source schema/extension/large-object validation queries; documented that `--schema=public` dumps exclude large objects (synthetic probe confirmed) and that public-schema application backup is distinct from complete disaster recovery.
+5. **Preservation verification added.**
+   - New `phase5f_rehearsal_preservation.py` (aggregate-only material table counts; 41 material business tables) plus `phase5f_source_aggregates.sql` for exact `table|count` source captures before/after dump. Restore compare requires stable source tables to match restored counts exactly and concurrent-source tables to fall within observed min/max; mismatch/missing fails; no rows/columns printed.
+   - Migration runner captures material counts before/after migration and fails on unexplained changes; expected changes are explained by matching applied migration SQL (`INSERT`/`DELETE`/`TRUNCATE` targeting the table) or canonical system-list seeding; new tables listed separately. Report documents counts are aggregate evidence only, not content proof; schema object counts are not data preservation proof.
+
+### Verification (targeted synthetic only)
+
+- `pytest test_phase5f_rehearsal_migrate.py -q`: **36 passed** (guards, env/output path restrictions, Docker identity validators, safe error redaction, audit stderr suppression, aggregate preservation comparisons).
+- Synthetic upgrade (121 -> 123): passed; preservation verified on 41 material tables, 0 expected/unexpected changes; audit exit 0 with manifest checksum; report schema v2 safe.
+- Synthetic dump/restore with mandatory SHA-256/head and source aggregates: status passed; preservation verified 41 tables (0 concurrent/mismatches); report includes verified checksum, migration head 123, object counts, extensions.
+- Failure tests: checksum mismatch, non-empty target, missing production encrypted-storage attestation, missing/wrong source metadata, and `.env` env-path attempt all failed closed; failed restore report overwrote previous success report with `status: failed` and safe stage, no raw output.
+- Isolation/storage: DB network internal (`Internal=true`), outbound TCP/DNS blocked in DB container, host access solely via loopback proxy; storage-check reports VHDX files and elevated verification command.
+- Disposable synthetic databases/dumps removed; `prod_rehearsal_test` left empty; `dba_postgres_test` untouched. No full local suite, Playwright, or broad scans run.
+
+### Changed files
+
+- `backend/scripts/phase5f_rehearsal_migrate.py`
+- `backend/scripts/phase5f_rehearsal_preservation.py` (new)
+- `backend/scripts/phase5f_source_aggregates.sql` (new)
+- `backend/scripts/phase5f_rehearsal.ps1`
+- `backend/scripts/phase5f_reconciliation_audit.py`
+- `backend/test_phase5f_rehearsal_migrate.py`
+- `backend/docs/PHASE5F_BACKUP_AND_REHEARSAL.md`
+- `backend/docs/PHASE5F_PROGRESS.md`
+
+### Remaining limitations
+
+- Production backup/restore/migration still not performed; encryption of the Docker/WSL VHDX drive requires elevated operator verification (scripts record attestation only).
+- Apply/revert reconciliation tooling, decision-manifest tooling, schema hardening, and maintenance-window drain/replay remain future gated work.
+
+## Phase 5F.1B.7 - Production Backup and Isolated Migration Rehearsal Preparation
+
+Status: bounded preparation checkpoint on backend draft PR #121 (`feat/phase5f-reconciliation-audit-readiness`, baseline `a200205366a4130aeadb7e351b85e2857547beb2`); migration head remains **123** (no migrations added); no production access, production backup, production migration, deployment, merge, or production reconciliation was performed. Frontend, `dba_postgres_test`, QA data, `.env.test`, and development services were left unchanged.
+
+### Implemented
+
+1. **Backup/restore runbook (`docs/PHASE5F_BACKUP_AND_REHEARSAL.md`).**
+   - Exact Windows PowerShell steps and Supabase dashboard navigation (PostgreSQL version, Backups observation, SQL Editor metadata queries, Session pooler/direct connection fields, password handling, network restrictions) for a manual `public`-schema custom-format `pg_dump` with `--no-owner --no-privileges`, TOC generation, SHA-256, manifest, encrypted local storage, and ACL restrictions.
+   - Explicit application-database vs disaster-recovery boundary: Supabase managed schemas/Storage/Auth/realtime/Vault/roles, R2 objects, provider state/secrets (Twilio, Resend, Documenso, Meta/Facebook, Render, Vercel, GitHub Actions) are not in the database dump and require separate treatment.
+   - Restore, integrity-verification, local failure recovery, and production recovery outline (RPO = last verified manual dump; no assumed Supabase Free provider backups/PITR).
+2. **Isolated rehearsal environment (`scripts/phase5f_rehearsal.ps1`, `scripts/phase5f_rehearsal_proxy.pl`).**
+   - Provisions separate container `dba_prod_rehearsal_test`, volume `dba_prod_rehearsal_test_pgdata`, database `prod_rehearsal_test`, dedicated port `55432`, local random credentials in gitignored ACL-restricted `backend/.env.rehearsal`, and isolated networks. Never touches `dba_postgres_test` (refuses port 5432 and non-`*_rehearsal_test` names).
+   - Database container is attached only to the internal-only Docker network `dba_prod_rehearsal_test_net` (outbound blocked). A stateless localhost-only TCP proxy (`phase5f_rehearsal_proxy.pl`, no credentials/data) exposes the DB on `127.0.0.1:55432` because Docker Desktop internal networks cannot publish host ports directly.
+   - `setup`, `status`, `start`, `stop`, `verify`, `restore`, `teardown` (with `-PurgeVolume`). Restore enforces SHA-256 and expected source migration head, restores with `--single-transaction --exit-on-error --no-owner --no-privileges`, and writes `restore_report.json` with verified checksum and object/migration counts.
+3. **Migration-only rehearsal runner (`scripts/phase5f_rehearsal_migrate.py`).**
+   - Reuses canonical `db.connection.init_database()` (baseline DDL, unapplied migrations, canonical system-list insert) without starting the app, running QA/demo seeds, SMS backfills, or workers.
+   - Fail-closed target guard: `APP_ENV=test`, loopback host, explicit non-5432 port, `*_rehearsal_test` database, `DB_SSL=disable`, no production write flag; env file must be separate from `.env`/`.env.test` and only `APP_ENV`/`DATABASE_URL`/`DB_SSL` are read; `DOTENV_FILE` forced to an empty temp file; provider env vars scrubbed.
+   - Writes `migration_rehearsal_report.json` (initial/final/expected head, applied migrations, duration, before/after schema object and extension counts, reused audit schema-compatibility preflight, system-list presence, sanitized errors). `--run-audit` runs the existing read-only reconciliation audit in a minimal safe subprocess environment and records exit code/manifest checksum/counts.
+4. **Rollout safeguards.** Documented in `PHASE5F_RECONCILIATION_READINESS.md` section 3.1 and the backup/rehearsal runbook: feature flags do not neutralize unflagged Phase 5F behavior/migration-on-merge changes; intermediate stacked PR merges must not trigger unintended production deployments; initial worklist comes from the isolated production-copy audit and later production findings must invalidate/re-review stale decisions; maintenance windows must preserve inbound activity from Twilio webhooks, bookmarklet ingest, Documenso callbacks, Meta/Facebook webhooks, scheduled reports, workers, and UI writes.
+
+### Verification (synthetic only)
+
+- Targeted unit tests: `pytest test_phase5f_rehearsal_migrate.py -q` -> **25 passed**.
+- Synthetic upgrade rehearsal (`synthetic_rehearsal_test` at head 121): initial 121 -> final 123, applied 122/123, schema compatibility true (51 tables / 1049 columns), system lists 23/23, status passed, audit exit 0 with manifest checksum; fresh empty -> 123 applied 123 passed; idempotent 123 -> 123 applied 0 passed; production-looking target refused with exit code 2 before any connection.
+- Synthetic dump/restore: SHA-256 verified, restored head 123 and object counts (143 tables, 675 indexes, 1677 constraints, 1 sequence, 3 triggers, 5 functions) matched source; checksum mismatch refused; verify report written.
+- Isolation verified: `Internal=true` for DB network, outbound TCP/DNS blocked inside DB container, host connection succeeded only through the loopback proxy.
+- Disposable synthetic databases/dumps removed afterward; `prod_rehearsal_test` left empty for the approved production-copy restore. No production credentials/data, no production connection, no frontend/QA/dev-stack changes.
+
+### Changed files
+
+- `backend/scripts/phase5f_rehearsal.ps1`
+- `backend/scripts/phase5f_rehearsal_proxy.pl`
+- `backend/scripts/phase5f_rehearsal_migrate.py`
+- `backend/test_phase5f_rehearsal_migrate.py`
+- `backend/docs/PHASE5F_BACKUP_AND_REHEARSAL.md`
+- `backend/docs/PHASE5F_RECONCILIATION_READINESS.md`
+- `backend/docs/PHASE5F_PROGRESS.md`
+
+### Remaining limitations
+
+- Production backup has not been taken; production has not been restored/migrated. The isolated rehearsal procedure is ready and synthetically verified only.
+- Apply/revert reconciliation tooling, decision-manifest tooling, and schema hardening remain future gated work.
+- Maintenance-window drain/capture/replay for inbound webhooks must be designed and tested before production reconciliation.
+
+## Phase 5F.1B.6 — Reconciliation Audit Integrity Correction Pass
+
+Status: bounded integrity correction on backend draft PR #121 (`feat/phase5f-reconciliation-audit-readiness`, base `feat/phase5f-organization-cleanup`) from baseline `1536b296b53b6ddea510921da572f2fd6a42d423`; migration head remains **123** (no migrations added); no frontend changes, generic apply/revert tooling, production access, ownership assignments, merges, or deployments. PR remains draft/open for independent review.
+
+### Confirmed findings and dispositions
+
+1. **A — Schema compatibility preflight (confirmed, corrected).**
+   - Added a fail-closed, read-only preflight (`verify_schema_compatibility` / `evaluate_schema_compatibility`) inside the existing read-only transaction before fingerprint/full audit. It verifies `_migrations` reports a deployed migration head >= **123** and that every required audit table/column from the head-123 schema contract exists. Incompatible targets raise `SchemaCompatibilityError`, CLI exits non-zero with deployed/required heads and missing tables/columns, and target metadata records `schema_compatibility`; the audit never executes migrations.
+   - Readiness documentation now explains how to identify the deployed schema (read-only `_migrations` and `information_schema.columns` queries) and to rehearse migrations plus run the full audit against an isolated restored production copy when the deployed schema is older; no production access or migration occurred.
+
+2. **B — Fingerprint completeness (confirmed, corrected).**
+   - `deal_buyer_engagements` is now in `FINGERPRINT_TABLES`, record totals, preservation counts and extended coverage; regression asserts it is fingerprinted and that mutating it changes its table/content digest (all material audit SQL dependencies were rechecked).
+
+3. **C — Parent-reference integrity (confirmed, corrected).**
+   - Added mismatch checks for same-organization relationships: `deal_events` event lead vs deal lead; `deal_handoff_events` handoff deal/lead and deal/lead association; `deal_assignment_agreements` buyer-engagement deal/lead/buyer association (agreement buyer compared only when non-null). Findings are reported as `inconsistent_record_reference` without rewriting records; legitimate nullable/shared references (NULL buyer, shared/NULL-organization buyers, optional agreement links, nullable lead organization cross-org guard) are preserved.
+
+4. **D — Evidence aggregation (confirmed, corrected).**
+   - `Collector.add_ambiguity` now merges all distinct evidence deterministically in canonical sorted order (deduplicated; single evidence remains an object, multiple distinct documents become a sorted list) while retaining reason/priority merging. Regression covers a receipt with simultaneous lead-association and void-evidence financial inconsistencies and an agreement with simultaneous marketing-cycle and buyer-engagement reference discrepancies.
+
+5. **E — Governance classification (confirmed, corrected).**
+   - Grant statistics and designation anomalies now use the approved canonical authority SQL semantics from `governance/service.py`, exposing `outstanding_rows`, `effective_rows`, `active_rows` (= effective), `suspended_rows`, `revoked_rows`, `historical_ineffective_rows`, `legacy_unbound_designation_rows` and full `effective_status_counts`. Intentionally ineffective historical grants (legacy unbound, removed designation, suspended designation, ineligible grantor/delegate, suspended/revoked) are preserved and counted for review rather than reported as live authority or requiring historical repair; genuine missing/mismatched designation provenance remains flagged. Regressions cover effective, unbound, removed, suspended, revoked and mismatched grants.
+
+6. **F — Redaction (confirmed, corrected).**
+   - Generic orphan-organization findings now pass table context to the display-name helper; sensitive newly covered domains never fall back to names/evidence/recipient/payload fields. Fallback identifiers no longer serialize arbitrary row columns: non-ID records use a stable non-disclosing SHA-256 digest while management review retains useful record IDs. Regressions cover orphan-organization findings on suppression/governance/agreement domains, manifest secret-token checks, and direct helper checks for expense names, recipient data, evidence and payloads.
+
+### Verification (local)
+
+- `pytest test_phase5f_reconciliation_audit.py -q`: **15 passed** (11 prior + 4 new real-PostgreSQL regressions covering schema preflight fail-closed behavior, redaction helpers/fingerprint dependencies, and all C/D/E/F integrity corrections), including deterministic manifests and unchanged database fingerprints.
+- Focused Semgrep scan on modified production file `scripts/phase5f_reconciliation_audit.py`: **0 findings** (after annotated static canonical-SQL f-strings consistent with existing dynamic-SQL audit queries).
+- Only the reconciliation audit suite was run locally; full-suite/CI verification is delegated to GitHub Actions at the final pushed draft PR head.
+
+### Changed files
+
+- `backend/scripts/phase5f_reconciliation_audit.py`
+- `backend/test_phase5f_reconciliation_audit.py`
+- `backend/docs/PHASE5F_RECONCILIATION_READINESS.md`
+- `backend/docs/PHASE5F_PROGRESS.md`
+
+### Remaining material limitations
+
+- No production access, production schema migration, production audit execution, apply/revert tooling, ownership assignment, merge, or deployment was performed.
+- If production is on an older schema, migration rehearsal and full audit must occur on an isolated restored production copy under separate approval; production migration remains separate.
+
+## Phase 5F.1B.6 — Reconciliation Audit Readiness
+
+Status: implemented and ready for independent review on a new backend draft branch stacked on `feat/phase5f-organization-cleanup`, from approved baseline `aed8017e84440e972d52359d81579a3f925a8d23` (PR #120); frontend PR #121 unchanged at `262a4b7d9ae3b8e96d28142469d4bffefdec1c48`; migration head remains **123** (no migrations added); PRs remain open/unmerged; no production access, reconciliation writes, ownership assignments, owner designations, apply/revert implementation, frontend changes, merges, or deployments.
+
+### Findings and dispositions
+
+1. **Extended audit coverage gaps closed.**
+   - The read-only reconciliation audit now fingerprints and reports preservation/reference coverage for report subscriptions and legacy organization daily briefing recipients; communication suppressions, consents, revocation history, protected provenance and governance provenance tables; deal receipts, expenses, deal events, handoff events, task events, collaborators, assignment agreements, readiness items and marketing cycles; calendar reschedule history; communication obligation events; and SMS conversation assignment history.
+   - Manifest schema version is now **2** with an `extended_coverage` section while preserving existing proposal and ambiguity semantics. Deterministic per-table fingerprints and `record_totals` cover every new table; orphan organization and parent-reference checks cover the applicable new tables.
+   - Legitimate global report defaults, global suppressions, excluded demo/training scopes, legacy revocation rows without immutable operator evidence, legacy unbound grants, and retired daily-briefing configuration are distinguished from integrity issues and preserved for review.
+   - Historical recording actors, revokers and assignees are labeled as historical references, never as current responsible owners; no automatic attribution proposals or historical rewrites were added.
+2. **Audit safety and redaction.**
+   - Database-enforced read-only execution remains intact; repeated audits produce deterministic manifests and leave the database fingerprint unchanged.
+   - New anomaly checks use aggregate/statistics SQL and set-based queries returning only matching anomalies, avoiding per-record query loops and unbounded loading of large event/audit tables.
+   - Manifest findings/counts redact recipient addresses, suppression/consent address keys, expense names/vendors/notes, receipt amounts, agreement payloads/provider responses, governance audit payload/evidence/reason text, and raw evidence notes.
+3. **Management decision contract and production runbook documented.**
+   - Added versioned contract `5f-reconciliation-decision-manifest/v1` in `backend/docs/PHASE5F_RECONCILIATION_READINESS.md`, bound to audit checksum, target database fingerprint, migration head, and individual proposal/ambiguity identifiers.
+   - Documented approve/reject/defer with reviewer identity, authorized role, mandatory rationale, timestamp and change-ticket reference; documented blocking material issues versus explicitly deferrable harmless historical ambiguities.
+   - Documented that a checksum alone does not authenticate management approval and specified independent approval-verification requirements for future apply tooling. Documented the required production sequence from authorized read-only audit through verified decisions, backup/PITR restore rehearsal, finding-specific controlled apply/revert tooling, isolated restored-database dry-run, approved reconciliation window, post-reconciliation validation, and separate audit-gated organization schema hardening. No provider, production operator, or production finding was assumed or invented; no apply/revert execution was implemented.
+
+### Reproduction and regression evidence
+
+- Added focused synthetic real-PostgreSQL regression fixtures covering all newly identified domains, including report subscriptions/legacy daily briefing recipients, suppressions/consents/protected provenance/revocation history/governance provenance, deal receipts/expenses/events/handoffs/tasks/collaborators/agreements/readiness/cycles, calendar reschedule history, communication obligation events, and SMS assignment history. Tests assert positive controls, reference/orphan findings, lifecycle/financial consistency findings, failure to convert historical actors into ownership proposals, redaction of secret recipient/address/financial/evidence tokens, deterministic repeat manifests, unchanged database state, and material-change fingerprint sensitivity across every newly covered table.
+- `pytest test_phase5f_reconciliation_audit.py -q`: **11 passed** (9 prior + 2 new comprehensive real-PostgreSQL regression tests).
+- Focused Semgrep scan on `scripts/phase5f_reconciliation_audit.py`: **0 findings**.
+- Existing proposals and ambiguity classifications retained their approved semantics; no ownership or reference rewrite proposals were added for newly covered domains.
+
+### Changed files
+
+- `backend/scripts/phase5f_reconciliation_audit.py`
+- `backend/test_phase5f_reconciliation_audit.py`
+- `backend/docs/PHASE5F_RECONCILIATION_READINESS.md` (new)
+- `backend/docs/PHASE5F_PROGRESS.md`
+
+### Remaining material limitations
+
+- Production read-only audit execution has not been run; no production findings exist in this checkpoint.
+- Decision-manifest verification/signing tooling, backup/PITR restore rehearsal, and controlled apply/revert tooling are future gated work designed against actual production findings; management decision contract is documentation only.
+- Legacy historical ambiguities are reported for management review; no automatic attribution, ownership assignment, or historical rewrite was performed.
+- Full-suite verification is delegated to GitHub Actions at the final pushed draft PR head; local verification was limited to the reconciliation audit suite.
+
+### Delivery verification
+
+Final implementation commit SHA, exact required GitHub Actions results at that final SHA, and draft PR URL are reported in the delivery report for this push.
+
 ## Phase 5F.1B.5 — Proposal-Integrity Correction Pass
 
 Status: final narrowly bounded correction on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120) from baseline `8602781d9fb7649b558779fcc0945e7133d3a547`; frontend PR #121 unchanged at `262a4b7d9ae3b8e96d28142469d4bffefdec1c48`; migration head remains **123**; both PRs open/unmerged; no production access, data writes, ownership assignments, migrations, frontend changes, new UI, wider runtime authorization refactors, merges, deploys, or subsequent-phase work.

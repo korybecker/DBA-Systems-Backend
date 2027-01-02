@@ -1,7 +1,7 @@
 """
 backend/scripts/phase5f_reconciliation_audit.py
 
-Read-only Phase 5F.1B.5 legacy-data reconciliation audit and dry-run CLI.
+Read-only Phase 5F.1B.6 legacy-data reconciliation audit and dry-run CLI.
 
 This tool never mutates data. Every mode opens a PostgreSQL read-only
 transaction (`BEGIN ... READ ONLY`) and verifies `transaction_read_only = on`
@@ -57,15 +57,22 @@ if _env_file:
 else:
     load_dotenv(BACKEND_DIR / ".env")
 
+from communications.suppression_policy import classify_suppression_revocation  # noqa: E402
 from core.demo import DEMO_ORG_ID  # noqa: E402
 from core.training import is_training_org, is_training_restricted  # noqa: E402
 from db.connection import get_db_context  # noqa: E402
 from db.environment import assert_safe_database_environment, resolve_app_env  # noqa: E402
 from db.system_lists import SYSTEM_LIST_IDS_SET  # noqa: E402
+from governance.service import (  # noqa: E402
+    _GRANT_EFFECTIVE_STATUS_SQL,
+    _GRANT_SELECT_SQL,
+)
+from reports.schemas import EMAIL_RE, REPORT_CATALOG  # noqa: E402
 
-MANIFEST_SCHEMA_VERSION = 1
+MANIFEST_SCHEMA_VERSION = 2
 TOOL_NAME = "phase5f_reconciliation_audit"
 READ_ONLY_MODES = ("audit", "dry-run")
+REQUIRED_MIGRATION_HEAD = 123
 
 READ_ONLY_SQLSTATE = "25006"
 
@@ -98,10 +105,412 @@ FINGERPRINT_TABLES = (
     "deal_responsibility_history",
     "deal_handoffs",
     "deal_tasks",
+    "deal_receipts",
+    "deal_events",
+    "deal_handoff_events",
+    "deal_task_events",
+    "deal_collaborators",
+    "deal_assignment_agreements",
+    "deal_buyer_engagements",
+    "deal_readiness_items",
+    "deal_marketing_cycles",
     "lead_opportunity_responsibility_history",
     "opportunity_handoffs",
     "buyer_qualification_history",
+    "report_subscriptions",
+    "expense_items",
+    "communication_suppressions",
+    "communication_consents",
+    "communication_obligation_events",
+    "system_owner_designations",
+    "global_suppression_grants",
+    "governance_audit_log",
+    "event_reschedule_history",
+    "sms_conversation_assignment_history",
 )
+
+# Schema contract verified read-only before the full audit runs. This mirrors
+# every column of the audit tables at the approved migration head (123); an
+# older or partially migrated target fails closed instead of raising mid-audit.
+REQUIRED_SCHEMA_COLUMNS: dict[str, tuple[str, ...]] = {
+    '_migrations': (
+        'version', 'name', 'applied_at',
+    ),
+    'agents': (
+        'id', 'full_name', 'phone', 'email', 'state_licensed', 'license_number',
+        'connection_status', 'last_contacted_at', 'created_at', 'updated_at', 'deleted_at',
+        'source', 'organization_id', 'list_id', 'licensed_city', 'licensed_state',
+        'do_not_contact', 'description', 'phone_key', 'no_answer_count', 'phone_secondary',
+        'phone_type', 'brokerage', 'email_status', 'is_scraped', 'owner_operator_id',
+        'notes_updated_by_operator_id', 'notes_updated_at', 'relationship_established_at',
+        'relationship_status_changed_at', 'relationship_status_reason',
+        'relationship_status_notes', 'next_check_in_at', 'last_meaningful_interaction_at',
+        'acquisition_method', 'acquisition_source', 'acquired_by_operator_id', 'acquired_at',
+        'acquisition_metadata', 'referring_operator_id', 'referring_external',
+        'assigned_caller_id', 'original_campaign_list_id',
+    ),
+    'buyer_qualification_history': (
+        'id', 'buyer_id', 'organization_id', 'actor_operator_id', 'actor_username', 'action',
+        'changes', 'summary', 'note', 'created_at',
+    ),
+    'buyers': (
+        'id', 'organization_id', 'full_name', 'phone', 'email', 'source', 'created_at',
+        'updated_at', 'deleted_at', 'do_not_contact', 'buyer_type', 'is_nationwide',
+        'facebook_url', 'email_subscribed', 'email_status_changed_at', 'phone_key',
+        'origin_lead_id', 'origin_lead_source', 'list_id', 'no_answer_count',
+        'last_contacted_at', 'assigned_caller_id', 'notes', 'mailing_address', 'mailing_city',
+        'mailing_state', 'mailing_zip', 'qualified_at', 'qualification_source',
+        'qualification_status', 'purchasing_availability', 'company_name',
+        'primary_decision_maker', 'preferred_communication_method',
+        'assigned_representative_id', 'typical_closing_timeframe', 'purchase_frequency',
+        'last_confirmed_acquisition_date', 'last_qualification_date',
+        'expected_capital_availability_date', 'proof_of_funds_status',
+        'proof_of_funds_verified_at', 'qualification_notes', 'status_reason',
+        'notes_updated_by_operator_id', 'notes_updated_at', 'relationship_status',
+        'relationship_established_at', 'relationship_status_changed_at',
+        'relationship_status_reason', 'relationship_status_notes', 'next_check_in_at',
+        'last_meaningful_interaction_at', 'acquisition_method', 'acquisition_source',
+        'acquired_by_operator_id', 'acquired_at', 'acquisition_metadata',
+        'referring_operator_id', 'referring_external', 'original_campaign_list_id',
+    ),
+    'call_logs': (
+        'id', 'call_sid', 'recording_sid', 'lead_id', 'agent_id', 'direction', 'duration',
+        'recording_url', 'disposition', 'created_at', 'operator_id', 'buyer_id',
+        'meaningful_interaction', 'organization_id', 'contact_phone', 'contact_phone_key',
+        'contact_name_snapshot', 'from_phone_key', 'to_phone_key', 'provider_status',
+        'answered_at', 'ended_at', 'initiated_by_operator_id', 'answered_by_operator_id',
+        'relationship_owner_operator_id_at_call', 'business_outcome',
+        'business_outcome_source', 'outcome_recorded_at', 'outcome_recorded_by_operator_id',
+        'context_list_id', 'recording_duration', 'inbound_handling', 'forward_reviewed_at',
+        'forward_reviewed_by_operator_id', 'runtime_routing_stage', 'inbound_primary_username',
+        'outbound_dispatch_state', 'outbound_dispatch_reservation_id',
+        'outbound_dispatch_claimed_at', 'outbound_dispatch_initiated_at',
+        'outbound_dispatch_failed_at', 'outbound_dispatch_failure_reason',
+        'outbound_dispatch_requested_at', 'outbound_dispatch_uncertain_at',
+        'outbound_dispatch_interrupted_at', 'outbound_dispatch_reconciled_at',
+        'outbound_dispatch_reconciliation_source', 'outbound_dispatch_resolved_by_operator_id',
+        'outbound_dispatch_resolution_notes', 'outcome_state', 'call_context',
+    ),
+    'campaign_lists': (
+        'id', 'name', 'created_at', 'claimed_by_user_id', 'claimed_at', 'organization_id',
+        'deleted_at', 'list_type', 'last_texted_at', 'is_buyer_list', 'auto_prune',
+        'market_city', 'market_state', 'is_directory', 'import_request_id', 'campaign_role',
+        'source_channel', 'shared_allocation_enabled', 'archived_at',
+        'archived_by_operator_id',
+    ),
+    'campaign_memberships': (
+        'id', 'organization_id', 'entity_type', 'entity_id', 'campaign_list_id', 'added_at',
+        'added_by_operator_id', 'membership_origin', 'removed_at', 'removed_by_operator_id',
+        'removal_reason', 'membership_kind', 'import_batch_id', 'is_inventory_origin',
+    ),
+    'communication_consents': (
+        'id', 'organization_id', 'channel', 'address_key', 'status', 'source', 'evidence',
+        'entity_type', 'entity_id', 'granted_at', 'revoked_at', 'created_by', 'created_at',
+    ),
+    'communication_obligation_events': (
+        'id', 'obligation_id', 'organization_id', 'event_type', 'from_state', 'to_state',
+        'actor_operator_id', 'previous_assignee_operator_id', 'new_assignee_operator_id',
+        'source_type', 'source_id', 'reason', 'metadata', 'created_at',
+    ),
+    'communication_obligations': (
+        'id', 'organization_id', 'kind', 'channel', 'state', 'phone_key', 'context_key',
+        'contact_type', 'contact_id', 'conversation_id', 'origin', 'legacy_source_list_id',
+        'assigned_operator_id', 'assignment_source', 'assigned_at', 'assigned_by_operator_id',
+        'first_required_attention_at', 'acknowledged_at', 'acknowledged_by_operator_id',
+        'first_addressed_at', 'first_successful_contact_at', 'last_activity_at',
+        'source_count', 'first_source_at', 'last_source_at', 'attempt_count',
+        'last_attempt_at', 'scheduled_event_id', 'scheduled_for', 'overdue_notified_at',
+        'resolved_at', 'resolved_by_operator_id', 'resolution_reason', 'dismissed_at',
+        'dismissed_by_operator_id', 'dismissal_reason', 'dismissal_notes', 'reopened_count',
+        'last_reopened_at', 'created_by_operator_id', 'created_at', 'updated_at',
+        'first_addressed_by_operator_id', 'first_successful_contact_by_operator_id',
+        'last_attempt_by_operator_id', 'scheduled_by_operator_id', 'resolution_channel',
+        'merged_into_obligation_id', 'relationship_owner_id', 'last_attempt_scheduled_for',
+        'cycle_started_at', 'first_response_message_id',
+    ),
+    'communication_suppressions': (
+        'id', 'organization_id', 'organization_scope', 'channel', 'scope', 'address_key',
+        'reason', 'source', 'source_entity_type', 'source_entity_id', 'created_by',
+        'created_at', 'expires_at', 'revoked_at', 'revoked_by', 'revoked_by_operator_id',
+        'revocation_reason',
+    ),
+    'contact_acquisition_events': (
+        'id', 'organization_id', 'entity_type', 'entity_id', 'acquisition_method',
+        'acquisition_source', 'acquired_by_operator_id', 'acquired_at', 'metadata',
+        'referring_operator_id', 'referring_external', 'evidence_key', 'created_at',
+    ),
+    'contact_meaningful_interactions': (
+        'id', 'organization_id', 'entity_type', 'entity_id', 'source_type', 'source_id',
+        'notes', 'logged_by_operator_id', 'occurred_at', 'created_at',
+    ),
+    'contact_reservations': (
+        'id', 'organization_id', 'entity_type', 'entity_id', 'list_id', 'operator_id',
+        'status', 'call_sid', 'acquired_at', 'expires_at', 'released_at', 'release_reason',
+        'phone_key', 'purpose', 'obligation_id', 'confirmed_at', 'released_by_operator_id',
+        'release_notes', 'initiation_call_sid', 'initiation_started_at',
+    ),
+    'contact_work_state': (
+        'entity_type', 'entity_id', 'organization_id', 'first_outreach_completed_at',
+        'last_completed_attempt_at', 'last_completed_outcome', 'no_contact_attempt_count',
+        'last_attempt_at', 'manual_call_again_at', 'parked_at', 'parked_note', 'needs_review',
+        'review_reason', 'created_at', 'updated_at', 'last_inbound_engagement_at',
+        'parked_follow_up_at',
+    ),
+    'deal_assignment_agreements': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'buyer_id', 'source_type', 'status',
+        'document_id', 'provider_document_id', 'template_version', 'payload_json',
+        'external_reference', 'executed_at', 'execution_evidence',
+        'executed_recorded_by_operator_id', 'created_by_operator_id', 'created_at',
+        'updated_at', 'idempotency_key', 'marketing_cycle_id', 'buyer_engagement_id',
+        'dispatched_at', 'dispatched_by_operator_id', 'provider_status', 'provider_error',
+        'provider_response_json', 'provider_payload_hash', 'execution_source',
+        'execution_notes', 'execution_recorded_at', 'execution_applied',
+        'execution_applied_at', 'execution_ignored_reason', 'execution_ignored_at',
+        'provider_completed_at',
+    ),
+    'deal_buyer_engagements': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'buyer_id', 'status',
+        'offer_amount_cents', 'channel', 'notes', 'next_follow_up_at',
+        'created_by_operator_id', 'updated_by_operator_id', 'created_at', 'updated_at',
+        'closed_at', 'status_reason',
+    ),
+    'deal_collaborators': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'operator_id', 'role',
+        'added_by_operator_id', 'created_at', 'removed_at', 'removed_by_operator_id',
+        'removal_reason',
+    ),
+    'deal_events': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'event_type', 'from_stage', 'to_stage',
+        'actor_operator_id', 'buyer_id', 'occurred_at', 'notes', 'metadata_json', 'created_at',
+        'performed_by_operator_id', 'correction_reason', 'evidence_reference',
+        'idempotency_key', 'request_hash',
+    ),
+    'deal_handoff_events': (
+        'id', 'organization_id', 'handoff_id', 'deal_id', 'lead_id', 'event_type',
+        'from_status', 'to_status', 'actor_operator_id', 'from_operator_id', 'to_operator_id',
+        'reason', 'metadata_json', 'created_at',
+    ),
+    'deal_handoffs': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'department', 'status',
+        'from_operator_id', 'to_operator_id', 'initiated_by_operator_id', 'queue_offer',
+        'previous_handoff_id', 'expected_operator_id', 'claimed_by_operator_id',
+        'request_note', 'response_reason', 'management_assignment', 'idempotency_key',
+        'request_hash', 'created_at', 'updated_at', 'resolved_at',
+    ),
+    'deal_marketing_cycles': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'cycle_number', 'status',
+        'opened_by_operator_id', 'opened_at', 'closed_at', 'close_reason', 'created_at',
+        'updated_at',
+    ),
+    'deal_readiness_items': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'item_key', 'label', 'status', 'notes',
+        'updated_by_operator_id', 'created_at', 'updated_at',
+    ),
+    'deal_receipts': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'amount_cents', 'received_at',
+        'evidence_note', 'evidence_reference', 'recorded_by_operator_id', 'status',
+        'voided_at', 'voided_by_operator_id', 'void_reason', 'created_at', 'updated_at',
+        'idempotency_key', 'request_hash',
+    ),
+    'deal_responsibilities': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'department', 'operator_id',
+        'assignment_source', 'assigned_by_operator_id', 'assigned_at', 'accepted_at',
+        'created_at', 'updated_at',
+    ),
+    'deal_responsibility_history': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'department', 'action',
+        'previous_operator_id', 'new_operator_id', 'assignment_source',
+        'changed_by_operator_id', 'handoff_id', 'reason', 'metadata_json', 'created_at',
+    ),
+    'deal_task_events': (
+        'id', 'organization_id', 'task_id', 'deal_id', 'event_type', 'actor_operator_id',
+        'from_status', 'to_status', 'reason', 'metadata_json', 'created_at',
+    ),
+    'deal_tasks': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'task_type', 'title', 'description',
+        'responsible_department', 'responsible_operator_id', 'due_at', 'status',
+        'completion_evidence', 'completion_notes', 'completed_at', 'completed_by_operator_id',
+        'created_by_operator_id', 'updated_by_operator_id', 'created_at', 'updated_at',
+    ),
+    'deals': (
+        'id', 'organization_id', 'lead_id', 'stage', 'assignment_buyer_id',
+        'acquisition_purchase_price_cents', 'buyer_assignment_price_cents',
+        'expected_assignment_fee_cents', 'actual_assignment_fee_cents',
+        'actual_assignment_costs_cents', 'funds_received_cents', 'funds_received_at',
+        'assignment_signed_at', 'closed_at', 'fell_through_at', 'fell_through_reason',
+        'closing_coordinator_operator_id', 'closing_target_date', 'financing_structure',
+        'notes', 'created_by_operator_id', 'updated_by_operator_id', 'created_at',
+        'updated_at', 'transaction_type', 'ready_for_dispositions_at',
+        'ready_for_dispositions_by_operator_id', 'ready_for_dispositions_note',
+        'ready_for_marketing_at', 'ready_for_marketing_by_operator_id',
+        'contract_execution_evidence_type', 'contract_execution_evidence_document_id',
+        'contract_execution_evidence_reference', 'external_contract_executed_at',
+        'contract_evidence_recorded_by_operator_id', 'contract_evidence_recorded_at',
+        'stalled_at', 'stalled_reason', 'stalled_follow_up_at', 'stalled_by_operator_id',
+        'marketing_renewal_count', 'closing_responsibility_exception_reason',
+        'closing_responsibility_exception_by_operator_id',
+        'closing_responsibility_exception_at', 'assignment_execution_evidence_type',
+        'assignment_execution_evidence_document_id', 'assignment_execution_evidence_reference',
+        'assignment_execution_evidence_recorded_by_operator_id',
+        'assignment_execution_evidence_recorded_at', 'assignment_failed_at',
+        'assignment_failure_reason', 'assignment_failed_by_operator_id', 'closing_failed_at',
+        'closing_failure_reason', 'closing_failed_by_operator_id', 'closing_delayed_at',
+        'closing_delay_reason', 'closing_delayed_by_operator_id', 'reopened_at',
+        'reopened_by_operator_id', 'reopen_reason', 'active_marketing_cycle_id',
+        'assignment_execution_evidence_agreement_id',
+        'assignment_execution_evidence_marketing_cycle_id',
+        'assignment_execution_evidence_buyer_id',
+    ),
+    'documents': (
+        'id', 'organization_id', 'lead_id', 'agent_id', 'kind', 'template_key', 'title',
+        'status', 'documenso_document_id', 'pdf_storage_key', 'created_by', 'payload_json',
+        'recipient_json', 'created_at', 'updated_at', 'viewed_at', 'completed_at',
+        'deleted_at', 'idempotency_key',
+    ),
+    'event_assignment_history': (
+        'id', 'event_id', 'previous_assignee_operator_id', 'new_assignee_operator_id',
+        'assigned_by_operator_id', 'assigned_at',
+    ),
+    'event_reschedule_history': (
+        'id', 'organization_id', 'event_id', 'previous_event_time', 'new_event_time',
+        'previous_assigned_operator_id', 'new_assigned_operator_id',
+        'rescheduled_by_operator_id', 'reason', 'created_at',
+    ),
+    'events': (
+        'id', 'lead_id', 'agent_id', 'event_time', 'outcome_notes', 'status', 'created_at',
+        'updated_at', 'deleted_at', 'operator_id', 'organization_id', 'recurrence_id',
+        'recurrence_start', 'recurrence_weekdays', 'recurrence_times', 'recurrence_until',
+        'recurrence_canceled_at', 'recurrence_occurrence_date', 'buyer_id',
+        'assigned_operator_id', 'assigned_by_operator_id', 'assigned_at',
+        'completed_by_operator_id', 'completed_at', 'event_purpose', 'source_call_log_id',
+        'booked_by_operator_id', 'booked_at', 'rescheduled_at', 'reschedule_count',
+        'no_show_at', 'conducted_by_operator_id', 'no_show_by_operator_id',
+        'completion_evidence_type', 'completion_evidence_id',
+    ),
+    'expense_items': (
+        'id', 'organization_id', 'name', 'vendor', 'amount_cents', 'cadence', 'start_date',
+        'end_date', 'notes', 'created_at', 'updated_at', 'deleted_at', 'invoice_number',
+        'tax_category', 'payment_date', 'tax_deductible',
+    ),
+    'global_suppression_grants': (
+        'id', 'delegate_operator_id', 'delegate_identity', 'granted_by_operator_id',
+        'granted_by_identity', 'granted_at', 'reason', 'revoked_at', 'revoked_by_operator_id',
+        'revoked_by_identity', 'revocation_reason', 'granted_by_designation_id',
+        'suspended_at', 'suspension_reason',
+    ),
+    'governance_audit_log': (
+        'seq', 'id', 'organization_id', 'action', 'actor_operator_id', 'actor_identity',
+        'target_type', 'target_id', 'target_operator_id', 'target_identity', 'reason',
+        'previous_state', 'new_state', 'evidence', 'created_at', 'actor_organization_id',
+    ),
+    'lead_opportunity_responsibility_history': (
+        'id', 'organization_id', 'lead_id', 'previous_operator_id', 'new_operator_id',
+        'changed_by_operator_id', 'change_source', 'reason', 'handoff_id', 'created_at',
+    ),
+    'leads': (
+        'id', 'source_url', 'address', 'listed_price', 'arv_override', 'owner_name',
+        'owner_phone', 'potential_contacts', 'lead_source', 'beds', 'baths', 'sqft',
+        'year_built', 'dom', 'price_cuts', 'raw_description', 'kanban_stage',
+        'estimated_repairs', 'hvac_condition', 'roof_condition', 'motivation_level',
+        'offer_type', 'loi_pdf_path', 'offer_submitted_at', 'contract_signed_at',
+        'next_follow_up_at', 'created_at', 'updated_at', 'deleted_at', 'agent_id', 'list_id',
+        'owner_email', 'documenso_document_id', 'draft_sent_at', 'offer_price',
+        'offer_sent_at', 'organization_id', 'verbal_offer_given_at', 'verbal_offer_given_by',
+        'do_not_contact', 'facebook_lead_id', 'facebook_form_id', 'facebook_ad_id',
+        'facebook_field_data', 'notes', 'facebook_adset_id', 'facebook_adset_name',
+        'facebook_ad_name', 'ingest_key', 'owner_phone_key', 'buyer_intent', 'city', 'state',
+        'notes_updated_by_operator_id', 'notes_updated_at', 'assigned_representative_id',
+        'acquisition_method', 'acquisition_source', 'acquired_by_operator_id', 'acquired_at',
+        'acquisition_metadata', 'referring_operator_id', 'referring_external',
+        'assigned_caller_id', 'original_campaign_list_id', 'opportunity_owner_operator_id',
+        'opportunity_reassignment_required',
+    ),
+    'operators': (
+        'id', 'username', 'password_hash', 'created_at', 'deleted_at', 'email', 'first_name',
+        'last_name', 'role', 'organization_id', 'is_active', 'prospect_dialer_access',
+        'agent_dialer_access', 'manager_id', 'receives_inbound_calls', 'buyer_dialer_access',
+        'training_required', 'training_qualified_at', 'training_requalification_required',
+        'primary_department', 'can_send_draft_offers', 'can_send_official_offers',
+        'can_manage_dispositions', 'can_prepare_buyer_marketing',
+        'can_approve_buyer_marketing', 'can_dispatch_assignment_agreements',
+        'can_execute_assignment', 'can_coordinate_transactions', 'can_close_transactions',
+        'can_view_deal_financials', 'can_manage_deal_financials',
+        'can_manage_deal_corrections',
+    ),
+    'opportunity_handoffs': (
+        'id', 'organization_id', 'lead_id', 'status', 'from_operator_id', 'to_operator_id',
+        'appointment_id', 'transfer_relationship', 'expected_opportunity_owner_operator_id',
+        'expected_relationship_owner_operator_id', 'expected_appointment_assignee_operator_id',
+        'request_note', 'response_reason', 'manager_assignment', 'previous_handoff_id',
+        'created_by_operator_id', 'created_at', 'updated_at', 'accepted_at', 'closed_at',
+        'idempotency_key', 'request_hash', 'initiated_by_operator_id',
+        'previous_opportunity_owner_operator_id', 'previous_relationship_owner_operator_id',
+        'previous_responsible_operator_id', 'management_reassignment_needed',
+        'retargeted_from_handoff_id', 'appointment_transferred_on_accept',
+    ),
+    'organizations': (
+        'id', 'name', 'is_approved', 'created_at', 'daily_briefing_emails',
+        'call_recordings_enabled', 'auto_tts_voicemail_enabled', 'voicemail_tts_message',
+        'facebook_lead_sms_numbers', 'offline_forward_number', 'is_demo',
+        'default_allocation_cap', 'continuous_allocation_enabled',
+        'continuous_allocation_batch_size',
+    ),
+    'relationship_contributions': (
+        'id', 'organization_id', 'entity_type', 'entity_id', 'lead_id', 'operator_id',
+        'contribution_type', 'source_type', 'source_id', 'occurred_at', 'attribution_basis',
+        'metadata_json', 'created_at',
+    ),
+    'relationship_ownership_history': (
+        'id', 'organization_id', 'entity_type', 'entity_id', 'previous_owner_operator_id',
+        'new_owner_operator_id', 'changed_by_operator_id', 'action', 'trigger_source',
+        'created_at', 'reason', 'operation_id', 'assignment_purpose',
+        'source_campaign_list_id', 'work_allocation_id',
+    ),
+    'relationship_status_history': (
+        'id', 'organization_id', 'entity_type', 'entity_id', 'previous_status', 'new_status',
+        'reason', 'notes', 'changed_by_operator_id', 'trigger_source', 'metadata',
+        'previous_next_check_in_at', 'created_at', 'source_call_log_id',
+    ),
+    'report_subscriptions': (
+        'id', 'organization_id', 'report_type', 'recipients_json', 'schedule', 'enabled',
+        'last_sent_at', 'created_at', 'updated_at', 'deleted_at',
+    ),
+    'sms_conversation_assignment_history': (
+        'id', 'conversation_id', 'previous_operator_id', 'new_operator_id',
+        'assigned_by_operator_id', 'assigned_at', 'assignment_reason',
+    ),
+    'sms_conversation_commitments': (
+        'id', 'organization_id', 'conversation_id', 'obligation_id', 'event_id',
+        'callback_obligation_id', 'commitment_type', 'scheduled_for', 'status', 'notes',
+        'created_by_operator_id', 'assigned_operator_id', 'overdue_notified_at', 'created_at',
+        'updated_at',
+    ),
+    'sms_conversations': (
+        'id', 'organization_id', 'entity_kind', 'entity_id', 'contact_phone', 'contact_name',
+        'status', 'opted_out_at', 'opted_in_at', 'last_message_at', 'created_at', 'deleted_at',
+        'contact_phone_key', 'assigned_operator_id', 'assigned_at', 'assigned_by_operator_id',
+        'last_inbound_at', 'last_outbound_at', 'last_human_outbound_at',
+    ),
+    'sms_messages': (
+        'id', 'conversation_id', 'direction', 'body', 'status', 'message_sid', 'operator_id',
+        'created_at', 'num_media', 'is_batch', 'organization_id', 'from_phone',
+        'from_phone_key', 'to_phone', 'to_phone_key', 'company_number', 'company_number_sid',
+        'sender_operator_id', 'origin', 'classification', 'batch_id', 'template_key',
+        'client_request_id', 'reply_to_message_id', 'retry_of_message_id', 'provider_status',
+        'status_updated_at', 'error_code',
+    ),
+    'system_owner_designations': (
+        'id', 'operator_id', 'operator_identity', 'designated_by_identity', 'designated_at',
+        'reason', 'evidence_reference', 'removed_at', 'removed_by_identity', 'removal_reason',
+        'suspended_at', 'suspension_reason',
+    ),
+    'work_allocations': (
+        'id', 'organization_id', 'entity_type', 'entity_id', 'campaign_list_id',
+        'allocation_batch_id', 'allocated_to_operator_id', 'allocated_by_operator_id',
+        'allocated_at', 'method', 'state', 'closed_at', 'closed_by_operator_id',
+        'close_reason',
+    ),
+}
 
 RELATIONSHIP_STATUSES = ("Nurture", "Active", "Dormant")
 
@@ -194,11 +603,51 @@ RULE_CATALOG = [
         "category": "G",
         "description": "Legacy organization records: intentional shared, orphaned, unexplained NULL, cross-organization, unapproved organizations.",
     },
+    {
+        "code": "G_EXTENDED_PRESERVATION_REFERENCE",
+        "category": "G",
+        "description": "Phase 5F.1B.6 preservation/reference coverage: report subscriptions/daily briefing recipients, communication suppressions/consents/governance, deal receipts/expenses/events/handoffs/tasks/collaborators/agreements/readiness/marketing cycles, calendar reschedule history, obligation events and SMS assignment history.",
+    },
 ]
 
 
 class ReadOnlyEnforcementError(RuntimeError):
     """Raised when PostgreSQL does not confirm the read-only transaction."""
+
+
+class SchemaCompatibilityError(RuntimeError):
+    """Raised when the deployed schema cannot support the full read-only audit."""
+
+    def __init__(
+        self,
+        *,
+        deployed_migration_head: int | None,
+        required_migration_head: int,
+        missing_tables: list[str],
+        missing_columns: dict[str, list[str]],
+        issues: list[str],
+    ) -> None:
+        self.deployed_migration_head = deployed_migration_head
+        self.required_migration_head = required_migration_head
+        self.missing_tables = missing_tables
+        self.missing_columns = missing_columns
+        self.issues = issues
+        details: list[str] = []
+        details.extend(issues)
+        if missing_tables:
+            details.append("missing tables: " + ", ".join(missing_tables))
+        if missing_columns:
+            details.append(
+                "missing columns: "
+                + "; ".join(
+                    f"{table}({', '.join(columns)})"
+                    for table, columns in sorted(missing_columns.items())
+                )
+            )
+        super().__init__(
+            "schema compatibility preflight failed: "
+            + ("; ".join(details) if details else "unknown schema incompatibility")
+        )
 
 
 @asynccontextmanager
@@ -232,35 +681,170 @@ def _safe_target_metadata() -> dict[str, Any]:
     }
 
 
+def evaluate_schema_compatibility(
+    *,
+    deployed_migration_head: int | None,
+    present_columns: dict[str, set[str]],
+    required_columns: dict[str, tuple[str, ...]] | None = None,
+    required_migration_head: int | None = None,
+    migration_reason: str | None = None,
+) -> dict[str, Any]:
+    """Compare deployed catalog metadata with the required audit schema."""
+    required = REQUIRED_SCHEMA_COLUMNS if required_columns is None else required_columns
+    required_head = (
+        REQUIRED_MIGRATION_HEAD
+        if required_migration_head is None
+        else int(required_migration_head)
+    )
+    present = {
+        str(table): {str(column) for column in columns}
+        for table, columns in present_columns.items()
+    }
+    missing_tables = sorted(table for table in required if table not in present)
+    missing_columns: dict[str, list[str]] = {}
+    for table in sorted(required):
+        if table not in present:
+            continue
+        missing = sorted(set(required[table]) - present[table])
+        if missing:
+            missing_columns[table] = missing
+    issues: list[str] = []
+    if migration_reason:
+        issues.append(migration_reason)
+    elif deployed_migration_head is None:
+        issues.append("deployed_migration_head_unavailable")
+    elif int(deployed_migration_head) < required_head:
+        issues.append(
+            f"deployed_migration_head_{int(deployed_migration_head)}_below_required_{required_head}"
+        )
+    compatible = not issues and not missing_tables and not missing_columns
+    return {
+        "compatible": compatible,
+        "deployed_migration_head": deployed_migration_head,
+        "required_migration_head": required_head,
+        "issues": issues,
+        "missing_tables": missing_tables,
+        "missing_columns": missing_columns,
+        "tables_checked": len(required),
+        "columns_checked": sum(len(columns) for columns in required.values()),
+    }
+
+
+async def verify_schema_compatibility(conn: asyncpg.Connection) -> dict[str, Any]:
+    """Fail-closed read-only schema preflight run before the full audit."""
+    rows = await conn.fetch(
+        """
+        SELECT table_name, column_name
+        FROM information_schema.columns
+        WHERE table_schema = ANY (current_schemas(false))
+        """
+    )
+    present_columns: dict[str, set[str]] = defaultdict(set)
+    for row in rows:
+        present_columns[str(row["table_name"])].add(str(row["column_name"]))
+    deployed_migration_head: int | None = None
+    migration_reason: str | None = None
+    if "_migrations" not in present_columns:
+        migration_reason = "migrations_table_missing"
+    elif "version" not in present_columns["_migrations"]:
+        migration_reason = "migrations_version_column_missing"
+    else:
+        try:
+            raw_head = await conn.fetchval("SELECT MAX(version) FROM _migrations")
+        except asyncpg.PostgresError:
+            migration_reason = "migrations_table_unreadable"
+        else:
+            if raw_head is None:
+                migration_reason = "migrations_table_has_no_applied_versions"
+            else:
+                deployed_migration_head = int(raw_head)
+    result = evaluate_schema_compatibility(
+        deployed_migration_head=deployed_migration_head,
+        present_columns=present_columns,
+        migration_reason=migration_reason,
+    )
+    if not result["compatible"]:
+        raise SchemaCompatibilityError(
+            deployed_migration_head=deployed_migration_head,
+            required_migration_head=int(result["required_migration_head"]),
+            missing_tables=list(result["missing_tables"]),
+            missing_columns={
+                str(table): list(columns)
+                for table, columns in result["missing_columns"].items()
+            },
+            issues=list(result["issues"]),
+        )
+    return result
+
+
+_SENSITIVE_DISPLAY_TABLES = frozenset(
+    {
+        "report_subscriptions",
+        "expense_items",
+        "communication_suppressions",
+        "communication_consents",
+        "communication_obligation_events",
+        "governance_audit_log",
+        "global_suppression_grants",
+        "system_owner_designations",
+        "deal_receipts",
+        "deal_events",
+        "deal_handoff_events",
+        "deal_task_events",
+        "deal_collaborators",
+        "deal_assignment_agreements",
+        "deal_buyer_engagements",
+        "deal_readiness_items",
+        "deal_marketing_cycles",
+        "event_reschedule_history",
+        "sms_conversation_assignment_history",
+    }
+)
+_SAFE_NAME_DISPLAY_TABLES = frozenset({"campaign_lists", "organizations"})
+
+
 def _row_identifier(table: str, row: dict[str, Any]) -> str:
-    if row.get("id"):
-        return str(row["id"])
+    row_id = row.get("id")
+    if row_id is not None and str(row_id).strip():
+        return str(row_id)
     if table == "contact_work_state":
         return f"{row.get('entity_type')}:{row.get('entity_id')}"
-    parts = [
-        f"{key}={row.get(key)}"
-        for key in sorted(row)
-        if row.get(key) is not None
-    ]
-    return "|".join(parts)[:200] or "unknown"
+    # Never serialize arbitrary row columns in a fallback identifier: newly
+    # covered domains can contain recipient addresses, expense names, evidence
+    # notes and protected provider payloads. A stable digest preserves a useful
+    # review identifier without disclosing those values.
+    canonical_row = {
+        str(key): None if value is None else str(value)
+        for key, value in sorted(row.items())
+    }
+    return f"{table}:row:{_sha256(_canonical_json(canonical_row))[:16]}"
 
 
-def _display_name(record: dict[str, Any]) -> str:
-    for key in (
+def _display_name(record: dict[str, Any], *, table: str | None = None) -> str:
+    if table in _SENSITIVE_DISPLAY_TABLES:
+        return str(record.get("id") or "")
+    keys = [
         "full_name",
         "address",
         "owner_name",
-        "name",
         "contact_name_snapshot",
         "contact_name",
         "title",
         "username",
         "event_time",
-    ):
+    ]
+    if table in _SAFE_NAME_DISPLAY_TABLES:
+        keys.append("name")
+    for key in keys:
         value = record.get(key)
         if value:
             return str(value)
-    return str(record.get("id") or "")
+    row_id = record.get("id")
+    if row_id:
+        return str(row_id)
+    if table:
+        return _row_identifier(table, record)
+    return ""
 
 
 _RECORD_TYPE_ALIAS_GROUPS = (
@@ -272,6 +856,18 @@ def _record_types_alias_equivalent(left: str, right: str) -> bool:
     if left == right:
         return True
     return any(left in group and right in group for group in _RECORD_TYPE_ALIAS_GROUPS)
+
+
+def _merge_evidence(existing: Any, incoming: Any) -> Any:
+    existing_items = existing if isinstance(existing, list) else [existing]
+    incoming_items = incoming if isinstance(incoming, list) else [incoming]
+    distinct: dict[str, Any] = {}
+    for item in [*existing_items, *incoming_items]:
+        distinct.setdefault(_canonical_json(item), item)
+    ordered = [distinct[key] for key in sorted(distinct)]
+    if len(ordered) == 1:
+        return ordered[0]
+    return ordered
 
 
 def _proposal_conflicts_with_ambiguity(
@@ -316,6 +912,7 @@ class Collector:
             "organization_ids": [],
             "record_counts": {},
         }
+        self.extended_coverage: dict[str, Any] = {}
         self.dialing_provenance: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         self.cold_inventory: dict[str, Any] = {
             "classification_counts": defaultdict(int),
@@ -441,6 +1038,7 @@ class Collector:
         if existing:
             existing["reasons"] = sorted(set(existing["reasons"]) | set(cleaned_reasons))
             existing["priority"] = _max_priority(existing["priority"], priority)
+            existing["evidence"] = _merge_evidence(existing["evidence"], evidence)
             return
         ambiguity_id = _sha256(
             _canonical_json(
@@ -599,12 +1197,13 @@ async def build_reconciliation_manifest(
         raise ValueError(f"Unsupported mode: {mode}")
 
     async with read_only_transaction(conn):
+        schema_compatibility = await verify_schema_compatibility(conn)
         collector = Collector()
         fingerprint = await compute_database_fingerprint(conn)
-        migration_head = await conn.fetchval("SELECT MAX(version) FROM _migrations")
+        migration_head = schema_compatibility["deployed_migration_head"]
 
         org_rows = await conn.fetch(
-            "SELECT id, name, is_approved, is_demo, created_at "
+            "SELECT id, name, is_approved, is_demo, created_at, daily_briefing_emails "
             "FROM organizations ORDER BY id"
         )
         orgs = {r["id"]: dict(r) for r in org_rows}
@@ -640,8 +1239,8 @@ async def build_reconciliation_manifest(
         leads = {r["id"]: dict(r) for r in lead_rows}
         contacts_by_type = {"buyer": buyers, "agent": agents, "lead": leads}
         contact_display = {
-            "buyer": lambda r: _display_name(r),
-            "agent": lambda r: _display_name(r),
+            "buyer": lambda r: _display_name(r, table="buyers"),
+            "agent": lambda r: _display_name(r, table="agents"),
             "lead": lambda r: str(r.get("address") or r.get("owner_name") or r["id"]),
         }
 
@@ -2953,6 +3552,22 @@ async def build_reconciliation_manifest(
             "lead_opportunity_responsibility_history",
             "opportunity_handoffs",
             "buyer_qualification_history",
+            "report_subscriptions",
+            "expense_items",
+            "communication_suppressions",
+            "communication_consents",
+            "communication_obligation_events",
+            "governance_audit_log",
+            "deal_receipts",
+            "deal_events",
+            "deal_handoff_events",
+            "deal_task_events",
+            "deal_collaborators",
+            "deal_assignment_agreements",
+            "deal_buyer_engagements",
+            "deal_readiness_items",
+            "deal_marketing_cycles",
+            "event_reschedule_history",
         ):
             # nosemgrep: python.lang.security.audit.sqli.asyncpg-sqli.asyncpg-sqli
             rows = await conn.fetch(
@@ -2972,7 +3587,7 @@ async def build_reconciliation_manifest(
                     category="G",
                     record_type=table,
                     record_id=record_key,
-                    display_name=_display_name(r),
+                    display_name=_display_name(r, table=table),
                     organization_id=r.get("organization_id"),
                     issue_code="orphaned_organization_reference",
                     reasons=[
@@ -3088,7 +3703,7 @@ async def build_reconciliation_manifest(
                     category="G",
                     record_type="buyer",
                     record_id=buyer_id,
-                    display_name=_display_name(row),
+                    display_name=_display_name(row, table="buyers"),
                     organization_id=None,
                     issue_code="ambiguous_null_organization",
                     reasons=[
@@ -3121,7 +3736,7 @@ async def build_reconciliation_manifest(
                 category="G",
                 record_type="agent",
                 record_id=agent_id,
-                display_name=_display_name(row),
+                display_name=_display_name(row, table="agents"),
                 organization_id=None,
                 issue_code="unexplained_null_organization",
                 reasons=["agent_has_null_organization_with_no_authoritative_parent"],
@@ -3709,7 +4324,7 @@ async def build_reconciliation_manifest(
                                 category="G",
                                 record_type=table,
                                 record_id=str(record_id),
-                                display_name=_display_name(row),
+                                display_name=_display_name(row, table=table),
                                 organization_id=org_id,
                                 issue_code="orphaned_record_reference",
                                 reasons=["record_references_missing_contact"],
@@ -3765,7 +4380,7 @@ async def build_reconciliation_manifest(
                             category="G",
                             record_type=table,
                             record_id=str(record_id),
-                            display_name=_display_name(row),
+                            display_name=_display_name(row, table=table),
                             organization_id=org_id,
                             issue_code="orphaned_record_reference",
                             reasons=missing_link_reasons,
@@ -3786,7 +4401,7 @@ async def build_reconciliation_manifest(
                         await add_cross_org_ambiguity(
                             record_type=table,
                             record_id=str(record_id),
-                            display_name=_display_name(row),
+                            display_name=_display_name(row, table=table),
                             organization_id=org_id,
                             reasons=[
                                 f"{table}_organization_differs_from_linked_{kind}_organization"
@@ -3860,7 +4475,7 @@ async def build_reconciliation_manifest(
                             await add_cross_org_ambiguity(
                                 record_type=table,
                                 record_id=str(record_id),
-                                display_name=_display_name(row),
+                                display_name=_display_name(row, table=table),
                                 organization_id=org_id,
                                 reasons=existing_reference_reasons,
                                 evidence=evidence_existing,
@@ -3871,7 +4486,7 @@ async def build_reconciliation_manifest(
                                 category="G",
                                 record_type=table,
                                 record_id=str(record_id),
-                                display_name=_display_name(row),
+                                display_name=_display_name(row, table=table),
                                 organization_id=org_id,
                                 issue_code="ambiguous_existing_organization_reference",
                                 reasons=existing_reference_reasons,
@@ -3983,7 +4598,7 @@ async def build_reconciliation_manifest(
                     await add_cross_org_ambiguity(
                         record_type=table,
                         record_id=str(record_id),
-                        display_name=_display_name(row),
+                        display_name=_display_name(row, table=table),
                         organization_id=None,
                         reasons=[
                             f"{table}_null_organization_with_conflicting_reference_organizations",
@@ -3997,7 +4612,7 @@ async def build_reconciliation_manifest(
                         category="G",
                         record_type=table,
                         record_id=str(record_id),
-                        display_name=_display_name(row),
+                        display_name=_display_name(row, table=table),
                         organization_id=None,
                         issue_code="ambiguous_null_organization",
                         reasons=sorted(set(issue_reasons)),
@@ -4019,7 +4634,7 @@ async def build_reconciliation_manifest(
                         category="G",
                         record_type=table,
                         record_id=str(record_id),
-                        display_name=_display_name(row),
+                        display_name=_display_name(row, table=table),
                         organization_id=None,
                         rule=f"derive_{table}_organization_from_linked_contact",
                         discrepancy="unexplained_null_organization_derivable",
@@ -4038,7 +4653,7 @@ async def build_reconciliation_manifest(
                         category="G",
                         record_type=table,
                         record_id=str(record_id),
-                        display_name=_display_name(row),
+                        display_name=_display_name(row, table=table),
                         organization_id=None,
                         issue_code="unexplained_null_organization",
                         reasons=[
@@ -4515,7 +5130,7 @@ async def build_reconciliation_manifest(
                         category="G",
                         record_type=table,
                         record_id=row["id"],
-                        display_name=_display_name(row),
+                        display_name=_display_name(row, table=table),
                         organization_id=org_id,
                         issue_code="orphaned_record_reference",
                         reasons=[f"{table}_references_missing_deal"],
@@ -4576,7 +5191,7 @@ async def build_reconciliation_manifest(
                         await add_cross_org_ambiguity(
                             record_type=table,
                             record_id=row["id"],
-                            display_name=_display_name(row),
+                            display_name=_display_name(row, table=table),
                             organization_id=None,
                             reasons=[
                                 f"{table}_null_organization_with_conflicting_reference_organizations",
@@ -4595,7 +5210,7 @@ async def build_reconciliation_manifest(
                             category="G",
                             record_type=table,
                             record_id=row["id"],
-                            display_name=_display_name(row),
+                            display_name=_display_name(row, table=table),
                             organization_id=None,
                             issue_code="ambiguous_null_organization",
                             reasons=sorted(set(issue_reasons)),
@@ -4617,7 +5232,7 @@ async def build_reconciliation_manifest(
                             category="G",
                             record_type=table,
                             record_id=row["id"],
-                            display_name=_display_name(row),
+                            display_name=_display_name(row, table=table),
                             organization_id=None,
                             rule=f"derive_{table}_organization_from_parent_deal",
                             discrepancy="unexplained_null_organization_derivable",
@@ -4647,7 +5262,7 @@ async def build_reconciliation_manifest(
                             category="G",
                             record_type=table,
                             record_id=row["id"],
-                            display_name=_display_name(row),
+                            display_name=_display_name(row, table=table),
                             organization_id=None,
                             issue_code="unexplained_null_organization",
                             reasons=[
@@ -4665,7 +5280,7 @@ async def build_reconciliation_manifest(
                     await add_cross_org_ambiguity(
                         record_type=table,
                         record_id=row["id"],
-                        display_name=_display_name(row),
+                        display_name=_display_name(row, table=table),
                         organization_id=org_id,
                         reasons=[f"{table}_organization_differs_from_deal_organization"],
                         evidence={
@@ -4683,7 +5298,7 @@ async def build_reconciliation_manifest(
                         await add_cross_org_ambiguity(
                             record_type=table,
                             record_id=row["id"],
-                            display_name=_display_name(row),
+                            display_name=_display_name(row, table=table),
                             organization_id=org_id,
                             reasons=[
                                 f"{table}_operator_belongs_to_other_organization",
@@ -5026,6 +5641,2837 @@ async def build_reconciliation_manifest(
                     priority="medium",
                 )
 
+        # ── Extended preservation and reference coverage (5F.1B.6) ──────────
+        valid_org_list = sorted(valid_orgs)
+        excluded_org_list = sorted(excluded_orgs)
+        extended_coverage = collector.extended_coverage
+
+        def emit_reference_issues(
+            *,
+            record_type: str,
+            record_id: str,
+            organization_id: str | None,
+            missing: list[dict[str, Any]] | None = None,
+            cross: list[dict[str, Any]] | None = None,
+            priority: str = "medium",
+            display_name: str | None = None,
+        ) -> None:
+            missing_refs = sorted(missing or [], key=_canonical_json)
+            cross_refs = sorted(cross or [], key=_canonical_json)
+            if missing_refs:
+                collector.add_ambiguity(
+                    category="G",
+                    record_type=record_type,
+                    record_id=record_id,
+                    display_name=display_name or record_id,
+                    organization_id=organization_id,
+                    issue_code="orphaned_record_reference",
+                    reasons=sorted(
+                        {
+                            f"{ref.get('role', 'reference')}:"
+                            f"{ref.get('reference', 'parent')}_record_missing"
+                            for ref in missing_refs
+                        }
+                    ),
+                    evidence={
+                        "missing_references": missing_refs,
+                        "historical_record_preserved": True,
+                        "attribution_proposed": False,
+                    },
+                    suggested_action=(
+                        "Management must review the unresolved historical reference; "
+                        "preserve the record and do not fabricate attribution or rewrite "
+                        "historical actors without approval."
+                    ),
+                    priority=priority,
+                )
+            if cross_refs:
+                collector.add_ambiguity(
+                    category="G",
+                    record_type=record_type,
+                    record_id=record_id,
+                    display_name=display_name or record_id,
+                    organization_id=organization_id,
+                    issue_code="cross_organization_inconsistency",
+                    reasons=sorted(
+                        {
+                            f"{ref.get('role', 'reference')}:"
+                            f"{ref.get('reference', 'parent')}_belongs_to_other_organization"
+                            for ref in cross_refs
+                        }
+                    ),
+                    evidence={
+                        "cross_organization_references": cross_refs,
+                        "historical_record_preserved": True,
+                        "attribution_proposed": False,
+                    },
+                    suggested_action=(
+                        "Management review must resolve the conflicting organization "
+                        "references; do not blanket-assign to the default organization."
+                    ),
+                    priority=priority,
+                )
+
+        def operator_union_sql(
+            table: str,
+            org_expr: str,
+            columns: tuple[str, ...],
+            *,
+            join_sql: str = "",
+        ) -> str:
+            selects: list[str] = []
+            for column in columns:
+                selects.append(
+                    f"""
+                    SELECT t.id::TEXT AS record_id,
+                           {org_expr} AS organization_id,
+                           '{column}' AS column_name,
+                           t."{column}" AS operator_id,
+                           (o.id IS NULL) AS operator_missing,
+                           o.organization_id AS operator_organization_id
+                    FROM "{table}" t
+                    {join_sql}
+                    LEFT JOIN operators o ON o.id = t."{column}"
+                    WHERE t."{column}" IS NOT NULL
+                      AND {org_expr} = ANY($1::TEXT[])
+                      AND (
+                          o.id IS NULL
+                          OR o.organization_id IS DISTINCT FROM {org_expr}
+                      )
+                    """
+                )
+            return " UNION ALL ".join(selects) + " ORDER BY record_id, column_name"
+
+        async def collect_operator_anomalies(
+            *,
+            record_type: str,
+            table: str,
+            org_expr: str,
+            columns: tuple[str, ...],
+            role_by_column: dict[str, str],
+            join_sql: str = "",
+            priority: str = "medium",
+        ) -> None:
+            sql = operator_union_sql(table, org_expr, columns, join_sql=join_sql)
+            # nosemgrep: python.lang.security.audit.sqli.asyncpg-sqli.asyncpg-sqli
+            rows = await conn.fetch(sql, valid_org_list)
+            grouped: dict[tuple[str, str], dict[str, Any]] = {}
+            for row in rows:
+                rid = str(row["record_id"])
+                column = str(row["column_name"])
+                role = role_by_column.get(column, "historical_recording_actor")
+                missing = bool(row["operator_missing"])
+                issue = "orphaned_record_reference" if missing else "cross_organization_inconsistency"
+                bucket = grouped.setdefault(
+                    (rid, issue),
+                    {
+                        "record_id": rid,
+                        "organization_id": row["organization_id"],
+                        "missing": [],
+                        "cross": [],
+                    },
+                )
+                ref: dict[str, Any] = {
+                    "reference": column,
+                    "parent_id": row["operator_id"],
+                    "role": role,
+                }
+                if row.get("operator_organization_id") is not None:
+                    ref["parent_organization_id"] = row["operator_organization_id"]
+                if missing:
+                    bucket["missing"].append(ref)
+                else:
+                    bucket["cross"].append(ref)
+            for (rid, issue), bucket in sorted(grouped.items()):
+                if issue == "orphaned_record_reference":
+                    emit_reference_issues(
+                        record_type=record_type,
+                        record_id=rid,
+                        organization_id=bucket["organization_id"],
+                        missing=bucket["missing"],
+                        priority=priority,
+                    )
+                else:
+                    emit_reference_issues(
+                        record_type=record_type,
+                        record_id=rid,
+                        organization_id=bucket["organization_id"],
+                        cross=bucket["cross"],
+                        priority=priority,
+                    )
+
+        # ── Report subscriptions and legacy organization daily briefing ─────
+        report_subscription_rows = await conn.fetch(
+            "SELECT id, organization_id, report_type, schedule, enabled, "
+            "recipients_json, deleted_at FROM report_subscriptions ORDER BY id"
+        )
+        active_global_report_ids: dict[str, list[str]] = defaultdict(list)
+        active_daily_briefing_org_ids: set[str] = set()
+        report_invalid_payload_rows = 0
+        report_invalid_recipient_rows = 0
+        report_incompatible_schedule_rows = 0
+        report_unknown_type_rows = 0
+        report_enabled_empty_org_rows = 0
+        report_recipient_entry_count = 0
+        report_global_rows = 0
+        report_org_rows = 0
+        report_soft_deleted_rows = 0
+        report_excluded_rows = 0
+        for row in report_subscription_rows:
+            rid = str(row["id"])
+            org_id = row["organization_id"]
+            active = row["deleted_at"] is None
+            if org_id is None:
+                report_global_rows += 1
+            else:
+                report_org_rows += 1
+            if not active:
+                report_soft_deleted_rows += 1
+            if org_id in excluded_orgs:
+                report_excluded_rows += 1
+                continue
+            payload_valid = True
+            entries: list[str] = []
+            try:
+                parsed = json.loads(row["recipients_json"] or "[]")
+            except (TypeError, ValueError):
+                parsed = None
+                payload_valid = False
+            if payload_valid and (
+                not isinstance(parsed, list)
+                or not all(isinstance(item, str) for item in parsed)
+            ):
+                payload_valid = False
+            if not payload_valid:
+                report_invalid_payload_rows += 1
+                if active:
+                    collector.add_ambiguity(
+                        category="G",
+                        record_type="report_subscription",
+                        record_id=rid,
+                        organization_id=org_id,
+                        issue_code="invalid_report_subscription_recipients",
+                        reasons=["report_subscription_recipients_not_a_json_string_list"],
+                        evidence={
+                            "organization_id": org_id,
+                            "report_type": row["report_type"],
+                            "recipients_payload_valid": False,
+                            "preserve_historical_configuration": True,
+                        },
+                        suggested_action=(
+                            "Management must review the malformed recipient configuration; "
+                            "do not copy recipient values into audit output or rewrite "
+                            "historical configuration without approval."
+                        ),
+                        priority="medium",
+                    )
+            else:
+                entries = [item.strip() for item in parsed]
+                report_recipient_entry_count += len(entries)
+                invalid_entries = sum(
+                    1 for item in entries if not item or not EMAIL_RE.match(item)
+                )
+                if invalid_entries:
+                    report_invalid_recipient_rows += 1
+                    if active:
+                        collector.add_ambiguity(
+                            category="G",
+                            record_type="report_subscription",
+                            record_id=rid,
+                            organization_id=org_id,
+                            issue_code="invalid_report_subscription_recipient_entries",
+                            reasons=["report_subscription_contains_invalid_recipient_entry"],
+                            evidence={
+                                "organization_id": org_id,
+                                "report_type": row["report_type"],
+                                "recipient_entry_count": len(entries),
+                                "invalid_recipient_entry_count": invalid_entries,
+                                "recipient_values_redacted": True,
+                                "preserve_historical_configuration": True,
+                            },
+                            suggested_action=(
+                                "Management must review the invalid recipient entries; "
+                                "recipient values are intentionally excluded from the "
+                                "audit manifest."
+                            ),
+                            priority="medium",
+                        )
+            if (
+                active
+                and org_id is not None
+                and row["enabled"]
+                and payload_valid
+                and not entries
+            ):
+                report_enabled_empty_org_rows += 1
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="report_subscription",
+                    record_id=rid,
+                    organization_id=org_id,
+                    issue_code="enabled_report_subscription_without_recipients",
+                    reasons=["enabled_organization_report_subscription_has_no_recipients"],
+                    evidence={
+                        "organization_id": org_id,
+                        "report_type": row["report_type"],
+                        "enabled": bool(row["enabled"]),
+                        "recipient_entry_count": 0,
+                    },
+                    suggested_action=(
+                        "Review the enabled subscription with no recipients; preserve "
+                        "the historical configuration until management decides."
+                    ),
+                    priority="low",
+                )
+            catalog_entry = REPORT_CATALOG.get(row["report_type"])
+            expected_schedule = (
+                catalog_entry.get("default_schedule") if catalog_entry else None
+            )
+            if expected_schedule is None:
+                report_unknown_type_rows += 1
+                if active:
+                    collector.add_ambiguity(
+                        category="G",
+                        record_type="report_subscription",
+                        record_id=rid,
+                        organization_id=org_id,
+                        issue_code="unknown_report_subscription_type",
+                        reasons=["report_subscription_type_not_in_report_catalog"],
+                        evidence={
+                            "organization_id": org_id,
+                            "report_type": row["report_type"],
+                            "stored_schedule": row["schedule"],
+                        },
+                        suggested_action=(
+                            "Management must confirm the legacy report type; preserve "
+                            "the row and do not rewrite it automatically."
+                        ),
+                        priority="medium",
+                    )
+            elif row["schedule"] != expected_schedule:
+                report_incompatible_schedule_rows += 1
+                if active:
+                    collector.add_ambiguity(
+                        category="G",
+                        record_type="report_subscription",
+                        record_id=rid,
+                        organization_id=org_id,
+                        issue_code="incompatible_report_subscription_schedule",
+                        reasons=["stored_report_schedule_differs_from_fixed_schedule"],
+                        evidence={
+                            "organization_id": org_id,
+                            "report_type": row["report_type"],
+                            "stored_schedule": row["schedule"],
+                            "fixed_schedule": expected_schedule,
+                            "preserve_historical_configuration": True,
+                        },
+                        suggested_action=(
+                            "Historical schedule value is preserved; confirm whether "
+                            "the subscription should remain disabled or be updated "
+                            "through management approval."
+                        ),
+                        priority="low",
+                    )
+            if org_id is None and active:
+                active_global_report_ids[str(row["report_type"])].append(rid)
+            if org_id is None:
+                collector.preserve(
+                    "G",
+                    "report_subscription",
+                    "G_PRESERVE_REPORT_SUBSCRIPTION_GLOBAL_DEFAULT",
+                    1,
+                )
+                if row["report_type"] == "daily_briefing" and active:
+                    collector.preserve(
+                        "G",
+                        "report_subscription",
+                        "G_PRESERVE_GLOBAL_DAILY_BRIEFING_DEFAULT",
+                        1,
+                    )
+            else:
+                collector.preserve(
+                    "G",
+                    "report_subscription",
+                    "G_PRESERVE_REPORT_SUBSCRIPTION",
+                    1,
+                )
+                if row["report_type"] == "daily_briefing" and active:
+                    active_daily_briefing_org_ids.add(str(org_id))
+
+        for report_type, ids in sorted(active_global_report_ids.items()):
+            if len(ids) <= 1:
+                continue
+            for rid in sorted(ids):
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="report_subscription",
+                    record_id=rid,
+                    organization_id=None,
+                    issue_code="duplicate_active_global_report_subscription",
+                    reasons=[
+                        "multiple_active_global_report_subscriptions_for_same_report_type"
+                    ],
+                    evidence={
+                        "report_type": report_type,
+                        "active_global_sibling_ids": sorted(ids),
+                        "preserve_global_default_rows": True,
+                    },
+                    suggested_action=(
+                        "Management must determine which global default, if any, is "
+                        "authoritative; preserve all rows and do not delete or assign "
+                        "them to a default organization automatically."
+                    ),
+                    priority="medium",
+                )
+
+        legacy_daily_briefing_org_count = 0
+        legacy_daily_briefing_recipient_entries = 0
+        legacy_daily_briefing_without_subscription = 0
+        for org_id, org in sorted(orgs.items()):
+            if org_id in excluded_orgs:
+                continue
+            raw_recipients = str(org.get("daily_briefing_emails") or "").strip()
+            if not raw_recipients or raw_recipients == "[]":
+                continue
+            legacy_daily_briefing_org_count += 1
+            entries = [part.strip() for part in raw_recipients.split(",") if part.strip()]
+            legacy_daily_briefing_recipient_entries += len(entries)
+            if org_id not in active_daily_briefing_org_ids:
+                legacy_daily_briefing_without_subscription += 1
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="organization",
+                    record_id=org_id,
+                    display_name=str(org.get("name") or org_id),
+                    organization_id=org_id,
+                    issue_code=(
+                        "legacy_daily_briefing_recipients_without_active_subscription"
+                    ),
+                    reasons=[
+                        "retired_daily_briefing_emails_present_without_active_daily_briefing_subscription"
+                    ],
+                    evidence={
+                        "legacy_recipient_count": len(entries),
+                        "retired_column_preserved": True,
+                        "active_daily_briefing_subscription": False,
+                        "recipient_values_redacted": True,
+                    },
+                    suggested_action=(
+                        "Review whether an active daily_briefing subscription is "
+                        "required; preserve organizations.daily_briefing_emails and "
+                        "do not rewrite historical recipient configuration without "
+                        "approval."
+                    ),
+                    priority="low",
+                )
+
+        collector.record_totals["report_subscriptions"] = len(report_subscription_rows)
+        collector.excluded_scopes["record_counts"]["report_subscriptions"] = report_excluded_rows
+        extended_coverage["report_subscriptions"] = {
+            "total_rows": len(report_subscription_rows),
+            "global_rows": report_global_rows,
+            "organization_rows": report_org_rows,
+            "soft_deleted_rows": report_soft_deleted_rows,
+            "excluded_scope_rows": report_excluded_rows,
+            "recipient_entry_count": report_recipient_entry_count,
+            "invalid_payload_rows": report_invalid_payload_rows,
+            "invalid_recipient_entry_rows": report_invalid_recipient_rows,
+            "incompatible_schedule_rows": report_incompatible_schedule_rows,
+            "unknown_report_type_rows": report_unknown_type_rows,
+            "enabled_organization_subscription_without_recipients_rows": report_enabled_empty_org_rows,
+            "duplicate_active_global_report_types": sorted(
+                rt for rt, ids in active_global_report_ids.items() if len(ids) > 1
+            ),
+            "recipient_values_redacted": True,
+        }
+        extended_coverage["organization_daily_briefing_legacy"] = {
+            "organizations_with_legacy_recipients": legacy_daily_briefing_org_count,
+            "legacy_recipient_entry_count": legacy_daily_briefing_recipient_entries,
+            "approved_in_scope_without_active_subscription": legacy_daily_briefing_without_subscription,
+            "recipient_values_redacted": True,
+            "retired_column_preserved": True,
+        }
+
+        # ── Communication suppressions, consents and governance ─────────────
+        suppression_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE organization_id IS NULL)::int AS global_rows,
+                   COUNT(*) FILTER (WHERE organization_id IS NOT NULL)::int AS organization_rows,
+                   COUNT(*) FILTER (WHERE organization_id = ANY($1::TEXT[]))::int AS excluded_scope_rows,
+                   COUNT(*) FILTER (WHERE revoked_at IS NULL)::int AS active_rows,
+                   COUNT(*) FILTER (WHERE revoked_at IS NOT NULL)::int AS revoked_rows,
+                   COUNT(*) FILTER (WHERE revoked_at IS NOT NULL AND revoked_by_operator_id IS NOT NULL)::int AS revoked_with_operator_evidence,
+                   COUNT(*) FILTER (WHERE revoked_at IS NOT NULL AND revoked_by_operator_id IS NULL)::int AS legacy_revoked_without_operator_evidence
+            FROM communication_suppressions
+            """,
+            excluded_org_list,
+        )
+        suppression_groups = await conn.fetch(
+            """
+            SELECT (revoked_at IS NULL) AS active, source, reason,
+                   COUNT(*)::int AS row_count
+            FROM communication_suppressions
+            GROUP BY 1, 2, 3
+            ORDER BY 1, 2, 3 NULLS LAST
+            """
+        )
+        suppression_provenance: dict[str, dict[str, int]] = {
+            "protected_consent": {"active": 0, "revoked": 0},
+            "unknown_provenance": {"active": 0, "revoked": 0},
+            "administrative_manual": {"active": 0, "revoked": 0},
+        }
+        for group in suppression_groups:
+            policy = classify_suppression_revocation(
+                {"source": group["source"], "reason": group["reason"]}
+            )
+            slot = "active" if group["active"] else "revoked"
+            suppression_provenance.setdefault(policy.category, {"active": 0, "revoked": 0})
+            suppression_provenance[policy.category][slot] += int(group["row_count"])
+        collector.preserve(
+            "G",
+            "communication_suppression",
+            "G_PRESERVE_COMMUNICATION_SUPPRESSION",
+            max(0, int(suppression_stats["total_rows"]) - int(suppression_stats["excluded_scope_rows"])),
+        )
+        suppression_operator_anomalies = await conn.fetch(
+            """
+            SELECT s.id AS record_id, s.organization_id,
+                   s.revoked_by_operator_id AS operator_id,
+                   (o.id IS NULL) AS operator_missing,
+                   o.organization_id AS operator_organization_id
+            FROM communication_suppressions s
+            LEFT JOIN operators o ON o.id = s.revoked_by_operator_id
+            WHERE s.revoked_by_operator_id IS NOT NULL
+              AND (s.organization_id IS NULL OR s.organization_id = ANY($1::TEXT[]))
+              AND (
+                  o.id IS NULL
+                  OR (
+                      s.organization_id IS NOT NULL
+                      AND o.organization_id IS DISTINCT FROM s.organization_id
+                  )
+              )
+            ORDER BY s.id
+            """,
+            valid_org_list,
+        )
+        for row in suppression_operator_anomalies:
+            ref = {
+                "reference": "revoked_by_operator_id",
+                "parent_id": row["operator_id"],
+                "role": "historical_revocation_actor",
+            }
+            if row["operator_organization_id"] is not None:
+                ref["parent_organization_id"] = row["operator_organization_id"]
+            if row["operator_missing"]:
+                emit_reference_issues(
+                    record_type="communication_suppression",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    missing=[ref],
+                    priority="medium",
+                )
+            else:
+                emit_reference_issues(
+                    record_type="communication_suppression",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    cross=[ref],
+                    priority="medium",
+                )
+        suppression_source_anomalies = await conn.fetch(
+            """
+            SELECT s.id AS record_id, s.organization_id,
+                   s.source_entity_type, s.source_entity_id,
+                   l.id IS NULL AS lead_missing,
+                   a.id IS NULL AS agent_missing,
+                   b.id IS NULL AS buyer_missing,
+                   l.organization_id AS lead_organization_id,
+                   a.organization_id AS agent_organization_id,
+                   b.organization_id AS buyer_organization_id
+            FROM communication_suppressions s
+            LEFT JOIN leads l
+              ON s.source_entity_type IN ('lead', 'prospect')
+             AND l.id = s.source_entity_id
+            LEFT JOIN agents a
+              ON s.source_entity_type = 'agent'
+             AND a.id = s.source_entity_id
+            LEFT JOIN buyers b
+              ON s.source_entity_type = 'buyer'
+             AND b.id = s.source_entity_id
+            WHERE s.source_entity_id IS NOT NULL
+              AND s.source_entity_type IN ('lead', 'prospect', 'agent', 'buyer')
+              AND (s.organization_id IS NULL OR s.organization_id = ANY($1::TEXT[]))
+              AND (
+                  (s.source_entity_type IN ('lead', 'prospect') AND l.id IS NULL)
+                  OR (s.source_entity_type = 'agent' AND a.id IS NULL)
+                  OR (s.source_entity_type = 'buyer' AND b.id IS NULL)
+                  OR (
+                      s.organization_id IS NOT NULL
+                      AND l.organization_id IS NOT NULL
+                      AND l.organization_id <> s.organization_id
+                  )
+                  OR (
+                      s.organization_id IS NOT NULL
+                      AND a.organization_id IS NOT NULL
+                      AND a.organization_id <> s.organization_id
+                  )
+                  OR (
+                      s.organization_id IS NOT NULL
+                      AND b.organization_id IS NOT NULL
+                      AND b.organization_id <> s.organization_id
+                  )
+              )
+            ORDER BY s.id
+            """,
+            valid_org_list,
+        )
+        for row in suppression_source_anomalies:
+            entity_type = row["source_entity_type"]
+            parent_org = row["lead_organization_id"]
+            parent_missing = bool(row["lead_missing"])
+            if entity_type == "agent":
+                parent_org = row["agent_organization_id"]
+                parent_missing = bool(row["agent_missing"])
+            elif entity_type == "buyer":
+                parent_org = row["buyer_organization_id"]
+                parent_missing = bool(row["buyer_missing"])
+            ref = {
+                "reference": f"source_entity_{entity_type}",
+                "parent_id": row["source_entity_id"],
+                "role": "suppression_source_reference",
+            }
+            if parent_org is not None:
+                ref["parent_organization_id"] = parent_org
+            if parent_missing:
+                emit_reference_issues(
+                    record_type="communication_suppression",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    missing=[ref],
+                    priority="low",
+                )
+            elif parent_org is not None and row["organization_id"] is not None:
+                emit_reference_issues(
+                    record_type="communication_suppression",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    cross=[ref],
+                    priority="medium",
+                )
+
+        consent_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE organization_id IS NULL)::int AS global_rows,
+                   COUNT(*) FILTER (WHERE organization_id IS NOT NULL)::int AS organization_rows,
+                   COUNT(*) FILTER (WHERE organization_id = ANY($1::TEXT[]))::int AS excluded_scope_rows,
+                   COUNT(*) FILTER (WHERE status = 'granted')::int AS granted_rows,
+                   COUNT(*) FILTER (WHERE status = 'revoked')::int AS revoked_rows
+            FROM communication_consents
+            """,
+            excluded_org_list,
+        )
+        consent_channel_rows = await conn.fetch(
+            """
+            SELECT channel, status, COUNT(*)::int AS row_count
+            FROM communication_consents
+            GROUP BY 1, 2
+            ORDER BY 1, 2
+            """
+        )
+        collector.preserve(
+            "G",
+            "communication_consent",
+            "G_PRESERVE_COMMUNICATION_CONSENT",
+            max(0, int(consent_stats["total_rows"]) - int(consent_stats["excluded_scope_rows"])),
+        )
+        consent_state_anomalies = await conn.fetch(
+            """
+            SELECT id AS record_id, organization_id, status,
+                   revoked_at IS NOT NULL AS has_revocation_timestamp
+            FROM communication_consents
+            WHERE (organization_id IS NULL OR organization_id = ANY($1::TEXT[]))
+              AND (
+                  (status = 'revoked' AND revoked_at IS NULL)
+                  OR (status = 'granted' AND revoked_at IS NOT NULL)
+              )
+            ORDER BY id
+            """,
+            valid_org_list,
+        )
+        for row in consent_state_anomalies:
+            collector.add_ambiguity(
+                category="G",
+                record_type="communication_consent",
+                record_id=str(row["record_id"]),
+                organization_id=row["organization_id"],
+                issue_code="inconsistent_consent_revocation_state",
+                reasons=[
+                    "consent_status_disagrees_with_revocation_timestamp_presence"
+                ],
+                evidence={
+                    "status": row["status"],
+                    "has_revocation_timestamp": bool(row["has_revocation_timestamp"]),
+                    "historical_record_preserved": True,
+                    "address_key_redacted": True,
+                },
+                suggested_action=(
+                    "Management must determine the authoritative consent state; "
+                    "preserve the record and do not fabricate revocation evidence."
+                ),
+                priority="high",
+            )
+        consent_entity_anomalies = await conn.fetch(
+            """
+            SELECT c.id AS record_id, c.organization_id, c.entity_type, c.entity_id,
+                   l.id IS NULL AS lead_missing,
+                   a.id IS NULL AS agent_missing,
+                   b.id IS NULL AS buyer_missing,
+                   l.organization_id AS lead_organization_id,
+                   a.organization_id AS agent_organization_id,
+                   b.organization_id AS buyer_organization_id
+            FROM communication_consents c
+            LEFT JOIN leads l
+              ON c.entity_type IN ('lead', 'prospect')
+             AND l.id = c.entity_id
+            LEFT JOIN agents a
+              ON c.entity_type = 'agent'
+             AND a.id = c.entity_id
+            LEFT JOIN buyers b
+              ON c.entity_type = 'buyer'
+             AND b.id = c.entity_id
+            WHERE c.entity_id IS NOT NULL
+              AND c.entity_type IN ('lead', 'prospect', 'agent', 'buyer')
+              AND (c.organization_id IS NULL OR c.organization_id = ANY($1::TEXT[]))
+              AND (
+                  (c.entity_type IN ('lead', 'prospect') AND l.id IS NULL)
+                  OR (c.entity_type = 'agent' AND a.id IS NULL)
+                  OR (c.entity_type = 'buyer' AND b.id IS NULL)
+                  OR (
+                      c.organization_id IS NOT NULL
+                      AND l.organization_id IS NOT NULL
+                      AND l.organization_id <> c.organization_id
+                  )
+                  OR (
+                      c.organization_id IS NOT NULL
+                      AND a.organization_id IS NOT NULL
+                      AND a.organization_id <> c.organization_id
+                  )
+                  OR (
+                      c.organization_id IS NOT NULL
+                      AND b.organization_id IS NOT NULL
+                      AND b.organization_id <> c.organization_id
+                  )
+              )
+            ORDER BY c.id
+            """,
+            valid_org_list,
+        )
+        for row in consent_entity_anomalies:
+            entity_type = row["entity_type"]
+            parent_org = row["lead_organization_id"]
+            parent_missing = bool(row["lead_missing"])
+            if entity_type == "agent":
+                parent_org = row["agent_organization_id"]
+                parent_missing = bool(row["agent_missing"])
+            elif entity_type == "buyer":
+                parent_org = row["buyer_organization_id"]
+                parent_missing = bool(row["buyer_missing"])
+            ref = {
+                "reference": f"entity_{entity_type}",
+                "parent_id": row["entity_id"],
+                "role": "consent_entity_reference",
+            }
+            if parent_org is not None:
+                ref["parent_organization_id"] = parent_org
+            if parent_missing:
+                emit_reference_issues(
+                    record_type="communication_consent",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    missing=[ref],
+                    priority="low",
+                )
+            elif parent_org is not None and row["organization_id"] is not None:
+                emit_reference_issues(
+                    record_type="communication_consent",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    cross=[ref],
+                    priority="medium",
+                )
+
+        designation_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE removed_at IS NULL AND suspended_at IS NULL)::int AS active_rows,
+                   COUNT(*) FILTER (WHERE removed_at IS NULL AND suspended_at IS NOT NULL)::int AS suspended_rows,
+                   COUNT(*) FILTER (WHERE removed_at IS NOT NULL)::int AS removed_rows
+            FROM system_owner_designations
+            """
+        )
+        designation_operator_anomalies = await conn.fetch(
+            """
+            SELECT d.id AS record_id, d.operator_id AS operator_id
+            FROM system_owner_designations d
+            LEFT JOIN operators o ON o.id = d.operator_id
+            WHERE o.id IS NULL
+            ORDER BY d.id
+            """
+        )
+        for row in designation_operator_anomalies:
+            emit_reference_issues(
+                record_type="system_owner_designation",
+                record_id=str(row["record_id"]),
+                organization_id=None,
+                missing=[
+                    {
+                        "reference": "operator_id",
+                        "parent_id": row["operator_id"],
+                        "role": "governance_designation_reference",
+                    }
+                ],
+                priority="medium",
+            )
+        # nosemgrep: python.lang.security.audit.sqli.asyncpg-sqli.asyncpg-sqli
+        grant_classification_rows = await conn.fetch(
+            f"""
+            SELECT grant_row.effective_status,
+                   grant_row.outstanding,
+                   grant_row.effective,
+                   COUNT(*)::int AS row_count
+            FROM ({_GRANT_SELECT_SQL}) AS grant_row
+            GROUP BY grant_row.effective_status,
+                     grant_row.outstanding,
+                     grant_row.effective
+            ORDER BY grant_row.effective_status,
+                     grant_row.outstanding,
+                     grant_row.effective
+            """
+        )
+        grant_status_counts: dict[str, int] = defaultdict(int)
+        grant_total_rows = 0
+        grant_outstanding_rows = 0
+        grant_effective_rows = 0
+        for row in grant_classification_rows:
+            count = int(row["row_count"])
+            grant_total_rows += count
+            grant_status_counts[str(row["effective_status"])] += count
+            if row["outstanding"]:
+                grant_outstanding_rows += count
+            if row["effective"]:
+                grant_effective_rows += count
+        grant_historical_ineffective_rows = sum(
+            grant_status_counts.get(status, 0)
+            for status in (
+                "designation_unbound",
+                "designation_missing",
+                "designation_mismatch",
+                "designation_removed",
+                "designation_suspended",
+                "grantor_ineligible",
+                "delegate_ineligible",
+            )
+        )
+        grant_stats = {
+            "total_rows": grant_total_rows,
+            "outstanding_rows": grant_outstanding_rows,
+            "active_rows": grant_effective_rows,
+            "effective_rows": grant_effective_rows,
+            "suspended_rows": grant_status_counts.get("suspended", 0),
+            "revoked_rows": grant_status_counts.get("revoked", 0),
+            "legacy_unbound_designation_rows": grant_status_counts.get(
+                "designation_unbound", 0
+            ),
+            "historical_ineffective_rows": grant_historical_ineffective_rows,
+            "effective_status_counts": dict(sorted(grant_status_counts.items())),
+        }
+        grant_operator_anomalies = await conn.fetch(
+            """
+            SELECT g.id AS record_id, 'delegate_operator_id' AS column_name,
+                   g.delegate_operator_id AS operator_id
+            FROM global_suppression_grants g
+            LEFT JOIN operators o ON o.id = g.delegate_operator_id
+            WHERE o.id IS NULL
+            UNION ALL
+            SELECT g.id, 'granted_by_operator_id', g.granted_by_operator_id
+            FROM global_suppression_grants g
+            LEFT JOIN operators o ON o.id = g.granted_by_operator_id
+            WHERE o.id IS NULL
+            UNION ALL
+            SELECT g.id, 'revoked_by_operator_id', g.revoked_by_operator_id
+            FROM global_suppression_grants g
+            LEFT JOIN operators o ON o.id = g.revoked_by_operator_id
+            WHERE g.revoked_by_operator_id IS NOT NULL AND o.id IS NULL
+            ORDER BY 1, 2
+            """
+        )
+        grant_operator_grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in grant_operator_anomalies:
+            grant_operator_grouped[str(row["record_id"])].append(
+                {
+                    "reference": row["column_name"],
+                    "parent_id": row["operator_id"],
+                    "role": "governance_grant_operator_reference",
+                }
+            )
+        for rid, missing_refs in sorted(grant_operator_grouped.items()):
+            emit_reference_issues(
+                record_type="global_suppression_grant",
+                record_id=rid,
+                organization_id=None,
+                missing=missing_refs,
+                priority="medium",
+            )
+        # nosemgrep: python.lang.security.audit.sqli.asyncpg-sqli.asyncpg-sqli
+        grant_designation_anomalies = await conn.fetch(
+            f"""
+            SELECT g.id AS record_id,
+                   g.granted_by_designation_id,
+                   g.granted_by_operator_id,
+                   g.granted_at, g.suspended_at, g.revoked_at,
+                   d.id IS NULL AS designation_missing,
+                   d.operator_id AS designation_operator_id,
+                   d.removed_at AS designation_removed_at,
+                   d.suspended_at AS designation_suspended_at,
+                   ({_GRANT_EFFECTIVE_STATUS_SQL}) AS effective_status
+            FROM global_suppression_grants g
+            LEFT JOIN system_owner_designations d
+              ON d.id = g.granted_by_designation_id
+            LEFT JOIN operators go ON go.id = g.granted_by_operator_id
+            LEFT JOIN organizations gorg ON gorg.id = go.organization_id
+            LEFT JOIN operators de ON de.id = g.delegate_operator_id
+            LEFT JOIN organizations dorg ON dorg.id = de.organization_id
+            WHERE ({_GRANT_EFFECTIVE_STATUS_SQL})
+                  IN ('designation_missing', 'designation_mismatch')
+            ORDER BY g.id
+            """
+        )
+        for row in grant_designation_anomalies:
+            reasons: list[str] = []
+            if row["effective_status"] == "designation_missing":
+                reasons.append("grant_designation_record_missing")
+            elif row["effective_status"] == "designation_mismatch":
+                reasons.append("grant_designation_operator_differs_from_grantor")
+            else:
+                continue
+            collector.add_ambiguity(
+                category="G",
+                record_type="global_suppression_grant",
+                record_id=str(row["record_id"]),
+                organization_id=None,
+                issue_code="governance_grant_designation_inconsistency",
+                reasons=reasons,
+                evidence={
+                    "granted_by_designation_id": row["granted_by_designation_id"],
+                    "granted_by_operator_id": row["granted_by_operator_id"],
+                    "designation_operator_id": row["designation_operator_id"],
+                    "effective_status": row["effective_status"],
+                    "granted_at": row["granted_at"],
+                    "grant_suspended_at": row["suspended_at"],
+                    "grant_revoked_at": row["revoked_at"],
+                    "designation_removed_at": row["designation_removed_at"],
+                    "designation_suspended_at": row["designation_suspended_at"],
+                    "historical_record_preserved": True,
+                },
+                suggested_action=(
+                    "Management must review the global suppression grant "
+                    "authorization provenance; do not fabricate designations or "
+                    "silently reactivate the grant."
+                ),
+                priority="high",
+            )
+        governance_log_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE organization_id IS NULL)::int AS global_rows,
+                   COUNT(*) FILTER (WHERE organization_id = ANY($1::TEXT[]))::int AS excluded_scope_rows
+            FROM governance_audit_log
+            """,
+            excluded_org_list,
+        )
+        governance_log_action_rows = await conn.fetch(
+            """
+            SELECT action, COUNT(*)::int AS row_count
+            FROM governance_audit_log
+            GROUP BY action
+            ORDER BY action
+            """
+        )
+        collector.preserve(
+            "G",
+            "governance_audit_log",
+            "G_PRESERVE_GOVERNANCE_AUDIT_LOG",
+            max(0, int(governance_log_stats["total_rows"]) - int(governance_log_stats["excluded_scope_rows"])),
+        )
+        collector.preserve(
+            "G",
+            "system_owner_designation",
+            "G_PRESERVE_SYSTEM_OWNER_DESIGNATION",
+            int(designation_stats["total_rows"]),
+        )
+        collector.preserve(
+            "G",
+            "global_suppression_grant",
+            "G_PRESERVE_GLOBAL_SUPPRESSION_GRANT",
+            int(grant_stats["total_rows"]),
+        )
+        governance_log_operator_anomalies = await conn.fetch(
+            """
+            SELECT g.id AS record_id, g.organization_id,
+                   'actor_operator_id' AS column_name,
+                   g.actor_operator_id AS operator_id
+            FROM governance_audit_log g
+            LEFT JOIN operators o ON o.id = g.actor_operator_id
+            WHERE g.actor_operator_id IS NOT NULL
+              AND (g.organization_id IS NULL OR g.organization_id = ANY($1::TEXT[]))
+              AND o.id IS NULL
+            UNION ALL
+            SELECT g.id, g.organization_id, 'target_operator_id',
+                   g.target_operator_id
+            FROM governance_audit_log g
+            LEFT JOIN operators o ON o.id = g.target_operator_id
+            WHERE g.target_operator_id IS NOT NULL
+              AND (g.organization_id IS NULL OR g.organization_id = ANY($1::TEXT[]))
+              AND o.id IS NULL
+            ORDER BY 1, 3
+            """,
+            valid_org_list,
+        )
+        governance_log_grouped: dict[str, dict[str, Any]] = {}
+        for row in governance_log_operator_anomalies:
+            rid = str(row["record_id"])
+            bucket = governance_log_grouped.setdefault(
+                rid,
+                {"organization_id": row["organization_id"], "refs": []},
+            )
+            bucket["refs"].append(
+                {
+                    "reference": row["column_name"],
+                    "parent_id": row["operator_id"],
+                    "role": "historical_audit_actor_reference",
+                }
+            )
+        for rid, bucket in sorted(governance_log_grouped.items()):
+            emit_reference_issues(
+                record_type="governance_audit_log",
+                record_id=rid,
+                organization_id=bucket["organization_id"],
+                missing=bucket["refs"],
+                priority="low",
+            )
+
+        collector.record_totals["communication_suppressions"] = int(
+            suppression_stats["total_rows"]
+        )
+        collector.record_totals["communication_consents"] = int(
+            consent_stats["total_rows"]
+        )
+        collector.record_totals["system_owner_designations"] = int(
+            designation_stats["total_rows"]
+        )
+        collector.record_totals["global_suppression_grants"] = int(
+            grant_stats["total_rows"]
+        )
+        collector.record_totals["governance_audit_log"] = int(
+            governance_log_stats["total_rows"]
+        )
+        for key, stats in (
+            ("communication_suppressions", suppression_stats),
+            ("communication_consents", consent_stats),
+            ("governance_audit_log", governance_log_stats),
+        ):
+            collector.excluded_scopes["record_counts"][key] = int(
+                stats["excluded_scope_rows"]
+            )
+        extended_coverage["communication_governance"] = {
+            "suppressions": {
+                "total_rows": int(suppression_stats["total_rows"]),
+                "global_rows": int(suppression_stats["global_rows"]),
+                "organization_rows": int(suppression_stats["organization_rows"]),
+                "excluded_scope_rows": int(suppression_stats["excluded_scope_rows"]),
+                "active_rows": int(suppression_stats["active_rows"]),
+                "revoked_rows": int(suppression_stats["revoked_rows"]),
+                "revocation_history": {
+                    "revoked_with_operator_evidence_rows": int(
+                        suppression_stats["revoked_with_operator_evidence"]
+                    ),
+                    "legacy_revoked_without_operator_evidence_rows": int(
+                        suppression_stats["legacy_revoked_without_operator_evidence"]
+                    ),
+                },
+                "protected_provenance": {
+                    key: dict(sorted(slot_counts.items()))
+                    for key, slot_counts in sorted(suppression_provenance.items())
+                },
+                "address_key_redacted": True,
+            },
+            "consents": {
+                "total_rows": int(consent_stats["total_rows"]),
+                "global_rows": int(consent_stats["global_rows"]),
+                "organization_rows": int(consent_stats["organization_rows"]),
+                "excluded_scope_rows": int(consent_stats["excluded_scope_rows"]),
+                "granted_rows": int(consent_stats["granted_rows"]),
+                "revoked_rows": int(consent_stats["revoked_rows"]),
+                "channel_status_counts": {
+                    f"{row['channel']}:{row['status']}": int(row["row_count"])
+                    for row in consent_channel_rows
+                },
+                "address_key_redacted": True,
+            },
+            "governance": {
+                "system_owner_designations": {
+                    "total_rows": int(designation_stats["total_rows"]),
+                    "active_rows": int(designation_stats["active_rows"]),
+                    "suspended_rows": int(designation_stats["suspended_rows"]),
+                    "removed_rows": int(designation_stats["removed_rows"]),
+                },
+                "global_suppression_grants": {
+                    "total_rows": int(grant_stats["total_rows"]),
+                    "outstanding_rows": int(grant_stats["outstanding_rows"]),
+                    "active_rows": int(grant_stats["active_rows"]),
+                    "effective_rows": int(grant_stats["effective_rows"]),
+                    "suspended_rows": int(grant_stats["suspended_rows"]),
+                    "revoked_rows": int(grant_stats["revoked_rows"]),
+                    "historical_ineffective_rows": int(
+                        grant_stats["historical_ineffective_rows"]
+                    ),
+                    "legacy_unbound_designation_rows": int(
+                        grant_stats["legacy_unbound_designation_rows"]
+                    ),
+                    "effective_status_counts": grant_stats["effective_status_counts"],
+                },
+                "governance_audit_log": {
+                    "total_rows": int(governance_log_stats["total_rows"]),
+                    "global_rows": int(governance_log_stats["global_rows"]),
+                    "excluded_scope_rows": int(governance_log_stats["excluded_scope_rows"]),
+                    "action_counts": {
+                        str(row["action"]): int(row["row_count"])
+                        for row in governance_log_action_rows
+                    },
+                },
+            },
+        }
+
+        # ── Deal receipts, expenses and deal coordination/history records ────
+        receipt_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE organization_id = ANY($1::TEXT[]))::int AS excluded_scope_rows,
+                   COUNT(*) FILTER (WHERE status = 'active')::int AS active_rows,
+                   COUNT(*) FILTER (WHERE status = 'voided')::int AS voided_rows,
+                   COUNT(*) FILTER (
+                       WHERE status = 'voided'
+                         AND (
+                             voided_at IS NULL
+                             OR void_reason IS NULL
+                             OR length(btrim(void_reason)) = 0
+                         )
+                   )::int AS voided_missing_evidence_rows
+            FROM deal_receipts
+            """,
+            excluded_org_list,
+        )
+        collector.preserve(
+            "G",
+            "deal_receipt",
+            "G_PRESERVE_DEAL_RECEIPT",
+            max(0, int(receipt_stats["total_rows"]) - int(receipt_stats["excluded_scope_rows"])),
+        )
+        receipt_reference_anomalies = await conn.fetch(
+            """
+            SELECT r.id AS record_id, r.organization_id, r.deal_id, r.lead_id,
+                   r.status,
+                   d.id IS NULL AS deal_missing,
+                   l.id IS NULL AS lead_missing,
+                   d.organization_id AS deal_organization_id,
+                   l.organization_id AS lead_organization_id,
+                   d.lead_id AS deal_lead_id
+            FROM deal_receipts r
+            LEFT JOIN deals d ON d.id = r.deal_id
+            LEFT JOIN leads l ON l.id = r.lead_id
+            WHERE r.organization_id = ANY($1::TEXT[])
+              AND (
+                  d.id IS NULL
+                  OR l.id IS NULL
+                  OR d.organization_id IS DISTINCT FROM r.organization_id
+                  OR l.organization_id IS DISTINCT FROM r.organization_id
+                  OR (
+                      d.id IS NOT NULL
+                      AND l.id IS NOT NULL
+                      AND d.lead_id IS DISTINCT FROM r.lead_id
+                  )
+              )
+            ORDER BY r.id
+            """,
+            valid_org_list,
+        )
+        for row in receipt_reference_anomalies:
+            missing: list[dict[str, Any]] = []
+            cross: list[dict[str, Any]] = []
+            if row["deal_missing"]:
+                missing.append(
+                    {
+                        "reference": "deal",
+                        "parent_id": row["deal_id"],
+                        "role": "financial_reference",
+                    }
+                )
+            if row["lead_missing"]:
+                missing.append(
+                    {
+                        "reference": "lead",
+                        "parent_id": row["lead_id"],
+                        "role": "financial_reference",
+                    }
+                )
+            if (
+                not row["deal_missing"]
+                and row["deal_organization_id"] != row["organization_id"]
+            ):
+                cross.append(
+                    {
+                        "reference": "deal",
+                        "parent_id": row["deal_id"],
+                        "role": "financial_reference",
+                        "parent_organization_id": row["deal_organization_id"],
+                    }
+                )
+            if (
+                not row["lead_missing"]
+                and row["lead_organization_id"] is not None
+                and row["lead_organization_id"] != row["organization_id"]
+            ):
+                cross.append(
+                    {
+                        "reference": "lead",
+                        "parent_id": row["lead_id"],
+                        "role": "financial_reference",
+                        "parent_organization_id": row["lead_organization_id"],
+                    }
+                )
+            emit_reference_issues(
+                record_type="deal_receipt",
+                record_id=str(row["record_id"]),
+                organization_id=row["organization_id"],
+                missing=missing,
+                cross=cross,
+                priority="high",
+            )
+            if (
+                not row["deal_missing"]
+                and not row["lead_missing"]
+                and row["deal_lead_id"] is not None
+                and row["deal_lead_id"] != row["lead_id"]
+            ):
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="deal_receipt",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    issue_code="financial_integrity_inconsistency",
+                    reasons=["deal_receipt_lead_id_differs_from_deal_lead_id"],
+                    evidence={
+                        "deal_id": row["deal_id"],
+                        "receipt_lead_id": row["lead_id"],
+                        "deal_lead_id": row["deal_lead_id"],
+                        "financial_values_redacted": True,
+                    },
+                    suggested_action=(
+                        "Management must review the receipt-to-deal/lead association "
+                        "before any reconciliation or schema hardening; preserve "
+                        "financial records and do not rewrite amounts or history."
+                    ),
+                    priority="high",
+                )
+        receipt_void_anomalies = await conn.fetch(
+            """
+            SELECT id AS record_id, organization_id, status,
+                   voided_at IS NOT NULL AS has_voided_at,
+                   (void_reason IS NOT NULL AND length(btrim(void_reason)) > 0)
+                       AS has_void_reason,
+                   voided_by_operator_id IS NOT NULL AS has_voided_by
+            FROM deal_receipts
+            WHERE organization_id = ANY($1::TEXT[])
+              AND (
+                  (
+                      status = 'voided'
+                      AND (
+                          voided_at IS NULL
+                          OR void_reason IS NULL
+                          OR length(btrim(void_reason)) = 0
+                      )
+                  )
+                  OR (
+                      status = 'active'
+                      AND (
+                          voided_at IS NOT NULL
+                          OR void_reason IS NOT NULL
+                          OR voided_by_operator_id IS NOT NULL
+                      )
+                  )
+              )
+            ORDER BY id
+            """,
+            valid_org_list,
+        )
+        for row in receipt_void_anomalies:
+            collector.add_ambiguity(
+                category="G",
+                record_type="deal_receipt",
+                record_id=str(row["record_id"]),
+                organization_id=row["organization_id"],
+                issue_code="financial_integrity_inconsistency",
+                reasons=["deal_receipt_void_state_and_void_evidence_are_inconsistent"],
+                evidence={
+                    "status": row["status"],
+                    "has_voided_at": bool(row["has_voided_at"]),
+                    "has_void_reason": bool(row["has_void_reason"]),
+                    "has_voided_by": bool(row["has_voided_by"]),
+                    "financial_values_redacted": True,
+                    "historical_record_preserved": True,
+                },
+                suggested_action=(
+                    "Management must review receipt void state and audit evidence "
+                    "before reconciliation; preserve financial history and do not "
+                    "fabricate void evidence."
+                ),
+                priority="high" if row["status"] == "active" else "medium",
+            )
+
+        expense_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE organization_id IS NULL)::int AS null_organization_rows,
+                   COUNT(*) FILTER (WHERE deleted_at IS NOT NULL)::int AS soft_deleted_rows,
+                   COUNT(*) FILTER (WHERE organization_id = ANY($1::TEXT[]))::int AS excluded_scope_rows
+            FROM expense_items
+            """,
+            excluded_org_list,
+        )
+        expense_null_org_rows = await conn.fetch(
+            "SELECT id, deleted_at FROM expense_items "
+            "WHERE organization_id IS NULL ORDER BY id"
+        )
+        collector.preserve(
+            "G",
+            "expense_item",
+            "G_PRESERVE_EXPENSE_ITEM",
+            max(0, int(expense_stats["total_rows"]) - int(expense_stats["excluded_scope_rows"])),
+        )
+        for row in expense_null_org_rows:
+            collector.add_ambiguity(
+                category="G",
+                record_type="expense_item",
+                record_id=str(row["id"]),
+                organization_id=None,
+                issue_code="unexplained_null_organization",
+                reasons=["expense_item_has_null_organization"],
+                evidence={
+                    "deleted_at": row["deleted_at"],
+                    "financial_values_redacted": True,
+                    "historical_record_preserved": True,
+                },
+                suggested_action=(
+                    "Management must identify the owning organization from source "
+                    "records; preserve the expense row and do not blanket-assign "
+                    "to the default organization."
+                ),
+                priority="medium",
+            )
+
+        deal_event_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE organization_id = ANY($1::TEXT[]))::int AS excluded_scope_rows
+            FROM deal_events
+            """,
+            excluded_org_list,
+        )
+        deal_event_type_rows = await conn.fetch(
+            """
+            SELECT event_type, COUNT(*)::int AS row_count
+            FROM deal_events GROUP BY event_type ORDER BY event_type
+            """
+        )
+        deal_event_anomalies = await conn.fetch(
+            """
+            SELECT e.id AS record_id, e.organization_id,
+                   e.deal_id, e.lead_id, e.buyer_id,
+                   d.id IS NULL AS deal_missing,
+                   l.id IS NULL AS lead_missing,
+                   b.id IS NULL AS buyer_missing,
+                   d.organization_id AS deal_organization_id,
+                   d.lead_id AS deal_lead_id,
+                   l.organization_id AS lead_organization_id,
+                   b.organization_id AS buyer_organization_id
+            FROM deal_events e
+            LEFT JOIN deals d ON d.id = e.deal_id
+            LEFT JOIN leads l ON l.id = e.lead_id
+            LEFT JOIN buyers b ON b.id = e.buyer_id
+            WHERE e.organization_id = ANY($1::TEXT[])
+              AND (
+                  d.id IS NULL OR l.id IS NULL
+                  OR d.organization_id IS DISTINCT FROM e.organization_id
+                  OR l.organization_id IS DISTINCT FROM e.organization_id
+                  OR (
+                      d.id IS NOT NULL
+                      AND e.lead_id IS DISTINCT FROM d.lead_id
+                  )
+                  OR (
+                      e.buyer_id IS NOT NULL
+                      AND (
+                          b.id IS NULL
+                          OR (
+                              b.organization_id IS NOT NULL
+                              AND b.organization_id <> e.organization_id
+                          )
+                      )
+                  )
+              )
+            ORDER BY e.id
+            """,
+            valid_org_list,
+        )
+        for row in deal_event_anomalies:
+            missing: list[dict[str, Any]] = []
+            cross: list[dict[str, Any]] = []
+            for reference, flag, parent_id, parent_org in (
+                ("deal", row["deal_missing"], row["deal_id"], row["deal_organization_id"]),
+                ("lead", row["lead_missing"], row["lead_id"], row["lead_organization_id"]),
+                ("buyer", row["buyer_missing"], row["buyer_id"], row["buyer_organization_id"]),
+            ):
+                if parent_id is None:
+                    continue
+                if flag:
+                    missing.append(
+                        {
+                            "reference": reference,
+                            "parent_id": parent_id,
+                            "role": "event_parent_reference",
+                        }
+                    )
+                elif (
+                    parent_org is not None
+                    and parent_org != row["organization_id"]
+                ):
+                    cross.append(
+                        {
+                            "reference": reference,
+                            "parent_id": parent_id,
+                            "role": "event_parent_reference",
+                            "parent_organization_id": parent_org,
+                        }
+                    )
+            emit_reference_issues(
+                record_type="deal_event",
+                record_id=str(row["record_id"]),
+                organization_id=row["organization_id"],
+                missing=missing,
+                cross=cross,
+                priority="medium",
+            )
+            if (
+                not row["deal_missing"]
+                and row["deal_lead_id"] is not None
+                and row["lead_id"] is not None
+                and row["lead_id"] != row["deal_lead_id"]
+            ):
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="deal_event",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    issue_code="inconsistent_record_reference",
+                    reasons=["deal_event_lead_id_differs_from_deal_lead_id"],
+                    evidence={
+                        "deal_id": row["deal_id"],
+                        "event_lead_id": row["lead_id"],
+                        "deal_lead_id": row["deal_lead_id"],
+                        "historical_record_preserved": True,
+                    },
+                    suggested_action=(
+                        "Management must review the historical deal event "
+                        "deal/lead association; preserve the event and do not "
+                        "rewrite history without approval."
+                    ),
+                    priority="medium",
+                )
+
+        handoff_event_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE organization_id = ANY($1::TEXT[]))::int AS excluded_scope_rows
+            FROM deal_handoff_events
+            """,
+            excluded_org_list,
+        )
+        handoff_event_type_rows = await conn.fetch(
+            """
+            SELECT event_type, COUNT(*)::int AS row_count
+            FROM deal_handoff_events GROUP BY event_type ORDER BY event_type
+            """
+        )
+        handoff_event_anomalies = await conn.fetch(
+            """
+            SELECT e.id AS record_id, e.organization_id,
+                   e.handoff_id, e.deal_id, e.lead_id,
+                   h.id IS NULL AS handoff_missing,
+                   d.id IS NULL AS deal_missing,
+                   l.id IS NULL AS lead_missing,
+                   h.organization_id AS handoff_organization_id,
+                   d.organization_id AS deal_organization_id,
+                   l.organization_id AS lead_organization_id,
+                   h.deal_id AS handoff_deal_id,
+                   h.lead_id AS handoff_lead_id,
+                   d.lead_id AS deal_lead_id
+            FROM deal_handoff_events e
+            LEFT JOIN deal_handoffs h ON h.id = e.handoff_id
+            LEFT JOIN deals d ON d.id = e.deal_id
+            LEFT JOIN leads l ON l.id = e.lead_id
+            WHERE e.organization_id = ANY($1::TEXT[])
+              AND (
+                  h.id IS NULL OR d.id IS NULL OR l.id IS NULL
+                  OR h.organization_id IS DISTINCT FROM e.organization_id
+                  OR d.organization_id IS DISTINCT FROM e.organization_id
+                  OR l.organization_id IS DISTINCT FROM e.organization_id
+                  OR (
+                      h.id IS NOT NULL
+                      AND h.deal_id IS DISTINCT FROM e.deal_id
+                  )
+                  OR (
+                      h.id IS NOT NULL
+                      AND h.lead_id IS DISTINCT FROM e.lead_id
+                  )
+                  OR (
+                      d.id IS NOT NULL
+                      AND d.lead_id IS DISTINCT FROM e.lead_id
+                  )
+              )
+            ORDER BY e.id
+            """,
+            valid_org_list,
+        )
+        for row in handoff_event_anomalies:
+            missing: list[dict[str, Any]] = []
+            cross: list[dict[str, Any]] = []
+            for reference, flag, parent_id, parent_org in (
+                ("handoff", row["handoff_missing"], row["handoff_id"], row["handoff_organization_id"]),
+                ("deal", row["deal_missing"], row["deal_id"], row["deal_organization_id"]),
+                ("lead", row["lead_missing"], row["lead_id"], row["lead_organization_id"]),
+            ):
+                if parent_id is None:
+                    continue
+                if flag:
+                    missing.append(
+                        {
+                            "reference": reference,
+                            "parent_id": parent_id,
+                            "role": "handoff_event_reference",
+                        }
+                    )
+                elif parent_org is not None and parent_org != row["organization_id"]:
+                    cross.append(
+                        {
+                            "reference": reference,
+                            "parent_id": parent_id,
+                            "role": "handoff_event_reference",
+                            "parent_organization_id": parent_org,
+                        }
+                    )
+            emit_reference_issues(
+                record_type="deal_handoff_event",
+                record_id=str(row["record_id"]),
+                organization_id=row["organization_id"],
+                missing=missing,
+                cross=cross,
+                priority="medium",
+            )
+            if (
+                not row["handoff_missing"]
+                and row["handoff_deal_id"] is not None
+                and row["deal_id"] is not None
+                and row["handoff_deal_id"] != row["deal_id"]
+            ):
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="deal_handoff_event",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    issue_code="inconsistent_record_reference",
+                    reasons=[
+                        "deal_handoff_event_deal_id_differs_from_handoff_deal_id"
+                    ],
+                    evidence={
+                        "handoff_id": row["handoff_id"],
+                        "handoff_deal_id": row["handoff_deal_id"],
+                        "event_deal_id": row["deal_id"],
+                        "historical_record_preserved": True,
+                    },
+                    suggested_action=(
+                        "Management must review the handoff event deal "
+                        "association; preserve history without rewriting it."
+                    ),
+                    priority="medium",
+                )
+            if (
+                not row["handoff_missing"]
+                and row["handoff_lead_id"] is not None
+                and row["lead_id"] is not None
+                and row["handoff_lead_id"] != row["lead_id"]
+            ):
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="deal_handoff_event",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    issue_code="inconsistent_record_reference",
+                    reasons=[
+                        "deal_handoff_event_lead_id_differs_from_handoff_lead_id"
+                    ],
+                    evidence={
+                        "handoff_id": row["handoff_id"],
+                        "handoff_lead_id": row["handoff_lead_id"],
+                        "event_lead_id": row["lead_id"],
+                        "historical_record_preserved": True,
+                    },
+                    suggested_action=(
+                        "Management must review the handoff event lead "
+                        "association; preserve history without rewriting it."
+                    ),
+                    priority="medium",
+                )
+            if (
+                not row["deal_missing"]
+                and row["deal_lead_id"] is not None
+                and row["lead_id"] is not None
+                and row["deal_lead_id"] != row["lead_id"]
+            ):
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="deal_handoff_event",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    issue_code="inconsistent_record_reference",
+                    reasons=["deal_handoff_event_lead_id_differs_from_deal_lead_id"],
+                    evidence={
+                        "deal_id": row["deal_id"],
+                        "deal_lead_id": row["deal_lead_id"],
+                        "event_lead_id": row["lead_id"],
+                        "historical_record_preserved": True,
+                    },
+                    suggested_action=(
+                        "Management must review the handoff event deal/lead "
+                        "association; preserve history without rewriting it."
+                    ),
+                    priority="medium",
+                )
+
+        task_event_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE organization_id = ANY($1::TEXT[]))::int AS excluded_scope_rows
+            FROM deal_task_events
+            """,
+            excluded_org_list,
+        )
+        task_event_type_rows = await conn.fetch(
+            """
+            SELECT event_type, COUNT(*)::int AS row_count
+            FROM deal_task_events GROUP BY event_type ORDER BY event_type
+            """
+        )
+        task_event_anomalies = await conn.fetch(
+            """
+            SELECT e.id AS record_id, e.organization_id,
+                   e.task_id, e.deal_id,
+                   t.id IS NULL AS task_missing,
+                   d.id IS NULL AS deal_missing,
+                   t.organization_id AS task_organization_id,
+                   t.deal_id AS task_deal_id,
+                   d.organization_id AS deal_organization_id
+            FROM deal_task_events e
+            LEFT JOIN deal_tasks t ON t.id = e.task_id
+            LEFT JOIN deals d ON d.id = e.deal_id
+            WHERE e.organization_id = ANY($1::TEXT[])
+              AND (
+                  t.id IS NULL OR d.id IS NULL
+                  OR t.organization_id IS DISTINCT FROM e.organization_id
+                  OR d.organization_id IS DISTINCT FROM e.organization_id
+                  OR (
+                      t.id IS NOT NULL
+                      AND t.deal_id IS DISTINCT FROM e.deal_id
+                  )
+              )
+            ORDER BY e.id
+            """,
+            valid_org_list,
+        )
+        for row in task_event_anomalies:
+            missing: list[dict[str, Any]] = []
+            cross: list[dict[str, Any]] = []
+            for reference, flag, parent_id, parent_org in (
+                ("task", row["task_missing"], row["task_id"], row["task_organization_id"]),
+                ("deal", row["deal_missing"], row["deal_id"], row["deal_organization_id"]),
+            ):
+                if parent_id is None:
+                    continue
+                if flag:
+                    missing.append(
+                        {
+                            "reference": reference,
+                            "parent_id": parent_id,
+                            "role": "task_event_reference",
+                        }
+                    )
+                elif parent_org is not None and parent_org != row["organization_id"]:
+                    cross.append(
+                        {
+                            "reference": reference,
+                            "parent_id": parent_id,
+                            "role": "task_event_reference",
+                            "parent_organization_id": parent_org,
+                        }
+                    )
+            emit_reference_issues(
+                record_type="deal_task_event",
+                record_id=str(row["record_id"]),
+                organization_id=row["organization_id"],
+                missing=missing,
+                cross=cross,
+                priority="medium",
+            )
+            if (
+                not row["task_missing"]
+                and row["task_deal_id"] is not None
+                and row["task_deal_id"] != row["deal_id"]
+            ):
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="deal_task_event",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    issue_code="inconsistent_record_reference",
+                    reasons=["deal_task_event_deal_id_differs_from_task_deal_id"],
+                    evidence={
+                        "event_deal_id": row["deal_id"],
+                        "task_deal_id": row["task_deal_id"],
+                        "historical_record_preserved": True,
+                    },
+                    suggested_action=(
+                        "Management must review the historical task/event deal "
+                        "association; preserve the event and do not rewrite history "
+                        "without approval."
+                    ),
+                    priority="medium",
+                )
+
+        collaborator_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE organization_id = ANY($1::TEXT[]))::int AS excluded_scope_rows,
+                   COUNT(*) FILTER (WHERE removed_at IS NULL)::int AS active_rows,
+                   COUNT(*) FILTER (WHERE removed_at IS NOT NULL)::int AS removed_rows
+            FROM deal_collaborators
+            """,
+            excluded_org_list,
+        )
+        collaborator_anomalies = await conn.fetch(
+            """
+            SELECT c.id AS record_id, c.organization_id,
+                   c.deal_id, c.lead_id,
+                   d.id IS NULL AS deal_missing,
+                   l.id IS NULL AS lead_missing,
+                   d.organization_id AS deal_organization_id,
+                   d.lead_id AS deal_lead_id,
+                   l.organization_id AS lead_organization_id
+            FROM deal_collaborators c
+            LEFT JOIN deals d ON d.id = c.deal_id
+            LEFT JOIN leads l ON l.id = c.lead_id
+            WHERE c.organization_id = ANY($1::TEXT[])
+              AND (
+                  d.id IS NULL OR l.id IS NULL
+                  OR d.organization_id IS DISTINCT FROM c.organization_id
+                  OR l.organization_id IS DISTINCT FROM c.organization_id
+                  OR (
+                      d.id IS NOT NULL
+                      AND c.lead_id IS NOT NULL
+                      AND d.lead_id IS DISTINCT FROM c.lead_id
+                  )
+              )
+            ORDER BY c.id
+            """,
+            valid_org_list,
+        )
+        for row in collaborator_anomalies:
+            missing: list[dict[str, Any]] = []
+            cross: list[dict[str, Any]] = []
+            for reference, flag, parent_id, parent_org in (
+                ("deal", row["deal_missing"], row["deal_id"], row["deal_organization_id"]),
+                ("lead", row["lead_missing"], row["lead_id"], row["lead_organization_id"]),
+            ):
+                if parent_id is None:
+                    continue
+                if flag:
+                    missing.append(
+                        {
+                            "reference": reference,
+                            "parent_id": parent_id,
+                            "role": "collaborator_parent_reference",
+                        }
+                    )
+                elif parent_org is not None and parent_org != row["organization_id"]:
+                    cross.append(
+                        {
+                            "reference": reference,
+                            "parent_id": parent_id,
+                            "role": "collaborator_parent_reference",
+                            "parent_organization_id": parent_org,
+                        }
+                    )
+            emit_reference_issues(
+                record_type="deal_collaborator",
+                record_id=str(row["record_id"]),
+                organization_id=row["organization_id"],
+                missing=missing,
+                cross=cross,
+                priority="medium",
+            )
+            if (
+                not row["deal_missing"]
+                and row["deal_lead_id"] is not None
+                and row["deal_lead_id"] != row["lead_id"]
+            ):
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="deal_collaborator",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    issue_code="inconsistent_record_reference",
+                    reasons=["deal_collaborator_lead_id_differs_from_deal_lead_id"],
+                    evidence={
+                        "deal_id": row["deal_id"],
+                        "collaborator_lead_id": row["lead_id"],
+                        "deal_lead_id": row["deal_lead_id"],
+                        "historical_record_preserved": True,
+                    },
+                    suggested_action=(
+                        "Management must review the collaborator deal/lead "
+                        "association; preserve history without fabrication."
+                    ),
+                    priority="medium",
+                )
+
+        buyer_engagement_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE organization_id = ANY($1::TEXT[]))::int AS excluded_scope_rows
+            FROM deal_buyer_engagements
+            """,
+            excluded_org_list,
+        )
+        agreement_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE organization_id = ANY($1::TEXT[]))::int AS excluded_scope_rows
+            FROM deal_assignment_agreements
+            """,
+            excluded_org_list,
+        )
+        agreement_status_rows = await conn.fetch(
+            """
+            SELECT status, source_type, COUNT(*)::int AS row_count
+            FROM deal_assignment_agreements
+            GROUP BY status, source_type
+            ORDER BY status, source_type
+            """
+        )
+        agreement_anomalies = await conn.fetch(
+            """
+            SELECT a.id AS record_id, a.organization_id,
+                   a.deal_id, a.lead_id, a.buyer_id, a.document_id,
+                   a.marketing_cycle_id, a.buyer_engagement_id,
+                   d.id IS NULL AS deal_missing,
+                   l.id IS NULL AS lead_missing,
+                   b.id IS NULL AS buyer_missing,
+                   doc.id IS NULL AS document_missing,
+                   mc.id IS NULL AS marketing_cycle_missing,
+                   be.id IS NULL AS buyer_engagement_missing,
+                   d.organization_id AS deal_organization_id,
+                   d.lead_id AS deal_lead_id,
+                   l.organization_id AS lead_organization_id,
+                   b.organization_id AS buyer_organization_id,
+                   doc.organization_id AS document_organization_id,
+                   mc.organization_id AS marketing_cycle_organization_id,
+                   mc.deal_id AS marketing_cycle_deal_id,
+                   be.organization_id AS buyer_engagement_organization_id,
+                   be.deal_id AS buyer_engagement_deal_id,
+                   be.lead_id AS buyer_engagement_lead_id,
+                   be.buyer_id AS buyer_engagement_buyer_id
+            FROM deal_assignment_agreements a
+            LEFT JOIN deals d ON d.id = a.deal_id
+            LEFT JOIN leads l ON l.id = a.lead_id
+            LEFT JOIN buyers b ON b.id = a.buyer_id
+            LEFT JOIN documents doc ON doc.id = a.document_id
+            LEFT JOIN deal_marketing_cycles mc ON mc.id = a.marketing_cycle_id
+            LEFT JOIN deal_buyer_engagements be ON be.id = a.buyer_engagement_id
+            WHERE a.organization_id = ANY($1::TEXT[])
+              AND (
+                  d.id IS NULL OR l.id IS NULL
+                  OR d.organization_id IS DISTINCT FROM a.organization_id
+                  OR l.organization_id IS DISTINCT FROM a.organization_id
+                  OR (a.deal_id IS NOT NULL AND d.id IS NOT NULL AND d.lead_id IS DISTINCT FROM a.lead_id)
+                  OR (
+                      a.buyer_id IS NOT NULL
+                      AND (
+                          b.id IS NULL
+                          OR (
+                              b.organization_id IS NOT NULL
+                              AND b.organization_id <> a.organization_id
+                          )
+                      )
+                  )
+                  OR (
+                      a.document_id IS NOT NULL
+                      AND (
+                          doc.id IS NULL
+                          OR (
+                              doc.organization_id IS NOT NULL
+                              AND doc.organization_id <> a.organization_id
+                          )
+                      )
+                  )
+                  OR (
+                      a.marketing_cycle_id IS NOT NULL
+                      AND (
+                          mc.id IS NULL
+                          OR mc.organization_id IS DISTINCT FROM a.organization_id
+                          OR mc.deal_id IS DISTINCT FROM a.deal_id
+                      )
+                  )
+                   OR (
+                       a.buyer_engagement_id IS NOT NULL
+                       AND (
+                           be.id IS NULL
+                           OR be.organization_id IS DISTINCT FROM a.organization_id
+                           OR be.deal_id IS DISTINCT FROM a.deal_id
+                           OR be.lead_id IS DISTINCT FROM a.lead_id
+                           OR (
+                               a.buyer_id IS NOT NULL
+                               AND be.buyer_id IS DISTINCT FROM a.buyer_id
+                           )
+                       )
+                   )
+              )
+            ORDER BY a.id
+            """,
+            valid_org_list,
+        )
+        for row in agreement_anomalies:
+            missing: list[dict[str, Any]] = []
+            cross: list[dict[str, Any]] = []
+            refs = (
+                ("deal", row["deal_missing"], row["deal_id"], row["deal_organization_id"], None),
+                ("lead", row["lead_missing"], row["lead_id"], row["lead_organization_id"], None),
+                ("buyer", row["buyer_missing"], row["buyer_id"], row["buyer_organization_id"], None),
+                ("document", row["document_missing"], row["document_id"], row["document_organization_id"], None),
+                ("marketing_cycle", row["marketing_cycle_missing"], row["marketing_cycle_id"], row["marketing_cycle_organization_id"], row["marketing_cycle_deal_id"]),
+                ("buyer_engagement", row["buyer_engagement_missing"], row["buyer_engagement_id"], row["buyer_engagement_organization_id"], row["buyer_engagement_deal_id"]),
+            )
+            for reference, flag, parent_id, parent_org, parent_deal_id in refs:
+                if parent_id is None:
+                    continue
+                ref = {
+                    "reference": reference,
+                    "parent_id": parent_id,
+                    "role": "agreement_parent_reference",
+                }
+                if flag:
+                    missing.append(ref)
+                    continue
+                if parent_org is not None and parent_org != row["organization_id"]:
+                    ref["parent_organization_id"] = parent_org
+                    cross.append(ref)
+                if (
+                    reference in ("marketing_cycle", "buyer_engagement")
+                    and parent_deal_id is not None
+                    and parent_deal_id != row["deal_id"]
+                ):
+                    collector.add_ambiguity(
+                        category="G",
+                        record_type="deal_assignment_agreement",
+                        record_id=str(row["record_id"]),
+                        organization_id=row["organization_id"],
+                        issue_code="inconsistent_record_reference",
+                        reasons=[
+                            f"deal_assignment_agreement_{reference}_deal_id_differs_from_agreement_deal_id"
+                        ],
+                        evidence={
+                            "agreement_deal_id": row["deal_id"],
+                            "reference": reference,
+                            "parent_id": parent_id,
+                            "parent_deal_id": parent_deal_id,
+                            "historical_record_preserved": True,
+                        },
+                        suggested_action=(
+                            "Management must review the agreement parent "
+                            "association; preserve the agreement and redacted "
+                            "provider/payload history."
+                        ),
+                        priority="medium",
+                    )
+                if reference == "buyer_engagement":
+                    if (
+                        row["buyer_engagement_lead_id"] is not None
+                        and row["lead_id"] is not None
+                        and row["buyer_engagement_lead_id"] != row["lead_id"]
+                    ):
+                        collector.add_ambiguity(
+                            category="G",
+                            record_type="deal_assignment_agreement",
+                            record_id=str(row["record_id"]),
+                            organization_id=row["organization_id"],
+                            issue_code="inconsistent_record_reference",
+                            reasons=[
+                                "deal_assignment_agreement_buyer_engagement_lead_id_differs_from_agreement_lead_id"
+                            ],
+                            evidence={
+                                "agreement_lead_id": row["lead_id"],
+                                "reference": reference,
+                                "parent_id": parent_id,
+                                "parent_lead_id": row["buyer_engagement_lead_id"],
+                                "historical_record_preserved": True,
+                            },
+                            suggested_action=(
+                                "Management must review the agreement buyer "
+                                "engagement lead association; preserve history "
+                                "without rewriting it."
+                            ),
+                            priority="medium",
+                        )
+                    if (
+                        row["buyer_id"] is not None
+                        and row["buyer_engagement_buyer_id"] is not None
+                        and row["buyer_engagement_buyer_id"] != row["buyer_id"]
+                    ):
+                        collector.add_ambiguity(
+                            category="G",
+                            record_type="deal_assignment_agreement",
+                            record_id=str(row["record_id"]),
+                            organization_id=row["organization_id"],
+                            issue_code="inconsistent_record_reference",
+                            reasons=[
+                                "deal_assignment_agreement_buyer_engagement_buyer_id_differs_from_agreement_buyer_id"
+                            ],
+                            evidence={
+                                "agreement_buyer_id": row["buyer_id"],
+                                "reference": reference,
+                                "parent_id": parent_id,
+                                "parent_buyer_id": row["buyer_engagement_buyer_id"],
+                                "historical_record_preserved": True,
+                            },
+                            suggested_action=(
+                                "Management must review the agreement buyer "
+                                "engagement buyer association; preserve history "
+                                "without rewriting it."
+                            ),
+                            priority="medium",
+                        )
+            if (
+                row["deal_id"] is not None
+                and not row["deal_missing"]
+                and row["deal_lead_id"] is not None
+                and row["deal_lead_id"] != row["lead_id"]
+            ):
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="deal_assignment_agreement",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    issue_code="inconsistent_record_reference",
+                    reasons=["deal_assignment_agreement_lead_id_differs_from_deal_lead_id"],
+                    evidence={
+                        "deal_id": row["deal_id"],
+                        "agreement_lead_id": row["lead_id"],
+                        "deal_lead_id": row["deal_lead_id"],
+                        "historical_record_preserved": True,
+                    },
+                    suggested_action=(
+                        "Management must review the agreement deal/lead "
+                        "association; preserve historical evidence."
+                    ),
+                    priority="medium",
+                )
+            emit_reference_issues(
+                record_type="deal_assignment_agreement",
+                record_id=str(row["record_id"]),
+                organization_id=row["organization_id"],
+                missing=missing,
+                cross=cross,
+                priority="medium",
+            )
+
+        readiness_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE organization_id = ANY($1::TEXT[]))::int AS excluded_scope_rows
+            FROM deal_readiness_items
+            """,
+            excluded_org_list,
+        )
+        readiness_status_rows = await conn.fetch(
+            """
+            SELECT status, COUNT(*)::int AS row_count
+            FROM deal_readiness_items GROUP BY status ORDER BY status
+            """
+        )
+        readiness_anomalies = await conn.fetch(
+            """
+            SELECT i.id AS record_id, i.organization_id,
+                   i.deal_id, i.lead_id,
+                   d.id IS NULL AS deal_missing,
+                   l.id IS NULL AS lead_missing,
+                   d.organization_id AS deal_organization_id,
+                   d.lead_id AS deal_lead_id,
+                   l.organization_id AS lead_organization_id
+            FROM deal_readiness_items i
+            LEFT JOIN deals d ON d.id = i.deal_id
+            LEFT JOIN leads l ON l.id = i.lead_id
+            WHERE i.organization_id = ANY($1::TEXT[])
+              AND (
+                  d.id IS NULL OR l.id IS NULL
+                  OR d.organization_id IS DISTINCT FROM i.organization_id
+                  OR l.organization_id IS DISTINCT FROM i.organization_id
+                  OR (
+                      d.id IS NOT NULL
+                      AND i.lead_id IS NOT NULL
+                      AND d.lead_id IS DISTINCT FROM i.lead_id
+                  )
+              )
+            ORDER BY i.id
+            """,
+            valid_org_list,
+        )
+        for row in readiness_anomalies:
+            missing: list[dict[str, Any]] = []
+            cross: list[dict[str, Any]] = []
+            for reference, flag, parent_id, parent_org in (
+                ("deal", row["deal_missing"], row["deal_id"], row["deal_organization_id"]),
+                ("lead", row["lead_missing"], row["lead_id"], row["lead_organization_id"]),
+            ):
+                if parent_id is None:
+                    continue
+                if flag:
+                    missing.append(
+                        {
+                            "reference": reference,
+                            "parent_id": parent_id,
+                            "role": "readiness_parent_reference",
+                        }
+                    )
+                elif parent_org is not None and parent_org != row["organization_id"]:
+                    cross.append(
+                        {
+                            "reference": reference,
+                            "parent_id": parent_id,
+                            "role": "readiness_parent_reference",
+                            "parent_organization_id": parent_org,
+                        }
+                    )
+            emit_reference_issues(
+                record_type="deal_readiness_item",
+                record_id=str(row["record_id"]),
+                organization_id=row["organization_id"],
+                missing=missing,
+                cross=cross,
+                priority="medium",
+            )
+            if (
+                not row["deal_missing"]
+                and row["deal_lead_id"] is not None
+                and row["deal_lead_id"] != row["lead_id"]
+            ):
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="deal_readiness_item",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    issue_code="inconsistent_record_reference",
+                    reasons=["deal_readiness_item_lead_id_differs_from_deal_lead_id"],
+                    evidence={
+                        "deal_id": row["deal_id"],
+                        "readiness_lead_id": row["lead_id"],
+                        "deal_lead_id": row["deal_lead_id"],
+                        "historical_record_preserved": True,
+                    },
+                    suggested_action=(
+                        "Management must review readiness item association; "
+                        "preserve history without fabrication."
+                    ),
+                    priority="medium",
+                )
+
+        marketing_cycle_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE organization_id = ANY($1::TEXT[]))::int AS excluded_scope_rows
+            FROM deal_marketing_cycles
+            """,
+            excluded_org_list,
+        )
+        marketing_cycle_status_rows = await conn.fetch(
+            """
+            SELECT status, COUNT(*)::int AS row_count
+            FROM deal_marketing_cycles GROUP BY status ORDER BY status
+            """
+        )
+        marketing_cycle_anomalies = await conn.fetch(
+            """
+            SELECT c.id AS record_id, c.organization_id,
+                   c.deal_id, c.lead_id, c.status,
+                   d.id IS NULL AS deal_missing,
+                   l.id IS NULL AS lead_missing,
+                   d.organization_id AS deal_organization_id,
+                   d.lead_id AS deal_lead_id,
+                   l.organization_id AS lead_organization_id,
+                   c.closed_at IS NOT NULL AS has_closed_at
+            FROM deal_marketing_cycles c
+            LEFT JOIN deals d ON d.id = c.deal_id
+            LEFT JOIN leads l ON l.id = c.lead_id
+            WHERE c.organization_id = ANY($1::TEXT[])
+              AND (
+                  d.id IS NULL OR l.id IS NULL
+                  OR d.organization_id IS DISTINCT FROM c.organization_id
+                  OR l.organization_id IS DISTINCT FROM c.organization_id
+                  OR (
+                      d.id IS NOT NULL
+                      AND c.lead_id IS NOT NULL
+                      AND d.lead_id IS DISTINCT FROM c.lead_id
+                  )
+                  OR (
+                      c.status IN ('closed', 'cancelled')
+                      AND c.closed_at IS NULL
+                  )
+                  OR (
+                      c.status IN ('open', 'active')
+                      AND c.closed_at IS NOT NULL
+                  )
+              )
+            ORDER BY c.id
+            """,
+            valid_org_list,
+        )
+        for row in marketing_cycle_anomalies:
+            missing: list[dict[str, Any]] = []
+            cross: list[dict[str, Any]] = []
+            for reference, flag, parent_id, parent_org in (
+                ("deal", row["deal_missing"], row["deal_id"], row["deal_organization_id"]),
+                ("lead", row["lead_missing"], row["lead_id"], row["lead_organization_id"]),
+            ):
+                if parent_id is None:
+                    continue
+                if flag:
+                    missing.append(
+                        {
+                            "reference": reference,
+                            "parent_id": parent_id,
+                            "role": "marketing_cycle_parent_reference",
+                        }
+                    )
+                elif parent_org is not None and parent_org != row["organization_id"]:
+                    cross.append(
+                        {
+                            "reference": reference,
+                            "parent_id": parent_id,
+                            "role": "marketing_cycle_parent_reference",
+                            "parent_organization_id": parent_org,
+                        }
+                    )
+            emit_reference_issues(
+                record_type="deal_marketing_cycle",
+                record_id=str(row["record_id"]),
+                organization_id=row["organization_id"],
+                missing=missing,
+                cross=cross,
+                priority="medium",
+            )
+            if (
+                not row["deal_missing"]
+                and row["deal_lead_id"] is not None
+                and row["deal_lead_id"] != row["lead_id"]
+            ):
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="deal_marketing_cycle",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    issue_code="inconsistent_record_reference",
+                    reasons=["deal_marketing_cycle_lead_id_differs_from_deal_lead_id"],
+                    evidence={
+                        "deal_id": row["deal_id"],
+                        "cycle_lead_id": row["lead_id"],
+                        "deal_lead_id": row["deal_lead_id"],
+                        "historical_record_preserved": True,
+                    },
+                    suggested_action=(
+                        "Management must review marketing cycle association; "
+                        "preserve history without fabrication."
+                    ),
+                    priority="medium",
+                )
+            status = row["status"]
+            has_closed_at = bool(row["has_closed_at"])
+            if (status in ("closed", "cancelled") and not has_closed_at) or (
+                status in ("open", "active") and has_closed_at
+            ):
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="deal_marketing_cycle",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    issue_code="lifecycle_state_inconsistency",
+                    reasons=["deal_marketing_cycle_status_disagrees_with_closed_at_presence"],
+                    evidence={
+                        "status": status,
+                        "has_closed_at": has_closed_at,
+                        "historical_record_preserved": True,
+                    },
+                    suggested_action=(
+                        "Management must review the marketing cycle lifecycle "
+                        "evidence; preserve the row and do not fabricate timestamps."
+                    ),
+                    priority="medium",
+                )
+
+        collector.preserve(
+            "G",
+            "deal_event",
+            "G_PRESERVE_DEAL_EVENT_HISTORY",
+            max(0, int(deal_event_stats["total_rows"]) - int(deal_event_stats["excluded_scope_rows"])),
+        )
+        collector.preserve(
+            "G",
+            "deal_handoff_event",
+            "G_PRESERVE_DEAL_HANDOFF_EVENT_HISTORY",
+            max(0, int(handoff_event_stats["total_rows"]) - int(handoff_event_stats["excluded_scope_rows"])),
+        )
+        collector.preserve(
+            "G",
+            "deal_task_event",
+            "G_PRESERVE_DEAL_TASK_EVENT_HISTORY",
+            max(0, int(task_event_stats["total_rows"]) - int(task_event_stats["excluded_scope_rows"])),
+        )
+        collector.preserve(
+            "G",
+            "deal_collaborator",
+            "G_PRESERVE_DEAL_COLLABORATOR",
+            max(0, int(collaborator_stats["total_rows"]) - int(collaborator_stats["excluded_scope_rows"])),
+        )
+        collector.preserve(
+            "G",
+            "deal_assignment_agreement",
+            "G_PRESERVE_DEAL_ASSIGNMENT_AGREEMENT",
+            max(0, int(agreement_stats["total_rows"]) - int(agreement_stats["excluded_scope_rows"])),
+        )
+        collector.preserve(
+            "G",
+            "deal_buyer_engagement",
+            "G_PRESERVE_DEAL_BUYER_ENGAGEMENT",
+            max(
+                0,
+                int(buyer_engagement_stats["total_rows"])
+                - int(buyer_engagement_stats["excluded_scope_rows"]),
+            ),
+        )
+        collector.preserve(
+            "G",
+            "deal_readiness_item",
+            "G_PRESERVE_DEAL_READINESS_ITEM",
+            max(0, int(readiness_stats["total_rows"]) - int(readiness_stats["excluded_scope_rows"])),
+        )
+        collector.preserve(
+            "G",
+            "deal_marketing_cycle",
+            "G_PRESERVE_DEAL_MARKETING_CYCLE",
+            max(0, int(marketing_cycle_stats["total_rows"]) - int(marketing_cycle_stats["excluded_scope_rows"])),
+        )
+
+        for table_name, stats in (
+            ("deal_receipts", receipt_stats),
+            ("expense_items", expense_stats),
+            ("deal_events", deal_event_stats),
+            ("deal_handoff_events", handoff_event_stats),
+            ("deal_task_events", task_event_stats),
+            ("deal_collaborators", collaborator_stats),
+            ("deal_assignment_agreements", agreement_stats),
+            ("deal_buyer_engagements", buyer_engagement_stats),
+            ("deal_readiness_items", readiness_stats),
+            ("deal_marketing_cycles", marketing_cycle_stats),
+        ):
+            collector.record_totals[table_name] = int(stats["total_rows"])
+            collector.excluded_scopes["record_counts"][table_name] = int(
+                stats["excluded_scope_rows"]
+            )
+        extended_coverage["deal_records"] = {
+            "deal_receipts": {
+                "total_rows": int(receipt_stats["total_rows"]),
+                "excluded_scope_rows": int(receipt_stats["excluded_scope_rows"]),
+                "active_rows": int(receipt_stats["active_rows"]),
+                "voided_rows": int(receipt_stats["voided_rows"]),
+                "voided_missing_evidence_rows": int(
+                    receipt_stats["voided_missing_evidence_rows"]
+                ),
+                "financial_values_redacted": True,
+            },
+            "expense_items": {
+                "total_rows": int(expense_stats["total_rows"]),
+                "null_organization_rows": int(expense_stats["null_organization_rows"]),
+                "soft_deleted_rows": int(expense_stats["soft_deleted_rows"]),
+                "excluded_scope_rows": int(expense_stats["excluded_scope_rows"]),
+                "financial_values_redacted": True,
+            },
+            "deal_events": {
+                "total_rows": int(deal_event_stats["total_rows"]),
+                "excluded_scope_rows": int(deal_event_stats["excluded_scope_rows"]),
+                "event_type_counts": {
+                    str(row["event_type"]): int(row["row_count"])
+                    for row in deal_event_type_rows
+                },
+            },
+            "deal_handoff_events": {
+                "total_rows": int(handoff_event_stats["total_rows"]),
+                "excluded_scope_rows": int(handoff_event_stats["excluded_scope_rows"]),
+                "event_type_counts": {
+                    str(row["event_type"]): int(row["row_count"])
+                    for row in handoff_event_type_rows
+                },
+            },
+            "deal_task_events": {
+                "total_rows": int(task_event_stats["total_rows"]),
+                "excluded_scope_rows": int(task_event_stats["excluded_scope_rows"]),
+                "event_type_counts": {
+                    str(row["event_type"]): int(row["row_count"])
+                    for row in task_event_type_rows
+                },
+            },
+            "deal_collaborators": {
+                "total_rows": int(collaborator_stats["total_rows"]),
+                "excluded_scope_rows": int(collaborator_stats["excluded_scope_rows"]),
+                "active_rows": int(collaborator_stats["active_rows"]),
+                "removed_rows": int(collaborator_stats["removed_rows"]),
+            },
+            "deal_assignment_agreements": {
+                "total_rows": int(agreement_stats["total_rows"]),
+                "excluded_scope_rows": int(agreement_stats["excluded_scope_rows"]),
+                "status_source_type_counts": {
+                    f"{row['status']}:{row['source_type']}": int(row["row_count"])
+                    for row in agreement_status_rows
+                },
+                "payloads_provider_responses_redacted": True,
+            },
+            "deal_buyer_engagements": {
+                "total_rows": int(buyer_engagement_stats["total_rows"]),
+                "excluded_scope_rows": int(
+                    buyer_engagement_stats["excluded_scope_rows"]
+                ),
+            },
+            "deal_readiness_items": {
+                "total_rows": int(readiness_stats["total_rows"]),
+                "excluded_scope_rows": int(readiness_stats["excluded_scope_rows"]),
+                "status_counts": {
+                    str(row["status"]): int(row["row_count"])
+                    for row in readiness_status_rows
+                },
+            },
+            "deal_marketing_cycles": {
+                "total_rows": int(marketing_cycle_stats["total_rows"]),
+                "excluded_scope_rows": int(marketing_cycle_stats["excluded_scope_rows"]),
+                "status_counts": {
+                    str(row["status"]): int(row["row_count"])
+                    for row in marketing_cycle_status_rows
+                },
+            },
+        }
+
+        await collect_operator_anomalies(
+            record_type="deal_receipt",
+            table="deal_receipts",
+            org_expr="t.organization_id",
+            columns=("recorded_by_operator_id", "voided_by_operator_id"),
+            role_by_column={
+                "recorded_by_operator_id": "historical_recording_actor",
+                "voided_by_operator_id": "historical_recording_actor",
+            },
+            priority="medium",
+        )
+        await collect_operator_anomalies(
+            record_type="deal_event",
+            table="deal_events",
+            org_expr="t.organization_id",
+            columns=("actor_operator_id", "performed_by_operator_id"),
+            role_by_column={
+                "actor_operator_id": "historical_recording_actor",
+                "performed_by_operator_id": "historical_recording_actor",
+            },
+            priority="low",
+        )
+        await collect_operator_anomalies(
+            record_type="deal_handoff_event",
+            table="deal_handoff_events",
+            org_expr="t.organization_id",
+            columns=("actor_operator_id", "from_operator_id", "to_operator_id"),
+            role_by_column={
+                "actor_operator_id": "historical_recording_actor",
+                "from_operator_id": "historical_assignment_reference",
+                "to_operator_id": "historical_assignment_reference",
+            },
+            priority="medium",
+        )
+        await collect_operator_anomalies(
+            record_type="deal_task_event",
+            table="deal_task_events",
+            org_expr="t.organization_id",
+            columns=("actor_operator_id",),
+            role_by_column={"actor_operator_id": "historical_recording_actor"},
+            priority="low",
+        )
+        await collect_operator_anomalies(
+            record_type="deal_collaborator",
+            table="deal_collaborators",
+            org_expr="t.organization_id",
+            columns=(
+                "operator_id",
+                "added_by_operator_id",
+                "removed_by_operator_id",
+            ),
+            role_by_column={
+                "operator_id": "collaboration_participant",
+                "added_by_operator_id": "historical_recording_actor",
+                "removed_by_operator_id": "historical_recording_actor",
+            },
+            priority="medium",
+        )
+        await collect_operator_anomalies(
+            record_type="deal_assignment_agreement",
+            table="deal_assignment_agreements",
+            org_expr="t.organization_id",
+            columns=(
+                "created_by_operator_id",
+                "executed_recorded_by_operator_id",
+                "dispatched_by_operator_id",
+            ),
+            role_by_column={
+                "created_by_operator_id": "historical_recording_actor",
+                "executed_recorded_by_operator_id": "historical_recording_actor",
+                "dispatched_by_operator_id": "historical_recording_actor",
+            },
+            priority="medium",
+        )
+        await collect_operator_anomalies(
+            record_type="deal_readiness_item",
+            table="deal_readiness_items",
+            org_expr="t.organization_id",
+            columns=("updated_by_operator_id",),
+            role_by_column={"updated_by_operator_id": "historical_recording_actor"},
+            priority="low",
+        )
+        await collect_operator_anomalies(
+            record_type="deal_marketing_cycle",
+            table="deal_marketing_cycles",
+            org_expr="t.organization_id",
+            columns=("opened_by_operator_id",),
+            role_by_column={"opened_by_operator_id": "historical_recording_actor"},
+            priority="low",
+        )
+
+        # ── Calendar reschedule history ─────────────────────────────────────
+        reschedule_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE organization_id IS NULL)::int AS null_organization_rows,
+                   COUNT(*) FILTER (WHERE organization_id = ANY($1::TEXT[]))::int AS excluded_scope_rows
+            FROM event_reschedule_history
+            """,
+            excluded_org_list,
+        )
+        reschedule_anomalies = await conn.fetch(
+            """
+            SELECT h.id AS record_id, h.organization_id, h.event_id,
+                   e.id IS NULL AS event_missing,
+                   e.organization_id AS event_organization_id
+            FROM event_reschedule_history h
+            LEFT JOIN events e ON e.id = h.event_id
+            WHERE (h.organization_id IS NULL OR h.organization_id = ANY($1::TEXT[]))
+              AND (
+                  e.id IS NULL
+                  OR h.organization_id IS NULL
+                  OR (
+                      e.organization_id IS NOT NULL
+                      AND e.organization_id <> h.organization_id
+                  )
+              )
+            ORDER BY h.id
+            """,
+            valid_org_list,
+        )
+        for row in reschedule_anomalies:
+            if row["event_missing"]:
+                emit_reference_issues(
+                    record_type="event_reschedule_history",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    missing=[
+                        {
+                            "reference": "event",
+                            "parent_id": row["event_id"],
+                            "role": "calendar_history_reference",
+                        }
+                    ],
+                    priority="medium",
+                )
+            elif row["organization_id"] is None:
+                event_org = row["event_organization_id"]
+                if event_org in excluded_orgs or not event_org:
+                    continue
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="event_reschedule_history",
+                    record_id=str(row["record_id"]),
+                    organization_id=None,
+                    issue_code="ambiguous_null_organization",
+                    reasons=[
+                        "event_reschedule_history_has_null_organization_with_linked_event"
+                    ],
+                    evidence={
+                        "event_id": row["event_id"],
+                        "event_organization_id": event_org,
+                        "historical_record_preserved": True,
+                        "organization_assignment_proposed": False,
+                    },
+                    suggested_action=(
+                        "Preserve the historical reschedule record; management must "
+                        "confirm whether organization backfill is necessary rather "
+                        "than automatically rewriting history."
+                    ),
+                    priority="low",
+                )
+            elif (
+                row["event_organization_id"] is not None
+                and row["event_organization_id"] != row["organization_id"]
+            ):
+                emit_reference_issues(
+                    record_type="event_reschedule_history",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    cross=[
+                        {
+                            "reference": "event",
+                            "parent_id": row["event_id"],
+                            "role": "calendar_history_reference",
+                            "parent_organization_id": row["event_organization_id"],
+                        }
+                    ],
+                    priority="medium",
+                )
+        collector.preserve(
+            "G",
+            "event_reschedule_history",
+            "G_PRESERVE_EVENT_RESCHEDULE_HISTORY",
+            max(0, int(reschedule_stats["total_rows"]) - int(reschedule_stats["excluded_scope_rows"])),
+        )
+        collector.record_totals["event_reschedule_history"] = int(
+            reschedule_stats["total_rows"]
+        )
+        collector.excluded_scopes["record_counts"]["event_reschedule_history"] = int(
+            reschedule_stats["excluded_scope_rows"]
+        )
+        await collect_operator_anomalies(
+            record_type="event_reschedule_history",
+            table="event_reschedule_history",
+            org_expr="COALESCE(t.organization_id, e.organization_id)",
+            columns=(
+                "rescheduled_by_operator_id",
+                "previous_assigned_operator_id",
+                "new_assigned_operator_id",
+            ),
+            role_by_column={
+                "rescheduled_by_operator_id": "historical_recording_actor",
+                "previous_assigned_operator_id": "historical_assignment_reference",
+                "new_assigned_operator_id": "historical_assignment_reference",
+            },
+            join_sql="LEFT JOIN events e ON e.id = t.event_id",
+            priority="low",
+        )
+        extended_coverage["event_reschedule_history"] = {
+            "total_rows": int(reschedule_stats["total_rows"]),
+            "null_organization_rows": int(reschedule_stats["null_organization_rows"]),
+            "excluded_scope_rows": int(reschedule_stats["excluded_scope_rows"]),
+            "historical_assignees_are_not_current_owners": True,
+        }
+
+        # ── Communication obligation events ─────────────────────────────────
+        obligation_event_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE organization_id = ANY($1::TEXT[]))::int AS excluded_scope_rows
+            FROM communication_obligation_events
+            """,
+            excluded_org_list,
+        )
+        obligation_event_type_rows = await conn.fetch(
+            """
+            SELECT event_type, COUNT(*)::int AS row_count
+            FROM communication_obligation_events GROUP BY event_type ORDER BY event_type
+            """
+        )
+        obligation_event_anomalies = await conn.fetch(
+            """
+            SELECT ev.id AS record_id, ev.organization_id, ev.obligation_id,
+                   o.id IS NULL AS obligation_missing,
+                   o.organization_id AS obligation_organization_id
+            FROM communication_obligation_events ev
+            LEFT JOIN communication_obligations o ON o.id = ev.obligation_id
+            WHERE ev.organization_id = ANY($1::TEXT[])
+              AND (
+                  o.id IS NULL
+                  OR o.organization_id IS DISTINCT FROM ev.organization_id
+              )
+            ORDER BY ev.id
+            """,
+            valid_org_list,
+        )
+        for row in obligation_event_anomalies:
+            ref = {
+                "reference": "obligation",
+                "parent_id": row["obligation_id"],
+                "role": "obligation_event_reference",
+            }
+            if row["obligation_missing"]:
+                emit_reference_issues(
+                    record_type="communication_obligation_event",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    missing=[ref],
+                    priority="medium",
+                )
+            else:
+                ref["parent_organization_id"] = row["obligation_organization_id"]
+                emit_reference_issues(
+                    record_type="communication_obligation_event",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    cross=[ref],
+                    priority="medium",
+                )
+        collector.preserve(
+            "G",
+            "communication_obligation_event",
+            "G_PRESERVE_COMMUNICATION_OBLIGATION_EVENT",
+            max(0, int(obligation_event_stats["total_rows"]) - int(obligation_event_stats["excluded_scope_rows"])),
+        )
+        collector.record_totals["communication_obligation_events"] = int(
+            obligation_event_stats["total_rows"]
+        )
+        collector.excluded_scopes["record_counts"]["communication_obligation_events"] = int(
+            obligation_event_stats["excluded_scope_rows"]
+        )
+        await collect_operator_anomalies(
+            record_type="communication_obligation_event",
+            table="communication_obligation_events",
+            org_expr="t.organization_id",
+            columns=(
+                "actor_operator_id",
+                "previous_assignee_operator_id",
+                "new_assignee_operator_id",
+            ),
+            role_by_column={
+                "actor_operator_id": "historical_recording_actor",
+                "previous_assignee_operator_id": "historical_assignment_reference",
+                "new_assignee_operator_id": "historical_assignment_reference",
+            },
+            priority="low",
+        )
+        extended_coverage["communication_obligation_events"] = {
+            "total_rows": int(obligation_event_stats["total_rows"]),
+            "excluded_scope_rows": int(obligation_event_stats["excluded_scope_rows"]),
+            "event_type_counts": {
+                str(row["event_type"]): int(row["row_count"])
+                for row in obligation_event_type_rows
+            },
+            "historical_assignees_are_not_current_owners": True,
+        }
+
+        # ── SMS conversation assignment history ─────────────────────────────
+        sms_history_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(DISTINCT conversation_id)::int AS conversation_count
+            FROM sms_conversation_assignment_history
+            """
+        )
+        sms_history_anomalies = await conn.fetch(
+            """
+            SELECT h.id AS record_id, h.conversation_id,
+                   c.id IS NULL AS conversation_missing,
+                   c.organization_id AS conversation_organization_id
+            FROM sms_conversation_assignment_history h
+            LEFT JOIN sms_conversations c ON c.id = h.conversation_id
+            WHERE c.id IS NULL
+            ORDER BY h.id
+            """
+        )
+        for row in sms_history_anomalies:
+            emit_reference_issues(
+                record_type="sms_conversation_assignment_history",
+                record_id=str(row["record_id"]),
+                organization_id=None,
+                missing=[
+                    {
+                        "reference": "conversation",
+                        "parent_id": row["conversation_id"],
+                        "role": "sms_assignment_history_reference",
+                    }
+                ],
+                priority="medium",
+            )
+        collector.record_totals["sms_conversation_assignment_history"] = int(
+            sms_history_stats["total_rows"]
+        )
+        collector.preserve(
+            "G",
+            "sms_conversation_assignment_history",
+            "G_PRESERVE_SMS_CONVERSATION_ASSIGNMENT_HISTORY",
+            int(sms_history_stats["total_rows"]),
+        )
+        await collect_operator_anomalies(
+            record_type="sms_conversation_assignment_history",
+            table="sms_conversation_assignment_history",
+            org_expr="c.organization_id",
+            columns=(
+                "previous_operator_id",
+                "new_operator_id",
+                "assigned_by_operator_id",
+            ),
+            role_by_column={
+                "previous_operator_id": "historical_assignment_reference",
+                "new_operator_id": "historical_assignment_reference",
+                "assigned_by_operator_id": "historical_recording_actor",
+            },
+            join_sql="JOIN sms_conversations c ON c.id = t.conversation_id",
+            priority="low",
+        )
+        extended_coverage["sms_conversation_assignment_history"] = {
+            "total_rows": int(sms_history_stats["total_rows"]),
+            "conversation_count": int(sms_history_stats["conversation_count"]),
+            "historical_assignees_are_not_current_owners": True,
+        }
+        extended_coverage["historical_actor_semantics"] = {
+            "recording_actors_are_not_responsible_owners": True,
+            "historical_assignment_references_are_not_current_responsibility": True,
+            "automatic_attribution_or_history_rewrite_proposed": False,
+        }
+
         # Preserved shared/record summaries.
         collector.intentional_shared["counts"] = {
             "shared_system_lists": len(shared_system_list_ids),
@@ -5093,12 +8539,14 @@ async def build_reconciliation_manifest(
             "target": {
                 **(target_metadata or _safe_target_metadata()),
                 "migration_head": int(migration_head or 0),
+                "schema_compatibility": schema_compatibility,
                 "fingerprint": fingerprint,
             },
             "excluded_scopes": collector.excluded_scopes,
             "record_totals": dict(sorted(collector.record_totals.items())),
             "intentional_shared": collector.intentional_shared,
             "preserved": dict(sorted(collector.preserved.items())),
+            "extended_coverage": collector.extended_coverage,
             "dialing_provenance": {
                 k: dict(sorted(v.items()))
                 for k, v in sorted(collector.dialing_provenance.items())
@@ -5151,12 +8599,21 @@ async def build_reconciliation_manifest(
 
 def render_summary(manifest: dict[str, Any]) -> str:
     lines: list[str] = []
-    lines.append("Phase 5F.1B.5 Reconciliation Audit (READ-ONLY)")
+    lines.append("Phase 5F.1B.6 Reconciliation Audit (READ-ONLY)")
     lines.append("=" * 58)
     target = manifest.get("target", {})
     lines.append(f"mode: {manifest.get('mode')} (read_only={manifest.get('read_only')})")
     lines.append(f"target: {target.get('app_env')} / {target.get('host')}:{target.get('port')} / {target.get('database')}")
     lines.append(f"migration head: {target.get('migration_head')}")
+    schema_compat = target.get("schema_compatibility") or {}
+    if schema_compat:
+        lines.append(
+            "schema compatibility: "
+            f"required_head={schema_compat.get('required_migration_head')} "
+            f"deployed_head={schema_compat.get('deployed_migration_head')} "
+            f"tables_checked={schema_compat.get('tables_checked')} "
+            f"columns_checked={schema_compat.get('columns_checked')}"
+        )
     fingerprint = target.get("fingerprint", {})
     lines.append(f"database fingerprint: {fingerprint.get('combined_sha256')}")
     lines.append(f"manifest checksum: {manifest.get('manifest_checksum')}")
@@ -5178,6 +8635,19 @@ def render_summary(manifest: dict[str, Any]) -> str:
         f"system_lists={shared.get('shared_system_lists', 0)}, "
         f"confirmed_public_buyers={shared.get('confirmed_public_buyers', 0)}"
     )
+    extended = manifest.get("extended_coverage", {})
+    if extended:
+        lines.append(
+            "Extended preservation/reference coverage: "
+            f"report_subscriptions={extended.get('report_subscriptions', {}).get('total_rows', 0)}, "
+            f"suppressions={extended.get('communication_governance', {}).get('suppressions', {}).get('total_rows', 0)}, "
+            f"consents={extended.get('communication_governance', {}).get('consents', {}).get('total_rows', 0)}, "
+            f"deal_receipts={extended.get('deal_records', {}).get('deal_receipts', {}).get('total_rows', 0)}, "
+            f"expenses={extended.get('deal_records', {}).get('expense_items', {}).get('total_rows', 0)}, "
+            f"reschedule_history={extended.get('event_reschedule_history', {}).get('total_rows', 0)}, "
+            f"obligation_events={extended.get('communication_obligation_events', {}).get('total_rows', 0)}, "
+            f"sms_assignment_history={extended.get('sms_conversation_assignment_history', {}).get('total_rows', 0)}"
+        )
     lines.append(
         f"Proposals: {len(manifest.get('proposals', []))} "
         "(all require management approval; nothing applied)"
@@ -5207,7 +8677,7 @@ def render_summary(manifest: dict[str, Any]) -> str:
 def render_worklist_markdown(manifest: dict[str, Any]) -> str:
     review = manifest.get("management_review", {})
     lines = [
-        "# Phase 5F.1B.5 Management Review Worklist",
+        "# Phase 5F.1B.6 Management Review Worklist",
         "",
         f"- Mode: `{manifest.get('mode')}` (database-enforced read-only)",
         f"- Manifest checksum: `{manifest.get('manifest_checksum')}`",
@@ -5244,10 +8714,45 @@ async def run_cli(
         return 2
     assert_safe_database_environment("read")
     metadata = _safe_target_metadata()
-    async with get_db_context(operation="read") as conn:
-        manifest = await build_reconciliation_manifest(
-            conn, mode=mode, target_metadata=metadata
+    try:
+        async with get_db_context(operation="read") as conn:
+            manifest = await build_reconciliation_manifest(
+                conn, mode=mode, target_metadata=metadata
+            )
+    except SchemaCompatibilityError as exc:
+        print(f"phase5f_reconciliation_audit: {exc}", file=sys.stderr)
+        return 3
+    except asyncpg.PostgresConnectionError as exc:
+        print(
+            "phase5f_reconciliation_audit: database connection failed "
+            f"({type(exc).__name__}); raw connection details suppressed.",
+            file=sys.stderr,
         )
+        return 4
+    except asyncpg.PostgresError as exc:
+        sqlstate = str(getattr(exc, "sqlstate", "") or "unknown")
+        if len(sqlstate) != 5 or not sqlstate.isalnum():
+            sqlstate = "unknown"
+        print(
+            "phase5f_reconciliation_audit: database error "
+            f"(type={type(exc).__name__}, sqlstate={sqlstate}); raw error text suppressed.",
+            file=sys.stderr,
+        )
+        return 4
+    except (OSError, TimeoutError) as exc:
+        print(
+            "phase5f_reconciliation_audit: io/timeout failure "
+            f"({type(exc).__name__}); raw details suppressed.",
+            file=sys.stderr,
+        )
+        return 4
+    except Exception as exc:
+        print(
+            "phase5f_reconciliation_audit: audit failed "
+            f"({type(exc).__name__}); raw details suppressed.",
+            file=sys.stderr,
+        )
+        return 4
     if print_json:
         print(json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=True))
     else:
@@ -5296,9 +8801,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    return asyncio.run(
-        run_cli(mode=args.mode, output_dir=args.output_dir, print_json=args.json)
-    )
+    try:
+        return asyncio.run(
+            run_cli(mode=args.mode, output_dir=args.output_dir, print_json=args.json)
+        )
+    except Exception as exc:
+        print(
+            "phase5f_reconciliation_audit: failed "
+            f"({type(exc).__name__}); raw details suppressed.",
+            file=sys.stderr,
+        )
+        return 4
 
 
 if __name__ == "__main__":
