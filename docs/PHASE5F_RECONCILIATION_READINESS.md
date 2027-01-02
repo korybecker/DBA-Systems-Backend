@@ -106,6 +106,17 @@ read-only audit against that isolated copy to preview findings and compatibility
 Any production migration remains a separate, approved, change-controlled action
 outside the audit; development sessions never access production.
 
+The exact Windows procedure for the manual production backup from Supabase,
+restoring into the isolated `prod_rehearsal_test` environment, running the
+migration-only rehearsal runner (`scripts/phase5f_rehearsal_migrate.py`), and
+running the existing audit is in `docs/PHASE5F_BACKUP_AND_REHEARSAL.md`.
+Production is Supabase Free tier: provider-managed backups/PITR are **not**
+assumed. Manual verified backups (SHA-256 + tested isolated restore) are
+mandatory. The initial management worklist should come from the isolated
+production-copy audit; later production findings must be compared against that
+worklist, and decisions bound to a stale manifest/fingerprint must be
+invalidated and re-reviewed.
+
 ---
 
 ## 2. Management decision-manifest contract (version 1)
@@ -225,18 +236,29 @@ production provider or cryptographic product.
 ## 3. Production runbook (required sequence)
 
 The following sequence is mandatory before any production reconciliation or
-organization schema-hardening write. Provider selection, backup/PITR tooling,
-operators, approval systems, and findings are intentionally not assumed here.
+organization schema-hardening write. Production is Supabase Free tier with
+manual verified backups (no assumed provider backups/PITR);
+see `docs/PHASE5F_BACKUP_AND_REHEARSAL.md`. Operators, approval systems, and
+findings are intentionally not assumed here.
 
-1. **Authorized read-only production audit.**
-   Run the read-only reconciliation audit against the explicitly authorized
-   production target in a database-enforced read-only session/role. Confirm the
-   fail-closed schema compatibility preflight passes (deployed migration head
-   >= 123 and required tables/columns present; see section 1.1 for identifying
-   the deployed schema and rehearsing migrations on an isolated restored copy if
-   needed). Archive the immutable audit manifest, checksum, target database
-   fingerprint, migration head, schema compatibility result, and execution
-   metadata.
+1. **Isolated production-copy audit, then authorized production read-only
+   audit.**
+   Follow `docs/PHASE5F_BACKUP_AND_REHEARSAL.md`: create a manual verified
+   backup of the production application database (Supabase Free tier has no
+   assumed provider backups/PITR), restore it into the isolated
+   `prod_rehearsal_test` environment, rehearse migrations through head 123 with
+   `scripts/phase5f_rehearsal_migrate.py`, and run the read-only reconciliation
+   audit on that isolated copy to produce the initial management worklist.
+   After production has separately reached head 123 through an approved
+   deployment, run the read-only reconciliation audit against the explicitly
+   authorized production target in a database-enforced read-only session/role.
+   Confirm the fail-closed schema compatibility preflight passes (deployed
+   migration head >= 123 and required tables/columns present; see section 1.1).
+   Archive the immutable audit manifest, checksum, target database fingerprint,
+   migration head, schema compatibility result, and execution metadata. Compare
+   production findings with the isolated-copy worklist: if the fingerprint,
+   checksum, migration head, or records differ, invalidate stale decisions and
+   re-review changed/new items before reconciliation.
 2. **Independent review of findings.**
    Independent reviewers examine the audit artifact, preservation counts,
    proposals, ambiguities, redaction properties, and any operational caveats.
@@ -247,10 +269,16 @@ operators, approval systems, and findings are intentionally not assumed here.
    checksum, target fingerprint, migration head, and individual item IDs.
    Apply the blocking rules and independently verify reviewer authority and
    approval authentication per section 2.3 before any write planning.
-4. **Backup/PITR restore rehearsal before reconciliation writes.**
-   Perform a backup/point-in-time-recovery restore rehearsal appropriate to the
-   actual production environment and prove the restore path, integrity,
-   retention, and recovery time before any production write is authorized.
+4. **Manual verified backup and restore rehearsal before reconciliation writes.**
+   Supabase Free tier does not provide assumed provider-managed backups/PITR.
+   Produce a manual verified application-database backup (SHA-256 + TOC +
+   manifest) outside Git/cloud-synced storage, and prove restore into the
+   isolated rehearsal environment per `docs/PHASE5F_BACKUP_AND_REHEARSAL.md`.
+   Document the restore path, integrity verification, retention (including at
+   least two verified backups), and measured recovery time before any
+   production write is authorized. The application database backup is not a
+   complete disaster-recovery backup; R2 objects and provider/secrets state
+   require separate treatment.
 5. **Controlled apply/revert tooling designed against actual findings.**
    Design and independently review controlled, reversible apply/revert tooling
    against the actual approved findings and decision manifest. Do not implement
@@ -276,18 +304,60 @@ operators, approval systems, and findings are intentionally not assumed here.
    apply/revert validation, approval window, and post-change verification. Do
    not bundle schema hardening into reconciliation writes.
 
+### 3.1 Rollout, deployment, and maintenance safeguards
+
+- **Feature flags alone do not neutralize unflagged Phase 5F behavior changes.**
+  `PHASE4_ENABLED`, `PHASE5D_ENABLED`, and `PHASE5E_ENABLED` default off, but
+  the stacked Phase 5F code also contains unflagged authorization,
+  organization-cleanup, ingest-scope, governance, audit-readiness, and startup
+  migration behavior. Merging backend code to `main` triggers a Render deploy
+  whose startup runs `init_database()` and applies migrations to production;
+  the merge is therefore a production behavior and schema change even with
+  feature flags off. Do not merge the stack to `main` until the isolated
+  rehearsal, restore rehearsal, and approved production window are complete.
+- **Intermediate stacked PR merges must not trigger unintended production
+  deployments.** Render and Vercel deploy from `main`. Keep stacked PRs based
+  on prior feature branches and do not retarget/merge intermediate PRs into
+  `main`. Verify `main` protection and deployment settings before integration,
+  and either merge the verified stack in one approved window or explicitly
+  coordinate/disable automatic production deployment during integration. Never
+  push directly to `main`.
+- **Initial worklist and stale-decision handling.** The initial management
+  worklist comes from the isolated production-copy audit. Compare later
+  production findings against it by manifest checksum, target fingerprint,
+  migration head, record IDs, issue codes, and counts. Decisions bound to a
+  differing manifest/fingerprint or to changed/removed/new records are stale
+  and must be invalidated and re-reviewed; never apply a decision manifest
+  bound to one database state against another.
+- **Maintenance windows must not lose inbound activity.** A write-freeze or
+  reconciliation window must account for Twilio inbound SMS/status webhooks,
+  bookmarklet `/api/webhook/ingest`, Documenso callbacks/webhooks,
+  Meta/Facebook lead webhooks, scheduled email reports, overdue callback/SMS
+  response workers, and UI writes. Document provider retry/redelivery behavior,
+  notify staff to avoid bookmarklet submissions, deliberately pause reports and
+  workers, capture/reconcile missed callbacks after the window, and design/test
+  a concrete drain/capture/replay mechanism for every inbound channel before
+  production reconciliation. Take a fresh production audit/fingerprint
+  immediately before applying approved reconciliation and abort on drift.
+
 ---
 
 ## 4. Remaining limitations and review boundary
 
-- This phase stops after 5F.1B.6 for independent review.
-- No production access, production read-only audit run, production findings,
-  reconciliation writes, ownership assignments, owner designations, apply/revert
-  execution, migrations, frontend changes, PR merges, or deployments were
-  performed.
+- This review boundary covers 5F.1B.6 plus the 5F.1B.7 backup/rehearsal
+  preparation (`PHASE5F_BACKUP_AND_REHEARSAL.md`); the backup/rehearsal tooling
+  has been validated only against disposable synthetic databases.
+- No production access, production backup, production read-only audit run,
+  production findings, reconciliation writes, ownership assignments, owner
+  designations, apply/revert execution, production migrations, frontend
+  changes, PR merges, or deployments were performed.
 - The read-only audit reports integrity and preservation findings; it does not
   resolve ambiguities, rewrite mismatched parent references, or fabricate
   historical attribution. Parent-reference inconsistencies are reported without
   modifying records and without migrating production schemas.
-- Decision-manifest validation/verification tooling, backup/PITR rehearsal, and
-  apply/revert tooling remain future gated work designed against actual findings.
+- Decision-manifest validation/verification tooling, production restore of the
+  actual backup, apply/revert tooling, and schema hardening remain future gated
+  work designed against actual findings.
+- The migration-only rehearsal runner reuses canonical migrations and
+  system-list seeding only; it deliberately does not start the application, run
+  QA/demo seeds, run SMS backfills, or start workers.

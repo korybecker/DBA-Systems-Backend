@@ -1,5 +1,49 @@
 # Phase 5F - Progress
 
+## Phase 5F.1B.7 - Production Backup and Isolated Migration Rehearsal Preparation
+
+Status: bounded preparation checkpoint on backend draft PR #121 (`feat/phase5f-reconciliation-audit-readiness`, baseline `a200205366a4130aeadb7e351b85e2857547beb2`); migration head remains **123** (no migrations added); no production access, production backup, production migration, deployment, merge, or production reconciliation was performed. Frontend, `dba_postgres_test`, QA data, `.env.test`, and development services were left unchanged.
+
+### Implemented
+
+1. **Backup/restore runbook (`docs/PHASE5F_BACKUP_AND_REHEARSAL.md`).**
+   - Exact Windows PowerShell steps and Supabase dashboard navigation (PostgreSQL version, Backups observation, SQL Editor metadata queries, Session pooler/direct connection fields, password handling, network restrictions) for a manual `public`-schema custom-format `pg_dump` with `--no-owner --no-privileges`, TOC generation, SHA-256, manifest, encrypted local storage, and ACL restrictions.
+   - Explicit application-database vs disaster-recovery boundary: Supabase managed schemas/Storage/Auth/realtime/Vault/roles, R2 objects, provider state/secrets (Twilio, Resend, Documenso, Meta/Facebook, Render, Vercel, GitHub Actions) are not in the database dump and require separate treatment.
+   - Restore, integrity-verification, local failure recovery, and production recovery outline (RPO = last verified manual dump; no assumed Supabase Free provider backups/PITR).
+2. **Isolated rehearsal environment (`scripts/phase5f_rehearsal.ps1`, `scripts/phase5f_rehearsal_proxy.pl`).**
+   - Provisions separate container `dba_prod_rehearsal_test`, volume `dba_prod_rehearsal_test_pgdata`, database `prod_rehearsal_test`, dedicated port `55432`, local random credentials in gitignored ACL-restricted `backend/.env.rehearsal`, and isolated networks. Never touches `dba_postgres_test` (refuses port 5432 and non-`*_rehearsal_test` names).
+   - Database container is attached only to the internal-only Docker network `dba_prod_rehearsal_test_net` (outbound blocked). A stateless localhost-only TCP proxy (`phase5f_rehearsal_proxy.pl`, no credentials/data) exposes the DB on `127.0.0.1:55432` because Docker Desktop internal networks cannot publish host ports directly.
+   - `setup`, `status`, `start`, `stop`, `verify`, `restore`, `teardown` (with `-PurgeVolume`). Restore enforces SHA-256 and expected source migration head, restores with `--single-transaction --exit-on-error --no-owner --no-privileges`, and writes `restore_report.json` with verified checksum and object/migration counts.
+3. **Migration-only rehearsal runner (`scripts/phase5f_rehearsal_migrate.py`).**
+   - Reuses canonical `db.connection.init_database()` (baseline DDL, unapplied migrations, canonical system-list insert) without starting the app, running QA/demo seeds, SMS backfills, or workers.
+   - Fail-closed target guard: `APP_ENV=test`, loopback host, explicit non-5432 port, `*_rehearsal_test` database, `DB_SSL=disable`, no production write flag; env file must be separate from `.env`/`.env.test` and only `APP_ENV`/`DATABASE_URL`/`DB_SSL` are read; `DOTENV_FILE` forced to an empty temp file; provider env vars scrubbed.
+   - Writes `migration_rehearsal_report.json` (initial/final/expected head, applied migrations, duration, before/after schema object and extension counts, reused audit schema-compatibility preflight, system-list presence, sanitized errors). `--run-audit` runs the existing read-only reconciliation audit in a minimal safe subprocess environment and records exit code/manifest checksum/counts.
+4. **Rollout safeguards.** Documented in `PHASE5F_RECONCILIATION_READINESS.md` section 3.1 and the backup/rehearsal runbook: feature flags do not neutralize unflagged Phase 5F behavior/migration-on-merge changes; intermediate stacked PR merges must not trigger unintended production deployments; initial worklist comes from the isolated production-copy audit and later production findings must invalidate/re-review stale decisions; maintenance windows must preserve inbound activity from Twilio webhooks, bookmarklet ingest, Documenso callbacks, Meta/Facebook webhooks, scheduled reports, workers, and UI writes.
+
+### Verification (synthetic only)
+
+- Targeted unit tests: `pytest test_phase5f_rehearsal_migrate.py -q` -> **25 passed**.
+- Synthetic upgrade rehearsal (`synthetic_rehearsal_test` at head 121): initial 121 -> final 123, applied 122/123, schema compatibility true (51 tables / 1049 columns), system lists 23/23, status passed, audit exit 0 with manifest checksum; fresh empty -> 123 applied 123 passed; idempotent 123 -> 123 applied 0 passed; production-looking target refused with exit code 2 before any connection.
+- Synthetic dump/restore: SHA-256 verified, restored head 123 and object counts (143 tables, 675 indexes, 1677 constraints, 1 sequence, 3 triggers, 5 functions) matched source; checksum mismatch refused; verify report written.
+- Isolation verified: `Internal=true` for DB network, outbound TCP/DNS blocked inside DB container, host connection succeeded only through the loopback proxy.
+- Disposable synthetic databases/dumps removed afterward; `prod_rehearsal_test` left empty for the approved production-copy restore. No production credentials/data, no production connection, no frontend/QA/dev-stack changes.
+
+### Changed files
+
+- `backend/scripts/phase5f_rehearsal.ps1`
+- `backend/scripts/phase5f_rehearsal_proxy.pl`
+- `backend/scripts/phase5f_rehearsal_migrate.py`
+- `backend/test_phase5f_rehearsal_migrate.py`
+- `backend/docs/PHASE5F_BACKUP_AND_REHEARSAL.md`
+- `backend/docs/PHASE5F_RECONCILIATION_READINESS.md`
+- `backend/docs/PHASE5F_PROGRESS.md`
+
+### Remaining limitations
+
+- Production backup has not been taken; production has not been restored/migrated. The isolated rehearsal procedure is ready and synthetically verified only.
+- Apply/revert reconciliation tooling, decision-manifest tooling, and schema hardening remain future gated work.
+- Maintenance-window drain/capture/replay for inbound webhooks must be designed and tested before production reconciliation.
+
 ## Phase 5F.1B.6 — Reconciliation Audit Integrity Correction Pass
 
 Status: bounded integrity correction on backend draft PR #121 (`feat/phase5f-reconciliation-audit-readiness`, base `feat/phase5f-organization-cleanup`) from baseline `1536b296b53b6ddea510921da572f2fd6a42d423`; migration head remains **123** (no migrations added); no frontend changes, generic apply/revert tooling, production access, ownership assignments, merges, or deployments. PR remains draft/open for independent review.
