@@ -1,5 +1,119 @@
 # Phase 5F - Progress
 
+## Phase 5F.1B.5 - Training Isolation and Legacy Data Reconciliation Audit Tooling
+
+Status: implemented and ready for independent review on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120; approved backend baseline `6ed19ec9cec0bee309bee2a10a1797bdf8d184fa`, frontend PR #121 unchanged at `262a4b7d9ae3b8e96d28142469d4bffefdec1c48`); migration head remains **123** (no migrations added); both PRs open/unmerged; no production access, reconciliation writes, ownership assignments, system-owner designations, merges, redeploys, or subsequent-phase work.
+
+### Confirmed findings
+
+1. **Training shared-pool authorization gap (confirmed).**
+   - Training-context identities resolve to a per-employee sandbox organization (`training-sandbox-{operator_id}`). The canonical shared-record SQL predicate in `core/demo.py` excluded only `org-demo-sandbox` from `organization_id IS NULL` visibility, so a training sandbox caller could still list/read/modify shared public-pool buyers, and could reach shared system lists through legacy NULL-org list predicates.
+   - Additional hardcoded shared-list predicates in `buyers/service.py` and `leads/service.py` repeated the demo-only exclusion, and `lists/memberships.py` allowed attaching memberships to a shared NULL-org list for any organization.
+   - Legitimate organization visibility of the shared buyer pool, public buyer registration/signup, demo isolation, and DBA Academy sandbox provisioning had to remain intact.
+2. **No read-only legacy reconciliation audit tooling existed.**
+   - The codebase had production-like reconciliation scripts and environment guards, but no bounded read-only CLI that classifies legacy contacts/obligations/events/deals/organization records against the approved Phase 5F.1B.5 rules, produces deterministic proposal manifests/checksums, or generates an actionable management worklist.
+
+### 1. Training isolation implementation
+
+- `core/demo.py`: `shared_org_visible(organization_id)` now returns false for both demo and training-sandbox organizations (real organizations and inherited system `None` remain true). `shared_org_visibility_sql()` now emits `organization_id = org OR (organization_id IS NULL AND org <> 'org-demo-sandbox' AND org NOT LIKE 'training-sandbox-%')`. This centrally closes the shared-buyer/campaign-list visibility gap for every service using the canonical predicate (buyer reads/writes, dialer eligibility/policy, events contact validation, etc.).
+- `buyers/service.py`: replaced the remaining hardcoded demo-only predicates in buyer listing, trash/empty-trash filtering, and target campaign lookup with the canonical helper; `record_no_answer` now also scopes its phase-3 pre-read by the canonical shared predicate so a training call cannot read shared-buyer list metadata. All buyer reads/writes remain inaccessible to training identities; shared public buyer access for real organizations is unchanged.
+- `leads/service.py`: target campaign lookup and import-status lookup now use the canonical helper, so training cannot target/read shared lists through lead import flows.
+- `prospects/service.py`: campaign-list visibility uses the canonical helper (training/demo excluded from shared lists; real organizations retain shared system-list visibility).
+- `lists/service.py`: `_check_tenant_scope` now rejects shared (NULL-org) lists for demo and training organizations with the standard not-found behavior (no existence leak), while real organizations can still access shared system lists.
+- `lists/memberships.py`: `add_membership` refuses to attach any membership to a shared NULL-org list for demo/training organizations (in addition to existing cross-org refusal). Training can still create/use its own sandbox lists and contacts.
+- `lists/membership_router.py`: durable campaign listing now uses the canonical shared predicate; live company campaign membership listing remains scoped to legitimate organizations.
+- **Academy compatibility preserved:** DBA Academy exercises already use per-sandbox `campaign_lists` equivalents (`db/training_seed.py::SANDBOX_LISTS`, owned by the training sandbox organization), not live shared system-list rows or company memberships. The existing sandbox snapshot/metadata path is preserved and covered by a regression asserting every required training list key is provisioned to the sandbox organization and none are NULL-org shared lists.
+- Public buyer signup (`BuyerService.create_buyer` with organization None/website registration) remains functional and creates the confirmed shared-pool buyer; regression asserts training cannot see/modify it while a real company still can.
+
+### 2. Read-only reconciliation audit tooling
+
+New CLI: `backend/scripts/phase5f_reconciliation_audit.py`.
+
+- **Safety and modes**
+  - Uses the shared `db.environment.assert_safe_database_environment("read")` guard and `get_db_context(operation="read")`.
+  - Both `--mode audit` (full classification/report/worklist) and `--mode dry-run` (proposal-manifest review) open one PostgreSQL `REPEATABLE READ READ ONLY` transaction and verify `SHOW transaction_read_only = on` before any query. Writes inside the audit scope fail at the database engine with SQLSTATE `25006` (read-only transaction), so read-only enforcement is database-enforced rather than convention-based.
+  - Loads `DOTENV_FILE` when explicitly set (otherwise the existing local `.env` convention); refuses to bypass the environment guard. No apply/revert/mutation mode exists.
+- **Deterministic manifest**
+  - Sorted canonical JSON with `schema_version`, `tool`, `mode`, `read_only`, `rule_catalog`, `target` (`app_env`, safe host/port/db, `migration_head`, per-table + combined database fingerprint), `excluded_scopes` (demo/training organizations), `record_totals`, `intentional_shared`, `preserved`, `dialing_provenance`, `cold_inventory`, `counts` (`by_record_type`, `by_category`, `by_discrepancy`), `proposals`, `ambiguities`, `management_review` (worklist), and `manifest_checksum` (`sha256` of canonical manifest excluding the checksum field).
+  - Database fingerprint: per-table row count + deterministic hash of every row (`MD5(t::text)` 60-bit sums) for 31 audited tables, combined with SHA-256. No wall-clock timestamps are included in the manifest/checksum.
+- **Classification rules implemented**
+  - **A — Untouched contacts and ordinary dialing inventory:** preserved unchanged; counts split untouched vs ordinary dialing inventory; list provenance counts (`list_id` or unassigned) and preserved eligibility fields recorded; no proposals.
+  - **B — No Answer:** preserved historical attempts, retry policy/state (`no_answer_count`, No Answer lists, work-state attempt evidence) with evidence counts; never proposed for deletion/alteration.
+  - **C — Nurture, Active Relationships, Dormant:** identifies missing ownership and conflicting attribution. Explicit `relationship_ownership_history` ledger rows (valid active same-org operator, non-release action) can support a management-approval proposal to restore owner; missing/invalid/foreign-owner conflicts, same-timestamp ledger conflicts, or absent ledgers produce actionable management-review ambiguities. Activity, notes, list membership, and acquisition credit are never used to fabricate ownership.
+  - **D — Callbacks, Texted Back and other outstanding obligations:** open callbacks/message-response obligations and pending SMS commitments are preserved (state/deadline/contact/responsibility evidence); contacts with open obligations or callback/texted-back legacy work-state lists are explicitly excluded from cold inventory. Missing responsibility on open obligations is a high-priority worklist ambiguity; no obligation is proposed for closing/reassignment.
+  - **E — Active opportunities and deals:** seller-track active opportunities (non-agent leads) are checked for acquisition responsibility: explicit valid `assigned_representative_id` (migration 113 seller semantics) or explicit opportunity-responsibility history can support a proposal; missing/external credit, reassignment-required flags, or pending handoffs become ambiguities/worklist items. Agent-linked opportunities are preserved with agent-linked semantics (no auto-created/acquisition-owner proposal). Active deals are checked separately for `dispositions` and `transaction_coordination` responsibility, with pending handoffs preserved and explicit responsibility ledger proposals when valid; each missing department is reported independently.
+  - **F — Calendar events and follow-ups:** event scheduling/status/completion evidence and assignment history counts preserved; pending events missing assignee are flagged; valid latest explicit assignment-history entry can support an assignee restoration proposal; invalid/cross-org assignees are flagged as conflicts.
+  - **G — Legacy organization records:** classifies intentional shared records (shared system lists, confirmed public signups: `source='public_form'` + `acquisition_method='website_registration'` + no acquisition operator + no origin lead), ambiguous/unexplained NULL-organization records, orphaned organization references (for 27 audited org-bearing tables), orphaned contact/membership/deal references, cross-organization inconsistencies (events, contacts, memberships, call logs, documents, SMS, obligations, allocations, deals/departments/handoffs/history), and unapproved organizations (with operator/contact counts). Deterministic organization derivation proposals are emitted only when an authoritative parent (linked contact/list/deal/event) is consistent; no blanket default-organization assignment occurs, and ambiguous/missing evidence is routed to management review.
+- **Proposals and worklist**
+  - Each proposal carries stable `proposal_id`, rule, category, record type/id/display name/org, field/current/proposed value, sorted evidence, reason, and `requires_management_approval: true`.
+  - Each ambiguity carries stable `ambiguity_id`, classification, priority, sorted actionable reasons, structured evidence, and suggested action. `management_review.worklist` merges ambiguities and proposal reviews sorted by priority/category/record with record IDs/names/org/issue/reasons/action so owners need not search the CRM manually.
+
+### 3. Management review process and production runbook
+
+**Management review of unresolved records (business owners + operations lead):**
+
+1. Run the local/staging read-only audit, verify target fingerprint + migration head + manifest checksum, and approve a review assignment per worklist item. Treat the manifest/worklist as the record of record IDs, displayed names, organization, issue category, evidence summary, and next action.
+2. **Agent/buyer relationship ownership:** reviewers verify ownership against source relationship/assignment records or direct employee confirmation. Explicit ledger restoration proposals are approved/rejected individually; conflicts (inactive/missing/cross-org owner, ledger/current mismatch) require a written ownership decision. Never use call activity, notes, list membership, acquisition credit, or performance metrics as ownership evidence.
+3. **Active opportunity/deal responsibility:** confirm acquisition responsibility for seller-track opportunities separately from disposition and transaction-coordination responsibility on active deals. Preserve agent-linked opportunity semantics, pending handoffs, pricing/financial fields, and existing responsibility history; assign missing responsibilities through the normal authorized workflow after approval.
+4. **Unassigned commitments and calendar events:** preserve callback/texted-back/SMS deadlines, retry policy, work-state evidence, event times, assignment history, and completion evidence. Assign a responsible operator before any inventory cleanup; outstanding obligations stay excluded from cold inventory until resolved normally.
+5. **Organization and shared-pool ambiguities:** confirm intentional shared records (confirmed public buyer signups, shared system lists) and preserve them. For unexplained NULL-org records, orphans, cross-org inconsistencies, and unapproved organizations, reviewers trace source evidence and decide retention/repair/isolation per record class; no blanket assignment to the default organization is permitted. Management decisions are recorded against manifest record IDs/proposal IDs before any future reconciliation.
+
+**Subsequent production audit, approval, controlled reconciliation, validation, recovery and rollout sequence (not yet executed):**
+
+1. **Read-only production audit:** authorized operator runs `phase5f_reconciliation_audit.py --mode audit --output-dir <out>` against production with explicit production environment configuration (never a developer `.env`), read-only credentials/transaction. Archive the manifest, fingerprint, checksum, summary, and worklist. Confirm `read_only=true`, migration head, and no unexpected excludes.
+2. **Management disposition and approval:** business owners review the worklist and proposal manifest, resolve ambiguities, and sign off an explicit approved reconciliation scope (proposal IDs, record IDs, exceptions). No production data is changed during this step.
+3. **Pre-change safety:** verify a current backup/PITR restore point and perform a restore rehearsal for the target database; record the pre-change database fingerprint; schedule a write freeze/controlled window and rollback authority.
+4. **Controlled reconciliation (future separate checkpoint):** only after independent review of the production audit findings and approval, build/verify narrowly scoped apply and revert tooling (not built in this checkpoint) that binds to the approved manifest/checksum, re-verifies the target fingerprint before writing, applies only approved proposal IDs in idempotent batches with audit logging, and never performs blanket ownership/contribution/financial/performance attribution. No new management UI is built yet; requirements are to be finalized after the production read-only audit establishes actual needs.
+5. **Post-reconciliation validation:** compare table counts/fingerprints against expected deltas, verify preserved invariants (no-answer attempts/work state, open obligations/deadlines, event scheduling/assignment history/completion evidence, agent-linked opportunity semantics, intentional shared records, financial/deal history, training/demo isolation), run targeted application smoke checks, and confirm no unapproved writes.
+6. **Recovery and rollout:** if validation fails, stop rollout, restore from verified PITR/backup or the approved revert manifest, confirm fingerprint restoration, and reopen management review. On success, roll out in monitored stages with explicit owner communication, follow-up audit, and documentation of accepted residual limitations.
+
+**Outstanding pre-production requirements:** production read-only audit execution and independent review of its actual findings; signed management decisions for ambiguities/proposals; verified production backup/PITR restore rehearsal; approved apply/revert tooling designed against the audit results (with manifest binding/checksum enforcement, audit logging, and rollback); validation/invariant runbook sign-off; no production credentials or writes in development. No apply/revert tooling or management UI was added in 5F.1B.5.
+
+### Changed files
+
+Production:
+- `backend/core/demo.py`
+- `backend/buyers/service.py`
+- `backend/leads/service.py`
+- `backend/prospects/service.py`
+- `backend/lists/service.py`
+- `backend/lists/memberships.py`
+- `backend/lists/membership_router.py`
+- `backend/scripts/phase5f_reconciliation_audit.py` (new read-only CLI)
+
+Tests:
+- `backend/test_phase5f_training_isolation_db.py` (new targeted real-PostgreSQL regressions)
+- `backend/test_phase5f_reconciliation_audit.py` (new targeted reconciliation/read-only/determinism regressions)
+
+Docs:
+- `backend/docs/PHASE5F_PROGRESS.md` (this section)
+
+### Targeted verification (local)
+
+- Local `testdb` safely upgraded from migration **120 to 123** with `init_database()` (additive migrations only); existing QA data preserved; no `.env.test`, feature-flag, mocked-integration, or QA seed changes. Post-upgrade head `123`; representative QA row counts preserved (`organizations=564`, `operators=1809`, `leads=456`, `agents=937`, `buyers=1885`, `events=326`, `campaign_lists=567`, `campaign_memberships=2611`, `deals=13`, `communication_obligations=161`).
+- New training isolation suite `test_phase5f_training_isolation_db.py` — **4 passed** against real PostgreSQL: training cannot list/read/update/delete/record-no-answer/move shared public-pool or other-company buyers while legitimate company access and public buyer signup still work; training/demo cannot claim shared/foreign lists; training cannot attach memberships to shared or live company campaign lists while sandbox lists and company memberships work; Academy sandbox provisioning retains all required training-list equivalents scoped to the sandbox org with zero shared NULL-org lists.
+- New reconciliation suite `test_phase5f_reconciliation_audit.py` — **3 passed** against real PostgreSQL: database-enforced read-only rejection with SQLSTATE `25006`, unchanged database/table fingerprints, deterministic audit/dry-run manifests and checksum validation, intentional shared public buyer/system preservation, ambiguous NULL-org reporting without default-org assignment, explicit-ledger ownership proposals, no fabricated ownership from acquisition credit/notes/activity, conflicting attribution detection, outstanding obligation preservation/exclusion from cold inventory, active opportunity/deal responsibility detection, event responsibility proposals/ambiguities, cross-org event/membership detection, membership org derivation proposal, unapproved organization reporting, actionable worklist, and fixture cleanup.
+- Focused existing regression selection (`test_demo_account.py`, `test_academy.py`, `test_list_claims.py`, `test_list_creation.py`, `test_environment_guard.py`) plus the two new suites: **92 passed**.
+- Local CLI runs (`--mode audit`) produced deterministic manifest checksums (two consecutive runs identical) and an actionable worklist; dry-run exercises the same read-only enforced path.
+- Focused Semgrep scan on changed production files: `scripts/phase5f_reconciliation_audit.py` **0 findings**; other changed files show only pre-existing heuristic dynamic-SQL/placeholder-in-string warnings on unchanged lines (`lists/membership_router.py:244`, `lists/service.py:192`, `lists/service.py:422`) — no new findings introduced.
+- Full local suites, repository-wide scans, Playwright/browser QA, frontend changes, migrations, production access, reconciliation writes, owner assignments, system-owner designations, PR merges, redeploys, and phase 5F.1B.6+ work were intentionally not performed per instructions.
+
+### CI evidence
+
+- Backend branch `feat/phase5f-organization-cleanup`, existing draft PR #120 (stacked; not merged). Exact pushed implementation SHA and CI run are recorded in the delivery follow-up below once observed.
+- Frontend PR #121 unchanged except narrowly necessary Academy compatibility correction — none was required (Academy sandbox list equivalents already satisfy compatibility; no frontend changes).
+
+### Remaining limitations / pre-production notes
+
+- Reconciliation tooling is intentionally read-only/audit-only: no production apply/revert tooling or new management UI was built; its requirements are deferred until the production read-only audit establishes actual needs.
+- Fingerprint hashes use deterministic row-content MD5 sums (60-bit paired sums + counts); they are intended for change detection/audit evidence, not cryptographic row authentication against an active adversary.
+- Ambiguity detection is conservative and evidence-based; production results may identify additional legacy edge classes for management decisions, but the tool never assigns default org, owner, contribution credit, financial evidence, or performance attribution automatically.
+- The local testdb QA dataset contains pre-existing fixture anomalies (orphaned org references, ambiguous NULL-org records) intentionally surfaced by the audit; they were not cleaned up or modified.
+
+### Approximate elapsed time
+
+Approximately 40 minutes of implementation, local DB upgrade/testing, Semgrep verification, documentation, and CI monitoring.
+
 ## Phase 5F.1B.4 - Final Transactional and Coverage-Consistency Correction
 
 Status: bounded correction on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120) from baseline `493ab3137e124ff001b11e3b66fa8a8f29fbe95a`; frontend unchanged at `262a4b7d9ae3b8e96d28142469d4bffefdec1c48`; migration 123 unchanged (no new migration, approved coverage model preserved); both PRs open/unmerged; no production access, real communications, merge or deploy.

@@ -41,7 +41,7 @@ from core.acquisition import (
 )
 from core.address import parse_address_market
 from core.db import transaction
-from core.demo import DEMO_ORG_ID
+from core.demo import shared_org_visibility_sql
 from core.deps import has_agent_access, has_prospect_access
 from core.email import (
     AGENT_EMAIL_STATUS_UNKNOWN,
@@ -292,11 +292,11 @@ async def insert_leads_into_list(
     campaign_row = None
     if target_campaign_list_id:
         campaign_row = await conn.fetchrow(
-            """
+            f"""
             SELECT id, name, campaign_role, archived_at, list_type
             FROM campaign_lists
             WHERE id = $1 AND deleted_at IS NULL
-              AND ($2::TEXT IS NULL OR organization_id = $2 OR organization_id IS NULL)
+              AND ($2::TEXT IS NULL OR {shared_org_visibility_sql('$2')})
             """,
             target_campaign_list_id, organization_id,
         )
@@ -1863,8 +1863,7 @@ class LeadService:
         params: list = [clean_id]
         if organization_id:
             org_clause = (
-                " AND (organization_id = $2 OR (organization_id IS NULL AND "
-                f"$2 <> '{DEMO_ORG_ID}'))"
+                " AND " + shared_org_visibility_sql("$2")
             )
             params.append(organization_id)
         row = await self.db.fetchrow(

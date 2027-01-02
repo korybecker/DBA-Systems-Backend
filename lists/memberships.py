@@ -29,6 +29,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Iterable, Optional
 
+from core.demo import shared_org_visible
+
 ENTITY_TYPE_TO_LIST_TYPE = {
     "lead": "PROSPECT",
     "agent": "AGENT",
@@ -168,6 +170,10 @@ async def add_membership(
         return None
     list_org = list_row.get("organization_id")
     if list_org and organization_id and list_org != organization_id:
+        return None
+    if list_org is None and organization_id and not shared_org_visible(organization_id):
+        # Demo/training identities must never attach memberships to shared or
+        # live company campaigns.
         return None
 
     existing = await executor.fetchrow(

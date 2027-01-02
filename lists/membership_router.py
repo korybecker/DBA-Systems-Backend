@@ -21,6 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
 from core.deps import ROLE_ADMIN, get_current_user, get_db
+from core.demo import shared_org_visibility_sql
 from core.errors import problem as create_problem_detail
 from lists.memberships import (
     ENTITY_TYPE_TO_LIST_TYPE,
@@ -131,13 +132,13 @@ async def list_durable_campaigns(
     list_type = ENTITY_TYPE_TO_LIST_TYPE[entity_type]
     excluded = list(NON_MEMBERSHIP_SYSTEM_LISTS.get(entity_type, frozenset()))
     rows = await db.fetch(
-        """
+        f"""
         SELECT id, name, list_type, is_directory, auto_prune, organization_id,
                created_at
         FROM campaign_lists
         WHERE deleted_at IS NULL
           AND COALESCE(list_type, $1) = $1
-          AND ($2::TEXT IS NULL OR organization_id IS NULL OR organization_id = $2)
+          AND ($2::TEXT IS NULL OR {shared_org_visibility_sql('$2')})
           AND NOT (id = ANY($3::TEXT[]))
         ORDER BY created_at DESC, id DESC
         """,
