@@ -1,5 +1,48 @@
 # Phase 5F - Progress
 
+## Phase 5F.1B.6 — Reconciliation Audit Integrity Correction Pass
+
+Status: bounded integrity correction on backend draft PR #121 (`feat/phase5f-reconciliation-audit-readiness`, base `feat/phase5f-organization-cleanup`) from baseline `1536b296b53b6ddea510921da572f2fd6a42d423`; migration head remains **123** (no migrations added); no frontend changes, generic apply/revert tooling, production access, ownership assignments, merges, or deployments. PR remains draft/open for independent review.
+
+### Confirmed findings and dispositions
+
+1. **A — Schema compatibility preflight (confirmed, corrected).**
+   - Added a fail-closed, read-only preflight (`verify_schema_compatibility` / `evaluate_schema_compatibility`) inside the existing read-only transaction before fingerprint/full audit. It verifies `_migrations` reports a deployed migration head >= **123** and that every required audit table/column from the head-123 schema contract exists. Incompatible targets raise `SchemaCompatibilityError`, CLI exits non-zero with deployed/required heads and missing tables/columns, and target metadata records `schema_compatibility`; the audit never executes migrations.
+   - Readiness documentation now explains how to identify the deployed schema (read-only `_migrations` and `information_schema.columns` queries) and to rehearse migrations plus run the full audit against an isolated restored production copy when the deployed schema is older; no production access or migration occurred.
+
+2. **B — Fingerprint completeness (confirmed, corrected).**
+   - `deal_buyer_engagements` is now in `FINGERPRINT_TABLES`, record totals, preservation counts and extended coverage; regression asserts it is fingerprinted and that mutating it changes its table/content digest (all material audit SQL dependencies were rechecked).
+
+3. **C — Parent-reference integrity (confirmed, corrected).**
+   - Added mismatch checks for same-organization relationships: `deal_events` event lead vs deal lead; `deal_handoff_events` handoff deal/lead and deal/lead association; `deal_assignment_agreements` buyer-engagement deal/lead/buyer association (agreement buyer compared only when non-null). Findings are reported as `inconsistent_record_reference` without rewriting records; legitimate nullable/shared references (NULL buyer, shared/NULL-organization buyers, optional agreement links, nullable lead organization cross-org guard) are preserved.
+
+4. **D — Evidence aggregation (confirmed, corrected).**
+   - `Collector.add_ambiguity` now merges all distinct evidence deterministically in canonical sorted order (deduplicated; single evidence remains an object, multiple distinct documents become a sorted list) while retaining reason/priority merging. Regression covers a receipt with simultaneous lead-association and void-evidence financial inconsistencies and an agreement with simultaneous marketing-cycle and buyer-engagement reference discrepancies.
+
+5. **E — Governance classification (confirmed, corrected).**
+   - Grant statistics and designation anomalies now use the approved canonical authority SQL semantics from `governance/service.py`, exposing `outstanding_rows`, `effective_rows`, `active_rows` (= effective), `suspended_rows`, `revoked_rows`, `historical_ineffective_rows`, `legacy_unbound_designation_rows` and full `effective_status_counts`. Intentionally ineffective historical grants (legacy unbound, removed designation, suspended designation, ineligible grantor/delegate, suspended/revoked) are preserved and counted for review rather than reported as live authority or requiring historical repair; genuine missing/mismatched designation provenance remains flagged. Regressions cover effective, unbound, removed, suspended, revoked and mismatched grants.
+
+6. **F — Redaction (confirmed, corrected).**
+   - Generic orphan-organization findings now pass table context to the display-name helper; sensitive newly covered domains never fall back to names/evidence/recipient/payload fields. Fallback identifiers no longer serialize arbitrary row columns: non-ID records use a stable non-disclosing SHA-256 digest while management review retains useful record IDs. Regressions cover orphan-organization findings on suppression/governance/agreement domains, manifest secret-token checks, and direct helper checks for expense names, recipient data, evidence and payloads.
+
+### Verification (local)
+
+- `pytest test_phase5f_reconciliation_audit.py -q`: **15 passed** (11 prior + 4 new real-PostgreSQL regressions covering schema preflight fail-closed behavior, redaction helpers/fingerprint dependencies, and all C/D/E/F integrity corrections), including deterministic manifests and unchanged database fingerprints.
+- Focused Semgrep scan on modified production file `scripts/phase5f_reconciliation_audit.py`: **0 findings** (after annotated static canonical-SQL f-strings consistent with existing dynamic-SQL audit queries).
+- Only the reconciliation audit suite was run locally; full-suite/CI verification is delegated to GitHub Actions at the final pushed draft PR head.
+
+### Changed files
+
+- `backend/scripts/phase5f_reconciliation_audit.py`
+- `backend/test_phase5f_reconciliation_audit.py`
+- `backend/docs/PHASE5F_RECONCILIATION_READINESS.md`
+- `backend/docs/PHASE5F_PROGRESS.md`
+
+### Remaining material limitations
+
+- No production access, production schema migration, production audit execution, apply/revert tooling, ownership assignment, merge, or deployment was performed.
+- If production is on an older schema, migration rehearsal and full audit must occur on an isolated restored production copy under separate approval; production migration remains separate.
+
 ## Phase 5F.1B.6 — Reconciliation Audit Readiness
 
 Status: implemented and ready for independent review on a new backend draft branch stacked on `feat/phase5f-organization-cleanup`, from approved baseline `aed8017e84440e972d52359d81579a3f925a8d23` (PR #120); frontend PR #121 unchanged at `262a4b7d9ae3b8e96d28142469d4bffefdec1c48`; migration head remains **123** (no migrations added); PRs remain open/unmerged; no production access, reconciliation writes, ownership assignments, owner designations, apply/revert implementation, frontend changes, merges, or deployments.

@@ -63,11 +63,16 @@ from core.training import is_training_org, is_training_restricted  # noqa: E402
 from db.connection import get_db_context  # noqa: E402
 from db.environment import assert_safe_database_environment, resolve_app_env  # noqa: E402
 from db.system_lists import SYSTEM_LIST_IDS_SET  # noqa: E402
+from governance.service import (  # noqa: E402
+    _GRANT_EFFECTIVE_STATUS_SQL,
+    _GRANT_SELECT_SQL,
+)
 from reports.schemas import EMAIL_RE, REPORT_CATALOG  # noqa: E402
 
 MANIFEST_SCHEMA_VERSION = 2
 TOOL_NAME = "phase5f_reconciliation_audit"
 READ_ONLY_MODES = ("audit", "dry-run")
+REQUIRED_MIGRATION_HEAD = 123
 
 READ_ONLY_SQLSTATE = "25006"
 
@@ -106,6 +111,7 @@ FINGERPRINT_TABLES = (
     "deal_task_events",
     "deal_collaborators",
     "deal_assignment_agreements",
+    "deal_buyer_engagements",
     "deal_readiness_items",
     "deal_marketing_cycles",
     "lead_opportunity_responsibility_history",
@@ -122,6 +128,389 @@ FINGERPRINT_TABLES = (
     "event_reschedule_history",
     "sms_conversation_assignment_history",
 )
+
+# Schema contract verified read-only before the full audit runs. This mirrors
+# every column of the audit tables at the approved migration head (123); an
+# older or partially migrated target fails closed instead of raising mid-audit.
+REQUIRED_SCHEMA_COLUMNS: dict[str, tuple[str, ...]] = {
+    '_migrations': (
+        'version', 'name', 'applied_at',
+    ),
+    'agents': (
+        'id', 'full_name', 'phone', 'email', 'state_licensed', 'license_number',
+        'connection_status', 'last_contacted_at', 'created_at', 'updated_at', 'deleted_at',
+        'source', 'organization_id', 'list_id', 'licensed_city', 'licensed_state',
+        'do_not_contact', 'description', 'phone_key', 'no_answer_count', 'phone_secondary',
+        'phone_type', 'brokerage', 'email_status', 'is_scraped', 'owner_operator_id',
+        'notes_updated_by_operator_id', 'notes_updated_at', 'relationship_established_at',
+        'relationship_status_changed_at', 'relationship_status_reason',
+        'relationship_status_notes', 'next_check_in_at', 'last_meaningful_interaction_at',
+        'acquisition_method', 'acquisition_source', 'acquired_by_operator_id', 'acquired_at',
+        'acquisition_metadata', 'referring_operator_id', 'referring_external',
+        'assigned_caller_id', 'original_campaign_list_id',
+    ),
+    'buyer_qualification_history': (
+        'id', 'buyer_id', 'organization_id', 'actor_operator_id', 'actor_username', 'action',
+        'changes', 'summary', 'note', 'created_at',
+    ),
+    'buyers': (
+        'id', 'organization_id', 'full_name', 'phone', 'email', 'source', 'created_at',
+        'updated_at', 'deleted_at', 'do_not_contact', 'buyer_type', 'is_nationwide',
+        'facebook_url', 'email_subscribed', 'email_status_changed_at', 'phone_key',
+        'origin_lead_id', 'origin_lead_source', 'list_id', 'no_answer_count',
+        'last_contacted_at', 'assigned_caller_id', 'notes', 'mailing_address', 'mailing_city',
+        'mailing_state', 'mailing_zip', 'qualified_at', 'qualification_source',
+        'qualification_status', 'purchasing_availability', 'company_name',
+        'primary_decision_maker', 'preferred_communication_method',
+        'assigned_representative_id', 'typical_closing_timeframe', 'purchase_frequency',
+        'last_confirmed_acquisition_date', 'last_qualification_date',
+        'expected_capital_availability_date', 'proof_of_funds_status',
+        'proof_of_funds_verified_at', 'qualification_notes', 'status_reason',
+        'notes_updated_by_operator_id', 'notes_updated_at', 'relationship_status',
+        'relationship_established_at', 'relationship_status_changed_at',
+        'relationship_status_reason', 'relationship_status_notes', 'next_check_in_at',
+        'last_meaningful_interaction_at', 'acquisition_method', 'acquisition_source',
+        'acquired_by_operator_id', 'acquired_at', 'acquisition_metadata',
+        'referring_operator_id', 'referring_external', 'original_campaign_list_id',
+    ),
+    'call_logs': (
+        'id', 'call_sid', 'recording_sid', 'lead_id', 'agent_id', 'direction', 'duration',
+        'recording_url', 'disposition', 'created_at', 'operator_id', 'buyer_id',
+        'meaningful_interaction', 'organization_id', 'contact_phone', 'contact_phone_key',
+        'contact_name_snapshot', 'from_phone_key', 'to_phone_key', 'provider_status',
+        'answered_at', 'ended_at', 'initiated_by_operator_id', 'answered_by_operator_id',
+        'relationship_owner_operator_id_at_call', 'business_outcome',
+        'business_outcome_source', 'outcome_recorded_at', 'outcome_recorded_by_operator_id',
+        'context_list_id', 'recording_duration', 'inbound_handling', 'forward_reviewed_at',
+        'forward_reviewed_by_operator_id', 'runtime_routing_stage', 'inbound_primary_username',
+        'outbound_dispatch_state', 'outbound_dispatch_reservation_id',
+        'outbound_dispatch_claimed_at', 'outbound_dispatch_initiated_at',
+        'outbound_dispatch_failed_at', 'outbound_dispatch_failure_reason',
+        'outbound_dispatch_requested_at', 'outbound_dispatch_uncertain_at',
+        'outbound_dispatch_interrupted_at', 'outbound_dispatch_reconciled_at',
+        'outbound_dispatch_reconciliation_source', 'outbound_dispatch_resolved_by_operator_id',
+        'outbound_dispatch_resolution_notes', 'outcome_state', 'call_context',
+    ),
+    'campaign_lists': (
+        'id', 'name', 'created_at', 'claimed_by_user_id', 'claimed_at', 'organization_id',
+        'deleted_at', 'list_type', 'last_texted_at', 'is_buyer_list', 'auto_prune',
+        'market_city', 'market_state', 'is_directory', 'import_request_id', 'campaign_role',
+        'source_channel', 'shared_allocation_enabled', 'archived_at',
+        'archived_by_operator_id',
+    ),
+    'campaign_memberships': (
+        'id', 'organization_id', 'entity_type', 'entity_id', 'campaign_list_id', 'added_at',
+        'added_by_operator_id', 'membership_origin', 'removed_at', 'removed_by_operator_id',
+        'removal_reason', 'membership_kind', 'import_batch_id', 'is_inventory_origin',
+    ),
+    'communication_consents': (
+        'id', 'organization_id', 'channel', 'address_key', 'status', 'source', 'evidence',
+        'entity_type', 'entity_id', 'granted_at', 'revoked_at', 'created_by', 'created_at',
+    ),
+    'communication_obligation_events': (
+        'id', 'obligation_id', 'organization_id', 'event_type', 'from_state', 'to_state',
+        'actor_operator_id', 'previous_assignee_operator_id', 'new_assignee_operator_id',
+        'source_type', 'source_id', 'reason', 'metadata', 'created_at',
+    ),
+    'communication_obligations': (
+        'id', 'organization_id', 'kind', 'channel', 'state', 'phone_key', 'context_key',
+        'contact_type', 'contact_id', 'conversation_id', 'origin', 'legacy_source_list_id',
+        'assigned_operator_id', 'assignment_source', 'assigned_at', 'assigned_by_operator_id',
+        'first_required_attention_at', 'acknowledged_at', 'acknowledged_by_operator_id',
+        'first_addressed_at', 'first_successful_contact_at', 'last_activity_at',
+        'source_count', 'first_source_at', 'last_source_at', 'attempt_count',
+        'last_attempt_at', 'scheduled_event_id', 'scheduled_for', 'overdue_notified_at',
+        'resolved_at', 'resolved_by_operator_id', 'resolution_reason', 'dismissed_at',
+        'dismissed_by_operator_id', 'dismissal_reason', 'dismissal_notes', 'reopened_count',
+        'last_reopened_at', 'created_by_operator_id', 'created_at', 'updated_at',
+        'first_addressed_by_operator_id', 'first_successful_contact_by_operator_id',
+        'last_attempt_by_operator_id', 'scheduled_by_operator_id', 'resolution_channel',
+        'merged_into_obligation_id', 'relationship_owner_id', 'last_attempt_scheduled_for',
+        'cycle_started_at', 'first_response_message_id',
+    ),
+    'communication_suppressions': (
+        'id', 'organization_id', 'organization_scope', 'channel', 'scope', 'address_key',
+        'reason', 'source', 'source_entity_type', 'source_entity_id', 'created_by',
+        'created_at', 'expires_at', 'revoked_at', 'revoked_by', 'revoked_by_operator_id',
+        'revocation_reason',
+    ),
+    'contact_acquisition_events': (
+        'id', 'organization_id', 'entity_type', 'entity_id', 'acquisition_method',
+        'acquisition_source', 'acquired_by_operator_id', 'acquired_at', 'metadata',
+        'referring_operator_id', 'referring_external', 'evidence_key', 'created_at',
+    ),
+    'contact_meaningful_interactions': (
+        'id', 'organization_id', 'entity_type', 'entity_id', 'source_type', 'source_id',
+        'notes', 'logged_by_operator_id', 'occurred_at', 'created_at',
+    ),
+    'contact_reservations': (
+        'id', 'organization_id', 'entity_type', 'entity_id', 'list_id', 'operator_id',
+        'status', 'call_sid', 'acquired_at', 'expires_at', 'released_at', 'release_reason',
+        'phone_key', 'purpose', 'obligation_id', 'confirmed_at', 'released_by_operator_id',
+        'release_notes', 'initiation_call_sid', 'initiation_started_at',
+    ),
+    'contact_work_state': (
+        'entity_type', 'entity_id', 'organization_id', 'first_outreach_completed_at',
+        'last_completed_attempt_at', 'last_completed_outcome', 'no_contact_attempt_count',
+        'last_attempt_at', 'manual_call_again_at', 'parked_at', 'parked_note', 'needs_review',
+        'review_reason', 'created_at', 'updated_at', 'last_inbound_engagement_at',
+        'parked_follow_up_at',
+    ),
+    'deal_assignment_agreements': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'buyer_id', 'source_type', 'status',
+        'document_id', 'provider_document_id', 'template_version', 'payload_json',
+        'external_reference', 'executed_at', 'execution_evidence',
+        'executed_recorded_by_operator_id', 'created_by_operator_id', 'created_at',
+        'updated_at', 'idempotency_key', 'marketing_cycle_id', 'buyer_engagement_id',
+        'dispatched_at', 'dispatched_by_operator_id', 'provider_status', 'provider_error',
+        'provider_response_json', 'provider_payload_hash', 'execution_source',
+        'execution_notes', 'execution_recorded_at', 'execution_applied',
+        'execution_applied_at', 'execution_ignored_reason', 'execution_ignored_at',
+        'provider_completed_at',
+    ),
+    'deal_buyer_engagements': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'buyer_id', 'status',
+        'offer_amount_cents', 'channel', 'notes', 'next_follow_up_at',
+        'created_by_operator_id', 'updated_by_operator_id', 'created_at', 'updated_at',
+        'closed_at', 'status_reason',
+    ),
+    'deal_collaborators': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'operator_id', 'role',
+        'added_by_operator_id', 'created_at', 'removed_at', 'removed_by_operator_id',
+        'removal_reason',
+    ),
+    'deal_events': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'event_type', 'from_stage', 'to_stage',
+        'actor_operator_id', 'buyer_id', 'occurred_at', 'notes', 'metadata_json', 'created_at',
+        'performed_by_operator_id', 'correction_reason', 'evidence_reference',
+        'idempotency_key', 'request_hash',
+    ),
+    'deal_handoff_events': (
+        'id', 'organization_id', 'handoff_id', 'deal_id', 'lead_id', 'event_type',
+        'from_status', 'to_status', 'actor_operator_id', 'from_operator_id', 'to_operator_id',
+        'reason', 'metadata_json', 'created_at',
+    ),
+    'deal_handoffs': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'department', 'status',
+        'from_operator_id', 'to_operator_id', 'initiated_by_operator_id', 'queue_offer',
+        'previous_handoff_id', 'expected_operator_id', 'claimed_by_operator_id',
+        'request_note', 'response_reason', 'management_assignment', 'idempotency_key',
+        'request_hash', 'created_at', 'updated_at', 'resolved_at',
+    ),
+    'deal_marketing_cycles': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'cycle_number', 'status',
+        'opened_by_operator_id', 'opened_at', 'closed_at', 'close_reason', 'created_at',
+        'updated_at',
+    ),
+    'deal_readiness_items': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'item_key', 'label', 'status', 'notes',
+        'updated_by_operator_id', 'created_at', 'updated_at',
+    ),
+    'deal_receipts': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'amount_cents', 'received_at',
+        'evidence_note', 'evidence_reference', 'recorded_by_operator_id', 'status',
+        'voided_at', 'voided_by_operator_id', 'void_reason', 'created_at', 'updated_at',
+        'idempotency_key', 'request_hash',
+    ),
+    'deal_responsibilities': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'department', 'operator_id',
+        'assignment_source', 'assigned_by_operator_id', 'assigned_at', 'accepted_at',
+        'created_at', 'updated_at',
+    ),
+    'deal_responsibility_history': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'department', 'action',
+        'previous_operator_id', 'new_operator_id', 'assignment_source',
+        'changed_by_operator_id', 'handoff_id', 'reason', 'metadata_json', 'created_at',
+    ),
+    'deal_task_events': (
+        'id', 'organization_id', 'task_id', 'deal_id', 'event_type', 'actor_operator_id',
+        'from_status', 'to_status', 'reason', 'metadata_json', 'created_at',
+    ),
+    'deal_tasks': (
+        'id', 'organization_id', 'deal_id', 'lead_id', 'task_type', 'title', 'description',
+        'responsible_department', 'responsible_operator_id', 'due_at', 'status',
+        'completion_evidence', 'completion_notes', 'completed_at', 'completed_by_operator_id',
+        'created_by_operator_id', 'updated_by_operator_id', 'created_at', 'updated_at',
+    ),
+    'deals': (
+        'id', 'organization_id', 'lead_id', 'stage', 'assignment_buyer_id',
+        'acquisition_purchase_price_cents', 'buyer_assignment_price_cents',
+        'expected_assignment_fee_cents', 'actual_assignment_fee_cents',
+        'actual_assignment_costs_cents', 'funds_received_cents', 'funds_received_at',
+        'assignment_signed_at', 'closed_at', 'fell_through_at', 'fell_through_reason',
+        'closing_coordinator_operator_id', 'closing_target_date', 'financing_structure',
+        'notes', 'created_by_operator_id', 'updated_by_operator_id', 'created_at',
+        'updated_at', 'transaction_type', 'ready_for_dispositions_at',
+        'ready_for_dispositions_by_operator_id', 'ready_for_dispositions_note',
+        'ready_for_marketing_at', 'ready_for_marketing_by_operator_id',
+        'contract_execution_evidence_type', 'contract_execution_evidence_document_id',
+        'contract_execution_evidence_reference', 'external_contract_executed_at',
+        'contract_evidence_recorded_by_operator_id', 'contract_evidence_recorded_at',
+        'stalled_at', 'stalled_reason', 'stalled_follow_up_at', 'stalled_by_operator_id',
+        'marketing_renewal_count', 'closing_responsibility_exception_reason',
+        'closing_responsibility_exception_by_operator_id',
+        'closing_responsibility_exception_at', 'assignment_execution_evidence_type',
+        'assignment_execution_evidence_document_id', 'assignment_execution_evidence_reference',
+        'assignment_execution_evidence_recorded_by_operator_id',
+        'assignment_execution_evidence_recorded_at', 'assignment_failed_at',
+        'assignment_failure_reason', 'assignment_failed_by_operator_id', 'closing_failed_at',
+        'closing_failure_reason', 'closing_failed_by_operator_id', 'closing_delayed_at',
+        'closing_delay_reason', 'closing_delayed_by_operator_id', 'reopened_at',
+        'reopened_by_operator_id', 'reopen_reason', 'active_marketing_cycle_id',
+        'assignment_execution_evidence_agreement_id',
+        'assignment_execution_evidence_marketing_cycle_id',
+        'assignment_execution_evidence_buyer_id',
+    ),
+    'documents': (
+        'id', 'organization_id', 'lead_id', 'agent_id', 'kind', 'template_key', 'title',
+        'status', 'documenso_document_id', 'pdf_storage_key', 'created_by', 'payload_json',
+        'recipient_json', 'created_at', 'updated_at', 'viewed_at', 'completed_at',
+        'deleted_at', 'idempotency_key',
+    ),
+    'event_assignment_history': (
+        'id', 'event_id', 'previous_assignee_operator_id', 'new_assignee_operator_id',
+        'assigned_by_operator_id', 'assigned_at',
+    ),
+    'event_reschedule_history': (
+        'id', 'organization_id', 'event_id', 'previous_event_time', 'new_event_time',
+        'previous_assigned_operator_id', 'new_assigned_operator_id',
+        'rescheduled_by_operator_id', 'reason', 'created_at',
+    ),
+    'events': (
+        'id', 'lead_id', 'agent_id', 'event_time', 'outcome_notes', 'status', 'created_at',
+        'updated_at', 'deleted_at', 'operator_id', 'organization_id', 'recurrence_id',
+        'recurrence_start', 'recurrence_weekdays', 'recurrence_times', 'recurrence_until',
+        'recurrence_canceled_at', 'recurrence_occurrence_date', 'buyer_id',
+        'assigned_operator_id', 'assigned_by_operator_id', 'assigned_at',
+        'completed_by_operator_id', 'completed_at', 'event_purpose', 'source_call_log_id',
+        'booked_by_operator_id', 'booked_at', 'rescheduled_at', 'reschedule_count',
+        'no_show_at', 'conducted_by_operator_id', 'no_show_by_operator_id',
+        'completion_evidence_type', 'completion_evidence_id',
+    ),
+    'expense_items': (
+        'id', 'organization_id', 'name', 'vendor', 'amount_cents', 'cadence', 'start_date',
+        'end_date', 'notes', 'created_at', 'updated_at', 'deleted_at', 'invoice_number',
+        'tax_category', 'payment_date', 'tax_deductible',
+    ),
+    'global_suppression_grants': (
+        'id', 'delegate_operator_id', 'delegate_identity', 'granted_by_operator_id',
+        'granted_by_identity', 'granted_at', 'reason', 'revoked_at', 'revoked_by_operator_id',
+        'revoked_by_identity', 'revocation_reason', 'granted_by_designation_id',
+        'suspended_at', 'suspension_reason',
+    ),
+    'governance_audit_log': (
+        'seq', 'id', 'organization_id', 'action', 'actor_operator_id', 'actor_identity',
+        'target_type', 'target_id', 'target_operator_id', 'target_identity', 'reason',
+        'previous_state', 'new_state', 'evidence', 'created_at', 'actor_organization_id',
+    ),
+    'lead_opportunity_responsibility_history': (
+        'id', 'organization_id', 'lead_id', 'previous_operator_id', 'new_operator_id',
+        'changed_by_operator_id', 'change_source', 'reason', 'handoff_id', 'created_at',
+    ),
+    'leads': (
+        'id', 'source_url', 'address', 'listed_price', 'arv_override', 'owner_name',
+        'owner_phone', 'potential_contacts', 'lead_source', 'beds', 'baths', 'sqft',
+        'year_built', 'dom', 'price_cuts', 'raw_description', 'kanban_stage',
+        'estimated_repairs', 'hvac_condition', 'roof_condition', 'motivation_level',
+        'offer_type', 'loi_pdf_path', 'offer_submitted_at', 'contract_signed_at',
+        'next_follow_up_at', 'created_at', 'updated_at', 'deleted_at', 'agent_id', 'list_id',
+        'owner_email', 'documenso_document_id', 'draft_sent_at', 'offer_price',
+        'offer_sent_at', 'organization_id', 'verbal_offer_given_at', 'verbal_offer_given_by',
+        'do_not_contact', 'facebook_lead_id', 'facebook_form_id', 'facebook_ad_id',
+        'facebook_field_data', 'notes', 'facebook_adset_id', 'facebook_adset_name',
+        'facebook_ad_name', 'ingest_key', 'owner_phone_key', 'buyer_intent', 'city', 'state',
+        'notes_updated_by_operator_id', 'notes_updated_at', 'assigned_representative_id',
+        'acquisition_method', 'acquisition_source', 'acquired_by_operator_id', 'acquired_at',
+        'acquisition_metadata', 'referring_operator_id', 'referring_external',
+        'assigned_caller_id', 'original_campaign_list_id', 'opportunity_owner_operator_id',
+        'opportunity_reassignment_required',
+    ),
+    'operators': (
+        'id', 'username', 'password_hash', 'created_at', 'deleted_at', 'email', 'first_name',
+        'last_name', 'role', 'organization_id', 'is_active', 'prospect_dialer_access',
+        'agent_dialer_access', 'manager_id', 'receives_inbound_calls', 'buyer_dialer_access',
+        'training_required', 'training_qualified_at', 'training_requalification_required',
+        'primary_department', 'can_send_draft_offers', 'can_send_official_offers',
+        'can_manage_dispositions', 'can_prepare_buyer_marketing',
+        'can_approve_buyer_marketing', 'can_dispatch_assignment_agreements',
+        'can_execute_assignment', 'can_coordinate_transactions', 'can_close_transactions',
+        'can_view_deal_financials', 'can_manage_deal_financials',
+        'can_manage_deal_corrections',
+    ),
+    'opportunity_handoffs': (
+        'id', 'organization_id', 'lead_id', 'status', 'from_operator_id', 'to_operator_id',
+        'appointment_id', 'transfer_relationship', 'expected_opportunity_owner_operator_id',
+        'expected_relationship_owner_operator_id', 'expected_appointment_assignee_operator_id',
+        'request_note', 'response_reason', 'manager_assignment', 'previous_handoff_id',
+        'created_by_operator_id', 'created_at', 'updated_at', 'accepted_at', 'closed_at',
+        'idempotency_key', 'request_hash', 'initiated_by_operator_id',
+        'previous_opportunity_owner_operator_id', 'previous_relationship_owner_operator_id',
+        'previous_responsible_operator_id', 'management_reassignment_needed',
+        'retargeted_from_handoff_id', 'appointment_transferred_on_accept',
+    ),
+    'organizations': (
+        'id', 'name', 'is_approved', 'created_at', 'daily_briefing_emails',
+        'call_recordings_enabled', 'auto_tts_voicemail_enabled', 'voicemail_tts_message',
+        'facebook_lead_sms_numbers', 'offline_forward_number', 'is_demo',
+        'default_allocation_cap', 'continuous_allocation_enabled',
+        'continuous_allocation_batch_size',
+    ),
+    'relationship_contributions': (
+        'id', 'organization_id', 'entity_type', 'entity_id', 'lead_id', 'operator_id',
+        'contribution_type', 'source_type', 'source_id', 'occurred_at', 'attribution_basis',
+        'metadata_json', 'created_at',
+    ),
+    'relationship_ownership_history': (
+        'id', 'organization_id', 'entity_type', 'entity_id', 'previous_owner_operator_id',
+        'new_owner_operator_id', 'changed_by_operator_id', 'action', 'trigger_source',
+        'created_at', 'reason', 'operation_id', 'assignment_purpose',
+        'source_campaign_list_id', 'work_allocation_id',
+    ),
+    'relationship_status_history': (
+        'id', 'organization_id', 'entity_type', 'entity_id', 'previous_status', 'new_status',
+        'reason', 'notes', 'changed_by_operator_id', 'trigger_source', 'metadata',
+        'previous_next_check_in_at', 'created_at', 'source_call_log_id',
+    ),
+    'report_subscriptions': (
+        'id', 'organization_id', 'report_type', 'recipients_json', 'schedule', 'enabled',
+        'last_sent_at', 'created_at', 'updated_at', 'deleted_at',
+    ),
+    'sms_conversation_assignment_history': (
+        'id', 'conversation_id', 'previous_operator_id', 'new_operator_id',
+        'assigned_by_operator_id', 'assigned_at', 'assignment_reason',
+    ),
+    'sms_conversation_commitments': (
+        'id', 'organization_id', 'conversation_id', 'obligation_id', 'event_id',
+        'callback_obligation_id', 'commitment_type', 'scheduled_for', 'status', 'notes',
+        'created_by_operator_id', 'assigned_operator_id', 'overdue_notified_at', 'created_at',
+        'updated_at',
+    ),
+    'sms_conversations': (
+        'id', 'organization_id', 'entity_kind', 'entity_id', 'contact_phone', 'contact_name',
+        'status', 'opted_out_at', 'opted_in_at', 'last_message_at', 'created_at', 'deleted_at',
+        'contact_phone_key', 'assigned_operator_id', 'assigned_at', 'assigned_by_operator_id',
+        'last_inbound_at', 'last_outbound_at', 'last_human_outbound_at',
+    ),
+    'sms_messages': (
+        'id', 'conversation_id', 'direction', 'body', 'status', 'message_sid', 'operator_id',
+        'created_at', 'num_media', 'is_batch', 'organization_id', 'from_phone',
+        'from_phone_key', 'to_phone', 'to_phone_key', 'company_number', 'company_number_sid',
+        'sender_operator_id', 'origin', 'classification', 'batch_id', 'template_key',
+        'client_request_id', 'reply_to_message_id', 'retry_of_message_id', 'provider_status',
+        'status_updated_at', 'error_code',
+    ),
+    'system_owner_designations': (
+        'id', 'operator_id', 'operator_identity', 'designated_by_identity', 'designated_at',
+        'reason', 'evidence_reference', 'removed_at', 'removed_by_identity', 'removal_reason',
+        'suspended_at', 'suspension_reason',
+    ),
+    'work_allocations': (
+        'id', 'organization_id', 'entity_type', 'entity_id', 'campaign_list_id',
+        'allocation_batch_id', 'allocated_to_operator_id', 'allocated_by_operator_id',
+        'allocated_at', 'method', 'state', 'closed_at', 'closed_by_operator_id',
+        'close_reason',
+    ),
+}
 
 RELATIONSHIP_STATUSES = ("Nurture", "Active", "Dormant")
 
@@ -226,6 +615,41 @@ class ReadOnlyEnforcementError(RuntimeError):
     """Raised when PostgreSQL does not confirm the read-only transaction."""
 
 
+class SchemaCompatibilityError(RuntimeError):
+    """Raised when the deployed schema cannot support the full read-only audit."""
+
+    def __init__(
+        self,
+        *,
+        deployed_migration_head: int | None,
+        required_migration_head: int,
+        missing_tables: list[str],
+        missing_columns: dict[str, list[str]],
+        issues: list[str],
+    ) -> None:
+        self.deployed_migration_head = deployed_migration_head
+        self.required_migration_head = required_migration_head
+        self.missing_tables = missing_tables
+        self.missing_columns = missing_columns
+        self.issues = issues
+        details: list[str] = []
+        details.extend(issues)
+        if missing_tables:
+            details.append("missing tables: " + ", ".join(missing_tables))
+        if missing_columns:
+            details.append(
+                "missing columns: "
+                + "; ".join(
+                    f"{table}({', '.join(columns)})"
+                    for table, columns in sorted(missing_columns.items())
+                )
+            )
+        super().__init__(
+            "schema compatibility preflight failed: "
+            + ("; ".join(details) if details else "unknown schema incompatibility")
+        )
+
+
 @asynccontextmanager
 async def read_only_transaction(conn: asyncpg.Connection):
     """Open a database-enforced READ ONLY repeatable-read transaction."""
@@ -257,35 +681,170 @@ def _safe_target_metadata() -> dict[str, Any]:
     }
 
 
+def evaluate_schema_compatibility(
+    *,
+    deployed_migration_head: int | None,
+    present_columns: dict[str, set[str]],
+    required_columns: dict[str, tuple[str, ...]] | None = None,
+    required_migration_head: int | None = None,
+    migration_reason: str | None = None,
+) -> dict[str, Any]:
+    """Compare deployed catalog metadata with the required audit schema."""
+    required = REQUIRED_SCHEMA_COLUMNS if required_columns is None else required_columns
+    required_head = (
+        REQUIRED_MIGRATION_HEAD
+        if required_migration_head is None
+        else int(required_migration_head)
+    )
+    present = {
+        str(table): {str(column) for column in columns}
+        for table, columns in present_columns.items()
+    }
+    missing_tables = sorted(table for table in required if table not in present)
+    missing_columns: dict[str, list[str]] = {}
+    for table in sorted(required):
+        if table not in present:
+            continue
+        missing = sorted(set(required[table]) - present[table])
+        if missing:
+            missing_columns[table] = missing
+    issues: list[str] = []
+    if migration_reason:
+        issues.append(migration_reason)
+    elif deployed_migration_head is None:
+        issues.append("deployed_migration_head_unavailable")
+    elif int(deployed_migration_head) < required_head:
+        issues.append(
+            f"deployed_migration_head_{int(deployed_migration_head)}_below_required_{required_head}"
+        )
+    compatible = not issues and not missing_tables and not missing_columns
+    return {
+        "compatible": compatible,
+        "deployed_migration_head": deployed_migration_head,
+        "required_migration_head": required_head,
+        "issues": issues,
+        "missing_tables": missing_tables,
+        "missing_columns": missing_columns,
+        "tables_checked": len(required),
+        "columns_checked": sum(len(columns) for columns in required.values()),
+    }
+
+
+async def verify_schema_compatibility(conn: asyncpg.Connection) -> dict[str, Any]:
+    """Fail-closed read-only schema preflight run before the full audit."""
+    rows = await conn.fetch(
+        """
+        SELECT table_name, column_name
+        FROM information_schema.columns
+        WHERE table_schema = ANY (current_schemas(false))
+        """
+    )
+    present_columns: dict[str, set[str]] = defaultdict(set)
+    for row in rows:
+        present_columns[str(row["table_name"])].add(str(row["column_name"]))
+    deployed_migration_head: int | None = None
+    migration_reason: str | None = None
+    if "_migrations" not in present_columns:
+        migration_reason = "migrations_table_missing"
+    elif "version" not in present_columns["_migrations"]:
+        migration_reason = "migrations_version_column_missing"
+    else:
+        try:
+            raw_head = await conn.fetchval("SELECT MAX(version) FROM _migrations")
+        except asyncpg.PostgresError:
+            migration_reason = "migrations_table_unreadable"
+        else:
+            if raw_head is None:
+                migration_reason = "migrations_table_has_no_applied_versions"
+            else:
+                deployed_migration_head = int(raw_head)
+    result = evaluate_schema_compatibility(
+        deployed_migration_head=deployed_migration_head,
+        present_columns=present_columns,
+        migration_reason=migration_reason,
+    )
+    if not result["compatible"]:
+        raise SchemaCompatibilityError(
+            deployed_migration_head=deployed_migration_head,
+            required_migration_head=int(result["required_migration_head"]),
+            missing_tables=list(result["missing_tables"]),
+            missing_columns={
+                str(table): list(columns)
+                for table, columns in result["missing_columns"].items()
+            },
+            issues=list(result["issues"]),
+        )
+    return result
+
+
+_SENSITIVE_DISPLAY_TABLES = frozenset(
+    {
+        "report_subscriptions",
+        "expense_items",
+        "communication_suppressions",
+        "communication_consents",
+        "communication_obligation_events",
+        "governance_audit_log",
+        "global_suppression_grants",
+        "system_owner_designations",
+        "deal_receipts",
+        "deal_events",
+        "deal_handoff_events",
+        "deal_task_events",
+        "deal_collaborators",
+        "deal_assignment_agreements",
+        "deal_buyer_engagements",
+        "deal_readiness_items",
+        "deal_marketing_cycles",
+        "event_reschedule_history",
+        "sms_conversation_assignment_history",
+    }
+)
+_SAFE_NAME_DISPLAY_TABLES = frozenset({"campaign_lists", "organizations"})
+
+
 def _row_identifier(table: str, row: dict[str, Any]) -> str:
-    if row.get("id"):
-        return str(row["id"])
+    row_id = row.get("id")
+    if row_id is not None and str(row_id).strip():
+        return str(row_id)
     if table == "contact_work_state":
         return f"{row.get('entity_type')}:{row.get('entity_id')}"
-    parts = [
-        f"{key}={row.get(key)}"
-        for key in sorted(row)
-        if row.get(key) is not None
-    ]
-    return "|".join(parts)[:200] or "unknown"
+    # Never serialize arbitrary row columns in a fallback identifier: newly
+    # covered domains can contain recipient addresses, expense names, evidence
+    # notes and protected provider payloads. A stable digest preserves a useful
+    # review identifier without disclosing those values.
+    canonical_row = {
+        str(key): None if value is None else str(value)
+        for key, value in sorted(row.items())
+    }
+    return f"{table}:row:{_sha256(_canonical_json(canonical_row))[:16]}"
 
 
-def _display_name(record: dict[str, Any]) -> str:
-    for key in (
+def _display_name(record: dict[str, Any], *, table: str | None = None) -> str:
+    if table in _SENSITIVE_DISPLAY_TABLES:
+        return str(record.get("id") or "")
+    keys = [
         "full_name",
         "address",
         "owner_name",
-        "name",
         "contact_name_snapshot",
         "contact_name",
         "title",
         "username",
         "event_time",
-    ):
+    ]
+    if table in _SAFE_NAME_DISPLAY_TABLES:
+        keys.append("name")
+    for key in keys:
         value = record.get(key)
         if value:
             return str(value)
-    return str(record.get("id") or "")
+    row_id = record.get("id")
+    if row_id:
+        return str(row_id)
+    if table:
+        return _row_identifier(table, record)
+    return ""
 
 
 _RECORD_TYPE_ALIAS_GROUPS = (
@@ -297,6 +856,18 @@ def _record_types_alias_equivalent(left: str, right: str) -> bool:
     if left == right:
         return True
     return any(left in group and right in group for group in _RECORD_TYPE_ALIAS_GROUPS)
+
+
+def _merge_evidence(existing: Any, incoming: Any) -> Any:
+    existing_items = existing if isinstance(existing, list) else [existing]
+    incoming_items = incoming if isinstance(incoming, list) else [incoming]
+    distinct: dict[str, Any] = {}
+    for item in [*existing_items, *incoming_items]:
+        distinct.setdefault(_canonical_json(item), item)
+    ordered = [distinct[key] for key in sorted(distinct)]
+    if len(ordered) == 1:
+        return ordered[0]
+    return ordered
 
 
 def _proposal_conflicts_with_ambiguity(
@@ -467,6 +1038,7 @@ class Collector:
         if existing:
             existing["reasons"] = sorted(set(existing["reasons"]) | set(cleaned_reasons))
             existing["priority"] = _max_priority(existing["priority"], priority)
+            existing["evidence"] = _merge_evidence(existing["evidence"], evidence)
             return
         ambiguity_id = _sha256(
             _canonical_json(
@@ -625,9 +1197,10 @@ async def build_reconciliation_manifest(
         raise ValueError(f"Unsupported mode: {mode}")
 
     async with read_only_transaction(conn):
+        schema_compatibility = await verify_schema_compatibility(conn)
         collector = Collector()
         fingerprint = await compute_database_fingerprint(conn)
-        migration_head = await conn.fetchval("SELECT MAX(version) FROM _migrations")
+        migration_head = schema_compatibility["deployed_migration_head"]
 
         org_rows = await conn.fetch(
             "SELECT id, name, is_approved, is_demo, created_at, daily_briefing_emails "
@@ -666,8 +1239,8 @@ async def build_reconciliation_manifest(
         leads = {r["id"]: dict(r) for r in lead_rows}
         contacts_by_type = {"buyer": buyers, "agent": agents, "lead": leads}
         contact_display = {
-            "buyer": lambda r: _display_name(r),
-            "agent": lambda r: _display_name(r),
+            "buyer": lambda r: _display_name(r, table="buyers"),
+            "agent": lambda r: _display_name(r, table="agents"),
             "lead": lambda r: str(r.get("address") or r.get("owner_name") or r["id"]),
         }
 
@@ -2991,6 +3564,7 @@ async def build_reconciliation_manifest(
             "deal_task_events",
             "deal_collaborators",
             "deal_assignment_agreements",
+            "deal_buyer_engagements",
             "deal_readiness_items",
             "deal_marketing_cycles",
             "event_reschedule_history",
@@ -3013,7 +3587,7 @@ async def build_reconciliation_manifest(
                     category="G",
                     record_type=table,
                     record_id=record_key,
-                    display_name=_display_name(r),
+                    display_name=_display_name(r, table=table),
                     organization_id=r.get("organization_id"),
                     issue_code="orphaned_organization_reference",
                     reasons=[
@@ -3129,7 +3703,7 @@ async def build_reconciliation_manifest(
                     category="G",
                     record_type="buyer",
                     record_id=buyer_id,
-                    display_name=_display_name(row),
+                    display_name=_display_name(row, table="buyers"),
                     organization_id=None,
                     issue_code="ambiguous_null_organization",
                     reasons=[
@@ -3162,7 +3736,7 @@ async def build_reconciliation_manifest(
                 category="G",
                 record_type="agent",
                 record_id=agent_id,
-                display_name=_display_name(row),
+                display_name=_display_name(row, table="agents"),
                 organization_id=None,
                 issue_code="unexplained_null_organization",
                 reasons=["agent_has_null_organization_with_no_authoritative_parent"],
@@ -3750,7 +4324,7 @@ async def build_reconciliation_manifest(
                                 category="G",
                                 record_type=table,
                                 record_id=str(record_id),
-                                display_name=_display_name(row),
+                                display_name=_display_name(row, table=table),
                                 organization_id=org_id,
                                 issue_code="orphaned_record_reference",
                                 reasons=["record_references_missing_contact"],
@@ -3806,7 +4380,7 @@ async def build_reconciliation_manifest(
                             category="G",
                             record_type=table,
                             record_id=str(record_id),
-                            display_name=_display_name(row),
+                            display_name=_display_name(row, table=table),
                             organization_id=org_id,
                             issue_code="orphaned_record_reference",
                             reasons=missing_link_reasons,
@@ -3827,7 +4401,7 @@ async def build_reconciliation_manifest(
                         await add_cross_org_ambiguity(
                             record_type=table,
                             record_id=str(record_id),
-                            display_name=_display_name(row),
+                            display_name=_display_name(row, table=table),
                             organization_id=org_id,
                             reasons=[
                                 f"{table}_organization_differs_from_linked_{kind}_organization"
@@ -3901,7 +4475,7 @@ async def build_reconciliation_manifest(
                             await add_cross_org_ambiguity(
                                 record_type=table,
                                 record_id=str(record_id),
-                                display_name=_display_name(row),
+                                display_name=_display_name(row, table=table),
                                 organization_id=org_id,
                                 reasons=existing_reference_reasons,
                                 evidence=evidence_existing,
@@ -3912,7 +4486,7 @@ async def build_reconciliation_manifest(
                                 category="G",
                                 record_type=table,
                                 record_id=str(record_id),
-                                display_name=_display_name(row),
+                                display_name=_display_name(row, table=table),
                                 organization_id=org_id,
                                 issue_code="ambiguous_existing_organization_reference",
                                 reasons=existing_reference_reasons,
@@ -4024,7 +4598,7 @@ async def build_reconciliation_manifest(
                     await add_cross_org_ambiguity(
                         record_type=table,
                         record_id=str(record_id),
-                        display_name=_display_name(row),
+                        display_name=_display_name(row, table=table),
                         organization_id=None,
                         reasons=[
                             f"{table}_null_organization_with_conflicting_reference_organizations",
@@ -4038,7 +4612,7 @@ async def build_reconciliation_manifest(
                         category="G",
                         record_type=table,
                         record_id=str(record_id),
-                        display_name=_display_name(row),
+                        display_name=_display_name(row, table=table),
                         organization_id=None,
                         issue_code="ambiguous_null_organization",
                         reasons=sorted(set(issue_reasons)),
@@ -4060,7 +4634,7 @@ async def build_reconciliation_manifest(
                         category="G",
                         record_type=table,
                         record_id=str(record_id),
-                        display_name=_display_name(row),
+                        display_name=_display_name(row, table=table),
                         organization_id=None,
                         rule=f"derive_{table}_organization_from_linked_contact",
                         discrepancy="unexplained_null_organization_derivable",
@@ -4079,7 +4653,7 @@ async def build_reconciliation_manifest(
                         category="G",
                         record_type=table,
                         record_id=str(record_id),
-                        display_name=_display_name(row),
+                        display_name=_display_name(row, table=table),
                         organization_id=None,
                         issue_code="unexplained_null_organization",
                         reasons=[
@@ -4556,7 +5130,7 @@ async def build_reconciliation_manifest(
                         category="G",
                         record_type=table,
                         record_id=row["id"],
-                        display_name=_display_name(row),
+                        display_name=_display_name(row, table=table),
                         organization_id=org_id,
                         issue_code="orphaned_record_reference",
                         reasons=[f"{table}_references_missing_deal"],
@@ -4617,7 +5191,7 @@ async def build_reconciliation_manifest(
                         await add_cross_org_ambiguity(
                             record_type=table,
                             record_id=row["id"],
-                            display_name=_display_name(row),
+                            display_name=_display_name(row, table=table),
                             organization_id=None,
                             reasons=[
                                 f"{table}_null_organization_with_conflicting_reference_organizations",
@@ -4636,7 +5210,7 @@ async def build_reconciliation_manifest(
                             category="G",
                             record_type=table,
                             record_id=row["id"],
-                            display_name=_display_name(row),
+                            display_name=_display_name(row, table=table),
                             organization_id=None,
                             issue_code="ambiguous_null_organization",
                             reasons=sorted(set(issue_reasons)),
@@ -4658,7 +5232,7 @@ async def build_reconciliation_manifest(
                             category="G",
                             record_type=table,
                             record_id=row["id"],
-                            display_name=_display_name(row),
+                            display_name=_display_name(row, table=table),
                             organization_id=None,
                             rule=f"derive_{table}_organization_from_parent_deal",
                             discrepancy="unexplained_null_organization_derivable",
@@ -4688,7 +5262,7 @@ async def build_reconciliation_manifest(
                             category="G",
                             record_type=table,
                             record_id=row["id"],
-                            display_name=_display_name(row),
+                            display_name=_display_name(row, table=table),
                             organization_id=None,
                             issue_code="unexplained_null_organization",
                             reasons=[
@@ -4706,7 +5280,7 @@ async def build_reconciliation_manifest(
                     await add_cross_org_ambiguity(
                         record_type=table,
                         record_id=row["id"],
-                        display_name=_display_name(row),
+                        display_name=_display_name(row, table=table),
                         organization_id=org_id,
                         reasons=[f"{table}_organization_differs_from_deal_organization"],
                         evidence={
@@ -4724,7 +5298,7 @@ async def build_reconciliation_manifest(
                         await add_cross_org_ambiguity(
                             record_type=table,
                             record_id=row["id"],
-                            display_name=_display_name(row),
+                            display_name=_display_name(row, table=table),
                             organization_id=org_id,
                             reasons=[
                                 f"{table}_operator_belongs_to_other_organization",
@@ -5860,16 +6434,59 @@ async def build_reconciliation_manifest(
                 ],
                 priority="medium",
             )
-        grant_stats = await conn.fetchrow(
-            """
-            SELECT COUNT(*)::int AS total_rows,
-                   COUNT(*) FILTER (WHERE revoked_at IS NULL AND suspended_at IS NULL)::int AS active_rows,
-                   COUNT(*) FILTER (WHERE revoked_at IS NULL AND suspended_at IS NOT NULL)::int AS suspended_rows,
-                   COUNT(*) FILTER (WHERE revoked_at IS NOT NULL)::int AS revoked_rows,
-                   COUNT(*) FILTER (WHERE granted_by_designation_id IS NULL)::int AS legacy_unbound_designation_rows
-            FROM global_suppression_grants
+        # nosemgrep: python.lang.security.audit.sqli.asyncpg-sqli.asyncpg-sqli
+        grant_classification_rows = await conn.fetch(
+            f"""
+            SELECT grant_row.effective_status,
+                   grant_row.outstanding,
+                   grant_row.effective,
+                   COUNT(*)::int AS row_count
+            FROM ({_GRANT_SELECT_SQL}) AS grant_row
+            GROUP BY grant_row.effective_status,
+                     grant_row.outstanding,
+                     grant_row.effective
+            ORDER BY grant_row.effective_status,
+                     grant_row.outstanding,
+                     grant_row.effective
             """
         )
+        grant_status_counts: dict[str, int] = defaultdict(int)
+        grant_total_rows = 0
+        grant_outstanding_rows = 0
+        grant_effective_rows = 0
+        for row in grant_classification_rows:
+            count = int(row["row_count"])
+            grant_total_rows += count
+            grant_status_counts[str(row["effective_status"])] += count
+            if row["outstanding"]:
+                grant_outstanding_rows += count
+            if row["effective"]:
+                grant_effective_rows += count
+        grant_historical_ineffective_rows = sum(
+            grant_status_counts.get(status, 0)
+            for status in (
+                "designation_unbound",
+                "designation_missing",
+                "designation_mismatch",
+                "designation_removed",
+                "designation_suspended",
+                "grantor_ineligible",
+                "delegate_ineligible",
+            )
+        )
+        grant_stats = {
+            "total_rows": grant_total_rows,
+            "outstanding_rows": grant_outstanding_rows,
+            "active_rows": grant_effective_rows,
+            "effective_rows": grant_effective_rows,
+            "suspended_rows": grant_status_counts.get("suspended", 0),
+            "revoked_rows": grant_status_counts.get("revoked", 0),
+            "legacy_unbound_designation_rows": grant_status_counts.get(
+                "designation_unbound", 0
+            ),
+            "historical_ineffective_rows": grant_historical_ineffective_rows,
+            "effective_status_counts": dict(sorted(grant_status_counts.items())),
+        }
         grant_operator_anomalies = await conn.fetch(
             """
             SELECT g.id AS record_id, 'delegate_operator_id' AS column_name,
@@ -5907,8 +6524,9 @@ async def build_reconciliation_manifest(
                 missing=missing_refs,
                 priority="medium",
             )
+        # nosemgrep: python.lang.security.audit.sqli.asyncpg-sqli.asyncpg-sqli
         grant_designation_anomalies = await conn.fetch(
-            """
+            f"""
             SELECT g.id AS record_id,
                    g.granted_by_designation_id,
                    g.granted_by_operator_id,
@@ -5916,38 +6534,27 @@ async def build_reconciliation_manifest(
                    d.id IS NULL AS designation_missing,
                    d.operator_id AS designation_operator_id,
                    d.removed_at AS designation_removed_at,
-                   d.suspended_at AS designation_suspended_at
+                   d.suspended_at AS designation_suspended_at,
+                   ({_GRANT_EFFECTIVE_STATUS_SQL}) AS effective_status
             FROM global_suppression_grants g
             LEFT JOIN system_owner_designations d
               ON d.id = g.granted_by_designation_id
-            WHERE g.granted_by_designation_id IS NOT NULL
-              AND g.revoked_at IS NULL
-              AND (
-                  d.id IS NULL
-                  OR d.operator_id <> g.granted_by_operator_id
-                  OR d.removed_at IS NOT NULL
-                  OR (d.suspended_at IS NOT NULL AND g.suspended_at IS NULL)
-              )
+            LEFT JOIN operators go ON go.id = g.granted_by_operator_id
+            LEFT JOIN organizations gorg ON gorg.id = go.organization_id
+            LEFT JOIN operators de ON de.id = g.delegate_operator_id
+            LEFT JOIN organizations dorg ON dorg.id = de.organization_id
+            WHERE ({_GRANT_EFFECTIVE_STATUS_SQL})
+                  IN ('designation_missing', 'designation_mismatch')
             ORDER BY g.id
             """
         )
         for row in grant_designation_anomalies:
             reasons: list[str] = []
-            if row["designation_missing"]:
+            if row["effective_status"] == "designation_missing":
                 reasons.append("grant_designation_record_missing")
-            if (
-                not row["designation_missing"]
-                and row["designation_operator_id"] != row["granted_by_operator_id"]
-            ):
+            elif row["effective_status"] == "designation_mismatch":
                 reasons.append("grant_designation_operator_differs_from_grantor")
-            if row["designation_removed_at"] is not None:
-                reasons.append("grant_designation_removed_but_grant_not_revoked")
-            if (
-                row["designation_suspended_at"] is not None
-                and row["suspended_at"] is None
-            ):
-                reasons.append("grant_designation_suspended_but_grant_not_suspended")
-            if not reasons:
+            else:
                 continue
             collector.add_ambiguity(
                 category="G",
@@ -5960,6 +6567,7 @@ async def build_reconciliation_manifest(
                     "granted_by_designation_id": row["granted_by_designation_id"],
                     "granted_by_operator_id": row["granted_by_operator_id"],
                     "designation_operator_id": row["designation_operator_id"],
+                    "effective_status": row["effective_status"],
                     "granted_at": row["granted_at"],
                     "grant_suspended_at": row["suspended_at"],
                     "grant_revoked_at": row["revoked_at"],
@@ -6121,12 +6729,18 @@ async def build_reconciliation_manifest(
                 },
                 "global_suppression_grants": {
                     "total_rows": int(grant_stats["total_rows"]),
+                    "outstanding_rows": int(grant_stats["outstanding_rows"]),
                     "active_rows": int(grant_stats["active_rows"]),
+                    "effective_rows": int(grant_stats["effective_rows"]),
                     "suspended_rows": int(grant_stats["suspended_rows"]),
                     "revoked_rows": int(grant_stats["revoked_rows"]),
+                    "historical_ineffective_rows": int(
+                        grant_stats["historical_ineffective_rows"]
+                    ),
                     "legacy_unbound_designation_rows": int(
                         grant_stats["legacy_unbound_designation_rows"]
                     ),
+                    "effective_status_counts": grant_stats["effective_status_counts"],
                 },
                 "governance_audit_log": {
                     "total_rows": int(governance_log_stats["total_rows"]),
@@ -6226,6 +6840,7 @@ async def build_reconciliation_manifest(
                 )
             if (
                 not row["lead_missing"]
+                and row["lead_organization_id"] is not None
                 and row["lead_organization_id"] != row["organization_id"]
             ):
                 cross.append(
@@ -6388,6 +7003,7 @@ async def build_reconciliation_manifest(
                    l.id IS NULL AS lead_missing,
                    b.id IS NULL AS buyer_missing,
                    d.organization_id AS deal_organization_id,
+                   d.lead_id AS deal_lead_id,
                    l.organization_id AS lead_organization_id,
                    b.organization_id AS buyer_organization_id
             FROM deal_events e
@@ -6399,6 +7015,10 @@ async def build_reconciliation_manifest(
                   d.id IS NULL OR l.id IS NULL
                   OR d.organization_id IS DISTINCT FROM e.organization_id
                   OR l.organization_id IS DISTINCT FROM e.organization_id
+                  OR (
+                      d.id IS NOT NULL
+                      AND e.lead_id IS DISTINCT FROM d.lead_id
+                  )
                   OR (
                       e.buyer_id IS NOT NULL
                       AND (
@@ -6452,6 +7072,32 @@ async def build_reconciliation_manifest(
                 cross=cross,
                 priority="medium",
             )
+            if (
+                not row["deal_missing"]
+                and row["deal_lead_id"] is not None
+                and row["lead_id"] is not None
+                and row["lead_id"] != row["deal_lead_id"]
+            ):
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="deal_event",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    issue_code="inconsistent_record_reference",
+                    reasons=["deal_event_lead_id_differs_from_deal_lead_id"],
+                    evidence={
+                        "deal_id": row["deal_id"],
+                        "event_lead_id": row["lead_id"],
+                        "deal_lead_id": row["deal_lead_id"],
+                        "historical_record_preserved": True,
+                    },
+                    suggested_action=(
+                        "Management must review the historical deal event "
+                        "deal/lead association; preserve the event and do not "
+                        "rewrite history without approval."
+                    ),
+                    priority="medium",
+                )
 
         handoff_event_stats = await conn.fetchrow(
             """
@@ -6476,7 +7122,10 @@ async def build_reconciliation_manifest(
                    l.id IS NULL AS lead_missing,
                    h.organization_id AS handoff_organization_id,
                    d.organization_id AS deal_organization_id,
-                   l.organization_id AS lead_organization_id
+                   l.organization_id AS lead_organization_id,
+                   h.deal_id AS handoff_deal_id,
+                   h.lead_id AS handoff_lead_id,
+                   d.lead_id AS deal_lead_id
             FROM deal_handoff_events e
             LEFT JOIN deal_handoffs h ON h.id = e.handoff_id
             LEFT JOIN deals d ON d.id = e.deal_id
@@ -6487,6 +7136,18 @@ async def build_reconciliation_manifest(
                   OR h.organization_id IS DISTINCT FROM e.organization_id
                   OR d.organization_id IS DISTINCT FROM e.organization_id
                   OR l.organization_id IS DISTINCT FROM e.organization_id
+                  OR (
+                      h.id IS NOT NULL
+                      AND h.deal_id IS DISTINCT FROM e.deal_id
+                  )
+                  OR (
+                      h.id IS NOT NULL
+                      AND h.lead_id IS DISTINCT FROM e.lead_id
+                  )
+                  OR (
+                      d.id IS NOT NULL
+                      AND d.lead_id IS DISTINCT FROM e.lead_id
+                  )
               )
             ORDER BY e.id
             """,
@@ -6527,6 +7188,85 @@ async def build_reconciliation_manifest(
                 cross=cross,
                 priority="medium",
             )
+            if (
+                not row["handoff_missing"]
+                and row["handoff_deal_id"] is not None
+                and row["deal_id"] is not None
+                and row["handoff_deal_id"] != row["deal_id"]
+            ):
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="deal_handoff_event",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    issue_code="inconsistent_record_reference",
+                    reasons=[
+                        "deal_handoff_event_deal_id_differs_from_handoff_deal_id"
+                    ],
+                    evidence={
+                        "handoff_id": row["handoff_id"],
+                        "handoff_deal_id": row["handoff_deal_id"],
+                        "event_deal_id": row["deal_id"],
+                        "historical_record_preserved": True,
+                    },
+                    suggested_action=(
+                        "Management must review the handoff event deal "
+                        "association; preserve history without rewriting it."
+                    ),
+                    priority="medium",
+                )
+            if (
+                not row["handoff_missing"]
+                and row["handoff_lead_id"] is not None
+                and row["lead_id"] is not None
+                and row["handoff_lead_id"] != row["lead_id"]
+            ):
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="deal_handoff_event",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    issue_code="inconsistent_record_reference",
+                    reasons=[
+                        "deal_handoff_event_lead_id_differs_from_handoff_lead_id"
+                    ],
+                    evidence={
+                        "handoff_id": row["handoff_id"],
+                        "handoff_lead_id": row["handoff_lead_id"],
+                        "event_lead_id": row["lead_id"],
+                        "historical_record_preserved": True,
+                    },
+                    suggested_action=(
+                        "Management must review the handoff event lead "
+                        "association; preserve history without rewriting it."
+                    ),
+                    priority="medium",
+                )
+            if (
+                not row["deal_missing"]
+                and row["deal_lead_id"] is not None
+                and row["lead_id"] is not None
+                and row["deal_lead_id"] != row["lead_id"]
+            ):
+                collector.add_ambiguity(
+                    category="G",
+                    record_type="deal_handoff_event",
+                    record_id=str(row["record_id"]),
+                    organization_id=row["organization_id"],
+                    issue_code="inconsistent_record_reference",
+                    reasons=["deal_handoff_event_lead_id_differs_from_deal_lead_id"],
+                    evidence={
+                        "deal_id": row["deal_id"],
+                        "deal_lead_id": row["deal_lead_id"],
+                        "event_lead_id": row["lead_id"],
+                        "historical_record_preserved": True,
+                    },
+                    suggested_action=(
+                        "Management must review the handoff event deal/lead "
+                        "association; preserve history without rewriting it."
+                    ),
+                    priority="medium",
+                )
 
         task_event_stats = await conn.fetchrow(
             """
@@ -6723,6 +7463,14 @@ async def build_reconciliation_manifest(
                     priority="medium",
                 )
 
+        buyer_engagement_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*)::int AS total_rows,
+                   COUNT(*) FILTER (WHERE organization_id = ANY($1::TEXT[]))::int AS excluded_scope_rows
+            FROM deal_buyer_engagements
+            """,
+            excluded_org_list,
+        )
         agreement_stats = await conn.fetchrow(
             """
             SELECT COUNT(*)::int AS total_rows,
@@ -6758,7 +7506,9 @@ async def build_reconciliation_manifest(
                    mc.organization_id AS marketing_cycle_organization_id,
                    mc.deal_id AS marketing_cycle_deal_id,
                    be.organization_id AS buyer_engagement_organization_id,
-                   be.deal_id AS buyer_engagement_deal_id
+                   be.deal_id AS buyer_engagement_deal_id,
+                   be.lead_id AS buyer_engagement_lead_id,
+                   be.buyer_id AS buyer_engagement_buyer_id
             FROM deal_assignment_agreements a
             LEFT JOIN deals d ON d.id = a.deal_id
             LEFT JOIN leads l ON l.id = a.lead_id
@@ -6800,14 +7550,19 @@ async def build_reconciliation_manifest(
                           OR mc.deal_id IS DISTINCT FROM a.deal_id
                       )
                   )
-                  OR (
-                      a.buyer_engagement_id IS NOT NULL
-                      AND (
-                          be.id IS NULL
-                          OR be.organization_id IS DISTINCT FROM a.organization_id
-                          OR be.deal_id IS DISTINCT FROM a.deal_id
-                      )
-                  )
+                   OR (
+                       a.buyer_engagement_id IS NOT NULL
+                       AND (
+                           be.id IS NULL
+                           OR be.organization_id IS DISTINCT FROM a.organization_id
+                           OR be.deal_id IS DISTINCT FROM a.deal_id
+                           OR be.lead_id IS DISTINCT FROM a.lead_id
+                           OR (
+                               a.buyer_id IS NOT NULL
+                               AND be.buyer_id IS DISTINCT FROM a.buyer_id
+                           )
+                       )
+                   )
               )
             ORDER BY a.id
             """,
@@ -6866,6 +7621,63 @@ async def build_reconciliation_manifest(
                         ),
                         priority="medium",
                     )
+                if reference == "buyer_engagement":
+                    if (
+                        row["buyer_engagement_lead_id"] is not None
+                        and row["lead_id"] is not None
+                        and row["buyer_engagement_lead_id"] != row["lead_id"]
+                    ):
+                        collector.add_ambiguity(
+                            category="G",
+                            record_type="deal_assignment_agreement",
+                            record_id=str(row["record_id"]),
+                            organization_id=row["organization_id"],
+                            issue_code="inconsistent_record_reference",
+                            reasons=[
+                                "deal_assignment_agreement_buyer_engagement_lead_id_differs_from_agreement_lead_id"
+                            ],
+                            evidence={
+                                "agreement_lead_id": row["lead_id"],
+                                "reference": reference,
+                                "parent_id": parent_id,
+                                "parent_lead_id": row["buyer_engagement_lead_id"],
+                                "historical_record_preserved": True,
+                            },
+                            suggested_action=(
+                                "Management must review the agreement buyer "
+                                "engagement lead association; preserve history "
+                                "without rewriting it."
+                            ),
+                            priority="medium",
+                        )
+                    if (
+                        row["buyer_id"] is not None
+                        and row["buyer_engagement_buyer_id"] is not None
+                        and row["buyer_engagement_buyer_id"] != row["buyer_id"]
+                    ):
+                        collector.add_ambiguity(
+                            category="G",
+                            record_type="deal_assignment_agreement",
+                            record_id=str(row["record_id"]),
+                            organization_id=row["organization_id"],
+                            issue_code="inconsistent_record_reference",
+                            reasons=[
+                                "deal_assignment_agreement_buyer_engagement_buyer_id_differs_from_agreement_buyer_id"
+                            ],
+                            evidence={
+                                "agreement_buyer_id": row["buyer_id"],
+                                "reference": reference,
+                                "parent_id": parent_id,
+                                "parent_buyer_id": row["buyer_engagement_buyer_id"],
+                                "historical_record_preserved": True,
+                            },
+                            suggested_action=(
+                                "Management must review the agreement buyer "
+                                "engagement buyer association; preserve history "
+                                "without rewriting it."
+                            ),
+                            priority="medium",
+                        )
             if (
                 row["deal_id"] is not None
                 and not row["deal_missing"]
@@ -7164,6 +7976,16 @@ async def build_reconciliation_manifest(
         )
         collector.preserve(
             "G",
+            "deal_buyer_engagement",
+            "G_PRESERVE_DEAL_BUYER_ENGAGEMENT",
+            max(
+                0,
+                int(buyer_engagement_stats["total_rows"])
+                - int(buyer_engagement_stats["excluded_scope_rows"]),
+            ),
+        )
+        collector.preserve(
+            "G",
             "deal_readiness_item",
             "G_PRESERVE_DEAL_READINESS_ITEM",
             max(0, int(readiness_stats["total_rows"]) - int(readiness_stats["excluded_scope_rows"])),
@@ -7183,6 +8005,7 @@ async def build_reconciliation_manifest(
             ("deal_task_events", task_event_stats),
             ("deal_collaborators", collaborator_stats),
             ("deal_assignment_agreements", agreement_stats),
+            ("deal_buyer_engagements", buyer_engagement_stats),
             ("deal_readiness_items", readiness_stats),
             ("deal_marketing_cycles", marketing_cycle_stats),
         ):
@@ -7246,6 +8069,12 @@ async def build_reconciliation_manifest(
                     for row in agreement_status_rows
                 },
                 "payloads_provider_responses_redacted": True,
+            },
+            "deal_buyer_engagements": {
+                "total_rows": int(buyer_engagement_stats["total_rows"]),
+                "excluded_scope_rows": int(
+                    buyer_engagement_stats["excluded_scope_rows"]
+                ),
             },
             "deal_readiness_items": {
                 "total_rows": int(readiness_stats["total_rows"]),
@@ -7710,6 +8539,7 @@ async def build_reconciliation_manifest(
             "target": {
                 **(target_metadata or _safe_target_metadata()),
                 "migration_head": int(migration_head or 0),
+                "schema_compatibility": schema_compatibility,
                 "fingerprint": fingerprint,
             },
             "excluded_scopes": collector.excluded_scopes,
@@ -7775,6 +8605,15 @@ def render_summary(manifest: dict[str, Any]) -> str:
     lines.append(f"mode: {manifest.get('mode')} (read_only={manifest.get('read_only')})")
     lines.append(f"target: {target.get('app_env')} / {target.get('host')}:{target.get('port')} / {target.get('database')}")
     lines.append(f"migration head: {target.get('migration_head')}")
+    schema_compat = target.get("schema_compatibility") or {}
+    if schema_compat:
+        lines.append(
+            "schema compatibility: "
+            f"required_head={schema_compat.get('required_migration_head')} "
+            f"deployed_head={schema_compat.get('deployed_migration_head')} "
+            f"tables_checked={schema_compat.get('tables_checked')} "
+            f"columns_checked={schema_compat.get('columns_checked')}"
+        )
     fingerprint = target.get("fingerprint", {})
     lines.append(f"database fingerprint: {fingerprint.get('combined_sha256')}")
     lines.append(f"manifest checksum: {manifest.get('manifest_checksum')}")
@@ -7875,10 +8714,14 @@ async def run_cli(
         return 2
     assert_safe_database_environment("read")
     metadata = _safe_target_metadata()
-    async with get_db_context(operation="read") as conn:
-        manifest = await build_reconciliation_manifest(
-            conn, mode=mode, target_metadata=metadata
-        )
+    try:
+        async with get_db_context(operation="read") as conn:
+            manifest = await build_reconciliation_manifest(
+                conn, mode=mode, target_metadata=metadata
+            )
+    except SchemaCompatibilityError as exc:
+        print(f"phase5f_reconciliation_audit: {exc}", file=sys.stderr)
+        return 3
     if print_json:
         print(json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=True))
     else:

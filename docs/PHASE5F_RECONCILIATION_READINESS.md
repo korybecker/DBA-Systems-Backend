@@ -8,8 +8,10 @@ ownership assignments, or invent production findings.
 
 Baselines for this readiness checkpoint:
 
-- Backend PR #120: `aed8017e84440e972d52359d81579a3f925a8d23`
-- Frontend PR #121: `262a4b7d9ae3b8e96d28142469d4bffefdec1c48` (unchanged)
+- Backend draft PR #121 (`feat/phase5f-reconciliation-audit-readiness`, stacked on
+  `feat/phase5f-organization-cleanup`): correction baseline
+  `1536b296b53b6ddea510921da572f2fd6a42d423`
+- Frontend: unchanged by this correction (`262a4b7d9ae3b8e96d28142469d4bffefdec1c48`)
 - Migration head: **123** (no migrations added)
 
 ---
@@ -28,9 +30,9 @@ keep their approved semantics.
 | Report subscriptions and legacy daily briefing recipients | `report_subscriptions`; `organizations.daily_briefing_emails` (retired column) | Organization/global scope classification, duplicate active global defaults, recipient payload/entry validity without exposing addresses, fixed-schedule compatibility, enabled-without-recipient organization subscriptions, legacy recipient counts and missing active subscription review |
 | Communication suppressions | `communication_suppressions` | Active/revoked/global counts, revocation evidence history, protected-provenance classification via the canonical suppression policy, revocation actor and source-entity reference consistency, no address-key exposure |
 | Communication consents | `communication_consents` | Granted/revoked/global counts, status/revocation-timestamp consistency, entity reference consistency, no address-key/evidence exposure |
-| Communication governance and protected provenance | `system_owner_designations`, `global_suppression_grants`, `governance_audit_log` | Active/suspended/revoked counts, legacy unbound grant designation counts, operator reference consistency, grant-to-designation authorization consistency, append-only audit-log preservation/counts, no state/evidence payload exposure |
+| Communication governance and protected provenance | `system_owner_designations`, `global_suppression_grants`, `governance_audit_log` | Canonical authority classification of grants as revoked, suspended, outstanding, historical/ineffective (`designation_unbound`, `designation_removed`, `designation_suspended`, ineligible grantor/delegate) and effectively authorized (`active` = `effective`) using the approved `governance/service.py` semantics; legacy unbound and intentionally ineffective historical grants are counted for review, not reported as live authority or required to be historically repaired; operator reference consistency, grant-to-designation provenance inconsistencies (missing/mismatched designation), append-only audit-log preservation/counts, no state/evidence payload exposure |
 | Deal receipts and expenses | `deal_receipts`, `expense_items` | Receipt active/voided counts, deal/lead/organization and lead-association integrity, void-state evidence consistency, expense active/soft-deleted/NULL-organization counts, no amounts/vendor/notes exposure |
-| Deal history and coordination records | `deal_events`, `deal_handoff_events`, `deal_task_events`, `deal_collaborators`, `deal_assignment_agreements`, `deal_readiness_items`, `deal_marketing_cycles` | Parent deal/lead/buyer/handoff/task/cycle/engagement reference consistency, organization consistency, lifecycle state consistency, historical actor reference roles, no payload/provider-response/financial exposure |
+| Deal history and coordination records | `deal_events`, `deal_handoff_events`, `deal_task_events`, `deal_collaborators`, `deal_assignment_agreements`, `deal_buyer_engagements`, `deal_readiness_items`, `deal_marketing_cycles` | Parent deal/lead/buyer/handoff/task/cycle/engagement reference consistency including same-organization deal-event deal/lead association, handoff-event handoff/deal/lead association, and assignment-agreement buyer-engagement deal/lead/buyer association; legitimate nullable/shared references (NULL buyer, shared/NULL-organization buyers, optional agreement links) remain preserved; organization consistency, lifecycle state consistency, historical actor reference roles, buyer engagements fingerprinted and counted, no payload/provider-response/financial exposure |
 | Calendar reschedule history | `event_reschedule_history` | Event/org consistency, historical NULL-organization review without automatic backfill, historical assignment/recording-actor reference consistency |
 | Communication obligation events | `communication_obligation_events` | Obligation/org reference consistency, event-type preservation counts, historical assignee/recording-actor reference consistency |
 | SMS conversation assignment history | `sms_conversation_assignment_history` | Conversation existence/count preservation, historical assignment/recording-actor reference consistency, no current-owner reassignment proposals |
@@ -59,6 +61,50 @@ Safety properties verified by the local reconciliation audit suite:
    excluded demo/training scopes are not flagged as reconciliation errors;
    legacy revocation evidence gaps, legacy unbound grants, and retired
    daily-briefing configuration are reported as preserved history for review.
+7. **Fail-closed schema compatibility preflight.** Before the full audit (and
+   before fingerprinting), the read-only transaction verifies the deployed
+   migration head is at least **123** and that every required audit table/column
+   from the head-123 schema contract exists. Incompatible targets fail closed
+   with a non-zero exit and identify deployed/required heads plus missing
+   tables/columns; no migration is executed by the audit.
+8. **Fingerprint completeness.** Material audit evidence dependencies, including
+   `deal_buyer_engagements` queried during assignment-agreement validation, are
+   part of `FINGERPRINT_TABLES`; targeted regressions fail if material changes to
+   a fingerprinted dependency leave the fingerprint unchanged.
+9. **Deterministic evidence aggregation.** Repeated findings for the same
+   record/issue code merge reasons and priority while retaining every distinct
+   supporting evidence document in canonical sorted order (single evidence stays
+   a single object; multiple distinct documents become a sorted list). A record
+   with simultaneous reference or financial integrity discrepancies is tested.
+10. **Redaction helpers.** Generic orphan-organization findings pass the table
+    context to display-name resolution; expense names, evidence text, recipient
+    data, and protected payloads are never emitted through display-name or
+    fallback-identifier helpers. Non-ID fallback identifiers use a stable
+    non-disclosing digest, while management review keeps the record ID.
+
+### 1.1 Schema compatibility identification and rehearsal
+
+Identify the deployed schema before any production audit, using read-only
+queries against the target:
+
+```sql
+SELECT MAX(version) AS deployed_migration_head FROM _migrations;
+SELECT version, name, applied_at FROM _migrations ORDER BY version;
+SELECT table_name, column_name
+FROM information_schema.columns
+WHERE table_schema = current_schema()
+ORDER BY table_name, ordinal_position;
+```
+
+The audit's preflight performs the equivalent catalog/migration checks itself
+(without writing) and records `target.schema_compatibility` in the manifest.
+When the deployed schema is older than head 123 (or reports missing required
+tables/columns): do **not** migrate production during an audit. Instead, obtain
+an isolated restored copy of the production database, rehearse the pending
+migrations there through the normal approved migration path, and run the full
+read-only audit against that isolated copy to preview findings and compatibility.
+Any production migration remains a separate, approved, change-controlled action
+outside the audit; development sessions never access production.
 
 ---
 
@@ -184,9 +230,13 @@ operators, approval systems, and findings are intentionally not assumed here.
 
 1. **Authorized read-only production audit.**
    Run the read-only reconciliation audit against the explicitly authorized
-   production target in a database-enforced read-only session/role. Archive the
-   immutable audit manifest, checksum, target database fingerprint, migration
-   head, and execution metadata.
+   production target in a database-enforced read-only session/role. Confirm the
+   fail-closed schema compatibility preflight passes (deployed migration head
+   >= 123 and required tables/columns present; see section 1.1 for identifying
+   the deployed schema and rehearsing migrations on an isolated restored copy if
+   needed). Archive the immutable audit manifest, checksum, target database
+   fingerprint, migration head, schema compatibility result, and execution
+   metadata.
 2. **Independent review of findings.**
    Independent reviewers examine the audit artifact, preservation counts,
    proposals, ambiguities, redaction properties, and any operational caveats.
@@ -236,6 +286,8 @@ operators, approval systems, and findings are intentionally not assumed here.
   execution, migrations, frontend changes, PR merges, or deployments were
   performed.
 - The read-only audit reports integrity and preservation findings; it does not
-  resolve ambiguities or fabricate historical attribution.
+  resolve ambiguities, rewrite mismatched parent references, or fabricate
+  historical attribution. Parent-reference inconsistencies are reported without
+  modifying records and without migrating production schemas.
 - Decision-manifest validation/verification tooling, backup/PITR rehearsal, and
   apply/revert tooling remain future gated work designed against actual findings.
