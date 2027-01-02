@@ -1,5 +1,44 @@
 # Phase 5F - Progress
 
+## Phase 5F.1B.5 — Proposal-Integrity Correction Pass
+
+Status: final narrowly bounded correction on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120) from baseline `8602781d9fb7649b558779fcc0945e7133d3a547`; frontend PR #121 unchanged at `262a4b7d9ae3b8e96d28142469d4bffefdec1c48`; migration head remains **123**; both PRs open/unmerged; no production access, data writes, ownership assignments, migrations, frontend changes, new UI, wider runtime authorization refactors, merges, deploys, or subsequent-phase work.
+
+### Confirmed findings and dispositions
+
+1. **Organization eligibility for deterministic proposals (corrected).**
+   - Relationship, opportunity (assigned-representative and ledger restoration), departmental restoration and calendar assignee restoration now require the record organization to be approved, non-demo and non-training through the `proposal_org_issue()` helper rather than `valid_orgs`.
+   - Records in unapproved/ineligible organizations are preserved without proposal generation and reported as management-review ambiguities (`organization_not_approved_for_restoration_proposal`). Approved positive controls retain deterministic proposals.
+2. **Cross-category proposal conflicts (corrected).**
+   - `_proposal_conflicts_with_ambiguity()` now suppresses ownership/responsibility/assignee restoration proposals when a category G organization ambiguity affects the same record, including record-type aliases `lead` ↔ `lead_opportunity`.
+   - Existing departmental suppression remains field-scoped, so an E dispositions ambiguity does not suppress an independent transaction-coordination proposal.
+3. **Existing-organization reference consistency (corrected).**
+   - Generic contact-linked existing-organization rows now validate configured explicit operator and parent references instead of returning after contact checks. Missing, excluded, cross-organization and unapproved references become management-review ambiguities.
+   - Operator references are role-classified (`effective_responsibility` vs `historical_recording_actor`) in reasons and evidence; historical recording actors are not treated as effective responsibility. Existing-org effective responsibility mismatches produce cross-organization ambiguities; recording-actor mismatches are separately labeled.
+   - SMS commitments are now included in the generic existing-org audit with conversation, event, obligation and callback-obligation parent consistency. Legitimate shared references (NULL-organization shared public buyers and NULL-organization shared campaign lists) remain preserved.
+
+### Reproduction and regression evidence
+
+- Three new real-PostgreSQL regression tests were added and run against baseline `8602781...` before correction; all three failed on the confirmed defects (proposals for unapproved-organization records; F/E proposals retained beside G organization conflicts; existing-org operator/parent/SMS-commitment inconsistencies unreported). The same tests pass after correction with positive controls for approved proposals retained.
+- `pytest test_phase5f_reconciliation_audit.py -q`: **9 passed** (6 prior + 3 new real-PostgreSQL regressions), verifying deterministic checksums, unchanged database fingerprints across synthetic fixtures, and database-enforced read-only behavior.
+- Focused Semgrep scan on `scripts/phase5f_reconciliation_audit.py`: **0 findings**.
+
+### Changed files
+
+- `backend/scripts/phase5f_reconciliation_audit.py`
+- `backend/test_phase5f_reconciliation_audit.py`
+- `backend/docs/PHASE5F_PROGRESS.md`
+
+### Remaining material limitations
+
+- Existing-org operator/parent consistency validation reports explicit reference conflicts as management-review ambiguities but does not rewrite historical actor/reference fields.
+- Cold-inventory counts remain explicitly labeled preservation/classification counts, not canonical dial-eligible inventory.
+- Production read-only audit execution, signed management decisions, apply/revert tooling and backup/PITR rehearsal remain outstanding.
+
+### Delivery verification
+
+Final implementation commit SHA and exact required GitHub CI job results at the final SHA are reported in the delivery report for this push; GitHub CI handles the full suite.
+
 ## Phase 5F.1B.5 — Reconciliation Audit Integrity Correction Pass
 
 Status: bounded correction on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120) from approved baseline `0d8f9869952ca6745fe08798ee3ff647ae216eba`; frontend PR #121 unchanged at `262a4b7d9ae3b8e96d28142469d4bffefdec1c48`; migration head remains **123** (no migrations added); both PRs open/unmerged; no production access, reconciliation writes, owner assignments, new UI, merges, deploys, or subsequent-phase implementation.
