@@ -100,7 +100,11 @@ Docs:
 
 ### CI evidence
 
-- Backend branch `feat/phase5f-organization-cleanup`, existing draft PR #120 (stacked; not merged). Exact pushed implementation SHA and CI run are recorded in the delivery follow-up below once observed.
+- Backend branch `feat/phase5f-organization-cleanup`, existing draft PR #120 (stacked; not merged).
+- Implementation commit: `ba6e4dbb62e88666affbf3e8d844dfba48aed4be`
+- CI run: https://github.com/korybecker/DBA-Systems-Backend/actions/runs/53231287728
+- Results at that SHA: `unit-tests` **1251 passed / 310 skipped**; `test` **1559 passed / 2 skipped**; mandatory PostgreSQL integration gate `collected=296 executed_passed=296 executed_failed=0 skipped=0 forbidden_db_skips=0`; bootstrap verified fresh + idempotent rerun + 110→head upgrade `migrations=123 head=123`; gate environment `migrations=123 head=123`.
+- This documentation-only follow-up records the exact implementation SHA and CI evidence; CI at the final pushed documentation HEAD is verified separately in the delivery report.
 - Frontend PR #121 unchanged except narrowly necessary Academy compatibility correction — none was required (Academy sandbox list equivalents already satisfy compatibility; no frontend changes).
 
 ### Remaining limitations / pre-production notes
